@@ -726,6 +726,9 @@ fn visit_source_dependencies(
         Source::Progress(progress) => inspect(&progress.authorization_ref)?,
         Source::Plan(plan) => inspect(&plan.evidence_ref)?,
         Source::Evidence(evidence) => {
+            for reference in &evidence.pages {
+                inspect(reference)?;
+            }
             if let Some(reference) = &evidence.delete_intent_ref {
                 inspect(reference)?;
             }
@@ -1160,7 +1163,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         let plan_object = index.read_exact_ref(&selected.plan_ref, fence)?;
         let plan = decode_vector_maintenance_record::<VectorRetirementPlanV1>(&plan_object.data)?;
         let evidence_object = index.read_exact_ref(&selected.reference_evidence_ref, fence)?;
-        let evidence = decode_vector_maintenance_record::<VectorRetirementEvidenceV1>(&evidence_object.data)?;
+        let mut evidence = decode_vector_maintenance_record::<VectorRetirementEvidenceV1>(&evidence_object.data)?;
+        let prefix = self.paths.vector_maintenance_prefix(&current.resource)?;
+        evidence.validate_pages(&prefix)?;
+        for reference in std::mem::take(&mut evidence.pages) {
+            let page = index.read_exact_ref(&reference, fence)?;
+            evidence.add_page(&page.data)?;
+        }
+        evidence.validate_logical()?;
         if plan.resource != selected.resource
             || plan.targets != selected.targets
             || plan.evidence_ref != selected.reference_evidence_ref
@@ -1197,20 +1207,22 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 "retirement evidence belongs to another deletion transaction".into(),
             ));
         }
-        let logs: Vec<CommitLogEntry> = resource_index
+        let logs: Vec<&CommitLogEntry> = resource_index
             .items
             .iter()
             .filter_map(|(target, source)| match (target.kind, source) {
-                (Kind::CommitLog, Source::Commit(log)) => Some((**log).clone()),
+                (Kind::CommitLog, Source::Commit(log)) => Some(&**log),
                 _ => None,
             })
             .collect();
-        if logs.len() > VECTOR_RETIREMENT_MAX_REFERENCES {
-            return Err(TableCatalogStoreError::Unavailable(
-                "CapacityExceeded: maintenance history entries".into(),
-            ));
+        let mut receipts = logs.iter().filter(|log| log.commit_id == present.delete_id);
+        let receipt = receipts
+            .next()
+            .ok_or_else(|| evidence_error("Vector deletion lacks its receipt"))?;
+        if receipts.next().is_some() {
+            return Err(evidence_error("Vector deletion has ambiguous receipts"));
         }
-        object::verify_vector_deleted_history_with_logs(&present, None, &logs)?;
+        object::verify_vector_delete_receipt(&present, None, receipt)?;
         let history = vector_committed_history_versions(&present.deleted_entry, &logs)?;
         let mut covered_by_key: BTreeMap<&str, Vec<&Ref>> = BTreeMap::new();
         for r in evidence
@@ -1250,7 +1262,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         for r in &evidence.unresolved_refs {
             unresolved_by_key.entry(r.object_key.as_str()).or_default().push(r);
         }
-        let history_index = TableCommitHistoryIndex::new(&present.deleted_entry, logs.iter());
+        let history_index = TableCommitHistoryIndex::new(&present.deleted_entry, logs.iter().copied());
         for log in &logs {
             if log.status == CommitLogStatus::Staged
                 || (log.status == CommitLogStatus::Committed && !history_index.proves_committed(log))
@@ -1287,16 +1299,19 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 self.bucket_completed_retirement_indexed(current, &auth_ref, &auth, &published_by_id, index, fence)?;
             completed_by_id.insert(auth.retirement_id, (auth_ref, auth, progress_ref, progress));
         }
+        let confirmed_targets: BTreeMap<_, _> = completed_by_id
+            .values()
+            .flat_map(|(_, auth, _, progress)| auth.targets.iter().zip(&progress.targets))
+            .filter(|(_, completed)| completed.receipt.is_some())
+            .map(|(target, _)| ((target.object_key.as_str(), Some(target.body_revision)), target))
+            .collect();
         for history in &evidence.history_refs {
-            let confirmed = completed_by_id.values().any(|(_, auth, _, progress)| {
-                auth.targets.iter().zip(&progress.targets).any(|(target, completed)| {
-                    target.object_key == history.object_key
-                        && Some(target.body_revision) == history.body_revision
-                        && target.content_length == history.content_length
+            let confirmed = confirmed_targets
+                .get(&(history.object_key.as_str(), history.body_revision))
+                .is_some_and(|target| {
+                    target.content_length == history.content_length
                         && history.etag.as_ref().is_none_or(|etag| target.etag.as_ref() == Some(etag))
-                        && completed.receipt.is_some()
-                })
-            });
+                });
             if !confirmed {
                 return Err(evidence_error("committed data reference lacks exact original retirement confirmation"));
             }

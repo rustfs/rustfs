@@ -2448,3 +2448,154 @@ fn heartbeat_tolerates_minor_backward_ntp_step_and_rejects_large_skew() {
         ));
     });
 }
+
+#[tokio::test]
+async fn vector_history_follows_exact_predecessors_across_listing_pages() {
+    let fixture = prepared_v3_fixture().await;
+    let store = &fixture.store;
+    let initial = VectorCatalogEntry::from_entry(fixture.entry.clone()).unwrap();
+    let (guard, _) = store
+        .begin_vector_operation(&fixture.bucket, initial.head().namespace(), initial.head().name())
+        .await
+        .unwrap();
+    let candidate = crate::tests::prepared_commit::prepared_candidate_for_operation(
+        &fixture,
+        &Uuid::new_v4().to_string(),
+        b"next",
+        "text-build",
+    )
+    .await;
+    let published = store
+        .commit_vector_prepared_with_guard(&guard, candidate, initial.definition())
+        .await
+        .unwrap();
+    let mut cursor = store
+        .read_vector_maintenance_entry_with_operation_guard(&guard)
+        .await
+        .unwrap()
+        .entry;
+    let mut log = published.commit_log;
+    let mut middle = String::new();
+    for generation in 2..=130 {
+        log.commit_id = Uuid::new_v4().to_string();
+        log.expected_version_token.clone_from(&cursor.version_token);
+        log.new_version_token = format!("vector-{}", table_catalog_path_hash(&log.commit_id));
+        log.previous_metadata_location.clone_from(&cursor.metadata_location);
+        let binding = log.vector_commit_binding.as_mut().unwrap();
+        binding.expected_generation = generation;
+        binding.expected_metadata = Some(binding.candidate_metadata.clone());
+        binding.expected_descriptor = Some(binding.descriptor.clone());
+        binding.candidate_metadata.object_key = format!(
+            "{}_versions/{}/{generation}.manifest",
+            initial.head().resource_identity().dataset_prefix(),
+            log.commit_id
+        );
+        binding.descriptor.metadata.clone_from(&binding.candidate_metadata);
+        log.new_metadata_location.clone_from(&binding.candidate_metadata.object_key);
+        cursor.generation = generation + 1;
+        cursor.version_token.clone_from(&log.new_version_token);
+        cursor.metadata_location.clone_from(&log.new_metadata_location);
+        let head = cursor.vector_head_binding.as_mut().unwrap();
+        head.metadata.clone_from(&binding.candidate_metadata);
+        head.descriptor.clone_from(&binding.descriptor);
+        let path = store
+            .paths
+            .commit_log_entry_path(&cursor.table_bucket, &cursor.table_id, &log.commit_id);
+        fixture
+            .backend
+            .seed_object(RUSTFS_META_BUCKET, &path, serde_json::to_vec(&log).unwrap())
+            .await;
+        if generation == 64 {
+            middle = path;
+        }
+    }
+    let snapshot = store.read_vector_maintenance_resource_with_guard(&guard).await.unwrap();
+    let versions = store
+        .vector_gc_versions(&cursor, &snapshot, &mut Vec::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 131);
+    assert_eq!(versions.last().unwrap().metadata(), &fixture.initial);
+    let mut count = 0;
+    assert!(
+        !store
+            .visit_vector_receipts(&cursor, |_| {
+                count += 1;
+                Ok(())
+            })
+            .await
+            .unwrap()
+    );
+    assert_eq!(count, 130);
+    let mut fork = log.clone();
+    fork.commit_id = Uuid::new_v4().to_string();
+    let key = store
+        .paths
+        .commit_log_entry_path(&cursor.table_bucket, &cursor.table_id, &fork.commit_id);
+    fixture
+        .backend
+        .seed_object(RUSTFS_META_BUCKET, &key, serde_json::to_vec(&fork).unwrap())
+        .await;
+    assert!(store.visit_vector_receipts(&cursor, |_| Ok(())).await.is_err());
+    fixture.backend.delete_object(RUSTFS_META_BUCKET, &key).await.unwrap();
+    fixture.backend.delete_object(RUSTFS_META_BUCKET, &middle).await.unwrap();
+    assert!(
+        store
+            .vector_gc_versions(&cursor, &snapshot, &mut Vec::new(), None)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn vector_history_reassembles_exact_evidence_and_rejects_missing_pages() {
+    let (fixture, spec) = maintenance_fixture().await;
+    let entry = VectorCatalogEntry::from_entry(fixture.entry.clone()).unwrap();
+    let store = &fixture.store;
+    let (guard, _) = store
+        .begin_vector_operation(&fixture.bucket, entry.head().namespace(), entry.head().name())
+        .await
+        .unwrap();
+    let make_ref = |i| {
+        let mut reference = CatalogMetadataRefRecordV1::from(&fixture.initial);
+        reference.object_key = format!("{}_versions/{i}.manifest", entry.head().resource_identity().dataset_prefix());
+        reference
+    };
+    let evidence = VectorRetirementEvidenceV1::try_new(
+        spec.resource,
+        VectorMaintenanceHeadV1::from_entry(&entry).unwrap(),
+        None,
+        (0..255).map(make_ref).collect(),
+        (255..510).map(make_ref).collect(),
+        (510..513).map(make_ref).collect(),
+        VectorHistoryRetentionV1::All,
+    )
+    .unwrap();
+    let root = store.persist_retirement_evidence(&guard, evidence.clone()).await.unwrap();
+    let object = store.maintenance_read_ref(&root).await.unwrap();
+    let index: VectorRetirementEvidenceV1 = decode_vector_maintenance_record(&object.data).unwrap();
+    assert_eq!(index.pages.len(), 3);
+    assert_eq!(index.reference_count(), 0);
+    assert_eq!(store.load_retirement_evidence(&object.data).await.unwrap(), evidence);
+    let mut invalid = index.clone();
+    invalid.pages[0] = invalid.pages[2].clone();
+    assert!(invalid.validate().is_err());
+    let prefix = store
+        .paths
+        .vector_maintenance_prefix(entry.head().resource_identity())
+        .unwrap();
+    let mut wrong_path = index.clone();
+    wrong_path.pages[0].object_key = format!("{prefix}sources/unrelated.json");
+    assert!(wrong_path.validate_pages(&prefix).is_err());
+    let mut oversized = index.clone();
+    oversized.pages[1].content_length = VECTOR_MAINTENANCE_RECORD_MAX_BYTES as u64 + 1;
+    assert!(oversized.validate_pages(&prefix).is_err());
+    let middle = &index.pages[1].object_key;
+    fixture
+        .backend
+        .seed_object(RUSTFS_META_BUCKET, middle, b"corrupted page".to_vec())
+        .await;
+    assert!(store.load_retirement_evidence(&object.data).await.is_err());
+    fixture.backend.delete_object(RUSTFS_META_BUCKET, middle).await.unwrap();
+    assert!(store.load_retirement_evidence(&object.data).await.is_err());
+}

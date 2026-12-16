@@ -699,10 +699,22 @@ impl CatalogCommitFields {
 
 pub(crate) fn vector_committed_history_versions(
     entry: &TableEntry,
-    records: &[CommitLogEntry],
+    records: &[impl std::borrow::Borrow<CommitLogEntry>],
 ) -> TableCatalogStoreResult<Vec<CatalogCommittedVersion>> {
     let head = CatalogHead::from_vector_entry(entry)?;
-    let history_index = TableCommitHistoryIndex::new(entry, records.iter());
+    let history_index = TableCommitHistoryIndex::new(entry, records.iter().map(|entry| entry.borrow()));
+    // Keep ambiguous states distinct from missing states, including at generation one.
+    let mut by_state = BTreeMap::new();
+    for log in records
+        .iter()
+        .map(|entry| entry.borrow())
+        .filter(|log| log.status != CommitLogStatus::Failed)
+    {
+        by_state
+            .entry((log.new_version_token.as_str(), log.new_metadata_location.as_str()))
+            .and_modify(|candidate| *candidate = None)
+            .or_insert(Some(log));
+    }
     let mut metadata = head.metadata().clone();
     let mut descriptor = head.format_descriptor().clone();
     let mut token = head.version_token().as_str().to_string();
@@ -717,25 +729,15 @@ pub(crate) fn vector_committed_history_versions(
         if !seen_tokens.insert(token.clone()) {
             return Err(TableCatalogStoreError::Invalid("Vector history reuses a version token".to_string()));
         }
-        let candidates = records
-            .iter()
-            .filter(|log| {
-                !matches!(log.status, CommitLogStatus::Failed)
-                    && log.new_version_token == token
-                    && log.new_metadata_location == metadata.object_key().as_str()
-            })
-            .collect::<Vec<_>>();
-        if candidates.is_empty() {
+        let Some(candidate) = by_state.get(&(token.as_str(), metadata.object_key().as_str())) else {
             if generation != 1 || (matches!(entry.version, 3 | 4) && state != &TableCatalogEntryState::Active) {
                 return Err(TableCatalogStoreError::Invalid("Vector history is incomplete".to_string()));
             }
             versions.push(CatalogCommittedVersion::new(metadata, descriptor, None)?);
             break;
-        }
-        if candidates.len() != 1 {
-            return Err(TableCatalogStoreError::Invalid("Vector history has ambiguous predecessors".to_string()));
-        }
-        let log = candidates[0];
+        };
+        let log =
+            candidate.ok_or_else(|| TableCatalogStoreError::Invalid("Vector history has ambiguous predecessors".to_string()))?;
         if !history_index.proves_committed(log) {
             return Err(TableCatalogStoreError::Invalid(
                 "Vector history cannot prove committed ancestry".to_string(),
