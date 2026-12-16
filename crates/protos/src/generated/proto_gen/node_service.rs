@@ -2139,6 +2139,9 @@ pub struct TierMutationPrepareRequest {
     pub mutation_id: ::prost::alloc::string::String,
     #[prost(bytes = "bytes", tag = "3")]
     pub canonical_payload: ::prost::bytes::Bytes,
+    /// A fresh UUID challenge for the optional owner-lock capability proof.
+    #[prost(bytes = "bytes", tag = "4")]
+    pub owner_lock_challenge: ::prost::bytes::Bytes,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2175,6 +2178,11 @@ pub struct TierMutationControlResponse {
     pub response_proof: ::prost::bytes::Bytes,
     #[prost(enumeration = "TierMutationFailureClass", tag = "6")]
     pub failure_class: i32,
+    /// Optional signed owner-lock capability on a successful Prepare.
+    #[prost(bytes = "bytes", tag = "7")]
+    pub owner_lock_epoch: ::prost::bytes::Bytes,
+    #[prost(bytes = "bytes", tag = "8")]
+    pub owner_lock_proof: ::prost::bytes::Bytes,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

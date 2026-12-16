@@ -765,6 +765,37 @@ async fn test_namespace_lock_wrapper() {
 }
 
 #[tokio::test]
+async fn force_unlock_revokes_the_namespace_guard_without_releasing_a_same_owner_successor() {
+    let fast = Arc::new(crate::fast_lock::FastObjectLockManager::new());
+    let manager = Arc::new(GlobalLockManager::Enabled(fast.clone()));
+    let key = create_test_object_key("bucket", "tier-mutation-owner");
+    let owner = NamespaceLockWrapper::new(
+        NamespaceLock::with_local_manager("tier".to_owned(), manager),
+        key.clone(),
+        "same-node".to_owned(),
+    );
+    let timeout = Duration::from_secs(1);
+    let stale = owner.get_write_lock(timeout).await.expect("original proof lock");
+    assert!(owner.still_holds_write_guard(&stale));
+
+    assert_eq!(fast.force_unlock(&key), 1);
+    assert!(!owner.still_holds_write_guard(&stale));
+
+    let mut successor = owner.get_write_lock(timeout).await.expect("same-node successor proof lock");
+    assert!(owner.still_holds_write_guard(&successor));
+    assert!(!owner.still_holds_write_guard(&stale));
+    drop(stale);
+
+    assert!(fast.get_lock_info(&key).is_some());
+    assert!(owner.still_holds_write_guard(&successor));
+    assert!(successor.release());
+    let read_only = owner.get_read_lock(timeout).await.expect("shared grant");
+    assert!(!owner.still_holds_write_guard(&read_only));
+    drop(read_only);
+    fast.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_namespace_lock_get_health_local() {
     let manager = Arc::new(GlobalLockManager::new());
     let lock = NamespaceLock::with_local_manager("health-test".to_string(), manager);

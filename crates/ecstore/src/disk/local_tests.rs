@@ -14088,6 +14088,80 @@ async fn test_walk_dir_prefix_marker_skips_plain_object_and_parts() {
 }
 
 #[tokio::test]
+async fn walk_dir_reports_completed_directory_progress_on_opt_in() {
+    use rustfs_filemeta::MetacacheReader;
+
+    let root = tempfile::tempdir().expect("temporary disk should be created");
+    let bucket = "test-bucket";
+    let bucket_dir = root.path().join(bucket);
+    for directory in ["a", "a-x", "b/child", "z"] {
+        fs::create_dir_all(bucket_dir.join(directory))
+            .await
+            .expect("physical directory should be created");
+    }
+
+    let marker_name = "b/";
+    let marker_dir = bucket_dir.join(encode_dir_object(marker_name));
+    fs::create_dir_all(&marker_dir)
+        .await
+        .expect("marker directory should be created");
+    let mut marker = FileInfo::new(marker_name, 1, 1);
+    marker.mod_time = Some(OffsetDateTime::now_utc());
+    let mut metadata = FileMeta::default();
+    metadata.add_version(marker).expect("marker metadata should be valid");
+    let bytes = metadata.marshal_msg().expect("marker metadata should encode");
+    fs::write(marker_dir.join(STORAGE_FORMAT_FILE), &bytes)
+        .await
+        .expect("marker metadata should be written");
+
+    let endpoint =
+        Endpoint::try_from(root.path().to_str().expect("disk path should be UTF-8")).expect("disk endpoint should parse");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should initialize");
+
+    let mut default_entries = None;
+    for report_directory_progress in [false, true] {
+        let (reader, mut writer) = tokio::io::duplex(65536);
+        disk.walk_dir(
+            WalkDirOptions {
+                bucket: bucket.to_owned(),
+                recursive: true,
+                report_directory_progress,
+                ..Default::default()
+            },
+            &mut writer,
+        )
+        .await
+        .expect("bucket walk should succeed");
+        let entries = MetacacheReader::new(reader)
+            .read_all()
+            .await
+            .expect("walk output should decode");
+        let (progress, entries): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| entry.name.is_empty());
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.name == marker_name && entry.metadata == bytes)
+                .count(),
+            1,
+            "the directory marker must retain its object metadata"
+        );
+        let entries: Vec<_> = entries.into_iter().map(|entry| (entry.name, entry.metadata)).collect();
+
+        if report_directory_progress {
+            assert_eq!(Some(entries), default_entries, "progress must preserve ordinary walk rows");
+            let directories: Vec<_> = progress
+                .iter()
+                .map(|entry| std::str::from_utf8(&entry.metadata).expect("progress path should be UTF-8"))
+                .collect();
+            assert_eq!(directories, ["a-x/", "a/", "b/", "b/child/", "z/"]);
+        } else {
+            assert!(progress.is_empty(), "progress requires explicit opt-in");
+            default_entries = Some(entries);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_scan_dir_reports_base_dir_object_metadata() {
     use rustfs_filemeta::MetacacheReader;
     use tempfile::tempdir;
