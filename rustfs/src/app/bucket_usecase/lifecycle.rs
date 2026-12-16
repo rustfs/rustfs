@@ -232,7 +232,7 @@ impl DefaultBucketUsecase {
                     .await
                     .map_err(ApiError::from)?;
 
-                let config = match metadata_sys::get_lifecycle_config(bucket).await {
+                let mut config = match metadata_sys::get_lifecycle_config(bucket).await {
                     Ok((cfg, _)) => cfg,
                     Err(StorageError::ConfigNotFound) => {
                         let code = S3ErrorCode::NoSuchLifecycleConfiguration;
@@ -243,9 +243,12 @@ impl DefaultBucketUsecase {
                     Err(err) => return Err(ApiError::from(err).into()),
                 };
 
+                // The default travels as a header. The body-only codec refuses to drop it.
+                let minimum = config.transition_default_minimum_object_size.take();
                 Ok(gateway_dto::GetBucketLifecycleConfigurationOutput {
+                    transition_default_minimum_object_size: minimum
+                        .map(|size| gateway_dto::TransitionDefaultMinimumObjectSize::custom(size.as_str())),
                     rules: dto_values::stored_config(&config, parse_lifecycle_dto)?.rules,
-                    ..Default::default()
                 })
             },
             tracing::debug_span!("execute_get_bucket_lifecycle_configuration"),
@@ -403,7 +406,11 @@ impl DefaultBucketUsecase {
                             });
                         }
 
-                        Ok(gateway_dto::PutBucketLifecycleConfigurationOutput::default())
+                        Ok(gateway_dto::PutBucketLifecycleConfigurationOutput {
+                            transition_default_minimum_object_size: input_cfg
+                                .transition_default_minimum_object_size
+                                .map(|size| gateway_dto::TransitionDefaultMinimumObjectSize::custom(size.as_str())),
+                        })
                     }
                     .boxed()
                 },
@@ -676,6 +683,7 @@ mod tests {
 
     fn persisted_config(rule: PersistedLifecycleRule) -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![rule],
         }
@@ -706,6 +714,7 @@ mod tests {
         // (backlog#2201).
         let malformed = validate_lifecycle_config(
             &rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
+                transition_default_minimum_object_size: None,
                 expiry_updated_at: None,
                 rules: vec![rustfs_gateway_types::persistence::PersistedLifecycleRule {
                     status: "Enabled".to_owned(),
@@ -736,6 +745,7 @@ mod tests {
 
         let invalid_value = validate_lifecycle_config(
             &rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
+                transition_default_minimum_object_size: None,
                 expiry_updated_at: None,
                 rules: vec![rustfs_gateway_types::persistence::PersistedLifecycleRule {
                     status: "Enabled".to_owned(),

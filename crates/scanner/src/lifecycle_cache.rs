@@ -37,7 +37,11 @@ impl Serialize for LifecycleCache<'_> {
 pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Arc<PersistedLifecycleConfiguration>>, D::Error> {
-    Ok(Option::<CacheConfiguration>::deserialize(deserializer)?.map(|value| Arc::new(value.into())))
+    Option::<CacheConfiguration>::deserialize(deserializer)?
+        .map(PersistedLifecycleConfiguration::try_from)
+        .transpose()
+        .map(|policy| policy.map(Arc::new))
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +49,9 @@ struct CacheConfiguration {
     #[serde(default, with = "cache_date")]
     expiry_updated_at: Option<String>,
     rules: Vec<CacheRule>,
+    // Append only when set so existing two-field cache tuples stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transition_minimum: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -189,18 +196,22 @@ mod cache_date {
 impl From<&PersistedLifecycleConfiguration> for CacheConfiguration {
     fn from(v: &PersistedLifecycleConfiguration) -> Self {
         Self {
+            transition_minimum: v.transition_default_minimum_object_size.map(|size| size.as_str().to_owned()),
             expiry_updated_at: v.expiry_updated_at.clone(),
             rules: v.rules.iter().map(CacheRule::from).collect(),
         }
     }
 }
 
-impl From<CacheConfiguration> for PersistedLifecycleConfiguration {
-    fn from(v: CacheConfiguration) -> Self {
-        Self {
+impl TryFrom<CacheConfiguration> for PersistedLifecycleConfiguration {
+    type Error = rustfs_gateway_types::persistence::PersistenceCodecError;
+
+    fn try_from(v: CacheConfiguration) -> Result<Self, Self::Error> {
+        Ok(Self {
+            transition_default_minimum_object_size: v.transition_minimum.as_deref().map(str::parse).transpose()?,
             expiry_updated_at: v.expiry_updated_at,
             rules: v.rules.into_iter().map(Into::into).collect(),
-        }
+        })
     }
 }
 

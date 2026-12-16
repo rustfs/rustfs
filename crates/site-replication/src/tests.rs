@@ -3433,6 +3433,7 @@ fn lc_rule(id: &str, expiry_days: Option<i32>, transition_days: Option<i32>) -> 
 fn lc_config(rules: Vec<PersistedLifecycleRule>) -> PersistedLifecycleConfiguration {
     PersistedLifecycleConfiguration {
         rules,
+        transition_default_minimum_object_size: None,
         expiry_updated_at: None,
     }
 }
@@ -3446,11 +3447,14 @@ fn rule_ids(config: &PersistedLifecycleConfiguration) -> Vec<&str> {
 /// this site's transition rules there.
 #[test]
 fn test_lifecycle_expiry_subset_xml_strips_transitions() {
-    let full = serialize(&lc_config(vec![lc_rule("mixed", Some(1), Some(30)), lc_rule("t-only", None, Some(7))]))
-        .expect("serialize full config");
+    let mut config = lc_config(vec![lc_rule("mixed", Some(1), Some(30)), lc_rule("t-only", None, Some(7))]);
+    config.transition_default_minimum_object_size =
+        Some(rustfs_gateway_types::persistence::PersistedTransitionMinimum::AllStorageClasses128K);
+    let full = serialize(&config).expect("serialize full config");
 
     let subset = lifecycle_expiry_subset_xml(&full).expect("expiry subset should remain");
     let parsed: PersistedLifecycleConfiguration = deserialize(&subset).expect("subset should parse");
+    assert!(parsed.transition_default_minimum_object_size.is_none());
     assert_eq!(rule_ids(&parsed), vec!["mixed"]);
     assert!(parsed.rules[0].transitions.is_none(), "transition side must not travel");
 

@@ -383,6 +383,7 @@ mod tests {
 
     fn expired_marker_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -404,6 +405,7 @@ mod tests {
 
     fn latest_expiration_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -425,6 +427,7 @@ mod tests {
 
     fn latest_transition_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -447,6 +450,7 @@ mod tests {
 
     fn noncurrent_transition_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -469,6 +473,7 @@ mod tests {
 
     fn all_versions_expiration_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -511,6 +516,7 @@ mod tests {
 
     fn noncurrent_expiration_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -532,6 +538,7 @@ mod tests {
 
     fn current_and_noncurrent_expiration_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),

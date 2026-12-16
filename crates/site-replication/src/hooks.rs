@@ -1461,6 +1461,7 @@ pub fn lifecycle_expiry_subset_xml(raw: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let subset = PersistedLifecycleConfiguration {
+        transition_default_minimum_object_size: None,
         rules,
         expiry_updated_at,
     };
