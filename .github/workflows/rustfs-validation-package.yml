@@ -11,7 +11,7 @@ on:
         description: Regression scope
         required: true
         type: choice
-        options: [multipart, replication]
+        options: [quota-forward, native-version]
 
 permissions:
   contents: read
@@ -19,7 +19,8 @@ permissions:
 jobs:
   verify:
     name: Scoped Clippy and regression tests
-    runs-on: ubuntu-latest
+    # RustFS and ECStore test builds require the workspace test disk budget.
+    runs-on: sm-standard-4
     timeout-minutes: 100
     env:
       PRODUCT_SHA: ${{ inputs.source_sha }}
@@ -38,7 +39,7 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup
         with:
-          cache-shared-key: upgrade-3471-hosted-scoped
+          cache-shared-key: upgrade-3471-compatibility-sm4
           cache-save-if: "false"
           install-build-packaging-tools: "false"
           install-fast-linker: "true"
@@ -47,16 +48,13 @@ jobs:
           set -euo pipefail
           cargo fmt --all --check
           scripts/check_logging_guardrails.sh
-          cargo clippy --locked -p rustfs-ecstore --lib --tests -- -D warnings
-          if [[ "$REGRESSION_SUITE" == replication ]]; then
-            cargo clippy --locked -p e2e_test --tests --features catalog-fault-worker -- -D warnings
-          fi
+          cargo clippy --locked -p rustfs -p rustfs-ecstore --lib --tests -- -D warnings
       - name: Run selected ecstore regression tests
         run: |
           set -euo pipefail
-          if [[ "$REGRESSION_SUITE" == multipart ]]; then
-            filter='test(multipart_listing_keeps_user_uploads_visible_during_rebalance) | test(existing_multipart_uploads_remain_readable_and_fenced_during_rebalance) | test(merge_multipart_upload_pages_paginates_unique_uploads_across_pools)'
+          if [[ "$REGRESSION_SUITE" == quota-forward ]]; then
+            filter='test(/sharded_bootstrap/) | test(/sharded_reservation_recovers_an_empty_requester/) | test(/sharded_same_size_overwrite/) | test(/reporting_retirement/)'
           else
-            filter='test(delete_retry_path_preserves_bucket_incarnation_and_operation) | test(delete_retry_requires_the_original_version_and_rejects_reconfigured_target)'
+            filter='test(native_version_adoption_requires_an_exact_local_miss) | test(/lost.*reply/)'
           fi
           cargo nextest run --locked -p rustfs-ecstore --lib --no-tests fail -E "$filter"
