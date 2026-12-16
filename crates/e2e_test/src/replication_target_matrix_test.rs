@@ -70,6 +70,10 @@ enum TargetMode {
     /// AWS S3 / MinIO / Impossible Cloud (rustfs#7082): a PutObject with
     /// Object Lock parameters must carry `Content-MD5` or `x-amz-checksum-*`.
     RequireChecksumWithObjectLock,
+    /// AWS S3 (rustfs#10477): the target bucket has a default retention, so
+    /// every PutObject and UploadPart is locked and must carry `Content-MD5`
+    /// or `x-amz-checksum-*`, whether or not the version has a lock of its own.
+    RequireChecksumWithDefaultRetention,
     /// AWS S3 / Wasabi / Impossible Cloud: mints its own version ids
     /// (rustfs/backlog#2085) and, like Wasabi, answers NoSuchVersion to a
     /// DELETE of an id it never had (rustfs/backlog#2340). Data must still
@@ -84,10 +88,11 @@ enum TargetMode {
 }
 
 impl TargetMode {
-    const ALL: [TargetMode; 5] = [
+    const ALL: [TargetMode; 6] = [
         TargetMode::Baseline,
         TargetMode::RejectAwsChunked,
         TargetMode::RequireChecksumWithObjectLock,
+        TargetMode::RequireChecksumWithDefaultRetention,
         TargetMode::MintOwnVersionIds,
         TargetMode::ComputesOwnEtags,
     ];
@@ -96,7 +101,9 @@ impl TargetMode {
         match self {
             TargetMode::Baseline => {}
             TargetMode::RejectAwsChunked => target.reject_aws_chunked_uploads(true),
-            TargetMode::RequireChecksumWithObjectLock => target.require_checksum_for_object_lock(true),
+            TargetMode::RequireChecksumWithObjectLock | TargetMode::RequireChecksumWithDefaultRetention => {
+                target.require_checksum_for_object_lock(true)
+            }
             TargetMode::MintOwnVersionIds => {
                 target.assign_own_version_ids(true);
                 target.reject_unknown_version_deletes(true);
@@ -110,6 +117,7 @@ impl TargetMode {
             TargetMode::Baseline => "baseline",
             TargetMode::RejectAwsChunked => "reject-aws-chunked",
             TargetMode::RequireChecksumWithObjectLock => "require-checksum-object-lock",
+            TargetMode::RequireChecksumWithDefaultRetention => "require-checksum-default-retention",
             TargetMode::MintOwnVersionIds => "mint-own-version-ids",
             TargetMode::ComputesOwnEtags => "computes-own-etags",
         }
@@ -1573,6 +1581,11 @@ async fn matrix_require_checksum_with_object_lock_target() -> TestResult {
 }
 
 #[tokio::test]
+async fn matrix_require_checksum_with_default_retention_target() -> TestResult {
+    run_row(TargetMode::RequireChecksumWithDefaultRetention).await
+}
+
+#[tokio::test]
 async fn matrix_mint_own_version_ids_target() -> TestResult {
     run_row(TargetMode::MintOwnVersionIds).await
 }
@@ -1610,7 +1623,11 @@ async fn run_row(mode: TargetMode) -> TestResult {
 
     let target = FakeS3Target::start().await?;
     let target_bucket = format!("matrix-{}-dst", mode.slug());
-    target.create_bucket_with_object_lock(target_bucket.clone());
+    if mode == TargetMode::RequireChecksumWithDefaultRetention {
+        target.create_bucket_with_default_retention(target_bucket.clone());
+    } else {
+        target.create_bucket_with_object_lock(target_bucket.clone());
+    }
     mode.apply(&target);
 
     let mut env_vars = replication_fast_env();
@@ -1666,7 +1683,7 @@ async fn run_row(mode: TargetMode) -> TestResult {
         let journal = target.requests();
         let outcome = match expectation(mode, shape) {
             Expectation::Completed => {
-                check_completed_cell(&cell, &status, &target_client, &target_bucket, shape, &expected_body, &journal).await
+                check_completed_cell(mode, &status, &target_client, &target_bucket, shape, &expected_body, &journal).await
             }
             Expectation::KnownFailing(issue) => check_known_failing_cell(&cell, issue, &status, shape, &journal),
         };
@@ -1689,7 +1706,7 @@ async fn run_row(mode: TargetMode) -> TestResult {
 }
 
 async fn check_completed_cell(
-    cell: &str,
+    mode: TargetMode,
     status: &str,
     target_client: &Client,
     target_bucket: &str,
@@ -1697,6 +1714,7 @@ async fn check_completed_cell(
     expected_body: &Bytes,
     journal: &[RequestRecord],
 ) -> TestResult {
+    let cell = format!("{}/{:?}", mode.slug(), shape);
     if status != "COMPLETED" {
         return Err(format!("expected COMPLETED, source reports {status}").into());
     }
@@ -1765,8 +1783,24 @@ async fn check_completed_cell(
             return Err(format!("preserved-MD5 multipart object uploaded unexpected parts: {part_numbers:?}").into());
         }
     }
-    if let Some(framed) = uploads.iter().find(|record| record.transport.aws_chunked) {
+    // Under a default retention a managed-SSE source has no wire MD5, so its
+    // integrity header is an SDK trailer checksum; every other upload stays
+    // a plain signed payload.
+    let sdk_checksum_allowed =
+        mode == TargetMode::RequireChecksumWithDefaultRetention && matches!(shape, ObjectShape::SseS3 | ObjectShape::SseKms);
+    if !sdk_checksum_allowed && let Some(framed) = uploads.iter().find(|record| record.transport.aws_chunked) {
         return Err(format!("{cell}: an upload went out aws-chunked (rustfs#6853 framing): {framed:?}").into());
+    }
+    // rustfs#10477 contract: under a default retention every body-bearing
+    // upload carries an integrity header, lock headers or not.
+    if mode == TargetMode::RequireChecksumWithDefaultRetention
+        && let Some(bare) = uploads.iter().find(|record| {
+            matches!(record.operation, FakeTargetOperation::PutObject | FakeTargetOperation::UploadPart)
+                && record.transport.content_md5.is_none()
+                && record.transport.checksum_headers.is_empty()
+        })
+    {
+        return Err(format!("an upload into a default-retention bucket went out without an integrity header: {bare:?}").into());
     }
     let lock_headers_seen = uploads.iter().any(|record| record.transport.object_lock_params);
     if lock_headers_seen != shape.carries_object_lock_params() {

@@ -7289,6 +7289,16 @@ fn multipart_replication_read_plan(
     })
 }
 
+/// Base64 `Content-MD5` of a part whose stored ETag is a plain hex MD5.
+fn part_etag_content_md5(etag: &str) -> Option<String> {
+    let etag = etag.trim_matches('"');
+    if etag.len() != 32 {
+        return None;
+    }
+    let digest = hex_simd::decode_to_vec(etag.as_bytes()).ok()?;
+    Some(base64_simd::STANDARD.encode_to_string(digest))
+}
+
 fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
     ctx: MultipartReplicationContext<'a, S>,
     upload_id: &'a str,
@@ -7307,6 +7317,11 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
             full_stream,
         } = ctx;
 
+        // A stored part ETag is the MD5 of the bytes sent only when they are
+        // the stored plaintext read part by part; the target can then require
+        // it as the part's Content-MD5 (an Object Lock bucket does).
+        let part_etags_are_wire_md5 =
+            !obj_opts.raw_data_movement_read && !object_info.is_encrypted() && !object_info.is_compressed();
         let full_stream = full_stream.map(|reader| SharedReplicationReader(Arc::new(StdMutex::new(reader))));
         let mut uploaded_parts: Vec<CompletedPart> = Vec::new();
         // Parts carry a checksum exactly when CreateMultipartUpload announced
@@ -7355,6 +7370,9 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
             // Passthrough parts are the stored bytes; the replica learns each
             // part's plaintext length from this header (backlog#2363).
             let mut part_options = PutObjectPartOptions::default();
+            if part_etags_are_wire_md5 && let Some(md5_base64) = part_etag_content_md5(&part_info.etag) {
+                part_options.md5_base64 = md5_base64;
+            }
             if obj_opts.raw_data_movement_read && part_info.actual_size > 0 {
                 rustfs_utils::http::insert_header(
                     &mut part_options.custom_header,
@@ -8285,7 +8303,7 @@ mod tests {
 
         Arc::new(TargetClient {
             source_bucket: "source".to_owned(),
-            capabilities: Default::default(),
+            capabilities: crate::bucket::bucket_target_sys::TargetCapabilities::without_default_retention(),
             endpoint,
             credentials: None,
             bucket: "target-bucket".to_string(),
@@ -13238,5 +13256,16 @@ mod tests {
         assert_eq!(classify_delete_marker_head_error(&raw_405), DeleteMarkerHeadOutcome::Exists);
         assert!(is_head_405_error(&code_405));
         assert!(!is_head_405_error(&raw_503));
+    }
+
+    #[test]
+    fn part_etag_content_md5_accepts_only_a_plain_hex_md5() {
+        assert_eq!(
+            part_etag_content_md5("\"8d777f385d3dfec8815d20f7496026dc\"").as_deref(),
+            Some("jXd/OF09/siBXSD3SWAm3A==")
+        );
+        assert_eq!(part_etag_content_md5("8d777f385d3dfec8815d20f7496026dc-2"), None);
+        assert_eq!(part_etag_content_md5(""), None);
+        assert_eq!(part_etag_content_md5("zz777f385d3dfec8815d20f7496026dc"), None);
     }
 }

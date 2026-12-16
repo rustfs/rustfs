@@ -583,6 +583,9 @@ struct BucketState {
     versioned: bool,
     /// Object Lock enabled at creation; reported by GetObjectLockConfiguration.
     object_lock: bool,
+    /// A default retention rule that locks every upload; reported by
+    /// GetObjectLockConfiguration as a one-day GOVERNANCE rule.
+    default_retention: bool,
     /// Versions per key, newest first (see `upsert_version`); an unversioned
     /// bucket holds exactly one version per key.
     objects: HashMap<String, Vec<ObjectVersion>>,
@@ -893,6 +896,7 @@ impl FakeS3Target {
                     BucketState {
                         versioned,
                         object_lock: false,
+                        default_retention: false,
                         objects: HashMap::new(),
                     },
                 );
@@ -911,6 +915,20 @@ impl FakeS3Target {
             .get_mut(&bucket)
             .expect("bucket was just created")
             .object_lock = true;
+    }
+
+    /// Pre-create an Object Lock bucket whose default retention locks every
+    /// upload, as an AWS S3 bucket with a default retention rule does: under
+    /// `require_checksum_for_object_lock(true)` every PutObject and UploadPart
+    /// then needs an integrity header, lock headers or not (rustfs#10477).
+    pub fn create_bucket_with_default_retention(&self, bucket: impl Into<String>) {
+        let bucket = bucket.into();
+        self.create_bucket_with_object_lock(bucket.clone());
+        lock(&self.backend.store)
+            .buckets
+            .get_mut(&bucket)
+            .expect("bucket was just created")
+            .default_retention = true;
     }
 
     /// Store an object directly, bypassing the wire, the fault script, and
@@ -2150,6 +2168,10 @@ fn update_version_lock(
 /// `true`; the caller's lookup raises `NoSuchBucket` first.
 fn bucket_versioned(state: &StoreState, bucket: &str) -> bool {
     state.buckets.get(bucket).is_none_or(|bucket| bucket.versioned)
+}
+
+fn bucket_default_retention(state: &StoreState, bucket: &str) -> bool {
+    state.buckets.get(bucket).is_some_and(|bucket| bucket.default_retention)
 }
 
 /// Bytes of the stored body a GET/HEAD answers with, plus the `Content-Range`

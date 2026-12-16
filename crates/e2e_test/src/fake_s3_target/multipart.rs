@@ -116,14 +116,34 @@ impl FakeBackend {
             .await
             .map_err(|_| s3_error!(RequestTimeout, "fake target body limiter wait exceeded 30 seconds"))?
             .map_err(|_| s3_error!(ServiceUnavailable, "fake target body limiter closed"))?;
+        let transport = TransportSnapshot::from_headers(&req.headers);
         let input = req.input;
         if !(1..=10_000).contains(&input.part_number) {
             return Err(s3_error!(InvalidArgument, "part number must be in 1..=10000"));
         }
-        let max_object_bytes = lock(&self.store).limits.max_object_bytes;
+        let (max_object_bytes, require_checksum) = {
+            let state = lock(&self.store);
+            (
+                state.limits.max_object_bytes,
+                state.require_checksum_for_object_lock && bucket_default_retention(&state, input.bucket.as_str()),
+            )
+        };
+        // AWS S3 locks every part of an upload into a bucket with a default
+        // retention and refuses one without an integrity header.
+        if require_checksum && transport.content_md5.is_none() && transport.checksum_headers.is_empty() {
+            return Err(s3_error!(
+                InvalidRequest,
+                "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Part requests with Object Lock parameters"
+            ));
+        }
         let body =
             collect_stream(input.body, Some(input.content_length), fault.as_ref(), &self.control, max_object_bytes).await?;
         let (digest, _body_permit) = md5_digest(body.clone(), _body_permit).await?;
+        if let Some(expected) = &transport.content_md5
+            && BASE64_STANDARD.encode_to_string(digest) != expected.trim()
+        {
+            return Err(s3_error!(BadDigest, "The Content-MD5 you specified did not match what we received."));
+        }
         let e_tag = hex_simd::encode_to_string(digest, hex_simd::AsciiCase::Lower);
         let mut state = lock(&self.store);
         let (upload_id, upload) = resolve_upload(&state, &input.upload_id, &input.bucket, &input.key)?;
