@@ -1525,7 +1525,7 @@ async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_history()
         .count();
     assert!(
         deletes <= 1,
-        "{key}: an ambiguous purge must not keep retrying the source id: {deletes} DELETEs in {purge_requests:?}"
+        "{key}: an ambiguous purge must not keep retrying the source id: {deletes} DELETE requests in {purge_requests:?}"
     );
 
     target.shutdown().await;
