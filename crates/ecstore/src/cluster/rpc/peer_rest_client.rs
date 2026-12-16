@@ -851,6 +851,8 @@ pub enum PeerTierMutationState {
 pub struct PeerTierMutationOutcome {
     pub state: PeerTierMutationState,
     pub applied: bool,
+    /// Authenticated responding process generation for the owner-lock protocol.
+    pub owner_lock_epoch: Option<Uuid>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -910,6 +912,35 @@ fn validate_tier_mutation_response_proof(
         .map_err(|_| Error::other("tier mutation response length cannot be represented"))?;
     verify_tonic_rpc_response_proof(&canonical_response, &response.response_proof)
         .map_err(|_| Error::other("peer returned an invalid tier mutation response proof"))
+}
+
+/// Decode only after authenticating the base response proof. Older peers
+/// keep their existing authorization without providing this extra proof.
+fn verify_tier_mutation_owner_lock_epoch(
+    challenge: Option<Uuid>,
+    topology_member: &str,
+    response: &TierMutationControlResponse,
+) -> Option<Uuid> {
+    let challenge = challenge?;
+    if !response.success
+        || response.state != TierMutationPeerState::Prepared as i32
+        || response.owner_lock_proof.len() > rustfs_protos::TIER_MUTATION_RPC_MAX_RESPONSE_PROOF_SIZE
+        || topology_member.is_empty()
+    {
+        return None;
+    }
+    let epoch = Uuid::from_slice(&response.owner_lock_epoch)
+        .ok()
+        .filter(|epoch| !epoch.is_nil())?;
+    let body = rustfs_protos::canonical_tier_mutation_owner_lock_capability_body(
+        topology_member,
+        epoch,
+        challenge,
+        &response.response_proof,
+    )
+    .ok()?;
+    verify_tonic_rpc_response_proof(&body, &response.owner_lock_proof).ok()?;
+    Some(epoch)
 }
 
 fn decode_tier_mutation_peer_state(state: i32) -> Result<PeerTierMutationState> {
@@ -2067,12 +2098,16 @@ impl PeerRestClient {
                         rustfs_protos::canonical_tier_mutation_rpc_body(version, phase, mutation_id, canonical_payload.as_ref())
                             .map_err(|_| Error::other("tier mutation request length cannot be represented"))?;
                     let mutation_id_text = mutation_id.to_string();
+                    let challenge = (phase == TierMutationRpcPhase::Prepare).then(Uuid::new_v4);
                     let response = match phase {
                         TierMutationRpcPhase::Prepare => {
                             let mut request = Request::new(TierMutationPrepareRequest {
                                 version,
                                 mutation_id: mutation_id_text.clone(),
                                 canonical_payload: canonical_payload.clone(),
+                                owner_lock_challenge: challenge
+                                    .map(|id| Bytes::copy_from_slice(id.as_bytes()))
+                                    .unwrap_or_default(),
                             });
                             set_tonic_canonical_body_digest(&mut request, &canonical_body)?;
                             client
@@ -2122,6 +2157,7 @@ impl PeerRestClient {
                     Ok(PeerTierMutationOutcome {
                         state,
                         applied: response.applied,
+                        owner_lock_epoch: verify_tier_mutation_owner_lock_epoch(challenge, &self.topology_member, &response),
                     })
                 }
                 .await,
@@ -5385,6 +5421,8 @@ mod tests {
             error_info: input.error_info.map(str::to_string),
             response_proof: response_proof.into(),
             failure_class: input.failure_class,
+            owner_lock_epoch: Bytes::new(),
+            owner_lock_proof: Bytes::new(),
         }
     }
 
@@ -5455,6 +5493,89 @@ mod tests {
     }
 
     #[test]
+    fn tier_prepare_owner_lock_capability_authenticates_member_epoch_and_prepare_response() {
+        runtime_sources::ensure_test_rpc_secret();
+        let phase = TierMutationRpcPhase::Prepare;
+        let version = rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION;
+        let mutation_id = Uuid::new_v4();
+        let payload = b"tier-mutation-prepare";
+        let fixture = || TierMutationResponseFixture {
+            version,
+            phase,
+            mutation_id,
+            canonical_payload: payload,
+            success: true,
+            state: TierMutationPeerState::Prepared as i32,
+            applied: true,
+            error_info: None,
+            failure_class: TierMutationFailureClass::Unspecified as i32,
+        };
+        let mut response = signed_tier_mutation_response(fixture());
+        let member = "node-a:9000";
+        let challenge = Uuid::new_v4();
+
+        assert_eq!(verify_tier_mutation_owner_lock_epoch(Some(challenge), member, &response), None);
+        validate_tier_mutation_response_proof(version, phase, mutation_id, payload, &response)
+            .expect("old peers must still authenticate Prepare without an owner-lock capability");
+
+        let epoch = Uuid::new_v4();
+        let body =
+            rustfs_protos::canonical_tier_mutation_owner_lock_capability_body(member, epoch, challenge, &response.response_proof)
+                .expect("small capability proof body");
+        response.owner_lock_epoch = Bytes::copy_from_slice(epoch.as_bytes());
+        response.owner_lock_proof = crate::cluster::rpc::sign_tonic_rpc_response_proof(&body)
+            .expect("owner-lock capability should sign")
+            .into();
+        assert_eq!(verify_tier_mutation_owner_lock_epoch(Some(challenge), member, &response), Some(epoch));
+        validate_tier_mutation_response_proof(version, phase, mutation_id, payload, &response)
+            .expect("the extension preserves the legacy response proof");
+        assert_eq!(verify_tier_mutation_owner_lock_epoch(Some(challenge), "node-b:9000", &response), None);
+        assert_eq!(verify_tier_mutation_owner_lock_epoch(None, member, &response), None);
+        assert_eq!(
+            verify_tier_mutation_owner_lock_epoch(Some(Uuid::new_v4()), member, &response),
+            None,
+            "a valid earlier Prepare response cannot prove the current process generation"
+        );
+
+        for tampered in [
+            TierMutationControlResponse {
+                owner_lock_epoch: Bytes::copy_from_slice(Uuid::new_v4().as_bytes()),
+                ..response.clone()
+            },
+            TierMutationControlResponse {
+                owner_lock_epoch: Bytes::copy_from_slice(Uuid::nil().as_bytes()),
+                ..response.clone()
+            },
+            TierMutationControlResponse {
+                owner_lock_proof: Bytes::from_static(b"unsigned"),
+                ..response.clone()
+            },
+            TierMutationControlResponse {
+                owner_lock_proof: Bytes::from(vec![0; rustfs_protos::TIER_MUTATION_RPC_MAX_RESPONSE_PROOF_SIZE + 1]),
+                ..response.clone()
+            },
+            TierMutationControlResponse {
+                response_proof: signed_tier_mutation_response(TierMutationResponseFixture {
+                    mutation_id: Uuid::new_v4(),
+                    ..fixture()
+                })
+                .response_proof,
+                ..response.clone()
+            },
+            TierMutationControlResponse {
+                response_proof: signed_tier_mutation_response(TierMutationResponseFixture {
+                    canonical_payload: b"different-intent",
+                    ..fixture()
+                })
+                .response_proof,
+                ..response
+            },
+        ] {
+            assert_eq!(verify_tier_mutation_owner_lock_epoch(Some(challenge), member, &tampered), None);
+        }
+    }
+
+    #[test]
     fn tier_mutation_response_rejects_oversized_proof_and_error_before_verification() {
         let mutation_id = Uuid::new_v4();
         let payload = b"tier-mutation-prepare";
@@ -5465,6 +5586,8 @@ mod tests {
             error_info: None,
             response_proof: vec![0; rustfs_protos::TIER_MUTATION_RPC_MAX_RESPONSE_PROOF_SIZE + 1].into(),
             failure_class: TierMutationFailureClass::Ambiguous as i32,
+            owner_lock_epoch: Bytes::new(),
+            owner_lock_proof: Bytes::new(),
         };
         let err = validate_tier_mutation_response_proof(
             rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION,

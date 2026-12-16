@@ -843,10 +843,17 @@ async fn tier_config_update_path_acquires_meta_namespace_sidecar_lock_before_sav
         .await
         .expect("empty clear should still acquire and save through the coordinator lock");
 
-    let expected_lock = (RUSTFS_META_BUCKET.to_string(), tier_config_lock_path());
+    let config_lock = (RUSTFS_META_BUCKET.to_string(), tier_config_lock_path());
+    let ownership = (RUSTFS_META_BUCKET.to_string(), "config/tier-mutation-owner".to_string());
     assert_eq!(
         store.lock_events(),
-        vec![expected_lock.clone(), expected_lock.clone(), expected_lock],
+        vec![
+            ownership.clone(),
+            config_lock.clone(),
+            ownership,
+            config_lock.clone(),
+            config_lock
+        ],
         "the update should lock for the validation snapshot, durable Prepare, and config commit"
     );
     assert!(
@@ -12152,6 +12159,7 @@ async fn precommit_revalidation_rejects_changed_or_expired_intent_identity() {
         version.as_deref(),
         candidate_digest,
         Some(&intent),
+        false,
     )
     .await
     .expect("the exact live Prepared identity should revalidate");
@@ -12162,15 +12170,21 @@ async fn precommit_revalidation_rejects_changed_or_expired_intent_identity() {
         Some(&stale_version),
         candidate_digest,
         Some(&intent),
+        false,
     )
     .await
     .expect_err("an ETag mismatch must block config CAS");
     assert!(err.to_string().contains("configuration changed"), "{err}");
 
-    let err =
-        TierConfigMgr::revalidate_prepared_candidate_before_commit(store.clone(), version.as_deref(), [0xEE; 32], Some(&intent))
-            .await
-            .expect_err("a candidate digest mismatch must block config CAS");
+    let err = TierConfigMgr::revalidate_prepared_candidate_before_commit(
+        store.clone(),
+        version.as_deref(),
+        [0xEE; 32],
+        Some(&intent),
+        true,
+    )
+    .await
+    .expect_err("a candidate digest mismatch must block config CAS");
     assert!(err.to_string().contains("candidate digest changed"), "{err}");
 
     let mut mismatched_identity = intent.clone();
@@ -12180,6 +12194,7 @@ async fn precommit_revalidation_rejects_changed_or_expired_intent_identity() {
         version.as_deref(),
         candidate_digest,
         Some(&mismatched_identity),
+        true,
     )
     .await
     .expect_err("a changed Prepared target identity must block config CAS");
@@ -12198,6 +12213,7 @@ async fn precommit_revalidation_rejects_changed_or_expired_intent_identity() {
         version.as_deref(),
         candidate_digest,
         Some(&intent),
+        false,
     )
     .await
     .expect_err("an Aborted durable identity must block config CAS");
@@ -12210,11 +12226,20 @@ async fn precommit_revalidation_rejects_changed_or_expired_intent_identity() {
     save_coordinator_tier_mutation_intent(store.clone(), Some(&expired))
         .await
         .expect("expired Prepared fixture should persist");
-    let err =
-        TierConfigMgr::revalidate_prepared_candidate_before_commit(store, version.as_deref(), candidate_digest, Some(&expired))
-            .await
-            .expect_err("an expired Prepared identity must block config CAS");
+    let err = TierConfigMgr::revalidate_prepared_candidate_before_commit(
+        store.clone(),
+        version.as_deref(),
+        candidate_digest,
+        Some(&expired),
+        false,
+    )
+    .await
+    .expect_err("an expired Prepared identity must block config CAS");
     assert!(err.to_string().contains("expired before config commit"), "{err}");
+
+    TierConfigMgr::revalidate_prepared_candidate_before_commit(store, version.as_deref(), candidate_digest, Some(&expired), true)
+        .await
+        .expect("the same Prepared identity can cross its expiry with verified ownership");
 }
 
 #[tokio::test]
@@ -13239,4 +13264,22 @@ async fn multinode_add_edit_verify_restore_remove_converges_without_tombstone_we
             .is_empty(),
         "0 expired peer intent records must remain after GC"
     );
+}
+
+#[test]
+fn tier_reference_walk_cursor_tracks_new_versions() {
+    let mut cursor = TierReferenceWalkCursor::default();
+    let id = uuid::Uuid::new_v4();
+    let other = uuid::Uuid::new_v4();
+    assert!(cursor.record("a".to_owned(), None, false));
+    assert!(!cursor.record("a".to_owned(), None, false));
+    assert!(cursor.record("a".to_owned(), Some(id), false));
+    assert!(cursor.record("a".to_owned(), Some(other), false));
+    assert!(!cursor.record("a".to_owned(), Some(id), false));
+    assert!(cursor.record("a".to_owned(), Some(id), true));
+    assert!(!cursor.record("a".to_owned(), Some(id), true));
+
+    assert!(cursor.record("b".to_owned(), Some(id), false));
+    assert!(!cursor.record("a".to_owned(), Some(other), true));
+    assert!(!cursor.record("b".to_owned(), Some(id), false));
 }

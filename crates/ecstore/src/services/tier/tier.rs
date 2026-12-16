@@ -44,6 +44,8 @@ use tokio::{
 };
 use tracing::{debug, error, info, warn};
 
+pub use super::tier_proof::TierProofStatus;
+use super::tier_proof::{ProofControl, ProofState, TierProofProgress};
 use crate::error::{Error, Result, StorageError, stable_io_error};
 use crate::services::tier::{
     tier_admin::TierCreds,
@@ -655,13 +657,6 @@ impl TierMutationRecoverySnapshot {
     fn is_quiescent(&self) -> bool {
         self.allowance.mutation_ids.is_empty() && self.intents.iter().all(RecoveredTierMutationIntent::is_peer_only_terminal)
     }
-
-    /// True when neither prefix contains any intent record and no mutation blocks
-    /// are active, so reconciliation/recovery steps are guaranteed no-ops.
-    /// A final intent rescan is still required to detect another coordinator's prepare.
-    fn is_empty_without_recovery_work(&self) -> bool {
-        self.coordinator_intents.is_empty() && self.intents.is_empty() && self.allowance.mutation_ids.is_empty()
-    }
 }
 
 struct PreparedTierDriver {
@@ -1147,11 +1142,12 @@ trait TierReferenceProofStore:
         self: Arc<Self>,
         bucket: &str,
         targets: &[TierMutationIntentTarget],
+        progress: Option<&TierProofProgress>,
     ) -> std::result::Result<Option<ObjectInfo>, AdminError>
     where
         Self: Sized,
     {
-        find_authoritative_bucket_tier_reference_by_walk(self, bucket, targets).await
+        find_authoritative_bucket_tier_reference_by_walk(self, bucket, targets, progress).await
     }
 }
 
@@ -1228,8 +1224,9 @@ impl TierReferenceProofStore for ECStore {
         self: Arc<Self>,
         bucket: &str,
         targets: &[TierMutationIntentTarget],
+        progress: Option<&TierProofProgress>,
     ) -> std::result::Result<Option<ObjectInfo>, AdminError> {
-        find_authoritative_bucket_tier_reference_on_physical_sets(self, bucket, targets).await
+        find_authoritative_bucket_tier_reference_on_physical_sets(self, bucket, targets, progress).await
     }
 }
 
@@ -1423,6 +1420,30 @@ async fn ensure_no_authoritative_tier_object_references<S>(
 where
     S: TierReferenceProofStore,
 {
+    ensure_no_authoritative_tier_object_references_inner(api, affected_targets, force, None).await
+}
+
+async fn ensure_no_authoritative_tier_object_references_with_progress<S>(
+    api: Arc<S>,
+    affected_targets: &[TierMutationIntentTarget],
+    force: bool,
+    progress: &TierProofProgress,
+) -> std::result::Result<(), AdminError>
+where
+    S: TierReferenceProofStore,
+{
+    ensure_no_authoritative_tier_object_references_inner(api, affected_targets, force, Some(progress)).await
+}
+
+async fn ensure_no_authoritative_tier_object_references_inner<S>(
+    api: Arc<S>,
+    affected_targets: &[TierMutationIntentTarget],
+    force: bool,
+    progress: Option<&TierProofProgress>,
+) -> std::result::Result<(), AdminError>
+where
+    S: TierReferenceProofStore,
+{
     let targets = affected_targets
         .iter()
         .filter(|target| target.old_backend_identity.is_some() && target.old_backend_identity != target.new_backend_identity)
@@ -1443,17 +1464,28 @@ where
             .expect("tier reference proof test semaphore should stay open")
             .forget();
     }
-    ensure_no_authoritative_target_references(api, &targets, force).await
+    ensure_no_authoritative_target_references(api, &targets, force, progress).await
 }
 
 async fn ensure_no_authoritative_target_references<S>(
     api: Arc<S>,
     targets: &[TierMutationIntentTarget],
     force: bool,
+    progress: Option<&TierProofProgress>,
 ) -> std::result::Result<(), AdminError>
 where
     S: TierReferenceProofStore,
 {
+    #[cfg(all(feature = "e2e-test-hooks", debug_assertions))]
+    let mut test_barrier = match (progress, targets) {
+        (Some(progress), [target]) if progress.kind() == TierMutationIntentKind::Remove => {
+            super::tier_proof_barrier::TierProofBarrier::consume(&target.tier_name)
+                .await
+                .map_err(tier_reference_proof_admin_error)?
+        }
+        _ => None,
+    };
+
     let buckets = api
         .authoritative_buckets_for_reference_proof()
         .await
@@ -1466,11 +1498,25 @@ where
         if !force {
             ensure_no_authoritative_lifecycle_references(api.as_ref(), &bucket.name, targets).await?;
         }
-        if let Some(object) = api.clone().authoritative_bucket_tier_reference(&bucket.name, targets).await? {
+        if let Some(object) = api
+            .clone()
+            .authoritative_bucket_tier_reference(&bucket.name, targets, progress)
+            .await?
+        {
             return Err(tier_reference_proof_in_use_error(&object.transitioned_object.tier, &object));
         }
+        if let Some(progress) = progress {
+            progress.advance();
+            #[cfg(all(feature = "e2e-test-hooks", debug_assertions))]
+            if let Some(barrier) = test_barrier.as_mut() {
+                barrier
+                    .pause_after_bucket(&bucket.name, progress.mutation_id(), progress.sequence())
+                    .await
+                    .map_err(tier_reference_proof_admin_error)?;
+            }
+        }
     }
-    ensure_no_authoritative_persisted_references(api, targets).await
+    ensure_no_authoritative_persisted_references(api, targets, progress).await
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -1492,140 +1538,155 @@ pub(crate) async fn ensure_no_authoritative_tier_references_for_test(
     .await
 }
 
+fn tier_reference_proof_walk_options() -> TierReferenceProofWalkOptions {
+    TierReferenceProofWalkOptions {
+        include_free_versions: true,
+        // Namespace size determines total proof time. Drive-level progress
+        // stalls remain bounded by the walk implementation.
+        walkdir_timeout: Some(Duration::ZERO),
+        ..Default::default()
+    }
+}
+
 async fn find_authoritative_bucket_tier_reference_by_walk<S>(
     api: Arc<S>,
     bucket: &str,
     targets: &[TierMutationIntentTarget],
+    progress: Option<&TierProofProgress>,
 ) -> std::result::Result<Option<ObjectInfo>, AdminError>
 where
     S: TierReferenceProofStore,
 {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<StorageObjectInfoOrErr<ObjectInfo, Error>>(100);
+    let (tx, rx) = tokio::sync::mpsc::channel(100);
     let cancellation = tokio_util::sync::CancellationToken::new();
-    let walk = api.clone().walk(
-        cancellation.clone(),
-        bucket,
-        "",
-        tx,
-        TierReferenceProofWalkOptions {
-            include_free_versions: true,
-            // Namespace size determines total proof time. Drive-level progress
-            // stalls remain bounded by the walk implementation.
-            walkdir_timeout: Some(Duration::ZERO),
-            ..Default::default()
-        },
-    );
-    let collect = async {
-        while let Some(result) = rx.recv().await {
-            if let Some(err) = result.err {
-                cancellation.cancel();
-                return Err(err);
-            }
-            let Some(object) = result.item else {
-                continue;
-            };
-            match tier_object_blocks_any_target_rebind(&object, targets) {
-                Ok(true) => {
-                    cancellation.cancel();
-                    return Ok(Some(object));
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    cancellation.cancel();
-                    return Err(Error::other(err));
-                }
-            }
-        }
-        Ok(None)
-    };
-    let (walk_result, collect_result) = tokio::join!(walk, collect);
-    match collect_result.map_err(tier_reference_proof_admin_error)? {
-        Some(blocker) => Ok(Some(blocker)),
-        None => {
-            walk_result.map_err(tier_reference_proof_admin_error)?;
-            Ok(None)
-        }
-    }
+    let _cancel_on_drop = cancellation.clone().drop_guard();
+    let walk = api.walk(cancellation.clone(), bucket, "", tx, tier_reference_proof_walk_options());
+    check_tier_reference_walk(walk, rx, &cancellation, targets, progress)
+        .await
+        .map_err(tier_reference_proof_admin_error)
 }
 
 async fn find_authoritative_bucket_tier_reference_on_physical_sets(
     api: Arc<ECStore>,
     bucket: &str,
     targets: &[TierMutationIntentTarget],
+    progress: Option<&TierProofProgress>,
 ) -> std::result::Result<Option<ObjectInfo>, AdminError> {
-    use futures::StreamExt as _;
-
-    let physical_sets = api
-        .pools
-        .iter()
-        .flat_map(|pool| pool.disk_set.iter().cloned())
-        .collect::<Vec<_>>();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<StorageObjectInfoOrErr<ObjectInfo, Error>>(100);
     let cancellation = tokio_util::sync::CancellationToken::new();
-    let walk_cancel = cancellation.clone();
-    let bucket_owned = bucket.to_string();
-    let walk = async move {
-        let results = futures::stream::iter(physical_sets.into_iter().map(|set| {
-            let tx = tx.clone();
-            let cancellation = walk_cancel.clone();
-            let bucket = bucket_owned.clone();
-            async move {
+    // Set walks can spawn a metadata forwarder. Signal those workers even if
+    // the supervisor drops the bucket proof before the walk returns.
+    let _cancel_on_drop = cancellation.clone().drop_guard();
+    // Own the set handles before constructing async walks so they do not
+    // borrow the pool iterator across awaits.
+    let mut physical_sets = Vec::new();
+    for pool in &api.pools {
+        physical_sets.extend(pool.disk_set.iter().cloned());
+    }
+    let walks = physical_sets.into_iter().map(|set| {
+        let cancellation = &cancellation;
+        async move {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            // An ordered cursor belongs to just one physical stream. Other
+            // sets may emit smaller keys or hold another copy of the same key.
+            let (tx, rx) = tokio::sync::mpsc::channel(100 / TIER_REFERENCE_PROOF_PHYSICAL_WALK_CONCURRENCY);
+            let walk = async {
                 let result = set
-                    .walk(
-                        cancellation.clone(),
-                        &bucket,
-                        "",
-                        tx,
-                        TierReferenceProofWalkOptions {
-                            include_free_versions: true,
-                            // Total time scales with namespace size; every
-                            // underlying drive walk still carries its bounded
-                            // progress-stall timeout.
-                            walkdir_timeout: Some(Duration::ZERO),
-                            ..Default::default()
-                        },
-                    )
+                    .walk(cancellation.clone(), bucket, "", tx, tier_reference_proof_walk_options())
                     .await;
                 if result.is_err() {
                     cancellation.cancel();
                 }
                 result
-            }
-        }))
-        .buffer_unordered(TIER_REFERENCE_PROOF_PHYSICAL_WALK_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-        drop(tx);
-        results.into_iter().collect::<Result<Vec<_>>>().map(|_| ())
-    };
-    let collect = async {
-        while let Some(result) = rx.recv().await {
-            if let Some(err) = result.err {
-                cancellation.cancel();
-                return Err(err);
-            }
-            let Some(object) = result.item else {
-                continue;
             };
-            match tier_object_blocks_any_target_rebind(&object, targets) {
-                Ok(true) => {
-                    cancellation.cancel();
-                    return Ok(Some(object));
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    cancellation.cancel();
-                    return Err(Error::other(err));
-                }
+            check_tier_reference_walk(walk, rx, cancellation, targets, progress).await
+        }
+    });
+
+    let walks = futures::stream::iter(walks).buffer_unordered(TIER_REFERENCE_PROOF_PHYSICAL_WALK_CONCURRENCY);
+    futures::pin_mut!(walks);
+    let mut blocker = None;
+    let mut first_error = None;
+    while let Some(result) = walks.next().await {
+        match result {
+            Ok(Some(object)) if blocker.is_none() => blocker = Some(object),
+            Err(err) if first_error.is_none() => first_error = Some(err),
+            _ => {}
+        }
+    }
+
+    match (blocker, first_error) {
+        (None, Some(err)) => Err(tier_reference_proof_admin_error(err)),
+        (blocker, _) => Ok(blocker),
+    }
+}
+
+#[derive(Default)]
+struct TierReferenceWalkCursor {
+    object: Option<String>,
+    versions: HashSet<(Option<uuid::Uuid>, bool)>,
+}
+
+impl TierReferenceWalkCursor {
+    fn record(&mut self, object: String, version_id: Option<uuid::Uuid>, free_version: bool) -> bool {
+        // ObjectInfo decodes directory markers. Compare in storage order.
+        let object = if object.ends_with(SLASH_SEPARATOR) {
+            rustfs_utils::path::encode_dir_object(&object)
+        } else {
+            object
+        };
+        match self.object.as_ref().map(|current| object.cmp(current)) {
+            Some(std::cmp::Ordering::Less) => return false,
+            Some(std::cmp::Ordering::Equal) => {}
+            None | Some(std::cmp::Ordering::Greater) => {
+                self.object = Some(object);
+                self.versions.clear();
             }
         }
-        Ok(None)
+        self.versions.insert((version_id, free_version))
+    }
+}
+
+async fn check_tier_reference_walk(
+    walk: impl std::future::Future<Output = Result<()>>,
+    mut rx: tokio::sync::mpsc::Receiver<StorageObjectInfoOrErr<ObjectInfo, Error>>,
+    cancellation: &tokio_util::sync::CancellationToken,
+    targets: &[TierMutationIntentTarget],
+    progress: Option<&TierProofProgress>,
+) -> Result<Option<ObjectInfo>> {
+    let collect = async move {
+        let evidence = async {
+            let mut cursor = TierReferenceWalkCursor::default();
+            while let Some(result) = rx.recv().await {
+                if let Some(err) = result.err {
+                    return Err(err);
+                }
+                let Some(object) = result.item else {
+                    continue;
+                };
+                if tier_object_blocks_any_target_rebind(&object, targets)? {
+                    return Ok(Some(object));
+                }
+                if let Some(progress) = progress
+                    && cursor.record(object.name, object.version_id, object.transitioned_object.free_version)
+                {
+                    progress.advance();
+                }
+            }
+            Ok(None)
+        }
+        .await;
+        if !matches!(evidence, Ok(None)) {
+            cancellation.cancel();
+        }
+        evidence
     };
-    let (walk_result, collect_result) = tokio::join!(walk, collect);
-    match collect_result.map_err(tier_reference_proof_admin_error)? {
+    let (walk_result, evidence) = tokio::join!(walk, collect);
+    match evidence? {
         Some(blocker) => Ok(Some(blocker)),
         None => {
-            walk_result.map_err(tier_reference_proof_admin_error)?;
+            walk_result?;
             Ok(None)
         }
     }
@@ -1694,6 +1755,7 @@ fn lifecycle_config_target_reference<'a>(
 async fn ensure_no_authoritative_persisted_references<S>(
     api: Arc<S>,
     targets: &[TierMutationIntentTarget],
+    progress: Option<&TierProofProgress>,
 ) -> std::result::Result<(), AdminError>
 where
     S: TierReferenceProofStore,
@@ -1702,6 +1764,7 @@ where
         api.clone(),
         TIER_DELETE_JOURNAL_PREFIX,
         "tier-delete journal",
+        progress,
         |_object, data| {
             let journal = decode_tier_delete_journal_entry(data).map_err(io::Error::other)?;
             Ok((
@@ -1715,6 +1778,7 @@ where
         api,
         TRANSITION_TRANSACTION_RECORD_PREFIX,
         "transition transaction",
+        progress,
         |object, data| {
             let transaction = decode_transition_transaction_record(object, data).map_err(io::Error::other)?;
             Ok((
@@ -1734,20 +1798,22 @@ async fn ensure_no_authoritative_persisted_references_with<S, F>(
     api: Arc<S>,
     prefix: &str,
     reference_kind: &str,
+    progress: Option<&TierProofProgress>,
     blocks_target: F,
 ) -> std::result::Result<(), AdminError>
 where
     S: TierReferenceProofStore,
     F: Fn(&str, &[u8]) -> io::Result<(String, bool)>,
 {
-    let mut marker = None;
+    let mut marker: Option<String> = None;
+    let mut last_object: Option<String> = None;
     loop {
         let page = api
             .clone()
             .list_objects_v2(
                 RUSTFS_META_BUCKET,
                 prefix,
-                marker.take(),
+                marker.clone(),
                 None,
                 TIER_REFERENCE_PROOF_LIST_LIMIT,
                 false,
@@ -1756,7 +1822,7 @@ where
             )
             .await
             .map_err(tier_reference_proof_admin_error)?;
-        for object in &page.objects {
+        for object in page.objects {
             let data = read_config(api.clone(), &object.name)
                 .await
                 .map_err(tier_reference_proof_admin_error)?;
@@ -1764,15 +1830,29 @@ where
             if blocks {
                 return Err(tier_reference_proof_persisted_in_use_error(&tier_name, reference_kind, &object.name));
             }
+            if let Some(progress) = progress
+                && last_object.as_ref().is_none_or(|previous| object.name > *previous)
+            {
+                last_object = Some(object.name);
+                progress.advance();
+            }
         }
         if !page.is_truncated {
             return Ok(());
         }
-        marker = page.next_continuation_token;
-        if marker.is_none() {
-            return Err(tier_reference_proof_admin_error(io::Error::other(
+        let Some(next) = page.next_continuation_token else {
+            return Err(tier_reference_proof_admin_error(
                 "tier persisted reference proof listing is truncated without a next marker",
-            )));
+            ));
+        };
+        if next.is_empty() || marker.as_ref().is_some_and(|previous| next <= *previous) {
+            return Err(tier_reference_proof_admin_error(
+                "tier persisted reference proof listing marker did not advance",
+            ));
+        }
+        marker = Some(next);
+        if let Some(progress) = progress {
+            progress.advance();
         }
     }
 }
@@ -1880,6 +1960,9 @@ fn ensure_complete_tier_mutation_commit_peer_set(peer_count: usize, remote_host_
 trait TierMutationPeer: Send + Sync {
     fn peer_label(&self) -> String;
     async fn prepare_tier_mutation(&self, mutation_id: uuid::Uuid, canonical_payload: Bytes) -> Result<PeerTierMutationState>;
+    async fn tier_mutation_owner_epoch(&self, _id: uuid::Uuid, _payload: Bytes) -> Option<uuid::Uuid> {
+        None
+    }
     async fn commit_tier_mutation(&self, mutation_id: uuid::Uuid, canonical_payload: Bytes) -> Result<PeerTierMutationState>;
     async fn abort_tier_mutation(
         &self,
@@ -1898,6 +1981,15 @@ impl TierMutationPeer for PeerRestClient {
         Ok(PeerRestClient::prepare_tier_mutation(self, mutation_id, canonical_payload)
             .await?
             .state)
+    }
+
+    async fn tier_mutation_owner_epoch(&self, id: uuid::Uuid, payload: Bytes) -> Option<uuid::Uuid> {
+        let outcome = PeerRestClient::prepare_tier_mutation(self, id, payload).await.ok()?;
+        if outcome.state == PeerTierMutationState::Prepared {
+            outcome.owner_lock_epoch
+        } else {
+            None
+        }
     }
 
     async fn commit_tier_mutation(&self, mutation_id: uuid::Uuid, canonical_payload: Bytes) -> Result<PeerTierMutationState> {
@@ -1945,6 +2037,40 @@ async fn remote_tier_mutation_peers_from_topology(endpoints: EndpointServerPools
         .collect::<Vec<_>>();
     ensure_complete_tier_mutation_commit_peer_set(peers.len(), remote_topology_hosts.len())?;
     Ok(peers)
+}
+
+fn tier_mutation_owner_epochs<'a>(
+    peers: &'a [Arc<dyn TierMutationPeer>],
+    intent: &'a TierMutationIntent,
+) -> futures::future::BoxFuture<'a, Option<BTreeMap<String, uuid::Uuid>>> {
+    async move {
+        let payload = Bytes::from(intent.encode().ok()?);
+        let deadline = Instant::now() + TIER_MUTATION_PEER_RPC_TIMEOUT;
+        let mut epochs = BTreeMap::new();
+        for group in peers.chunks(8) {
+            let mut pending = FuturesUnordered::new();
+            for peer in group {
+                let peer = peer.clone();
+                let payload = payload.clone();
+                let mutation_id = intent.mutation_id;
+                pending.push(
+                    async move {
+                        let epoch = peer.tier_mutation_owner_epoch(mutation_id, payload).await?;
+                        Some((peer.peer_label(), epoch))
+                    }
+                    .boxed(),
+                );
+            }
+            while let Some(outcome) = timeout_at(deadline, pending.next()).await.ok()? {
+                let (label, epoch) = outcome?;
+                if epochs.insert(label, epoch).is_some() {
+                    return None;
+                }
+            }
+        }
+        Some(epochs)
+    }
+    .boxed()
 }
 
 async fn prepare_tier_mutation_peers(
@@ -2341,6 +2467,148 @@ where
         true
     };
     coordinator_aborted && runtime_cleared
+}
+
+type TierProofRun = (Option<Arc<TierProofProgress>>, std::result::Result<(), AdminError>);
+
+fn supervise_tier_reference_proof<'a, S: TierReferenceProofStore>(
+    api: Arc<S>,
+    intent: &'a TierMutationIntent,
+    force: bool,
+    owner: &'a TierMutationOwnership,
+) -> futures::future::BoxFuture<'a, TierProofRun> {
+    async move {
+        if let Err(error) = ProofControl::new(intent).save(api.clone(), None).await {
+            return (None, Err(AdminError::msg(&error.to_string())));
+        }
+        let progress = TierProofProgress::start(intent);
+        let watch_control = async {
+            let mut next_snapshot = Instant::now() + Duration::from_secs(5);
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if !owner.is_current() {
+                    return Err(tier_validation_timeout("Lost tier mutation ownership during reference proof"));
+                }
+                match ProofControl::read(api.clone(), intent.mutation_id).await {
+                    Ok(Some((mut record, etag))) if record.matches(intent) && record.state == ProofState::Scanning => {
+                        if owner.namespace.is_multi_voter_distributed() && Instant::now() >= next_snapshot {
+                            next_snapshot = Instant::now() + Duration::from_secs(5);
+                            record.set_snapshot(progress.snapshot());
+                            match record.save(api.clone(), Some(etag)).await {
+                                Ok(()) | Err(Error::PreconditionFailed) => {}
+                                Err(_) => return Err(AdminError::msg("Cannot publish the tier proof status snapshot")),
+                            }
+                        }
+                    }
+                    Ok(Some((record, _))) if record.matches(intent) && record.state.abort_requested() => {
+                        return Err(record.state.exit_error(intent.mutation_id));
+                    }
+                    _ => return Err(AdminError::msg("Cannot verify the tier proof control record")),
+                }
+            }
+        };
+        let mut result = tokio::select! {
+            biased;
+            () = progress.stalled() => Ok(()),
+            result = watch_control => result,
+            result = ensure_no_authoritative_tier_object_references_with_progress(
+                api.clone(),
+                &intent.affected_targets,
+                force,
+                &progress,
+            ) => result,
+        };
+        if progress.seal() {
+            match ProofControl::change(
+                api,
+                intent.mutation_id,
+                |record| (record.matches(intent) && record.state == ProofState::Scanning).then_some(ProofState::TimingOut),
+                Some(progress.snapshot()),
+            )
+            .await
+            {
+                Ok(Some(record)) if record.matches(intent) => result = Err(record.state.exit_error(intent.mutation_id)),
+                _ => result = Err(ProofState::TimingOut.exit_error(intent.mutation_id)),
+            }
+        }
+        (Some(progress), result)
+    }
+    .boxed()
+}
+
+fn abort_tier_reference_proof<'a, S: TierReferenceProofStore>(
+    handle: &'a Arc<RwLock<TierConfigMgr>>,
+    api: Arc<S>,
+    intent: &'a TierMutationIntent,
+    peers: Vec<Arc<dyn TierMutationPeer>>,
+    progress: &'a TierProofProgress,
+    error: AdminError,
+) -> futures::future::BoxFuture<'a, AdminError> {
+    async move {
+        let id = intent.mutation_id;
+        let decided = ProofControl::change(
+            api.clone(),
+            id,
+            |record| (record.matches(intent) && record.state == ProofState::Scanning).then_some(ProofState::Aborting),
+            Some(progress.snapshot()),
+        )
+        .await;
+        let Ok(Some(decided)) = decided else {
+            return ProofState::Aborting.exit_error(id);
+        };
+        if !decided.matches(intent) || !decided.state.abort_requested() {
+            return ProofState::Aborting.exit_error(id);
+        }
+        let cleanup = abort_prepared_tier_mutation(handle, api.clone(), Some(intent), peers);
+        if !matches!(tokio::time::timeout(Duration::from_secs(30), cleanup).await, Ok(true)) {
+            let _ = ProofControl::change(
+                api,
+                id,
+                |record| {
+                    if record.matches(intent) && record.state == decided.state {
+                        decided.state.cleanup_pending()
+                    } else {
+                        None
+                    }
+                },
+                Some(progress.snapshot()),
+            )
+            .await;
+            TierConfigMgr::request_committed_mutation_refresh(handle).await;
+            return decided.state.exit_error(id);
+        }
+        let terminal = decided.state.abort_terminal();
+        match ProofControl::change(
+            api.clone(),
+            id,
+            |record| (record.matches(intent) && record.state == decided.state).then_some(terminal),
+            Some(progress.snapshot()),
+        )
+        .await
+        {
+            Ok(Some(record)) if record.matches(intent) && record.state == terminal => {
+                // The separate terminal control remains queryable. Remove the
+                // settled coordinator record before returning so a retry can enter.
+                let _guard = acquire_tier_mutation_mutex(id).await;
+                let mut aborted = intent.clone();
+                let removed = if aborted.advance(TierMutationIntentState::Aborted, None).is_ok() {
+                    TierConfigMgr::delete_exact_coordinator_terminal_mutation_intent(api, &aborted).await
+                } else {
+                    Ok(false)
+                };
+                if !matches!(removed, Ok(true)) {
+                    TierConfigMgr::request_committed_mutation_refresh(handle).await;
+                    return decided.state.exit_error(id);
+                }
+                match terminal {
+                    ProofState::Cancelled | ProofState::TimedOut => terminal.exit_error(id),
+                    _ => error,
+                }
+            }
+            _ => decided.state.exit_error(id),
+        }
+    }
+    .boxed()
 }
 
 fn committed_tier_mutation_intent(
@@ -3635,6 +3903,45 @@ fn decode_tiering_config_blob(data: &[u8]) -> io::Result<TierConfigMgr> {
     decode_external_tiering_config_blob(data)
 }
 
+#[derive(Debug)]
+struct TierMutationOwnership {
+    namespace: rustfs_lock::NamespaceLockWrapper,
+    guard: rustfs_lock::NamespaceLockGuard,
+}
+
+impl TierMutationOwnership {
+    fn is_current(&self) -> bool {
+        self.namespace.still_holds_write_guard(&self.guard)
+    }
+
+    fn may_recover(&self) -> bool {
+        self.is_current() || matches!(&self.guard, rustfs_lock::NamespaceLockGuard::Fast(guard) if guard.is_disabled())
+    }
+}
+
+struct TierConfigLocks {
+    config: rustfs_lock::NamespaceLockGuard,
+    ownership: TierMutationOwnership,
+}
+
+async fn acquire_tier_mutation_ownership<S>(api: &S) -> Result<TierMutationOwnership>
+where
+    S: NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
+{
+    let namespace = api.new_ns_lock(RUSTFS_META_BUCKET, "config/tier-mutation-owner").await?;
+    let guard = namespace.get_write_lock_quiet(Duration::from_millis(150)).await?;
+    Ok(TierMutationOwnership { namespace, guard })
+}
+
+fn tier_mutation_ownership_busy(error: Error) -> TierConfigUpdateError {
+    match error {
+        Error::Lock(rustfs_lock::LockError::Timeout { .. } | rustfs_lock::LockError::AlreadyLocked { .. }) => {
+            TierConfigUpdateError::Publish(tier_validation_timeout("Remote tier mutation ownership is held by another operation"))
+        }
+        error => TierConfigUpdateError::Load(io::Error::other(error)),
+    }
+}
+
 impl TierConfigMgr {
     pub fn new() -> Arc<RwLock<Self>> {
         Arc::new(RwLock::new(Self {
@@ -4205,16 +4512,34 @@ impl TierConfigMgr {
     {
         async move {
             mutation.normalize_add_tier_name().map_err(TierConfigUpdateError::Mutation)?;
+            // Always acquire mutation ownership before the config and admin locks.
+            let initial_ownership = acquire_tier_mutation_ownership(api.as_ref())
+                .await
+                .map_err(tier_mutation_ownership_busy)?;
             let initial_config_lock = Self::acquire_tier_config_write_lock(api.clone()).await?;
+            if !initial_ownership.may_recover() {
+                return Err(TierConfigUpdateError::Load(io::Error::other(
+                    "Tier mutation ownership lost during preflight",
+                )));
+            }
             Self::reject_pending_mutation_recovery_before_update(handle, api.clone()).await?;
             let (candidate, version) = load_tier_config_for_update(api.clone())
                 .await
                 .map_err(TierConfigUpdateError::Load)?;
             drop(initial_config_lock);
+            drop(initial_ownership);
 
             let prepared = Self::prevalidate_candidate_owned(candidate, version, mutation).await?;
 
+            let ownership = acquire_tier_mutation_ownership(api.as_ref())
+                .await
+                .map_err(tier_mutation_ownership_busy)?;
             let config_lock = Self::acquire_tier_config_write_lock(api.clone()).await?;
+            if !ownership.may_recover() {
+                return Err(TierConfigUpdateError::Load(io::Error::other(
+                    "Tier mutation ownership lost before prepare",
+                )));
+            }
             Self::reject_pending_mutation_recovery_before_update(handle, api.clone()).await?;
             let update = Self::admin_update_lock(handle).await;
             let (candidate, version) = load_tier_config_for_update(api.clone())
@@ -4232,7 +4557,10 @@ impl TierConfigMgr {
                 version,
                 TierCandidateMutation::Prevalidated(Box::new(prepared)),
                 update,
-                Some(config_lock),
+                Some(TierConfigLocks {
+                    config: config_lock,
+                    ownership,
+                }),
             )
             .await
         }
@@ -4268,6 +4596,7 @@ impl TierConfigMgr {
         version: Option<&str>,
         candidate_digest: TierMutationDigest,
         coordinator_intent: Option<&TierMutationIntent>,
+        allow_expired: bool,
     ) -> io::Result<()>
     where
         S: TierReferenceProofStore,
@@ -4293,7 +4622,7 @@ impl TierConfigMgr {
             ));
         }
         let now = i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap_or(i64::MAX);
-        if persisted.expires_at_unix_nanos <= now {
+        if persisted.expires_at_unix_nanos <= now && !allow_expired {
             return Err(io::Error::other("prepared tier mutation intent expired before config commit"));
         }
         Ok(())
@@ -4647,7 +4976,7 @@ impl TierConfigMgr {
         version: Option<String>,
         mutation: TierCandidateMutation,
         update: tokio::sync::OwnedMutexGuard<()>,
-        config_lock: Option<rustfs_lock::NamespaceLockGuard>,
+        locks: Option<TierConfigLocks>,
     ) -> std::result::Result<(), TierConfigUpdateError>
     where
         S: TierReferenceProofStore + 'static,
@@ -4662,7 +4991,10 @@ impl TierConfigMgr {
         tokio::spawn(async move {
             let update_task = async move {
                 match AssertUnwindSafe(async move {
-                    let mut config_lock = config_lock;
+                    let (mut config_lock, ownership) = match locks {
+                        Some(locks) => (Some(locks.config), Some(locks.ownership)),
+                        None => (None, None),
+                    };
                     let coordinated_config_update = config_lock.is_some();
                     let mut update = Some(update);
                     let (mutation_kind, explicit_tier_name, mutation_force, current_for_targets, driver_tier, target_tiers) =
@@ -4838,6 +5170,7 @@ impl TierConfigMgr {
                             .await
                             .map_err(TierConfigUpdateError::Publish)?;
                     }
+                    let mut original_epochs = None;
                     let prepared_peers = if let Some(intent) = coordinator_intent.as_ref() {
                         let peers = match remote_tier_mutation_peers().await {
                             Ok(peers) => peers,
@@ -4860,8 +5193,14 @@ impl TierConfigMgr {
                         if peers.is_empty() {
                             Vec::new()
                         } else {
+                            let peer_count = peers.len();
                             match prepare_tier_mutation_peers(intent.mutation_id, peers, intent).await {
-                                Ok(prepared) => prepared,
+                                Ok(prepared) => {
+                                    if ownership.as_ref().is_some_and(TierMutationOwnership::is_current) && prepared.len() == peer_count {
+                                        original_epochs = tier_mutation_owner_epochs(&prepared, intent).await;
+                                    }
+                                    prepared
+                                },
                                 Err(failure) => {
                                     if !abort_prepared_tier_mutation(
                                         &handle,
@@ -4887,9 +5226,21 @@ impl TierConfigMgr {
                     } else {
                         Vec::new()
                     };
-                    if let Err(proof_error) =
-                        ensure_no_authoritative_tier_object_references(api.clone(), &affected_targets, mutation_force).await
-                    {
+                    let (proof_progress, proof_result) = match (&coordinator_intent, &ownership) {
+                        (Some(intent), Some(owner)) if owner.is_current() && intent.kind != TierMutationIntentKind::Add => {
+                            supervise_tier_reference_proof(api.clone(), intent, mutation_force, owner).await
+                        }
+                        _ => (None, ensure_no_authoritative_tier_object_references(api.clone(), &affected_targets, mutation_force).await),
+                    };
+                    if let Err(proof_error) = proof_result {
+                        if let (Some(intent), Some(progress)) = (&coordinator_intent, &proof_progress) {
+                            if !ownership.as_ref().is_some_and(TierMutationOwnership::is_current) {
+                                Self::request_committed_mutation_refresh(&handle).await;
+                                return Err(TierConfigUpdateError::Publish(ProofState::Aborting.exit_error(intent.mutation_id)));
+                            }
+                            let error = abort_tier_reference_proof(&handle, api.clone(), intent, prepared_peers, progress, proof_error).await;
+                            return Err(TierConfigUpdateError::Publish(error));
+                        }
                         if !abort_prepared_tier_mutation(&handle, api.clone(), coordinator_intent.as_ref(), prepared_peers).await
                         {
                             warn!(
@@ -4902,6 +5253,10 @@ impl TierConfigMgr {
                             );
                         }
                         return Err(TierConfigUpdateError::Publish(proof_error));
+                    }
+                    if ownership.as_ref().is_some_and(|owner| !owner.may_recover()) {
+                        Self::request_committed_mutation_refresh(&handle).await;
+                        return Err(TierConfigUpdateError::Save(io::Error::other("Tier mutation lost ownership after reference proof")));
                     }
                     // No affected-tier lease can start after Prepared, and the
                     // existing set was drained above. It is now safe to revoke
@@ -4994,11 +5349,25 @@ impl TierConfigMgr {
                             }
                         };
                         update = Some(Self::admin_update_lock(&handle).await);
+                        let mut allow_expired = false;
+                        if let Some(intent) = coordinator_intent.as_ref()
+                            && ownership.as_ref().is_some_and(TierMutationOwnership::is_current)
+                            && intent.expires_at_unix_nanos <= i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap_or(i64::MAX)
+                            && let Ok(current_peers) = remote_tier_mutation_peers().await
+                        {
+                            if prepared_peers.is_empty() && current_peers.is_empty() {
+                                allow_expired = true;
+                            } else if let Some(epochs) = &original_epochs
+                                && ownership.as_ref().is_some_and(|owner| owner.namespace.is_multi_voter_distributed()) {
+                                allow_expired = tier_mutation_owner_epochs(&current_peers, intent).await.as_ref() == Some(epochs);
+                            }
+                        }
                         if let Err(revalidation_error) = Self::revalidate_prepared_candidate_before_commit(
                             api.clone(),
                             version.as_deref(),
                             candidate_digest,
                             coordinator_intent.as_ref(),
+                            allow_expired,
                         )
                         .await
                         {
@@ -5029,8 +5398,40 @@ impl TierConfigMgr {
                             "tier mutation lost namespace serialization before config commit",
                         )));
                     }
+                    if let (Some(intent), Some(progress)) = (&coordinator_intent, &proof_progress) {
+                        let decision = if ownership.as_ref().is_some_and(TierMutationOwnership::is_current) {
+                            ProofControl::change(api.clone(), intent.mutation_id, |record| {
+                                (record.matches(intent) && record.state == ProofState::Scanning).then_some(ProofState::Committing)
+                            }, Some(progress.snapshot())).await
+                        } else {
+                            Err(Error::other("Lost tier mutation ownership before commit"))
+                        };
+                        if !matches!(&decision, Ok(Some(record)) if record.matches(intent) && record.state == ProofState::Committing) {
+                            drop(transition);
+                            drop(update.take());
+                            drop(config_lock.take());
+                            if ownership.as_ref().is_some_and(TierMutationOwnership::is_current) {
+                                let error = abort_tier_reference_proof(
+                                    &handle, api.clone(), intent, prepared_peers, progress, ProofState::Aborting.exit_error(intent.mutation_id),
+                                ).await;
+                                return Err(TierConfigUpdateError::Publish(error));
+                            }
+                            Self::request_committed_mutation_refresh(&handle).await;
+                            return Err(TierConfigUpdateError::Publish(ProofState::Aborting.exit_error(intent.mutation_id)));
+                        }
+                    }
+                    let mut config_options = ObjectOptions::default();
+                    for guard in ownership.iter().map(|owner| &owner.guard).chain(config_lock.iter()) {
+                        if let Some(signal) = guard.lock_lost_signal() {
+                            config_options.add_namespace_lock_lost_signal(signal);
+                        }
+                    }
+                    if proof_progress.is_some() && !ownership.as_ref().is_some_and(TierMutationOwnership::is_current) {
+                        Self::request_committed_mutation_refresh(&handle).await;
+                        return Err(TierConfigUpdateError::Save(io::Error::other("Tier mutation lost ownership before writing configuration")));
+                    }
                     let saved = match candidate
-                        .save_tiering_config_if_current_with_info(api.clone(), version.as_deref())
+                        .save_tiering_config_if_current_with_info(api.clone(), version.as_deref(), config_options)
                         .await
                     {
                         Ok(saved) => saved,
@@ -5139,6 +5540,7 @@ impl TierConfigMgr {
                             .await
                             .map_err(TierConfigUpdateError::Publish)?;
                         Self::record_settled_committed_mutation(&handle, intent.mutation_id, intent.expires_at_unix_nanos).await;
+                        Self::finish_recovered_proof(api.clone(), intent).await.map_err(TierConfigUpdateError::Save)?;
                         let _mutation_guard = acquire_tier_mutation_mutex(intent.mutation_id).await;
                         match Self::delete_exact_coordinator_terminal_mutation_intent(api.clone(), intent).await {
                             Ok(true) => {}
@@ -5229,11 +5631,21 @@ impl TierConfigMgr {
             + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
     {
         async move {
-            // Lock order matches update_candidate_with_config_lock: namespace tier-config lock before admin_updates.
+            // Recover mutations under ownership, then the config lock, then admin_updates.
+            let mut ownership = None;
             let mut config_lock: Option<rustfs_lock::NamespaceLockGuard> = None;
             let (snapshot, candidate, current_config_etag, recovery_plan, update) = loop {
                 let mut snapshot = Self::load_and_reconcile_mutation_recovery_snapshot(handle, api.clone(), true).await?;
                 if snapshot.requires_config_lock() && config_lock.is_none() {
+                    ownership = match acquire_tier_mutation_ownership(api.as_ref()).await {
+                        Ok(owner) => Some(owner),
+                        Err(Error::Lock(
+                            rustfs_lock::LockError::Timeout { .. } | rustfs_lock::LockError::AlreadyLocked { .. },
+                        )) => {
+                            return Ok(());
+                        }
+                        Err(error) => return Err(io::Error::other(error)),
+                    };
                     config_lock = Some(
                         Self::acquire_tier_config_write_lock(api.clone())
                             .await
@@ -5245,16 +5657,26 @@ impl TierConfigMgr {
                     continue;
                 }
 
-                if config_lock.is_some() || !snapshot.is_empty_without_recovery_work() {
+                if config_lock.is_some() {
+                    if !ownership.as_ref().is_some_and(TierMutationOwnership::may_recover) {
+                        return Err(io::Error::other("Tier mutation ownership lost during reload"));
+                    }
                     Self::reconcile_terminal_dual_prefix_mutation_intents(api.clone(), &mut snapshot).await?;
                     Self::recover_prepared_coordinator_mutation_intents(api.clone(), &mut snapshot.coordinator_intents).await?;
-                    if config_lock.is_some() {
-                        Self::recover_expired_peer_only_prepares(api.clone(), &snapshot).await?;
-                    }
+                    Self::recover_expired_peer_only_prepares(api.clone(), &snapshot).await?;
                 }
 
                 snapshot = Self::load_and_reconcile_mutation_recovery_snapshot(handle, api.clone(), true).await?;
                 if snapshot.requires_config_lock() && config_lock.is_none() {
+                    ownership = match acquire_tier_mutation_ownership(api.as_ref()).await {
+                        Ok(owner) => Some(owner),
+                        Err(Error::Lock(
+                            rustfs_lock::LockError::Timeout { .. } | rustfs_lock::LockError::AlreadyLocked { .. },
+                        )) => {
+                            return Ok(());
+                        }
+                        Err(error) => return Err(io::Error::other(error)),
+                    };
                     config_lock = Some(
                         Self::acquire_tier_config_write_lock(api.clone())
                             .await
@@ -5753,6 +6175,93 @@ impl TierConfigMgr {
         Ok(())
     }
 
+    /// Gets an active proof, reads an exact mutation ID, or requests cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed administrative error for unknown IDs, decisions that
+    /// cannot be cancelled, or persistent state errors.
+    pub async fn proof_mutation(
+        api: Arc<ECStore>,
+        tier: &str,
+        id: Option<uuid::Uuid>,
+        cancel: bool,
+    ) -> std::result::Result<TierProofStatus, AdminError> {
+        let missing = || AdminError::new("TierMutationNotFound", "No matching tier mutation", StatusCode::NOT_FOUND);
+        let storage_error = || AdminError::msg("Unable to read or update tier mutation state");
+        if let Some(id) = id {
+            let record = if cancel {
+                ProofControl::change(
+                    api,
+                    id,
+                    |record| (record.has_tier(tier) && record.state == ProofState::Scanning).then_some(ProofState::Cancelling),
+                    None,
+                )
+                .await
+                .map_err(|_| storage_error())?
+            } else {
+                ProofControl::read(api, id)
+                    .await
+                    .map_err(|_| storage_error())?
+                    .map(|(record, _)| record)
+            };
+            let record = record.filter(|record| record.has_tier(tier)).ok_or_else(missing)?;
+            if cancel
+                && !matches!(
+                    record.state,
+                    ProofState::Cancelling | ProofState::CancelCleanupPending | ProofState::Cancelled
+                )
+            {
+                return Err(AdminError::new(
+                    "TierMutationNotCancelable",
+                    "Tier mutation has already made its decision",
+                    StatusCode::CONFLICT,
+                ));
+            }
+            return Ok(record.status(tier));
+        }
+        if cancel {
+            return Err(AdminError::new("InvalidArgument", "A mutation ID is required", StatusCode::BAD_REQUEST));
+        }
+        for intent in Self::load_coordinator_mutation_intents(api.clone())
+            .await
+            .map_err(|_| storage_error())?
+        {
+            if intent.state == TierMutationIntentState::Prepared
+                && intent.affected_targets.iter().any(|target| target.tier_name == tier)
+                && let Some((record, _)) = ProofControl::read(api.clone(), intent.mutation_id)
+                    .await
+                    .map_err(|_| storage_error())?
+                && record.matches(&intent)
+                && record.state.active()
+            {
+                return Ok(record.status(tier));
+            }
+        }
+        Err(missing())
+    }
+
+    async fn finish_recovered_proof<S: EcstoreObjectIO>(api: Arc<S>, intent: &TierMutationIntent) -> io::Result<()> {
+        ProofControl::change(
+            api,
+            intent.mutation_id,
+            |record| {
+                if !record.matches(intent) || !record.state.active() {
+                    return None;
+                }
+                match intent.state {
+                    TierMutationIntentState::Committed => Some(ProofState::Committed),
+                    TierMutationIntentState::Aborted => Some(record.state.abort_terminal()),
+                    TierMutationIntentState::Prepared => None,
+                }
+            },
+            None,
+        )
+        .await
+        .map_err(io::Error::other)?;
+        Ok(())
+    }
+
     async fn recover_prepared_coordinator_mutation_intents<S>(api: Arc<S>, intents: &mut [TierMutationIntent]) -> io::Result<()>
     where
         S: EcstoreObjectIO,
@@ -5809,7 +6318,11 @@ impl TierConfigMgr {
             // Prepared mutation was abandoned: its live coordinator may be
             // performing peer fanout or the reference proof without holding
             // the namespace lock. Preserve every unexpired durable fence.
-            if intent.expires_at_unix_nanos > now {
+            let requested = ProofControl::read(api.clone(), intent.mutation_id)
+                .await
+                .map_err(io::Error::other)?
+                .is_some_and(|(record, _)| record.matches(intent) && record.state.abort_requested());
+            if !requested && intent.expires_at_unix_nanos > now {
                 continue;
             }
 
@@ -5976,6 +6489,7 @@ impl TierConfigMgr {
                 .iter()
                 .find(|intent| intent.mutation_id == *mutation_id)
                 .ok_or_else(|| io::Error::other("coordinator cleanup plan references a missing intent"))?;
+            Self::finish_recovered_proof(api.clone(), expected).await?;
             if !Self::delete_exact_coordinator_terminal_mutation_intent(api.clone(), expected).await? {
                 return Err(stable_io_error(
                     "coordinator tier mutation intent changed during conditional cleanup",
@@ -5997,6 +6511,7 @@ impl TierConfigMgr {
                 .iter()
                 .find(|intent| intent.mutation_id == mutation_id)
                 .ok_or_else(|| io::Error::other("aborted coordinator cleanup lost its source intent"))?;
+            Self::finish_recovered_proof(api.clone(), expected).await?;
             if !Self::delete_exact_coordinator_terminal_mutation_intent(api.clone(), expected).await? {
                 return Err(stable_io_error(
                     "aborted coordinator tier mutation intent changed during conditional cleanup",
@@ -6984,7 +7499,8 @@ impl TierConfigMgr {
                 PutObjectReader = PutObjReader,
             >,
     {
-        self.save_tiering_config_if_current_with_info(api, version).await?;
+        self.save_tiering_config_if_current_with_info(api, version, ObjectOptions::default())
+            .await?;
         Ok(())
     }
 
@@ -6992,6 +7508,7 @@ impl TierConfigMgr {
         &self,
         api: Arc<S>,
         version: Option<&str>,
+        mut options: ObjectOptions,
     ) -> std::result::Result<ObjectInfo, std::io::Error>
     where
         S: ObjectIO<
@@ -7017,17 +7534,9 @@ impl TierConfigMgr {
             },
         };
 
-        self.save_config_with_opts_info(
-            api,
-            &config_file,
-            data,
-            &ObjectOptions {
-                max_parity: true,
-                http_preconditions: Some(http_preconditions),
-                ..Default::default()
-            },
-        )
-        .await
+        options.max_parity = true;
+        options.http_preconditions = Some(http_preconditions);
+        self.save_config_with_opts_info(api, &config_file, data, &options).await
     }
 
     pub async fn save_config<S>(&self, api: Arc<S>, file: &str, data: Bytes) -> std::result::Result<(), std::io::Error>
@@ -7135,13 +7644,14 @@ impl TierConfigMgr {
 
         let refresh_interval = TIER_CFG_REFRESH + rand_interval();
         let mut t = delayed_tier_refresh_interval(refresh_interval);
+        let mut proof_gc_marker = None;
         loop {
             select! {
                 _ = t.tick() => {
                     let Some(api) = instance_ctx.live_store().or_else(|| Weak::upgrade(&api)) else {
                         return;
                     };
-                    if let Err(err) = Self::reload_handle_with(&handle, api).await {
+                    if let Err(err) = Self::reload_handle_with(&handle, api.clone()).await {
                         warn!(
                             event = EVENT_TIER_CONFIG_REFRESH,
                             component = LOG_COMPONENT_ECSTORE,
@@ -7151,6 +7661,18 @@ impl TierConfigMgr {
                             error = ?err,
                             "tier configuration refresh"
                         );
+                    }
+                    match super::tier_proof::collect_terminal_proofs(api, proof_gc_marker.clone()).await {
+                        Ok(next) => proof_gc_marker = next,
+                        Err(err) => warn!(
+                            event = EVENT_TIER_CONFIG_REFRESH,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_TIER,
+                            trigger = "proof_status_retention",
+                            result = "failed",
+                            error = ?err,
+                            "tier proof status retention"
+                        ),
                     }
                 }
                 _ = mutation_refresh.notified() => {

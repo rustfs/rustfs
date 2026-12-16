@@ -631,6 +631,26 @@ pub fn canonical_tier_mutation_rpc_response_body(
     Ok(body)
 }
 
+/// Authenticates a peer's owner-lock capability without changing the legacy tier response proof.
+pub fn canonical_tier_mutation_owner_lock_capability_body(
+    topology_member: &str,
+    epoch: Uuid,
+    challenge: Uuid,
+    response_proof: &[u8],
+) -> Result<Vec<u8>, std::num::TryFromIntError> {
+    const DOMAIN: &[u8] = b"rustfs-tier-mutation-owner-lock-v1\0";
+    let member = topology_member.as_bytes();
+    let mut body = Vec::with_capacity(DOMAIN.len() + 8 + member.len() + 16 + 16 + 8 + response_proof.len());
+    body.extend_from_slice(DOMAIN);
+    body.extend_from_slice(&u64::try_from(member.len())?.to_be_bytes());
+    body.extend_from_slice(member);
+    body.extend_from_slice(epoch.as_bytes());
+    body.extend_from_slice(challenge.as_bytes());
+    body.extend_from_slice(&u64::try_from(response_proof.len())?.to_be_bytes());
+    body.extend_from_slice(response_proof);
+    Ok(body)
+}
+
 /// Builds the stable byte representation authenticated for a scanner activity request.
 pub fn canonical_scanner_activity_request_body(
     request: &proto_gen::node_service::ScannerActivityRequest,

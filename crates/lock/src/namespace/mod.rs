@@ -96,6 +96,19 @@ impl NamespaceLockWrapper {
         self.lock.is_multi_voter_distributed()
     }
 
+    /// Checks that a guard acquired through this wrapper still owns the lock.
+    pub fn still_holds_write_guard(&self, guard: &NamespaceLockGuard) -> bool {
+        match (&self.lock, guard) {
+            (NamespaceLock::Local(lock), NamespaceLockGuard::Fast(guard)) => {
+                guard.key() == &self.resource && lock.holds_guard(guard)
+            }
+            (NamespaceLock::Distributed(_), NamespaceLockGuard::Standard(distributed)) => {
+                distributed.lock_id().resource == self.resource && !guard.is_released() && !guard.is_lock_lost()
+            }
+            _ => false,
+        }
+    }
+
     /// Acquire write lock (exclusive lock) with timeout
     /// Returns the guard if acquisition succeeds, or an error if it fails
     pub async fn get_write_lock(&self, timeout: Duration) -> std::result::Result<NamespaceLockGuard, crate::error::LockError> {
