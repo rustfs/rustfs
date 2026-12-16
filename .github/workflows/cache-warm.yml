@@ -257,6 +257,10 @@ jobs:
         if: steps.setup.outputs.cache-hit != 'true'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
+      - name: Add swap for the ecstore test build
+        if: steps.setup.outputs.cache-hit != 'true'
+        run: sh scripts/ci/prepare-uring-swap.sh
+
       - name: Build ci-uring superset
         if: steps.setup.outputs.cache-hit != 'true'
         run: cargo build -p rustfs-ecstore --all-targets
