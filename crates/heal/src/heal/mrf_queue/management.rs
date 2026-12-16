@@ -3,13 +3,18 @@
 
 //! Bounded runtime observations. These values never authorize lifecycle changes or prove retirement.
 
-use super::{GLOBAL_MRF_LIFECYCLE_SENDER, MrfLegacyResponsibility, MrfLifecycleCommand, MrfLifecycleControlError, MrfRuntime};
+use super::{
+    GLOBAL_MRF_LIFECYCLE_SENDER, HealManager, MrfLegacyResponsibility, MrfLifecycleCommand, MrfLifecycleControlError, MrfRuntime,
+};
 use rustfs_heal_contracts::heal_channel::HealRequestSource;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use uuid::Uuid;
+
+mod history;
+pub(super) use history::{HISTORY_MAX_BYTES, HISTORY_PATHS, HistoryRecords, ManagementHistory, StoredAction};
 
 const READ_CAPACITY: usize = 8;
 static READ_BUDGET: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(READ_CAPACITY)));
@@ -67,6 +72,8 @@ pub struct MrfResponsibilityObservation {
     pub observed_at_ms: u64,
     /// Absence means not observed in this runtime, never verified or discharged.
     pub responsibility: Option<MrfLegacyResponsibility>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 /// Returns the last published sample without scanning or queueing work.
@@ -112,6 +119,254 @@ pub async fn responsibility(id: Uuid) -> Result<MrfResponsibilityObservation, Mr
     receiver.await.map_err(|_| MrfLifecycleControlError::Unavailable)?
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MrfManagementActionResult {
+    pub responsibility_id: Uuid,
+    pub state: String,
+    pub data_verified: bool,
+    pub durable_responsibility_retained: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MrfManagementReceipt {
+    pub contract_version: u32,
+    pub responsibility_id: Uuid,
+    pub request_id: Uuid,
+    pub actor: Option<String>,
+    pub expected_revision: Option<String>,
+    #[serde(default)]
+    pub request_digest: Option<String>,
+    pub action: Option<MrfManagementActionResult>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MrfManagementAttempt {
+    pub task_id: Option<String>,
+    pub source: String,
+    pub admission: String,
+    pub observed_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_status: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MrfManagementTerminal {
+    pub state: String,
+    pub completed_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MrfManagementDiagnostics {
+    pub contract_version: u32,
+    pub observed_at_ms: u64,
+    pub process_epoch: Uuid,
+    pub responsibility_id: Uuid,
+    pub attempts: Vec<MrfManagementAttempt>,
+    pub terminal: Option<MrfManagementTerminal>,
+}
+
+#[derive(Debug)]
+pub struct MrfManagementActionRequest {
+    pub responsibility_id: Uuid,
+    pub request_id: Uuid,
+    pub expected_revision: String,
+    pub actor: String,
+    pub action: MrfManagementAction,
+}
+
+#[derive(Debug)]
+pub enum MrfManagementAction {
+    Refresh { expected_bucket_incarnation_id: Option<Uuid> },
+    Recheck { expected_bucket_incarnation_id: Uuid },
+    AcceptUnverifiedRisk(super::MrfLegacyRiskAcceptanceRequest),
+}
+
+impl MrfManagementActionRequest {
+    pub(super) fn record(&self, accepted_at_ms: u64) -> Result<StoredAction, MrfLifecycleControlError> {
+        use sha2::{Digest as _, Sha256};
+        if self.responsibility_id.is_nil()
+            || self.request_id.is_nil()
+            || !valid_revision(&self.expected_revision)
+            || self.actor.trim().is_empty()
+            || self.actor.len() > 256
+        {
+            return Err(MrfLifecycleControlError::InvalidAction("invalid guarded action target".into()));
+        }
+        let (state, incarnation, audit) = match &self.action {
+            MrfManagementAction::Refresh {
+                expected_bucket_incarnation_id,
+            } => ("refreshed", *expected_bucket_incarnation_id, None),
+            MrfManagementAction::Recheck {
+                expected_bucket_incarnation_id,
+            } => ("active", Some(*expected_bucket_incarnation_id), None),
+            MrfManagementAction::AcceptUnverifiedRisk(audit) => {
+                if audit.responsibility_id != self.responsibility_id
+                    || audit.request_id != self.request_id
+                    || audit.actor != self.actor
+                {
+                    return Err(MrfLifecycleControlError::InvalidAction("invalid guarded risk acknowledgment".into()));
+                }
+                (
+                    "operatorAcceptedUnverified",
+                    Some(audit.expected_bucket_incarnation_id),
+                    Some((
+                        audit.reason.as_str(),
+                        audit.reference.as_str(),
+                        audit.acknowledge_unknown_source_incarnation,
+                        audit.acknowledge_incarnation_mismatch,
+                    )),
+                )
+            }
+        };
+        if incarnation.is_some_and(|id| id.is_nil()) {
+            return Err(MrfLifecycleControlError::InvalidAction("invalid bucket identity".into()));
+        }
+        let input = serde_json::to_vec(&(
+            self.responsibility_id,
+            self.request_id,
+            &self.expected_revision,
+            &self.actor,
+            state,
+            incarnation,
+            audit,
+        ))
+        .map_err(|_| MrfLifecycleControlError::InvalidAction("invalid guarded action payload".into()))?;
+        Ok(StoredAction {
+            request_id: self.request_id,
+            expected_revision: self.expected_revision.clone(),
+            actor: self.actor.clone(),
+            request_digest: Sha256::digest(input).into(),
+            accepted_at_ms,
+            action: MrfManagementActionResult {
+                responsibility_id: self.responsibility_id,
+                state: state.into(),
+                data_verified: false,
+                durable_responsibility_retained: true,
+            },
+        })
+    }
+}
+
+pub(super) fn format_digest(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+pub(super) fn valid_revision(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Lists active responsibilities on this owner, ordered by responsibility ID.
+///
+/// # Errors
+/// Returns a typed error for an invalid cursor, a saturated queue or an unavailable owner.
+pub async fn list_active_responsibilities(
+    after: Option<Uuid>,
+    limit: usize,
+) -> Result<super::MrfLegacyResponsibilitySnapshot, MrfLifecycleControlError> {
+    if limit == 0 || limit > super::MRF_LIFECYCLE_LIST_MAX_LIMIT || after.is_some_and(|id| id.is_nil()) {
+        return Err(MrfLifecycleControlError::InvalidAction("invalid responsibility page".into()));
+    }
+    query(|permit, response| MrfLifecycleCommand::ListActive {
+        after,
+        limit,
+        response,
+        _permit: permit,
+    })
+    .await
+}
+
+/// Reads bounded process-local attempts and any retained terminal evidence for the exact ID.
+///
+/// # Errors
+/// Returns a typed error for an invalid ID, a saturated queue or an unavailable owner.
+pub async fn diagnostics(id: Uuid) -> Result<MrfManagementDiagnostics, MrfLifecycleControlError> {
+    validate_id(id)?;
+    let DiagnosticsSnapshot {
+        mut diagnostics,
+        manager,
+        permit: _permit,
+    } = query(|permit, response| MrfLifecycleCommand::Diagnostics { id, response, permit }).await?;
+    // Scheduler locks are acquired by the caller after the MRF owner returns
+    // its snapshot. Keep the read permit until enrichment finishes.
+    for attempt in &mut diagnostics.attempts {
+        if let Some(task) = &attempt.task_id
+            && let Some((source, status)) = manager.mrf_task_observation(task).await
+        {
+            attempt.task_source = Some(source.as_str().into());
+            attempt.task_status = Some(status.into());
+        }
+    }
+    Ok(diagnostics)
+}
+
+pub(super) struct DiagnosticsSnapshot {
+    pub(super) diagnostics: MrfManagementDiagnostics,
+    pub(super) manager: Arc<HealManager>,
+    pub(super) permit: OwnedSemaphorePermit,
+}
+
+/// Reads the receipt associated with one previously submitted guarded request.
+///
+/// # Errors
+/// Returns a typed error for invalid IDs, a saturated queue or an unavailable owner.
+pub async fn action_receipt(id: Uuid, request_id: Uuid) -> Result<MrfManagementReceipt, MrfLifecycleControlError> {
+    validate_id(id)?;
+    validate_id(request_id)?;
+    query(|permit, response| MrfLifecycleCommand::ActionReceipt {
+        id,
+        request_id,
+        response,
+        _permit: permit,
+    })
+    .await
+}
+
+/// Routes a revision-guarded action to the owner. Once admitted, a dropped
+/// waiter may still leave a committed receipt.
+///
+/// # Errors
+/// Returns a typed rejection or an ambiguous persistence/transport outcome.
+pub async fn guarded_action(request: MrfManagementActionRequest) -> Result<(), MrfLifecycleControlError> {
+    query(|permit, response| MrfLifecycleCommand::GuardedAction {
+        request: Box::new(request),
+        response,
+        _permit: permit,
+    })
+    .await
+}
+
+fn validate_id(id: Uuid) -> Result<(), MrfLifecycleControlError> {
+    if id.is_nil() {
+        return Err(MrfLifecycleControlError::InvalidAction("ID must be non-nil".into()));
+    }
+    Ok(())
+}
+
+async fn query<T>(
+    command: impl FnOnce(OwnedSemaphorePermit, oneshot::Sender<Result<T, MrfLifecycleControlError>>) -> MrfLifecycleCommand,
+) -> Result<T, MrfLifecycleControlError> {
+    let permit = read_permit()?;
+    let sender = GLOBAL_MRF_LIFECYCLE_SENDER
+        .get()
+        .ok_or(MrfLifecycleControlError::Unavailable)?;
+    let (response, receiver) = oneshot::channel();
+    sender.try_send(command(permit, response)).map_err(queue_error)?;
+    receiver.await.map_err(|_| MrfLifecycleControlError::Unavailable)?
+}
+
 pub(super) fn read_permit() -> Result<OwnedSemaphorePermit, MrfLifecycleControlError> {
     READ_BUDGET
         .clone()
@@ -138,12 +393,14 @@ pub(super) fn publish_summary(runtime: &MrfRuntime, counts: &super::partial_writ
         + counts.legacy_generation_unknown_count
         + counts.bucket_incarnation_changed_count
         + counts.operator_accepted_count;
+    let history = &runtime.partial_writes.management_history;
+    let checkpoint = history.pending_replay.or(runtime.runtime_checkpoint);
     let summary = MrfLifecycleSummary {
         contract_version: 1,
         sampled_at_ms: now_ms(),
-        checkpoint_readable: runtime.replay_readable,
-        checkpoint_owner: runtime.runtime_checkpoint.map(|(owner, _)| owner),
-        checkpoint_sequence: runtime.runtime_checkpoint.map(|(_, sequence)| sequence),
+        checkpoint_readable: runtime.replay_readable && history.is_readable(),
+        checkpoint_owner: checkpoint.map(|(owner, _)| owner),
+        checkpoint_sequence: checkpoint.map(|(_, sequence)| sequence),
         active_responsibility_count: runtime.partial_writes.depth().saturating_sub(unverified),
         held_count,
         legacy_generation_unknown_count: counts.legacy_generation_unknown_count,
@@ -189,8 +446,10 @@ mod tests {
             .prefix("mrf_management_queries")
             .build()
             .await;
-        let manager =
-            HealManager::new_without_root_recovery_for_test(Arc::new(ECStoreHealStorage::new(env.ecstore.clone())), None);
+        let manager = Arc::new(HealManager::new_without_root_recovery_for_test(
+            Arc::new(ECStoreHealStorage::new(env.ecstore.clone())),
+            None,
+        ));
         let mut runtime = MrfRuntime {
             queue: MrfQueue::new(4, 8192),
             partial_writes: PartialWrites::default(),
@@ -256,6 +515,33 @@ mod tests {
         ));
         drop(permits);
 
+        let mut request = crate::heal::task::HealRequest::object("management".into(), "active".into(), None);
+        request.source = HealRequestSource::Mrf;
+        let task_id = request.id.clone();
+        manager.submit_heal_request(request).await.expect("queue the observed task");
+        runtime.partial_writes.management_history.record_attempt(
+            active,
+            MrfManagementAttempt {
+                task_id: Some(task_id.clone()),
+                source: "mrf".into(),
+                admission: "accepted".into(),
+                observed_at_ms: now_ms(),
+                task_source: None,
+                task_status: None,
+            },
+        );
+        let mut query = Box::pin(diagnostics(active));
+        assert!(futures::poll!(&mut query).is_pending());
+        let command = receiver.recv().await.expect("queued diagnostics");
+        runtime.handle_lifecycle_command(&manager, command).await;
+        assert_eq!(READ_BUDGET.available_permits(), READ_CAPACITY - 1, "the caller still owns the read slot");
+        let observed = query.await.expect("enriched diagnostics");
+        assert_eq!(READ_BUDGET.available_permits(), READ_CAPACITY);
+        assert_eq!(observed.attempts.len(), 1);
+        assert_eq!(observed.attempts[0].task_id.as_deref(), Some(task_id.as_str()));
+        assert_eq!(observed.attempts[0].task_source.as_deref(), Some("mrf"));
+        assert_eq!(observed.attempts[0].task_status.as_deref(), Some("pending"));
+
         let (observed, ()) = tokio::join!(responsibility(active), async {
             let command = receiver.recv().await.expect("queued Get");
             runtime.handle_lifecycle_command(&manager, command).await;
@@ -273,6 +559,46 @@ mod tests {
         let listed = listed.expect("legacy list succeeds");
         assert_eq!(listed.responsibilities.len(), 1);
         assert_ne!(listed.responsibilities[0].responsibility_id, active);
+
+        let active_page = runtime.list_responsibilities(None, 1, false).expect("active page");
+        assert_eq!(active_page.responsibilities.len(), 1);
+        assert_eq!(active_page.responsibilities[0].responsibility_id, active);
+
+        let revision = runtime
+            .partial_writes
+            .management_revision(active, runtime.checkpoint_owner)
+            .expect("active revision");
+        let request_id = Uuid::new_v4();
+        let expected_bucket_incarnation_id = row.source_bucket_incarnation_id.expect("expected source generation");
+        let request = |expected_revision, actor: &str| MrfManagementActionRequest {
+            responsibility_id: active,
+            request_id,
+            expected_revision,
+            actor: actor.into(),
+            action: MrfManagementAction::Recheck {
+                expected_bucket_incarnation_id,
+            },
+        };
+        assert!(matches!(
+            runtime.guarded_action(&manager, request("0".repeat(64), "operator")).await,
+            Err(MrfLifecycleControlError::RevisionChanged)
+        ));
+        assert!(
+            runtime
+                .management_history()
+                .expect("history")
+                .receipt(active, request_id, now_ms())
+                .action
+                .is_none()
+        );
+        assert_eq!(
+            runtime
+                .partial_writes
+                .management_revision(active, runtime.checkpoint_owner)
+                .as_deref(),
+            Some(revision.as_str())
+        );
+
         assert_eq!(runtime.snapshot(), before, "observations must preserve the retained payloads");
         assert_eq!(
             lifecycle_summary().expect("cached summary").sampled_at_ms,
@@ -304,6 +630,23 @@ mod tests {
             assert_eq!(runtime.snapshot(), before);
         }
 
+        let blocked = Uuid::new_v4();
+        runtime.restore_management_history(
+            Err(super::super::snapshot::SnapshotError::Unsupported),
+            Some(super::super::ReplayCleanup::Committed {
+                owner: blocked,
+                sequence: 42,
+            }),
+        );
+        publish_summary(&runtime, &runtime.partial_writes.lifecycle_summary());
+        let blocked_summary = lifecycle_summary().expect("history failure remains observable");
+        assert!(!blocked_summary.checkpoint_readable);
+        assert_eq!(blocked_summary.checkpoint_owner, Some(blocked));
+        assert_eq!(blocked_summary.checkpoint_sequence, Some(42));
+        runtime.restore_management_history(Ok(None), None);
+        publish_summary(&runtime, &runtime.partial_writes.lifecycle_summary());
+        assert!(lifecycle_summary().expect("readable again").checkpoint_readable);
+
         runtime.replay_readable = false;
         publish_summary(&runtime, &runtime.partial_writes.lifecycle_summary());
         assert!(
@@ -329,6 +672,110 @@ mod tests {
             "a stale sample cannot hide shutdown"
         );
         assert_eq!(READ_BUDGET.available_permits(), READ_CAPACITY);
+
+        runtime.replay_readable = true;
+        let mut obstacles = Vec::new();
+        for disk in super::super::journal_disks().await {
+            let path = crate::heal::storage_api::EcstoreDiskAPI::path(disk.as_ref())
+                .join(crate::heal::RUSTFS_META_BUCKET)
+                .join(HISTORY_PATHS[0]);
+            std::fs::create_dir(&path).expect("block history staging");
+            obstacles.push(path);
+        }
+        assert!(!obstacles.is_empty());
+        let predecessor = runtime.runtime_checkpoint;
+        assert!(matches!(
+            runtime.guarded_action(&manager, request(revision.clone(), "operator")).await,
+            Err(MrfLifecycleControlError::Persistence)
+        ));
+        assert!(runtime.replay_readable);
+        assert_eq!(runtime.runtime_checkpoint, predecessor);
+        assert!(
+            runtime
+                .management_history()
+                .expect("readable")
+                .receipt(active, request_id, now_ms())
+                .action
+                .is_none()
+        );
+        for path in obstacles {
+            std::fs::remove_dir(path).expect("unblock history staging");
+        }
+        runtime
+            .guarded_action(&manager, request(revision.clone(), "operator"))
+            .await
+            .expect("guarded recheck");
+        let (owner, sequence) = runtime.runtime_checkpoint.expect("guarded action published a checkpoint");
+        runtime
+            .guarded_action(&manager, request(revision.clone(), "operator"))
+            .await
+            .expect("same frozen request");
+        assert_eq!(
+            runtime.runtime_checkpoint,
+            Some((owner, sequence)),
+            "replay must not publish another checkpoint"
+        );
+        assert!(matches!(
+            runtime.guarded_action(&manager, request(revision, "different-actor")).await,
+            Err(MrfLifecycleControlError::RequestIdConflict)
+        ));
+        let other = runtime
+            .list_unverified_legacy(None, 1)
+            .expect("other target")
+            .responsibilities[0]
+            .responsibility_id;
+        let mut reused = request(
+            runtime
+                .partial_writes
+                .management_revision(other, owner)
+                .expect("current revision"),
+            "operator",
+        );
+        reused.responsibility_id = other;
+        assert!(matches!(
+            runtime.guarded_action(&manager, reused).await,
+            Err(MrfLifecycleControlError::RequestIdConflict)
+        ));
+        assert_eq!(runtime.runtime_checkpoint, Some((owner, sequence)));
+        assert!(
+            runtime
+                .management_history()
+                .expect("readable history")
+                .receipt(other, request_id, now_ms())
+                .action
+                .is_none()
+        );
+
+        let restored = super::super::read_management_history(owner, sequence, runtime.config.journal_max_bytes)
+            .await
+            .expect("load committed receipt");
+        runtime.restore_management_history(
+            Err(super::super::snapshot::SnapshotError::Conflict),
+            Some(super::super::ReplayCleanup::Committed { owner, sequence }),
+        );
+        assert!(runtime.management_history().is_err(), "an unreadable companion cannot report absence");
+        let mut incoming = runtime.partial_writes.intents().next().expect("existing intent").clone();
+        incoming.object = Arc::from("new-during-replay");
+        let committed_snapshot = runtime.snapshot();
+        assert!(matches!(
+            runtime.admit_partial_write(incoming.clone(), None),
+            Err(super::super::MrfDurableAdmissionError::Persistence)
+        ));
+        assert_eq!(runtime.snapshot(), committed_snapshot, "failed admission cannot alter replay ownership");
+        assert!(runtime.finish_management_replay().await, "retry reads the same committed companion");
+        runtime
+            .admit_partial_write(incoming, None)
+            .expect("admission resumes after replay");
+        assert_eq!(
+            runtime.runtime_checkpoint,
+            Some((owner, sequence)),
+            "readback does not advance the checkpoint"
+        );
+        let mut history = ManagementHistory::default();
+        history.restore(Ok(restored));
+        let receipt = history.receipt(active, request_id, now_ms());
+        assert_eq!(receipt.actor.as_deref(), Some("operator"));
+        assert_eq!(receipt.action.expect("committed recheck").state, "active");
     }
 
     #[tokio::test]

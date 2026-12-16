@@ -3645,6 +3645,29 @@ where
     }
 }
 
+async fn wait_for_paused_scanner_movement(
+    ctx: &CancellationToken,
+    guard: &NamespaceLockGuard,
+    movement_changed: &Notify,
+    observed_generation: u64,
+    current_generation: impl FnOnce() -> u64,
+) -> bool {
+    let movement_notification = movement_changed.notified();
+    tokio::pin!(movement_notification);
+    movement_notification.as_mut().enable();
+    // Register before reading the generation so a concurrent broadcast cannot
+    // strand the scanner in the recovery poll after movement has finished.
+    if current_generation() != observed_generation {
+        return true;
+    }
+    tokio::select! {
+        _ = ctx.cancelled() => false,
+        _ = guard.lock_lost_notified() => false,
+        _ = &mut movement_notification => true,
+        _ = tokio::time::sleep(SCANNER_CYCLE_RECOVERY_PAUSED_INTERVAL) => true,
+    }
+}
+
 async fn wait_for_scanner_data_movement_resume<S>(
     ctx: &CancellationToken,
     storeapi: &Arc<S>,
@@ -3663,15 +3686,16 @@ where
             return !ctx.is_cancelled() && !guard.is_lock_lost();
         }
 
-        let movement_changed = storeapi.scanner_data_movement_changed();
-        if storeapi.scanner_data_movement_generation() != observation.movement_generation {
-            continue;
-        }
-        tokio::select! {
-            _ = ctx.cancelled() => return false,
-            _ = guard.lock_lost_notified() => return false,
-            _ = movement_changed.notified() => {},
-            _ = tokio::time::sleep(SCANNER_CYCLE_RECOVERY_PAUSED_INTERVAL) => {},
+        if !wait_for_paused_scanner_movement(
+            ctx,
+            guard,
+            &storeapi.scanner_data_movement_changed(),
+            observation.movement_generation,
+            || storeapi.scanner_data_movement_generation(),
+        )
+        .await
+        {
+            return false;
         }
     }
 }

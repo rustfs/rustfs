@@ -752,7 +752,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 });
             }
             let index = self.inner.descriptor(descriptor)?.index_for_version(&self.inner.index);
-            schema::validate_schema(dataset.schema(), index.dimension)?;
+            schema::validate_schema(dataset.schema(), index.dimension, Some(&index.search))?;
             Ok(DatasetSnapshot {
                 dataset: Arc::new(dataset),
                 owner: self.inner.clone(),
@@ -884,6 +884,9 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
     ) -> BoxFuture<'a, Result<super::SearchConfiguration, DatasetError>> {
         Box::pin(async move {
             let snapshot = self.write_base(access, &request).await?;
+            if snapshot.dataset.schema().field(schema::TEXT_TERMS_COLUMN).is_none() {
+                return Err(DatasetError::TextSearchRequiresNewIndex);
+            }
             let id =
                 uuid::Uuid::parse_str(request.parts.commit_id.as_str()).map_err(|_| LanceManifestError::ReferenceMismatch {
                     reason: "invalid configuration change identity",
@@ -3465,6 +3468,12 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 return Err(TableCatalogStoreError::Unavailable("stage log does not prove the publication".into()).into());
             }
             let reference = if *work.snapshot().job().kind() == VectorMaintenanceKind::TextBuild {
+                if let (Some(previous), Some(next)) = (&self.inner.index.search.build, &published.index.search.build)
+                    && previous.id == next.id
+                    && previous.completed_batches.checked_add(1) == Some(next.completed_batches)
+                {
+                    control.record_text_progress(next.id, next.completed_batches);
+                }
                 // Bucket retirement verifies this attempt's canonical commit log path.
                 reference
             } else {
@@ -3486,11 +3495,22 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
 }
 
 fn maintenance_execution_error(error: impl Into<DatasetError>) -> crate::table_catalog::VectorMaintenanceExecutionError {
+    use crate::table_catalog::{VectorMaintenanceBudgetError::Stopped, VectorMaintenanceFailureCode};
+
     let error = error.into();
+    // Lance can return an admission stop through the managed object store.
+    // Inspect the typed cause rather than interpreting engine error messages.
+    let root: &(dyn std::error::Error + 'static) = &error;
+    let stopped = std::iter::successors(Some(root), |cause| cause.source()).any(|cause| {
+        matches!(cause.downcast_ref::<DatasetError>(), Some(DatasetError::Budget(Stopped)))
+            || matches!(cause.downcast_ref::<LanceManifestError>(), Some(LanceManifestError::Budget(Stopped)))
+    });
     let category = if error.is_definite_conflict() {
-        crate::table_catalog::VectorMaintenanceFailureCode::Conflict
+        VectorMaintenanceFailureCode::Conflict
+    } else if stopped {
+        return Stopped.into();
     } else {
-        crate::table_catalog::VectorMaintenanceFailureCode::UnknownOutcome
+        VectorMaintenanceFailureCode::UnknownOutcome
     };
     crate::table_catalog::VectorMaintenanceExecutionError::Executor {
         category,
@@ -3921,6 +3941,39 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
 #[cfg(test)]
 mod cache_and_compaction_tests {
     use super::*;
+
+    #[test]
+    fn maintenance_preserves_typed_admission_stops_through_lance() {
+        use crate::table_catalog::{VectorMaintenanceBudgetError as Budget, VectorMaintenanceFailureCode as Failure};
+
+        let store_error = object_store_lance::Error::Generic {
+            store: "test",
+            source: Box::new(LanceManifestError::Budget(Budget::Stopped)),
+        };
+        for error in [
+            DatasetError::Budget(Budget::Stopped),
+            DatasetError::Manifest(LanceManifestError::Budget(Budget::Stopped)),
+            DatasetError::Engine(lance_core::Error::from(store_error)),
+        ] {
+            assert!(matches!(
+                maintenance_execution_error(error),
+                crate::table_catalog::VectorMaintenanceExecutionError::Budget(Budget::Stopped)
+            ));
+        }
+
+        let unrelated = object_store_lance::Error::Generic {
+            store: "test",
+            source: Box::new(std::io::Error::other(Budget::Stopped.to_string())),
+        };
+        assert_eq!(
+            maintenance_execution_error(lance_core::Error::from(unrelated)).category(),
+            Failure::UnknownOutcome
+        );
+        assert_eq!(
+            maintenance_execution_error(LanceManifestError::ExpectedHeadConflict).category(),
+            Failure::Conflict
+        );
+    }
 
     #[test]
     fn validated_snapshot_cache_enforces_byte_budget_across_owners() {

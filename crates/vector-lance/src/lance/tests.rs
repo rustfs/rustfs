@@ -46,7 +46,7 @@ async fn fixture() -> (Manifest, Bytes) {
 
 async fn validate(bytes: Bytes) -> Result<ValidatedLanceManifest, LanceManifestError> {
     let identity = ManifestContentIdentity::from_bytes(&bytes);
-    ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), 1, &HashMap::new(), 1024 * 1024).await
+    ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), None, 1, &HashMap::new(), 1024 * 1024).await
 }
 
 #[tokio::test]
@@ -201,7 +201,8 @@ async fn same_size_candidate_replacement_rejected() {
     assert_eq!(original.len(), replacement.len());
     assert_ne!(original, replacement);
     let result =
-        ValidatedLanceManifest::read_and_validate(replacement, &identity, dimension(), 2, &HashMap::new(), 1024 * 1024).await;
+        ValidatedLanceManifest::read_and_validate(replacement, &identity, dimension(), None, 2, &HashMap::new(), 1024 * 1024)
+            .await;
     assert!(matches!(result, Err(LanceManifestError::DigestMismatch)));
 }
 
@@ -213,13 +214,14 @@ async fn exact_length_and_read_budget_enforced() {
         bytes.slice(..bytes.len() - 1),
         &identity,
         dimension(),
+        None,
         1,
         &HashMap::new(),
         1024 * 1024,
     )
     .await;
     assert!(matches!(result, Err(LanceManifestError::LengthMismatch { .. })));
-    let result = ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), 1, &HashMap::new(), 1).await;
+    let result = ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), None, 1, &HashMap::new(), 1).await;
     assert!(matches!(result, Err(LanceManifestError::ReadLimitExceeded { .. })));
 }
 
@@ -851,6 +853,10 @@ impl CatalogFixture {
 }
 
 async fn catalog_fixture() -> CatalogFixture {
+    catalog_fixture_with_layout(false).await
+}
+
+async fn catalog_fixture_with_layout(legacy: bool) -> CatalogFixture {
     use crate::table_catalog::*;
     let backend = test_support::TestCatalogObjectBackend::default();
     let access = managed_access();
@@ -940,7 +946,16 @@ async fn catalog_fixture() -> CatalogFixture {
         },
         index: index_spec(),
     };
-    let prepared = adapter.prepare_empty_index(&access, request).await.unwrap();
+    let prepared = if legacy {
+        let mut manifest = empty_manifest(dimension(), 1, manifest_metadata(&resource, &request.index).unwrap()).unwrap();
+        assert_eq!(manifest.schema.fields.pop().unwrap().name, schema::TEXT_TERMS_COLUMN);
+        adapter
+            .prepare_candidate_manifest_for_test(&request, &mut manifest, None, None)
+            .await
+            .unwrap()
+    } else {
+        adapter.prepare_empty_index(&access, request).await.unwrap()
+    };
     entry.metadata_location = prepared.candidate_metadata().object_key().as_str().into();
     entry.vector_head_binding =
         Some(VectorHeadBindingV1::try_new(&resource, prepared.candidate_metadata(), prepared.format_descriptor()).unwrap());
@@ -1584,6 +1599,61 @@ fn all_vector_fields() -> super::dataset::VectorProjection {
         data: true,
         metadata: true,
     }
+}
+
+#[tokio::test]
+async fn four_column_index_preserves_layout_across_mutations_and_reopen() {
+    let fixture = catalog_fixture_with_layout(true).await;
+    let access = managed_access();
+    let original = fixture.adapter.open_current(&access, &resource_identity()).await.unwrap();
+    assert_eq!(original.dataset.schema().fields.len(), 4);
+    let records = [
+        dataset_record("keep", [1.0, 0.0, 0.0], None),
+        dataset_record("drop", [0.0, 1.0, 0.0], None),
+    ];
+    fixture
+        .adapter
+        .put_vectors(&access, fixture.request(101).await, &records)
+        .await
+        .unwrap();
+    let metadata = serde_json::json!({"genre":"comedy","private":"payload"});
+    let replacement = dataset_record("keep", [0.0, 0.0, 1.0], Some(metadata.clone()));
+    fixture
+        .adapter
+        .put_vectors(&access, fixture.request(102).await, &[replacement])
+        .await
+        .unwrap();
+    fixture
+        .adapter
+        .delete_vectors(&access, fixture.request(103).await, &["drop".into()])
+        .await
+        .unwrap();
+    let current = fixture.adapter.open_current(&access, &resource_identity()).await.unwrap();
+    assert_eq!(current.info().manifest_version, 4);
+    assert_eq!(current.dataset.schema(), original.dataset.schema());
+    let rows = current
+        .get(&["keep".into(), "drop".into()], all_vector_fields())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, "keep");
+    assert_eq!(rows[0].data, Some(vec![0.0, 0.0, 1.0]));
+    assert_eq!(rows[0].metadata.as_ref(), metadata.as_object());
+
+    let mut request = fixture.request(104).await;
+    request.parts.operation = "update-metadata-configuration".into();
+    let fields = [("genre".to_string(), None)].into();
+    let change = fixture.adapter.update_metadata_configuration(&access, request, fields).await;
+    assert!(matches!(change, Err(super::dataset::DatasetError::TextSearchRequiresNewIndex)));
+    assert_eq!(
+        fixture
+            .adapter
+            .load_current(&access, &resource_identity())
+            .await
+            .unwrap()
+            .manifest_version,
+        4
+    );
 }
 
 #[tokio::test]

@@ -1979,7 +1979,9 @@ fn test_push_displacing_lower_priority_actually_enqueues_new_request() {
     let mut queue = PriorityHealQueue::new();
 
     let low = bucket_request("victim-bucket", HealPriority::Low, HealRequestSource::Scanner);
+    let low_id = low.id.clone();
     assert_eq!(queue.push(low), QueuePushOutcome::Accepted);
+    assert_eq!(queue.task_source(&low_id), Some(HealRequestSource::Scanner));
     assert_eq!(queue.len(), 1);
 
     let high = bucket_request("admin-bucket", HealPriority::High, HealRequestSource::Admin);
@@ -1994,9 +1996,12 @@ fn test_push_displacing_lower_priority_actually_enqueues_new_request() {
     // The displacing high-priority request must actually be enqueued (pre-fix under
     // --release, len() is 0 because self.push(request) was elided with debug_assert_eq!).
     assert_eq!(queue.len(), 1, "displacing request must remain enqueued");
+    assert_eq!(queue.task_source(&low_id), None);
+    assert_eq!(queue.task_source(&high_id), Some(HealRequestSource::Admin));
     let admitted = queue.pop_next().expect("displacing high-priority request must be enqueued");
     assert_eq!(admitted.priority, HealPriority::High);
     assert_eq!(admitted.id, high_id);
+    assert_eq!(queue.task_source(&high_id), None);
     assert_eq!(queue.len(), 0);
 }
 
@@ -5905,6 +5910,55 @@ async fn test_get_task_report_queries_queued_task_by_token_without_path() {
     assert_eq!(report.status, HealTaskStatus::Pending);
     assert_eq!(report.options, Some(options));
     assert!(report.result_items.is_empty());
+}
+
+#[tokio::test]
+async fn mrf_task_observation_is_indexed_and_does_not_prune_terminals() {
+    let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+    let queued = bucket_request("mrf-observation", HealPriority::High, HealRequestSource::Mrf);
+    let task_id = queued.id.clone();
+    let mut duplicate = queued.clone();
+    duplicate.force_start = true;
+    duplicate.source = HealRequestSource::Scanner;
+    {
+        let mut queue = manager.heal_queue.lock().await;
+        for i in 0..4096 {
+            let background = bucket_request(&format!("other-{i}"), HealPriority::Low, HealRequestSource::Scanner);
+            assert_eq!(queue.push(background), QueuePushOutcome::Accepted);
+        }
+        assert_eq!(queue.push(queued.clone()), QueuePushOutcome::Accepted);
+        assert_eq!(queue.push(duplicate), QueuePushOutcome::Accepted);
+    }
+    let now = manager.runtime.now_system();
+    let past = now - KEEP_HEAL_TASK_STATUS_DURATION - Duration::from_secs(1);
+    let expired = bucket_request("expired-observation", HealPriority::Low, HealRequestSource::Mrf);
+    let expired_terminal = record_displaced_terminal_at(&manager.displaced_terminals, &expired, past);
+    manager
+        .completed_heals
+        .lock()
+        .await
+        .insert(expired.id.clone(), expired_terminal);
+    assert_eq!(manager.mrf_task_observation(&task_id).await, Some((HealRequestSource::Mrf, "pending")));
+    assert_eq!(manager.mrf_task_observation(&expired.id).await, None);
+    assert!(manager.completed_heals.lock().await.contains_key(&expired.id));
+    assert!(lock_displaced_terminals(&manager.displaced_terminals).contains_key(&expired.id));
+
+    {
+        let mut queue = manager.heal_queue.lock().await;
+        let removed = queue.remove_matching(|request| request.id == task_id && request.source == HealRequestSource::Mrf);
+        assert_eq!(removed.len(), 1);
+    }
+    assert_eq!(
+        manager.mrf_task_observation(&task_id).await,
+        Some((HealRequestSource::Scanner, "pending"))
+    );
+    {
+        let mut queue = manager.heal_queue.lock().await;
+        assert!(queue.remove_request_id(&task_id).is_some());
+    }
+    assert_eq!(manager.mrf_task_observation(&task_id).await, None);
+    record_displaced_terminal_at(&manager.displaced_terminals, &queued, now);
+    assert_eq!(manager.mrf_task_observation(&task_id).await, Some((HealRequestSource::Mrf, "failed")));
 }
 
 #[tokio::test]

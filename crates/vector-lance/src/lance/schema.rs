@@ -220,8 +220,18 @@ pub(super) fn vector_schema(dimension: NonZeroU32) -> Result<Schema, LanceManife
     Schema::try_from(&arrow_schema).map_err(|source| LanceManifestError::engine("create schema", source))
 }
 
-pub(super) fn validate_schema(schema: &Schema, dimension: NonZeroU32) -> Result<(), LanceManifestError> {
-    let expected = vector_schema(dimension)?;
+pub(super) fn validate_schema(
+    schema: &Schema,
+    dimension: NonZeroU32,
+    bound_search: Option<&SearchConfiguration>,
+) -> Result<(), LanceManifestError> {
+    let mut expected = vector_schema(dimension)?;
+    // Before text search, the same v1 binding described exactly the first four columns.
+    if bound_search.is_some_and(|search| search.fields.is_empty() && search.build.is_none())
+        && schema.field(TEXT_TERMS_COLUMN).is_none()
+    {
+        expected.fields.pop();
+    }
     // Primitive fixed-size list item nullability is not preserved by Lance's logical type encoding.
     if schema != &expected {
         return Err(LanceManifestError::SchemaMismatch {
@@ -286,8 +296,24 @@ mod tests {
         assert!(arrow.field(4).metadata().is_empty());
 
         let lance_schema = vector_schema(dim).unwrap();
-        validate_schema(&lance_schema, dim).unwrap();
-        assert!(validate_schema(&lance_schema, NonZeroU32::new(768).unwrap()).is_err());
+        validate_schema(&lance_schema, dim, None).unwrap();
+        assert!(validate_schema(&lance_schema, NonZeroU32::new(768).unwrap(), None).is_err());
         assert!(vector_schema(NonZeroU32::new(4097).unwrap()).is_err());
+    }
+
+    #[test]
+    fn four_column_layout_requires_an_exact_binding_without_text_search() {
+        let dim = NonZeroU32::new(3).unwrap();
+        let mut legacy = vector_schema(dim).unwrap();
+        assert_eq!(legacy.fields.pop().unwrap().name, TEXT_TERMS_COLUMN);
+        let mut search = SearchConfiguration::default();
+        validate_schema(&legacy, dim, Some(&search)).unwrap();
+        assert!(validate_schema(&legacy, dim, None).is_err());
+        assert!(validate_schema(&legacy, NonZeroU32::new(4).unwrap(), Some(&search)).is_err());
+        search.fields.insert("body".into(), None);
+        assert!(validate_schema(&legacy, dim, Some(&search)).is_err());
+        search.fields.clear();
+        legacy.fields.swap(2, 3);
+        assert!(validate_schema(&legacy, dim, Some(&search)).is_err());
     }
 }

@@ -169,6 +169,10 @@ impl VectorRequestAccess for IndexRequest<'_> {
         self.index
     }
 
+    fn schedule_text_build(&self, entry: &crate::table_catalog::VectorCatalogEntry, checkpoint: (Uuid, u64)) {
+        self.owner.server.text_build_requests.submit(entry, checkpoint);
+    }
+
     fn pagination_principal(&self) -> Result<[u8; 32], VectorServiceError> {
         Ok(self.authorization.verified.pagination_principal()?)
     }

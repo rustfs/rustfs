@@ -3306,7 +3306,7 @@ impl Node for NodeService {
         verify_tonic_canonical_body_digest(&request, &canonical)
             .map_err(|_| Status::permission_denied("MRF body authentication failed"))?;
         let request = request.into_inner();
-        if request.protocol_version != rustfs_protos::MRF_LIFECYCLE_PROTOCOL_VERSION {
+        if !matches!(request.protocol_version, mrf::LEGACY_PROTOCOL_VERSION | mrf::MANAGEMENT_PROTOCOL_VERSION) {
             return Err(Status::unimplemented("unsupported MRF protocol version"));
         }
         let store = self
@@ -3326,13 +3326,16 @@ impl Node for NodeService {
         }
         let operation: mrf::MrfOperation =
             serde_json::from_slice(&request.command).map_err(|_| Status::invalid_argument("invalid MRF command"))?;
+        if operation.protocol_version() != request.protocol_version {
+            return Err(Status::invalid_argument("MRF command does not match the protocol version"));
+        }
         let result = mrf::execute(operation).await;
         let bytes = serde_json::to_vec(&result).map_err(|_| Status::internal("MRF result encoding failed"))?;
         if bytes.len() > rustfs_protos::MRF_LIFECYCLE_MAX_MESSAGE_BYTES / 2 {
             return Err(Status::resource_exhausted("MRF response exceeds budget"));
         }
         let mut response = MrfLifecycleResponse {
-            protocol_version: rustfs_protos::MRF_LIFECYCLE_PROTOCOL_VERSION,
+            protocol_version: request.protocol_version,
             result: bytes.into(),
             response_proof: Bytes::new(),
         };
@@ -5184,7 +5187,7 @@ mod tests {
             let service = make_server_for_context(None);
             let baseline = request_body();
             let mut unsupported = baseline.clone();
-            unsupported.protocol_version += 1;
+            unsupported.protocol_version = mrf::MANAGEMENT_PROTOCOL_VERSION + 1;
             assert_eq!(
                 service
                     .mrf_lifecycle(signed_request(unsupported))
@@ -5276,6 +5279,40 @@ mod tests {
                     tonic::Code::InvalidArgument
                 );
             }
+            let active_command = Bytes::from_static(br#"{"operation":"listActive","limit":1}"#);
+            for (protocol_version, command) in [
+                (mrf::LEGACY_PROTOCOL_VERSION, active_command.clone()),
+                (mrf::MANAGEMENT_PROTOCOL_VERSION, body.command.clone()),
+            ] {
+                let mismatched = MrfLifecycleRequest {
+                    protocol_version,
+                    command,
+                    ..body.clone()
+                };
+                assert_eq!(
+                    service
+                        .mrf_lifecycle(signed_request(mismatched))
+                        .await
+                        .expect_err("a command must use its assigned protocol version")
+                        .code(),
+                    tonic::Code::InvalidArgument
+                );
+            }
+            let active = MrfLifecycleRequest {
+                protocol_version: mrf::MANAGEMENT_PROTOCOL_VERSION,
+                command: active_command,
+                ..body.clone()
+            };
+            let active_response = service
+                .mrf_lifecycle(signed_request(active.clone()))
+                .await
+                .expect("valid enhanced request must reach the MRF controller")
+                .into_inner();
+            assert_eq!(active_response.protocol_version, mrf::MANAGEMENT_PROTOCOL_VERSION);
+            let active_proof_body =
+                canonical_mrf_lifecycle_response_body(&active, &active_response).expect("enhanced MRF response body");
+            crate::storage::storage_api::verify_tonic_rpc_response_proof(&active_proof_body, &active_response.response_proof)
+                .expect("response proof must authenticate the enhanced observation");
             let response = service
                 .mrf_lifecycle(signed_request(body.clone()))
                 .await
