@@ -77,6 +77,9 @@ pub const AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER: &str = "x-amz-object-lock-legal-hold
 pub const AMZ_OBJECT_LOCK_BYPASS_GOVERNANCE: &str = "X-Amz-Bypass-Governance-Retention";
 pub const AMZ_BUCKET_REPLICATION_STATUS: &str = "X-Amz-Replication-Status";
 
+/// The requested version ID a native target will retain on an authorized replica write.
+pub const REPLICA_VERSION_ADOPTION_HEADER: &str = "x-rustfs-replica-version-adoption";
+
 // Snowball auto-extract compatibility headers.
 //
 // Supported external request headers:

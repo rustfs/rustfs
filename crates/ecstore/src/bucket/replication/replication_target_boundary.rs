@@ -269,11 +269,12 @@ fn name_source_kms_key_for_site_peer(options: &mut PutObjectOptions, object_info
 pub(crate) fn replication_put_object_options_for_target(
     target: &TargetClient,
     object_info: &ObjectInfo,
+    exact_native_version_supported: bool,
 ) -> Result<(PutObjectOptions, bool)> {
     let (mut options, is_multipart) = replication_put_object_options(&target.storage_class, object_info)?;
     if target.is_site_replication_peer() {
         name_source_kms_key_for_site_peer(&mut options, object_info);
-    } else {
+    } else if !exact_native_version_supported {
         target.mark_replica_source_version(&mut options, &object_info.user_defined);
     }
     Ok((options, is_multipart))

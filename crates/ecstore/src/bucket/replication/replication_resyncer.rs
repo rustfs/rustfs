@@ -667,6 +667,21 @@ fn located_replica_matches(identity: Option<&ReplicaIdentity<'_>>, located: &Loc
     }
 }
 
+/// A target can advertise native version adoption on a local miss for this exact version.
+fn head_confirms_native_version(target: &TargetClient, version: Option<Uuid>, err: &HeadObjectSdkError) -> bool {
+    target.version_identity_capability() != VersionIdentityCapability::MintsOwn
+        && version.is_some_and(|version| {
+            !version.is_nil()
+                && err.raw_response().is_some_and(|response| {
+                    response.status().as_u16() == 404
+                        && response
+                            .headers()
+                            .get(rustfs_utils::http::REPLICA_VERSION_ADOPTION_HEADER)
+                            .is_some_and(|value| Uuid::parse_str(value).is_ok_and(|id| id == version))
+                })
+        })
+}
+
 pub(super) fn head_object_not_found(err: &HeadObjectSdkError) -> bool {
     err.as_service_error().is_some_and(|se| se.is_not_found()) || has_raw_status(err, 404)
 }
@@ -5949,9 +5964,12 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             }
 
             let mut replication_action = replication_action;
-            match head_object_for_worker(tgt_client.as_ref(), &tgt_client.bucket, &object, self.version_id.map(|v| v.to_string()))
-                .await
-            {
+            let head =
+                head_object_for_worker(&tgt_client, &tgt_client.bucket, &object, self.version_id.map(|v| v.to_string())).await;
+            let native_version = head
+                .as_ref()
+                .is_err_and(|error| head_confirms_native_version(&tgt_client, self.version_id, error));
+            match head {
                 Ok(oi) => {
                     replication_action = replication_action_for_target_head(&object_info, &oi, self.op_type);
                     if replication_action == ReplicationAction::None {
@@ -6086,37 +6104,38 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             rinfo.size = size;
             rinfo.replication_action = replication_action;
 
-            let (put_opts, is_multipart) = match replication_put_object_options_for_target(&tgt_client, &object_info) {
-                Ok((put_opts, is_mp)) => (put_opts, is_mp),
-                Err(e) => {
-                    // Unsupported source metadata (e.g. managed SSE) is a fail-closed
-                    // condition: report FAILED so the composite status and the
-                    // OperationFailedReplication event reflect that nothing reached
-                    // the target, instead of leaking the optimistic Completed above.
-                    rinfo.replication_status = ReplicationStatusType::Failed;
-                    rinfo.error = Some(e.to_string());
-                    warn!(
-                        event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                        bucket = %bucket,
-                        object = %object,
-                        arn = %tgt_client.arn,
-                        operation = "build_put_options",
-                        error = %e,
-                        "Replication target operation failed"
-                    );
-                    send_local_event(EventArgs {
-                        bucket_incarnation_id: self.notification_bucket_incarnation,
-                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                        bucket_name: bucket.clone(),
-                        object: object_info,
-                        user_agent: "Internal: [Replication]".to_string(),
-                        ..Default::default()
-                    });
-                    return rinfo;
-                }
-            };
+            let (put_opts, is_multipart) =
+                match replication_put_object_options_for_target(&tgt_client, &object_info, native_version) {
+                    Ok((put_opts, is_mp)) => (put_opts, is_mp),
+                    Err(e) => {
+                        // Unsupported source metadata (e.g. managed SSE) is a fail-closed
+                        // condition: report FAILED so the composite status and the
+                        // OperationFailedReplication event reflect that nothing reached
+                        // the target, instead of leaking the optimistic Completed above.
+                        rinfo.replication_status = ReplicationStatusType::Failed;
+                        rinfo.error = Some(e.to_string());
+                        warn!(
+                            event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket = %bucket,
+                            object = %object,
+                            arn = %tgt_client.arn,
+                            operation = "build_put_options",
+                            error = %e,
+                            "Replication target operation failed"
+                        );
+                        send_local_event(EventArgs {
+                            bucket_incarnation_id: self.notification_bucket_incarnation,
+                            event_name: EventName::ObjectReplicationNotTracked.to_string(),
+                            bucket_name: bucket.clone(),
+                            object: object_info,
+                            user_agent: "Internal: [Replication]".to_string(),
+                            ..Default::default()
+                        });
+                        return rinfo;
+                    }
+                };
 
             if let Some(reason) = replication_single_put_size_error(is_multipart, transfer_size, object_info.etag.as_deref()) {
                 drop(stream);
@@ -6296,7 +6315,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             return rinfo;
         }
 
-        let Some((replication_action, object_info)) = resolve_replicate_all_action(
+        let Some((replication_action, object_info, native_version)) = resolve_replicate_all_action(
             ReplicateAllActionContext {
                 write,
                 siblings: &storage,
@@ -6336,7 +6355,8 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         // The target client has no metadata-only operation. Reuse the existing
         // object transport so metadata changes carry tags and object-lock state
         // atomically with the source version.
-        let (put_opts, is_multipart) = match replication_put_object_options_for_target(&tgt_client, &object_info) {
+        let (put_opts, is_multipart) = match replication_put_object_options_for_target(&tgt_client, &object_info, native_version)
+        {
             Ok((put_opts, is_mp)) => (put_opts, is_mp),
             Err(e) => {
                 fail_replicate_all_put_options(
@@ -6634,7 +6654,7 @@ fn resolve_replicate_all_action<'a>(
     ctx: ReplicateAllActionContext<'a>,
     object_info: ObjectInfo,
     rinfo: &'a mut ReplicatedTargetInfo,
-) -> BoxFuture<'a, Option<(ReplicationAction, ObjectInfo)>> {
+) -> BoxFuture<'a, Option<(ReplicationAction, ObjectInfo, bool)>> {
     Box::pin(async move {
         let ReplicateAllActionContext {
             write,
@@ -6648,8 +6668,11 @@ fn resolve_replicate_all_action<'a>(
         } = ctx;
         let require_existing_target = metadata_requires_existing_target(roi.op_type, &object_info);
         let replication_action;
-        match head_object_for_worker(tgt_client.as_ref(), &tgt_client.bucket, object, roi.version_id.map(|v| v.to_string())).await
-        {
+        let head = head_object_for_worker(tgt_client, &tgt_client.bucket, object, roi.version_id.map(|v| v.to_string())).await;
+        let native_version = head
+            .as_ref()
+            .is_err_and(|error| head_confirms_native_version(tgt_client, roi.version_id, error));
+        match head {
             Ok(oi) => {
                 replication_action = replication_action_for_target_head(&object_info, &oi, roi.op_type);
                 rinfo.replication_status = ReplicationStatusType::Completed;
@@ -6863,7 +6886,7 @@ fn resolve_replicate_all_action<'a>(
             }
         };
 
-        Some((replication_action, object_info))
+        Some((replication_action, object_info, native_version))
     })
 }
 
@@ -8227,7 +8250,7 @@ mod tests {
 
         let mut operator_target = test_target_client("http://127.0.0.1:1".to_string());
         let (options, _) =
-            replication_put_object_options_for_target(&operator_target, &object_info).expect("put options must build");
+            replication_put_object_options_for_target(&operator_target, &object_info, false).expect("put options must build");
         assert_eq!(options.user_metadata.get(AMZ_SERVER_SIDE_ENCRYPTION), Some(&"aws:kms".to_string()));
         assert!(!options.user_metadata.contains_key(AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID));
 
@@ -8235,7 +8258,8 @@ mod tests {
             .expect("test target is uniquely owned")
             .site_peer_deployment_id = "peer-deployment".to_string();
         let site_peer = operator_target;
-        let (options, _) = replication_put_object_options_for_target(&site_peer, &object_info).expect("put options must build");
+        let (options, _) =
+            replication_put_object_options_for_target(&site_peer, &object_info, false).expect("put options must build");
         assert_eq!(options.user_metadata.get(AMZ_SERVER_SIDE_ENCRYPTION), Some(&"aws:kms".to_string()));
         assert_eq!(
             options.user_metadata.get(AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID),
@@ -8378,7 +8402,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(action, Some((ReplicationAction::All, _))));
+        assert!(matches!(action, Some((ReplicationAction::All, _, false))));
         assert!(rinfo.error.is_none());
         server.join().expect("test HTTP server should finish");
     }
@@ -8483,7 +8507,7 @@ mod tests {
         .await;
 
         assert!(
-            matches!(action, Some((ReplicationAction::None, _))),
+            matches!(action, Some((ReplicationAction::None, _, false))),
             "a replica located by content identity must not be re-driven: {action:?}"
         );
         assert!(rinfo.error.is_none(), "{:?}", rinfo.error);
@@ -8525,7 +8549,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(action, Some((ReplicationAction::All, _))));
+        assert!(matches!(action, Some((ReplicationAction::All, _, false))));
         server.join().expect("test HTTP server should finish");
     }
 
@@ -8670,6 +8694,7 @@ mod tests {
             rinfo,
         )
         .await
+        .map(|(action, object, _)| (action, object))
     }
 
     #[tokio::test]
@@ -9884,7 +9909,7 @@ mod tests {
             let mut rinfo = replicate_all_target_info(&roi, &target);
             let action = resolve_heal_action(&target, &roi, info.clone(), &mut rinfo).await;
             assert!(matches!(action, Some((ReplicationAction::All, _))));
-            let (opts, _) = replication_put_object_options_for_target(&target, &info).unwrap();
+            let (opts, _) = replication_put_object_options_for_target(&target, &info, false).unwrap();
             let marker = opts.custom_header["x-amz-meta-rustfs-replication-source-version"]
                 .to_str()
                 .unwrap();
@@ -10584,7 +10609,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(action, Some((ReplicationAction::All, _))), "{action:?}");
+        assert!(matches!(action, Some((ReplicationAction::All, _, false))), "{action:?}");
         assert_eq!(server.join().expect("test HTTP server should finish").len(), 2);
     }
 
@@ -10684,7 +10709,7 @@ mod tests {
         .await;
 
         assert!(
-            matches!(action, Some((ReplicationAction::None, _))),
+            matches!(action, Some((ReplicationAction::None, _, false))),
             "metadata is applied in place; the PUT transport must not run: {action:?}"
         );
         assert!(rinfo.error.is_none(), "{:?}", rinfo.error);
@@ -13024,6 +13049,35 @@ mod tests {
             .expect("site replication source work should be present");
         assert_eq!(site_repl.executed, 1);
         assert_eq!(site_repl.failed, 0);
+    }
+
+    #[test]
+    fn native_version_adoption_requires_an_exact_local_miss() {
+        let target = test_target_client("http://127.0.0.1:9000".to_owned());
+        let version = Uuid::new_v4();
+        let response = |status, advertised: Option<Uuid>| {
+            let mut response = aws_smithy_runtime_api::http::Response::new(
+                aws_smithy_runtime_api::http::StatusCode::try_from(status).unwrap(),
+                SdkBody::empty(),
+            );
+            if let Some(id) = advertised {
+                response
+                    .headers_mut()
+                    .insert(rustfs_utils::http::REPLICA_VERSION_ADOPTION_HEADER, id.to_string());
+            }
+            Box::new(SdkError::service_error(
+                HeadObjectError::generic(aws_smithy_types::error::ErrorMetadata::builder().build()),
+                response,
+            ))
+        };
+        let miss = response(404_u16, Some(version));
+        assert!(head_confirms_native_version(&target, Some(version), &miss));
+        assert!(!head_confirms_native_version(&target, Some(Uuid::new_v4()), &miss));
+        assert!(!head_confirms_native_version(&target, None, &miss));
+        assert!(!head_confirms_native_version(&target, Some(version), &response(404, None)));
+        assert!(!head_confirms_native_version(&target, Some(version), &response(403, Some(version))));
+        target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        assert!(!head_confirms_native_version(&target, Some(version), &miss));
     }
 
     #[test]

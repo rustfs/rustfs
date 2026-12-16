@@ -25,11 +25,33 @@ use rustfs_gateway_types::ByteRange;
 use rustfs_gateway_types::RangeParse;
 use rustfs_gateway_types::dto as gateway_dto;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
-use rustfs_utils::http::headers::AMZ_RESTORE;
+use rustfs_utils::http::headers::{AMZ_RESTORE, REPLICA_VERSION_ADOPTION_HEADER};
 
 use crate::on_demand_migration::{
     BucketOdmState, HeadPolicy, OdmLookup, OdmOp, OdmOutcome, OnDemandMigrationSys, SourceClient, SourceError, SourceHead,
 };
+
+fn advertise_replica_version_adoption(req: &RequestEnvelope, opts: &ObjectOptions, mut error: S3Error) -> S3Error {
+    if opts.versioned
+        && !opts.version_suspended
+        && opts.proxy_header_set
+        && replication_request_authorized(req)
+        && get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true")
+        && error.status_code() == Some(StatusCode::NOT_FOUND)
+        && matches!(error.code(), &S3ErrorCode::NoSuchVersion | &S3ErrorCode::NoSuchKey)
+        && let Some(version) = opts.version_id.as_deref()
+        && Uuid::parse_str(version).is_ok_and(|id| !id.is_nil())
+        && let Ok(value) = HeaderValue::from_str(version)
+    {
+        let mut headers = error.headers().cloned().unwrap_or_default();
+        headers
+            .entry(http::header::CONTENT_TYPE)
+            .or_insert(HeaderValue::from_static("application/xml"));
+        headers.insert(REPLICA_VERSION_ADOPTION_HEADER, value);
+        error.set_headers(headers);
+    }
+    error
+}
 
 fn err_meta(message: &'static str) -> S3Error {
     let mut err = S3Error::with_message(S3ErrorCode::Custom("ErrMeta".into()), message);
@@ -660,6 +682,10 @@ impl DefaultObjectUsecase {
                                         .await
                                 }
                             };
+                            // A local, version-specific miss on a versioned native bucket
+                            // lets the peer recover a lost PUT reply by the source version ID.
+                            // Keep this capability scoped to the authenticated operation.
+                            let error = advertise_replica_version_adoption(&req, &opts, error);
                             return finish_object_read_error(&mut req, error).await;
                         }
                         // Other errors, such as insufficient permissions, still return the original error
