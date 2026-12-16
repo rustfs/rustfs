@@ -207,7 +207,7 @@ impl VectorMaintenanceQueuedTarget {
     fn same_work(&self, other: &Self) -> bool {
         self.resource == other.resource
             && match (&self.action, &other.action) {
-                (VectorMaintenanceQueuedAction::TextBuild(a), VectorMaintenanceQueuedAction::TextBuild(b)) => a == b,
+                (VectorMaintenanceQueuedAction::TextBuild((a, _)), VectorMaintenanceQueuedAction::TextBuild((b, _))) => a == b,
                 (
                     VectorMaintenanceQueuedAction::InspectRetirementRecovery {
                         job_id: a,
@@ -382,12 +382,22 @@ impl VectorMaintenanceQueue {
     }
 
     fn push(&mut self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
-        if self
+        if let Some(slot) = self
             .compute
-            .iter()
-            .chain(&self.control)
-            .any(|slot| slot.target.same_work(&target))
+            .iter_mut()
+            .chain(&mut self.control)
+            .find(|slot| slot.target.same_work(&target))
         {
+            // A worker can advance a checkpoint already queued by discovery.
+            if let (
+                VectorMaintenanceQueuedAction::TextBuild((_, queued)),
+                VectorMaintenanceQueuedAction::TextBuild((_, incoming)),
+            ) = (&mut slot.target.action, target.action)
+                && incoming > *queued
+            {
+                *queued = incoming;
+                return Ok(true);
+            }
             return Ok(false);
         }
         let bytes = target.heap_bytes().ok_or(VectorMaintenanceBudgetError::Exceeded {
@@ -645,6 +655,7 @@ pub struct VectorMaintenanceScheduler<B: TableCatalogObjectBackend> {
     policy: VectorMaintenancePolicyV1,
     budgets: Arc<VectorMaintenanceBudgets>,
     queue: Arc<SharedVectorMaintenanceQueue>,
+    admission_retry_at: Option<Instant>,
     cursor: Option<VectorMaintenanceDiscoveryCursor>,
     text_cursor: Option<VectorMaintenanceDiscoveryCursor>,
     #[cfg(not(any(test, feature = "test-support")))]
@@ -701,6 +712,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             policy,
             budgets,
             queue,
+            admission_retry_at: None,
             cursor: None,
             text_cursor: None,
             in_flight: FuturesUnordered::new(),
@@ -1022,7 +1034,11 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             if cancellation.is_cancelled() || self.has_fatal_failure() {
                 return Ok(0);
             }
-            self.source.check_admission(&self.identity).await?;
+            // A direct wakeup is consumed before admission and may be the only one.
+            let admission = self.source.check_admission(&self.identity).await;
+            self.admission_retry_at =
+                (admission.is_err() && self.queue.len() > 0).then(|| Instant::now() + self.config.retry_initial_backoff);
+            admission?;
             let mut started = 0u64;
             let mut unavailable = Vec::new();
             let attempts = self.queue.len().saturating_mul(2);
@@ -1174,6 +1190,9 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 self.in_flight.push(task);
                 started = started.saturating_add(1);
             }
+            if !unavailable.is_empty() && !self.has_in_flight() {
+                self.admission_retry_at = Some(Instant::now() + self.config.retry_initial_backoff);
+            }
             Ok(started)
         })
     }
@@ -1183,11 +1202,14 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
     }
 
     pub fn next_retry_delay(&self) -> Option<StdDuration> {
-        self.queue
+        let job_retry = self
+            .queue
             .slots
             .lock()
             .earliest_due()
-            .and_then(|due| StdDuration::try_from(due - OffsetDateTime::now_utc()).ok())
+            .and_then(|due| StdDuration::try_from(due - OffsetDateTime::now_utc()).ok());
+        let admission_retry = self.admission_retry_at.map(|at| at.saturating_duration_since(Instant::now()));
+        job_retry.into_iter().chain(admission_retry).min()
     }
 
     pub fn has_failure(&self) -> bool {
@@ -2658,7 +2680,7 @@ mod vector_queue_tests {
         assert_eq!(restarted.queue.len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn vector_full_text_queue_wakes_waiting_work_after_admission_recovers() {
         let requests = Arc::new(VectorTextBuildRequests::default());
         let mut scheduler = text_scheduler(requests.clone(), 2).unwrap();
@@ -2674,6 +2696,7 @@ mod vector_queue_tests {
         assert!(requests.ready.notified().now_or_never().is_some());
         assert_eq!(scheduler.start_ready(&token).await.unwrap(), 0);
         assert_eq!(scheduler.queue.len(), 1);
+        assert_eq!(scheduler.next_retry_delay(), Some(scheduler.config.retry_initial_backoff));
         drop(busy);
 
         requests.enqueue(second, (Uuid::from_u128(4), 0));
@@ -2685,6 +2708,42 @@ mod vector_queue_tests {
             .expect("the original build should be ready immediately");
         assert_eq!(waiting.target.resource, first);
         assert_eq!(scheduler.queue.len(), 0);
+    }
+
+    #[test]
+    fn vector_full_text_queue_keeps_the_latest_checkpoint_for_each_build() {
+        let requests = Arc::new(VectorTextBuildRequests::default());
+        let scheduler = text_scheduler(requests.clone(), 4).expect("create text scheduler");
+        let index = resource(Uuid::from_u128(1));
+        let build = Uuid::from_u128(2);
+        let other = Uuid::from_u128(3);
+        let discovered = |id, completed| VectorMaintenanceQueuedTarget {
+            resource: index.clone(),
+            action: VectorMaintenanceQueuedAction::TextBuild((id, completed)),
+        };
+
+        // Discovery can observe the old checkpoint while its worker is publishing the next one.
+        assert!(
+            scheduler
+                .queue
+                .push(discovered(build, 0))
+                .expect("queue discovered checkpoint")
+        );
+        assert!(scheduler.queue.push(discovered(other, 0)).expect("fill the compute lane"));
+        requests.enqueue(index.clone(), (build, 1));
+        assert!(!scheduler.queue.push(discovered(build, 0)).expect("ignore stale discovery"));
+        assert!(!scheduler.queue.push(discovered(build, 1)).expect("ignore duplicate progress"));
+        let mut queue = scheduler.queue.slots.lock();
+        let mut next = || {
+            queue
+                .pop_ready(VectorMaintenanceLane::Compute, OffsetDateTime::now_utc())
+                .expect("pop queued checkpoint")
+                .target
+                .action
+        };
+        assert!(matches!(next(), VectorMaintenanceQueuedAction::TextBuild((id, 1)) if id == build));
+        assert!(matches!(next(), VectorMaintenanceQueuedAction::TextBuild((id, 0)) if id == other));
+        assert_eq!(queue.len(), 0);
     }
 
     #[test]

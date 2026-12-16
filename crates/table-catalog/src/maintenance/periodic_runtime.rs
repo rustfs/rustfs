@@ -157,8 +157,8 @@ where
                         observe_vector_pass(result.map_err(|_| ()), &mut degraded);
                     }
                 }
-                // Direct submissions already own a bounded queue slot. They never reset
-                // discovery or start a new scan of unrelated Vector buckets.
+                // A submission can wake queued work even when the queue is full.
+                // Dispatch it without restarting discovery.
                 _ = async {
                     if let Some(requests) = &text_build_requests {
                         requests.ready.notified().await;
@@ -251,8 +251,21 @@ mod vector_runtime_tests {
     use std::time::Duration;
     use tokio::time::Instant;
 
+    struct ReadyServer;
+
+    impl CatalogServerContext for ReadyServer {
+        fn installed_object_store(&self) -> Option<Arc<crate::storage_api::startup::services::ECStore>> {
+            None
+        }
+        fn has_installed_app_context(&self) -> bool {
+            true
+        }
+    }
+
     struct Source {
         calls: AtomicUsize,
+        admission_failures: AtomicUsize,
+        text_checked: tokio::sync::Notify,
         pages: Mutex<VecDeque<VectorMaintenanceTargetPage>>,
         entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -261,6 +274,8 @@ mod vector_runtime_tests {
         fn new(pages: Vec<VectorMaintenanceTargetPage>) -> Arc<Self> {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
+                admission_failures: AtomicUsize::new(0),
+                text_checked: tokio::sync::Notify::new(),
                 pages: Mutex::new(pages.into()),
                 entered: Mutex::new(None),
                 release: Mutex::new(None),
@@ -269,7 +284,18 @@ mod vector_runtime_tests {
     }
     #[async_trait::async_trait]
     impl VectorMaintenanceSource for Source {
+        fn text_build_checkpoint(&self, _: &VectorMaintenanceHeadV1) -> TableCatalogStoreResult<Option<(Uuid, u64)>> {
+            self.text_checked.notify_one();
+            Ok(None)
+        }
         async fn check_admission(&self, _: &VectorMaintenanceExecutionIdentityV1) -> TableCatalogStoreResult<()> {
+            if self
+                .admission_failures
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
+                .is_ok()
+            {
+                return Err(TableCatalogStoreError::Unavailable("temporary admission failure".into()));
+            }
             Ok(())
         }
         async fn authorize_preparation(
@@ -375,16 +401,6 @@ mod vector_runtime_tests {
     async fn vector_text_build_wakeups_leave_discovery_to_startup_and_recovery_ticks() {
         use futures::FutureExt;
 
-        struct Ready;
-        impl CatalogServerContext for Ready {
-            fn installed_object_store(&self) -> Option<Arc<crate::storage_api::startup::services::ECStore>> {
-                None
-            }
-            fn has_installed_app_context(&self) -> bool {
-                true
-            }
-        }
-
         let source = Source::new(vec![page(false), page(false)]);
         let requests = Arc::new(VectorTextBuildRequests::default());
         let scheduler = VectorMaintenanceScheduler::new(
@@ -403,7 +419,7 @@ mod vector_runtime_tests {
         let token = CancellationToken::new();
         let mut runtime = run_vector(
             scheduler,
-            Arc::new(Ready),
+            Arc::new(ReadyServer),
             Duration::from_secs(300),
             Duration::from_secs(30),
             token.clone(),
@@ -421,6 +437,47 @@ mod vector_runtime_tests {
         assert_eq!(source.calls.load(Ordering::SeqCst), 2);
         token.cancel();
         runtime.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vector_ready_retry_dispatches_after_a_transient_admission_failure() {
+        let fixture = crate::tests::prepared_commit::prepared_v3_fixture().await;
+        let entry = VectorCatalogEntry::from_entry(fixture.entry).expect("load active Vector index");
+        let source = Source::new(vec![]);
+        let requests = Arc::new(VectorTextBuildRequests::default());
+        let config = VectorMaintenanceRuntimeConfig {
+            enabled: false,
+            text_build_requests: Some(requests.clone()),
+            ..config()
+        };
+        let backoff = config.retry_initial_backoff;
+        let scheduler =
+            VectorMaintenanceScheduler::new(config, fixture.backend, source.clone(), Arc::new(Executor), identity(), None)
+                .expect("create text scheduler");
+        let token = CancellationToken::new();
+        let mut runtime = run_vector(
+            scheduler,
+            Arc::new(ReadyServer),
+            Duration::from_secs(300),
+            Duration::from_secs(30),
+            token.clone(),
+        );
+        // Finish startup discovery, then reject the only notification and its first retry.
+        assert!(futures::poll!(runtime.as_mut()).is_pending());
+        source.admission_failures.store(2, Ordering::SeqCst);
+        let start = Instant::now();
+        requests.submit(&entry, (Uuid::from_u128(1), 0));
+        assert!(futures::poll!(runtime.as_mut()).is_pending());
+        assert_eq!(source.admission_failures.load(Ordering::SeqCst), 1);
+        tokio::select! {
+            _ = source.text_checked.notified() => {}
+            result = runtime.as_mut() => panic!("scheduler stopped before retry: {result:?}"),
+            _ = tokio::time::sleep(backoff * 3) => panic!("worker did not check the queued build after admission recovered"),
+        }
+        assert_eq!(start.elapsed(), backoff * 2);
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1, "retry must not restart discovery");
+        token.cancel();
+        runtime.await.expect("drain text scheduler");
     }
 
     #[tokio::test(start_paused = true)]
