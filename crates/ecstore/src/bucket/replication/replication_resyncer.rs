@@ -7415,7 +7415,13 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
                 sdk_crc32: sdk_part_checksums,
                 ..Default::default()
             };
-            if part_etags_are_wire_md5 && let Some(md5_base64) = part_etag_content_md5(&part_info.etag) {
+            // An upload announced with CRC32 gets one integrity header per
+            // part, the SDK's CRC32; a part whose ETag happens to be its MD5
+            // must not add a Content-MD5 beside it.
+            if !sdk_part_checksums
+                && part_etags_are_wire_md5
+                && let Some(md5_base64) = part_etag_content_md5(&part_info.etag)
+            {
                 part_options.md5_base64 = md5_base64;
             }
             if obj_opts.raw_data_movement_read && part_info.actual_size > 0 {
@@ -12837,25 +12843,52 @@ mod tests {
             default_retention: bool,
             echo_part_checksums: bool,
         ) -> (std::io::Result<Option<String>>, Vec<RequestRecord>, [Vec<u8>; 2]) {
+            run_multipart_transport(false, default_retention, echo_part_checksums).await
+        }
+
+        /// Replicate a two-part object over the transport. The source is
+        /// SSE-S3 encrypted (no part ETag is the wire MD5), or with
+        /// `mixed_plaintext_etags` plaintext whose first part ETag is that
+        /// part's MD5 and whose second is not MD5-shaped.
+        async fn run_multipart_transport(
+            mixed_plaintext_etags: bool,
+            default_retention: bool,
+            echo_part_checksums: bool,
+        ) -> (std::io::Result<Option<String>>, Vec<RequestRecord>, [Vec<u8>; 2]) {
             let part_bodies = [vec![0x35_u8; 3072], vec![0xa7_u8; 1024]];
             let body = Bytes::from(part_bodies.concat());
+            let stored_overhead = if mixed_plaintext_etags { 0 } else { 16 };
+            let part_etag = |index: usize, part: &[u8]| {
+                if !mixed_plaintext_etags {
+                    // An MD5-shaped ETag that is not the MD5 of the plaintext.
+                    "fedcba9876543210fedcba9876543210".to_string()
+                } else if index == 0 {
+                    faster_hex::hex_string(rustfs_utils::hash::HashAlgorithm::Md5.hash_encode(part).as_ref())
+                } else {
+                    "not-an-md5-etag".to_string()
+                }
+            };
+            let user_defined = if mixed_plaintext_etags {
+                HashMap::new()
+            } else {
+                HashMap::from([("x-amz-server-side-encryption".to_string(), "AES256".to_string())])
+            };
             let source = Arc::new(Source {
                 info: ObjectInfo {
-                    size: i64::try_from(body.len() + 32).expect("stored size"),
+                    size: i64::try_from(body.len() + 2 * stored_overhead).expect("stored size"),
                     actual_size: i64::try_from(body.len()).expect("plaintext size"),
                     etag: Some("0123456789abcdef0123456789abcdef-2".to_string()),
                     version_id: Some(Uuid::new_v4()),
-                    user_defined: Arc::new(HashMap::from([("x-amz-server-side-encryption".to_string(), "AES256".to_string())])),
+                    user_defined: Arc::new(user_defined),
                     parts: Arc::new(
                         part_bodies
                             .iter()
                             .enumerate()
                             .map(|(index, part)| ObjectPartInfo {
                                 number: index + 1,
-                                size: part.len() + 16,
+                                size: part.len() + stored_overhead,
                                 actual_size: i64::try_from(part.len()).expect("part size"),
-                                // An MD5-shaped ETag that is not the MD5 of the plaintext.
-                                etag: "fedcba9876543210fedcba9876543210".to_string(),
+                                etag: part_etag(index, part),
                                 ..Default::default()
                             })
                             .collect(),
@@ -12866,7 +12899,7 @@ mod tests {
                 ranges: StdMutex::new(Vec::new()),
                 full_reads: std::sync::atomic::AtomicUsize::new(0),
             });
-            assert!(source.info.is_encrypted());
+            assert_eq!(source.info.is_encrypted(), !mixed_plaintext_etags);
             let (target, journal, server) = start_transport_target_with(echo_part_checksums).await;
             target.record_target_default_retention(Some(default_retention));
             let (put_opts, is_multipart) = replication_put_object_options("STANDARD", &source.info).expect("replication options");
@@ -12954,6 +12987,33 @@ mod tests {
                     complete_xml.contains(&format!("<ChecksumCRC32>{expected}</ChecksumCRC32>")),
                     "part {number} checksum missing from {complete_xml}"
                 );
+            }
+        }
+
+        /// A plaintext upload whose part ETags are not all MD5s announces
+        /// CRC32 into a default-retention bucket; every part then carries the
+        /// SDK's CRC32 alone, including the part whose ETag is its MD5.
+        #[tokio::test]
+        async fn multipart_transport_sends_crc32_alone_when_only_some_part_etags_are_md5() {
+            let (result, requests, part_bodies) = run_multipart_transport(true, true, true).await;
+            result.expect("a mixed-ETag multipart object must replicate into a default-retention bucket");
+            assert_eq!(requests.len(), 4, "initiate, two parts and complete without retries");
+            let create = requests
+                .iter()
+                .find(|request| request.method == http::Method::POST && request.query.contains_key("uploads"))
+                .expect("CreateMultipartUpload");
+            assert_eq!(recorded_header(create, "x-amz-checksum-algorithm").as_deref(), Some("CRC32"));
+            for (index, part_body) in part_bodies.iter().enumerate() {
+                let number = index + 1;
+                let part = requests
+                    .iter()
+                    .find(|request| request.query.get("partNumber") == Some(&number.to_string()))
+                    .expect("uploaded source part");
+                let expected = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, part_body)
+                    .expect("part checksum")
+                    .encoded;
+                assert_eq!(part.trailers.get("x-amz-checksum-crc32"), Some(&expected), "part {number} CRC32");
+                assert_eq!(recorded_header(part, "content-md5"), None, "part {number} carries one integrity header");
             }
         }
 
