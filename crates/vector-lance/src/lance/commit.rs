@@ -3468,6 +3468,12 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 return Err(TableCatalogStoreError::Unavailable("stage log does not prove the publication".into()).into());
             }
             let reference = if *work.snapshot().job().kind() == VectorMaintenanceKind::TextBuild {
+                if let (Some(previous), Some(next)) = (&self.inner.index.search.build, &published.index.search.build)
+                    && previous.id == next.id
+                    && previous.completed_batches.checked_add(1) == Some(next.completed_batches)
+                {
+                    control.record_text_progress(next.id, next.completed_batches);
+                }
                 // Bucket retirement verifies this attempt's canonical commit log path.
                 reference
             } else {

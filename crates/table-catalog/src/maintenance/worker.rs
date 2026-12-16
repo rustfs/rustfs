@@ -618,7 +618,7 @@ pub struct VectorMaintenanceExecutionContext<B: TableCatalogObjectBackend> {
 #[cfg(any(test, feature = "test-support"))]
 use super::fault_observation::{self, VectorMaintenanceObservedPhase as ObservedPhase};
 
-/// Execute one bounded metadata build batch. The checkpoint comes from discovery.
+/// Execute one bounded metadata build batch at a queued checkpoint.
 /// A concurrent write may advance the head without changing that checkpoint. The
 /// worker rereads the head under the batch lock before deriving the durable job ID.
 /// A duplicate after publication skips the completed checkpoint.
