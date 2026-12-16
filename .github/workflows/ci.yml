@@ -996,6 +996,9 @@ jobs:
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
 
+      - name: Add swap for the ecstore test build
+        run: sh scripts/ci/prepare-uring-swap.sh
+
       # ext4 supports O_DIRECT; the runner's default TMPDIR may sit on tmpfs or
       # overlayfs, where open(O_DIRECT) returns EINVAL/EOPNOTSUPP and the native
       # read_at_direct path silently latches off to the aligned StdBackend

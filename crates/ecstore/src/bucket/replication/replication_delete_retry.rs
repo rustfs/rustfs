@@ -45,6 +45,7 @@ use super::replication_target_boundary::BucketTarget;
 use super::replication_target_boundary::{
     ReplicationTargetStore, VersionIdentityCapability, configured_delete_retry_target, delete_retry_target_matches,
 };
+use super::replication_target_config_bridge::ReplicationTargetConfigBridge;
 use rustfs_lifecycle::VersionPurgeStatusType as LifecycleVersionPurgeStatus;
 use rustfs_lock::{NamespaceLockGuard, distributed_lock::LockLostSignal};
 use rustfs_utils::{crypto::hex, path};
@@ -261,11 +262,18 @@ fn target_pending(delete: &DeletedObjectReplicationInfo, arn: &str) -> bool {
     }
 }
 
+/// The targets a pending version purge is still owed to under this
+/// metadata; see [`ReplicationTargetConfigBridge::purge_owed_target_arns`].
 fn configured_target_arns(metadata: &BucketMetadata) -> HashSet<String> {
+    let defined: HashSet<String> = metadata
+        .bucket_target_config
+        .as_ref()
+        .map(|targets| targets.targets.iter().map(|target| target.arn.clone()).collect())
+        .unwrap_or_default();
     metadata
         .replication_config
         .as_ref()
-        .map(|config| config.configured_target_arns())
+        .map(|config| ReplicationTargetConfigBridge::purge_owed_target_arns(config, &defined))
         .unwrap_or_default()
 }
 
