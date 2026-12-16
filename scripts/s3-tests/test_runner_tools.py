@@ -24,6 +24,27 @@ ALT_USER_PROVISIONING = SOURCE[
 
 
 class RunnerToolsTests(unittest.TestCase):
+    def test_runner_preserves_reporter_infrastructure_exit(self) -> None:
+        exit_gate = SOURCE[SOURCE.index('if [[ "${TEST_EXIT_CODE}" -ne 0 &&'):]
+
+        for pytest_exit, report_exit, scope, expected in (
+            (1, 2, "implemented", 2),
+            (0, 2, "implemented", 2),
+            (3, 2, "implemented", 3),
+            (1, 1, "implemented", 1),
+            (1, 0, "all", 0),
+            (0, 0, "implemented", 0),
+        ):
+            with self.subTest(pytest_exit=pytest_exit, report_exit=report_exit, scope=scope):
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", exit_gate],
+                    env={**os.environ, "TEST_EXIT_CODE": str(pytest_exit),
+                         "REPORT_EXIT_CODE": str(report_exit), "TEST_SCOPE": scope},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_real_pip_installer_finds_new_user_binary_without_uv(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

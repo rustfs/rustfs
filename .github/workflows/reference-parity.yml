@@ -54,6 +54,8 @@ on:
       - ".config/reference-parity-targets.toml"
       - ".config/reference-parity-tolerated.txt"
       - "scripts/s3-tests/reference_parity.py"
+      - "scripts/s3-tests/report_compat.py"
+      - "scripts/s3-tests/run.sh"
       - "scripts/junit_diff.py"
       - "crates/e2e_test/src/dual_stack_differential/**"
       - "crates/gateway-adapter/tests/fixtures/observability-contract.json"
