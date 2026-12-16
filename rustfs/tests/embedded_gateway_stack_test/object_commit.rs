@@ -407,6 +407,61 @@ fn the_gateway_stack_completes_every_upload() {
 }
 
 #[test]
+fn gateway_completion_rejects_duplicate_part_numbers_and_keeps_the_replacement() {
+    with_stack(super::GATEWAY, |server| async move {
+        let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        let bucket = "completion-resend";
+        let key = "object";
+        client.create_bucket().bucket(bucket).send().await.expect("CreateBucket");
+        let (upload_id, first) = one_part_upload(&client, bucket, key).await;
+        let replacement = client
+            .upload_part()
+            .bucket(bucket)
+            .key(key)
+            .upload_id(&upload_id)
+            .part_number(1)
+            .body(ByteStream::from_static(b"replacement"))
+            .send()
+            .await
+            .expect("replace the first part");
+        let latest = replacement.e_tag().expect("replacement ETag");
+        let finish = |manifest| {
+            client
+                .complete_multipart_upload()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(&upload_id)
+                .multipart_upload(manifest)
+                .send()
+        };
+
+        for earlier in [first.as_str(), latest] {
+            let duplicate = CompletedMultipartUpload::builder()
+                .parts(part(Some(1), earlier))
+                .parts(part(Some(1), latest))
+                .build();
+            let error = finish(duplicate).await.expect_err("duplicate part number");
+            assert_eq!(error.raw_response().map(|r| r.status().as_u16()), Some(400));
+            assert_eq!(error.code(), Some("InvalidPartOrder"));
+            let missing = client
+                .head_object()
+                .bucket(bucket)
+                .key(key)
+                .send()
+                .await
+                .expect_err("unpublished");
+            assert_eq!(missing.raw_response().map(|r| r.status().as_u16()), Some(404));
+        }
+
+        finish(CompletedMultipartUpload::builder().parts(part(Some(1), latest)).build())
+            .await
+            .expect("retry with just the replacement");
+        let object = client.get_object().bucket(bucket).key(key).send().await.expect("GetObject");
+        assert_eq!(object.body.collect().await.expect("body").into_bytes().as_ref(), b"replacement");
+    });
+}
+
+#[test]
 fn gateway_completion_checks_mpu_object_size() {
     with_stack(super::GATEWAY, |server| async move {
         let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
