@@ -46,6 +46,8 @@ const METHODS: [&str; 10] = [
 ];
 const OUTCOMES: [&str; 8] = ["1xx", "2xx", "3xx", "4xx", "5xx", "unknown", "service_error", "cancelled"];
 const UNKNOWN_OPERATION: usize = S3Operation::ALL.len();
+static ENTRY_TO_DISPATCH_KEYS: [OnceLock<metrics::Key>; UNKNOWN_OPERATION + OUTCOMES.len()] =
+    [const { OnceLock::new() }; UNKNOWN_OPERATION + OUTCOMES.len()];
 static COUNTERS: LazyLock<HttpOutcomeCounters> = LazyLock::new(HttpOutcomeCounters::new);
 static COMPLETION_OBSERVER: OnceLock<(S3HttpCompletionObserverEnabled, S3HttpCompletionObserver)> = OnceLock::new();
 
@@ -297,7 +299,7 @@ pub fn observe_s3_http_operation(op: S3Operation) {
             let started = state.entry_started.take();
             current.set(state);
             if let Some(started) = started {
-                record_entry_to_dispatch(op.metric_index(), "dispatched", started);
+                record_entry_to_dispatch(state.operation, started);
             }
         }
     });
@@ -450,7 +452,7 @@ impl S3HttpRequestGuard {
     fn finish(&mut self, outcome: usize) {
         if !self.finished {
             if let Some(started) = self.entry_started.take() {
-                record_entry_to_dispatch(UNKNOWN_OPERATION, OUTCOMES[outcome], started);
+                record_entry_to_dispatch(UNKNOWN_OPERATION + outcome, started);
             }
             COUNTERS.record(self.method, self.operation, outcome);
             if let Some(((observer, started_at), operation)) = self.completion.take().zip(S3Operation::ALL.get(self.operation)) {
@@ -461,11 +463,22 @@ impl S3HttpRequestGuard {
     }
 }
 
-fn record_entry_to_dispatch(operation: usize, outcome: &'static str, started: Instant) {
-    // The entry gate owns this sample. A later gate change must neither lose an
-    // enabled request nor start timing an already-running disabled request.
-    histogram!(ENTRY_TO_DISPATCH_METRIC, "op" => operation_label(operation), "outcome" => outcome)
-        .record(started.elapsed().as_secs_f64());
+fn record_entry_to_dispatch(series: usize, started: Instant) {
+    let key = ENTRY_TO_DISPATCH_KEYS[series].get_or_init(|| {
+        let (operation, outcome) = match S3Operation::ALL.get(series) {
+            Some(operation) => (operation.as_str(), "dispatched"),
+            None => ("unknown", OUTCOMES[series - UNKNOWN_OPERATION]),
+        };
+        metrics::Key::from_parts(
+            ENTRY_TO_DISPATCH_METRIC,
+            vec![metrics::Label::new("op", operation), metrics::Label::new("outcome", outcome)],
+        )
+    });
+    // Resolve the handle with the active recorder for each sample. A handle
+    // cached across requests could keep an old scoped recorder alive.
+    static METADATA: metrics::Metadata<'static> =
+        metrics::Metadata::new(module_path!(), metrics::Level::INFO, Some(module_path!()));
+    metrics::with_recorder(|recorder| recorder.register_histogram(key, &METADATA)).record(started.elapsed().as_secs_f64());
 }
 
 pub fn install_s3_http_completion_observer(enabled: S3HttpCompletionObserverEnabled, observer: S3HttpCompletionObserver) {
@@ -556,6 +569,33 @@ mod tests {
                 "completion cannot extend or duplicate dispatch timing"
             );
         });
+    }
+
+    #[test]
+    fn entry_to_dispatch_keys_resolve_each_requests_active_recorder() {
+        let _lock = METRICS_FLAG_LOCK.lock().expect("metrics gate lock");
+        let _restore = RestoreMetricsGate(crate::metrics_enabled());
+        crate::set_metrics_enabled(true);
+        let outer = DebuggingRecorder::new();
+        let inner = DebuggingRecorder::new();
+        let submit = || {
+            let mut complete = S3HttpRequestGuard::new("POST");
+            complete.in_scope(|| observe_s3_http_operation(S3Operation::CompleteMultipartUpload));
+            complete.response(200);
+            S3HttpRequestGuard::new("POST").response(403);
+        };
+        with_local_recorder(&outer, || {
+            submit();
+            with_local_recorder(&inner, submit);
+            submit();
+        });
+
+        for (recorder, count) in [(&outer, 2), (&inner, 1)] {
+            let samples = entry_samples(recorder);
+            assert_eq!(samples.len(), 2);
+            assert_eq!(samples[&("s3:CompleteMultipartUpload".to_owned(), "dispatched".to_owned())].len(), count);
+            assert_eq!(samples[&("unknown".to_owned(), "4xx".to_owned())].len(), count);
+        }
     }
 
     #[test]

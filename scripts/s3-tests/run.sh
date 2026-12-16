@@ -1189,6 +1189,11 @@ fi
 if [[ "${TEST_EXIT_CODE}" -ne 0 && "${TEST_EXIT_CODE}" -ne 1 ]]; then
     exit "${TEST_EXIT_CODE}"
 fi
+# A timeout can appear as pytest exit 1. Preserve the reporter's distinct
+# infrastructure status before propagating ordinary test failures.
+if [[ "${REPORT_EXIT_CODE}" -gt 1 ]]; then
+    exit "${REPORT_EXIT_CODE}"
+fi
 if [[ "${TEST_SCOPE}" == "implemented" && "${TEST_EXIT_CODE}" -ne 0 ]]; then
     exit "${TEST_EXIT_CODE}"
 fi

@@ -53,7 +53,7 @@ class ReportCompatTests(unittest.TestCase):
                 ],
                 check=False, capture_output=True, text=True,
             )
-            self.assertEqual(missing.returncode, 1)
+            self.assertEqual(missing.returncode, 2)
             self.assertIn("1 missing result(s)", missing.stdout)
             results, _, _ = REPORT.parse_junit(junit)
             self.assertEqual(REPORT.load_collected_nodeids(collected) - results.keys(), {"test_one[region::b]"})
@@ -100,7 +100,7 @@ class ReportCompatTests(unittest.TestCase):
                 text=True,
             )
 
-            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.returncode, 2)
             self.assertIn("1 missing result(s)", result.stdout)
 
     def test_preflight_rejects_missing_and_stale_classifications(self) -> None:
@@ -132,7 +132,31 @@ class ReportCompatTests(unittest.TestCase):
             self.assertIn("[STALE] test_stale", result.stdout)
             self.assertIn("[INVALID] implemented_tests.txt has duplicates: test_stale", result.stdout)
 
-    def test_timeout_fails_even_when_test_is_excluded(self) -> None:
+    def test_fixture_error_is_an_infrastructure_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            junit = directory / "junit.xml"
+            junit.write_text(
+                '<testsuite><testcase name="test_setup"><failure message="assertion"/>'
+                '<error message="fixture setup failed"/></testcase></testsuite>'
+            )
+            for classification, expected in (("implemented", 2), ("unimplemented", 0), ("excluded", 0)):
+                with self.subTest(classification=classification):
+                    test_list = directory / f"{classification}_tests.txt"
+                    test_list.write_text("test_setup\n")
+                    result = subprocess.run(
+                        [sys.executable, str(REPORT_PATH), "--junit", str(junit), "--lists-dir", str(directory),
+                         "--fail-on-regression", "--fail-on-unclassified"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertIn("fixture setup failed", result.stdout)
+                    test_list.unlink()
+
+
+    def test_timeout_is_an_infrastructure_failure_regardless_of_classification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             junit = directory / "junit.xml"
@@ -141,17 +165,19 @@ class ReportCompatTests(unittest.TestCase):
             )
             for filename in REPORT.LIST_FILES.values():
                 (directory / filename).write_text("")
-            (directory / "excluded_tests.txt").write_text("test_slow\n")
-
-            result = subprocess.run(
-                [sys.executable, str(REPORT_PATH), "--junit", str(junit), "--lists-dir", str(directory)],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-
-            self.assertEqual(result.returncode, 1)
-            self.assertIn("1 timeout(s)", result.stdout)
+            for classification in ("excluded", "implemented"):
+                with self.subTest(classification=classification):
+                    (directory / f"{classification}_tests.txt").write_text("test_slow\n")
+                    result = subprocess.run(
+                        [sys.executable, str(REPORT_PATH), "--junit", str(junit), "--lists-dir", str(directory),
+                         "--fail-on-regression"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("1 timeout(s)", result.stdout)
+                    (directory / f"{classification}_tests.txt").write_text("")
 
 
 if __name__ == "__main__":

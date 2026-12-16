@@ -48,6 +48,7 @@ rustfs-concurrency = { path = "../crates/concurrency" }
 rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"], optional = true }
 rustfs-heal = { path = "../crates/heal", features = ["test-util"], optional = true }
 rustfs-heal-contracts = { path = "../crates/heal-contracts" }
+rustfs-io-metrics = { path = "../crates/io-metrics" }
 rustfs-filemeta = { path = "../crates/filemeta", optional = true }
 rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"], optional = true }
 rustfs-lifecycle = { path = "../crates/lifecycle", optional = true }
@@ -55,6 +56,7 @@ rustfs-notify = { path = "../crates/notify", optional = true }
 rustfs-policy = { path = "../crates/policy", optional = true }
 rustfs-replication = { path = "../crates/replication", optional = true }
 rustfs-rio = { path = "../crates/rio", optional = true }
+rustfs-s3-ops = { path = "../crates/s3-ops" }
 rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false, optional = true }
 rustfs-s3select-query = { path = "../crates/s3select-query", default-features = false, optional = true }
 rustfs-security-governance = { path = "../crates/security-governance", optional = true }
@@ -380,6 +382,13 @@ bench = false
 name = "bucket_resync_status"
 path = "fuzz_targets/bucket_resync_status.rs"
 required-features = ["rustfs-replication"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s3_http_operation_attribution"
+path = "fuzz_targets/s3_http_operation_attribution.rs"
 test = false
 doc = false
 bench = false

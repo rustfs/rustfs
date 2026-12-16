@@ -71,6 +71,7 @@ ALL_TARGETS = (
     "peer_ip_snapshot",
     "policy_ingress",
     "replication_expired_retention",
+    "s3_http_operation_attribution",
     "sigv4_request",
 )
 
@@ -130,6 +131,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "peer_ip_snapshot": ("rustfs/src/server/http/cluster_peer_ips.rs", "rustfs/src/server/http/cluster_peer_ips/**"),
     "policy_ingress": ("crates/policy/**", "crates/security-governance/**", "rustfs/src/vector/**"),
     "replication_expired_retention": ("crates/replication/**", "crates/ecstore/src/bucket/replication/**"),
+    "s3_http_operation_attribution": ("crates/io-metrics/**", "crates/s3-ops/**", "rustfs/src/server/gateway_handlers/**", "rustfs/src/server/layer.rs"),
     "sigv4_request": ("crates/signer/**", "crates/utils/**", "rustfs/src/auth.rs"),
 }
 
