@@ -581,6 +581,11 @@ impl DeferredDeletes {
         for journal in copies.iter().filter_map(|c| c.journal.as_ref()) {
             self.versions.extend(Self::versions(journal));
             self.null_sources.extend(Self::null_sources(journal).cloned());
+            if let Some(marker) = journal.bucket_incarnation.and_then(|id| certified_marker(journal, id))
+                && marker.version_id.is_none_or(|id| id.is_nil())
+            {
+                self.null_sources.insert(marker);
+            }
         }
     }
 }
@@ -593,7 +598,9 @@ fn has_versioned_conflict(
     let Some(incarnation) = incarnation.filter(|id| !id.is_nil()) else {
         return false;
     };
-    let receipts = copies.iter().filter(|copy| receipt(copy.state));
+    let receipts = copies
+        .iter()
+        .filter(|copy| receipt(copy.state) && copy.journal.as_ref().is_some_and(|j| !j.requests.is_empty()));
     if !receipts.clone().any(|peer| {
         peer.journal.as_ref().is_some_and(|journal| {
             journal.original_digest.is_some()
@@ -1950,11 +1957,15 @@ impl SetDisks {
             if copies.iter().any(|c| c.state == DeleteRecoveryState::Absent)
                 && receipt_journals(copies).iter().any(|j| {
                     j.requests.iter().any(|r| {
-                        r.deleted && r.mark_deleted && r.version_id.is_some_and(|id| !id.is_nil() && deleted.contains(&id))
+                        r.deleted && r.mark_deleted && deleted.contains(&r.version_id.unwrap_or_default())
+                            && all_states.values().flatten().filter(|c| receipt(c.state)).filter_map(|c| c.journal.as_ref())
+                                .any(|other| other.transaction != transaction
+                                    && !j.predecessors.contains(&other.transaction)
+                                    && other.deleted_versions.contains(&r.version_id.unwrap_or_default()))
                     })
                 })
             {
-                if marker_purge_complete(copies, &all_states, incarnation) {
+                if marker_superseded(copies, &all_states, incarnation) {
                     superseded.insert(transaction);
                     continue;
                 }
@@ -2400,6 +2411,9 @@ impl SetDisks {
                     settled.push(fresh.into_iter().collect::<Result<Vec<_>>>()?);
                 }
             }
+            // A crash during GC must never leave an old creation behind
+            // after removing the last proof of its purge.
+            settled.sort_by_key(|copies| !superseded.contains(&copies[0].id.transaction));
             for (index, mut copies) in settled.into_iter().enumerate() {
                 if index > 0 {
                     copies = inspect(&disks, bucket, object, copies[0].id.transaction, work_budget.as_deref())
@@ -2461,13 +2475,17 @@ fn partial_marker(
         .iter()
         .filter(|copy| receipt(copy.state))
         .filter_map(|copy| copy.journal.as_ref())
+        .filter(|j| !j.requests.is_empty())
         .max_by_key(|j| j.target_digest.is_some())?;
     let expected = certified_marker(authority, incarnation)?;
-    let marker_id = expected.version_id?;
+    let marker_id = expected.version_id.unwrap_or_default();
     copies
         .iter()
         .all(|copy| {
-            let mut markers = copy.current_versions.iter().filter(|v| v.version_id == Some(marker_id));
+            let mut markers = copy
+                .current_versions
+                .iter()
+                .filter(|v| v.version_id.unwrap_or_default() == marker_id);
             let present = match markers.next() {
                 Some(marker) if marker == &expected && markers.next().is_none() && copy.current_digest.is_some() => true,
                 Some(_) => return false,
@@ -2477,6 +2495,14 @@ fn partial_marker(
                 return copy.journal.is_none();
             }
             let Some(local) = &copy.journal else { return false };
+            if local.requests.is_empty() {
+                return receipt(copy.state)
+                    && copy.commit_data_safe
+                    && local.original_digest.is_none()
+                    && local.target_digest.is_none()
+                    && local.data_dirs.is_empty()
+                    && copy.current_digest.is_none();
+            }
             if !copy.commit_data_safe || !local.matches_prepared_authority(authority) || !local.data_dirs.is_empty() {
                 return false;
             }
@@ -2489,12 +2515,14 @@ fn partial_marker(
                     }
                 }
                 DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::NewPrepared => {
-                    local.target_digest.is_some()
-                        && if copy.current_digest == local.original_digest {
-                            !present && copy.current_versions == local.original_versions
-                        } else {
-                            present
-                        }
+                    if local.target_digest.is_none() {
+                        return local.original_digest.is_none() && copy.current_digest.is_none();
+                    }
+                    if copy.current_digest == local.original_digest {
+                        !present && copy.current_versions == local.original_versions
+                    } else {
+                        present
+                    }
                 }
                 _ => false,
             }
@@ -2506,7 +2534,7 @@ fn certified_marker(authority: &DeleteRecoveryJournal, incarnation: Uuid) -> Opt
     let [request] = authority.requests.as_slice() else {
         return None;
     };
-    let marker_id = request.version_id.filter(|id| !id.is_nil())?;
+    let marker_id = request.version_id.unwrap_or_default();
     if authority.bucket_incarnation != Some(incarnation)
         || !request.deleted
         || !request.mark_deleted
@@ -2517,7 +2545,7 @@ fn certified_marker(authority: &DeleteRecoveryJournal, incarnation: Uuid) -> Opt
         || authority
             .original_versions
             .iter()
-            .any(|version| version.version_id == Some(marker_id))
+            .any(|version| !marker_id.is_nil() && version.version_id == Some(marker_id))
     {
         return None;
     }
@@ -2538,46 +2566,53 @@ fn certified_marker(authority: &DeleteRecoveryJournal, incarnation: Uuid) -> Opt
     Some(expected)
 }
 
-// Finalization can leave one creation receipt behind after a later purge.
-// No creation work remains if its witnesses are finished and the set agrees
-// on exactly the purge's original history minus the certified marker.
-fn marker_purge_complete(
+// A certified purge of this exact marker supersedes creation. Leave the
+// purge's own adoption, batch validation and finishing to normal settlement.
+fn purges_marker(journal: &DeleteRecoveryJournal, marker: &DeleteRecoveryVersionIdentity) -> bool {
+    let id = marker.version_id.unwrap_or_default();
+    journal.deleted_versions.contains(&id)
+        && journal
+            .requests
+            .iter()
+            .any(|r| !r.deleted && !r.mark_deleted && !r.tier_free_version() && r.version_id.unwrap_or_default() == id)
+        && journal.original_versions.contains(marker)
+        && journal
+            .original_versions
+            .iter()
+            .filter(|v| v.version_id.unwrap_or_default() == id)
+            .count()
+            == 1
+}
+
+fn marker_superseded(
     creation: &[DeleteRecoveryInspection],
     states: &BTreeMap<Uuid, Vec<DeleteRecoveryInspection>>,
     incarnation: Option<Uuid>,
 ) -> bool {
     let Some(incarnation) = incarnation.filter(|id| !id.is_nil()) else { return false };
-    let Some(first) = creation.first() else { return false };
-    let Some(authority) = receipt_journals(creation).into_iter().next() else { return false };
-    let Some(marker) = certified_marker(authority, incarnation) else { return false };
-    let live = &first.current_versions;
-    if live.iter().any(|v| v.version_id == marker.version_id)
-        || !creation.iter().all(|c| {
-            c.current_versions == *live
-                && c.current_digest.is_some() != live.is_empty()
-                && (c.state == DeleteRecoveryState::Absent
-                    || (c.state == DeleteRecoveryState::CommitFinished
-                        && c.commit_data_safe
-                        && c.journal
-                            .as_ref()
-                            .is_some_and(|j| certified_marker(j, incarnation).as_ref() == Some(&marker))))
-        })
-    {
+    let Some(authority) = receipt_journals(creation).into_iter().find(|j| !j.requests.is_empty()) else {
         return false;
-    }
-    states.values().any(|purge| {
-        purge.len()==creation.len() && purge.iter().any(|c|receipt(c.state)) && purge.iter().all(|c| {
-            if c.current_versions!=*live {return false;}
-            if c.state==DeleteRecoveryState::Absent {return true;}
-            let Some(j)=&c.journal else {return false};
-            receipt(c.state) && c.commit_data_safe && j.bucket_incarnation==Some(incarnation)
-                && c.current_digest==j.target_digest && j.data_dirs.is_empty()
-                && matches!(j.requests.as_slice(),[r] if !r.deleted && !r.mark_deleted && !r.tier_free_version() && r.version_id==marker.version_id)
-                && j.deleted_versions==[marker.version_id.unwrap_or_default()]
-                && j.original_versions.len()==live.len()+1
-                && j.original_versions.iter().filter(|v|*v!=&marker).eq(live)
+    };
+    let Some(marker) = certified_marker(authority, incarnation) else { return false };
+    creation.iter().all(|copy| {
+        copy.state == DeleteRecoveryState::Absent
+            || (copy.state == DeleteRecoveryState::CommitFinished
+                && copy.commit_data_safe
+                && copy
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| certified_marker(j, incarnation).as_ref() == Some(&marker)))
+    }) && states
+        .values()
+        .flatten()
+        .filter(|c| receipt(c.state))
+        .filter_map(|c| c.journal.as_ref())
+        .any(|j| {
+            j.transaction != authority.transaction
+                && j.bucket_incarnation == Some(incarnation)
+                && !authority.predecessors.contains(&j.transaction)
+                && purges_marker(j, &marker)
         })
-    })
 }
 
 // A prepared purge can obscure a committed creation even when finalization
@@ -2585,9 +2620,7 @@ fn marker_purge_complete(
 // proves the same pre-purge history and no third decision can supersede it.
 fn prepared_marker_rollback(states: &BTreeMap<Uuid, Vec<DeleteRecoveryInspection>>, incarnation: Option<Uuid>) -> Option<Uuid> {
     let incarnation = incarnation.filter(|id| !id.is_nil())?;
-    let mut active = states
-        .values()
-        .filter(|copies| copies.iter().any(|c| c.state != DeleteRecoveryState::Absent));
+    let mut active = states.values().filter(|copies| copies.iter().any(|c| c.journal.is_some()));
     let (first, second) = (active.next()?, active.next()?);
     if active.next().is_some() {
         return None;
@@ -2600,15 +2633,12 @@ fn prepared_marker_rollback(states: &BTreeMap<Uuid, Vec<DeleteRecoveryInspection
     let authority = receipt_journals(creation).into_iter().find(|j| j.target_digest.is_some())?;
     let marker = certified_marker(authority, incarnation)?;
     let prepared = purge.iter().find_map(|c| c.journal.as_ref())?;
-    let [request] = prepared.requests.as_slice() else { return None };
     let original = &prepared.original_versions;
-    if request.mark_deleted
-        || request.deleted
-        || request.tier_free_version()
-        || request.version_id != marker.version_id
-        || prepared.deleted_versions != [marker.version_id?]
-        || !original.contains(&marker)
-        || original.iter().filter(|v| v.version_id == marker.version_id).count() != 1
+    if !purges_marker(prepared, &marker)
+        || prepared
+            .requests
+            .iter()
+            .any(|r| r.mark_deleted || r.deleted || r.tier_free_version())
         || !creation.iter().all(|c| {
             c.state == DeleteRecoveryState::Absent
                 || (receipt(c.state)
@@ -2625,13 +2655,12 @@ fn prepared_marker_rollback(states: &BTreeMap<Uuid, Vec<DeleteRecoveryInspection
     purge
         .iter()
         .all(|c| match c.state {
-            DeleteRecoveryState::Absent => c.current_versions == *original,
+            DeleteRecoveryState::Absent => c.current_versions.iter().all(|v| original.contains(v)),
             DeleteRecoveryState::NewPrepared => {
                 c.rollback_data_complete
                     && c.journal.as_ref().is_some_and(|j| {
                         j.bucket_incarnation == Some(incarnation)
                             && j.original_versions == *original
-                            && j.data_dirs.is_empty()
                             && j.matches_prepared_authority(prepared)
                     })
             }
@@ -2677,16 +2706,21 @@ fn marker_source_to_repair(
         match copy.state {
             DeleteRecoveryState::NewPrepared | DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::CommitFinished => {
                 let journal = copy.journal.as_ref()?;
+                if journal.requests.is_empty() && copy.current_digest.is_none() {
+                    continue;
+                }
                 if journal.bucket_incarnation != Some(expected)
                     || journal.original_versions != authority.original_versions
                     || !journal.matches_prepared_authority(authority)
-                    || (copy.current_digest != journal.target_digest && copy.current_digest != journal.original_digest)
+                    || (copy.current_digest != journal.target_digest
+                        && copy.current_digest != journal.original_digest
+                        && !copy.current_versions.contains(source))
                 {
                     return None;
                 }
             }
             DeleteRecoveryState::Absent => {
-                if copy.current_versions.contains(&marker) {
+                if copy.current_digest.is_none() || copy.current_versions.contains(&marker) {
                     continue;
                 }
                 if copy.journal.is_some()
@@ -4846,12 +4880,15 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(report.pending, 0, "{shape}");
-            if shape.ends_with("-source") {
+            if shape.ends_with("-source") || shape == "multiple" {
                 assert_eq!(report.conflicting_transaction, None);
-                assert_eq!(report.committed, 1);
+                assert_eq!(report.committed, if shape == "multiple" { 2 } else { 1 });
                 for disk in &disks {
                     let state = disk.inspect_delete_transaction(bucket, "object", transaction).await.unwrap();
                     assert_eq!(state.current_versions[0].version_id, request.version_id);
+                    if shape == "multiple" {
+                        assert!(state.current_versions.iter().all(|v| v.version_id != Some(oldest)));
+                    }
                 }
                 continue;
             }
@@ -4886,12 +4923,21 @@ mod tests {
             "adopt",
             "empty",
             "sole-witness",
+            "unfinished-witness",
+            "null-purge",
+            "batch",
+            "rollback-batch",
             "rollback-first",
             "rollback-last",
             "empty-source",
         ] {
             let bucket = "partial-marker-gc";
             let (dirs, store, disks) = fixture(bucket).await;
+            let extra = if shape.ends_with("batch") {
+                put(&store, bucket, &[35; 4096], true).await
+            } else {
+                None
+            };
             put(&store, bucket, &[42; 4096], true)
                 .await
                 .expect("write a version before creating the marker");
@@ -4903,7 +4949,7 @@ mod tests {
             let marker_id = Uuid::new_v4();
             let request = FileInfo {
                 name: "object".into(),
-                version_id: Some(marker_id),
+                version_id: (shape != "null-purge").then_some(marker_id),
                 mod_time: Some(time::OffsetDateTime::now_utc()),
                 deleted: true,
                 mark_deleted: true,
@@ -4929,7 +4975,7 @@ mod tests {
                     }
                     continue;
                 }
-                if matches!(shape, "witness" | "sole-witness") && i == 3 {
+                if matches!(shape, "witness" | "sole-witness" | "unfinished-witness") && i == 3 {
                     tokio::fs::remove_file(&metadata_paths[i]).await.unwrap();
                     let authority = disks[1]
                         .inspect_delete_transaction(bucket, "object", transaction)
@@ -4950,6 +4996,9 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                    if shape == "unfinished-witness" {
+                        continue;
+                    }
                     disk.settle_delete_transaction(
                         bucket,
                         "object",
@@ -4980,7 +5029,12 @@ mod tests {
                 .expect("prepare marker creation");
             }
             for (i, disk) in disks.iter().enumerate() {
-                if i != 3 || !matches!(shape, "prepared" | "witness" | "adopt" | "empty" | "sole-witness" | "empty-source") {
+                if i != 3
+                    || !matches!(
+                        shape,
+                        "prepared" | "witness" | "adopt" | "empty" | "sole-witness" | "empty-source" | "unfinished-witness"
+                    )
+                {
                     publish(disk, bucket, transaction).await;
                 }
             }
@@ -5031,7 +5085,17 @@ mod tests {
                 assert_eq!(report.pending, 0);
                 continue;
             }
-            if matches!(shape, "purged" | "unlinked" | "rollback-first" | "rollback-last" | "complete") {
+            if matches!(
+                shape,
+                "purged"
+                    | "unlinked"
+                    | "rollback-first"
+                    | "rollback-last"
+                    | "complete"
+                    | "null-purge"
+                    | "batch"
+                    | "rollback-batch"
+            ) {
                 for disk in &disks[finalized..] {
                     let state = disk.inspect_delete_transaction(bucket, "object", transaction).await.unwrap();
                     disk.settle_delete_transaction(
@@ -5051,7 +5115,39 @@ mod tests {
                 } else {
                     (&disks[1..], 0, Uuid::max())
                 };
-                let purge = applied_at(&store, participants, bucket, Some(marker_id), participants.len(), id).await;
+                let purge = if let Some(extra) = extra {
+                    for disk in participants {
+                        let versions = [marker_id, extra]
+                            .into_iter()
+                            .map(|id| FileInfo {
+                                name: "object".into(),
+                                version_id: Some(id),
+                                ..Default::default()
+                            })
+                            .collect();
+                        let results = disk
+                            .delete_versions_recoverable_with_namespace_owner(
+                                bucket,
+                                vec![crate::disk::FileInfoVersions {
+                                    name: "object".into(),
+                                    versions,
+                                    ..Default::default()
+                                }],
+                                DeleteOptions {
+                                    old_data_dir: Some(id),
+                                    recoverable_delete: true,
+                                    delete_recovery_bucket_incarnation: Some(incarnation),
+                                    ..Default::default()
+                                },
+                                None,
+                            )
+                            .await;
+                        assert_eq!(results, vec![None]);
+                    }
+                    id
+                } else {
+                    applied_at(&store, participants, bucket, request.version_id, participants.len(), id).await
+                };
                 if shape.starts_with("rollback-") {
                     let report = recover().await.expect(shape);
                     assert_eq!(
@@ -5063,6 +5159,9 @@ mod tests {
                         let state = disk.inspect_delete_transaction(bucket, "object", purge).await.unwrap();
                         assert_eq!(state.state, DeleteRecoveryState::Absent);
                         assert_eq!(state.current_versions[0].version_id, Some(marker_id));
+                        if let Some(extra) = extra {
+                            assert!(state.current_versions.iter().any(|v| v.version_id == Some(extra)));
+                        }
                         assert!(discover(disk, bucket, Some("object")).await.unwrap().is_empty());
                     }
                     continue;
@@ -5086,23 +5185,21 @@ mod tests {
                     assert_eq!(recover().await.expect(shape).discovered, 0);
                     continue;
                 }
-                for _ in 0..2 {
-                    let report = recover().await.expect(shape);
-                    assert_eq!(report.conflicting_transaction, Some(transaction));
-                    assert_eq!((report.pending, report.committed, report.blocked), (0, 0, 2));
-                    for (i, disk) in disks.iter().enumerate() {
-                        let state = disk.inspect_delete_transaction(bucket, "object", purge).await.unwrap();
-                        assert_eq!(
-                            state.state,
-                            if i == missing {
-                                DeleteRecoveryState::Absent
-                            } else {
-                                DeleteRecoveryState::QuorumCommitted
-                            }
-                        );
+                let report = recover().await.expect(shape);
+                assert_eq!((report.committed, report.blocked, report.pending), (2, 0, 0), "{shape}");
+                assert_eq!(report.conflicting_transaction, None);
+                for (i, disk) in disks.iter().enumerate() {
+                    let state = disk.inspect_delete_transaction(bucket, "object", purge).await.unwrap();
+                    assert!(state.current_versions.iter().all(|v| !v.deleted), "{shape}");
+                    if let Some(extra) = extra {
+                        assert!(state.current_versions.iter().all(|v| v.version_id != Some(extra)));
+                    }
+                    assert!(discover(disk, bucket, Some("object")).await.unwrap().is_empty());
+                    if i != missing {
                         assert_eq!(tokio::fs::read(&metadata_paths[i]).await.unwrap(), before[i]);
                     }
                 }
+                assert_eq!(recover().await.expect(shape).discovered, 0);
                 continue;
             }
             let applied = tokio::fs::read(&metadata_paths[0]).await.unwrap();
@@ -5119,7 +5216,7 @@ mod tests {
             for (i, disk) in disks.iter().enumerate() {
                 assert!(discover(disk, bucket, Some("object")).await.unwrap().is_empty());
                 let state = disk.inspect_delete_transaction(bucket, "object", transaction).await.unwrap();
-                if matches!(shape, "witness" | "empty" | "sole-witness") && i == 3 {
+                if matches!(shape, "witness" | "empty" | "sole-witness" | "unfinished-witness") && i == 3 {
                     assert!(state.current_digest.is_none());
                 } else {
                     assert_eq!(state.current_versions[0].version_id, Some(marker_id), "{shape}");
@@ -5311,6 +5408,9 @@ mod tests {
         let mut mixed = vec![witness, divergent[1].clone()];
         assert!(has_versioned_conflict(&mixed, Some(incarnation), None));
         mixed.push(divergent[0].clone());
+        let mut empty_requests = mixed.clone();
+        empty_requests[0].journal.as_mut().unwrap().requests.clear();
+        assert!(has_versioned_conflict(&empty_requests, Some(incarnation), None));
         assert!(has_versioned_conflict(&mixed, Some(incarnation), None));
         mixed[0].journal.as_mut().unwrap().original_versions = mixed[1].current_versions.clone();
         assert!(!has_versioned_conflict(&mixed, Some(incarnation), None));
