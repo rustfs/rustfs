@@ -66,11 +66,11 @@ class Lane:
             (directory / "rerun-junit.xml").write_text(junit(rerun))
         return directory
 
-    def compare(self, targets=None):
+    def compare(self, targets=None, target_jobs_result="success"):
         summary = self.root / "summary.json"
         code, out, err = run("compare", "--targets-json", json.dumps(targets or TARGETS),
                              "--reports", str(self.reports), "--tolerated", str(self.tolerated),
-                             "--json", str(summary))
+                             "--target-jobs-result", target_jobs_result, "--json", str(summary))
         data = json.loads(summary.read_text()) if summary.exists() else None
         return code, out, err, data
 
@@ -182,6 +182,32 @@ class CompareTests(unittest.TestCase):
         code, _, _, data = lane.compare()
         self.assertEqual(code, 1)
         self.assertEqual(data["flaky"]["candidate-legacy"], [])
+
+    def test_attempted_rerun_without_report_fails_even_when_first_results_match(self):
+        for marker in ("rerun=attempted", "rerun_exit=2"):
+            with self.subTest(marker=marker):
+                lane = Lane(self)
+                states = {**BASE, "test_a": "fail"}
+                lane.target("reference", states)
+                directory = lane.target("candidate-legacy", states)
+                (directory / "target.txt").write_text(f"first_run_exit=1\n{marker}\n")
+                code, _, err, _ = lane.compare()
+                self.assertEqual(code, 2)
+                self.assertIn("an attempted rerun produced no JUnit report", err)
+
+    def test_target_failure_cannot_render_pass_for_matching_reports(self):
+        lane = Lane(self)
+        states = {**BASE, "test_a": "fail"}
+        lane.target("reference", states)
+        directory = lane.target("candidate-legacy", states)
+        (directory / "target.txt").write_text("first_run_exit=1\nrerun=skipped-over-cap\n")
+        self.assertEqual(lane.compare()[0], 0, "an explicit over-cap skip can use the first report")
+
+        code, out, err, data = lane.compare(target_jobs_result="failure")
+        self.assertEqual(code, 1, err)
+        self.assertEqual(data["target_jobs_result"], "failure")
+        self.assertIn("Target jobs finished with `failure`", out)
+        self.assertIn("Result: **FAIL**", out)
 
     def test_incomplete_rerun_cannot_pass_when_first_run_failures_match(self):
         lane = Lane(self)

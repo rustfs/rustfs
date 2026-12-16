@@ -134,11 +134,30 @@ def read_selected(path):
     return nodeids, by_case
 
 
+def validate_run_metadata(directory, rerun_path):
+    path = directory / "target.txt"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InputError(f"{path}: cannot read target run metadata: {exc}") from exc
+    attempted = any(line == "rerun=attempted" or line.startswith("rerun_exit=") for line in lines)
+    if attempted and not rerun_path.is_file():
+        raise InputError(f"{rerun_path}: an attempted rerun produced no JUnit report")
+    for line in lines:
+        name, _, value = line.partition("=")
+        if name in ("first_run_exit", "rerun_exit") and value not in ("0", "1"):
+            raise InputError(f"{path}: target run reported {name}={value}")
+
+
 def target_states(directory):
     """Return the selected ids, final states, flaky ids, and rerun states."""
     directory = Path(directory)
     if not directory.is_dir():
         raise InputError(f"{directory}: report directory is missing")
+    rerun_path = directory / "rerun-junit.xml"
+    validate_run_metadata(directory, rerun_path)
     nodeids, by_case = read_selected(directory / "selected-nodeids.txt")
     try:
         first, _ = junit_diff.parse_report(str(directory / "junit.xml"), reject_infrastructure=True)
@@ -150,7 +169,6 @@ def target_states(directory):
     states = {by_case[case]: state for case, state in first.items()}
     flaky = []
     rerun_states = {}
-    rerun_path = directory / "rerun-junit.xml"
     if rerun_path.exists():
         try:
             rerun, _ = junit_diff.parse_report(str(rerun_path), reject_infrastructure=True)
@@ -235,7 +253,7 @@ def count(states):
     return result
 
 
-def compare(targets, reports, tolerated_path):
+def compare(targets, reports, tolerated_path, *, target_jobs_result="success"):
     reference = next(t["name"] for t in targets if t["binary"] == "reference")
     candidates = [t["name"] for t in targets if t["binary"] == "candidate"]
     tolerated = read_tolerated(tolerated_path, set(candidates))
@@ -268,6 +286,7 @@ def compare(targets, reports, tolerated_path):
                       for name, run in runs.items()}
     return {
         "reference": reference,
+        "target_jobs_result": target_jobs_result,
         "candidates": candidates,
         "selected": len(selected),
         "counts": {name: count(run[1]) for name, run in runs.items()},
@@ -280,12 +299,14 @@ def compare(targets, reports, tolerated_path):
 
 
 def failed(summary):
-    return bool(summary["stale_tolerated"] or summary["incomplete"] or summary["skipped_reruns"]
+    return bool(summary["target_jobs_result"] != "success" or summary["stale_tolerated"] or summary["incomplete"] or summary["skipped_reruns"]
                 or any(not d["tolerated"] for d in summary["differences"]))
 
 
 def render(summary):
     out = ["## s3-tests reference parity", ""]
+    if summary["target_jobs_result"] != "success":
+        out += [f"Target jobs finished with `{summary['target_jobs_result']}`.", ""]
     out.append(f"Reference target `{summary['reference']}`; {summary['selected']} selected node ids per target.")
     out += ["", "| Target | pass | fail | skip | missing | flaky (passed on rerun) |", "|---|---:|---:|---:|---:|---:|"]
     for name, c in summary["counts"].items():
@@ -328,6 +349,7 @@ def main(argv=None):
     cmp_.add_argument("--targets-json", required=True)
     cmp_.add_argument("--reports", required=True)
     cmp_.add_argument("--tolerated", required=True)
+    cmp_.add_argument("--target-jobs-result", choices=("success", "failure", "cancelled", "skipped"), default="success")
     cmp_.add_argument("--markdown", help="write the summary table here (appended)")
     cmp_.add_argument("--json", help="write the machine-readable summary here")
     args = parser.parse_args(argv)
@@ -345,7 +367,7 @@ def main(argv=None):
                 print(name)
         else:
             targets = validate_targets(json.loads(args.targets_json))
-            summary = compare(targets, args.reports, args.tolerated)
+            summary = compare(targets, args.reports, args.tolerated, target_jobs_result=args.target_jobs_result)
             text = render(summary)
             print(text)
             if args.markdown:

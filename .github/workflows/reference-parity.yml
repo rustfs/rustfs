@@ -259,6 +259,7 @@ jobs:
             exit 0
           fi
           printf '%s\n' "$failures" > "$RUNNER_TEMP/rerun-tests.txt"
+          echo "rerun=attempted" >> "$report/target.txt"
           status=0
           run_suite "$RUNNER_TEMP/rerun-tests.txt" rerun || status=$?
           echo "rerun_exit=$status" >> "$report/target.txt"
@@ -456,14 +457,11 @@ jobs:
           python3 scripts/s3-tests/reference_parity.py compare \
             --targets-json "$TARGETS" \
             --reports parity \
+            --target-jobs-result "$S3TESTS_RESULT" \
             --tolerated .config/reference-parity-tolerated.txt \
             --markdown "$GITHUB_STEP_SUMMARY" \
             --json parity/diff.json > parity/diff.md || status=$?
           cat parity/diff.md
-          if [[ "$S3TESTS_RESULT" != "success" ]]; then
-            echo "::error::s3-tests target jobs finished with '$S3TESTS_RESULT'"
-            status=1
-          fi
           exit "$status"
 
       - name: Upload parity diff
