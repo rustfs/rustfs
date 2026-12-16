@@ -294,7 +294,8 @@ impl VectorTextBuildRequests {
             resource,
             action: VectorMaintenanceQueuedAction::TextBuild(checkpoint),
         };
-        if matches!(queue.push(target), Ok(true)) {
+        // A full queue can still hold ready work after node admission recovers.
+        if matches!(queue.push(target), Ok(true) | Err(_)) {
             self.ready.notify_one();
         }
     }
@@ -2600,24 +2601,29 @@ mod vector_queue_tests {
         }
     }
 
+    fn text_scheduler(
+        requests: Arc<VectorTextBuildRequests>,
+        queue_capacity: usize,
+    ) -> TableCatalogStoreResult<VectorMaintenanceScheduler<crate::test_support::TestCatalogObjectBackend>> {
+        VectorMaintenanceScheduler::new(
+            VectorMaintenanceRuntimeConfig {
+                enabled: false,
+                queue_capacity: NonZeroUsize::new(queue_capacity).unwrap(),
+                text_build_requests: Some(requests),
+                ..enabled_config()
+            },
+            crate::test_support::TestCatalogObjectBackend::default(),
+            Arc::new(ControlledSource),
+            Arc::new(NoExecution),
+            execution_identity(),
+            None,
+        )
+    }
+
     #[test]
     fn vector_text_build_requests_share_queue_limits_and_rotate_across_indexes() {
         let requests = Arc::new(VectorTextBuildRequests::default());
-        let scheduler = || {
-            VectorMaintenanceScheduler::new(
-                VectorMaintenanceRuntimeConfig {
-                    enabled: false,
-                    queue_capacity: NonZeroUsize::new(4).unwrap(),
-                    text_build_requests: Some(requests.clone()),
-                    ..enabled_config()
-                },
-                crate::test_support::TestCatalogObjectBackend::default(),
-                Arc::new(ControlledSource),
-                Arc::new(NoExecution),
-                execution_identity(),
-                None,
-            )
-        };
+        let scheduler = || text_scheduler(requests.clone(), 4);
         let first = resource(Uuid::from_u128(1));
         let second = resource(Uuid::from_u128(2));
         let third = resource(Uuid::from_u128(3));
@@ -2650,6 +2656,35 @@ mod vector_queue_tests {
         let restarted = scheduler().unwrap();
         requests.enqueue(third, (id, 0));
         assert_eq!(restarted.queue.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn vector_full_text_queue_wakes_waiting_work_after_admission_recovers() {
+        let requests = Arc::new(VectorTextBuildRequests::default());
+        let mut scheduler = text_scheduler(requests.clone(), 2).unwrap();
+        let token = CancellationToken::new();
+        let first = resource(Uuid::from_u128(1));
+        let second = resource(Uuid::from_u128(2));
+        // Hold the only compute permit without a worker whose completion could wake the scheduler.
+        let busy = scheduler
+            .budgets
+            .try_admit(&second.identity().unwrap(), VectorMaintenanceLane::Compute)
+            .unwrap();
+        requests.enqueue(first.clone(), (Uuid::from_u128(3), 0));
+        assert!(requests.ready.notified().now_or_never().is_some());
+        assert_eq!(scheduler.start_ready(&token).await.unwrap(), 0);
+        assert_eq!(scheduler.queue.len(), 1);
+        drop(busy);
+
+        requests.enqueue(second, (Uuid::from_u128(4), 0));
+        assert!(requests.ready.notified().now_or_never().is_some(), "a full queue must wake waiting work");
+        let (waiting, _permit) = scheduler
+            .queue
+            .try_admit(VectorMaintenanceLane::Compute, &mut Vec::new())
+            .unwrap()
+            .expect("the original build should be ready immediately");
+        assert_eq!(waiting.target.resource, first);
+        assert_eq!(scheduler.queue.len(), 0);
     }
 
     #[test]
