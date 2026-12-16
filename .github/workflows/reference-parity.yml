@@ -54,6 +54,8 @@ on:
       - ".config/reference-parity-targets.toml"
       - ".config/reference-parity-tolerated.txt"
       - "scripts/s3-tests/reference_parity.py"
+      - "scripts/s3-tests/report_compat.py"
+      - "scripts/s3-tests/run.sh"
       - "scripts/junit_diff.py"
       - "crates/e2e_test/src/dual_stack_differential/**"
       - "crates/gateway-adapter/tests/fixtures/observability-contract.json"
@@ -199,7 +201,7 @@ jobs:
 
       - name: Run implemented s3-tests
         run: |
-          set -uo pipefail
+          set -euo pipefail
           report="parity/$TARGET_NAME"
           harness="artifacts/s3tests-single"
 
@@ -208,9 +210,9 @@ jobs:
           run_suite() {
             local list="$1" label="$2" root port
             root="${RUNNER_TEMP}/rustfs-s3tests-${label}"
-            rm -rf "$harness" "$root"
-            mkdir -p "$root"
-            port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+            rm -rf "$harness" "$root" || return 2
+            mkdir -p "$root" || return 2
+            port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')" || return 2
             env DEPLOY_MODE=binary \
               RUSTFS_BINARY="$TARGET_BINARY" \
               TEST_MODE=single \
@@ -223,8 +225,8 @@ jobs:
               ./scripts/s3-tests/run.sh
           }
 
-          # A run is usable only if it produced a JUnit report; test failures
-          # are data for the comparison, a missing report is a lane failure.
+          # A pytest failure (exit 1) is comparison data when JUnit exists.
+          # Keep evidence before rejecting a missing report or a runner error.
           keep() {
             local prefix="$1"
             for file in pytest.log compat-report.md; do
@@ -235,10 +237,15 @@ jobs:
             cp "$harness/junit.xml" "$report/${prefix}junit.xml"
           }
 
-          run_suite "" first
-          echo "first_run_exit=$?" >> "$report/target.txt"
-          keep "" || exit 1
-          cp "$harness/selected-nodeids.txt" "$report/selected-nodeids.txt" || exit 1
+          status=0
+          run_suite "" first || status=$?
+          echo "first_run_exit=$status" >> "$report/target.txt"
+          keep ""
+          cp "$harness/selected-nodeids.txt" "$report/selected-nodeids.txt"
+          if (( status > 1 )); then
+            echo "::error::$TARGET_NAME first run stopped with runner exit $status"
+            exit "$status"
+          fi
 
           failures="$(python3 scripts/s3-tests/reference_parity.py failed --report "$report")" || exit 1
           count="$(printf '%s' "$failures" | grep -c . || true)"
@@ -252,9 +259,15 @@ jobs:
             exit 0
           fi
           printf '%s\n' "$failures" > "$RUNNER_TEMP/rerun-tests.txt"
-          run_suite "$RUNNER_TEMP/rerun-tests.txt" rerun
-          echo "rerun_exit=$?" >> "$report/target.txt"
-          keep rerun- || exit 1
+          echo "rerun=attempted" >> "$report/target.txt"
+          status=0
+          run_suite "$RUNNER_TEMP/rerun-tests.txt" rerun || status=$?
+          echo "rerun_exit=$status" >> "$report/target.txt"
+          keep rerun-
+          if (( status > 1 )); then
+            echo "::error::$TARGET_NAME rerun stopped with runner exit $status"
+            exit "$status"
+          fi
 
       - name: Upload target report
         if: always()
@@ -400,15 +413,17 @@ jobs:
           set -euo pipefail
           export no_proxy="$NO_PROXY"
           test -x "$RUSTFS_E2E_REFERENCE_BINARY"
+          # Hold one verified binary receipt across all four exact selections.
+          python3 scripts/e2e_binary.py run --features e2e-test-hooks -- bash -seuo pipefail <<'CONTRACTS'
           failed=0
           for contract in observability middleware; do
             for side in reference current; do
               name="dual_stack_differential::${contract}_contract::${side}_${contract}_contract"
-              python3 scripts/e2e_binary.py run --features e2e-test-hooks -- \
-                cargo nextest run --locked -p e2e_test --lib --no-tests fail -E "test(=$name)" || failed=1
+              cargo nextest run --locked -p e2e_test --lib --no-tests fail -E "test(=$name)" </dev/null || failed=1
             done
           done
           exit "$failed"
+          CONTRACTS
 
   compare:
     name: Compare targets
@@ -433,23 +448,20 @@ jobs:
           TARGETS: ${{ needs.plan.outputs.targets }}
           S3TESTS_RESULT: ${{ needs.s3tests.result }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           mkdir -p parity
           for dir in parity-download/reference-parity-report-*; do
             if [[ -d "$dir" ]]; then mv "$dir" "parity/${dir#parity-download/reference-parity-report-}"; fi
           done
+          status=0
           python3 scripts/s3-tests/reference_parity.py compare \
             --targets-json "$TARGETS" \
             --reports parity \
+            --target-jobs-result "$S3TESTS_RESULT" \
             --tolerated .config/reference-parity-tolerated.txt \
             --markdown "$GITHUB_STEP_SUMMARY" \
-            --json parity/diff.json > parity/diff.md
-          status=$?
+            --json parity/diff.json > parity/diff.md || status=$?
           cat parity/diff.md
-          if [[ "$S3TESTS_RESULT" != "success" ]]; then
-            echo "::error::s3-tests target jobs finished with '$S3TESTS_RESULT'"
-            status=1
-          fi
           exit "$status"
 
       - name: Upload parity diff

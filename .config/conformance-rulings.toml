@@ -327,15 +327,6 @@ failures = [
 expires = 2027-02-01
 
 [[ruling]]
-case = "c-lifecycle-0013"
-ledger = "rustfs/backlog#2684"
-reason = "Official 1.0.5 parity: NoSuchLifecycleConfiguration message includes a trailing period and omits HostId."
-failures = [
-  "[expect/body.exact_utf8] at /expect/body: exchange #1, attempt 1: bodies differ at byte 138 (expected 220 bytes, observed 192 bytes)\n    expected: …ation does not exist</Message><RequestId>__REDACTED__</Reque…\n    observed: …ation does not exist.</Message><RequestId>__REDACTED__</Requ…",
-]
-expires = 2027-02-01
-
-[[ruling]]
 case = "c-location-0001"
 ledger = "rustfs/backlog#2684"
 reason = "Official 1.0.5 parity: single-region server rejects creating the foreign-region fixture bucket with status 400."

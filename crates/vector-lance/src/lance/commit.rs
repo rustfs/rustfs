@@ -920,23 +920,26 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         Box::pin(async move {
             let search = &snapshot.info.index.search;
             let build = search.build.as_ref().ok_or(LanceManifestError::ExpectedHeadConflict)?;
-            // Reserve for the projected records, decoded metadata, and term dictionaries.
-            let _memory = self.inner.objects.budget_memory(64 * 1024 * 1024)?;
-            let records = dataset::text_build_batch(&snapshot.dataset, build.max_fragment_id).await?;
+            // The scan and encoded chunks are temporary. Reserve the retained
+            // Arrow batch separately until the merge and publication finish.
+            let memory = self.inner.objects.budget_memory(64 * 1024 * 1024)?;
+            let batch = dataset::text_build_batch(
+                &snapshot.dataset,
+                build.max_fragment_id,
+                &snapshot.info.index,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                || self.inner.objects.check_admission(),
+            )
+            .await?;
             self.inner.objects.check_admission()?;
-            if records.is_empty() {
+            let Some(batch) = batch else {
+                drop(memory);
                 return self.commit_search(snapshot.dataset, request, search.after_batch(true)?).await;
-            }
+            };
             let mut handler = self.handler(Some(request));
             handler.write_metadata.search = Some(search.after_batch(false)?);
-            let index = snapshot.info.index;
-            let batch = tokio::task::spawn_blocking(move || dataset::record_batch(&records, &index))
-                .await
-                .map_err(|source| LanceManifestError::Storage {
-                    operation: "compute historical text terms",
-                    source: Box::new(source),
-                })??;
             let _batch = self.inner.objects.budget_batch(batch.get_array_memory_size() as u64)?;
+            drop(memory);
             let handler = Arc::new(handler);
             dataset::put(snapshot.dataset, batch, handler.clone()).await?;
             Ok(handler)

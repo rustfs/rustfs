@@ -1260,6 +1260,33 @@ fn inline_metadata_rollback_dir_avoids_real_data_dir_collision() {
 }
 
 #[tokio::test]
+async fn rename_data_keeps_previous_inline_shards_across_append_and_replacement() {
+    let dir = tempfile::tempdir().expect("create disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "inline-history";
+    let object = "dir/object";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+
+    let path = dir.path().join(bucket).join(object).join(STORAGE_FORMAT_FILE);
+    let mut expected = FileMeta::new();
+    for (index, id) in [1, 2, 0, 1, 0, 3].into_iter().enumerate() {
+        let bytes = Bytes::from(vec![index as u8; 2048]);
+        let mut fi = test_file_info(object, Uuid::from_u128(id), None, Some(bytes));
+        fi.set_inline_data();
+        expected.add_version(fi.clone()).expect("build owned metadata");
+        let result = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, &format!("stage-{index}"), fi, bucket, object)
+            .await
+            .expect("commit version");
+        assert_eq!(result.sign, rename_data_versions_signature(&expected));
+        let bytes = fs::read(&path).await.expect("reopen committed metadata");
+        assert_eq!(FileMeta::load(&bytes).expect("decode versions"), expected);
+    }
+}
+
+#[tokio::test]
 async fn inline_overwrite_does_not_report_rollback_dir_for_cleanup() {
     let dir = tempfile::tempdir().expect("temp dir should be created");
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("temp dir should be utf8")).expect("endpoint should parse");
@@ -14058,6 +14085,80 @@ async fn test_walk_dir_prefix_marker_with_children_is_unique() {
 #[tokio::test]
 async fn test_walk_dir_prefix_marker_skips_plain_object_and_parts() {
     assert_walk_dir_prefix_marker_entries(true).await;
+}
+
+#[tokio::test]
+async fn walk_dir_reports_completed_directory_progress_on_opt_in() {
+    use rustfs_filemeta::MetacacheReader;
+
+    let root = tempfile::tempdir().expect("temporary disk should be created");
+    let bucket = "test-bucket";
+    let bucket_dir = root.path().join(bucket);
+    for directory in ["a", "a-x", "b/child", "z"] {
+        fs::create_dir_all(bucket_dir.join(directory))
+            .await
+            .expect("physical directory should be created");
+    }
+
+    let marker_name = "b/";
+    let marker_dir = bucket_dir.join(encode_dir_object(marker_name));
+    fs::create_dir_all(&marker_dir)
+        .await
+        .expect("marker directory should be created");
+    let mut marker = FileInfo::new(marker_name, 1, 1);
+    marker.mod_time = Some(OffsetDateTime::now_utc());
+    let mut metadata = FileMeta::default();
+    metadata.add_version(marker).expect("marker metadata should be valid");
+    let bytes = metadata.marshal_msg().expect("marker metadata should encode");
+    fs::write(marker_dir.join(STORAGE_FORMAT_FILE), &bytes)
+        .await
+        .expect("marker metadata should be written");
+
+    let endpoint =
+        Endpoint::try_from(root.path().to_str().expect("disk path should be UTF-8")).expect("disk endpoint should parse");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should initialize");
+
+    let mut default_entries = None;
+    for report_directory_progress in [false, true] {
+        let (reader, mut writer) = tokio::io::duplex(65536);
+        disk.walk_dir(
+            WalkDirOptions {
+                bucket: bucket.to_owned(),
+                recursive: true,
+                report_directory_progress,
+                ..Default::default()
+            },
+            &mut writer,
+        )
+        .await
+        .expect("bucket walk should succeed");
+        let entries = MetacacheReader::new(reader)
+            .read_all()
+            .await
+            .expect("walk output should decode");
+        let (progress, entries): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| entry.name.is_empty());
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.name == marker_name && entry.metadata == bytes)
+                .count(),
+            1,
+            "the directory marker must retain its object metadata"
+        );
+        let entries: Vec<_> = entries.into_iter().map(|entry| (entry.name, entry.metadata)).collect();
+
+        if report_directory_progress {
+            assert_eq!(Some(entries), default_entries, "progress must preserve ordinary walk rows");
+            let directories: Vec<_> = progress
+                .iter()
+                .map(|entry| std::str::from_utf8(&entry.metadata).expect("progress path should be UTF-8"))
+                .collect();
+            assert_eq!(directories, ["a-x/", "a/", "b/", "b/child/", "z/"]);
+        } else {
+            assert!(progress.is_empty(), "progress requires explicit opt-in");
+            default_entries = Some(entries);
+        }
+    }
 }
 
 #[tokio::test]

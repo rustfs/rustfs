@@ -5045,16 +5045,13 @@ impl DefaultObjectUsecase {
             (None, None, None)
         };
 
-        let metadata_filter_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-        let metadata = collect_object_metadata_btree(&info.user_defined);
-        record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_METADATA_FILTER, metadata_filter_start);
         let output_struct_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let parts_count = Self::get_object_parts_count(part_number, &info);
         let response_etag = crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await;
         let replication_check = replication_request_authorized(envelope)
             && get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
         let tag_count = readable_object_tag_count(envelope, &info.user_tags, version_requested, replication_check).await?;
-        let output = GetObjectOutputFacts {
+        let mut output = GetObjectOutputFacts {
             body: Some(body),
             etag: response_etag.as_deref().map(ResponseEtag::from_stored),
             dto: gateway_dto::GetObjectOutput {
@@ -5069,7 +5066,6 @@ impl DefaultObjectUsecase {
                 content_disposition,
                 content_range,
                 parts_count,
-                metadata,
                 website_redirect_location: has_amz_meta
                     .then(|| info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned())
                     .flatten(),
@@ -5092,6 +5088,9 @@ impl DefaultObjectUsecase {
             },
         };
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_OUTPUT_STRUCT_BUILD, output_struct_start);
+        let metadata_filter_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
+        output.dto.metadata = collect_object_metadata_btree(info.user_defined);
+        record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_METADATA_FILTER, metadata_filter_start);
 
         Ok(GetObjectOutputContext {
             output,

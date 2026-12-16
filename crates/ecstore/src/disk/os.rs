@@ -15764,6 +15764,22 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
+fn fresh_native_test_root(parent: &Path) -> PathBuf {
+    // History outlives a TempDir. Keep reused inodes allocated under the
+    // fixture parent so the next directory gets a different identity.
+    let mut index = 0;
+    loop {
+        let root = parent.join(format!("root-{index}"));
+        std::fs::create_dir(&root).expect("create native test root");
+        let identity = native_root_identity(&root).expect("native root identity");
+        if !NATIVE_PUBLICATION_HISTORY.lock().roots.contains_key(&identity) {
+            return root;
+        }
+        index += 1;
+    }
+}
+
+#[cfg(all(test, unix))]
 mod native_creation_history_tests {
     use super::*;
 
@@ -15777,8 +15793,8 @@ mod native_creation_history_tests {
 
     impl NativeFixture {
         fn new() -> Self {
-            let temp = tempfile::tempdir().expect("native root");
-            let root = std::fs::canonicalize(temp.path()).expect("canonical root");
+            let temp = tempfile::tempdir().expect("native parent");
+            let root = fresh_native_test_root(&std::fs::canonicalize(temp.path()).expect("canonical parent"));
             let registration = register_native_publication_root(&root, &root).expect("native registration");
             let backend = Arc::new(super::super::local::StdBackend::new(root.clone()));
             Self {
@@ -16064,8 +16080,7 @@ mod native_creation_history_tests {
     #[test]
     fn physical_alias_reuse_is_unknown_and_backend_identity_is_real() {
         let temp = tempfile::tempdir().expect("alias parent");
-        let root = temp.path().join("root");
-        std::fs::create_dir(&root).expect("first physical root");
+        let root = fresh_native_test_root(temp.path());
         let old = register_native_publication_root(&root, &root).expect("first registration");
         let backend: Arc<dyn super::super::local::LocalIoBackend> = Arc::new(super::super::local::StdBackend::new(root.clone()));
         let id = uuid::Uuid::new_v4();
@@ -16095,12 +16110,12 @@ mod fd_relative_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let temp = tempfile::tempdir().expect("temporary disk");
-        let root = PublicationRoot::new(temp.path()).expect("pinned root");
+        let path = fresh_native_test_root(temp.path());
+        let root = PublicationRoot::new(&path).expect("pinned root");
         let io_path = root.io_path().to_path_buf();
         let proc_alias: PathBuf = io_path.components().collect();
-        let reg = register_native_publication_root(temp.path(), &io_path).expect("register root");
-        let backend: Arc<dyn super::super::local::LocalIoBackend> =
-            Arc::new(super::super::local::StdBackend::new(temp.path().to_path_buf()));
+        let reg = register_native_publication_root(&path, &io_path).expect("register root");
+        let backend: Arc<dyn super::super::local::LocalIoBackend> = Arc::new(super::super::local::StdBackend::new(path));
         let disk_id = uuid::Uuid::new_v4();
 
         let bucket_a = format!("proc-fast-a-{}", uuid::Uuid::new_v4());
@@ -16159,9 +16174,10 @@ mod fd_relative_tests {
         drop(stat_guard);
         assert!(!validate_native_creation_witnesses(std::slice::from_ref(&witness_b)));
 
-        // Dropping the last strong owner of the root directory fd retires the live proc entry and falls back to stat.
+        // Retire the last strong reference but keep the fd reserved. Otherwise
+        // a concurrent root can claim the same proc alias before the assertion.
         assert!(NATIVE_PUBLICATION_HISTORY.lock().live_proc_roots.contains_key(&proc_alias));
-        drop(root);
+        let _directory = Arc::try_unwrap(root.directory).expect("sole directory owner");
         let stat_hits_hook = Arc::clone(&stat_hits);
         let _stat_guard = prepared_publication_test_hooks::install_at(
             prepared_publication_test_hooks::Stage::NativeRootIdentity,
@@ -16272,6 +16288,7 @@ mod fd_relative_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(dst_dir_fsync_group_commit)]
     async fn guarded_publication_reuses_parents_and_syncs_without_changing_bytes() {
         for grouped in [false, true] {
             let _grouping = set_dst_dir_fsync_group_commit_for_test(grouped);

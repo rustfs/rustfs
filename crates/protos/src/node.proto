@@ -1355,6 +1355,8 @@ message TierMutationPrepareRequest {
   uint32 version = 1;
   string mutation_id = 2;
   bytes canonical_payload = 3;
+  // A fresh UUID challenge for the optional owner-lock capability proof.
+  bytes owner_lock_challenge = 4;
 }
 
 message TierMutationCommitRequest {
@@ -1389,6 +1391,9 @@ message TierMutationControlResponse {
   optional string error_info = 4;
   bytes response_proof = 5;
   TierMutationFailureClass failure_class = 6;
+  // Optional signed owner-lock capability on a successful Prepare.
+  bytes owner_lock_epoch = 7;
+  bytes owner_lock_proof = 8;
 }
 
 message GetLiveEventsRequest {
