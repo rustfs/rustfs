@@ -3138,7 +3138,8 @@ async fn text_build_reopens_checkpoints_and_preserves_concurrent_updates_and_his
     let (other, _, competing) = text_request(&fixture, 703).await;
     let base = adapter.maintenance_base(&access, &stale).await.unwrap();
     let duplicate = other.maintenance_base(&access, &competing).await.unwrap();
-    let limit = NonZeroUsize::new(records.len()).unwrap();
+    // Allow one extra hit so the query limit cannot hide surplus rows.
+    let limit = NonZeroUsize::new(records.len() + 1).unwrap();
     assert!(base.text_matches(&[("private", "amber")], limit, None).await.is_err());
     adapter.build_text_batch(base, stale).await.unwrap();
     assert!(other.build_text_batch(duplicate, competing).await.is_err());
@@ -3191,7 +3192,17 @@ async fn text_build_reopens_checkpoints_and_preserves_concurrent_updates_and_his
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].key, key);
     }
-    assert_eq!(active.text_matches(&[("body", "run")], limit, None).await.unwrap().len(), records.len());
+    let mut expected_keys = records
+        .iter()
+        .map(|record| record.key.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    expected_keys.remove("B");
+    expected_keys.insert("D");
+    let hits = active.text_matches(&[("body", "run")], limit, None).await.unwrap();
+    assert_eq!(hits.len(), expected_keys.len());
+    for hit in hits {
+        assert!(expected_keys.remove(hit.key.as_str()), "unexpected or duplicate key: {}", hit.key);
+    }
     let old = latest
         .open_committed_version(&access, &resource, NonZeroU64::new(initial.info().manifest_version).unwrap())
         .await
