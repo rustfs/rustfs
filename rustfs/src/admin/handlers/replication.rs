@@ -854,9 +854,9 @@ impl Operation for SetRemoteTargetHandler {
         if replacing_connection {
             validate_remote_target_tls_settings(&remote_target)?;
 
-            let Ok(target_url) = remote_target.url() else {
-                return Err(s3_error!(InvalidRequest, "invalid target url"));
-            };
+            let target_url = remote_target
+                .url()
+                .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid target url: {err}")))?;
 
             let same_target = rustfs_utils::net::is_local_host(
                 target_url.host().unwrap_or(Host::Domain("localhost")),
@@ -4002,6 +4002,36 @@ mod target_repair_tests {
                 );
                 assert_published_targets(&stale).await;
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn target_create_rejects_an_endpoint_that_is_not_an_origin() {
+        temp_env::async_with_vars(ORDINARY_TARGET_ENV, async {
+            let (_temp, _env) = test_env().await;
+            let server = RemoteTargetServer::start().await;
+            for suffix in ["/prefix", "/prefix/", "/?x=1"] {
+                let mut target = server.target();
+                target.endpoint = format!("{}{suffix}", server.endpoint);
+                let error = repair(&target, "")
+                    .await
+                    .expect_err("an endpoint that is not an origin must be rejected");
+                assert_eq!(error.code(), &S3ErrorCode::InvalidRequest, "{suffix}: {error}");
+                assert!(
+                    error.to_string().contains("without a path, query or fragment"),
+                    "{suffix}: unexpected error: {error}"
+                );
+            }
+            assert!(
+                BucketTargetSys::get()
+                    .list_bucket_targets(BUCKET)
+                    .await
+                    .map(|targets| targets.targets.is_empty())
+                    .unwrap_or(true),
+                "a rejected target must not be persisted"
+            );
         })
         .await;
     }

@@ -282,6 +282,12 @@ impl BucketTarget {
     pub fn is_empty(self) -> bool {
         self.target_bucket.is_empty() && self.endpoint.is_empty() && self.arn.is_empty()
     }
+    /// The target origin, `scheme://host[:port]`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the endpoint does not parse or is not an origin; see
+    /// [`validate_endpoint_origin`](crate::bucket::remote_s3_client::validate_endpoint_origin).
     pub fn url(&self) -> Result<Url> {
         let trimmed = self.endpoint.trim();
         let host_and_path = trimmed
@@ -289,7 +295,9 @@ impl BucketTarget {
             .or_else(|| trimmed.strip_prefix("http://"))
             .unwrap_or(trimmed);
         let scheme = if self.secure { "https" } else { "http" };
-        Url::parse(&format!("{}://{}", scheme, host_and_path)).map_err(Error::other)
+        let url = Url::parse(&format!("{}://{}", scheme, host_and_path)).map_err(Error::other)?;
+        crate::bucket::remote_s3_client::validate_endpoint_origin(&url).map_err(Error::other)?;
+        Ok(url)
     }
 }
 
