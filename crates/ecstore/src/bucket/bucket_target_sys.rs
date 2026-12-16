@@ -3476,6 +3476,9 @@ impl TargetClient {
                 Ok(res) => Ok(res.version_id().map(ToOwned::to_owned)),
                 Err(e) => match e {
                     SdkError::ServiceError(service_err) => {
+                        // Kept so a caller can tell a refused version id (400)
+                        // from other failures that carry the same code.
+                        let status = StatusCode::from_u16(service_err.raw().status().as_u16()).ok();
                         let err = service_err.into_err();
                         let meta = err.meta();
                         let error = match (meta.code(), meta.message()) {
@@ -3486,7 +3489,7 @@ impl TargetClient {
                         };
                         Err(S3ClientError::with_metadata(
                             error,
-                            None,
+                            status,
                             meta.code().map(ToOwned::to_owned),
                             meta.message().map(ToOwned::to_owned),
                         ))

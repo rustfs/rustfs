@@ -3038,6 +3038,15 @@ mod tests {
             .await
             .expect_err("a foreign version id must be rejected on GET too");
         assert_sdk_error!(get_rejected, 400, "InvalidArgument");
+        let delete_rejected = client
+            .delete_object()
+            .bucket("target-bucket")
+            .key("key")
+            .version_id(foreign)
+            .send()
+            .await
+            .expect_err("a foreign version id must be rejected on DELETE too");
+        assert_sdk_error!(delete_rejected, 400, "InvalidArgument");
         let held = client
             .head_object()
             .bucket("target-bucket")

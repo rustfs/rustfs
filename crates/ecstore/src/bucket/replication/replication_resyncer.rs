@@ -855,6 +855,12 @@ fn replica_head_fallback<'a>(
         if !format_mismatch && !head_object_not_found(err) {
             return None;
         }
+        // A target that rejects the source id cannot address it: it mints its
+        // own ids. Learn it here too, so a later purge on this client
+        // addresses the replica it locates instead of the source id.
+        if rejects_source_version_id(err) {
+            tgt_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        }
         if let Some(ledger_version_id) = ledger_version_id {
             // A ledger entry is direct evidence of the identity contract; it
             // survives a restart while the runtime verdict cache does not.
@@ -974,6 +980,12 @@ fn replica_head_fallback<'a>(
                     _ => location.any_version_id(),
                 };
                 let ambiguous = matches!(location, ReplicaLocation::Ambiguous { .. });
+                if let Some(assigned_version_id) = assigned_version_id
+                    && source_version_id.is_none_or(|source| source.to_string() != assigned_version_id)
+                {
+                    // The replica carries an id the target assigned.
+                    tgt_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+                }
                 match assigned_version_id {
                     Some(assigned_version_id) => {
                         debug!(
@@ -4615,6 +4627,15 @@ fn purge_target_already_clean(error: &S3ClientError) -> bool {
     matches!(error.code.as_deref(), Some("NoSuchKey" | "NoSuchVersion"))
 }
 
+/// A versioned DELETE refused because the target cannot address the id at
+/// all (AWS S3 and Backblaze B2 answer a foreign version id with 400
+/// InvalidArgument): the target mints its own ids, and the replica, if any,
+/// has one of those.
+fn delete_rejects_source_version_id(error: &S3ClientError) -> bool {
+    error.status_code.map(|status| status.as_u16()) == Some(400)
+        && matches!(error.code.as_deref(), None | Some("InvalidArgument"))
+}
+
 async fn target_has_exact_source_version(target: &TargetClient, object: &str, version: Uuid) -> bool {
     let version = version.to_string();
     match head_object_for_worker(target, &target.bucket, object, Some(version.clone())).await {
@@ -4919,13 +4940,21 @@ fn replicate_delete_to_target_inner<'a>(
         .await;
     // NoSuchVersion for the SOURCE id on a target whose identity contract is
     // not known: "already gone" and "never had that id" look the same, so
-    // resolve by content identity once before concluding either.
+    // resolve by content identity once before concluding either. A target
+    // that rejects the source id outright mints its own ids: the replica can
+    // only be found the same way, and retrying the source id never helps.
+    let source_id_rejected = removed.as_ref().is_err_and(delete_rejects_source_version_id);
     if is_version_purge
         && addressed_source_version
-        && removed.as_ref().is_err_and(purge_target_already_clean)
+        && removed
+            .as_ref()
+            .is_err_and(|error| purge_target_already_clean(error) || delete_rejects_source_version_id(error))
         && let Some(source) = purge_source.as_deref()
     {
         let object = &dobj.delete_object.object_name;
+        if source_id_rejected {
+            tgt_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        }
         match resolve_purge_replica(&tgt_client, object, source, VersionIdentityCapability::MintsOwn).await {
             PurgeReplicaResolution::Resolved(assigned) => {
                 tgt_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
@@ -4953,6 +4982,13 @@ fn replicate_delete_to_target_inner<'a>(
                     "replica identity is ambiguous on the target: several versions carry the source content and no target version is recorded"
                         .to_string(),
                 );
+                return rinfo;
+            }
+            // The target cannot address the source id and holds no replica
+            // with the source content: the purge goal is met there.
+            PurgeReplicaResolution::Absent if source_id_rejected => {
+                counter!(METRIC_VERSION_PURGE_REPLICA_TOTAL, "resolution" => "absent").increment(1);
+                rinfo.version_purge_status = VersionPurgeStatusType::Complete;
                 return rinfo;
             }
             // Missing, a lookup failure, a corrupt ledger or no content
@@ -8916,6 +8952,11 @@ mod tests {
         assert_eq!(seen.len(), 3, "HEAD by source id, ListObjectVersions, HEAD by assigned id: {seen:?}");
         assert!(seen[1].starts_with("GET ") && seen[1].contains("versions"), "{}", seen[1]);
         assert!(seen[2].contains(DRIFTED_ASSIGNED_VERSION_ID), "{}", seen[2]);
+        assert_eq!(
+            target.version_identity_capability(),
+            VersionIdentityCapability::MintsOwn,
+            "a target that rejects the source id mints its own ids"
+        );
     }
 
     const SAME_BYTES_NEWEST_ID: &str = "4_z_same_bytes_newest";
@@ -10860,6 +10901,99 @@ mod tests {
             target.version_identity_capability().version_addressing_unreliable(),
             "the located replica proves the target mints its own ids"
         );
+    }
+
+    fn invalid_version_id_response() -> String {
+        xml_response(
+            "400 Bad Request",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidArgument</Code><Message>Invalid version id specified</Message></Error>".to_string(),
+        )
+    }
+
+    /// Identity contract unknown (fresh process, re-added target), no
+    /// ledger: AWS S3 and B2 refuse the source id with 400 InvalidArgument.
+    /// The purge must look the replica up instead of retrying the source id.
+    #[tokio::test]
+    async fn version_purge_re_resolves_when_the_target_rejects_the_source_id() {
+        let (endpoint, server) = spawn_scripted_target_server(3, |line| {
+            if line.starts_with("DELETE ") && line.contains(&format!("versionId={DRIFTED_ASSIGNED_VERSION_ID}")) {
+                empty_response("204 No Content")
+            } else if line.starts_with("DELETE ") {
+                invalid_version_id_response()
+            } else if line.starts_with("GET ") && line.contains("versions") {
+                list_versions_response(&[DRIFTED_ASSIGNED_VERSION_ID])
+            } else {
+                empty_response("500 Unexpected")
+            }
+        });
+        let target = test_target_client(endpoint);
+        register_test_target(&target).await;
+        let dobj = version_purge_dobj(&target.arn);
+
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[]))).await;
+
+        assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", rinfo.error);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(
+            seen.len(),
+            3,
+            "DELETE by source id, ListObjectVersions, DELETE by the located id: {seen:?}"
+        );
+        assert!(seen[2].contains(DRIFTED_ASSIGNED_VERSION_ID), "{}", seen[2]);
+        assert_eq!(target.version_identity_capability(), VersionIdentityCapability::MintsOwn);
+    }
+
+    /// The same refusal with two same-bytes replicas and no ledger: the purge
+    /// must refuse (and back off) rather than retry the source id forever.
+    #[tokio::test]
+    async fn version_purge_refuses_an_ambiguous_replica_after_the_target_rejects_the_source_id() {
+        let (endpoint, server) = spawn_scripted_target_server(2, |line| {
+            if line.starts_with("DELETE ") {
+                invalid_version_id_response()
+            } else if line.starts_with("GET ") && line.contains("versions") {
+                list_versions_response(&[DRIFTED_ASSIGNED_VERSION_ID, "001788697733811332140-older-generation"])
+            } else {
+                empty_response("500 Unexpected")
+            }
+        });
+        let target = test_target_client(endpoint);
+        register_test_target(&target).await;
+        let dobj = version_purge_dobj(&target.arn);
+
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[]))).await;
+
+        assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Failed);
+        assert!(
+            rinfo.error.as_deref().is_some_and(|error| error.contains("ambiguous")),
+            "{:?}",
+            rinfo.error
+        );
+        assert!(purge_backoff_active(&dobj), "an unresolvable purge must not be requeued every heal cycle");
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 2, "one DELETE by source id, then the lookup, and no guess: {seen:?}");
+    }
+
+    /// The refusal with no replica holding the source content: the purge goal
+    /// is already met on the target.
+    #[tokio::test]
+    async fn version_purge_completes_when_the_target_rejects_the_source_id_and_holds_no_replica() {
+        let (endpoint, server) = spawn_scripted_target_server(2, |line| {
+            if line.starts_with("DELETE ") {
+                invalid_version_id_response()
+            } else if line.starts_with("GET ") && line.contains("versions") {
+                list_versions_response(&[])
+            } else {
+                empty_response("500 Unexpected")
+            }
+        });
+        let target = test_target_client(endpoint);
+        register_test_target(&target).await;
+        let dobj = version_purge_dobj(&target.arn);
+
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[]))).await;
+
+        assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", rinfo.error);
+        assert_eq!(server.join().expect("test HTTP server should finish").len(), 2);
     }
 
     /// Two same-bytes generations, the older one's replica already claimed

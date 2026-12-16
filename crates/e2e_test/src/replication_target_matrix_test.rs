@@ -1509,6 +1509,24 @@ async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_history()
         sleep(Duration::from_millis(500)).await;
     }
     assert_eq!(current_generation().await?, generations.last().copied());
+    // The target refuses the source id (400), so the purge can only find the
+    // replica by content, where two versions match: it must refuse as
+    // ambiguous and back off, not retry the source id on every pass.
+    let purge_requests: Vec<_> = target.requests().into_iter().skip(journaled).collect();
+    assert!(
+        purge_requests
+            .iter()
+            .any(|record| record.operation == FakeTargetOperation::ListObjectVersions),
+        "{key}: the purge must look the replica up by content: {purge_requests:?}"
+    );
+    let deletes = purge_requests
+        .iter()
+        .filter(|record| record.key.as_deref() == Some(key) && record.operation == FakeTargetOperation::DeleteObject)
+        .count();
+    assert!(
+        deletes <= 1,
+        "{key}: an ambiguous purge must not keep retrying the source id: {deletes} DELETEs in {purge_requests:?}"
+    );
 
     target.shutdown().await;
     Ok(())

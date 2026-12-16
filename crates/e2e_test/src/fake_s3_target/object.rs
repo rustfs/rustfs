@@ -474,6 +474,16 @@ impl FakeBackend {
             ));
         }
         if let Some(version_id) = input.version_id {
+            // AWS S3 and B2 refuse a version id they never assigned with 400.
+            if state.reject_foreign_version_ids
+                && !state
+                    .buckets
+                    .get(input.bucket.as_str())
+                    .and_then(|bucket| bucket.objects.get(input.key.as_str()))
+                    .is_some_and(|versions| versions.iter().any(|version| version.version_id == version_id))
+            {
+                return Err(s3_error!(InvalidArgument, "invalid version id specified"));
+            }
             let reject_unknown = state.reject_unknown_version_deletes;
             let (removed_bytes, removed_versions, delete_marker, remove_key) = {
                 let Some(versions) = state
