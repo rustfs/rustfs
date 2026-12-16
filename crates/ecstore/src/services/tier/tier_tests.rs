@@ -8578,11 +8578,7 @@ impl ObjectIO for CasConfigStore {
                 barrier.release.notified().await;
             }
         }
-        if opts
-            .namespace_lock_fence
-            .as_ref()
-            .is_some_and(crate::object_api::types::NamespaceLockFence::is_lock_lost)
-        {
+        if opts.namespace_lock_fence.as_ref().is_some_and(|fence| fence.is_lock_lost()) {
             return Err(Error::other("namespace lock revoked before delayed config PUT"));
         }
         let race_rewrite = if opts
