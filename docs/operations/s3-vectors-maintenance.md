@@ -53,7 +53,7 @@ All maintenance publications commit atomically through `ObjectBackedCatalog`; th
   - `>= 25,000` rows: `IVF_SQ` scalar-quantized vector index (`partitions = sqrt(rows).clamp(16, 4096)`) paired with `take_rows` exact `f64` reranking.
   - `>= 10,000` rows: `BTree` scalar index (`rustfs_vector_key_btree`) on `key` to accelerate `GetVectors`, `PutVectors` upserts, and `DeleteVectors`.
   - Numeric-eligibility proof (`numeric_eligible`, `ann_partitions`) is persisted directly in the `CatalogFormatDescriptor` (`crates/vector-lance/src/lance/manifest.rs`) so cold `QueryVectors` requests never walk historical manifests or rescan full tables.
-- **Compaction** merges small fragments and materializes deletions while preserving all five columns, including nullable `text_terms`. The two Catalog stages are `ReserveFragments` followed by `Rewrite` with index remapping. A completed reservation alone never establishes a completed rewrite.
+- **Compaction** merges small fragments and materializes deletions while preserving the index schema, including `text_terms` when present. The two Catalog stages are `ReserveFragments` followed by `Rewrite` with index remapping. A completed reservation alone never establishes a completed rewrite.
 - **Dual-gate sliding-window `HistoryGc` and `OrphanGc`**:
   - Active indexes retain the latest 16 distinct committed manifests. A manifest outside that window remains readable for at least one hour after the catalog finalizes a successor, including when the index had been idle before a client obtained a pagination token. A missing finalization timestamp keeps the manifest protected.
   - History GC retires eligible manifest roots in bounded batches. Orphan GC checks every remaining live root and unresolved candidate before reclaiming an unreferenced data, deletion, transaction, or index file. Each plan covers the current graph. Earlier retirements remain verifiable through their original authorizations and receipts.
@@ -76,7 +76,9 @@ New admissions stop when the worker loses authorization, reaches its concurrency
 
 ## Upgrading Vector indexes
 
-Every index uses five Arrow columns, including nullable `text_terms` from creation. Enabling search on an existing index in this format preserves its vectors, original metadata and live pagination sessions. Adding and removing search fields only changes the configuration and the materialized terms.
+Each new index uses five Arrow columns, including nullable `text_terms` from creation. Enabling search on an existing index in this format preserves its vectors, original metadata and live pagination sessions. Adding and removing search fields only changes the configuration and the materialized terms.
+
+Existing four-column Lance `2.2` indexes without text search keep their original schema. Reads, upserts and deletes preserve compatibility with four-column readers. To enable text search on these indexes, export and reload them into new five-column indexes using the procedure below. A reader that only supports four columns cannot open new five-column indexes on rollback.
 
 All Vector nodes must support the same pre-release version tokens and retirement evidence format. For indexes created by an incompatible build, export the index definitions, keys, vectors and metadata with the original build. Pause Vector traffic and maintenance during the transition, recreate those indexes and reload the vectors before resuming traffic. The same restriction applies to rollback. Recreated indexes have new identities and require fresh pagination sessions.
 

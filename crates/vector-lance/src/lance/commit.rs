@@ -752,7 +752,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 });
             }
             let index = self.inner.descriptor(descriptor)?.index_for_version(&self.inner.index);
-            schema::validate_schema(dataset.schema(), index.dimension)?;
+            schema::validate_schema(dataset.schema(), index.dimension, Some(&index.search))?;
             Ok(DatasetSnapshot {
                 dataset: Arc::new(dataset),
                 owner: self.inner.clone(),
@@ -884,6 +884,9 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
     ) -> BoxFuture<'a, Result<super::SearchConfiguration, DatasetError>> {
         Box::pin(async move {
             let snapshot = self.write_base(access, &request).await?;
+            if snapshot.dataset.schema().field(schema::TEXT_TERMS_COLUMN).is_none() {
+                return Err(DatasetError::TextSearchRequiresNewIndex);
+            }
             let id =
                 uuid::Uuid::parse_str(request.parts.commit_id.as_str()).map_err(|_| LanceManifestError::ReferenceMismatch {
                     reason: "invalid configuration change identity",
