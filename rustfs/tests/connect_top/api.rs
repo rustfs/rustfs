@@ -51,6 +51,7 @@ fn request(tool_id: &str) -> TopCaptureRequest {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn top_api_refuses_to_invent_the_missing_duration_counter() {
     let result = capture_top_api(&request("top.api"), TopApiOperation::GetObject, &CancellationToken::new())
         .await

@@ -26,6 +26,7 @@ use lance::{
         },
         arrow_schema::{ArrowError, DataType, Field},
         datafusion::{
+            arrow::compute::concat_batches,
             logical_expr::Expr,
             prelude::{col, lit},
         },
@@ -35,6 +36,7 @@ use lance::{
 use lance_file::version::LanceFileVersion;
 use lance_table::io::commit::CommitHandler;
 use serde_json::{Map, Value};
+use tokio::time::Instant;
 
 use crate::{
     filter::ValidatedFilter,
@@ -42,6 +44,7 @@ use crate::{
         MAX_FILTERABLE_METADATA_BYTES, MAX_TOTAL_METADATA_BYTES, VectorDistanceMetric, VectorInputError,
         validate_metadata_entries, validate_vector,
     },
+    table_catalog::VECTOR_MAINTENANCE_MAX_BATCH_BYTES,
 };
 
 use super::{
@@ -156,9 +159,13 @@ impl DatasetError {
 }
 
 pub fn validate_record_keys(records: &[VectorRecord]) -> Result<(), DatasetError> {
+    validate_unique_keys(records.iter().map(|record| record.key.as_str()))
+}
+
+fn validate_unique_keys<'a>(values: impl Iterator<Item = &'a str>) -> Result<(), DatasetError> {
     let mut keys = BTreeSet::new();
-    for (position, record) in records.iter().enumerate() {
-        if !keys.insert(record.key.as_str()) {
+    for (position, key) in values.enumerate() {
+        if !keys.insert(key) {
             return Err(DatasetError::DuplicateInputKey { position });
         }
     }
@@ -317,20 +324,74 @@ pub(super) async fn commit_search(
     Ok(())
 }
 
+pub(super) const TEXT_BUILD_MAX_ROWS: usize = 4096;
+const TEXT_BUILD_MAX_METADATA_BYTES: usize = 8 * 1024 * 1024;
+// Bound transient JSON expansion independently of the amount committed. A
+// single legal row fits even when its metadata is split across both columns.
+const TEXT_BUILD_DECODE_BYTES: usize = 256 * 1024;
+const TEXT_BUILD_SCAN_ROWS: usize = 128;
+
+/// Select a prefix at the current scan position. Unselected rows stay in the
+/// old fragments and are visible to the next worker, including after restart.
+fn text_build_prefix(batch: &RecordBatch, start: usize, remaining: usize) -> Result<(usize, usize), DatasetError> {
+    let limit = remaining.min(TEXT_BUILD_DECODE_BYTES);
+    let mut bytes = 0usize;
+    let mut rows = 0;
+    for row in start..batch.num_rows() {
+        let mut next = bytes;
+        for column in [FILTER_METADATA_COLUMN, PAYLOAD_METADATA_COLUMN] {
+            let array = batch.column_by_name(column).ok_or(DatasetError::InvalidColumn { column })?;
+            if let Some(value) = array_json_bytes(array, row, column)? {
+                next = next.checked_add(value.len()).ok_or(DatasetError::InvalidOffset)?;
+            }
+        }
+        if next > limit {
+            break;
+        }
+        bytes = next;
+        rows += 1;
+    }
+    Ok((rows, bytes))
+}
+
+fn encode_text_chunk(batch: &RecordBatch, index: &VectorIndexManifestSpec) -> Result<RecordBatch, DatasetError> {
+    let projection = VectorProjection {
+        data: true,
+        metadata: true,
+    };
+    let records = decode_records(batch, projection)?
+        .into_iter()
+        .map(|record| {
+            Ok(VectorRecord {
+                key: record.key,
+                data: record.data.ok_or(DatasetError::InvalidColumn { column: VECTOR_COLUMN })?,
+                metadata: record.metadata,
+            })
+        })
+        .collect::<Result<Vec<_>, DatasetError>>()?;
+    record_batch(&records, index)
+}
+
 /// Rewrite only live rows from fragments that predate the build. RewriteRows
 /// allocates new fragment IDs, so a concurrent put or delete can only reduce
 /// the remaining population. Compaction is excluded until activation.
-pub(super) async fn text_build_batch(dataset: &Dataset, max_fragment_id: u64) -> Result<Vec<VectorRecord>, DatasetError> {
+pub(super) async fn text_build_batch(
+    dataset: &Dataset,
+    max_fragment_id: u64,
+    index: &VectorIndexManifestSpec,
+    deadline: Instant,
+    check_admission: impl Fn() -> Result<(), LanceManifestError>,
+) -> Result<Option<RecordBatch>, DatasetError> {
     let fragments = dataset
         .manifest()
         .fragments
         .iter()
         .filter(|fragment| fragment.id <= max_fragment_id)
-        .take(32)
+        .take(TEXT_BUILD_MAX_ROWS)
         .cloned()
         .collect::<Vec<_>>();
     if fragments.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let projection = VectorProjection {
         data: true,
@@ -342,50 +403,88 @@ pub(super) async fn text_build_batch(dataset: &Dataset, max_fragment_id: u64) ->
         .project(&projection.columns())?
         .scan_in_order(true)
         .use_scalar_index(false)
-        .batch_size(32)
-        .batch_size_bytes(2 * 1024 * 1024)
+        .batch_size(TEXT_BUILD_SCAN_ROWS)
+        .batch_size_bytes(512 * 1024)
         .batch_readahead(1)
         .fragment_readahead(1)
         .io_buffer_size(8 * 1024 * 1024)
-        .limit(Some(32), None)?;
-    let batch = scanner.try_into_batch().await?;
-    if batch.num_rows() == 0 {
-        return Err(LanceManifestError::CorruptManifest {
-            reason: "pending text fragments contain no live rows",
-        }
-        .into());
-    }
-    // Large non-filterable JSON arrays can expand substantially when decoded.
-    // Leave the remaining source rows for the next committed batch.
-    let mut metadata_bytes = 0usize;
-    let mut rows = 0;
-    for row in 0..batch.num_rows() {
-        for column in [FILTER_METADATA_COLUMN, PAYLOAD_METADATA_COLUMN] {
-            let array = batch.column_by_name(column).ok_or(DatasetError::InvalidColumn { column })?;
-            if let Some(bytes) = array_json_bytes(array, row, column)? {
-                metadata_bytes = metadata_bytes.saturating_add(bytes.len());
-            }
-        }
-        if metadata_bytes > 1024 * 1024 {
+        .limit(Some(i64::try_from(TEXT_BUILD_MAX_ROWS).map_err(|_| DatasetError::InvalidOffset)?), None)?;
+    let mut stream = scanner.try_into_stream().await?;
+    let mut chunks = Vec::new();
+    let mut remaining = TEXT_BUILD_MAX_METADATA_BYTES;
+    let mut encoded_bytes = 0u64;
+    // Always admit the first chunk for progress on slow storage. The deadline
+    // stops admission of more rows, never an in-flight Catalog publication.
+    'scan: while chunks.is_empty() || Instant::now() < deadline {
+        check_admission()?;
+        let Some(batch) = stream.try_next().await? else {
             break;
+        };
+        let mut start = 0;
+        while start < batch.num_rows() {
+            check_admission()?;
+            if !chunks.is_empty() && Instant::now() >= deadline {
+                break 'scan;
+            }
+            let (rows, bytes) = text_build_prefix(&batch, start, remaining)?;
+            if rows == 0 {
+                if chunks.is_empty() {
+                    return Err(DatasetError::InvalidColumn {
+                        column: PAYLOAD_METADATA_COLUMN,
+                    });
+                }
+                break 'scan;
+            }
+            let source = batch.slice(start, rows);
+            let spec = index.clone();
+            let chunk = tokio::task::spawn_blocking(move || encode_text_chunk(&source, &spec))
+                .await
+                .map_err(|source| LanceManifestError::Storage {
+                    operation: "compute historical text terms",
+                    source: Box::new(source),
+                })??;
+            // Include the encoded terms and the actual vector and metadata
+            // buffers. A chunk that would overflow remains entirely pending.
+            let next = encoded_bytes
+                .checked_add(chunk.get_array_memory_size() as u64)
+                .ok_or(DatasetError::InvalidOffset)?;
+            if next > VECTOR_MAINTENANCE_MAX_BATCH_BYTES {
+                if chunks.is_empty() {
+                    return Err(crate::table_catalog::VectorMaintenanceBudgetError::Exceeded {
+                        requested_bytes: next,
+                        limit_bytes: VECTOR_MAINTENANCE_MAX_BATCH_BYTES,
+                    }
+                    .into());
+                }
+                break 'scan;
+            }
+            encoded_bytes = next;
+            remaining -= bytes;
+            chunks.push(chunk);
+            start += rows;
         }
-        rows += 1;
     }
-    if rows == 0 {
-        return Err(DatasetError::InvalidColumn {
-            column: PAYLOAD_METADATA_COLUMN,
-        });
+    drop(stream);
+    check_admission()?;
+    if chunks.len() == 1 {
+        return Ok(chunks.pop());
     }
-    decode_records(&batch.slice(0, rows), projection)?
-        .into_iter()
-        .map(|record| {
-            Ok(VectorRecord {
-                key: record.key,
-                data: record.data.ok_or(DatasetError::InvalidColumn { column: VECTOR_COLUMN })?,
-                metadata: record.metadata,
-            })
-        })
-        .collect()
+    let batch = tokio::task::spawn_blocking(move || {
+        let first = chunks.first().ok_or(LanceManifestError::CorruptManifest {
+            reason: "pending text fragments contain no live rows",
+        })?;
+        let batch = concat_batches(&first.schema(), &chunks)?;
+        // Reject duplicate keys spanning chunks before the merge.
+        let keys = required_array::<StringArray>(&batch, KEY_COLUMN)?;
+        validate_unique_keys((0..keys.len()).map(|i| keys.value(i)))?;
+        Ok::<_, DatasetError>(batch)
+    })
+    .await
+    .map_err(|source| LanceManifestError::Storage {
+        operation: "combine historical text terms",
+        source: Box::new(source),
+    })??;
+    Ok(Some(batch))
 }
 
 fn commit_builder(dataset: Arc<Dataset>, handler: Arc<dyn CommitHandler>) -> CommitBuilder<'static> {
@@ -1152,6 +1251,97 @@ mod unit_tests {
             non_filterable_metadata_keys: non_filterable.iter().map(|key| (*key).to_owned()).collect(),
             encryption_descriptor_sha256: CatalogContentSha256::digest(b"test-encryption"),
         }
+    }
+
+    async fn text_source(
+        spec: &mut VectorIndexManifestSpec,
+        count: usize,
+        metadata: Option<Map<String, Value>>,
+    ) -> (tempfile::TempDir, Dataset) {
+        use lance::deps::arrow_array::RecordBatchIterator;
+
+        let rows = (0..count)
+            .map(|i| VectorRecord {
+                key: format!("source-{i}"),
+                data: vec![i as f32; spec.dimension.get() as usize],
+                metadata: metadata.clone(),
+            })
+            .collect::<Vec<_>>();
+        let batch = record_batch(&rows, spec).unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let dir = tempfile::tempdir().unwrap();
+        let params = lance::dataset::WriteParams {
+            max_rows_per_file: 500,
+            max_rows_per_group: 500,
+            ..Default::default()
+        };
+        let dataset = Dataset::write(reader, dir.path().join("source.lance").to_str().unwrap(), Some(params))
+            .await
+            .unwrap();
+        spec.search.fields.insert("body".into(), None);
+        (dir, dataset)
+    }
+
+    async fn read_text_batch(dataset: &Dataset, spec: &VectorIndexManifestSpec) -> RecordBatch {
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        text_build_batch(dataset, u64::MAX, spec, deadline, || Ok(()))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn text_build_aggregates_small_rows_across_fragments_and_yields_at_deadline() {
+        let mut spec = test_spec(&["body"]);
+        let metadata = json!({"body":"Amber", "category":"garden"}).as_object().cloned();
+        let (_dir, dataset) = text_source(&mut spec, TEXT_BUILD_MAX_ROWS + 1, metadata.clone()).await;
+        assert!(dataset.manifest().fragments.len() > 1);
+        let batch = read_text_batch(&dataset, &spec).await;
+        assert_eq!(batch.num_rows(), TEXT_BUILD_MAX_ROWS);
+        let last = TEXT_BUILD_MAX_ROWS - 1;
+        let expected = VectorRecord {
+            key: format!("source-{last}"),
+            data: vec![last as f32; 3],
+            metadata,
+        };
+        assert_eq!(batch.slice(last, 1), record_batch(&[expected], &spec).unwrap());
+
+        let partial = text_build_batch(&dataset, u64::MAX, &spec, Instant::now(), || Ok(()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!((1..=TEXT_BUILD_SCAN_ROWS).contains(&partial.num_rows()));
+        assert_eq!(partial, batch.slice(0, partial.num_rows()));
+    }
+
+    #[tokio::test]
+    async fn text_build_limits_combined_filter_and_payload_bytes() {
+        let mut spec = test_spec(&["blob"]);
+        // 120 payloads fit by themselves. Including the filter column leaves
+        // the last row pending for the next publication.
+        let payload_len = TEXT_BUILD_MAX_METADATA_BYTES / 120;
+        let blob = "x".repeat(payload_len - r#"{"blob":""}"#.len());
+        let metadata = json!({"body":"fern", "blob":blob}).as_object().cloned();
+        let (filter, payload) = split_record_metadata(metadata.as_ref(), &spec.non_filterable_metadata_keys).unwrap();
+        let per_row = filter.unwrap().len() + payload.unwrap().len();
+        let expected = TEXT_BUILD_MAX_METADATA_BYTES / per_row;
+        assert_eq!(expected, 119);
+        let (_dir, dataset) = text_source(&mut spec, expected + 1, metadata).await;
+        let batch = read_text_batch(&dataset, &spec).await;
+        assert_eq!(batch.num_rows(), expected);
+        assert!(batch.get_array_memory_size() as u64 <= VECTOR_MAINTENANCE_MAX_BATCH_BYTES);
+    }
+
+    #[tokio::test]
+    async fn text_build_bounds_arrow_memory_for_high_dimensional_vectors() {
+        let mut spec = test_spec(&[]);
+        spec.dimension = NonZeroU32::new(4096).unwrap();
+        let (_dir, dataset) = text_source(&mut spec, 1024, None).await;
+        let batch = read_text_batch(&dataset, &spec).await;
+        // The vectors alone would fill 16 MiB, excluding offsets, keys and terms.
+        assert!((TEXT_BUILD_SCAN_ROWS..1024).contains(&batch.num_rows()));
+        assert!(batch.get_array_memory_size() as u64 <= VECTOR_MAINTENANCE_MAX_BATCH_BYTES);
     }
 
     #[tokio::test]
