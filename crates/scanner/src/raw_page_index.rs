@@ -15,7 +15,8 @@
 use crate::data_usage_define::clone_cache_value;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 mod writer;
@@ -29,11 +30,22 @@ thread_local! {
 const RAW_PAGE_INDEX_VERSION: u16 = 1;
 const RAW_PAGE_ENTRY_MAX_BYTES: usize = 16 * 1024;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawEnumerationPageIndex {
     state: RawEnumerationPageIndexState,
+    // A decoded checkpoint must establish its own membership proof.
+    #[serde(skip)]
+    valid: OnceLock<bool>,
 }
+
+impl PartialEq for RawEnumerationPageIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.state == other.state
+    }
+}
+
+impl Eq for RawEnumerationPageIndex {}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 enum RawEnumerationPageIndexState {
@@ -157,6 +169,7 @@ impl RawEnumerationPageIndex {
     pub fn unsupported() -> Self {
         Self {
             state: RawEnumerationPageIndexState::Unsupported,
+            valid: OnceLock::new(),
         }
     }
 
@@ -169,6 +182,7 @@ impl RawEnumerationPageIndex {
             return Err(RawEnumerationPageIndexError::EmptyPage);
         }
         Ok(Self {
+            valid: OnceLock::new(),
             state: RawEnumerationPageIndexState::Supported(RawEnumerationPageIndexInner {
                 generation: 0,
                 parent,
@@ -238,6 +252,7 @@ impl RawEnumerationPageIndex {
         if max_new_entries == 0 {
             return Err(RawEnumerationPageIndexError::EmptyBudget);
         }
+        self.valid.take();
         let RawEnumerationPageIndexState::Supported(inner) = &mut self.state else {
             return Err(RawEnumerationPageIndexError::Unsupported);
         };
@@ -245,7 +260,7 @@ impl RawEnumerationPageIndex {
             return Err(RawEnumerationPageIndexError::StaleGeneration);
         }
         let entries = normalize_owner_entries(entries)?;
-        let committed_entries = inner.validated_committed_entries()?;
+        let committed_entries = inner.validated_entries(false)?;
         if inner.complete {
             if !entry_sets_match(&entries, &committed_entries) {
                 return Err(RawEnumerationPageIndexError::IdentityMismatch);
@@ -337,13 +352,14 @@ impl RawEnumerationPageIndex {
     }
 
     pub fn commit_building_page(&mut self, expected_generation: u64) -> Result<RawEnumerationPage, RawEnumerationPageIndexError> {
+        self.valid.take();
         let RawEnumerationPageIndexState::Supported(inner) = &mut self.state else {
             return Err(RawEnumerationPageIndexError::Unsupported);
         };
         if inner.generation != expected_generation {
             return Err(RawEnumerationPageIndexError::StaleGeneration);
         }
-        let entries_start = inner.validated_committed_entries()?.len();
+        let entries_start = inner.validated_entries(false)?.len();
         inner.commit_building_page(entries_start)?;
         inner
             .pages
@@ -369,17 +385,27 @@ impl RawEnumerationPageIndex {
         Ok(page)
     }
 
+    pub(crate) fn is_valid_for_restore(&self) -> bool {
+        let RawEnumerationPageIndexState::Supported(inner) = &self.state else {
+            return false;
+        };
+        *self.valid.get_or_init(|| {
+            let mut seen = HashSet::with_capacity(inner.indexed_entries());
+            inner.validate_membership(|name, _| seen.insert(name)).is_ok()
+        })
+    }
+
     pub fn committed_entries(&self) -> Result<Vec<String>, RawEnumerationPageIndexError> {
         match &self.state {
             RawEnumerationPageIndexState::Unsupported => Ok(Vec::new()),
-            RawEnumerationPageIndexState::Supported(inner) => inner.validated_committed_entries(),
+            RawEnumerationPageIndexState::Supported(inner) => inner.validated_entries(false),
         }
     }
 
     pub fn indexed_entries(&self) -> Result<Vec<String>, RawEnumerationPageIndexError> {
         match &self.state {
             RawEnumerationPageIndexState::Unsupported => Ok(Vec::new()),
-            RawEnumerationPageIndexState::Supported(inner) => inner.validated_indexed_entries(),
+            RawEnumerationPageIndexState::Supported(inner) => inner.validated_entries(true),
         }
     }
 }
@@ -431,41 +457,58 @@ impl RawEnumerationPageIndexInner {
         }
     }
 
-    fn validated_committed_entries(&self) -> Result<Vec<String>, RawEnumerationPageIndexError> {
-        let mut entries = Vec::new();
-        for (page_index, page) in self.pages.iter().enumerate() {
+    /// Validate the wire representation and build the caller's membership table in one pass.
+    /// Only sealed entries can exempt a replayed name from the next cycle's entry budget.
+    fn validate_membership<'a>(
+        &'a self,
+        mut insert: impl FnMut(&'a str, Option<(usize, usize)>) -> bool,
+    ) -> Result<(), RawEnumerationPageIndexError> {
+        if self.parent.is_empty() || self.page_entry_limit == 0 || (self.complete && self.building.is_some()) {
+            return Err(RawEnumerationPageIndexError::CorruptIndex);
+        }
+        let mut offset = 0u64;
+        for (ordinal, page) in self.pages.iter().enumerate() {
             page.validate(
                 &self.parent,
-                u64::try_from(page_index).unwrap_or(u64::MAX),
-                u64::try_from(entries.len()).unwrap_or(u64::MAX),
+                u64::try_from(ordinal).map_err(|_| RawEnumerationPageIndexError::CorruptIndex)?,
+                offset,
             )?;
-            if page.terminal && page_index + 1 != self.pages.len() {
+            if page.entries.len() > self.page_entry_limit
+                || page.terminal != (self.complete && ordinal + 1 == self.pages.len())
+                || !page
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .all(|(slot, name)| insert(name, Some((ordinal, slot))))
+            {
                 return Err(RawEnumerationPageIndexError::CorruptIndex);
             }
-            entries.extend(page.entries.iter().map(clone_cache_value));
+            offset = offset
+                .checked_add(u64::try_from(page.entries.len()).map_err(|_| RawEnumerationPageIndexError::CorruptIndex)?)
+                .ok_or(RawEnumerationPageIndexError::CorruptIndex)?;
         }
-        if self.complete && self.pages.last().is_some_and(|page| !page.terminal) {
-            return Err(RawEnumerationPageIndexError::CorruptIndex);
-        }
-        let mut unique_entries = clone_cache_value(&entries);
-        unique_entries.sort();
-        unique_entries.dedup();
-        if unique_entries.len() != entries.len() {
-            return Err(RawEnumerationPageIndexError::CorruptIndex);
-        }
-        Ok(entries)
-    }
-
-    fn validated_indexed_entries(&self) -> Result<Vec<String>, RawEnumerationPageIndexError> {
-        let mut entries = self.validated_committed_entries()?;
         if let Some(building) = &self.building {
             building.validate(
-                u64::try_from(self.pages.len()).unwrap_or(u64::MAX),
-                u64::try_from(entries.len()).unwrap_or(u64::MAX),
+                u64::try_from(self.pages.len()).map_err(|_| RawEnumerationPageIndexError::CorruptIndex)?,
+                offset,
                 self.page_entry_limit,
             )?;
-            entries.extend(building.entries.iter().map(clone_cache_value));
+            if !building.entries.iter().all(|name| insert(name, None)) {
+                return Err(RawEnumerationPageIndexError::CorruptIndex);
+            }
         }
+        Ok(())
+    }
+
+    fn validated_entries(&self, include_building: bool) -> Result<Vec<String>, RawEnumerationPageIndexError> {
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        self.validate_membership(|name, sealed| {
+            if sealed.is_some() || include_building {
+                entries.push(name.to_owned());
+            }
+            seen.insert(name)
+        })?;
         Ok(entries)
     }
 

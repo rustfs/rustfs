@@ -428,3 +428,26 @@ async fn persisted_scalar_projection_shares_cache_refresh_and_invalidation() {
         }
     }
 }
+
+#[test]
+fn admin_snapshot_transient_fallback_expires_from_the_last_success() {
+    let measured = tokio::time::Instant::now();
+    let mut cache = Some(CachedDataUsageSnapshot {
+        snapshot: Some(UsageSnapshot::new(
+            data_usage_info_for_test("known", 1, 42, SystemTime::UNIX_EPOCH),
+            false,
+        )),
+        last_load_failed: false,
+        loaded_at: measured,
+        degraded_baseline: HashMap::new(),
+    });
+    let expiry = Duration::from_secs(2 * DATA_USAGE_CACHE_TTL_SECS);
+    assert_eq!(
+        recent_admin_snapshot(&cache, measured + expiry / 2).unwrap().buckets_usage["known"].size,
+        42
+    );
+    assert!(recent_admin_snapshot(&cache, measured + expiry).is_none());
+    cache.as_mut().unwrap().last_load_failed = true;
+    assert!(recent_admin_snapshot(&cache, measured).is_none());
+    assert!(recent_admin_snapshot(&None, measured).is_none());
+}

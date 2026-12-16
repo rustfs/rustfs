@@ -152,7 +152,7 @@ async fn issue_8297_contended_follower_clears_only_transient_cycle_recovery() {
         for (status, clear) in cases {
             let expected = serde_json::to_value(&status).expect("expected recovery status");
             publish_scanner_cleanup_status(status, None).expect("seed local recovery status");
-            tokio::time::timeout(
+            let outcome = tokio::time::timeout(
                 Duration::from_secs(30),
                 run_data_scanner_with_maintenance_state(
                     CancellationToken::new(),
@@ -166,6 +166,7 @@ async fn issue_8297_contended_follower_clears_only_transient_cycle_recovery() {
             .await
             .expect("contended scanner iteration must finish")
             .expect("lock contention is a normal follower outcome");
+            assert_eq!(outcome, ScannerIterationOutcome::LeadershipUnavailable);
             assert_eq!(scanner_cycle_schedule_status().execution_role, "follower");
             let actual = scanner_cycle_recovery_status();
             if clear {
@@ -180,6 +181,55 @@ async fn issue_8297_contended_follower_clears_only_transient_cycle_recovery() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn scanner_supervisor_reacquires_leadership_before_the_next_scan_interval() {
+    temp_env::async_with_vars(
+        [
+            (ENV_SCANNER_CYCLE, Some("900")),
+            (ENV_SCANNER_START_DELAY_SECS, Some("1")),
+            ("RUSTFS_LOCK_ACQUIRE_TIMEOUT", Some("1")),
+        ],
+        async {
+            crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+            let (_dir, store) = setup_scanner_cycle_store().await;
+            let lock = store
+                .new_ns_lock(RUSTFS_META_BUCKET, "leader.lock")
+                .await
+                .expect("scanner leader lock");
+            let mut incumbent = lock
+                .get_write_lock_quiet(Duration::from_secs(1))
+                .await
+                .expect("incumbent leadership");
+            let ctx = CancellationToken::new();
+            let _cancel_on_drop = ctx.clone().drop_guard();
+            let startup = ScannerStartupObservedProbe::install();
+            reset_scanner_cycle_schedule();
+            let supervisor = init_data_scanner_task_with_storage(ctx.clone(), store, ScannerRuntimeGuard::new()).await;
+            let contended = tokio::time::timeout(Duration::from_secs(15), async {
+                while scanner_cycle_schedule_status().execution_role != "follower" {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(incumbent.release(), "release the incumbent after observing the follower");
+            let reacquired = tokio::time::timeout(Duration::from_secs(20), startup.state.observed.notified()).await;
+            let holding_leadership = global_metrics().report().await.leader_lock_held_by_this_process;
+            ctx.cancel();
+            startup.resume();
+            tokio::time::timeout(Duration::from_secs(15), supervisor)
+                .await
+                .expect("cancelled supervisor must stop")
+                .expect("scanner supervisor must join");
+            contended.expect("scanner must first observe the incumbent");
+            reacquired.expect("scanner must retry leadership independently of the 900 second scan interval");
+            assert!(holding_leadership, "the same supervisor must acquire the released lock");
+        },
+    )
+    .await;
+    crate::runtime_config::refresh_scanner_runtime_config_for_tests();
 }
 
 #[tokio::test]

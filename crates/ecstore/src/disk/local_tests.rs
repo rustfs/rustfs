@@ -3230,7 +3230,7 @@ async fn format_control_publication_keeps_metadata_reads_on_foreground_lane() {
     fs::write(&metadata, b"readable").await.expect("foreground metadata");
     let mut releases = Vec::new();
     let mut blockers = Vec::new();
-    for _ in 0..os::MAX_FSYNC_WORKERS_PER_DISK {
+    for _ in 0..disk.blocking_queue.fsync_workers_for_test() {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let queue = Arc::clone(&disk.blocking_queue);
@@ -17954,7 +17954,7 @@ async fn durable_owned_write_leaves_metadata_reads_on_foreground_lane() {
     for sync in [SyncMode::None, SyncMode::FileOnly, SyncMode::FileAndDir] {
         let mut release_txs = Vec::new();
         let mut blockers = Vec::new();
-        for _ in 0..os::MAX_FSYNC_WORKERS_PER_DISK {
+        for _ in 0..disk.blocking_queue.fsync_workers_for_test() {
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             let queue = Arc::clone(&disk.blocking_queue);

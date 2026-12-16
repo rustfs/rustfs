@@ -42,6 +42,7 @@ async fn usage_recreated_bucket_rejects_old_carry_overlay_certificate_and_ack() 
     old_candidate.usage_snapshot_bucket_observations.insert(
         PROOF_BUCKET.into(),
         DataUsageBucketObservation {
+            local_walk_started_at: None,
             version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
             usage: observed,
             snapshot_identity: old_candidate.snapshot_identity(),

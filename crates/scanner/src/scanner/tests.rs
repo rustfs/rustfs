@@ -1046,7 +1046,7 @@ async fn checkpoint_fixture_runtime_deadline_save_reload_resume() {
                 leader_epoch: 7,
             },
             cache_name,
-            &stale,
+            &Arc::new(stale.clone()),
             &mut revisions,
         )
         .await;
@@ -4574,6 +4574,67 @@ async fn scanner_usage_floor_keeps_transient_primary_read_error_fail_closed() {
     assert!(
         !err.to_string().contains("no valid scanner usage floor backup"),
         "transient error should not enter corrupt-primary fallback: {err}"
+    );
+}
+
+#[tokio::test]
+async fn scanner_checkpoint_epoch_can_be_claimed_without_usage_quorum() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let mut cycle = CurrentCycle {
+        next: 42,
+        ..Default::default()
+    };
+    let mut revision = DataUsageCacheRevision::Missing;
+    let ctx = CancellationToken::new();
+    assert_eq!(
+        claim_scanner_checkpoint_epoch(&ctx, store.clone(), &mut cycle, &mut revision, 19).await,
+        None
+    );
+    assert!(persist_scanner_cycle_state(&ctx, store.clone(), &mut cycle, &mut revision, 19).await);
+
+    let usage_path = DATA_USAGE_OBJ_NAME_PATH.as_str();
+    let usage_key = memory_config_key(RUSTFS_META_BUCKET, usage_path);
+    let mut usage = complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH), 0);
+    usage.scanner_epoch = Some(19);
+    usage.scanner_cycle = Some(41);
+    let usage_bytes = serde_json::to_vec(&usage).expect("usage snapshot should encode");
+    store.objects.lock().await.insert(usage_key.clone(), usage_bytes.clone());
+    store.read_errors.lock().await.insert(
+        usage_key.clone(),
+        EcstoreError::InsufficientReadQuorum(RUSTFS_META_BUCKET.to_string(), usage_path.to_string()),
+    );
+    assert!(matches!(
+        persisted_usage_floor_for_startup(store.clone(), true).await,
+        Err(ScannerError::UsageFloorQuorum { .. })
+    ));
+    let backup_path = format!("{usage_path}.bkp");
+    let backup_key = memory_config_key(RUSTFS_META_BUCKET, &backup_path);
+    {
+        let mut errors = store.read_errors.lock().await;
+        errors.remove(&usage_key);
+        errors.insert(backup_key.clone(), EcstoreError::ErasureReadQuorum);
+    }
+    assert!(matches!(
+        persisted_usage_floor_for_startup(store.clone(), true).await,
+        Err(ScannerError::UsageFloorQuorum { path, .. }) if path == backup_path
+    ));
+
+    let mut stale_revision = revision.clone();
+    assert_eq!(
+        claim_scanner_checkpoint_epoch(&ctx, store.clone(), &mut cycle, &mut revision, 19).await,
+        Some(20)
+    );
+    let (epoch, persisted_cycle) = read_scanner_status_fence(store.clone()).await.unwrap();
+    assert_eq!((epoch, persisted_cycle.next), (20, 42));
+    assert_eq!(store.objects.lock().await.get(&usage_key), Some(&usage_bytes));
+    {
+        let writes = store.put_counts.lock().await;
+        assert!(!writes.contains_key(&usage_key));
+        assert!(!writes.contains_key(&backup_key));
+    }
+    assert_eq!(
+        claim_scanner_checkpoint_epoch(&ctx, store, &mut cycle, &mut stale_revision, 18).await,
+        None
     );
 }
 
@@ -10109,7 +10170,7 @@ fn usage_bootstrap_rebuild_bypasses_clean_idle_until_authoritative_cycle() {
     assert!(!rebuild.clean_idle_backoff_enabled(true));
 
     let plan = rebuild.wait_plan(scanner_cycle_wait_plan(&config, clean_idle_backoff, true, std::convert::identity), None);
-    assert_eq!(plan.delay, Duration::ZERO);
+    assert_eq!(plan.delay, Duration::from_secs(3));
 
     assert!(!rebuild.record_cycle(ScannerCycleOutcome::Partial));
     assert!(rebuild.pending());
@@ -11051,6 +11112,37 @@ fn scanner_activity_structural_digest_fences_restart_and_maintenance_but_not_pub
 }
 
 #[test]
+fn read_only_handoff_uses_activity_coverage_only_for_known_idle_members() {
+    let mut node = scanner_node_activity_for_tests("before", 0, 0, false);
+    node.checkpoint_instance_id = Some("continuity".into());
+    let idle = BTreeMap::from([("one".into(), node.clone()), ("two".into(), node)]);
+    assert!(scanner_activity_allows_read_only_handoff(&idle));
+    assert!(!scanner_activity_allows_read_only_handoff(&BTreeMap::new()));
+    let mut replay = idle.clone();
+    let replayed = replay.get_mut("two").expect("second member");
+    replayed.dirty_usage_pending = true;
+    replayed.dirty_usage_generation = 7;
+    assert!(scanner_activity_allows_read_only_handoff(&replay));
+    assert_ne!(
+        scanner_activity_coverage_digest(&idle, "one"),
+        scanner_activity_coverage_digest(&replay, "one")
+    );
+    for change in ["legacy", "mutation", "maintenance", "movement", "blocked"] {
+        let mut changed = idle.clone();
+        let node = changed.get_mut("two").expect("second member");
+        match change {
+            "legacy" => node.checkpoint_instance_id = None,
+            "mutation" => node.namespace_generation = 1,
+            "maintenance" => node.maintenance_generation = 1,
+            "movement" => node.data_movement_active = true,
+            "blocked" => node.publication_blocked = true,
+            _ => unreachable!(),
+        }
+        assert!(!scanner_activity_allows_read_only_handoff(&changed), "{change}");
+    }
+}
+
+#[test]
 fn scanner_activity_coverage_digest_survives_restart_and_maintenance_but_fences_the_heap() {
     let baseline = BTreeMap::from([
         (LOCAL_SCANNER_ACTIVITY_NODE.to_string(), scanner_node_activity("process-1", 5, 2)),
@@ -11086,7 +11178,6 @@ fn scanner_activity_coverage_digest_survives_restart_and_maintenance_but_fences_
     let local_generations: Vec<Mutation> = vec![
         ("namespace_generation", Box::new(|activity| activity.namespace_generation += 1)),
         ("dirty_usage_generation", Box::new(|activity| activity.dirty_usage_generation += 1)),
-        ("dirty_usage_pending", Box::new(|activity| activity.dirty_usage_pending = true)),
     ];
     for (field, mutate) in &local_generations {
         let mut changed = baseline.clone();
@@ -11107,6 +11198,19 @@ fn scanner_activity_coverage_digest_survives_restart_and_maintenance_but_fences_
             "remote {field} must change the coverage identity"
         );
     }
+    let mut pending = baseline.clone();
+    pending.get_mut("node-2").expect("peer activity").dirty_usage_pending = true;
+    assert_eq!(
+        scanner_activity_coverage_digest(&baseline, LOCAL_SCANNER_ACTIVITY_NODE),
+        scanner_activity_coverage_digest(&pending, LOCAL_SCANNER_ACTIVITY_NODE),
+        "changing pending work does not replace the coverage plan"
+    );
+    assert_eq!(
+        scanner_peer_dirty_usage_moved(&baseline, &pending).map(|veto| veto.field),
+        Some("dirty_usage_pending"),
+        "a pending-state change is still visible to the cycle guard"
+    );
+
     let heap: Vec<Mutation> = vec![
         ("protocol_version", Box::new(|activity| activity.protocol_version += 1)),
         ("topology_digest", Box::new(|activity| activity.topology_digest = [4; 32])),
