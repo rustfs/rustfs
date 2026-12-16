@@ -118,6 +118,7 @@ fn top_network_uses_exact_counter_deltas_and_fails_closed_on_reset() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn top_network_capture_observes_real_loopback_traffic() {
     if matches!(sysinfo::Networks::new(), Err(sysinfo::Error::Unsupported)) {
         return;

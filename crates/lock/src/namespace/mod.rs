@@ -17,7 +17,7 @@ use crate::{
     client::LockClient,
     distributed_lock::{DistributedLock, DistributedLockGuard},
     error::Result,
-    fast_lock::FastLockGuard,
+    fast_lock::{FastLockGuard, LockMode},
     local_lock::LocalLock,
     types::{LockAcquireStats, LockId, LockRequest},
 };
@@ -94,6 +94,22 @@ impl NamespaceLockWrapper {
     /// Whether this namespace lock dispatches across distributed voters (>1 voter).
     pub fn is_multi_voter_distributed(&self) -> bool {
         self.lock.is_multi_voter_distributed()
+    }
+
+    /// Checks that a guard acquired through this wrapper still owns the lock.
+    pub fn still_holds_write_guard(&self, guard: &NamespaceLockGuard) -> bool {
+        match (&self.lock, guard) {
+            (NamespaceLock::Local(lock), NamespaceLockGuard::Fast(guard)) => {
+                guard.key() == &self.resource && guard.mode() == LockMode::Exclusive && lock.holds_guard(guard)
+            }
+            (NamespaceLock::Distributed(_), NamespaceLockGuard::Standard(distributed)) => {
+                distributed.lock_id().resource == self.resource
+                    && distributed.is_exclusive()
+                    && !guard.is_released()
+                    && !guard.is_lock_lost()
+            }
+            _ => false,
+        }
     }
 
     /// Acquire write lock (exclusive lock) with timeout

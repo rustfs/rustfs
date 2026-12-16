@@ -951,11 +951,29 @@ pub(crate) fn filter_object_metadata(metadata: &HashMap<String, String>) -> Opti
     (!visible.is_empty()).then_some(visible)
 }
 
-pub(crate) fn collect_object_metadata_btree(metadata: &HashMap<String, String>) -> std::collections::BTreeMap<String, String> {
+pub(crate) fn collect_object_metadata_btree(
+    metadata: std::sync::Arc<HashMap<String, String>>,
+) -> std::collections::BTreeMap<String, String> {
     let mut visible = std::collections::BTreeMap::new();
-    for (key, value) in metadata {
-        if let Some(user_key) = s3_user_metadata_key(key) {
-            visible.insert(user_key.to_owned(), value.clone());
+    match std::sync::Arc::try_unwrap(metadata) {
+        Ok(owned) => {
+            for (mut key, value) in owned {
+                if let Some(name) = s3_user_metadata_key(&key) {
+                    // The visible name is either the full key or its unprefixed suffix.
+                    let prefix = key.len() - name.len();
+                    if prefix != 0 {
+                        key.drain(..prefix);
+                    }
+                    visible.insert(key, value);
+                }
+            }
+        }
+        Err(shared) => {
+            for (key, value) in shared.iter() {
+                if let Some(name) = s3_user_metadata_key(key) {
+                    visible.insert(name.to_owned(), value.clone());
+                }
+            }
         }
     }
     visible
@@ -2735,6 +2753,52 @@ mod tests {
 
         // Should preserve existing content-type, not overwrite
         assert_eq!(metadata.get("content-type"), Some(&"custom/type".to_string()));
+    }
+
+    #[test]
+    fn response_metadata_reuses_bare_and_prefixed_fields_without_exposing_internal_keys() {
+        let metadata = HashMap::from([
+            ("project".to_owned(), "test".to_owned()),
+            ("X-Minio-Meta-Origin".to_owned(), "legacy".to_owned()),
+            ("x-rustfs-meta-id".to_owned(), "native".to_owned()),
+            ("x-amz-meta-db".to_owned(), "v1".to_owned()),
+            ("x-amz-meta-internal-ignored".to_owned(), "hidden".to_owned()),
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("x-amz-meta-".to_owned(), "empty suffix".to_owned()),
+        ]);
+        let before = metadata
+            .iter()
+            .map(|(k, v)| (k.clone(), (k.as_ptr(), v.as_ptr())))
+            .collect::<HashMap<_, _>>();
+        let visible = super::collect_object_metadata_btree(std::sync::Arc::new(metadata));
+        assert_eq!(visible.len(), 4);
+        for (stored, name, value) in [
+            ("project", "project", "test"),
+            ("X-Minio-Meta-Origin", "Origin", "legacy"),
+            ("x-rustfs-meta-id", "id", "native"),
+            ("x-amz-meta-db", "db", "v1"),
+        ] {
+            let (key, field) = visible.get_key_value(name).expect("visible field");
+            assert_eq!(field, value);
+            assert_eq!((key.as_ptr(), field.as_ptr()), before[stored], "copied {stored}");
+        }
+    }
+
+    #[test]
+    fn response_metadata_keeps_the_same_winner_for_duplicate_user_names() {
+        let metadata = HashMap::from([
+            ("colour".to_owned(), "red".to_owned()),
+            ("x-amz-meta-colour".to_owned(), "green".to_owned()),
+            ("x-minio-meta-colour".to_owned(), "blue".to_owned()),
+        ]);
+        let old = filter_object_metadata(&metadata).expect("user metadata");
+        let shared = std::sync::Arc::new(metadata.clone());
+        let copy = super::collect_object_metadata_btree(std::sync::Arc::clone(&shared));
+        assert_eq!(copy.get("colour"), old.get("colour"));
+        assert_eq!(*shared, metadata);
+        let visible = super::collect_object_metadata_btree(std::sync::Arc::new(metadata));
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible.get("colour"), old.get("colour"));
     }
 
     #[test]

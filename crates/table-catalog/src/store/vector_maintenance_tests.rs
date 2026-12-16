@@ -3,20 +3,20 @@ use crate::tests::prepared_commit::{PreparedFixture, prepared_v3_fixture};
 
 async fn maintenance_fixture() -> (PreparedFixture, VectorMaintenanceJobSpec) {
     let mut fixture = prepared_v3_fixture().await;
-    fixture.entry.version = 4;
-    fixture.entry.vector_maintenance_binding = Some(VectorMaintenanceBindingV1::empty());
-    let namespace = Namespace::parse("indexes").unwrap();
-    let name = CatalogName::parse(fixture.entry.table.clone()).unwrap();
-    let path = fixture
+    let initial = VectorCatalogEntry::from_entry(fixture.entry.clone()).expect("v3 entry");
+    let head = initial.head();
+    let commit_id = vector_maintenance_enroll_commit_id(
+        head.resource_identity(),
+        &VectorMaintenanceHeadV1::from_entry(&initial).expect("v3 head"),
+    )
+    .expect("enrollment ID");
+    let entry = fixture
         .store
-        .paths
-        .table_entry_path(fixture.bucket.storage_bucket_id().as_str(), &namespace, &name);
-    fixture
-        .backend
-        .seed_object(RUSTFS_META_BUCKET, &path, serde_json::to_vec(&fixture.entry).unwrap())
-        .await;
-    let entry = VectorCatalogEntry::from_entry(fixture.entry.clone()).unwrap();
-    let resource = VectorMaintenanceResourceV1::try_new(entry.head().resource_identity(), &namespace, &name).unwrap();
+        .enroll_vector_maintenance(&initial, commit_id)
+        .await
+        .expect("enroll");
+    fixture.entry = entry.entry.clone();
+    let resource = VectorMaintenanceResourceV1::try_new(head.resource_identity(), head.namespace(), head.name()).unwrap();
     let input =
         VectorMaintenanceInputV1::try_new(Some(VectorMaintenanceHeadV1::from_entry(&entry).unwrap()), None, None).unwrap();
     let spec = VectorMaintenanceSemanticSpec::try_new(
@@ -1600,6 +1600,98 @@ fn object_maintenance_retirement_enforces_modification_age_and_unknown_time() {
 }
 
 #[tokio::test]
+async fn vector_history_rejects_receipt_tokens_at_generation_one() {
+    let mut fixture = prepared_v3_fixture().await;
+    for token in ["vector-abc", "delete-abc"] {
+        fixture.entry.version_token = token.into();
+        let logs: &[CommitLogEntry] = &[];
+        assert!(vector_committed_history_versions(&fixture.entry, logs).is_err());
+        assert!(
+            fixture
+                .store
+                .walk_vector_history(&fixture.entry, |_, _| Ok(()))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn vector_history_rejects_v4_without_enrollment_before_and_after_tag_update() {
+    let mut fixture = prepared_v3_fixture().await;
+    fixture.entry.version = 4;
+    fixture.entry.vector_maintenance_binding = Some(VectorMaintenanceBindingV1::empty());
+    let namespace = Namespace::parse(&fixture.entry.namespace).expect("namespace");
+    let name = CatalogName::parse(&fixture.entry.table).expect("name");
+    let store = &fixture.store;
+    let path = store.paths.table_entry_path(&fixture.entry.table_bucket, &namespace, &name);
+    fixture
+        .backend
+        .seed_object(RUSTFS_META_BUCKET, &path, serde_json::to_vec(&fixture.entry).expect("encode v4 entry"))
+        .await;
+    let (guard, entry) = store
+        .begin_vector_operation(&fixture.bucket, &namespace, &name)
+        .await
+        .expect("guard");
+    assert_eq!(entry.entry.generation, 1);
+    let check_history = async |entry: &VectorCatalogEntry| {
+        assert!(matches!(
+            store.read_committed_history_with_guard(&guard, entry.head()).await,
+            Err(TableCatalogStoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.read_vector_maintenance_history_with_guard(&guard).await,
+            Err(TableCatalogStoreError::Invalid(_))
+        ));
+    };
+    check_history(&entry).await;
+    let tagged = store
+        .update_vector_tags_with_guard(
+            &guard,
+            &entry,
+            VectorTagUpdate::Set(BTreeMap::from([("team".into(), "search".into())])),
+            CatalogCommitId::try_new(Uuid::new_v4().to_string()).expect("tag ID"),
+        )
+        .await
+        .expect("publish tag update");
+    assert_eq!(tagged.entry.generation, 2);
+    check_history(&tagged).await;
+}
+
+#[tokio::test]
+async fn vector_history_accepts_enrollment_followed_by_v4_tag_update() {
+    let (fixture, _) = maintenance_fixture().await;
+    let store = &fixture.store;
+    let namespace = Namespace::parse(&fixture.entry.namespace).expect("namespace");
+    let name = CatalogName::parse(&fixture.entry.table).expect("name");
+    let (guard, entry) = store
+        .begin_vector_operation(&fixture.bucket, &namespace, &name)
+        .await
+        .expect("guard");
+    let tagged = store
+        .update_vector_tags_with_guard(
+            &guard,
+            &entry,
+            VectorTagUpdate::Set(BTreeMap::from([("team".into(), "search".into())])),
+            CatalogCommitId::try_new(Uuid::new_v4().to_string()).expect("tag ID"),
+        )
+        .await
+        .expect("publish tag update");
+    let history = store
+        .read_committed_history_with_guard(&guard, tagged.head())
+        .await
+        .expect("tag update, enrollment and initial version");
+    assert_eq!(history.versions().len(), 3);
+    assert!(history.versions()[2].commit_id().is_none());
+    let retained = store
+        .read_vector_maintenance_history_with_guard(&guard)
+        .await
+        .expect("GC history");
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].metadata(), &fixture.initial);
+}
+
+#[tokio::test]
 async fn object_maintenance_history_rejects_bytes_before_decoding() {
     let fixture = prepared_v3_fixture().await;
     let prefix = fixture
@@ -1992,7 +2084,7 @@ async fn object_maintenance_candidate_page_advances_past_a_long_retirement_chain
             targets: vec![target.clone()],
         };
         let plan_ref = write_record("plans", encode_vector_maintenance_record(&plan).unwrap()).await;
-        let binding = fixture.entry.vector_maintenance_binding.as_mut().unwrap();
+        let binding = fixture.entry.vector_maintenance_binding.as_ref().expect("enrolled binding");
         let retirement_id = Uuid::new_v4();
         let authorization = VectorRetirementAuthorizationV1 {
             version: 1,
@@ -2021,19 +2113,43 @@ async fn object_maintenance_candidate_page_advances_past_a_long_retirement_chain
             )
             .await
             .unwrap();
-        binding.retirement_tip = Some((&reference).into());
-        binding.retirement_count += 1;
+        let commit = PreparedCatalogCommit::try_from_validated_parts(
+            CatalogCommitParts {
+                resource_identity: resource.clone(),
+                namespace: current.head().namespace().clone(),
+                name: current.head().name().clone(),
+                expected_head: current.head().expected_head(),
+                commit_id: CatalogCommitId::try_new(retirement_id.to_string()).expect("retirement ID"),
+                operation: "vector-maintenance-retire".into(),
+                idempotency_key: None,
+                writer: None,
+            },
+            fixture.initial.clone(),
+            fixture.initial_descriptor.clone(),
+            CatalogEntryUpdates::try_new(Some(fixture.entry.warehouse_location.clone()), Some(fixture.entry.format_version))
+                .expect("entry updates"),
+            Vec::new(),
+        )
+        .expect("retirement commit")
+        .with_vector_resource_mutation_v2(VectorResourceMutationBindingV2 {
+            version: 2,
+            kind: VectorResourceMutationKind::Retire,
+            expected_definition: current.definition().clone(),
+            next_definition: current.definition().clone(),
+            expected_state: TableCatalogEntryState::Active,
+            next_state: TableCatalogEntryState::Active,
+            expected_maintenance: Some(binding.clone()),
+            next_maintenance: VectorMaintenanceBindingV1 {
+                version: 1,
+                retirement_count: binding.retirement_count + 1,
+                retirement_tip: Some((&reference).into()),
+            },
+        })
+        .expect("retirement mutation");
+        fixture.entry = fixture.store.commit_prepared(commit).await.expect("commit retirement").table;
     }
     let namespace = Namespace::parse(&fixture.entry.namespace).unwrap();
     let name = CatalogName::parse(&fixture.entry.table).unwrap();
-    let path = fixture
-        .store
-        .paths
-        .table_entry_path(resource.storage_bucket_id(), &namespace, &name);
-    fixture
-        .backend
-        .seed_object(RUSTFS_META_BUCKET, &path, serde_json::to_vec(&fixture.entry).unwrap())
-        .await;
     let (guard, _) = fixture
         .store
         .begin_vector_operation(&fixture.bucket, &namespace, &name)
@@ -2447,4 +2563,275 @@ fn heartbeat_tolerates_minor_backward_ntp_step_and_rejects_large_skew() {
             Err(TableCatalogStoreError::Unavailable(_))
         ));
     });
+}
+
+#[tokio::test]
+async fn vector_history_follows_exact_predecessors_across_listing_pages() {
+    let fixture = prepared_v3_fixture().await;
+    let store = &fixture.store;
+    let initial = VectorCatalogEntry::from_entry(fixture.entry.clone()).unwrap();
+    let (guard, _) = store
+        .begin_vector_operation(&fixture.bucket, initial.head().namespace(), initial.head().name())
+        .await
+        .unwrap();
+    let candidate = crate::tests::prepared_commit::prepared_candidate_for_operation(
+        &fixture,
+        &Uuid::new_v4().to_string(),
+        b"next",
+        "text-build",
+    )
+    .await;
+    let published = store
+        .commit_vector_prepared_with_guard(&guard, candidate, initial.definition())
+        .await
+        .unwrap();
+    let mut cursor = store
+        .read_vector_maintenance_entry_with_operation_guard(&guard)
+        .await
+        .unwrap()
+        .entry;
+    let mut log = published.commit_log;
+    let mut middle = String::new();
+    for generation in 2..=130 {
+        log.commit_id = Uuid::new_v4().to_string();
+        log.expected_version_token.clone_from(&cursor.version_token);
+        log.new_version_token = format!("vector-{}", table_catalog_path_hash(&log.commit_id));
+        log.previous_metadata_location.clone_from(&cursor.metadata_location);
+        let binding = log.vector_commit_binding.as_mut().unwrap();
+        binding.expected_generation = generation;
+        binding.expected_metadata = Some(binding.candidate_metadata.clone());
+        binding.expected_descriptor = Some(binding.descriptor.clone());
+        binding.candidate_metadata.object_key = format!(
+            "{}_versions/{}/{generation}.manifest",
+            initial.head().resource_identity().dataset_prefix(),
+            log.commit_id
+        );
+        binding.descriptor.metadata.clone_from(&binding.candidate_metadata);
+        log.new_metadata_location.clone_from(&binding.candidate_metadata.object_key);
+        cursor.generation = generation + 1;
+        cursor.version_token.clone_from(&log.new_version_token);
+        cursor.metadata_location.clone_from(&log.new_metadata_location);
+        let head = cursor.vector_head_binding.as_mut().unwrap();
+        head.metadata.clone_from(&binding.candidate_metadata);
+        head.descriptor.clone_from(&binding.descriptor);
+        let path = store
+            .paths
+            .commit_log_entry_path(&cursor.table_bucket, &cursor.table_id, &log.commit_id);
+        fixture
+            .backend
+            .seed_object(RUSTFS_META_BUCKET, &path, serde_json::to_vec(&log).unwrap())
+            .await;
+        if generation == 64 {
+            middle = path;
+        }
+    }
+    let snapshot = store.read_vector_maintenance_resource_with_guard(&guard).await.unwrap();
+    let (versions, _) = store
+        .vector_gc_versions(&cursor, &snapshot, &mut Vec::new(), None, VECTOR_MAINTENANCE_HISTORY_MAX_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 131);
+    assert_eq!(versions.last().unwrap().metadata(), &fixture.initial);
+    let mut count = 0;
+    assert!(
+        !store
+            .visit_vector_receipts(&cursor, |_| {
+                count += 1;
+                Ok(())
+            })
+            .await
+            .unwrap()
+    );
+    assert_eq!(count, 130);
+    let mut fork = log.clone();
+    fork.commit_id = Uuid::new_v4().to_string();
+    let key = store
+        .paths
+        .commit_log_entry_path(&cursor.table_bucket, &cursor.table_id, &fork.commit_id);
+    fixture
+        .backend
+        .seed_object(RUSTFS_META_BUCKET, &key, serde_json::to_vec(&fork).unwrap())
+        .await;
+    assert!(store.visit_vector_receipts(&cursor, |_| Ok(())).await.is_err());
+    fixture.backend.delete_object(RUSTFS_META_BUCKET, &key).await.unwrap();
+    fixture.backend.delete_object(RUSTFS_META_BUCKET, &middle).await.unwrap();
+    assert!(
+        store
+            .vector_gc_versions(&cursor, &snapshot, &mut Vec::new(), None, VECTOR_MAINTENANCE_HISTORY_MAX_BYTES)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn vector_history_reassembles_exact_evidence_and_rejects_missing_pages() {
+    let (fixture, spec) = maintenance_fixture().await;
+    let entry = VectorCatalogEntry::from_entry(fixture.entry.clone()).unwrap();
+    let store = &fixture.store;
+    let (guard, _) = store
+        .begin_vector_operation(&fixture.bucket, entry.head().namespace(), entry.head().name())
+        .await
+        .unwrap();
+    let make_ref = |i| {
+        let mut reference = CatalogMetadataRefRecordV1::from(&fixture.initial);
+        reference.object_key = format!("{}_versions/{i}.manifest", entry.head().resource_identity().dataset_prefix());
+        reference
+    };
+    let evidence = VectorRetirementEvidenceV1::try_new(
+        spec.resource,
+        VectorMaintenanceHeadV1::from_entry(&entry).unwrap(),
+        None,
+        (0..255).map(make_ref).collect(),
+        (255..510).map(make_ref).collect(),
+        (510..513).map(make_ref).collect(),
+        VectorHistoryRetentionV1::All,
+    )
+    .unwrap();
+    let root = store.persist_retirement_evidence(&guard, evidence.clone()).await.unwrap();
+    let object = store.maintenance_read_ref(&root).await.unwrap();
+    let index: VectorRetirementEvidenceV1 = decode_vector_maintenance_record(&object.data).unwrap();
+    assert_eq!(index.pages.len(), 3);
+    assert_eq!(index.reference_count(), 0);
+    assert_eq!(store.load_retirement_evidence(&object.data).await.unwrap(), evidence);
+    let mut invalid = index.clone();
+    invalid.pages[0] = invalid.pages[2].clone();
+    assert!(invalid.validate().is_err());
+    let prefix = store
+        .paths
+        .vector_maintenance_prefix(entry.head().resource_identity())
+        .unwrap();
+    let mut wrong_path = index.clone();
+    wrong_path.pages[0].object_key = format!("{prefix}sources/unrelated.json");
+    assert!(wrong_path.validate_pages(&prefix).is_err());
+    let mut oversized = index.clone();
+    oversized.pages[1].content_length = VECTOR_MAINTENANCE_RECORD_MAX_BYTES as u64 + 1;
+    assert!(oversized.validate_pages(&prefix).is_err());
+    let mut legacy = index.clone();
+    for page in &mut legacy.pages {
+        let bytes = store
+            .maintenance_read_ref(&CatalogMetadataRef::try_from(&*page).expect("page identity"))
+            .await
+            .expect("current page")
+            .data;
+        let key = format!("{prefix}evidence/{}.json", page.content_sha256);
+        let saved = store
+            .maintenance_write_immutable(guard.resource_identity(), key, bytes, &guard.inner.fence)
+            .await
+            .expect("original evidence path");
+        *page = (&saved).into();
+    }
+    let bytes = encode_vector_maintenance_record(&legacy).expect("original root format");
+    assert_eq!(
+        store
+            .load_retirement_evidence(&bytes)
+            .await
+            .expect("read original page paths"),
+        evidence
+    );
+    let middle = &index.pages[1].object_key;
+    fixture
+        .backend
+        .seed_object(RUSTFS_META_BUCKET, middle, b"corrupted page".to_vec())
+        .await;
+    assert!(store.load_retirement_evidence(&object.data).await.is_err());
+    fixture.backend.delete_object(RUSTFS_META_BUCKET, middle).await.unwrap();
+    assert!(store.load_retirement_evidence(&object.data).await.is_err());
+}
+
+async fn retirement_evidence_fixture(
+    count: usize,
+    etag: &str,
+) -> (PreparedFixture, VectorCatalogOperationGuard, VectorRetirementEvidenceV1) {
+    let (fixture, spec) = maintenance_fixture().await;
+    let entry = VectorCatalogEntry::from_entry(fixture.entry.clone()).expect("enrolled index");
+    let head = entry.head();
+    let (guard, _) = fixture
+        .store
+        .begin_vector_operation(&fixture.bucket, head.namespace(), head.name())
+        .await
+        .expect("guard evidence writes");
+    let prefix = head.resource_identity().dataset_prefix();
+    let references = (0..count)
+        .map(|i| CatalogMetadataRefRecordV1 {
+            object_key: format!("{prefix}data/fragment-{i}.lance"),
+            etag: Some(etag.to_owned()),
+            ..CatalogMetadataRefRecordV1::from(&fixture.initial)
+        })
+        .collect();
+    let evidence = VectorRetirementEvidenceV1::try_new(
+        spec.resource,
+        VectorMaintenanceHeadV1::from_entry(&entry).expect("maintenance head"),
+        None,
+        references,
+        Vec::new(),
+        Vec::new(),
+        VectorHistoryRetentionV1::All,
+    )
+    .expect("valid logical evidence");
+    (fixture, guard, evidence)
+}
+
+#[tokio::test]
+async fn vector_history_rejects_oversized_evidence_before_any_write() {
+    // 32 MiB of ETags alone occupy 64 MiB after JSON escaping.
+    let (fixture, guard, evidence) = retirement_evidence_fixture(8192, &"\\".repeat(4096)).await;
+    let before = fixture.backend.state.lock().await.put_attempts.clone();
+    let result = fixture.store.persist_retirement_evidence(&guard, evidence).await;
+    assert!(
+        matches!(result, Err(TableCatalogStoreError::Unavailable(ref message)) if message.contains("CapacityExceeded")),
+        "{result:?}"
+    );
+    assert_eq!(fixture.backend.state.lock().await.put_attempts, before);
+}
+
+#[tokio::test]
+async fn vector_history_retries_interrupted_evidence_without_replacing_shared_pages() {
+    let (fixture, guard, evidence) = retirement_evidence_fixture(257, "etag").await;
+    let prefix = fixture
+        .store
+        .paths
+        .vector_maintenance_prefix(guard.resource_identity())
+        .expect("maintenance prefix");
+    let mut last = evidence.clone();
+    last.history_refs = last.history_refs.split_off(256);
+    let bytes = encode_vector_maintenance_record(&last).expect("encode the second page");
+    let second = format!("{prefix}evidence-pages/{}.json", CatalogContentSha256::digest(&bytes).to_hex());
+    fixture.backend.fail_next_put(RUSTFS_META_BUCKET, &second).await;
+    let store = &fixture.store;
+    assert!(store.persist_retirement_evidence(&guard, evidence.clone()).await.is_err());
+    let partial = fixture
+        .backend
+        .list_objects(RUSTFS_META_BUCKET, &format!("{prefix}evidence"))
+        .await
+        .expect("partial objects");
+    assert_eq!(partial.len(), 1, "only the first page can exist before retry");
+
+    let root = store
+        .persist_retirement_evidence(&guard, evidence.clone())
+        .await
+        .expect("retry the same evidence");
+    let object = store.maintenance_read_ref(&root).await.expect("read the published root");
+    let index: VectorRetirementEvidenceV1 = decode_vector_maintenance_record(&object.data).expect("decode page references");
+    assert_eq!(index.pages[0].object_key, partial[0]);
+    let mut other = evidence.clone();
+    other.history_refs[256].etag = Some("updated".into());
+    let other_root = store
+        .persist_retirement_evidence(&guard, other.clone())
+        .await
+        .expect("publish a second root");
+    let other_object = store.maintenance_read_ref(&other_root).await.expect("read second root");
+    let other_index: VectorRetirementEvidenceV1 =
+        decode_vector_maintenance_record(&other_object.data).expect("decode second root");
+    assert_eq!(other_index.pages[0], index.pages[0]);
+    assert_ne!(other_index.pages[1], index.pages[1]);
+    assert_eq!(
+        store
+            .load_retirement_evidence(&other_object.data)
+            .await
+            .expect("read second root pages"),
+        other
+    );
+    assert_eq!(fixture.backend.put_attempt_count(RUSTFS_META_BUCKET, &partial[0]).await, 1);
+    assert_eq!(fixture.backend.put_attempt_count(RUSTFS_META_BUCKET, &second).await, 2);
+    assert_eq!(store.load_retirement_evidence(&object.data).await.expect("read all pages"), evidence);
 }

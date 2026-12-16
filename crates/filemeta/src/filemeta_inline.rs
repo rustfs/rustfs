@@ -67,7 +67,11 @@ impl InlineData {
     }
 
     fn borrowed_entries(&self) -> Result<InlineEntries<'_>> {
-        let buf = self.after_version();
+        Self::entries_in_raw(&self.0)
+    }
+
+    fn entries_in_raw(raw: &[u8]) -> Result<InlineEntries<'_>> {
+        let buf = raw.get(1..).unwrap_or_default();
         if buf.is_empty() {
             return Ok(SmallVec::new());
         }
@@ -146,10 +150,16 @@ impl InlineData {
             return Ok(Some(Self::new()));
         }
 
-        Self::encode_entries(&entries, None).map(Some)
+        Self::encode_entries(&entries, None, |size| Ok(Vec::with_capacity(size)))
+            .map(Self)
+            .map(Some)
     }
 
-    fn encode_entries<'a>(entries: &[(&'a str, &'a [u8])], appended: Option<(&'a str, &'a [u8])>) -> Result<Self> {
+    fn encode_entries<'a>(
+        entries: &[(&'a str, &'a [u8])],
+        appended: Option<(&'a str, &'a [u8])>,
+        start: impl FnOnce(usize) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
         let count = u32::try_from(entries.len() + usize::from(appended.is_some())).map_err(Error::other)?;
         let items = entries.iter().copied().chain(appended);
         let capacity = items.clone().try_fold(6_usize, |size, (key, value)| {
@@ -159,14 +169,14 @@ impl InlineData {
                 .and_then(|size| size.checked_add(10))
                 .ok_or_else(|| Error::other("InlineData encoded size overflow"))
         })?;
-        let mut encoded = Vec::with_capacity(capacity);
+        let mut encoded = start(capacity)?;
         encoded.push(INLINE_DATA_VER);
         rmp::encode::write_map_len(&mut encoded, count)?;
         for (key, value) in items {
             rmp::encode::write_str(&mut encoded, key)?;
             rmp::encode::write_bin(&mut encoded, value)?;
         }
-        Ok(Self(encoded))
+        Ok(encoded)
     }
 
     pub fn new() -> Self {
@@ -238,13 +248,17 @@ impl InlineData {
     }
 
     pub(crate) fn has_only_key(raw: &[u8], expected: &str) -> bool {
-        if raw.is_empty() || !Self::version_ok_slice(raw) {
-            return false;
-        }
-        let buf = &raw[1..];
+        Self::only_value(raw, expected).is_some()
+    }
+
+    pub(crate) fn only_value<'a>(raw: &'a [u8], expected: &str) -> Option<&'a [u8]> {
+        let buf = raw.get(1..)?;
         let mut cur = Cursor::new(buf);
-        rmp::decode::read_map_len(&mut cur).is_ok_and(|count| count == 1)
-            && Self::read_entry_slice(buf, &mut cur, true).is_ok_and(|(key, _)| key == expected)
+        if !Self::version_ok_slice(raw) || rmp::decode::read_map_len(&mut cur).ok()? != 1 {
+            return None;
+        }
+        let (key, value) = Self::read_entry_slice(buf, &mut cur, true).ok()?;
+        (key == expected).then_some(value)
     }
 
     pub fn find(&self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -307,7 +321,17 @@ impl InlineData {
     }
 
     pub(crate) fn with_replaced(&self, key: &str, value: &[u8], legacy_key: Option<&str>) -> Result<Self> {
-        let mut entries = self.borrowed_entries()?;
+        Self::encode_replacement(&self.0, key, value, legacy_key, |size| Ok(Vec::with_capacity(size))).map(Self)
+    }
+
+    pub(crate) fn encode_replacement(
+        previous: &[u8],
+        key: &str,
+        value: &[u8],
+        legacy_key: Option<&str>,
+        start: impl FnOnce(usize) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let mut entries = Self::entries_in_raw(previous)?;
         if let Some(legacy_key) = legacy_key {
             entries.retain(|(candidate, _)| *candidate != legacy_key);
         }
@@ -318,7 +342,7 @@ impl InlineData {
                 replaced = true;
             }
         }
-        Self::encode_entries(&entries, (!replaced).then_some((key, value)))
+        Self::encode_entries(&entries, (!replaced).then_some((key, value)), start)
     }
 
     pub fn remove_key(&mut self, key: &str) -> Result<bool> {

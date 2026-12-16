@@ -3122,7 +3122,9 @@ async fn text_build_reopens_checkpoints_and_preserves_concurrent_updates_and_his
     let record = |key: &str, text: &str| {
         dataset_record(key, [1., 2., 3.], Some(serde_json::json!({"private": [text, "other"], "body":"running"})))
     };
-    let mut records = (0..32).map(|n| record(&format!("sample-{n}"), "common")).collect::<Vec<_>>();
+    let mut records = (0..super::dataset::TEXT_BUILD_MAX_ROWS)
+        .map(|n| record(&format!("sample-{n}"), "common"))
+        .collect::<Vec<_>>();
     records.extend([record("A", "amber"), record("B", "amber"), record("C", "fern")]);
     let initial = adapter.put_vectors(&access, request, &records).await.unwrap();
     let fields = &[("private", None), ("body", Some("en"))];
@@ -3136,7 +3138,8 @@ async fn text_build_reopens_checkpoints_and_preserves_concurrent_updates_and_his
     let (other, _, competing) = text_request(&fixture, 703).await;
     let base = adapter.maintenance_base(&access, &stale).await.unwrap();
     let duplicate = other.maintenance_base(&access, &competing).await.unwrap();
-    let limit = NonZeroUsize::new(100).unwrap();
+    // Allow one extra hit so the query limit cannot hide surplus rows.
+    let limit = NonZeroUsize::new(records.len() + 1).unwrap();
     assert!(base.text_matches(&[("private", "amber")], limit, None).await.is_err());
     adapter.build_text_batch(base, stale).await.unwrap();
     assert!(other.build_text_batch(duplicate, competing).await.is_err());
@@ -3158,9 +3161,26 @@ async fn text_build_reopens_checkpoints_and_preserves_concurrent_updates_and_his
         .put_vectors(&access, request, &[record("A", "cedar"), record("D", "amber")])
         .await
         .unwrap();
-    execute_text_batch(&fixture, 706).await;
-    let (adapter, access, obsolete) = text_request(&fixture, 707).await;
-    let stale_activation = adapter.maintenance_base(&access, &obsolete).await.unwrap();
+    // The time budget can yield before a full batch on a slow worker.
+    let max_fragment_id = search.build.as_ref().unwrap().max_fragment_id;
+    let mut id = 10_000;
+    let (adapter, obsolete, stale_activation) = loop {
+        let (adapter, access, request) = text_request(&fixture, id).await;
+        let snapshot = adapter.maintenance_base(&access, &request).await.unwrap();
+        if snapshot
+            .dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.id > max_fragment_id)
+        {
+            break (adapter, request, snapshot);
+        }
+        assert!(id - 10_000 < records.len() as u128, "each batch must make progress");
+        adapter.build_text_batch(snapshot, request).await.unwrap();
+        id += 1;
+    };
+    assert!(id > 10_000, "the build must span multiple publications");
     let (_, _, recovery) = text_request(&fixture, 708).await;
     execute_text_batch(&fixture, 708).await;
     let (latest, access, request) = text_request(&fixture, 709).await;
@@ -3172,7 +3192,17 @@ async fn text_build_reopens_checkpoints_and_preserves_concurrent_updates_and_his
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].key, key);
     }
-    assert_eq!(active.text_matches(&[("body", "run")], limit, None).await.unwrap().len(), 35);
+    let mut expected_keys = records
+        .iter()
+        .map(|record| record.key.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    expected_keys.remove("B");
+    expected_keys.insert("D");
+    let hits = active.text_matches(&[("body", "run")], limit, None).await.unwrap();
+    assert_eq!(hits.len(), expected_keys.len());
+    for hit in hits {
+        assert!(expected_keys.remove(hit.key.as_str()), "unexpected or duplicate key: {}", hit.key);
+    }
     let old = latest
         .open_committed_version(&access, &resource, NonZeroU64::new(initial.info().manifest_version).unwrap())
         .await

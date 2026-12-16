@@ -920,23 +920,26 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         Box::pin(async move {
             let search = &snapshot.info.index.search;
             let build = search.build.as_ref().ok_or(LanceManifestError::ExpectedHeadConflict)?;
-            // Reserve for the projected records, decoded metadata, and term dictionaries.
-            let _memory = self.inner.objects.budget_memory(64 * 1024 * 1024)?;
-            let records = dataset::text_build_batch(&snapshot.dataset, build.max_fragment_id).await?;
+            // The scan and encoded chunks are temporary. Reserve the retained
+            // Arrow batch separately until the merge and publication finish.
+            let memory = self.inner.objects.budget_memory(64 * 1024 * 1024)?;
+            let batch = dataset::text_build_batch(
+                &snapshot.dataset,
+                build.max_fragment_id,
+                &snapshot.info.index,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                || self.inner.objects.check_admission(),
+            )
+            .await?;
             self.inner.objects.check_admission()?;
-            if records.is_empty() {
+            let Some(batch) = batch else {
+                drop(memory);
                 return self.commit_search(snapshot.dataset, request, search.after_batch(true)?).await;
-            }
+            };
             let mut handler = self.handler(Some(request));
             handler.write_metadata.search = Some(search.after_batch(false)?);
-            let index = snapshot.info.index;
-            let batch = tokio::task::spawn_blocking(move || dataset::record_batch(&records, &index))
-                .await
-                .map_err(|source| LanceManifestError::Storage {
-                    operation: "compute historical text terms",
-                    source: Box::new(source),
-                })??;
             let _batch = self.inner.objects.budget_batch(batch.get_array_memory_size() as u64)?;
+            drop(memory);
             let handler = Arc::new(handler);
             dataset::put(snapshot.dataset, batch, handler.clone()).await?;
             Ok(handler)
@@ -3520,34 +3523,27 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             // The returned plain evidence is retained by the caller's proof reservation.
             // This separate reservation covers map nodes, path clones and serialization during construction.
             let _construction_memory = self.inner.objects.budget_memory(64 * 1024 * 1024)?;
-            let max_references = crate::table_catalog::VECTOR_RETIREMENT_MAX_REFERENCES;
             let mut roots = if let Some(guard) = &self.inner.guard {
                 let history = self.inner.catalog.read_vector_maintenance_history_with_guard(guard).await?;
-                if history.len() > max_references {
-                    return Err(LanceManifestError::ReadLimitExceeded {
-                        length: history.len() as u64,
-                        limit: max_references as u64,
-                    });
-                }
-                let descriptor_bytes = history
-                    .iter()
-                    .try_fold(0usize, |bytes, version| bytes.checked_add(version.format_descriptor().payload().len()));
-                if descriptor_bytes.is_none_or(|bytes| bytes > 64 * 1024 * 1024) {
-                    return Err(LanceManifestError::ReadLimitExceeded {
-                        length: descriptor_bytes.unwrap_or(usize::MAX) as u64,
-                        limit: 64 * 1024 * 1024,
-                    });
-                }
-                history
-                    .into_iter()
-                    .map(|version| (version.metadata().clone(), version.format_descriptor().clone()))
-                    .collect::<Vec<_>>()
+                history.into_iter().map(|version| version.into_manifest()).collect::<Vec<_>>()
             } else {
                 self.inner.committed_versions_since(None).await?
             };
             if !roots.iter().any(|(root, _)| root == reference) {
                 roots.push((reference.clone(), descriptor.clone()));
             }
+            self.collect_gc_reference_roots(roots, ReferenceClosure::Committed).await
+        })
+    }
+
+    /// Reuse the guarded GC snapshot already validated by the planner.
+    pub fn collect_history_references(
+        &self,
+        history: Vec<crate::table_catalog::CatalogCommittedVersion>,
+    ) -> BoxFuture<'_, Result<Vec<CatalogMetadataRef>, LanceManifestError>> {
+        Box::pin(async move {
+            let _construction_memory = self.inner.objects.budget_memory(64 * 1024 * 1024)?;
+            let roots = history.into_iter().map(|version| version.into_manifest()).collect();
             self.collect_gc_reference_roots(roots, ReferenceClosure::Committed).await
         })
     }
@@ -3573,13 +3569,9 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
     ) -> BoxFuture<'a, Result<Vec<CatalogMetadataRef>, LanceManifestError>> {
         Box::pin(async move {
             let max_references = crate::table_catalog::VECTOR_RETIREMENT_MAX_REFERENCES;
-            if roots.len() > max_references {
-                return Err(LanceManifestError::ReadLimitExceeded {
-                    length: roots.len() as u64,
-                    limit: max_references as u64,
-                });
-            }
-            let mut closure = BTreeMap::<String, CatalogMetadataRef>::new();
+            // The per-manifest limit protects the native decoder. The live
+            // closure is charged by bytes as identities are inserted.
+            let mut closure = ReferenceSet::default();
             let mut roots = VecDeque::from(roots);
             let mut first = true;
             while let Some((reference, descriptor)) = roots.pop_front() {
@@ -3618,7 +3610,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 files.extend(super::files::index_references(validated.indices(), &self.inner.resource)?);
                 let mut unhashed = Vec::with_capacity(files.len());
                 for file in files {
-                    if let Some(previous) = closure.get(file.key.as_str()) {
+                    if let Some(previous) = closure.entries.get(file.key.as_str()) {
                         let identity = self.inner.objects.bound_data_identity(&file.key)?;
                         let metadata = self.inner.objects.bound_data_metadata(&file.key)?;
                         if previous.body_revision() != Some(identity.body_revision())
@@ -3643,25 +3635,13 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                     })
                     .buffer_unordered(self.inner.limits.max_concurrent_reads.get());
                 futures::pin_mut!(references);
-                insert_closure_reference(&mut closure, reference)?;
+                closure.insert(reference)?;
                 while let Some(reference) = references.next().await {
-                    insert_closure_reference(&mut closure, reference?)?;
+                    closure.insert(reference?)?;
                 }
             }
-            let closure = closure.into_values().collect::<Vec<_>>();
-            let records = closure
-                .iter()
-                .map(crate::table_catalog::CatalogMetadataRefRecordV1::from)
-                .collect::<Vec<_>>();
-            let length = serde_json::to_vec(&records)?.len() as u64;
-            if length > 64 * 1024 * 1024 {
-                return Err(LanceManifestError::ReadLimitExceeded {
-                    length,
-                    limit: 64 * 1024 * 1024,
-                });
-            }
             self.inner.check_guard()?;
-            Ok(closure)
+            Ok(closure.entries.into_values().collect())
         })
     }
 
@@ -3765,27 +3745,64 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
     }
 }
 
-fn insert_closure_reference(
-    closure: &mut BTreeMap<String, CatalogMetadataRef>,
-    reference: CatalogMetadataRef,
-) -> Result<(), LanceManifestError> {
-    if let Some(previous) = closure.get(reference.object_key().as_str()) {
-        if previous != &reference {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "reference closure has competing object identities",
+#[derive(Default)]
+struct ReferenceSet {
+    entries: BTreeMap<String, CatalogMetadataRef>,
+    bytes: usize,
+}
+
+impl ReferenceSet {
+    fn insert(&mut self, reference: CatalogMetadataRef) -> Result<(), LanceManifestError> {
+        let key = reference.object_key().as_str();
+        if let Some(previous) = self.entries.get(key) {
+            if previous != &reference {
+                return Err(LanceManifestError::ReferenceMismatch {
+                    reason: "reference closure has competing object identities",
+                });
+            }
+            return Ok(());
+        }
+        let size = std::mem::size_of::<(String, CatalogMetadataRef)>()
+            .saturating_add(2 * key.len())
+            .saturating_add(reference.etag().map_or(0, str::len));
+        let bytes = self.bytes.saturating_add(size);
+        if bytes > 64 * 1024 * 1024 {
+            return Err(LanceManifestError::ReadLimitExceeded {
+                length: bytes as u64,
+                limit: 64 * 1024 * 1024,
             });
         }
-        return Ok(());
+        self.entries.insert(key.to_owned(), reference);
+        self.bytes = bytes;
+        Ok(())
     }
-    let max_references = crate::table_catalog::VECTOR_RETIREMENT_MAX_REFERENCES;
-    if closure.len() >= max_references {
-        return Err(LanceManifestError::ReadLimitExceeded {
-            length: (max_references + 1) as u64,
-            limit: max_references as u64,
-        });
+}
+
+#[test]
+fn gc_references_accept_more_than_one_evidence_list_and_reject_identity_changes() {
+    use crate::table_catalog::TableCatalogObject;
+    let mut refs = ReferenceSet::default();
+    let mut object = TableCatalogObject {
+        data: vec![1],
+        body_revision: Some(uuid::Uuid::new_v4()),
+        etag: None,
+        mod_time: None,
+    };
+    let make_ref = |i: usize, object: &TableCatalogObject| {
+        CatalogMetadataRef::from_read(CatalogObjectKey::try_new(format!("_versions/{i}.manifest")).unwrap(), object).unwrap()
+    };
+    for index in 0..=crate::table_catalog::VECTOR_RETIREMENT_MAX_REFERENCES {
+        refs.insert(make_ref(index, &object)).unwrap();
     }
-    closure.insert(reference.object_key().as_str().to_owned(), reference);
-    Ok(())
+    assert_eq!(refs.entries.len(), crate::table_catalog::VECTOR_RETIREMENT_MAX_REFERENCES + 1);
+    let bytes = refs.bytes;
+    refs.insert(make_ref(0, &object)).unwrap();
+    assert_eq!(refs.bytes, bytes);
+    object.body_revision = Some(uuid::Uuid::new_v4());
+    assert!(matches!(
+        refs.insert(make_ref(0, &object)),
+        Err(LanceManifestError::ReferenceMismatch { .. })
+    ));
 }
 
 fn compaction_fragment_cost(fragment: &lance_table::format::Fragment) -> Result<(usize, u64), LanceManifestError> {

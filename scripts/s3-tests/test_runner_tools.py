@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -24,6 +25,57 @@ ALT_USER_PROVISIONING = SOURCE[
 
 
 class RunnerToolsTests(unittest.TestCase):
+    def test_reporter_write_failure_reaches_the_runner_as_infrastructure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            scripts = root / "scripts" / "s3-tests"
+            scripts.mkdir(parents=True)
+            shutil.copy(Path(__file__).with_name("report_compat.py"), scripts)
+            shutil.copy(Path(__file__).resolve().parents[1] / "junit_diff.py", scripts.parent)
+            (scripts / "implemented_tests.txt").write_text("test_green\n")
+            selected = artifacts / "selected-nodeids.txt"
+            selected.write_text("s3tests/functional/test_s3.py::test_green\n")
+            junit = artifacts / "junit.xml"
+            junit.write_text('<testsuite><testcase classname="s3tests.functional.test_s3" name="test_green"/></testsuite>')
+            (artifacts / "compat-report.md").mkdir()
+
+            report_stage = SOURCE[SOURCE.index("# Step 11: Classification report and gate"):]
+            log_helpers = 'log_info() { :; }\nlog_error() { printf "%s\n" "$*" >&2; }\n'
+            result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", log_helpers + report_stage],
+                env={**os.environ, "SCRIPT_DIR": str(scripts), "ARTIFACTS_DIR": str(artifacts),
+                     "SELECTED_NODEIDS": str(selected), "TEST_EXIT_CODE": "0", "TEST_SCOPE": "implemented",
+                     "DEPLOY_MODE": "existing", "TEST_MODE": "single"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("IsADirectoryError", result.stderr)
+            self.assertTrue(junit.is_file())
+
+    def test_runner_preserves_reporter_infrastructure_exit(self) -> None:
+        exit_gate = SOURCE[SOURCE.index('if [[ "${TEST_EXIT_CODE}" -ne 0 &&'):]
+
+        for pytest_exit, report_exit, scope, expected in (
+            (1, 2, "implemented", 2),
+            (0, 2, "implemented", 2),
+            (3, 2, "implemented", 3),
+            (1, 1, "implemented", 1),
+            (1, 0, "all", 0),
+            (0, 0, "implemented", 0),
+        ):
+            with self.subTest(pytest_exit=pytest_exit, report_exit=report_exit, scope=scope):
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", exit_gate],
+                    env={**os.environ, "TEST_EXIT_CODE": str(pytest_exit),
+                         "REPORT_EXIT_CODE": str(report_exit), "TEST_SCOPE": scope},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_real_pip_installer_finds_new_user_binary_without_uv(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

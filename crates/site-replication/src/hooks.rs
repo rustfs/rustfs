@@ -1254,9 +1254,12 @@ pub fn site_replication_bucket_target_for_peer(
     let host_str = parsed.host_str().ok_or_else(|| {
         S3Error::with_message(S3ErrorCode::InvalidRequest, format!("peer endpoint missing host: {}", peer.endpoint))
     })?;
-    let port = parsed.port_or_known_default().ok_or_else(|| {
-        S3Error::with_message(S3ErrorCode::InvalidRequest, format!("peer endpoint missing port: {}", peer.endpoint))
-    })?;
+    // `Url::port` is `None` for a scheme-default port; keep it implicit so the signed host
+    // matches the Host/:authority the client sends.
+    let endpoint = match parsed.port() {
+        Some(port) => format!("{host_str}:{port}"),
+        None => host_str.to_string(),
+    };
     let region = host
         .current_region()
         .filter(|region| !region.is_empty())
@@ -1273,7 +1276,7 @@ pub fn site_replication_bucket_target_for_peer(
 
     Ok(Some(SiteBucketTarget {
         source_bucket: bucket.to_string(),
-        endpoint: format!("{host_str}:{port}"),
+        endpoint,
         credentials: Some(SiteTargetCredentials {
             access_key: state.service_account_access_key.clone(),
             secret_key: service_account_secret_key.to_string(),
