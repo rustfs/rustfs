@@ -140,7 +140,7 @@ impl Served for dto::CreateBucket {
             // RustFS also accepts historical names and additional location constraints.
             // Only ordinary buckets in us-east-1 have a documented path-only Location.
             let location = (served_in_default_region
-                && requested_location_constraint(&input).is_none_or(|region| region == rustfs_config::RUSTFS_REGION)
+                && requested_location_constraint(&input).is_none()
                 && rustfs_gateway_types::validate_bucket_name(input.bucket.as_str()).is_ok())
             .then(|| format!("/{}", input.bucket.as_str()));
             let mut output = DefaultBucketUsecase::with_context(context)
