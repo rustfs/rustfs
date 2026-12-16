@@ -562,7 +562,7 @@ fn mark_replication_target_offline_if_needed<'a>(
 ) -> BoxFuture<'a, ()> {
     Box::pin(async move {
         if is_replication_target_offline_error(err) {
-            ReplicationTargetStore::mark_target_offline(target_client).await;
+            ReplicationTargetStore::mark_target_offline_if_unreachable(target_client).await;
         }
     })
 }
@@ -5858,10 +5858,8 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 ..Default::default()
             };
 
-            let gr = match storage
-                .get_object_reader(&bucket, &object, None, HeaderMap::new(), &obj_opts)
-                .await
-            {
+            let (_upload_slot, gr) = open_upload_source(storage.as_ref(), &tgt_client, &bucket, &object, &obj_opts).await;
+            let gr = match gr {
                 Ok(gr) => gr,
                 Err(e) => {
                     if !(is_err_object_not_found(&e) || is_err_version_not_found(&e)) {
@@ -6254,10 +6252,8 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
 
         let obj_opts = replicate_all_read_options(self, versioned, version_suspended);
 
-        let gr = match storage
-            .get_object_reader(&bucket, &object, None, HeaderMap::new(), &obj_opts)
-            .await
-        {
+        let (_upload_slot, gr) = open_upload_source(storage.as_ref(), &tgt_client, &bucket, &object, &obj_opts).await;
+        let gr = match gr {
             Ok(gr) => gr,
             Err(e) => {
                 note_replicate_all_reader_unavailable(self, &bucket, &tgt_client, &e);
@@ -6938,6 +6934,26 @@ fn assigned_target_version_id(assigned_version_id: Option<String>, source_versio
 /// Ship the object payload to the replication target over the multipart or
 /// single-put transport. Returns the version id the target assigned (when it
 /// reported one), or the transport error when the upload fails.
+/// Take an upload slot for `tgt_client`, then open the source version.
+///
+/// The reader holds the object's namespace read lock until it is drained or
+/// dropped, so opening it first would block writes to the key for as long as
+/// the upload waits behind others to a saturated endpoint. The caller keeps the
+/// slot until every request of the upload, including all multipart parts, has
+/// finished: parts run one after another, and a compressed multipart source
+/// keeps this reader open across them.
+async fn open_upload_source<S: ReplicationObjectIO>(
+    storage: &S,
+    tgt_client: &TargetClient,
+    bucket: &str,
+    object: &str,
+    opts: &ObjectOptions,
+) -> (Option<OwnedSemaphorePermit>, Result<GetObjectReader>) {
+    let slot = tgt_client.acquire_upload_slot().await;
+    let reader = storage.get_object_reader(bucket, object, None, HeaderMap::new(), opts).await;
+    (slot, reader)
+}
+
 fn replicate_payload_to_target<'a, S: ReplicationObjectIO>(
     ctx: ReplicationPayloadContext<'a, S>,
     stream: Box<dyn AsyncRead + Unpin + Send + Sync>,
@@ -8286,6 +8302,7 @@ mod tests {
         Arc::new(TargetClient {
             source_bucket: "source".to_owned(),
             capabilities: Default::default(),
+            upload_slots: None,
             endpoint,
             credentials: None,
             bucket: "target-bucket".to_string(),
@@ -10828,7 +10845,10 @@ mod tests {
 
     #[tokio::test]
     async fn replication_target_network_failure_marks_target_offline() {
-        let endpoint = format!("http://network-failure-{}.example:9000", Uuid::new_v4());
+        // A port nothing listens on: the confirming health probe is refused too.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("test listener should have an address"));
+        drop(listener);
         let target_client = test_target_client(endpoint);
         register_test_target(&target_client).await;
 
@@ -10838,6 +10858,29 @@ mod tests {
         mark_replication_target_offline_if_needed(&target_client, &err).await;
 
         assert!(ReplicationTargetStore::target_is_offline(&target_client).await);
+    }
+
+    /// rustfs#10478: over a saturated link an upload times out (or the SDK
+    /// abandons a starved body) while the target still answers. One such failure
+    /// used to mark the target offline and skip every queued version.
+    #[tokio::test]
+    async fn replication_upload_timeout_keeps_reachable_target_online() {
+        let (endpoint, server) = spawn_head_status_server(200);
+        let target_client = test_target_client(endpoint);
+        register_test_target(&target_client).await;
+
+        assert!(!ReplicationTargetStore::target_is_offline(&target_client).await);
+
+        let err = "put_object dispatch failure for bucket:target-bucket object:big: DispatchFailure { source: \
+                   ConnectorError { kind: Timeout, source: ThroughputBelowMinimum { expected: 1 B/s, actual: 0 B/s } } }";
+        assert!(is_replication_target_offline_error(err), "the error is network-class");
+        mark_replication_target_offline_if_needed(&target_client, &err).await;
+
+        assert!(
+            !ReplicationTargetStore::target_is_offline(&target_client).await,
+            "a target that answers the health probe must stay online"
+        );
+        server.join().expect("health probe should reach the target");
     }
 
     #[tokio::test]
@@ -12541,6 +12584,42 @@ mod tests {
             ) -> Result<ObjectInfo> {
                 panic!("replication must not overwrite its source")
             }
+        }
+
+        /// The source reader holds the object's read lock, so an upload queued
+        /// behind a saturated endpoint must not have opened it yet.
+        #[tokio::test(start_paused = true)]
+        async fn upload_source_is_opened_only_after_an_upload_slot_is_free() {
+            let source = Source {
+                body: Bytes::from_static(b"body"),
+                info: ObjectInfo::default(),
+                ranges: StdMutex::new(Vec::new()),
+                full_reads: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let slots = Arc::new(Semaphore::new(1));
+            let mut target = test_target_client("http://127.0.0.1:1".to_string());
+            Arc::get_mut(&mut target).expect("test target is uniquely owned").upload_slots = Some(Arc::clone(&slots));
+            let held = Arc::clone(&slots).acquire_owned().await.expect("test takes the only slot");
+
+            let opts = ObjectOptions::default();
+            let open = open_upload_source(&source, &target, "source", "object", &opts);
+            tokio::pin!(open);
+            assert!(
+                tokio::time::timeout(TokioDuration::from_secs(60), &mut open).await.is_err(),
+                "the upload waits while the endpoint's slot is taken"
+            );
+            assert_eq!(
+                source.full_reads.load(Ordering::Relaxed),
+                0,
+                "no source reader, and so no read lock, while queued"
+            );
+
+            drop(held);
+            let (slot, reader) = open.await;
+            reader.expect("source opens once a slot is free");
+            assert!(slot.is_some(), "the upload holds its slot");
+            assert_eq!(source.full_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(slots.available_permits(), 0, "the slot stays taken while the upload runs");
         }
 
         #[derive(Debug)]
