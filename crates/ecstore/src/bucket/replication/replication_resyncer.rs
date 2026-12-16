@@ -66,10 +66,10 @@ use super::replication_target_boundary::{
     SsecPassthroughCapability, SsecPassthroughGate, TargetClient, VersionIdentityCapability, delete_retry_target_matches,
     is_replication_target_offline_error, replication_action_for_target_head, replication_complete_multipart_options,
     replication_delete_marker_purge_remove_options, replication_delete_remove_options, replication_destination_fingerprint,
-    replication_force_delete_remove_options, replication_multipart_checksums, replication_object_is_ssec_encrypted,
-    replication_put_object_header_size, replication_put_object_options_for_target, replication_source_etag_is_comparable,
-    replication_target_head_is_newer_null_version, resolve_read_api_version_id, ssec_passthrough_evidence_present,
-    ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
+    replication_destination_matches, replication_force_delete_remove_options, replication_multipart_checksums,
+    replication_object_is_ssec_encrypted, replication_put_object_header_size, replication_put_object_options_for_target,
+    replication_source_etag_is_comparable, replication_target_head_is_newer_null_version, resolve_read_api_version_id,
+    ssec_passthrough_evidence_present, ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
 };
 use super::replication_versioning_boundary::ReplicationVersioningStore;
 use super::runtime_boundary as runtime_sources;
@@ -1107,7 +1107,7 @@ fn recorded_retention_rejection(source: &ObjectInfo, arn: &str, status: &Replica
 
 fn target_retention_retry_blocked(source: &ObjectInfo, target: &TargetClient, status: &ReplicationStatusType) -> bool {
     recorded_retention_rejection(source, &target.arn, status)
-        .is_some_and(|fingerprint| fingerprint == replication_destination_fingerprint(target))
+        .is_some_and(|fingerprint| replication_destination_matches(&fingerprint, target))
 }
 
 pub(super) async fn filter_expired_retention_retries(
@@ -1145,7 +1145,7 @@ pub(super) async fn filter_expired_retention_retries(
         let Some(fingerprint) = fingerprint else { continue };
         if !ReplicationTargetStore::remote_target_client(&source.bucket, arn)
             .await
-            .is_some_and(|client| replication_destination_fingerprint(&client) == fingerprint)
+            .is_some_and(|client| replication_destination_matches(&fingerprint, &client))
         {
             continue;
         }
