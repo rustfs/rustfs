@@ -5,7 +5,7 @@ description: Use for RustFS cloud builds, Spot or on-demand workers, multi-node 
 
 # RustFS cloud compute
 
-Start with **one scoped cloud profile and a task**. Infer the provider from the request or a single unambiguous profile. Reuse authorized regions, spending limit, currency and deadline. Derive the rest. Never request keys in chat. Keep estimates read-only. Credentials alone do not authorize spending, private uploads, account changes or publication.
+Start with **one authorized cloud profile and a task**. Infer the provider from the request or a single unambiguous profile. Reuse authorized regions, spending limit, currency and deadline. Derive the rest. Never request keys in chat. Keep estimates read-only. Credentials alone do not authorize spending, private uploads, account changes or publication.
 
 ## Example requests
 
