@@ -97,10 +97,10 @@ pub(crate) mod contract {
     }
 
     pub(crate) mod multipart {
-        pub(crate) use super::super::storage_contracts::MultipartCompletionAuthorization;
+        pub(crate) use super::super::storage_contracts::{MultipartCompletionAuthorization, MultipartOperations};
         pub(crate) const MAX_MULTIPART_PART_NUMBER: i32 = 10000;
         #[cfg(test)]
-        pub(crate) use super::super::storage_contracts::{CompletePart, MultipartOperations, PartInfo};
+        pub(crate) use super::super::storage_contracts::{CompletePart, PartInfo};
     }
 
     pub(crate) mod object {
@@ -830,11 +830,11 @@ pub(crate) mod ecstore_storage {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::storage::init_local_disks;
     pub(crate) use rustfs_ecstore::api::storage::{
-        BootstrapLocalTarget, CandidateDiskFormatState, CandidateDiskProbeReport, DynamicECStoreHandle, ECStore,
-        PoolGeometrySummary, SCANNER_PUBLICATION_LEASE_TTL_MS, ScannerDataMovementPauseStatus, TopologyDiff, TopologyReloadMode,
-        TopologyTransitionKind, all_local_disk, all_local_disk_path, analyze_topology_transition, find_local_disk_by_ref,
-        find_local_disk_by_ref_for_rpc, find_local_disk_by_ref_for_scanner_rpc, init_local_disks_with_instance_ctx,
-        init_lock_clients, prewarm_local_disk_id_map_with_instance_ctx, refresh_lock_clients,
+        BootstrapLocalTarget, CandidateDiskFormatState, CandidateDiskProbeReport, DirectoryPublication, DynamicECStoreHandle,
+        ECStore, PoolGeometrySummary, SCANNER_PUBLICATION_LEASE_TTL_MS, ScannerDataMovementPauseStatus, TopologyDiff,
+        TopologyReloadMode, TopologyTransitionKind, all_local_disk, all_local_disk_path, analyze_topology_transition,
+        find_local_disk_by_ref, find_local_disk_by_ref_for_rpc, find_local_disk_by_ref_for_scanner_rpc,
+        init_local_disks_with_instance_ctx, init_lock_clients, prewarm_local_disk_id_map_with_instance_ctx, refresh_lock_clients,
         stage_prefix_local_disks_preserving_rpc_map, summarize_endpoint_pools,
     };
 }

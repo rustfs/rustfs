@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::{LocalMutationTarget, NodeService};
+use crate::storage::directory_publication::DirectoryPublicationSource as _;
 use crate::storage::storage_api::ecstore_disk::{
     DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES, DELETE_RECOVERY_MAX_INSPECTION_ENTRIES, MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION,
     MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartSourceOperation, MultipartSourceRequest, MultipartSourceV2Operation,
@@ -129,7 +130,8 @@ impl LocalMutationTarget {
         let _permit = if destination.0 == RUSTFS_META_BUCKET && destination.1.starts_with("__rustfs_dir_internal__/") {
             let Self::Ready(store) = self else { return Err(DiskError::DiskNotFound) };
             Some(
-                crate::app::express_usecase::remote_segment_permit(store, destination.1, fi.is_healing())
+                store
+                    .remote_segment_permit(destination.1, fi.is_healing())
                     .await
                     .ok_or_else(|| DiskError::other("Directory publication has no live reservation"))?,
             )
@@ -2344,7 +2346,7 @@ impl NodeService {
                 LocalMutationTarget::Ready(store)
                     if directory_batch_can_share(&src_volume, &dst_volume, &dst_path, &prepared) =>
                 {
-                    Some(crate::app::express_usecase::SegmentBatchItem::register(store, &dst_path, prepared_items))
+                    Some(store.register_segment_batch(&dst_path, prepared_items))
                 }
                 _ => None,
             };
@@ -2361,7 +2363,7 @@ impl NodeService {
                         let src = (src_volume.as_ref(), src_path.as_ref());
                         let dst = (dst_volume.as_ref(), dst_path.as_ref());
                         let result = match (&target, registration) {
-                            (LocalMutationTarget::Ready(store), Some(item)) => match item.confirm(store, dst.1).await {
+                            (LocalMutationTarget::Ready(store), Some(item)) => match store.confirm_segment(item, dst.1).await {
                                 Some(_permit) => store.rename_local_data(&disk, src, &file_info, dst, None).await,
                                 None => Err(DiskError::other("Directory publication has no live reservation")),
                             },

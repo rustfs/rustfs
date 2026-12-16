@@ -603,7 +603,9 @@ mod tests {
     fn legacy_plaintext_detects_same_length_corruption_before_slicing() {
         let digest = faster_hex::hex_string(&Sha256::digest(b"segment"));
         assert!(verify_legacy_digest(b"segment", &digest).is_ok());
-        assert!(verify_legacy_digest(b"segmenT", &digest).is_err());
+        let mut corrupted = *b"segment";
+        corrupted[6] ^= 0x20;
+        assert!(verify_legacy_digest(&corrupted, &digest).is_err());
     }
 
     #[test]

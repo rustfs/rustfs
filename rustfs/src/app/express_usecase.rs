@@ -16,14 +16,20 @@
 //! [`rustfs_s3express::ExpressEngine`] with ECStore quorum storage, distributed namespace locks,
 //! cluster-wide session revocation watermarks, and IAM/policy authorization.
 
-use super::storage_api::capacity::PoolMeta;
+use super::storage_api::express_usecase::contract::bucket::{BucketOperations, BucketOptions};
+use super::storage_api::express_usecase::contract::http::HTTPPreconditions;
+use super::storage_api::express_usecase::contract::namespace::NamespaceLocking;
+use super::storage_api::express_usecase::contract::object::ObjectIO;
+use super::storage_api::express_usecase::contract::range::HTTPRangeSpec;
+use super::storage_api::express_usecase::{
+    DirectoryPublication, ECStore, GetObjectReader, PoolMeta, RUSTFS_META_BUCKET, StorageError,
+    StorageObjectOptions as ObjectOptions, StoragePutObjReader as PutObjReader, WriteCompletion, get_opts,
+    is_err_object_not_found,
+};
 use crate::runtime_sources::{
     AppContext, ServerContextSlot, current_action_credentials_shared, current_object_store_handle_for_context, current_region,
 };
 use http::HeaderMap;
-use rustfs_ecstore::api::disk::RUSTFS_META_BUCKET;
-use rustfs_ecstore::api::object::{ObjectOptions, PutObjReader};
-use rustfs_ecstore::api::storage::{DirectoryPublication, ECStore};
 use rustfs_s3_types::{S3Error, S3ErrorCode};
 use rustfs_s3express::checksum::{ExpressChecksumAlgorithm, ExpressChecksumType};
 use rustfs_s3express::encryption::{
@@ -41,12 +47,12 @@ use rustfs_s3express::state::{
     DirectoryObjectEntry, InventoryConfiguration, MAX_SINGLE_APPEND_BYTES, MetricsConfiguration, MultipartPartRecord,
     MultipartUploadRecord, ObjectConditions, PhysicalSegmentRef, PrecomputedSegmentCrcs, ZonalCommand, ZonalStateMachine,
 };
-use rustfs_s3express::zones::{ENV_RUSTFS_ZONE_ID, ENV_RUSTFS_ZONES, PoolIdentityRecord, ZoneTopologyRegistry};
+use rustfs_s3express::zones::{
+    ENV_RUSTFS_ZONE_ID, ENV_RUSTFS_ZONES, PoolIdentityRecord, ZoneTopologyRegistry, configured_zones, directory_zone_digest,
+};
 use rustfs_s3express::{
     ExpressEngine, ExpressError, global_express_engine, install_global_express_engine, install_global_express_sync_hook,
 };
-use rustfs_storage_api::bucket::{BucketOperations, BucketOptions};
-use rustfs_storage_api::object::{HTTPRangeSpec, NamespaceLocking, ObjectIO};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -349,41 +355,6 @@ async fn live_directory_pools(store: &ECStore, engine: &ExpressEngine) -> Result
     directory_pools_from_meta(store, &engine.state.read(), &meta)
 }
 
-fn configured_zones(pool_count: usize) -> Result<BTreeMap<usize, String>, ExpressError> {
-    let zones_env = std::env::var(ENV_RUSTFS_ZONES).ok().unwrap_or_default();
-    let single_zone = std::env::var(ENV_RUSTFS_ZONE_ID)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-
-    if !zones_env.trim().is_empty() {
-        ZoneTopologyRegistry::parse_zones_env(&zones_env, pool_count)
-    } else if let Some(zone) = single_zone {
-        ZoneTopologyRegistry::parse_zones_env(&zone, pool_count)
-    } else {
-        Ok(BTreeMap::new())
-    }
-}
-
-// Only Express peers exchange this digest. The existing topology challenge
-// covers membership. Bind the AZ assigned to every pool, including gaps,
-// using the same normalized mapping as the actual directory write path.
-pub(crate) fn directory_zone_digest(pool_count: usize) -> Option<[u8; 32]> {
-    let zones = configured_zones(pool_count).ok()?;
-    if !cfg!(unix) || zones.is_empty() {
-        return None;
-    }
-    let mut hash = Sha256::new();
-    hash.update(b"rustfs-directory-zones-v1");
-    hash.update((pool_count as u64).to_be_bytes());
-    for (idx, zone) in zones {
-        hash.update((idx as u64).to_be_bytes());
-        hash.update((zone.len() as u64).to_be_bytes());
-        hash.update(zone.as_bytes());
-    }
-    Some(hash.finalize().into())
-}
-
 fn directory_pools_from_meta(
     store: &ECStore,
     state: &ZonalStateMachine,
@@ -448,33 +419,45 @@ mod repair;
 mod request_view;
 mod segment_keys;
 mod transaction;
-pub(crate) use remote_batch::SegmentBatchItem;
 pub(crate) use request_view::with_request_read_scope;
 use request_view::{Purpose, sync_request_view};
 pub(crate) use transaction::distributed_commit;
 use transaction::reserve_segment;
 pub(crate) use transaction::spawn_maintenance;
 
-// Register before reading state so even a removal racing the read revokes
-// this attempt. The disk rechecks under its own metadata lease and never
-// holds it across a network read.
-pub(crate) fn remote_segment_permit<'a>(
-    store: &'a Arc<ECStore>,
-    key: &'a str,
-    healing: bool,
-) -> futures::future::BoxFuture<'a, Option<DirectoryPublication>> {
-    Box::pin(async move {
-        if healing {
-            return DirectoryPublication::authorize_repair(store, key).await.ok();
-        }
-        let mut permit = DirectoryPublication::register(key).ok()?;
-        let Checkpoint::Loaded(state, _) = load_state(store, None).await.ok()? else { return None };
-        let prepared = prepared_segment(&state, key)?;
-        let meta = read_pool_meta(&store.pool_meta).await.ok()?;
-        let slot = remote_segment_slot(store, key, &state, &meta, prepared)?;
-        permit.confirm(slot).ok()?;
-        Some(permit)
-    })
+impl crate::storage::directory_publication::DirectoryPublicationSource for Arc<ECStore> {
+    type Permit = DirectoryPublication;
+    type Registration = remote_batch::SegmentBatchItem;
+
+    // Register before reading state so a concurrent removal revokes the attempt.
+    // The disk rechecks under its metadata lease after the network read.
+    fn remote_segment_permit<'a>(&'a self, key: &'a str, healing: bool) -> futures::future::BoxFuture<'a, Option<Self::Permit>> {
+        let store = self;
+        Box::pin(async move {
+            if healing {
+                return DirectoryPublication::authorize_repair(store, key).await.ok();
+            }
+            let mut permit = DirectoryPublication::register(key).ok()?;
+            let Checkpoint::Loaded(state, _) = load_state(store, None).await.ok()? else { return None };
+            let prepared = prepared_segment(&state, key)?;
+            let meta = read_pool_meta(&store.pool_meta).await.ok()?;
+            let slot = remote_segment_slot(store, key, &state, &meta, prepared)?;
+            permit.confirm(slot).ok()?;
+            Some(permit)
+        })
+    }
+
+    fn register_segment_batch(&self, key: &Arc<str>, count: usize) -> std::vec::IntoIter<Self::Registration> {
+        Self::Registration::register(self, key, count)
+    }
+
+    fn confirm_segment<'a>(
+        &'a self,
+        registration: Self::Registration,
+        key: &'a str,
+    ) -> futures::future::BoxFuture<'a, Option<Self::Permit>> {
+        registration.confirm(self, key)
+    }
 }
 
 // Preserve the pool metadata guard through confirmation. A batch needing
@@ -546,7 +529,7 @@ async fn read_checkpoint_body(store: &Arc<ECStore>, cached: Option<&str>) -> Res
         .await
     {
         Ok(prepared) => prepared,
-        Err(err) if rustfs_ecstore::api::error::is_err_object_not_found(&err) => return Ok(CheckpointBody::Absent),
+        Err(err) if is_err_object_not_found(&err) => return Ok(CheckpointBody::Absent),
         Err(err) => return Err(ExpressError::ServiceUnavailable(format!("Cannot read Express checkpoint: {err}"))),
     };
     if !prepared.has_live_read_lock() {
@@ -808,7 +791,7 @@ async fn unused_directory_store(store: &ECStore, engine: &ExpressEngine) -> bool
     let read = store
         .prepare_get_object_reader(RUSTFS_META_BUCKET, EXPRESS_STATE_META_KEY, None, HeaderMap::new(), &opts)
         .await;
-    if !matches!(read, Err(rustfs_ecstore::api::error::Error::ObjectNotFound(bucket, key))
+    if !matches!(read, Err(StorageError::ObjectNotFound(bucket, key))
         if bucket == RUSTFS_META_BUCKET && key == EXPRESS_STATE_META_KEY)
     {
         return false;
@@ -2184,15 +2167,9 @@ impl ExpressUsecase {
             start: s as i64,
             end: e as i64,
         });
-        let opts = crate::app::storage_api::options::get_opts(
-            source_bucket,
-            source_key,
-            source_version.map(str::to_owned),
-            None,
-            &HeaderMap::new(),
-        )
-        .await
-        .map_err(|e| ExpressError::InvalidArgument(e.to_string()))?;
+        let opts = get_opts(source_bucket, source_key, source_version.map(str::to_owned), None, &HeaderMap::new())
+            .await
+            .map_err(|e| ExpressError::InvalidArgument(e.to_string()))?;
         let mut reader = store
             .get_object_reader(source_bucket, source_key, range, HeaderMap::new(), &opts)
             .await
@@ -2320,13 +2297,12 @@ async fn ensure_directory_name_available(store: &Arc<ECStore>, engine: &ExpressE
     )))
 }
 
-fn legacy_bucket_present<T>(result: rustfs_ecstore::api::error::Result<T>) -> Result<bool, ExpressError> {
-    use rustfs_ecstore::api::error::Error;
+fn legacy_bucket_present<T>(result: Result<T, StorageError>) -> Result<bool, ExpressError> {
     match result {
         Ok(_) => Ok(true),
         // is_err_bucket_not_found also accepts DiskNotFound. A missing disk
         // cannot establish that the name is free.
-        Err(Error::VolumeNotFound | Error::BucketNotFound(_)) => Ok(false),
+        Err(StorageError::VolumeNotFound | StorageError::BucketNotFound(_)) => Ok(false),
         Err(_) => Err(ExpressError::ServiceUnavailable("Cannot verify general-purpose bucket ownership".into())),
     }
 }
@@ -2418,15 +2394,14 @@ async fn read_segment_bytes(stream: impl tokio::io::AsyncRead + Unpin, expected:
 }
 
 #[cfg(test)]
-fn segment_is_gone<T>(result: rustfs_ecstore::api::error::Result<T>) -> bool {
+fn segment_is_gone<T>(result: Result<T, StorageError>) -> bool {
     match result {
         Ok(_) => true,
-        Err(error) => rustfs_ecstore::api::error::is_err_object_not_found(&error),
+        Err(error) => is_err_object_not_found(&error),
     }
 }
 
-fn publication_condition(etag: Option<String>) -> rustfs_storage_api::object::HTTPPreconditions {
-    use rustfs_storage_api::object::HTTPPreconditions;
+fn publication_condition(etag: Option<String>) -> HTTPPreconditions {
     match etag {
         Some(value) => HTTPPreconditions {
             if_match: Some(value),
@@ -2449,7 +2424,7 @@ async fn write_meta(
 ) -> Result<Option<String>, ExpressError> {
     // A delayed PUT must not replace a different writer's committed snapshot after a lease expires.
     let mut opts = ObjectOptions {
-        write_completion: crate::app::storage_api::object_usecase::WriteCompletion::TailDrained,
+        write_completion: WriteCompletion::TailDrained,
         http_preconditions: Some(publication_condition(etag)),
         ..Default::default()
     };
@@ -2466,10 +2441,7 @@ async fn write_meta(
     Ok(info.etag.filter(|v| !v.is_empty()))
 }
 
-async fn read_meta_body(
-    mut reader: rustfs_ecstore::api::object::GetObjectReader,
-    key: &str,
-) -> Result<(Vec<u8>, String), ExpressError> {
+async fn read_meta_body(mut reader: GetObjectReader, key: &str) -> Result<(Vec<u8>, String), ExpressError> {
     let mut out = Vec::new();
     reader
         .stream
@@ -2490,7 +2462,7 @@ async fn read_meta_bytes_optional(store: &Arc<ECStore>, key: &str) -> Result<Opt
         .await
     {
         Ok(reader) => read_meta_body(reader, key).await.map(Some),
-        Err(err) if rustfs_ecstore::api::error::is_err_object_not_found(&err) => Ok(None),
+        Err(err) if is_err_object_not_found(&err) => Ok(None),
         Err(err) => Err(ExpressError::ServiceUnavailable(format!(
             "ECStore authoritative meta read '{key}' failed: {err}"
         ))),
@@ -2515,7 +2487,6 @@ mod directory_storage_tests {
     }
 
     use super::*;
-    use rustfs_ecstore::api::error::Error;
 
     const LOGS: &str = "logs--use1-az4--x-s3";
     const INSTANCE: Uuid = Uuid::from_u128(1);
@@ -2538,7 +2509,7 @@ mod directory_storage_tests {
 
     #[tokio::test(start_paused = true)]
     async fn pool_metadata_contention_waits_and_observes_new_suspensions() {
-        use crate::app::storage_api::capacity::{PoolDecommissionInfo, PoolStatus};
+        use crate::app::storage_api::express_usecase::{PoolDecommissionInfo, PoolStatus};
         let meta = tokio::sync::RwLock::new(PoolMeta::default());
         let mut writer = meta.write().await;
         let read = read_pool_meta(&meta);
@@ -3029,10 +3000,14 @@ mod directory_storage_tests {
     #[test]
     fn legacy_name_requires_definitive_bucket_absence() {
         assert!(legacy_bucket_present(Ok(())).expect("known bucket"));
-        for error in [Error::VolumeNotFound, Error::BucketNotFound("missing".into())] {
+        for error in [StorageError::VolumeNotFound, StorageError::BucketNotFound("missing".into())] {
             assert!(!legacy_bucket_present::<()>(Err(error)).expect("known absence"));
         }
-        for error in [Error::DiskNotFound, Error::ErasureReadQuorum, Error::FileNotFound] {
+        for error in [
+            StorageError::DiskNotFound,
+            StorageError::ErasureReadQuorum,
+            StorageError::FileNotFound,
+        ] {
             assert!(matches!(
                 legacy_bucket_present::<()>(Err(error)),
                 Err(ExpressError::ServiceUnavailable(_))
@@ -3043,9 +3018,13 @@ mod directory_storage_tests {
     #[test]
     fn gc_acknowledges_only_success_or_definitive_object_absence() {
         assert!(segment_is_gone(Ok(())));
-        assert!(segment_is_gone::<()>(Err(Error::FileNotFound)));
-        assert!(segment_is_gone::<()>(Err(Error::ObjectNotFound("bucket".into(), "key".into()))));
-        for error in [Error::DiskNotFound, Error::ErasureReadQuorum, Error::VolumeNotFound] {
+        assert!(segment_is_gone::<()>(Err(StorageError::FileNotFound)));
+        assert!(segment_is_gone::<()>(Err(StorageError::ObjectNotFound("bucket".into(), "key".into()))));
+        for error in [
+            StorageError::DiskNotFound,
+            StorageError::ErasureReadQuorum,
+            StorageError::VolumeNotFound,
+        ] {
             assert!(!segment_is_gone::<()>(Err(error)));
         }
     }

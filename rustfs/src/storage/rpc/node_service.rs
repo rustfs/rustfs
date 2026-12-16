@@ -1387,7 +1387,7 @@ impl heal_control_service_server::HealControlService for HealControlRpcService {
                 return Err(Status::failed_precondition("local topology member identity is unavailable"));
             }
             let result = if directory_writer_probe {
-                let zones = crate::app::express_usecase::directory_zone_digest(endpoints.0.len())
+                let zones = rustfs_s3express::zones::directory_zone_digest(endpoints.0.len())
                     .ok_or_else(|| Status::failed_precondition("directory zone mapping unavailable"))?;
                 let offset = rustfs_protos::DIRECTORY_WRITER_CAPABILITY_PROBE_PREFIX.len();
                 if request.get_ref().command.get(offset..offset + zones.len()) != Some(zones.as_slice()) {
@@ -7742,7 +7742,7 @@ mod tests {
         let mut command = rustfs_protos::DIRECTORY_WRITER_CAPABILITY_PROBE_PREFIX.to_vec();
         assert!(!rustfs_protos::is_directory_writer_capability_probe(&command));
         let zones = temp_env::with_vars([("RUSTFS_ZONE_ID", Some("use1-az1")), ("RUSTFS_ZONES", None)], || {
-            crate::app::express_usecase::directory_zone_digest(pool_count)
+            rustfs_s3express::zones::directory_zone_digest(pool_count)
         });
         if !cfg!(unix) {
             assert!(zones.is_none());

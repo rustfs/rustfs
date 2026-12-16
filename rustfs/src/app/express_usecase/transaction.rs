@@ -619,7 +619,7 @@ pub(crate) fn spawn_maintenance(server: Arc<ServerContextSlot>, shutdown: tokio_
     tokio::spawn(async move {
         tokio::select! {
             _ = probe_stop.cancelled() => {}
-            () = crate::storage::storage_api::NotificationSys::run_directory_writer_probe(|| {
+            () = crate::app::storage_api::express_usecase::NotificationSys::run_directory_writer_probe(|| {
                 let context = probe_server.installed_app_context()?;
                 let store = context.object_store();
                 if store.is_retired() {

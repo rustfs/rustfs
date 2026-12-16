@@ -16,6 +16,7 @@
 
 use crate::ExpressError;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -28,6 +29,49 @@ use uuid::Uuid;
 pub const ENV_RUSTFS_ZONES: &str = "RUSTFS_ZONES";
 /// Optional single default AZ ID when all local pools belong to one Availability Zone.
 pub const ENV_RUSTFS_ZONE_ID: &str = "RUSTFS_ZONE_ID";
+
+/// Read the normalized pool assignments from [`ENV_RUSTFS_ZONES`], falling back
+/// to [`ENV_RUSTFS_ZONE_ID`] when the former is unset or blank.
+/// An unconfigured cluster has an empty mapping.
+///
+/// # Errors
+/// Returns [`ExpressError`] if [`ZoneTopologyRegistry::parse_zones_env`] rejects the mapping.
+pub fn configured_zones(pool_count: usize) -> Result<BTreeMap<usize, String>, ExpressError> {
+    let zones_env = std::env::var(ENV_RUSTFS_ZONES).ok().unwrap_or_default();
+    let single_zone = std::env::var(ENV_RUSTFS_ZONE_ID)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if !zones_env.trim().is_empty() {
+        ZoneTopologyRegistry::parse_zones_env(&zones_env, pool_count)
+    } else if let Some(zone) = single_zone {
+        ZoneTopologyRegistry::parse_zones_env(&zone, pool_count)
+    } else {
+        Ok(BTreeMap::new())
+    }
+}
+
+/// Bind the directory writer probe to the same pool assignments used for placement.
+/// The pool count and ordered indices cover gaps in the mapping, while the
+/// topology challenge separately covers membership.
+///
+/// Returns `None` on non-Unix platforms or for an invalid or empty mapping.
+pub fn directory_zone_digest(pool_count: usize) -> Option<[u8; 32]> {
+    let zones = configured_zones(pool_count).ok()?;
+    if !cfg!(unix) || zones.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"rustfs-directory-zones-v1");
+    hash.update((pool_count as u64).to_be_bytes());
+    for (idx, zone) in zones {
+        hash.update((idx as u64).to_be_bytes());
+        hash.update((zone.len() as u64).to_be_bytes());
+        hash.update(zone.as_bytes());
+    }
+    Some(hash.finalize().into())
+}
 
 /// Immutable persistent identity of a storage pool within the cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

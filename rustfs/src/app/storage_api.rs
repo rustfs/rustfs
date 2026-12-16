@@ -1802,6 +1802,44 @@ pub(crate) mod bucket_usecase {
     };
 }
 
+pub(crate) mod express_usecase {
+    pub(crate) mod contract {
+        pub(crate) mod bucket {
+            pub(crate) use super::super::super::storage_contracts::{BucketOperations, BucketOptions};
+        }
+
+        pub(crate) mod http {
+            pub(crate) use super::super::super::storage_contracts::HTTPPreconditions;
+        }
+
+        pub(crate) mod namespace {
+            pub(crate) use super::super::super::storage_contracts::NamespaceLocking;
+        }
+
+        pub(crate) mod object {
+            pub(crate) use super::super::super::storage_contracts::ObjectIO;
+        }
+
+        pub(crate) mod range {
+            pub(crate) use super::super::super::storage_contracts::HTTPRangeSpec;
+        }
+    }
+
+    pub(crate) use super::bucket::metadata_sys;
+    pub(crate) use super::capacity::PoolMeta;
+    #[cfg(test)]
+    pub(crate) use super::capacity::{PoolDecommissionInfo, PoolStatus};
+    pub(crate) use super::error::{StorageError, is_err_object_not_found};
+    pub(crate) use super::options::get_opts;
+    pub(crate) use super::runtime::NotificationSys;
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::check_valid_bucket_name_strict;
+    pub(crate) use crate::storage::storage_api::ecstore_object::WriteCompletion;
+    pub(crate) use crate::storage::storage_api::ecstore_storage::DirectoryPublication;
+    pub(crate) use crate::storage::storage_api::{
+        ECStore, GetObjectReader, RUSTFS_META_BUCKET, StorageObjectOptions, StoragePutObjReader,
+    };
+}
+
 pub(crate) mod object_usecase {
     pub(crate) fn head_cors_headers<'a>(
         bucket: &'a str,

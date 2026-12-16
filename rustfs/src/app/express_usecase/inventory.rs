@@ -16,8 +16,7 @@
 
 use super::*;
 use crate::app::object::{DefaultObjectUsecase, InternalPutContext};
-use crate::app::storage_api::bucket::metadata_sys;
-use crate::app::storage_api::table_usecase::check_valid_bucket_name_strict;
+use crate::app::storage_api::express_usecase::{check_valid_bucket_name_strict, metadata_sys};
 use flate2::{Compression, write::GzEncoder};
 use md5::Md5;
 use rustfs_policy::policy::{

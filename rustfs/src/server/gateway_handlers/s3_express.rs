@@ -3319,8 +3319,7 @@ pub(super) async fn execute_copy_from_directory_to_general(
     use crate::app::storage_api::access::{apply_bucket_generation_guard, replication_request_authorized};
     use crate::app::storage_api::options::copy_dst_opts_with_replication_authorization;
     use crate::error::ApiError;
-    use rustfs_ecstore::api::object::PutObjReader;
-    use rustfs_storage_api::object::ObjectIO;
+    use crate::storage_api::server::directory_copy::{ObjectIO, StoragePutObjReader};
 
     let (principal, _, _, _) = caller_principal(&envelope);
     let (entry, bytes) = ExpressUsecase::get_object(context, &source_target.bucket_name, source_key, None, &principal)
@@ -3367,7 +3366,7 @@ pub(super) async fn execute_copy_from_directory_to_general(
     .await
     .map_err(ApiError::from)?;
     apply_bucket_generation_guard(&envelope, input.bucket.as_str(), &mut opts)?;
-    let mut reader = PutObjReader::from_vec(bytes);
+    let mut reader = StoragePutObjReader::from_vec(bytes);
     let info = store
         .put_object(input.bucket.as_str(), input.key.as_str(), &mut reader, &opts)
         .await
@@ -3390,8 +3389,7 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
     source_key: &str,
     input: dto::UploadPartCopyInput,
 ) -> S3Result<Resp<dto::UploadPartCopy>> {
-    use rustfs_ecstore::api::object::{ObjectOptions, PutObjReader};
-    use rustfs_storage_api::MultipartOperations;
+    use crate::storage_api::server::directory_copy::{MultipartOperations, StorageObjectOptions, StoragePutObjReader};
 
     let part_num = usize::try_from(input.part_number)
         .ok()
@@ -3413,7 +3411,7 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
 
     let store = current_object_store_handle_for_context(context)
         .ok_or_else(|| s3_error!(ServiceUnavailable, "Object store not initialized"))?;
-    let dst_opts = ObjectOptions::default();
+    let dst_opts = StorageObjectOptions::default();
     let (resolved_id, _) = rustfs_gateway_types::resolve_upload_async(&input.upload_id, &input.bucket, &input.key, |id| {
         let store = &store;
         let dst_opts = &dst_opts;
@@ -3433,7 +3431,7 @@ pub(super) async fn execute_upload_part_copy_from_directory_to_general(
     .map_err(|e: S3Error| e)?
     .map_err(|rejection| S3Error::with_message(S3ErrorCode::NoSuchUpload, rejection.reason()))?;
     let upload_id = resolved_id.id().to_owned();
-    let mut reader = PutObjReader::from_vec(bytes);
+    let mut reader = StoragePutObjReader::from_vec(bytes);
     let part_info = store
         .put_object_part(input.bucket.as_str(), input.key.as_str(), &upload_id, part_num, &mut reader, &dst_opts)
         .await

@@ -793,10 +793,10 @@ async fn ensure_directory_pool_drained(pool: &Sets) -> Result<()> {
             for prefix in ["s3express", "__rustfs_dir_internal__"] {
                 match disk.list_dir("", RUSTFS_META_BUCKET, prefix, 1).await {
                     Ok(entries) if !entries.is_empty() => {
-                        return Err(Error::other(format!(
-                            "Cannot decommission pool {} with S3 Express state or data; AZ-preserving migration is required",
-                            pool.pool_idx
-                        )));
+                        return Err(Error::other_with_context(
+                            "Cannot decommission a pool with S3 Express state or data. AZ-preserving migration is required",
+                            format!("pool {}, set {}, prefix {prefix}", pool.pool_idx, set.set_index),
+                        ));
                     }
                     Ok(_) | Err(DiskError::FileNotFound) => {}
                     Err(_) => return Ok(false),
@@ -810,10 +810,13 @@ async fn ensure_directory_pool_drained(pool: &Sets) -> Result<()> {
             absent += usize::from(result?);
         }
         if absent < quorum {
-            return Err(Error::other(format!(
-                "Cannot confirm absence of S3 Express state on pool {} set {} without read quorum",
-                pool.pool_idx, set.set_index
-            )));
+            return Err(Error::other_with_context(
+                "Cannot confirm absence of S3 Express state without read quorum",
+                format!(
+                    "pool {}, set {}, confirmed absent on {absent} drives, need {quorum}",
+                    pool.pool_idx, set.set_index
+                ),
+            ));
         }
     }
     Ok(())
@@ -858,9 +861,10 @@ async fn ensure_directory_decommission_safe(store: &ECStore, idx: usize) -> Resu
         for bucket in state.buckets.values() {
             for id in std::iter::once(&bucket.primary_pool_uuid).chain(&bucket.allowed_pool_uuids) {
                 if state.pool_identities.get(id).is_none_or(|pool| pool.member_digest == digest) {
-                    return Err(Error::other(format!(
-                        "Cannot decommission pool {idx} while S3 Express directory bindings are active or unresolved"
-                    )));
+                    return Err(Error::other_with_context(
+                        "Cannot decommission a pool while S3 Express directory bindings are active or unresolved",
+                        format!("pool {idx}, binding {id} in pool {other_idx}"),
+                    ));
                 }
             }
         }
