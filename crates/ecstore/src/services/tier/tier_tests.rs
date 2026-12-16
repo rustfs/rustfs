@@ -13513,7 +13513,10 @@ async fn expired_reference_proof_revalidates_owner_and_peer_epochs_before_publis
         let mut store = CasConfigStore::default();
         if !force_release {
             let clients = (0..3)
-                .map(|_| Arc::new(rustfs_lock::LocalClient::new()) as Arc<dyn rustfs_lock::LockClient>)
+                .map(|_| {
+                    let voter = Arc::new(rustfs_lock::GlobalLockManager::new());
+                    Arc::new(rustfs_lock::LocalClient::with_manager(voter)) as Arc<dyn rustfs_lock::LockClient>
+                })
                 .collect();
             store.mutation_owner_lock = Some(rustfs_lock::NamespaceLock::with_clients("tier-proof-expiry".into(), clients));
         }
@@ -13608,7 +13611,7 @@ async fn proof_control_watch_retries_transient_lock_reads() {
         .save(store.clone(), None)
         .await
         .unwrap();
-    *store.read_timeout_after_if_match_race.lock().await = Some(format!("config/tier/controls/{id}.json"));
+    *store.read_timeout_after_if_match_race.lock().await = Some(format!("tier/controls/{id}.json"));
     let (record, _) = read_proof_control_for_watch(store.clone(), id).await.unwrap().unwrap();
     assert_eq!(record.state, ProofState::Scanning);
     assert!(store.read_timeout_after_if_match_race.lock().await.is_none());
@@ -13628,7 +13631,7 @@ async fn failed_terminal_proof_status_write_keeps_successful_remove_and_replays_
     }
     // Initial Scanning and the commit decision are durable. The first
     // write of terminal status after publication then fails.
-    store.fail_put_with_prefix_after("config/tier/controls/", 2, false).await;
+    store.fail_put_with_prefix_after("tier/controls/", 2, false).await;
     TIER_MUTATION_TEST_PEERS
         .scope(
             Vec::new(),
