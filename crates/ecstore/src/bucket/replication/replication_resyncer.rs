@@ -60,7 +60,7 @@ use super::replication_storage_boundary::{
 use super::replication_storage_boundary::{NamespaceLockFence, NamespaceLockSignalTestFence, ReplicationDeletedObject};
 use super::replication_tagging_boundary::ReplicationTagFilter;
 use super::replication_target_boundary::{
-    BucketTargetError, ERR_REPLICATION_SSEC_PASSTHROUGH_UNSUPPORTED, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions,
+    ERR_REPLICATION_SSEC_PASSTHROUGH_UNSUPPORTED, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions,
     PutObjectPartOptions, REPLICA_ORIGIN_INDETERMINATE, RemotePutObjectResponse, ReplicaCandidates, ReplicaEvidence,
     ReplicaIdentity, ReplicaLocation, ReplicaOriginIndeterminate, ReplicationTargetStore, S3ClientError,
     SsecPassthroughCapability, SsecPassthroughGate, TargetClient, VersionIdentityCapability, delete_retry_target_matches,
@@ -4323,7 +4323,7 @@ fn unavailable_delete_target_info(dobj: &DeletedObjectReplicationInfo, arn: &str
 /// Targets this attempt reached are never gone, even if the configuration
 /// read is older than the decision that chose them; a target that had no
 /// client (deleted after the work was queued) can be. Nothing is gone when
-/// the configuration or the target list cannot be read.
+/// the configuration or the persisted target definitions cannot be read.
 async fn deleted_target_arns(bucket: &str, previous: &ReplicationState, rinfos: &ReplicatedInfos) -> HashSet<String> {
     let known: HashSet<&str> = previous
         .targets
@@ -4346,10 +4346,10 @@ async fn deleted_target_arns(bucket: &str, previous: &ReplicationState, rinfos: 
         Ok(None) => HashSet::new(),
         Err(_) => return HashSet::new(),
     };
-    match ReplicationTargetStore::list_bucket_targets(bucket).await {
-        Ok(targets) => retained.extend(targets.targets.into_iter().map(|target| target.arn)),
-        // The bucket has no targets left at all.
-        Err(BucketTargetError::BucketRemoteTargetNotFound { .. }) => {}
+    // The persisted definitions, not the target client cache: the cache can
+    // be empty for a bucket whose targets are still loading.
+    match ReplicationMetadataStore::persisted_bucket_target_arns(bucket).await {
+        Ok(defined) => retained.extend(defined),
         Err(_) => return HashSet::new(),
     }
     gone_target_arns(&known, &reached, &retained)
@@ -4388,14 +4388,18 @@ fn drop_deleted_target_results(rinfos: &mut ReplicatedInfos, gone: &HashSet<Stri
     before - rinfos.targets.len()
 }
 
-/// The target ARNs the bucket's replication configuration still names, or
-/// `None` when that cannot be decided right now (unreadable/invalid
-/// configuration): a purge is only abandoned on positive evidence. No
-/// configuration at all names no target.
+/// The targets a pending version purge is still owed to (see
+/// [`ReplicationTargetConfigBridge::purge_owed_target_arns`]), or `None` when
+/// that cannot be decided right now (unreadable/invalid configuration or
+/// target definitions): a purge is only abandoned on positive evidence. No
+/// configuration at all owes no target.
 fn configured_replication_arns(bucket: &str) -> BoxFuture<'_, Option<HashSet<String>>> {
     Box::pin(async move {
         match get_replication_config(bucket).await {
-            Ok(Some(config)) => Some(config.configured_target_arns()),
+            Ok(Some(config)) => {
+                let defined = ReplicationMetadataStore::persisted_bucket_target_arns(bucket).await.ok()?;
+                Some(ReplicationTargetConfigBridge::purge_owed_target_arns(&config, &defined))
+            }
             Ok(None) => Some(HashSet::new()),
             Err(_) => None,
         }

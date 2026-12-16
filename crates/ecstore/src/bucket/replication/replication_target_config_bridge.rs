@@ -33,6 +33,25 @@ impl ReplicationTargetConfigBridge {
             .collect()
     }
 
+    /// The targets a pending version purge is still owed to: those an
+    /// enabled rule replicates to, and those a disabled rule names while the
+    /// target is still defined (re-enabling the rule resumes them). A target
+    /// named only by a disabled rule and no longer defined can never confirm
+    /// the purge.
+    pub(crate) fn purge_owed_target_arns(
+        config: &PersistedReplicationConfiguration,
+        defined_targets: &HashSet<String>,
+    ) -> HashSet<String> {
+        let mut owed = Self::rule_target_arns(config);
+        owed.extend(
+            config
+                .configured_target_arns()
+                .into_iter()
+                .filter(|arn| defined_targets.contains(arn)),
+        );
+        owed
+    }
+
     pub(crate) fn target_is_used_by_rules(config: &PersistedReplicationConfiguration, arn: &str) -> bool {
         Self::rule_target_arns(config).contains(arn)
     }
@@ -81,5 +100,16 @@ mod tests {
             HashSet::from(["arn:live".to_string()])
         );
         assert!(!ReplicationTargetConfigBridge::target_is_used_by_rules(&config, "arn:off"));
+
+        // A purge stays owed to the disabled rule's target only while that
+        // target is still defined.
+        assert_eq!(
+            ReplicationTargetConfigBridge::purge_owed_target_arns(&config, &HashSet::new()),
+            HashSet::from(["arn:live".to_string()])
+        );
+        assert_eq!(
+            ReplicationTargetConfigBridge::purge_owed_target_arns(&config, &HashSet::from(["arn:off".to_string()])),
+            HashSet::from(["arn:live".to_string(), "arn:off".to_string()])
+        );
     }
 }
