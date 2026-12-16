@@ -11827,6 +11827,9 @@ async fn scanner_cycle(env: &RustFSTestEnvironment) -> Result<u64, Box<dyn Error
 /// Once the old target is deleted and the version replicated to the current
 /// one, the old target's status must be gone and the scanner must leave the
 /// version alone; while the old target is still defined, its status stays.
+/// A delete marker whose stored replication decision names only the old
+/// target keeps that target's status rather than being written back with
+/// none, which would remove the marker from the source.
 #[tokio::test]
 async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestResult {
     init_logging();
@@ -11835,6 +11838,7 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
     let removed_bucket = "removed-target-dst";
     removed.create_bucket(removed_bucket);
     removed.inject(FakeTargetOperation::PutObject, FakeTargetFault::Status(StatusCode::FORBIDDEN), 1_000);
+    removed.inject(FakeTargetOperation::DeleteObject, FakeTargetFault::Status(StatusCode::FORBIDDEN), 1_000);
     let current = FakeS3Target::start().await?;
     let current_bucket = "current-target-dst";
     current.create_bucket(current_bucket);
@@ -11873,6 +11877,22 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
         .send()
         .await?;
     wait_for_source_replication_status(&source_client, source_bucket, key, "FAILED", false).await?;
+    let marker_key = "pinned-marker.bin";
+    source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(marker_key)
+        .body(ByteStream::from_static(b"marked payload"))
+        .send()
+        .await?;
+    wait_for_source_replication_status(&source_client, source_bucket, marker_key, "FAILED", false).await?;
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(marker_key)
+        .send()
+        .await?;
+    wait_for_source_delete_marker_replication_failed(&source_env, source_bucket, marker_key).await?;
 
     // Point the rule at the current target only. The old target is still
     // defined, so a rule may name it again: until it is deleted, its FAILED
@@ -11929,6 +11949,16 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
     assert_eq!(current.count_requests(FakeTargetOperation::PutObject, key), put_requests);
     let head = source_client.head_object().bucket(source_bucket).key(key).send().await?;
     assert_eq!(head.replication_status().map(|status| status.as_str()), Some("COMPLETED"));
+    // The marker's stored decision names only the removed target, so every
+    // scanner cycle above healed it against that target alone. Dropping the
+    // marker's last status would have written it back with none and removed
+    // it from the source.
+    assert!(
+        delete_marker_last_modified(&source_client, source_bucket, marker_key)
+            .await?
+            .is_some(),
+        "the source delete marker must survive the writeback"
+    );
 
     removed.shutdown().await;
     current.shutdown().await;
