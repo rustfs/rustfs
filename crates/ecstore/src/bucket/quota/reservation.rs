@@ -2571,11 +2571,12 @@ fn check_allocator_lock(guard: &NamespaceLockGuard, object: &str) -> Result<()> 
 fn select_returned_grants(shard: &QuotaShardLedger, needed: u64) -> Result<(Vec<Uuid>, u64)> {
     let mut spare = shard.available_credit()?;
     let eligible = shard.grants.iter().filter(|&(_, amount)| *amount <= spare);
-    // A single fitting grant avoids sorting and minimizes the amount moved.
+    // Return the largest unused grant first. Keeping the smaller ones lets a
+    // later refill reclaim even a single byte without funding a grant swap.
     if let Some((&id, &amount)) = eligible
         .clone()
         .filter(|&(_, amount)| *amount >= needed)
-        .min_by_key(|(_, amount)| *amount)
+        .max_by_key(|(_, amount)| *amount)
     {
         return Ok((vec![id], amount));
     }
@@ -2656,8 +2657,10 @@ pub(crate) fn read_durable_accounted_usage<'a>(
     })
 }
 
-const MAX_HEADROOM_GRANTS: usize = 4;
-
+// The shortfall is already needed. Split only the unused credit, down to one
+// byte: each chunk is at most one plus the sum of the smaller chunks. Taking
+// the largest fitting chunk first can therefore drain any remaining balance
+// even if the next object has a different size and the allocator is full.
 fn split_issued_grant_amounts(shortfall: u64, total_amount: u64) -> Vec<u64> {
     if total_amount == 0 {
         return Vec::new();
@@ -2665,22 +2668,13 @@ fn split_issued_grant_amounts(shortfall: u64, total_amount: u64) -> Vec<u64> {
     if shortfall == 0 || total_amount <= shortfall {
         return vec![total_amount];
     }
-    let mut amounts = Vec::with_capacity(1 + MAX_HEADROOM_GRANTS);
+    let mut spare = total_amount - shortfall;
+    let mut amounts = Vec::with_capacity(spare.ilog2() as usize + 2);
     amounts.push(shortfall);
-    let mut remaining = total_amount - shortfall;
-    for _ in 0..(MAX_HEADROOM_GRANTS - 1) {
-        if remaining <= 1 {
-            break;
-        }
-        let chunk = remaining / 2;
-        if chunk == 0 {
-            break;
-        }
-        amounts.push(chunk);
-        remaining -= chunk;
-    }
-    if remaining > 0 {
-        amounts.push(remaining);
+    while spare > 0 {
+        let amount = spare.div_ceil(2);
+        amounts.push(amount);
+        spare -= amount;
     }
     amounts
 }
@@ -5313,6 +5307,64 @@ mod tests {
             })
         ));
         drain_reconciliation_scheduler(&job).await;
+    }
+
+    #[test]
+    fn sharded_credit_can_return_every_unused_byte() {
+        for (shortfall, total) in [(1, 2), (3, 19), (13, 257), (8192, 16896)] {
+            let issued = split_issued_grant_amounts(shortfall, total);
+            assert_eq!(issued.iter().sum::<u64>(), total);
+            assert!(issued.iter().all(|amount| *amount > 0));
+            let mut shard = QuotaShardLedger::new(Uuid::new_v4(), OffsetDateTime::UNIX_EPOCH, 0);
+            let grants = issued
+                .iter()
+                .map(|&amount| (Uuid::new_v4(), amount))
+                .collect::<BTreeMap<_, _>>();
+            for used in shortfall..total {
+                shard.grants.clone_from(&grants);
+                shard.accounted_usage = used;
+                while shard.available_credit().expect("spare") > 0 {
+                    let (ids, credit) = select_returned_grants(&shard, 1).expect("return spare");
+                    assert!(credit > 0, "stranded credit with {used} of {total} charged");
+                    for id in ids {
+                        shard.grants.remove(&id).expect("grant");
+                    }
+                }
+            }
+        }
+        let largest = split_issued_grant_amounts(1, u64::MAX);
+        assert_eq!(largest.iter().sum::<u64>(), u64::MAX);
+        assert!(largest.len() <= 65);
+        assert_eq!(split_issued_grant_amounts(u64::MAX, u64::MAX), [u64::MAX]);
+    }
+
+    async fn fill_sharded_quota(sizes: &[usize]) {
+        let limit = sizes.iter().sum::<usize>() as u64;
+        let (_dirs, job) = sharded_reconciliation_fixture(limit).await;
+        delete_test_object(&job, "seed").await;
+        let opts = ObjectOptions::default();
+        for (index, &size) in sizes.iter().enumerate() {
+            put_test_object(&job, &format!("part-{index}"), size, &opts)
+                .await
+                .expect("write fits the remaining quota");
+        }
+        assert_eq!(exact_bucket_usage(&job.store, &job.bucket, None).await.expect("usage"), limit);
+        assert!(matches!(
+            put_test_object(&job, "extra", 1, &opts).await,
+            Err(StorageError::QuotaExceeded { current, limit: cap }) if current == limit && cap == limit
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_quota_accepts_the_final_write_and_rejects_one_extra_byte() {
+        fill_sharded_quota(&[4096; 26]).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_quota_returns_sub_write_credit_for_mixed_sizes() {
+        fill_sharded_quota(&[8192, 4096].repeat(22)).await;
     }
 
     #[tokio::test]
