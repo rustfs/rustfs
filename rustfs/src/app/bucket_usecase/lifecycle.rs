@@ -235,7 +235,9 @@ impl DefaultBucketUsecase {
                 let config = match metadata_sys::get_lifecycle_config(bucket).await {
                     Ok((cfg, _)) => cfg,
                     Err(StorageError::ConfigNotFound) => {
-                        return Err(rustfs_s3_types::s3_error!(NoSuchLifecycleConfiguration));
+                        let code = S3ErrorCode::NoSuchLifecycleConfiguration;
+                        let message = ApiError::error_code_to_message(&code);
+                        return Err(S3Error::with_message(code, message));
                     }
                     // An unreadable stored configuration is not an absent one.
                     Err(err) => return Err(ApiError::from(err).into()),
