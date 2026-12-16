@@ -119,16 +119,7 @@ impl FastObjectLockManager {
 
     /// Acquire object lock
     pub async fn acquire_lock(&self, request: ObjectLockRequest) -> Result<FastLockGuard, LockResult> {
-        let shard = self.get_shard(&request.key);
-        match shard.acquire_lock_with_contended(&request).await {
-            Ok(contended) => {
-                let guard = FastLockGuard::new_with_contended(request.key, request.mode, request.owner, shard.clone(), contended);
-                // Register guard to prevent premature cleanup
-                shard.register_guard_with_info(guard.guard_id(), guard.key(), guard.mode(), guard.owner());
-                Ok(guard)
-            }
-            Err(err) => Err(err),
-        }
+        self.get_shard(&request.key).acquire_guard(request, false).await
     }
 
     /// Acquire shared (read) lock
@@ -265,27 +256,12 @@ impl FastObjectLockManager {
             let shard = self.shards[*shard_id].clone();
 
             for request in requests {
-                let key = request.key.clone();
-                let owner = request.owner.clone();
-                let mode = request.mode;
-
-                let acquired = if shard.try_fast_path_only(request) {
-                    true
-                } else {
-                    match shard.acquire_lock(request).await {
-                        Ok(()) => true,
-                        Err(err) => {
-                            all_failed.push((key.clone(), err));
-                            false
-                        }
+                match shard.acquire_guard(request.clone(), true).await {
+                    Ok(guard) => {
+                        all_successful.push(guard.key().clone());
+                        guards.push(guard);
                     }
-                };
-
-                if acquired {
-                    let guard = FastLockGuard::new(key.clone(), mode, owner.clone(), shard.clone());
-                    shard.register_guard_with_info(guard.guard_id(), guard.key(), guard.mode(), guard.owner());
-                    all_successful.push(key);
-                    guards.push(guard);
+                    Err(err) => all_failed.push((request.key.clone(), err)),
                 }
             }
         }
@@ -309,12 +285,8 @@ impl FastObjectLockManager {
             let shard = self.shards[*shard_id].clone();
 
             for request in requests {
-                match shard.acquire_lock(request).await {
-                    Ok(()) => {
-                        let guard = FastLockGuard::new(request.key.clone(), request.mode, request.owner.clone(), shard.clone());
-                        shard.register_guard_with_info(guard.guard_id(), guard.key(), guard.mode(), guard.owner());
-                        acquired_guards.push(guard);
-                    }
+                match shard.acquire_guard(request.clone(), false).await {
+                    Ok(guard) => acquired_guards.push(guard),
                     Err(err) => {
                         failed_locks.push((request.key.clone(), err));
                         break 'outer; // Stop on first failure
@@ -382,8 +354,8 @@ impl FastObjectLockManager {
     /// Force-release every holder of the lock on `key`.
     ///
     /// Returns the number of owners released (0 if the resource was not locked).
-    /// This bypasses guard tracking and is intended only for administrative
-    /// recovery of a stuck resource.
+    /// Revokes the registered grants before freeing the resource for another
+    /// acquisition. Intended for administrative recovery of a stuck resource.
     pub fn force_unlock(&self, key: &crate::fast_lock::types::ObjectKey) -> usize {
         let shard = self.get_shard(key);
         shard.force_release_all(key)
@@ -730,6 +702,44 @@ mod tests {
         // Force-unlocking an already-clear resource is a no-op.
         assert_eq!(manager.force_unlock(&key), 0);
 
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn force_unlock_revokes_all_shared_grants_for_one_owner() {
+        let manager = FastObjectLockManager::new();
+        let key = ObjectKey::new("bucket", "shared-object");
+        let old_first = manager
+            .acquire_read_lock(key.clone(), "shared-owner")
+            .await
+            .expect("first reader");
+        let old_second = manager
+            .acquire_read_lock(key.clone(), "shared-owner")
+            .await
+            .expect("second reader");
+        let preserved_key = ObjectKey::new("bucket", "preserved");
+        let preserved = manager
+            .acquire_read_lock(preserved_key, "shared-owner")
+            .await
+            .expect("unrelated reader");
+
+        assert_eq!(manager.force_unlock(&key), 1, "return values count distinct owners");
+        assert!(old_first.is_released());
+        assert!(old_second.is_released());
+        assert!(!preserved.is_released());
+
+        let mut successor = manager
+            .acquire_read_lock(key.clone(), "shared-owner")
+            .await
+            .expect("successor reader");
+        drop(old_first);
+        drop(old_second);
+        assert_eq!(
+            manager.get_lock_info(&key).expect("successor must still hold the key").mode,
+            LockMode::Shared
+        );
+        assert!(successor.release());
+        drop(preserved);
         manager.shutdown().await;
     }
 

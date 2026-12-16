@@ -46,24 +46,22 @@ pub struct FastLockGuard {
 }
 
 impl FastLockGuard {
-    pub(crate) fn new(key: ObjectKey, mode: LockMode, owner: Arc<str>, shard: Arc<LockShard>) -> Self {
-        Self::new_with_contended(key, mode, owner, shard, false)
+    pub(super) fn next_id(_shard: &LockShard) -> u64 {
+        #[cfg(feature = "dst")]
+        if let Some(id) = _shard.next_dst_guard_id() {
+            return id;
+        }
+        GUARD_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub(crate) fn new_with_contended(
+    pub(super) fn new_registered(
         key: ObjectKey,
         mode: LockMode,
         owner: Arc<str>,
         shard: Arc<LockShard>,
+        guard_id: u64,
         contended: bool,
     ) -> Self {
-        #[cfg(feature = "dst")]
-        let guard_id = shard
-            .next_dst_guard_id()
-            .unwrap_or_else(|| GUARD_ID_COUNTER.fetch_add(1, Ordering::Relaxed));
-        #[cfg(not(feature = "dst"))]
-        let guard_id = GUARD_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        record_lock_held_acquire(mode);
         Self {
             key,
             mode,
@@ -106,7 +104,9 @@ impl FastLockGuard {
     }
 
     pub(crate) fn is_held_on(&self, shard: &Arc<LockShard>) -> bool {
-        !self.released && self.shard.as_ref().is_some_and(|held| Arc::ptr_eq(held, shard))
+        !self.released
+            && self.shard.as_ref().is_some_and(|held| Arc::ptr_eq(held, shard))
+            && shard.holds_registered_guard(self.guard_id, &self.key, self.mode, &self.owner)
     }
 
     /// Get the lock mode (Shared or Exclusive)
@@ -168,9 +168,9 @@ impl FastLockGuard {
         );
     }
 
-    /// Check if the lock has been released
+    /// Check whether the lock was released or its grant was revoked.
     pub fn is_released(&self) -> bool {
-        self.released
+        self.released || self.shard.as_ref().is_some_and(|shard| !self.is_held_on(shard))
     }
 
     /// Check if this guard represents a disabled lock
@@ -185,7 +185,7 @@ impl FastLockGuard {
 
     /// Get lock information for monitoring
     pub fn lock_info(&self) -> Option<crate::fast_lock::types::ObjectLockInfo> {
-        if self.released || self.disabled {
+        if self.is_released() || self.disabled {
             None
         } else if let Some(shard) = &self.shard {
             shard.get_lock_info(&self.key)
@@ -226,7 +226,7 @@ impl Drop for FastLockGuard {
 }
 
 #[inline(always)]
-fn record_lock_held_acquire(mode: LockMode) {
+pub(super) fn record_lock_held_acquire(mode: LockMode) {
     match mode {
         LockMode::Shared => record_read_lock_held_acquire(),
         LockMode::Exclusive => record_write_lock_held_acquire(),
@@ -234,7 +234,7 @@ fn record_lock_held_acquire(mode: LockMode) {
 }
 
 #[inline(always)]
-fn record_lock_held_release(mode: LockMode) {
+pub(super) fn record_lock_held_release(mode: LockMode) {
     match mode {
         LockMode::Shared => record_read_lock_held_release(),
         LockMode::Exclusive => record_write_lock_held_release(),

@@ -32,7 +32,7 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex as TokioMutex;
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, warn};
 
@@ -44,6 +44,7 @@ pub type AgreedFn = Box<dyn Fn(MetaCacheEntry) -> Pin<Box<dyn Future<Output = Re
 pub type PartialFn =
     Box<dyn Fn(MetaCacheEntries, &[Option<DiskError>]) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static>;
 type FinishedFn = Box<dyn Fn(&[Option<DiskError>]) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static>;
+pub(crate) type DirectoryWalkProgress = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub(crate) struct FallbackClaimTracker {
@@ -94,6 +95,43 @@ async fn peek_with_timeout<R: AsyncRead + Unpin>(
             Ok(Err(err)) => PeekOutcome::Error(err),
             Err(_) => PeekOutcome::TimedOut,
         },
+    }
+}
+
+async fn peek_past_directory_progress<R: AsyncRead + Unpin>(
+    cancel: &CancellationToken,
+    reader: &mut MetacacheReader<R>,
+    peek_timeout: Duration,
+    last_dir: &mut String,
+    report: &DirectoryWalkProgress,
+) -> PeekOutcome {
+    let mut last_advance = Instant::now();
+    loop {
+        let remaining = peek_timeout.saturating_sub(last_advance.elapsed());
+        let outcome = peek_with_timeout(cancel, reader, remaining).await;
+        let PeekOutcome::Ready(Some(entry)) = &outcome else {
+            return outcome;
+        };
+        if !entry.name.is_empty() {
+            return outcome;
+        }
+
+        let Ok(directory) = std::str::from_utf8(&entry.metadata) else {
+            return PeekOutcome::Error(rustfs_filemeta::Error::FileCorrupt);
+        };
+        if directory.starts_with('/') || !directory.ends_with('/') {
+            return PeekOutcome::Error(rustfs_filemeta::Error::FileCorrupt);
+        }
+        // Directory reads advance in depth-first key order. Remember only the
+        // highest reported position for this disk, including across peek calls.
+        if directory > last_dir.as_str() {
+            last_dir.clear();
+            last_dir.push_str(directory);
+            report();
+            last_advance = Instant::now();
+        } else if last_advance.elapsed() >= peek_timeout {
+            return PeekOutcome::TimedOut;
+        }
     }
 }
 
@@ -327,7 +365,7 @@ pub struct ListPathRawOutcome {
 pub async fn list_path_raw(rx: CancellationToken, opts: ListPathRawOptions) -> disk::error::Result<()> {
     let rx = rx.child_token();
     let _cancel_guard = rx.clone().drop_guard();
-    list_path_raw_inner(rx, opts, None).await.map(|_| ())
+    list_path_raw_inner(rx, opts, None, None).await.map(|_| ())
 }
 
 /// Like [`list_path_raw`], but reports how the merged stream ended.
@@ -337,23 +375,25 @@ pub(crate) async fn list_path_raw_with_outcome(
 ) -> disk::error::Result<ListPathRawOutcome> {
     let rx = rx.child_token();
     let _cancel_guard = rx.clone().drop_guard();
-    list_path_raw_inner(rx, opts, None).await
+    list_path_raw_inner(rx, opts, None, None).await
 }
 
 pub(crate) async fn list_path_raw_with_claim_tracker(
     rx: CancellationToken,
     opts: ListPathRawOptions,
     claim_tracker: FallbackClaimTracker,
+    directory_progress: Option<DirectoryWalkProgress>,
 ) -> disk::error::Result<ListPathRawOutcome> {
     let rx = rx.child_token();
     let _cancel_guard = rx.clone().drop_guard();
-    list_path_raw_inner(rx, opts, Some(claim_tracker)).await
+    list_path_raw_inner(rx, opts, Some(claim_tracker), directory_progress).await
 }
 
 async fn list_path_raw_inner(
     rx: CancellationToken,
     opts: ListPathRawOptions,
     fallback_claim_tracker: Option<FallbackClaimTracker>,
+    directory_progress: Option<DirectoryWalkProgress>,
 ) -> disk::error::Result<ListPathRawOutcome> {
     if opts.disks.is_empty() {
         return Err(DiskError::ErasureReadQuorum);
@@ -377,7 +417,10 @@ async fn list_path_raw_inner(
     let producer_errs: Arc<[OnceLock<DiskError>]> = (0..opts.disks.len()).map(|_| OnceLock::new()).collect::<Vec<_>>().into();
 
     let cancel_rx = CancellationToken::new();
-    let walk_options = Arc::new(walk_dir_options(&opts));
+    let walk_options = Arc::new(WalkDirOptions {
+        report_directory_progress: directory_progress.is_some(),
+        ..walk_dir_options(&opts)
+    });
 
     for (disk_idx, disk) in opts.disks.iter().enumerate() {
         let opdisk = disk.clone();
@@ -738,6 +781,12 @@ async fn list_path_raw_inner(
             errs.push(None);
         }
         let mut pending_entries: Vec<Option<MetaCacheEntry>> = vec![None; readers.len()];
+        let directory_progress = directory_progress.as_ref();
+        let mut directory_cursors = if directory_progress.is_some() {
+            vec![String::new(); readers.len()]
+        } else {
+            Vec::new()
+        };
         let mut peek_outcomes: Vec<Option<PeekOutcome>> = std::iter::repeat_with(|| None).take(readers.len()).collect();
         // Sticky across rounds: once any reader's trailer says its producer
         // stopped at the per-disk limit, the merged stream may hide more keys.
@@ -769,7 +818,9 @@ async fn list_path_raw_inner(
             // Start every missing head read in the same round so one stalled
             // disk cannot multiply the wait budget by the erasure-set width.
             // Outcomes are still consumed below in stable disk-index order.
-            if !revjob_rx.is_cancelled() {
+            // Progress-enabled readers must consume all records through their
+            // cursor before the merge inspects any entry from that disk.
+            if directory_progress.is_none() && !revjob_rx.is_cancelled() {
                 for (i, reader) in readers.iter_mut().enumerate() {
                     if errs[i].is_none()
                         && pending_entries[i].is_none()
@@ -779,13 +830,22 @@ async fn list_path_raw_inner(
                     }
                 }
             }
+            let mut cursors = directory_cursors.iter_mut();
             let concurrent_peeks = readers.iter_mut().enumerate().filter_map(|(i, reader)| {
+                let cursor = cursors.next();
                 if errs[i].is_some() || pending_entries[i].is_some() {
                     return None;
                 }
 
                 let cancel = &revjob_rx;
-                Some(async move { (i, peek_with_timeout(cancel, reader, peek_timeout).await) })
+                Some(async move {
+                    let outcome = if let Some((report, cursor)) = directory_progress.zip(cursor) {
+                        peek_past_directory_progress(cancel, reader, peek_timeout, cursor, report).await
+                    } else {
+                        peek_with_timeout(cancel, reader, peek_timeout).await
+                    };
+                    (i, outcome)
+                })
             });
             for (i, outcome) in join_all(concurrent_peeks).await {
                 peek_outcomes[i] = Some(outcome);
@@ -1535,6 +1595,7 @@ mod tests {
                 ..Default::default()
             },
             None,
+            None,
         )
         .await
         .expect("listing should complete");
@@ -1559,6 +1620,7 @@ mod tests {
                 ],
                 ..Default::default()
             },
+            None,
             None,
         )
         .await
@@ -1735,6 +1797,7 @@ mod tests {
                 ..Default::default()
             },
             claim_tracker.clone(),
+            None,
         )
         .await
         .expect("fallback producer should restore the single logical reader");
@@ -2315,6 +2378,7 @@ mod tests {
                 ..Default::default()
             },
             claim_tracker.clone(),
+            None,
         )
         .await
         .expect_err("producer timeout after partial output must fail the listing");
@@ -2358,6 +2422,7 @@ mod tests {
                 ..Default::default()
             },
             claim_tracker.clone(),
+            None,
         )
         .await
         .expect_err("a fallback timeout after partial output must fail the listing");
@@ -2519,6 +2584,100 @@ mod tests {
             PeekOutcome::Ready(Some(entry)) => assert_eq!(entry.name, "bucket/object"),
             other => panic!("expected ready entry, got {other:?}"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn directory_progress_extends_peek_for_forward_positions_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::time::sleep;
+
+        let (reader, writer) = tokio::io::duplex(256);
+        let mut reader = MetacacheReader::new(reader);
+        let producer = tokio::spawn(async move {
+            let mut writer = MetacacheWriter::new(writer);
+            for (delay, directory) in [(6, "a/"), (6, "b/"), (6, "a/"), (2, "b/")] {
+                sleep(Duration::from_secs(delay)).await;
+                writer
+                    .write_obj(&MetaCacheEntry {
+                        metadata: directory.as_bytes().to_vec(),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("progress record should be written");
+            }
+            // Hold the stream open to exercise the peek deadline rather than EOF.
+            std::future::pending::<()>().await;
+        });
+        let count = Arc::new(AtomicUsize::new(0));
+        let report: DirectoryWalkProgress = Arc::new({
+            let count = Arc::clone(&count);
+            move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let began = Instant::now();
+        let mut last_dir = String::new();
+        let outcome =
+            peek_past_directory_progress(&CancellationToken::new(), &mut reader, Duration::from_secs(10), &mut last_dir, &report)
+                .await;
+        producer.abort();
+
+        assert!(matches!(outcome, PeekOutcome::TimedOut));
+        assert!((Duration::from_secs(22)..Duration::from_secs(23)).contains(&began.elapsed()));
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        assert_eq!(last_dir, "b/");
+    }
+
+    #[tokio::test]
+    async fn directory_progress_does_not_replace_same_name_metadata() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (reader, writer) = tokio::io::duplex(256);
+        let mut reader = MetacacheReader::new(reader);
+        let producer = tokio::spawn(async move {
+            let mut writer = MetacacheWriter::new(writer);
+            writer
+                .write_obj(&MetaCacheEntry {
+                    metadata: b"prefix/".to_vec(),
+                    ..Default::default()
+                })
+                .await
+                .expect("progress record should be written");
+            writer
+                .write_obj(&MetaCacheEntry {
+                    name: "prefix/".to_owned(),
+                    metadata: vec![1, 2, 3],
+                    ..Default::default()
+                })
+                .await
+                .expect("object metadata should be written");
+            writer.close().await.expect("writer should close");
+        });
+        let count = Arc::new(AtomicUsize::new(0));
+        let report: DirectoryWalkProgress = Arc::new({
+            let count = Arc::clone(&count);
+            move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let outcome = peek_past_directory_progress(
+            &CancellationToken::new(),
+            &mut reader,
+            Duration::from_secs(1),
+            &mut String::new(),
+            &report,
+        )
+        .await;
+        let PeekOutcome::Ready(Some(entry)) = outcome else {
+            panic!("expected object metadata, got {outcome:?}");
+        };
+        producer.await.expect("producer should complete");
+
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(entry.name, "prefix/");
+        assert_eq!(entry.metadata, [1, 2, 3]);
     }
 
     #[tokio::test]

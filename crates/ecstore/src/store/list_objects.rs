@@ -26,8 +26,8 @@ use crate::bucket::metadata_sys::{get_versioning_config, has_authoritative_never
 use crate::bucket::utils::{check_list_objs_args, has_bad_path_component};
 use crate::bucket::versioning::VersioningApi;
 use crate::cache_value::metacache_set::{
-    FallbackClaimTracker, ListPathRawOptions, ListPathRawOutcome, list_path_raw, list_path_raw_with_claim_tracker,
-    list_path_raw_with_outcome,
+    DirectoryWalkProgress, FallbackClaimTracker, ListPathRawOptions, ListPathRawOutcome, list_path_raw,
+    list_path_raw_with_claim_tracker, list_path_raw_with_outcome,
 };
 use crate::disk::error::DiskError;
 use crate::disk::{DiskInfo, DiskStore, RUSTFS_META_BUCKET};
@@ -3472,6 +3472,19 @@ impl SetDisks {
         result: Sender<ObjectInfoOrErr>,
         opts: WalkOptions,
     ) -> Result<()> {
+        self.walk_internal_with_directory_progress(rx, bucket, prefix, result, opts, None)
+            .await
+    }
+
+    pub(crate) async fn walk_internal_with_directory_progress(
+        self: Arc<Self>,
+        rx: CancellationToken,
+        bucket: &str,
+        prefix: &str,
+        result: Sender<ObjectInfoOrErr>,
+        opts: WalkOptions,
+        directory_progress: Option<DirectoryWalkProgress>,
+    ) -> Result<()> {
         check_list_objs_args(bucket, prefix, &None)?;
 
         let rx = rx.child_token();
@@ -3479,7 +3492,9 @@ impl SetDisks {
         let forwarder = spawn_walk_entry_forwarder(rx.clone(), entry_rx, result, opts.clone(), bucket.to_owned());
 
         let list_options = recursive_walk_list_path_options(bucket.to_owned(), prefix, &opts);
-        let list_result = self.list_versions_authoritatively(rx, list_options, entry_tx).await;
+        let list_result = self
+            .list_versions_authoritatively_with_directory_progress(rx, list_options, entry_tx, directory_progress)
+            .await;
 
         let _ = forwarder.await;
 
@@ -3626,6 +3641,17 @@ impl SetDisks {
         opts: ListPathOptions,
         sender: Sender<MetaCacheEntry>,
     ) -> Result<ListPathRawOutcome> {
+        self.list_versions_authoritatively_with_directory_progress(rx, opts, sender, None)
+            .await
+    }
+
+    async fn list_versions_authoritatively_with_directory_progress(
+        &self,
+        rx: CancellationToken,
+        opts: ListPathOptions,
+        sender: Sender<MetaCacheEntry>,
+        directory_progress: Option<DirectoryWalkProgress>,
+    ) -> Result<ListPathRawOutcome> {
         let (disks, _, _) = self.get_online_disks_with_healing_and_info(true).await;
         let disk_count = self.set_drive_count;
         let parity = self.default_parity_count;
@@ -3692,6 +3718,7 @@ impl SetDisks {
                 ..Default::default()
             },
             FallbackClaimTracker::default(),
+            directory_progress,
         )
         .await;
         if let Some(error) = first_error.lock().await.take() {

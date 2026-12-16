@@ -1558,6 +1558,10 @@ impl DistributedLockGuard {
         self.acquire_stats
     }
 
+    pub(crate) fn is_exclusive(&self) -> bool {
+        self.lock_type == LockType::Exclusive
+    }
+
     /// Whether the guard's heartbeat has observed a refresh-quorum loss.
     pub fn is_lock_lost(&self) -> bool {
         self.lock_lost.is_lost()

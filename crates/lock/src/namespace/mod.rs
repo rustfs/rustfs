@@ -17,7 +17,7 @@ use crate::{
     client::LockClient,
     distributed_lock::{DistributedLock, DistributedLockGuard},
     error::Result,
-    fast_lock::FastLockGuard,
+    fast_lock::{FastLockGuard, LockMode},
     local_lock::LocalLock,
     types::{LockAcquireStats, LockId, LockRequest},
 };
@@ -100,10 +100,13 @@ impl NamespaceLockWrapper {
     pub fn still_holds_write_guard(&self, guard: &NamespaceLockGuard) -> bool {
         match (&self.lock, guard) {
             (NamespaceLock::Local(lock), NamespaceLockGuard::Fast(guard)) => {
-                guard.key() == &self.resource && lock.holds_guard(guard)
+                guard.key() == &self.resource && guard.mode() == LockMode::Exclusive && lock.holds_guard(guard)
             }
             (NamespaceLock::Distributed(_), NamespaceLockGuard::Standard(distributed)) => {
-                distributed.lock_id().resource == self.resource && !guard.is_released() && !guard.is_lock_lost()
+                distributed.lock_id().resource == self.resource
+                    && distributed.is_exclusive()
+                    && !guard.is_released()
+                    && !guard.is_lock_lost()
             }
             _ => false,
         }

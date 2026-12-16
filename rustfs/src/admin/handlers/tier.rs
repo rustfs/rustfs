@@ -770,6 +770,17 @@ fn tier_mutation_name(params: &Params<'_, '_>) -> S3Result<String> {
     let encoded = params
         .get("tier")
         .ok_or_else(|| s3_error!(InvalidArgument, "missing tier path parameter"))?;
+    // The byte decoder preserves incomplete or malformed escapes literally.
+    // Reject them before resolving the name of an installed tier.
+    let mut bytes = encoded.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%'
+            && !(bytes.next().is_some_and(|byte| byte.is_ascii_hexdigit())
+                && bytes.next().is_some_and(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Err(s3_error!(InvalidArgument, "invalid tier path parameter"));
+        }
+    }
     let tier = percent_decode_str(encoded)
         .decode_utf8()
         .map_err(|_| s3_error!(InvalidArgument, "invalid tier path parameter"))?;
@@ -1356,6 +1367,7 @@ mod tests {
     use crate::admin::storage_api::bucket::lifecycle::tier_last_day_stats::LastDayTierStats;
     use http::Uri;
     use matchit::Router;
+    use proptest::prelude::*;
 
     #[test]
     fn wasabi_payload_name_requires_nested_configuration() {
@@ -1601,6 +1613,64 @@ mod tests {
             "%2e%2e",
         ] {
             assert_eq!(parse_tier_mutation_id(invalid).unwrap_err().code(), &S3ErrorCode::InvalidArgument);
+        }
+    }
+
+    fn mutation_tier_from_segment(segment: &str) -> S3Result<String> {
+        let mut router = Router::new();
+        router.insert("/{tier}", ()).expect("test tier route");
+        let path = format!("/{segment}");
+        tier_mutation_name(&router.at(&path).expect("test tier path").params)
+    }
+
+    #[test]
+    fn tier_mutation_name_rejects_incomplete_escapes_and_missing_parameters() {
+        for segment in ["COLD%", "COLD%0", "COLD%%41", "COLD%C3%28", "%20%09%0A", "%E3%80%80"] {
+            assert_eq!(mutation_tier_from_segment(segment).unwrap_err().code(), &S3ErrorCode::InvalidArgument);
+        }
+        assert_eq!(tier_mutation_name(&Params::new()).unwrap_err().code(), &S3ErrorCode::InvalidArgument);
+    }
+
+    proptest! {
+        #[test]
+        fn tier_mutation_ids_require_exact_hyphenated_length(
+            raw in prop_oneof!["[a-f0-9-]{0,35}", "[a-f0-9-]{37,128}"],
+        ) {
+            let result = parse_tier_mutation_id(&raw).map_err(|err| err.code().clone());
+            prop_assert_eq!(result, Err(S3ErrorCode::InvalidArgument));
+        }
+
+        #[test]
+        fn tier_mutation_ids_round_trip_and_reject_malformed_equal_lengths(bytes in any::<[u8; 16]>(), index in 0..36usize) {
+            let id = Uuid::from_bytes(bytes);
+            prop_assume!(!id.is_nil());
+            let mut path = id.hyphenated().to_string();
+            let result = parse_tier_mutation_id(&path).map_err(|err| err.code().clone());
+            prop_assert_eq!(result, Ok(id));
+            path.replace_range(index..index + 1, "g");
+            let result = parse_tier_mutation_id(&path).map_err(|err| err.code().clone());
+            prop_assert_eq!(result, Err(S3ErrorCode::InvalidArgument));
+        }
+
+        #[test]
+        fn tier_mutation_names_round_trip_percent_encoded_utf8(name in prop::collection::vec(any::<char>(), 1..32)) {
+            let name: String = name.into_iter().collect();
+            prop_assume!(!name.trim().is_empty());
+            let encoded: String = name.bytes().map(|byte| format!("%{byte:02X}")).collect();
+            let result = mutation_tier_from_segment(&encoded).map_err(|err| err.code().clone());
+            prop_assert_eq!(result, Ok(name));
+        }
+
+        #[test]
+        fn tier_mutation_names_reject_invalid_escapes_utf8_and_blank_segments(
+            suffix in "[g-zG-Z]{1,12}",
+            invalid_byte in prop_oneof![0x80u8..=0xBF, 0xC0u8..=0xC1, 0xF5u8..=0xFF],
+            spaces in prop::collection::vec(prop::sample::select(vec!["%20", "%09", "%0A", "%0D"]), 1..32),
+        ) {
+            for segment in [format!("COLD%{suffix}"), format!("COLD%{invalid_byte:02X}"), spaces.concat()] {
+                let result = mutation_tier_from_segment(&segment).map_err(|err| err.code().clone());
+                prop_assert_eq!(result, Err(S3ErrorCode::InvalidArgument));
+            }
         }
     }
 

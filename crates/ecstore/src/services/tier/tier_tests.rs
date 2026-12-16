@@ -8293,6 +8293,7 @@ struct CasConfigStore {
     reference_walk_barrier: Mutex<Option<Arc<CasReferenceWalkBarrier>>>,
     reference_walk_send_count: AtomicUsize,
     lock_manager: Arc<rustfs_lock::GlobalLockManager>,
+    mutation_owner_lock: Option<rustfs_lock::NamespaceLock>,
     lock_requests: Mutex<Vec<(String, String)>>,
     listed_versions: Mutex<Vec<ObjectInfo>>,
     lifecycle_configs: Mutex<HashMap<String, PersistedLifecycleConfiguration>>,
@@ -8323,6 +8324,7 @@ impl Default for CasConfigStore {
             reference_walk_barrier: Mutex::new(None),
             reference_walk_send_count: AtomicUsize::new(0),
             lock_manager: Arc::new(rustfs_lock::GlobalLockManager::new()),
+            mutation_owner_lock: None,
             lock_requests: Mutex::new(Vec::new()),
             listed_versions: Mutex::new(Vec::new()),
             lifecycle_configs: Mutex::new(HashMap::new()),
@@ -9068,8 +9070,10 @@ impl NamespaceLocking for CasConfigStore {
             .lock()
             .expect("tier config lock request log should not poison")
             .push((bucket.to_string(), object.to_string()));
-        let lock =
-            rustfs_lock::NamespaceLock::with_local_manager("tier-config-update-test".to_string(), self.lock_manager.clone());
+        let lock = match (object, self.mutation_owner_lock.as_ref()) {
+            ("config/tier-mutation-owner", Some(lock)) => lock.clone(),
+            _ => rustfs_lock::NamespaceLock::with_local_manager("tier-config-update-test".to_string(), self.lock_manager.clone()),
+        };
         Ok(rustfs_lock::NamespaceLockWrapper::new(
             lock,
             rustfs_lock::ObjectKey::new(bucket.to_string(), object.to_string()),
@@ -13283,4 +13287,386 @@ fn tier_reference_walk_cursor_tracks_new_versions() {
     assert!(cursor.record("b".to_owned(), Some(id), false));
     assert!(!cursor.record("a".to_owned(), Some(other), true));
     assert!(!cursor.record("b".to_owned(), Some(id), false));
+}
+
+#[tokio::test]
+async fn coordinator_recovery_aborts_cancelled_noop_edit_with_matching_digest() {
+    let store = Arc::new(CasConfigStore::default());
+    let mut current = empty_mgr();
+    current.tiers.insert("COLD-A".to_string(), build_rustfs_tier("COLD-A"));
+    current
+        .save_tiering_config_if_current(store.clone(), None)
+        .await
+        .expect("original tier configuration should persist");
+    let original = load_tier_config_for_recovery(store.clone())
+        .await
+        .expect("load original tier configuration");
+    let kind = TierMutationIntentKind::Edit;
+    let targets = build_tier_mutation_affected_targets(kind, HashSet::from(["COLD-A".to_string()]), &current, &current)
+        .expect("no-op edit should still affect the named tier");
+    let intent = build_coordinator_tier_mutation_intent(kind, original.etag.clone(), &current, targets)
+        .expect("build no-op edit intent")
+        .expect("no-op edit should have a durable intent");
+    assert_eq!(original.persisted_digest, Some(intent.candidate_digest));
+    save_tier_coordinator_mutation_intent_record_if_absent(store.clone(), &intent)
+        .await
+        .expect("persist prepared coordinator intent");
+    let mut control = ProofControl::new(&intent);
+    control.state = ProofState::Cancelling;
+    control
+        .save(store.clone(), None)
+        .await
+        .expect("persist cancellation decision");
+
+    let manager = TierConfigMgr::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    TIER_MUTATION_TEST_PEERS
+        .scope(
+            vec![FakeTierMutationPeer::boxed(
+                "peer-a",
+                calls.clone(),
+                Ok(PeerTierMutationState::Committed),
+            )],
+            async {
+                let mut recovered = vec![intent.clone()];
+                {
+                    let _owner = acquire_tier_mutation_ownership(store.as_ref(), Duration::from_secs(1))
+                        .await
+                        .expect("acquire coordinator ownership");
+                    let _config = TierConfigMgr::acquire_tier_config_write_lock(store.clone())
+                        .await
+                        .expect("acquire tier config lock");
+                    TierConfigMgr::recover_prepared_coordinator_mutation_intents(store.clone(), &mut recovered)
+                        .await
+                        .expect("recover interrupted cancellation");
+                }
+                let (durable, _) = load_tier_coordinator_mutation_intent_record_with_etag(store.clone(), intent.mutation_id)
+                    .await
+                    .expect("load recovered coordinator intent");
+                assert_eq!(durable.state, TierMutationIntentState::Aborted);
+                assert!(durable.committed_config_etag.is_none());
+
+                let outcome = TIER_DRIVER_TEST_FACTORY
+                    .scope(healthy_driver_factory(), TierConfigMgr::reload_handle_outcome(&manager, store.clone()))
+                    .await
+                    .expect("reload should finish the cancelled edit");
+                assert_eq!(outcome, TierReloadOutcome::Converged);
+            },
+        )
+        .await;
+
+    let (control, _) = ProofControl::read(store.clone(), intent.mutation_id)
+        .await
+        .expect("load terminal proof")
+        .expect("terminal control should remain queryable");
+    assert_eq!(control.state, ProofState::Cancelled);
+    assert_eq!(lock_unpoisoned(&calls).as_slice(), &[format!("peer-a:abort:{}", intent.mutation_id)]);
+    let persisted = load_tier_config_for_recovery(store.clone())
+        .await
+        .expect("load tier configuration after recovery");
+    assert_eq!(persisted.etag, original.etag);
+    assert_eq!(persisted.persisted_digest, original.persisted_digest);
+    assert!(manager.read().await.tiers.contains_key("COLD-A"));
+    assert!(
+        TierConfigMgr::load_coordinator_mutation_intents(store)
+            .await
+            .expect("scan coordinator records after recovery")
+            .is_empty()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_under_tier_ownership_contention_publishes_config_and_retries_commit() {
+    let store = Arc::new(CasConfigStore::default());
+    let mut candidate = empty_mgr();
+    candidate.tiers.insert("COLD-A".to_string(), build_rustfs_tier("COLD-A"));
+    candidate
+        .save_tiering_config_if_current(store.clone(), None)
+        .await
+        .expect("candidate config should persist");
+    let (_, etag) = load_tier_config_for_update(store.clone())
+        .await
+        .expect("load persisted candidate");
+    let etag = etag.expect("persisted candidate must have an ETag");
+    let kind = TierMutationIntentKind::Add;
+    let targets = build_tier_mutation_affected_targets(kind, HashSet::from(["COLD-A".to_string()]), &empty_mgr(), &candidate)
+        .expect("build tier addition target");
+    let mut intent = build_coordinator_tier_mutation_intent(kind, None, &candidate, targets)
+        .expect("build tier addition intent")
+        .expect("tier addition should have a durable intent");
+    intent
+        .advance(TierMutationIntentState::Committed, Some(etag.clone()))
+        .expect("mark candidate config committed");
+    save_tier_coordinator_mutation_intent_record_if_absent(store.clone(), &intent)
+        .await
+        .expect("persist committed coordinator intent");
+
+    let manager = TierConfigMgr::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let owner = acquire_tier_mutation_ownership(store.as_ref(), Duration::from_secs(1))
+        .await
+        .expect("hold ownership while the fresh manager reloads");
+    TIER_MUTATION_TEST_PEERS
+        .scope(
+            vec![FakeTierMutationPeer::boxed(
+                "peer-a",
+                calls.clone(),
+                Ok(PeerTierMutationState::Committed),
+            )],
+            TIER_DRIVER_TEST_FACTORY.scope(healthy_driver_factory(), async {
+                let outcome = TierConfigMgr::reload_handle_outcome(&manager, store.clone())
+                    .await
+                    .expect("ownership contention should allow the stored config to load");
+                assert_eq!(outcome, TierReloadOutcome::RecoveryDeferred);
+                assert!(manager.read().await.tiers.contains_key("COLD-A"));
+                let error = match TierConfigMgr::acquire_operation_lease(&manager, "COLD-A").await {
+                    Ok(_) => panic!("deferred recovery must still fence the affected tier"),
+                    Err(error) => error,
+                };
+                assert!(error.message.contains("being replaced"), "{error}");
+                let (pending, _) = load_tier_coordinator_mutation_intent_record_with_etag(store.clone(), intent.mutation_id)
+                    .await
+                    .expect("deferred recovery should retain the coordinator intent");
+                assert_eq!(pending.state, TierMutationIntentState::Committed);
+                assert!(lock_unpoisoned(&calls).is_empty());
+
+                let refresh = TierConfigMgr::reload_after_committed_mutation(&manager, store.clone());
+                tokio::pin!(refresh);
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), &mut refresh).await.is_err(),
+                    "the refresh worker should keep retrying while ownership is held"
+                );
+                drop(owner);
+                tokio::time::timeout(Duration::from_secs(5), refresh)
+                    .await
+                    .expect("the same refresh should converge after ownership is released");
+                TierConfigMgr::acquire_operation_lease(&manager, "COLD-A")
+                    .await
+                    .expect("converged recovery should admit tier operations");
+            }),
+        )
+        .await;
+
+    assert_eq!(
+        lock_unpoisoned(&calls).as_slice(),
+        &[format!("peer-a:commit:{}:{etag}", intent.mutation_id)]
+    );
+    assert!(
+        TierConfigMgr::load_coordinator_mutation_intents(store)
+            .await
+            .expect("scan coordinator records after retry")
+            .is_empty()
+    );
+}
+
+struct ExpiringProofPeer {
+    capabilities: Arc<AtomicUsize>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl TierMutationPeer for ExpiringProofPeer {
+    fn peer_label(&self) -> String {
+        if self.capabilities.load(Ordering::SeqCst) == 3 {
+            "new-peer"
+        } else {
+            "original-peer"
+        }
+        .to_string()
+    }
+
+    async fn tier_mutation_owner_epoch(&self, _id: uuid::Uuid, _payload: Bytes) -> Option<uuid::Uuid> {
+        match self.capabilities.load(Ordering::SeqCst) {
+            1 => None,
+            2 => Some(uuid::Uuid::from_u128(2)),
+            _ => Some(uuid::Uuid::from_u128(1)),
+        }
+    }
+
+    async fn prepare_tier_mutation(&self, _id: uuid::Uuid, _payload: Bytes) -> Result<PeerTierMutationState> {
+        Ok(PeerTierMutationState::Prepared)
+    }
+
+    async fn commit_tier_mutation(&self, _id: uuid::Uuid, _payload: Bytes) -> Result<PeerTierMutationState> {
+        lock_unpoisoned(&self.calls).push("commit".into());
+        Ok(PeerTierMutationState::Committed)
+    }
+
+    async fn abort_tier_mutation(&self, _id: uuid::Uuid, _payload: Bytes) -> Result<PeerTierMutationState> {
+        lock_unpoisoned(&self.calls).push("abort".into());
+        Ok(PeerTierMutationState::Aborted)
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn expired_reference_proof_revalidates_owner_and_peer_epochs_before_publishing() {
+    for (scenario, before_proof, after_proof, force_release, commits) in [
+        ("unchanged epochs", 0, 0, false, true),
+        ("peer never supported ownership", 1, 1, false, false),
+        ("peer lost ownership capability", 0, 1, false, false),
+        ("peer changed epoch", 0, 2, false, false),
+        ("peer set changed", 0, 3, false, false),
+        ("local owner force-released", 0, 0, true, false),
+    ] {
+        let manager = TierConfigMgr::new();
+        let mut store = CasConfigStore::default();
+        if !force_release {
+            let clients = (0..3)
+                .map(|_| Arc::new(rustfs_lock::LocalClient::new()) as Arc<dyn rustfs_lock::LockClient>)
+                .collect();
+            store.mutation_owner_lock = Some(rustfs_lock::NamespaceLock::with_clients("tier-proof-expiry".into(), clients));
+        }
+        let store = Arc::new(store);
+        let mut persisted = empty_mgr();
+        persisted.tiers.insert("COLD-A".into(), build_rustfs_tier("COLD-A"));
+        persisted.save_tiering_config_if_current(store.clone(), None).await.unwrap();
+        let (_, original_etag) = load_tier_config_for_update(store.clone()).await.unwrap();
+        {
+            let mut guard = manager.write().await;
+            install_lease_backend(&mut guard, "COLD-A", LeaseTestBackend::ready("old"));
+        }
+
+        let capabilities = Arc::new(AtomicUsize::new(before_proof));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let peers: Vec<Arc<dyn TierMutationPeer>> = if force_release {
+            Vec::new()
+        } else {
+            vec![Arc::new(ExpiringProofPeer {
+                capabilities: capabilities.clone(),
+                calls: calls.clone(),
+            })]
+        };
+        let barrier = tier_reference_proof_test_barrier();
+        let mut update = tokio::spawn({
+            let manager = manager.clone();
+            let store = store.clone();
+            let barrier = barrier.clone();
+            async move {
+                TIER_REFERENCE_PROOF_TEST_BARRIER
+                    .scope(
+                        barrier,
+                        TIER_MUTATION_TEST_PEERS.scope(
+                            peers,
+                            TIER_MUTATION_TEST_REVALIDATE_AT.scope(
+                                i64::MAX,
+                                TierConfigMgr::update_candidate_with_config_lock(
+                                    &manager,
+                                    store,
+                                    TierCandidateMutation::Remove("COLD-A".into(), true),
+                                ),
+                            ),
+                        ),
+                    )
+                    .await
+            }
+        });
+        wait_for_reference_proof_barrier(&barrier, &mut update).await.unwrap();
+        let intents = TierConfigMgr::load_coordinator_mutation_intents(store.clone()).await.unwrap();
+        assert_eq!(intents.len(), 1, "{scenario}");
+        let id = intents[0].mutation_id;
+        capabilities.store(after_proof, Ordering::SeqCst);
+        if force_release {
+            let locks = store.lock_manager.as_fast_lock_manager().unwrap();
+            assert_eq!(
+                locks.force_unlock(&rustfs_lock::ObjectKey::new(RUSTFS_META_BUCKET, "config/tier-mutation-owner")),
+                1
+            );
+        }
+        barrier.release.add_permits(1);
+        let result = tokio::time::timeout(Duration::from_secs(30), update).await.unwrap().unwrap();
+        assert_eq!(result.is_ok(), commits, "{scenario}: {result:?}");
+
+        let (current, etag) = load_tier_config_for_update(store.clone()).await.unwrap();
+        assert_eq!(current.tiers.contains_key("COLD-A"), !commits, "{scenario}");
+        assert_eq!(etag == original_etag, !commits, "{scenario}");
+        if force_release {
+            // The displaced task can decide its own control record. Only a
+            // current owner can clean up the durable admission fence.
+            TIER_MUTATION_TEST_PEERS
+                .scope(Vec::new(), TierConfigMgr::reload_handle_with(&manager, store.clone()))
+                .await
+                .unwrap();
+        } else {
+            let calls = lock_unpoisoned(&calls);
+            assert_eq!(calls.as_slice(), if commits { ["commit"] } else { ["abort"] }, "{scenario}");
+        }
+        let (proof, _) = ProofControl::read(store, id).await.unwrap().unwrap();
+        assert_eq!(
+            proof.state,
+            if commits { ProofState::Committed } else { ProofState::Aborted },
+            "{scenario}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn proof_control_watch_retries_transient_lock_reads() {
+    let store = Arc::new(CasConfigStore::default());
+    let id = uuid::Uuid::new_v4();
+    ProofControl::new(&prepared_remove_intent("COLD-A", id))
+        .save(store.clone(), None)
+        .await
+        .unwrap();
+    *store.read_timeout_after_if_match_race.lock().await = Some(format!("config/tier/controls/{id}.json"));
+    let (record, _) = read_proof_control_for_watch(store.clone(), id).await.unwrap().unwrap();
+    assert_eq!(record.state, ProofState::Scanning);
+    assert!(store.read_timeout_after_if_match_race.lock().await.is_none());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn failed_terminal_proof_status_write_keeps_successful_remove_and_replays_cleanup() {
+    let manager = TierConfigMgr::new();
+    let store = Arc::new(CasConfigStore::default());
+    let mut persisted = empty_mgr();
+    persisted.tiers.insert("COLD-A".into(), build_rustfs_tier("COLD-A"));
+    persisted.save_tiering_config_if_current(store.clone(), None).await.unwrap();
+    {
+        let mut guard = manager.write().await;
+        install_lease_backend(&mut guard, "COLD-A", LeaseTestBackend::ready("old"));
+    }
+    // Initial Scanning and the commit decision are durable. The first
+    // write of terminal status after publication then fails.
+    store.fail_put_with_prefix_after("config/tier/controls/", 2, false).await;
+    TIER_MUTATION_TEST_PEERS
+        .scope(
+            Vec::new(),
+            TierConfigMgr::update_candidate_with_config_lock(
+                &manager,
+                store.clone(),
+                TierCandidateMutation::Remove("COLD-A".into(), true),
+            ),
+        )
+        .await
+        .expect("published removal should return success");
+    assert!(!manager.read().await.tiers.contains_key("COLD-A"));
+    assert!(
+        !load_tier_config_for_update(store.clone())
+            .await
+            .unwrap()
+            .0
+            .tiers
+            .contains_key("COLD-A")
+    );
+    let intents = TierConfigMgr::load_coordinator_mutation_intents(store.clone()).await.unwrap();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].state, TierMutationIntentState::Committed);
+    let id = intents[0].mutation_id;
+    assert_eq!(
+        ProofControl::read(store.clone(), id).await.unwrap().unwrap().0.state,
+        ProofState::Committing
+    );
+
+    TIER_MUTATION_TEST_PEERS
+        .scope(Vec::new(), TierConfigMgr::reload_handle_with(&manager, store.clone()))
+        .await
+        .unwrap();
+    assert!(
+        TierConfigMgr::load_coordinator_mutation_intents(store.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(ProofControl::read(store, id).await.unwrap().unwrap().0.state, ProofState::Committed);
 }

@@ -3080,6 +3080,10 @@ pub struct WalkDirOptions {
     /// Older peers ignore this additive field, so consumers must also filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier_tree_leaf: Option<String>,
+
+    /// Include private directory-progress records for an internal recursive walk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_directory_progress: bool,
 }
 
 pub(crate) fn is_identifier_tree_component(value: &str) -> bool {
@@ -4474,6 +4478,7 @@ mod tests {
             timeout_ms: Some(10_000),
             stall_timeout_ms: Some(20_000),
             identifier_tree_leaf: None,
+            report_directory_progress: false,
         };
 
         assert_eq!(opts.bucket, "test-bucket");
@@ -4506,6 +4511,20 @@ mod tests {
         let decoded: WalkDirOptions = serde_json::from_value(encoded).expect("old peer options should deserialize");
 
         assert!(!decoded.skip_hidden_prefix_check);
+    }
+
+    #[test]
+    fn walk_dir_options_directory_progress_is_an_optional_peer_field() {
+        let mut options = WalkDirOptions::default();
+        let wire = serde_json::to_value(&options).expect("default walk options should serialize");
+        assert!(wire.get("report_directory_progress").is_none());
+        let decoded: WalkDirOptions = serde_json::from_value(wire).expect("legacy walk options should deserialize");
+        assert!(!decoded.report_directory_progress);
+
+        options.report_directory_progress = true;
+        let wire = serde_json::to_value(&options).expect("opt-in walk options should serialize");
+        let decoded: WalkDirOptions = serde_json::from_value(wire).expect("opt-in walk options should deserialize");
+        assert!(decoded.report_directory_progress);
     }
 
     #[test]

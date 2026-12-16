@@ -229,7 +229,8 @@ impl GuardRegistryState {
         let Some(entry) = self.entries.get_mut(lock_id) else {
             return false;
         };
-        if entry.is_expired(now_inst)
+        if entry.guard.is_released()
+            || entry.is_expired(now_inst)
             || entry
                 .owner_incarnation
                 .is_some_and(|incarnation| is_retired(entry.guard.owner().as_ref(), incarnation))
@@ -1971,12 +1972,13 @@ impl LockClient for LocalClient {
         let shard = self.get_shard(lock_id);
         let guards = shard.read().await;
         if let Some(entry) = guards.entries.get(lock_id) {
-            // We have an active guard for this lock
             let lock_type = match entry.guard.mode() {
                 crate::LockMode::Shared => LockType::Shared,
                 crate::LockMode::Exclusive => LockType::Exclusive,
             };
-            let status = if entry.is_expired(self.runtime.now_instant()) {
+            let status = if entry.guard.is_released() {
+                LockStatus::ForceReleased
+            } else if entry.is_expired(self.runtime.now_instant()) {
                 LockStatus::Expired
             } else {
                 LockStatus::Acquired
@@ -2850,6 +2852,34 @@ mod tests {
             .pop()
             .expect("unreaped lease should remain listed");
         assert_eq!(expired.remaining_ttl, Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_a_force_revoked_grant_and_preserves_its_successor() {
+        let backend = Arc::new(crate::FastObjectLockManager::new());
+        let client = LocalClient::with_manager(Arc::new(GlobalLockManager::Enabled(backend.clone())));
+        let resource = crate::ObjectKey::new("bucket", "refresh-after-force-unlock");
+        let old = request(resource.clone(), "owner", Duration::from_secs(60));
+        let successor = request(resource.clone(), "owner", Duration::from_secs(60));
+
+        assert!(client.acquire_lock(&old).await.expect("first grant").success);
+        assert_eq!(backend.force_unlock(&resource), 1);
+        assert!(client.acquire_lock(&successor).await.expect("successor grant").success);
+        assert_eq!(
+            client
+                .check_status(&old.lock_id)
+                .await
+                .expect("status lookup")
+                .expect("old lease")
+                .status,
+            LockStatus::ForceReleased
+        );
+
+        assert!(!client.refresh(&old.lock_id).await.expect("reject revoked lease"));
+        assert!(client.check_status(&old.lock_id).await.expect("status lookup").is_none());
+        assert!(client.refresh(&successor.lock_id).await.expect("renew current lease"));
+        assert!(backend.get_lock_info(&resource).is_some());
+        assert!(client.release(&successor.lock_id).await.expect("release successor"));
     }
 
     #[tokio::test(start_paused = true)]
