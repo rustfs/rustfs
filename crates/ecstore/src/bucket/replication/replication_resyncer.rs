@@ -1046,6 +1046,14 @@ fn user_defined_value<'a>(user_defined: &'a HashMap<String, String>, name: &str)
 #[error("{0}")]
 struct ExpiredRetentionRejection(String);
 
+/// The target accepted a part of an upload created with CRC32 but did not
+/// return its checksum, so CompleteMultipartUpload cannot list it.
+#[derive(Debug, thiserror::Error)]
+#[error("target returned no CRC32 for part {part_number} of an upload created with CRC32")]
+struct MissingPartChecksum {
+    part_number: i32,
+}
+
 fn upload_target_error(error: S3ClientError, retain_until: OffsetDateTime) -> std::io::Error {
     if expired_retention_rejection(
         retain_until,
@@ -7449,10 +7457,9 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
             let sdk_part_checksum = if sdk_part_checksums {
                 let checksum = object_part.checksum_crc32.clone().filter(|value| !value.is_empty());
                 Some(checksum.ok_or_else(|| {
-                    std::io::Error::other(format!(
-                        "target returned no CRC32 for part {} of an upload created with CRC32",
-                        part_plan.part_number
-                    ))
+                    std::io::Error::other(MissingPartChecksum {
+                        part_number: part_plan.part_number,
+                    })
                 })?)
             } else {
                 None
