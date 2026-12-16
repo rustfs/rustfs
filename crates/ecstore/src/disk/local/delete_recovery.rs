@@ -3386,7 +3386,7 @@ impl LocalDisk {
                     return Ok(inspected);
                 }
             }
-            DeleteRecoveryAction::FinishCommit => {
+            DeleteRecoveryAction::FinishCommit | DeleteRecoveryAction::FinishSupersededMarker { .. } => {
                 if !matches!(observed.state, DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::CommitFinished)
                     || !observed.commit_data_safe
                 {
@@ -3399,7 +3399,26 @@ impl LocalDisk {
                     self.reserve_version_delete_with_namespace_owner(volume, object, *dir, transaction, owner.clone())
                         .await?;
                 }
-                if observed.current_digest == journal.original_digest {
+                if let DeleteRecoveryAction::FinishSupersededMarker { purge } = &action {
+                    // Never replay TARGET over a later purge even when the
+                    // live metadata happens to equal the original again.
+                    let incarnation = journal
+                        .bucket_incarnation
+                        .filter(|id| !id.is_nil())
+                        .ok_or(DiskError::OutdatedXLMeta)?;
+                    let marker = crate::disk::certified_marker(journal, incarnation).ok_or(DiskError::OutdatedXLMeta)?;
+                    if purge.protocol_version != journal.protocol_version
+                        || purge.transaction.is_nil()
+                        || purge.transaction == transaction
+                        || purge.volume != volume
+                        || purge.object != object
+                        || purge.bucket_incarnation != Some(incarnation)
+                        || journal.predecessors.contains(&purge.transaction)
+                        || !crate::disk::purges_marker(purge, &marker)
+                    {
+                        return Err(DiskError::OutdatedXLMeta);
+                    }
+                } else if observed.current_digest == journal.original_digest {
                     if journal.target_digest.is_some() {
                         let target = self.read_all(volume, &format!("{object}/{transaction}/{TARGET}")).await?;
                         self.write_all_meta_with_namespace_owner(

@@ -3582,6 +3582,60 @@ pub struct DeleteRecoveryInspection {
     pub fingerprint: DeleteRecoveryDigest,
 }
 
+pub(crate) fn certified_marker(authority: &DeleteRecoveryJournal, incarnation: Uuid) -> Option<DeleteRecoveryVersionIdentity> {
+    let [request] = authority.requests.as_slice() else {
+        return None;
+    };
+    let marker_id = request.version_id.unwrap_or_default();
+    if authority.bucket_incarnation != Some(incarnation)
+        || !request.deleted
+        || !request.mark_deleted
+        || request.tier_free_version()
+        || request.mod_time.is_none()
+        || !authority.data_dirs.is_empty()
+        || !authority.deleted_versions.is_empty()
+        || authority
+            .original_versions
+            .iter()
+            .any(|version| !marker_id.is_nil() && version.version_id == Some(marker_id))
+    {
+        return None;
+    }
+    let mut marker_meta = rustfs_filemeta::FileMeta::new();
+    if !matches!(marker_meta.delete_version(request), Ok(None)) {
+        return None;
+    }
+    let [marker] = marker_meta.versions.as_slice() else {
+        return None;
+    };
+    let Ok(expected) = marker
+        .into_fileinfo(&authority.volume, &authority.object, true)
+        .map_err(DiskError::from)
+        .and_then(crate::disk::DeleteRecoveryVersionIdentity::from_file_info)
+    else {
+        return None;
+    };
+    Some(expected)
+}
+
+// A certified purge of this exact marker supersedes creation. Leave the
+// purge's own adoption, batch validation and finishing to normal settlement.
+pub(crate) fn purges_marker(journal: &DeleteRecoveryJournal, marker: &DeleteRecoveryVersionIdentity) -> bool {
+    let id = marker.version_id.unwrap_or_default();
+    journal.deleted_versions.contains(&id)
+        && journal
+            .requests
+            .iter()
+            .any(|r| !r.deleted && !r.mark_deleted && !r.tier_free_version() && r.version_id.unwrap_or_default() == id)
+        && journal.original_versions.contains(marker)
+        && journal
+            .original_versions
+            .iter()
+            .filter(|v| v.version_id.unwrap_or_default() == id)
+            .count()
+            == 1
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DeleteRecoveryAction {
     PublishCommit,
@@ -3595,6 +3649,10 @@ pub enum DeleteRecoveryAction {
     AdoptHistoricalMarker {
         authority: Box<DeleteRecoveryJournal>,
         marker: DeleteRecoveryVersionIdentity,
+    },
+    /// Record completion without writing TARGET after a certified purge.
+    FinishSupersededMarker {
+        purge: Box<DeleteRecoveryJournal>,
     },
 }
 
@@ -3766,7 +3824,10 @@ impl DeleteRecoveryRpcOperation {
     pub fn max_wire_payload_bytes(&self) -> usize {
         match self {
             Self::SettleBounded(BoundedDeleteRecoverySettlement {
-                action: DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. },
+                action:
+                    DeleteRecoveryAction::AdoptCommit { .. }
+                    | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+                    | DeleteRecoveryAction::FinishSupersededMarker { .. },
                 ..
             })
             | Self::ApplyVersion { .. }
@@ -3775,7 +3836,10 @@ impl DeleteRecoveryRpcOperation {
             | Self::TryPublishPreparedBatch { .. }
             | Self::TryFinishAndFinalizePreparedBatch { .. }
             | Self::Settle {
-                action: DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. },
+                action:
+                    DeleteRecoveryAction::AdoptCommit { .. }
+                    | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+                    | DeleteRecoveryAction::FinishSupersededMarker { .. },
                 ..
             } => rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES,
             _ => rustfs_protos::DELETE_RECOVERY_MAX_CONTROL_PAYLOAD_BYTES,
