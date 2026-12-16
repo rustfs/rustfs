@@ -60,33 +60,32 @@ impl QuotaChecker {
             .await
     }
 
-    /// Resolve a legacy quota before acquiring any object or bucket metadata read lock.
-    /// Existing durable quotas bypass the activation check.
-    async fn prepare_quota_for_write(&self, bucket: &str) -> Result<bool, QuotaError> {
-        let (meta, _) = self
-            .metadata_sys
-            .read()
-            .await
-            .get_config(bucket)
-            .await
-            .map_err(QuotaError::StorageError)?;
-        if meta.quota_config_json.is_empty() {
-            return Ok(false);
-        }
-        let quota = BucketQuota::unmarshal(&meta.quota_config_json).map_err(|error| QuotaError::InvalidConfig {
-            reason: format!("Failed to parse quota config: {error}"),
-        })?;
-        if !quota.needs_reservation_protocol_migration() {
-            return Ok(quota.uses_durable_reservations());
-        }
+    /// Resolve a legacy quota before acquiring any object or metadata read lock.
+    /// No replacement decision is required when activation is unavailable.
+    async fn prepare_quota_for_write(&self, bucket: &str) -> Result<Option<BucketQuota>, QuotaError> {
         if crate::services::notification_sys::acquire_or_probe_sharded_quota_fleet_proof()
             .await
-            .is_some()
+            .is_none()
         {
-            self.migrate_reservation_protocol(bucket).await?;
-            return Ok(true);
+            return Ok(None);
         }
-        Ok(false)
+        let outcome = self.migrate_reservation_protocol(bucket).await;
+        record_reservation_protocol_migration(bucket, "write_ingress", &outcome);
+        match outcome {
+            Ok(QuotaProtocolMigration::Migrated { .. } | QuotaProtocolMigration::AlreadyDurable { .. }) => {}
+            Ok(QuotaProtocolMigration::Skipped { .. } | QuotaProtocolMigration::NoQuota)
+            | Err(QuotaError::StorageError(StorageError::BucketNotFound(_))) => {
+                // Another writer won. Publish its current metadata for this
+                // request and for the CopyObject check under the later locks.
+                let sys = self.metadata_sys.read().await.clone();
+                sys.reload_after_quota_migration(bucket).await?;
+            }
+            Err(err @ QuotaError::InvalidConfig { .. }) => return Err(err),
+            // Activation is opportunistic. Storage still validates the
+            // current quota under its commit guard.
+            Err(_) => return Ok(None),
+        }
+        self.read_quota_config(bucket).await.map(Some)
     }
 
     /// Preserve an already established quota refusal during protocol activation.
@@ -98,13 +97,16 @@ impl QuotaChecker {
         operation_size: u64,
     ) -> Result<QuotaCheckResult, QuotaError> {
         let quota = self.read_quota_config(bucket).await?;
+        let legacy = quota.needs_reservation_protocol_migration();
         let observed = self
             .check_quota_with_config(bucket, &operation, operation_size, false, quota)
             .await;
+        if !legacy {
+            return observed;
+        }
         let should_activate = match &observed {
             Ok(result) => {
-                !result.uses_durable_reservations
-                    && result.allowed
+                result.allowed
                     && result
                         .current_usage
                         .zip(result.quota_limit)
@@ -113,8 +115,16 @@ impl QuotaChecker {
             Err(QuotaError::UsageUnavailable { .. }) => true,
             Err(_) => false,
         };
-        if should_activate && self.prepare_quota_for_write(bucket).await? {
-            return self.check_quota(bucket, operation, operation_size).await;
+        if should_activate {
+            if let Some(current) = self.prepare_quota_for_write(bucket).boxed().await? {
+                return self
+                    .check_quota_with_config(bucket, &operation, operation_size, false, current)
+                    .await;
+            }
+        } else {
+            // Preserve this refusal while allowing the next request to use
+            // the ledger if the snapshot was stale.
+            self.schedule_reservation_protocol_migration(bucket).await;
         }
         observed
     }
@@ -129,7 +139,7 @@ impl QuotaChecker {
             .is_ok_and(|quota| quota.needs_reservation_protocol_migration())
             && matches!(self.get_real_time_usage(bucket).await, Err(QuotaError::UsageUnavailable { .. }))
         {
-            self.prepare_quota_for_write(bucket).await?;
+            self.prepare_quota_for_write(bucket).boxed().await?;
         }
         Ok(())
     }
@@ -306,6 +316,42 @@ impl QuotaChecker {
 
             rustfs_scanner_metrics::metrics::Metrics::inc_time(Metric::QuotaSync, start_time.elapsed());
             Ok(updated_at)
+        }
+        .boxed()
+        .await
+    }
+
+    /// Set a durable hard limit for the expected bucket incarnation. An
+    /// omitted protocol preserves the current protocol or uses the default.
+    /// The selection and save share the metadata transaction guard.
+    ///
+    /// # Errors
+    /// Returns an error if the bucket changed, the fleet proof is invalid,
+    /// the protocol transition is unsupported, or the metadata save fails.
+    pub async fn set_quota_limit_if_incarnation(
+        &self,
+        bucket: &str,
+        limit: u64,
+        requested_protocol: Option<u32>,
+        default_protocol: u32,
+        expected_incarnation_id: uuid::Uuid,
+        proof: &crate::services::notification_sys::CrossPoolFenceFleetProofToken,
+    ) -> Result<(OffsetDateTime, BucketQuota), QuotaError> {
+        async move {
+            let start_time = Instant::now();
+            let updated = crate::bucket::metadata_sys::set_quota_limit_with_sys_if_incarnation(
+                Arc::clone(&self.metadata_sys),
+                bucket,
+                limit,
+                requested_protocol,
+                default_protocol,
+                expected_incarnation_id,
+                proof,
+            )
+            .await?;
+
+            rustfs_scanner_metrics::metrics::Metrics::inc_time(Metric::QuotaSync, start_time.elapsed());
+            Ok(updated)
         }
         .boxed()
         .await
@@ -632,7 +678,8 @@ fn lazy_migration_attempt_pending(bucket: &str) -> bool {
 }
 
 /// One log line and one counter per migration attempt; `trigger` names the
-/// caller (`lazy` from the quota read path, `admin` from the admin command).
+/// caller (`lazy` from quota reads or refusals, `write_ingress` from write
+/// admission, `admin` from the admin command).
 pub fn record_reservation_protocol_migration(
     bucket: &str,
     trigger: &'static str,
@@ -734,30 +781,7 @@ mod tests {
         let checker = QuotaChecker::new(sys);
         let bucket = format!("quota-legacy-{}", Uuid::new_v4().simple());
 
-        let mut legacy = rustfs_data_usage::DataUsageInfo {
-            last_update: Some(std::time::SystemTime::now()),
-            buckets_count: 1,
-            ..Default::default()
-        };
-        legacy.buckets_usage.insert(
-            bucket.clone(),
-            rustfs_data_usage::BucketUsageInfo {
-                size: 1_234,
-                ..Default::default()
-            },
-        );
-        legacy.bucket_sizes.insert(bucket.clone(), 1_234);
-        // usage_snapshot_complete stays false: pre-v2 snapshots do not carry
-        // the field at all, so they always deserialize as incomplete.
-        let legacy_path = format!("{}/{}", crate::disk::BUCKET_META_PREFIX, rustfs_data_usage::LEGACY_DATA_USAGE_OBJECT_NAME);
-        crate::config::com::save_config(
-            ecstore.clone(),
-            &legacy_path,
-            serde_json::to_vec(&legacy).expect("legacy snapshot should encode"),
-        )
-        .await
-        .expect("legacy snapshot fixture should be stored");
-        crate::data_usage::invalidate_data_usage_snapshot_cache().await;
+        save_legacy_usage(&ecstore, &bucket, 1_234).await;
 
         let usage = checker
             .get_real_time_usage(&bucket)
@@ -787,6 +811,33 @@ mod tests {
         crate::data_usage::prepare_bucket_usage_for_namespace_change(&bucket, None)
             .await
             .expect("test usage cache cleanup should succeed");
+        crate::data_usage::invalidate_data_usage_snapshot_cache().await;
+    }
+
+    async fn save_legacy_usage(store: &Arc<crate::store::ECStore>, bucket: &str, size: u64) {
+        let mut legacy = rustfs_data_usage::DataUsageInfo {
+            last_update: Some(std::time::SystemTime::now()),
+            buckets_count: 1,
+            ..Default::default()
+        };
+        legacy.buckets_usage.insert(
+            bucket.to_owned(),
+            rustfs_data_usage::BucketUsageInfo {
+                size,
+                ..Default::default()
+            },
+        );
+        legacy.bucket_sizes.insert(bucket.to_owned(), size);
+        // usage_snapshot_complete stays false: pre-v2 snapshots do not carry
+        // the field at all, so they always deserialize as incomplete.
+        let legacy_path = format!("{}/{}", crate::disk::BUCKET_META_PREFIX, rustfs_data_usage::LEGACY_DATA_USAGE_OBJECT_NAME);
+        crate::config::com::save_config(
+            Arc::clone(store),
+            &legacy_path,
+            serde_json::to_vec(&legacy).expect("legacy snapshot should encode"),
+        )
+        .await
+        .expect("legacy snapshot fixture should be stored");
         crate::data_usage::invalidate_data_usage_snapshot_cache().await;
     }
 
@@ -1077,6 +1128,172 @@ mod tests {
             on_disk.needs_reservation_protocol_migration(),
             "the newer save is left for the next attempt"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_ingress_and_copy_reload_after_a_peer_replaces_the_quota() {
+        let (_dirs, store, sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let checker = QuotaChecker::new(Arc::clone(&sys));
+        let bucket = format!("quota-ingress-peer-{}", Uuid::new_v4().simple());
+        create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+        let (stale, _) = sys.read().await.get_config(&bucket).await.expect("cached legacy metadata");
+
+        for quota in [BucketQuota::new_sharded(8192), BucketQuota::new(None)] {
+            store
+                .update_bucket_metadata_config(&bucket, QUOTA_CONFIG_FILE, quota.marshal_msg().expect("encode quota"))
+                .await
+                .expect("persist peer quota edit");
+            sys.read().await.set(bucket.clone(), Arc::clone(&stale)).await;
+            let result = checker
+                .check_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 512)
+                .await
+                .expect("admit from the latest quota even without scanner usage");
+            assert!(result.allowed);
+            assert_eq!(result.quota_limit, quota.quota);
+            assert_eq!(result.uses_durable_reservations, quota.uses_durable_reservations());
+
+            sys.read().await.set(bucket.clone(), Arc::clone(&stale)).await;
+            checker
+                .recover_quota_before_copy(&bucket)
+                .await
+                .expect("refresh the destination cache before CopyObject takes its read locks");
+            let result = checker
+                .check_quota(&bucket, QuotaOperation::CopyObject, 512)
+                .await
+                .expect("copy must see the refreshed quota");
+            assert!(result.allowed);
+            assert_eq!(result.quota_limit, quota.quota);
+        }
+
+        store
+            .update_bucket_metadata_config(&bucket, QUOTA_CONFIG_FILE, legacy_quota_json(8192))
+            .await
+            .expect("persist a peer edit that keeps the legacy protocol");
+        save_legacy_usage(&store, &bucket, 1024).await;
+        sys.read().await.set(bucket.clone(), stale).await;
+        let result = checker
+            .check_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 512)
+            .await
+            .expect("snapshot admission must use the current limit");
+        assert!(result.allowed);
+        assert!(!result.uses_durable_reservations);
+        assert_eq!(result.quota_limit, Some(8192));
+        crate::data_usage::invalidate_data_usage_snapshot_cache().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_ingress_keeps_legacy_admission_when_activation_io_fails() {
+        let (_dirs, store, sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let checker = QuotaChecker::new(sys);
+        let bucket = format!("quota-ingress-io-{}", Uuid::new_v4().simple());
+        create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+        save_legacy_usage(&store, &bucket, 1024).await;
+        crate::bucket::metadata_sys::inject_object_lock_disk_read_error_in(&store.ctx, &bucket)
+            .await
+            .expect("inject a transient migration read error");
+
+        let result = checker
+            .check_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 512)
+            .await
+            .expect("preserve the prior admission");
+        assert!(result.allowed);
+        assert_eq!(result.current_usage, Some(1024));
+        assert_eq!(result.quota_limit, Some(4096));
+        assert!(!result.uses_durable_reservations);
+        assert!(persisted_quota(&store, &bucket).await.needs_reservation_protocol_migration());
+
+        let unknown = format!("quota-ingress-unknown-{}", Uuid::new_v4().simple());
+        create_bucket_with_quota_json(&store, &unknown, legacy_quota_json(4096)).await;
+        crate::bucket::metadata_sys::inject_object_lock_disk_read_error_in(&store.ctx, &unknown)
+            .await
+            .expect("inject the same fault without a usage baseline");
+        assert!(matches!(
+            checker
+                .check_quota_at_write_ingress(&unknown, QuotaOperation::PutObject, 512)
+                .await,
+            Err(QuotaError::UsageUnavailable { .. })
+        ));
+        crate::data_usage::invalidate_data_usage_snapshot_cache().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_ingress_denial_schedules_lazy_migration_for_the_next_write() {
+        let (_dirs, store, sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let checker = QuotaChecker::new(sys);
+        let bucket = format!("quota-ingress-denial-{}", Uuid::new_v4().simple());
+        create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+        save_legacy_usage(&store, &bucket, 8192).await;
+
+        let denied = checker
+            .check_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 512)
+            .await
+            .expect("a readable over-limit snapshot yields a denial");
+        assert!(!denied.allowed);
+        assert!(!denied.uses_durable_reservations);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while lazy_migration_attempt_pending(&bucket) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the lazy migration should finish");
+        assert!(persisted_quota(&store, &bucket).await.uses_sharded_reservations());
+        let next = checker
+            .check_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 512)
+            .await
+            .expect("the ledger should evaluate the next write");
+        assert!(next.allowed);
+        assert!(next.uses_durable_reservations);
+        crate::data_usage::invalidate_data_usage_snapshot_cache().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_limit_update_preserves_v2_committed_after_a_stale_legacy_read() {
+        use super::super::QUOTA_RESERVATION_PROTOCOL_V1;
+
+        let (_dirs, store, sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let checker = QuotaChecker::new(Arc::clone(&sys));
+        let bucket = format!("quota-admin-edit-{}", Uuid::new_v4().simple());
+        create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+        let (legacy, _) = sys.read().await.get_config(&bucket).await.expect("legacy metadata");
+        let incarnation = legacy.bucket_incarnation_id;
+        let proof = crate::services::notification_sys::acquire_cross_pool_fence_fleet_proof().expect("fleet proof is installed");
+        checker
+            .migrate_reservation_protocol(&bucket)
+            .await
+            .expect("migrate the persisted quota");
+        assert!(persisted_quota(&store, &bucket).await.uses_sharded_reservations());
+        sys.read().await.set(bucket.clone(), legacy).await;
+
+        let (_, quota) = checker
+            .set_quota_limit_if_incarnation(&bucket, 8192, None, QUOTA_RESERVATION_PROTOCOL_V1, incarnation, &proof)
+            .await
+            .expect("an implicit protocol keeps the newer on-disk protocol");
+        assert_eq!(quota.quota, Some(8192));
+        assert!(quota.uses_sharded_reservations());
+        assert_eq!(persisted_quota(&store, &bucket).await.quota, Some(8192));
+        assert!(!lazy_migration_attempt_pending(&bucket), "an admin edit never queues a migration");
+
+        let downgrade = checker
+            .set_quota_limit_if_incarnation(
+                &bucket,
+                4096,
+                Some(QUOTA_RESERVATION_PROTOCOL_V1),
+                QUOTA_RESERVATION_PROTOCOL_V1,
+                incarnation,
+                &proof,
+            )
+            .await;
+        assert!(matches!(downgrade, Err(QuotaError::StorageError(StorageError::PreconditionFailed))));
+        assert!(persisted_quota(&store, &bucket).await.uses_sharded_reservations());
     }
 
     /// The first quota read through the instance's registered metadata

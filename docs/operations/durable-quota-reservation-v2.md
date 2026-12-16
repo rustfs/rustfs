@@ -59,9 +59,7 @@ After activation, keep the on-disk protocol and use a binary that supports
 it when replacing a node. The allocator and shard ledgers are tied to the
 bucket incarnation and the quota configuration revision.
 
-The default `BucketQuota::new` remains protocol v1. This keeps existing
-deployments compatible until an operator has completed the rollout and chosen
-the sharded protocol explicitly.
+The default `BucketQuota::new` remains protocol v1. When an administrator edits a limit without specifying a protocol, the update preserves the protocol recorded in the bucket's metadata, including v2 after automatic migration.
 
 ## Availability and fence protocol upgrades
 
@@ -120,18 +118,10 @@ retryable `503` when neither exists. Decision D3
 moves such buckets onto the sharded durable protocol by re-saving the same
 limit and type with `reservation_protocol: 2`; `created_at` is preserved.
 
-Two triggers exist and both go through the same guarded save:
+Each migration trigger uses the same guarded save:
 
-- Lazily, on the first quota read of such a bucket through the instance's
-  registered bucket metadata system (every PUT, COPY, multipart completion
-  and admin quota read). The read answers with the configuration it found and
-  schedules the re-save in the background; it is never blocked or failed by
-  the attempt. An attempt that does not settle the bucket is retried no
-  sooner than five minutes later.
-- At object write ingress after the fleet capability is confirmed. The
-  ingress resolves the current protocol before taking locks that protect
-  object or metadata reads. The storage commit still reads the persisted
-  bucket configuration under its metadata guard.
+- Lazily, when a quota query through the instance's registered bucket metadata system finds a legacy quota. The query returns the configuration it found and schedules the re-save in the background. If a background attempt leaves the legacy quota in place, another background attempt can run after five minutes.
+- At object write ingress after the fleet capability is confirmed. An admitted legacy write keeps its admission if activation encounters a transient error. A denied write keeps its refusal and can queue a background migration for the next request. If migration discovers a concurrent quota change, the ingress reloads the persisted metadata before using the current quota. The storage commit checks the persisted configuration under its metadata guard.
 - In bulk, with `POST /rustfs/admin/v3/quota-migration`
   (`admin:SetBucketQuota`). The sweep visits every bucket and answers with a
   per-bucket report:
@@ -162,10 +152,7 @@ left for the next attempt. A protocol this node does not understand is never
 rewritten. Durable quotas (protocol v1 or v2) are not touched; the admin
 default for a new quota remains protocol v1.
 
-Each attempt logs one `quota_reservation_protocol_migration` event
-(`trigger` is `lazy` or `admin`, `result` is `migrated`, `noop`, `skipped` or
-`failed`) and increments
-`rustfs_quota_reservation_protocol_migrations_total` with the same labels.
+Each attempt logs one `quota_reservation_protocol_migration` event and increments `rustfs_quota_reservation_protocol_migrations_total` with the same labels. The `trigger` is `lazy`, `write_ingress`, or `admin`. The `result` is `migrated`, `noop`, `skipped`, or `failed`.
 
 ## Quota changes and peer reload reports
 
