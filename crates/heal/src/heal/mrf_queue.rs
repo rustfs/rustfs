@@ -1574,6 +1574,14 @@ impl MrfCheckpointBytes {
     };
 }
 
+// Only a history-only checkpoint can be retried without retaining live queue
+// contents. Its generation stays reserved until publication is confirmed.
+struct PendingTerminalCheckpoint {
+    lifecycle: bytes::Bytes,
+    history: bytes::Bytes,
+    records: HistoryRecords,
+}
+
 struct MrfRuntime {
     queue: MrfQueue,
     partial_writes: PartialWrites,
@@ -2222,6 +2230,26 @@ impl MrfRuntime {
         if !self.finish_management_replay().await {
             return false;
         }
+        if let Some(pending) = self.partial_writes.pending_terminal.take() {
+            let empty = bytes::Bytes::new();
+            if self
+                .publish_checkpoint(&empty, Some(&pending.lifecycle), Some(&pending.history))
+                .await
+                .is_err()
+            {
+                self.partial_writes.pending_terminal = Some(pending);
+                return false;
+            }
+            self.partial_writes.management_history.committed(pending.records);
+            // A new admission may have triggered this flush. It needs its own
+            // checkpoint before it can be marked persisted or acknowledged.
+            if self.queue.depth() == 0
+                && self.partial_writes.depth() == 0
+                && !self.partial_writes.management_history.has_staged_records()
+            {
+                return self.finish_flush(&empty, &empty, true, true).await;
+            }
+        }
         if self.partial_writes.pending_lifecycle_transition.is_some() {
             let persisted = self.flush_pending_lifecycle(None).await;
             let result = if persisted { "persisted" } else { "failed" };
@@ -2297,64 +2325,32 @@ impl MrfRuntime {
         let (committed_persisted, committed_on_disk) = if authoritative.is_empty() && history.is_none() {
             (true, false)
         } else {
-            match snapshot::publish_committed_snapshot_with_companion_guarded(
-                &journal_disks().await,
-                self.checkpoint_owner,
-                self.next_checkpoint_sequence,
-                snapshot::SnapshotPayload::Shared(&authoritative),
-                self.config.journal_max_bytes,
-                lifecycle_checkpoint
-                    .as_ref()
-                    .map(|bytes| (&MRF_LIFECYCLE_PATHS, snapshot::SnapshotPayload::Shared(bytes), lifecycle_byte_limit))
-                    .into_iter()
-                    .chain(
-                        history_bytes
-                            .as_ref()
-                            .map(|bytes| (&HISTORY_PATHS, snapshot::SnapshotPayload::Shared(bytes), HISTORY_MAX_BYTES)),
-                    ),
-                |_| std::future::ready(true),
-            )
-            .await
+            match self
+                .publish_checkpoint(&authoritative, lifecycle_checkpoint.as_ref(), history_bytes.as_ref())
+                .await
             {
-                Ok(publication) => {
-                    self.runtime_checkpoint = Some((publication.owner, publication.sequence));
-                    self.next_checkpoint_sequence = publication.sequence.saturating_add(1);
-                    (true, true)
-                }
+                Ok(()) => (true, true),
                 Err(snapshot::SnapshotError::ManifestOutcomeUnknown) if guarded => {
-                    // A timed out disk worker may have finished its manifest CAS. Only
-                    // the exact checkpoint can establish the result without another write.
-                    let committed = match (&lifecycle_checkpoint, &history_bytes) {
-                        (Some(lifecycle), Some(history)) => {
-                            self.pending_lifecycle_commit_matches(&authoritative, lifecycle)
-                                .await
-                                .unwrap_or(false)
-                                && snapshot::read_matching_companion(
-                                    &journal_disks().await,
-                                    self.checkpoint_owner,
-                                    self.next_checkpoint_sequence,
-                                    &HISTORY_PATHS,
-                                    self.config.journal_max_bytes,
-                                    HISTORY_MAX_BYTES,
-                                    |bytes| {
-                                        HistoryRecords::decode(bytes, self.checkpoint_owner, self.next_checkpoint_sequence)
-                                            .map(|records| records.is_some())
-                                    },
-                                )
-                                .await
-                                .is_ok_and(|persisted| persisted.as_deref() == Some(history.as_ref()))
-                        }
-                        _ => false,
-                    };
-                    if !committed {
-                        self.replay_readable = false;
-                        return false;
-                    }
-                    self.runtime_checkpoint = Some((self.checkpoint_owner, self.next_checkpoint_sequence));
-                    self.next_checkpoint_sequence = self.next_checkpoint_sequence.saturating_add(1);
-                    (true, true)
+                    self.replay_readable = false;
+                    return false;
                 }
-                Err(_) if guarded => return false,
+                Err(snapshot::SnapshotError::ManifestOutcomeUnknown) if authoritative.is_empty() => {
+                    let (Some(lifecycle), Some(history), Some(records)) = (lifecycle_checkpoint, history_bytes, history) else {
+                        return false;
+                    };
+                    self.partial_writes.pending_terminal = Some(PendingTerminalCheckpoint {
+                        lifecycle,
+                        history,
+                        records,
+                    });
+                    self.dirty = true;
+                    return false;
+                }
+                Err(_) if guarded => {
+                    self.partial_writes.management_history.discard_failed_action();
+                    self.dirty = true;
+                    return false;
+                }
                 Err(err) => {
                     tracing::warn!(
                         target: "rustfs::heal::mrf",
@@ -2384,6 +2380,63 @@ impl MrfRuntime {
         )
         .record(flush_started.elapsed().as_secs_f64());
         persisted || (guarded && committed_on_disk)
+    }
+
+    async fn publish_checkpoint(
+        &mut self,
+        authoritative: &bytes::Bytes,
+        lifecycle: Option<&bytes::Bytes>,
+        history: Option<&bytes::Bytes>,
+    ) -> Result<(), snapshot::SnapshotError> {
+        let disks = journal_disks().await;
+        let owner = self.checkpoint_owner;
+        let sequence = self.next_checkpoint_sequence;
+        let limit = self.config.journal_max_bytes;
+        let result = snapshot::publish_committed_snapshot_with_companion_guarded(
+            &disks,
+            owner,
+            sequence,
+            snapshot::SnapshotPayload::Shared(authoritative),
+            limit,
+            lifecycle
+                .map(|bytes| (&MRF_LIFECYCLE_PATHS, snapshot::SnapshotPayload::Shared(bytes), limit.saturating_mul(4)))
+                .into_iter()
+                .chain(history.map(|bytes| (&HISTORY_PATHS, snapshot::SnapshotPayload::Shared(bytes), HISTORY_MAX_BYTES))),
+            |_| std::future::ready(true),
+        )
+        .await;
+        if let Err(error) = result {
+            // The disk worker may have committed after its waiter timed out.
+            // A later retry then sees a sequence conflict. Only exact readback
+            // of the payload and both companions can acknowledge either case.
+            if !matches!(error, snapshot::SnapshotError::ManifestOutcomeUnknown | snapshot::SnapshotError::Conflict) {
+                return Err(error);
+            }
+            let (Some(lifecycle), Some(history)) = (lifecycle, history) else {
+                return Err(error);
+            };
+            let confirmed = self
+                .pending_lifecycle_commit_matches(authoritative, lifecycle)
+                .await
+                .unwrap_or(false)
+                && snapshot::read_matching_companion(
+                    &disks,
+                    owner,
+                    sequence,
+                    &HISTORY_PATHS,
+                    limit,
+                    HISTORY_MAX_BYTES,
+                    |bytes| HistoryRecords::decode(bytes, owner, sequence).map(|records| records.is_some()),
+                )
+                .await
+                .is_ok_and(|persisted| persisted.as_deref() == Some(history.as_ref()));
+            if !confirmed {
+                return Err(error);
+            }
+        }
+        self.runtime_checkpoint = Some((owner, sequence));
+        self.next_checkpoint_sequence = sequence.saturating_add(1);
+        Ok(())
     }
 
     async fn pending_lifecycle_commit_matches(
@@ -2634,6 +2687,7 @@ impl MrfRuntime {
             .dispatch_collecting_lifecycle_change(manager, &self.config)
             .await;
         if self.config.lifecycle_v2_writer_enabled
+            && self.partial_writes.pending_terminal.is_none()
             && self.partial_writes.management_history.pending_replay.is_none()
             && let Some(mut candidate) = self.partial_writes.take_unresolved_generation_candidate()
         {
@@ -2747,6 +2801,7 @@ impl MrfRuntime {
     async fn delete_idle_recovery_anchors_at(&mut self, now_ms: u64) -> bool {
         if !self.replay_readable
             || self.partial_writes.management_history.pending_replay.is_some()
+            || self.partial_writes.pending_terminal.is_some()
             || self.partial_writes.management_history.needs_checkpoint(now_ms)
         {
             return false;

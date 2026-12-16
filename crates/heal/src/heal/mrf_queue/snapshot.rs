@@ -276,8 +276,36 @@ fn select_snapshot(selected: &mut Option<CommittedSnapshot>, candidate: Committe
     Ok(())
 }
 
+// Scope faults to the publishing test task. Payload and companion writes
+// always complete through the real disk API before the manifest is affected.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) enum ManifestFault {
+    #[cfg(unix)]
+    LockContention,
+    Defer(tokio::sync::mpsc::UnboundedSender<DeferredManifest>),
+    LoseAck,
+}
+
+#[cfg(test)]
+pub(super) struct DeferredManifest {
+    disk: EcstoreDiskStore,
+    path: String,
+    expected: Option<EcstoreDiskBytes>,
+    replacement: EcstoreDiskBytes,
+}
+
+#[cfg(test)]
+impl DeferredManifest {
+    pub(super) async fn commit(self) {
+        let result = cas_replace_expected(&self.disk, &self.path, self.expected, self.replacement).await;
+        assert!(matches!(result, Ok(EcstoreConditionalFileUpdate::Updated)));
+    }
+}
+
 #[cfg(test)]
 tokio::task_local! {
+    pub(super) static TEST_MANIFEST_FAULT: ManifestFault;
     static TEST_RECOVERY_DISK_DELAY: (std::path::PathBuf, std::time::Duration);
     static TEST_RECOVERY_PAYLOAD_DELAY: (std::path::PathBuf, std::time::Duration);
 }
@@ -485,9 +513,44 @@ async fn cas_replace_expected(
     expected: Option<EcstoreDiskBytes>,
     replacement: EcstoreDiskBytes,
 ) -> Result<EcstoreConditionalFileUpdate, SnapshotError> {
-    EcstoreDiskAPI::compare_and_update_file(disk.as_ref(), RUSTFS_META_BUCKET, path, expected, Some(replacement))
+    #[cfg(test)]
+    let fault = TEST_MANIFEST_FAULT
+        .try_with(Clone::clone)
+        .ok()
+        .filter(|_| MANIFEST_PATHS.contains(&path));
+    #[cfg(all(test, unix))]
+    let _lock = matches!(fault, Some(ManifestFault::LockContention)).then(|| {
+        let file = std::fs::File::open(
+            EcstoreDiskAPI::path(disk.as_ref())
+                .join(RUSTFS_META_BUCKET)
+                .join(".rustfs-cas.lock"),
+        )
+        .expect("open CAS lock");
+        file.try_lock().expect("hold CAS lock after staging");
+        file
+    });
+    #[cfg(test)]
+    if let Some(ManifestFault::Defer(sender)) = &fault {
+        assert!(
+            sender
+                .send(DeferredManifest {
+                    disk: disk.clone(),
+                    path: path.to_owned(),
+                    expected,
+                    replacement,
+                })
+                .is_ok()
+        );
+        return Err(SnapshotError::Disk(EcstoreDiskError::Timeout));
+    }
+    let result = EcstoreDiskAPI::compare_and_update_file(disk.as_ref(), RUSTFS_META_BUCKET, path, expected, Some(replacement))
         .await
-        .map_err(SnapshotError::Disk)
+        .map_err(SnapshotError::Disk);
+    #[cfg(test)]
+    if matches!(fault, Some(ManifestFault::LoseAck)) && matches!(result, Ok(EcstoreConditionalFileUpdate::Updated)) {
+        return Err(SnapshotError::Disk(EcstoreDiskError::Timeout));
+    }
+    result
 }
 
 async fn cas_delete_expected(

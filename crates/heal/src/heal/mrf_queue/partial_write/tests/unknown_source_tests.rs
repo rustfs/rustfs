@@ -13,7 +13,11 @@
 // limitations under the License.
 
 use super::*;
-use crate::heal::mrf_queue::{MrfLifecycleControlError, MrfQueue, MrfRuntime};
+use crate::heal::mrf_queue::{
+    MrfLifecycleControlError, MrfQueue, MrfRuntime,
+    management::ManagementHistory,
+    snapshot::{ManifestFault, TEST_MANIFEST_FAULT},
+};
 use crate::heal::storage::{HealListItem, HealObjectInfo};
 use crate::heal::storage_api::storage::{BucketInfo, DiskSetSelector};
 use crate::heal::{DiskStore, EcstoreError};
@@ -577,6 +581,246 @@ where
             .expect("writer fixture thread")
             .join()
             .expect("writer fixture must finish");
+    });
+}
+
+fn admit_anchored(runtime: &mut MrfRuntime, object: &str) -> (Uuid, MrfDurableRepairAnchor) {
+    let incarnation = Uuid::new_v4();
+    let item = intent(object);
+    let key = PartialWriteKey::new(&item, Some(incarnation));
+    let anchor = MrfDurableRepairAnchor::from_intent(&item, incarnation).expect("exact repair anchor");
+    runtime
+        .admit_partial_write(item, Some(incarnation))
+        .expect("admit durable work");
+    let entry = runtime.partial_writes.entries.get_mut(&key).expect("retained responsibility");
+    entry.anchor = Some(anchor.clone());
+    (entry.responsibility_id, anchor)
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn failed_risk_acceptance_does_not_replay_a_receipt_after_slot_reuse() {
+    with_writer_fixture(|| async {
+        use crate::heal::mrf_queue::{
+            HISTORY_PATHS, HistoryRecords, MrfManagementAction, MrfManagementActionRequest, journal_disks, replay_into,
+        };
+        use crate::heal::storage_api::EcstoreDiskAPI;
+
+        let mut original = runtime();
+        let (id, anchor) = admit_anchored(&mut original, "failed-acceptance");
+        let incarnation = anchor.bucket_incarnation_id;
+        let manager = Arc::new(HealManager::new_without_root_recovery_for_test(
+            Arc::new(ProbeStorage {
+                lookup: Mutex::new(Lookup::Identity(Some(incarnation))),
+                calls: AtomicUsize::new(0),
+            }),
+            None,
+        ));
+        assert!(original.partial_writes.park_unverified_legacy(&anchor));
+        assert!(original.flush().await);
+        let owner = original.checkpoint_owner;
+        let sequence = original.next_checkpoint_sequence;
+        let revision = original.partial_writes.management_revision(id, owner).expect("held revision");
+        let request_id = Uuid::new_v4();
+        let request = || {
+            let mut audit = risk_acceptance(id, incarnation, false, false, "Reviewed retained responsibility", "INC-123");
+            audit.request_id = request_id;
+            MrfManagementActionRequest {
+                responsibility_id: id,
+                request_id,
+                expected_revision: revision.clone(),
+                actor: audit.actor.clone(),
+                action: MrfManagementAction::AcceptUnverifiedRisk(audit),
+            }
+        };
+        let failed = TEST_MANIFEST_FAULT
+            .scope(ManifestFault::LockContention, original.guarded_action(&manager, request()))
+            .await;
+        assert!(matches!(failed, Err(MrfLifecycleControlError::Persistence)));
+        assert_eq!(original.next_checkpoint_sequence, sequence);
+        assert!(original.dirty);
+        assert_eq!(
+            original.partial_writes.responsibility(id).expect("rolled back").status,
+            "held_unverified_legacy"
+        );
+
+        // Confirm that this failure left a decodable receipt in the inactive
+        // slot. The dirty flush will reuse precisely this owner and sequence.
+        let disks = journal_disks().await;
+        let bytes = EcstoreDiskAPI::read_all(disks[0].as_ref(), crate::heal::RUSTFS_META_BUCKET, HISTORY_PATHS[1])
+            .await
+            .expect("staged receipt");
+        let mut staged = ManagementHistory::default();
+        staged.restore(HistoryRecords::decode(&bytes, owner, sequence));
+        let now = unix_now_ms();
+        assert!(staged.receipt(id, request_id, now).action.is_some());
+        assert!(original.flush().await);
+        assert_eq!(original.runtime_checkpoint, Some((owner, sequence)));
+        for item in original.partial_writes.intents() {
+            release_mrf_intent(item);
+        }
+        drop(original);
+
+        let mut restarted = runtime();
+        let replay = replay_into(
+            &manager,
+            &mut restarted.queue,
+            &mut restarted.backoff_until,
+            restarted.config.journal_max_bytes,
+        )
+        .await;
+        assert!(replay.source_readable);
+        restarted.next_checkpoint_sequence = replay.next_checkpoint_sequence;
+        restarted.adopt_replayed_partial_writes(replay.partial_writes);
+        restarted.restore_management_history(replay.history, replay.cleanup);
+        assert!(
+            restarted
+                .management_history()
+                .expect("readable history")
+                .receipt(id, request_id, now)
+                .action
+                .is_none()
+        );
+        assert_eq!(
+            restarted.partial_writes.responsibility(id).expect("still held").status,
+            "held_unverified_legacy"
+        );
+        assert!(matches!(
+            restarted.guarded_action(&manager, request()).await,
+            Err(MrfLifecycleControlError::RevisionChanged)
+        ));
+    });
+}
+
+async fn repair_last_responsibility(runtime: &mut MrfRuntime) -> Uuid {
+    let (id, anchor) = admit_anchored(runtime, "last-repair");
+    assert!(runtime.flush().await);
+    rustfs_common::mrf_channel::note_mrf_verified_repair(MrfVerifiedRepairEvent {
+        kind: anchor.kind,
+        bucket: anchor.bucket,
+        object: anchor.object,
+        version_id: anchor.version_id,
+        scope: anchor.scope,
+        delete_marker_purge: anchor.delete_marker_purge,
+        lease: Some(anchor.lease),
+        bucket_incarnation_id: anchor.bucket_incarnation_id,
+        disposition: MrfVerifiedRepairDisposition::Repaired,
+    });
+    runtime.discharge_durable_replay_anchors();
+    assert_eq!(runtime.partial_writes.depth(), 0);
+    assert!(runtime.dirty);
+    id
+}
+
+#[test]
+#[serial]
+fn terminal_only_lost_acknowledgement_uses_exact_readback() {
+    with_writer_fixture(|| async {
+        let mut runtime = runtime();
+        let id = repair_last_responsibility(&mut runtime).await;
+        let sequence = runtime.next_checkpoint_sequence;
+        assert!(TEST_MANIFEST_FAULT.scope(ManifestFault::LoseAck, runtime.flush()).await);
+        assert_eq!(runtime.runtime_checkpoint, Some((runtime.checkpoint_owner, sequence)));
+        assert!(!runtime.dirty);
+        assert!(runtime.partial_writes.pending_terminal.is_none());
+        assert_eq!(
+            runtime
+                .management_history()
+                .expect("readable history")
+                .diagnostics(id, unix_now_ms())
+                .terminal
+                .expect("published proof")
+                .state,
+            "repair_evidence"
+        );
+    });
+}
+
+async fn complete_late_terminal_commit(runtime: &mut MrfRuntime) -> (Uuid, u64) {
+    let id = repair_last_responsibility(runtime).await;
+    let sequence = runtime.next_checkpoint_sequence;
+    let (sender, mut delayed) = tokio::sync::mpsc::unbounded_channel();
+    assert!(!TEST_MANIFEST_FAULT.scope(ManifestFault::Defer(sender), runtime.flush()).await);
+    assert_eq!(runtime.next_checkpoint_sequence, sequence);
+    assert!(runtime.dirty);
+    assert!(
+        runtime
+            .management_history()
+            .expect("readable history")
+            .diagnostics(id, unix_now_ms())
+            .terminal
+            .is_none()
+    );
+    assert!(!delayed.is_empty());
+    while let Ok(worker) = delayed.try_recv() {
+        worker.commit().await;
+    }
+    (id, sequence)
+}
+
+#[test]
+#[serial]
+fn terminal_only_conflict_rejects_different_history_at_the_same_sequence() {
+    with_writer_fixture(|| async {
+        use crate::heal::mrf_queue::{HISTORY_PATHS, HistoryRecords, journal_disks};
+        use crate::heal::storage_api::EcstoreDiskAPI;
+        let mut runtime = runtime();
+        let (id, sequence) = complete_late_terminal_commit(&mut runtime).await;
+        let other = HistoryRecords::default()
+            .encode(runtime.checkpoint_owner, sequence)
+            .expect("valid empty companion");
+        for disk in journal_disks().await {
+            let path = EcstoreDiskAPI::path(disk.as_ref())
+                .join(crate::heal::RUSTFS_META_BUCKET)
+                .join(HISTORY_PATHS[1]);
+            std::fs::write(path, &other).expect("replace history only");
+        }
+        assert!(!runtime.flush().await);
+        assert_eq!(runtime.next_checkpoint_sequence, sequence);
+        assert!(runtime.dirty);
+        assert!(
+            runtime
+                .management_history()
+                .expect("readable history")
+                .diagnostics(id, unix_now_ms())
+                .terminal
+                .is_none()
+        );
+    });
+}
+
+#[test]
+#[serial]
+fn terminal_only_late_commit_allows_the_next_durable_admission() {
+    with_writer_fixture(|| async {
+        let mut runtime = runtime();
+        let (id, sequence) = complete_late_terminal_commit(&mut runtime).await;
+        // The first readback missed the commit. The retry now sees Conflict
+        // and must also persist the new work before acknowledging admission.
+        runtime
+            .admit_partial_write(intent("after-late-proof"), Some(Uuid::new_v4()))
+            .expect("admit next responsibility");
+        assert!(runtime.flush().await);
+        assert_eq!(runtime.runtime_checkpoint, Some((runtime.checkpoint_owner, sequence + 1)));
+        assert!(!runtime.dirty);
+        let limit = runtime.config.journal_max_bytes;
+        let replay = crate::heal::mrf_queue::read_replay_source(limit, limit.saturating_mul(4))
+            .await
+            .expect("read checkpoint")
+            .expect("successor");
+        assert_eq!(replay.intents.len(), 1);
+        assert_eq!(replay.intents[0].object.as_ref(), "after-late-proof");
+        let mut restored = ManagementHistory::default();
+        restored.restore(replay.history);
+        assert_eq!(
+            restored
+                .diagnostics(id, unix_now_ms())
+                .terminal
+                .expect("retained repair proof")
+                .state,
+            "repair_evidence"
+        );
     });
 }
 

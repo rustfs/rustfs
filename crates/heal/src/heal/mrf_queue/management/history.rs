@@ -58,6 +58,7 @@ pub(in crate::heal::mrf_queue) struct ManagementHistory {
     committed: HistoryRecords,
     pub staged_action: Option<StoredAction>,
     staged_terminals: VecDeque<StoredTerminal>,
+    replace_uncommitted_companion: bool,
     attempts: VecDeque<(Uuid, MrfManagementAttempt)>,
     unreadable: bool,
     pub pending_replay: Option<(Uuid, u64)>,
@@ -205,8 +206,15 @@ impl ManagementHistory {
         });
     }
 
+    pub fn discard_failed_action(&mut self) {
+        // A failed manifest CAS can leave the receipt in the inactive slot.
+        // Reuse of this generation must publish a replacement, even if empty.
+        self.staged_action = None;
+        self.replace_uncommitted_companion = true;
+    }
+
     pub fn has_staged_records(&self) -> bool {
-        self.staged_action.is_some() || !self.staged_terminals.is_empty()
+        self.replace_uncommitted_companion || self.staged_action.is_some() || !self.staged_terminals.is_empty()
     }
 
     pub fn needs_checkpoint(&self, now: u64) -> bool {
@@ -274,6 +282,7 @@ impl ManagementHistory {
             let published: HashSet<_> = records.terminals.iter().map(identity).collect();
             self.staged_terminals.retain(|proof| !published.contains(&identity(proof)));
         }
+        self.replace_uncommitted_companion = false;
         self.committed = records;
     }
 }

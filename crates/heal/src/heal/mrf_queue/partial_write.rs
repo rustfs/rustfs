@@ -410,6 +410,7 @@ pub(super) struct PartialWrites {
     retirement_checks: HashMap<BucketGeneration, (HealInstant, bool)>,
     unresolved_generation_candidate: Option<PartialWriteKey>,
     pub(super) pending_lifecycle_transition: Option<PendingLifecycleTransition>,
+    pub(super) pending_terminal: Option<super::PendingTerminalCheckpoint>,
     cost: ResponsibilityCost,
     pub(super) runtime: HealRuntime,
 }
