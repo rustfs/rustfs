@@ -60,9 +60,9 @@ use super::replication_storage_boundary::{
 use super::replication_storage_boundary::{NamespaceLockFence, NamespaceLockSignalTestFence, ReplicationDeletedObject};
 use super::replication_tagging_boundary::ReplicationTagFilter;
 use super::replication_target_boundary::{
-    ERR_REPLICATION_SSEC_PASSTHROUGH_UNSUPPORTED, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions,
-    PutObjectPartOptions, REPLICA_ORIGIN_INDETERMINATE, RemotePutObjectResponse, ReplicaCandidates, ReplicaEvidence,
-    ReplicaIdentity, ReplicaLocation, ReplicaOriginIndeterminate, ReplicationTargetStore, S3ClientError,
+    ERR_REPLICATION_SSEC_PASSTHROUGH_UNSUPPORTED, EncryptedReplicaShape, HeadObjectSdkError, ListObjectVersionsSdkError,
+    PutObjectOptions, PutObjectPartOptions, REPLICA_ORIGIN_INDETERMINATE, RemotePutObjectResponse, ReplicaCandidates,
+    ReplicaEvidence, ReplicaIdentity, ReplicaLocation, ReplicaOriginIndeterminate, ReplicationTargetStore, S3ClientError,
     SsecPassthroughCapability, SsecPassthroughGate, TargetClient, VersionIdentityCapability, delete_retry_target_matches,
     is_replication_target_offline_error, replication_action_for_target_head, replication_complete_multipart_options,
     replication_delete_marker_purge_remove_options, replication_delete_remove_options, replication_destination_fingerprint,
@@ -604,6 +604,10 @@ enum LocatedBy {
     SourceVersion { source_size: Option<i64> },
     /// The one candidate content identity left (`ListObjectVersions`).
     ContentIdentity,
+    /// Several unclaimed versions carry the source ETag: the bytes are on the
+    /// target, but which generation belongs to this source version is
+    /// unknown, so the replica carries no version id to record or mutate.
+    AmbiguousContent,
     /// Whatever version is current under the key (AWS-style fallback):
     /// nothing ties it to this source version but an ETag match.
     CurrentVersion,
@@ -665,6 +669,16 @@ fn located_replica_matches(identity: Option<&ReplicaIdentity<'_>>, located: &Loc
         Some(ReplicaEvidence::Shape) => located.by != LocatedBy::CurrentVersion,
         None => false,
     }
+}
+
+/// A definite permission denial of `ListObjectVersions`, as opposed to a
+/// failure that says nothing about the replica (throttling, 5xx, transport).
+fn listing_denied(err: &ListObjectVersionsSdkError) -> bool {
+    err.raw_response().is_some_and(|response| response.status().as_u16() == 403)
+        || err
+            .as_service_error()
+            .and_then(|se| se.code())
+            .is_some_and(|code| code == "AccessDenied")
 }
 
 pub(super) fn head_object_not_found(err: &HeadObjectSdkError) -> bool {
@@ -743,33 +757,6 @@ fn ledger_target_version_id(user_defined: &HashMap<String, String>, arn: &str) -
     ledger.get(arn).cloned()
 }
 
-/// Second look at a replica whose version-addressed HEAD failed, for the two
-/// target shapes where that failure is not a verdict on the replica:
-///
-/// - AWS-style 400/403 (the RustFS uuid is rejected as malformed) and
-/// - 404 on a target that mints its own version ids (the Wasabi shape,
-///   rustfs/backlog#2340): the source id never existed there.
-///
-/// Both HEAD the id the source ledger recorded for this target first. Without
-/// one, the AWS shape HEADs the current version without a version id
-/// (callers compare ETags); the Wasabi shape, once the target is known to
-/// mint ids, locates the replica by exact key and content identity through
-/// ListObjectVersions and HEADs the id the target assigned. An encrypted
-/// source takes that listing on the AWS shape too: its ETag never matches a
-/// target-computed one (docs/operations/encrypted-etags.md), so only a unique
-/// shape match can stand in for it. Without this, every heal, MRF retry and
-/// existing-object resync re-drive PUTs the object again and mints one more
-/// target version.
-///
-/// `content_identity` is the sibling-ledger view used to disown candidates
-/// other source versions already claim; `None` disables content identity
-/// altogether — a fresh write (`ReplicationType::Object`) has no replica to
-/// find, and a same-bytes older generation would be mistaken for one.
-///
-/// `None` when the error stands as-is: a real miss on an adopting target, or
-/// a target whose identity contract is still unknown. A failed lookup is
-/// returned as a HEAD-shaped error so callers keep their "target operation
-/// failed" handling (retry later) instead of re-driving the PUT.
 /// The source side of a replica lookup: which version is being matched and
 /// what the source already recorded about it on this target.
 struct ReplicaSource<'a> {
@@ -782,6 +769,9 @@ struct ReplicaSource<'a> {
 }
 
 const REPLICA_WRITE_DEFERRED: &str = "unattempted";
+
+const AMBIGUOUS_REPLICA_ERROR: &str =
+    "replica identity is ambiguous on the target: several versions carry the source content and no target version is recorded";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReplicaWrite {
@@ -810,6 +800,42 @@ fn replica_lookup_error(error: &HeadObjectSdkError) -> String {
     error.to_string()
 }
 
+/// Second look at a replica whose version-addressed HEAD failed, for the two
+/// target shapes where that failure is not a verdict on the replica:
+///
+/// - AWS-style 400/403 (the RustFS uuid is rejected as malformed) and
+/// - 404 on a target that mints its own version ids (the Wasabi shape,
+///   rustfs/backlog#2340): the source id never existed there.
+///
+/// Both HEAD the id the source ledger recorded for this target first. Without
+/// one, both locate the replica by exact key and content identity through
+/// ListObjectVersions and HEAD the id the target assigned — the Wasabi shape
+/// once the target is known to mint ids, the AWS shape always, since a target
+/// that rejects the source id mints its own. An encrypted source's ETag never
+/// matches a target-computed one (docs/operations/encrypted-etags.md), so
+/// only a unique shape match can stand in for it. Without this, every heal,
+/// MRF retry and existing-object resync re-drive PUTs the object again and
+/// mints one more target version; re-driving the noncurrent versions of a key
+/// that way also leaves an older generation current on the target. The AWS
+/// shape still HEADs the current version without a version id (callers
+/// compare ETags) when content identity is disabled, there is no source
+/// identity, or the target denies the listing or the located version's HEAD
+/// (403); any other listing failure is returned as an error (retry later).
+///
+/// Several same-ETag candidates prove the bytes are on the target but not
+/// which generation is this version's: the replica is returned as
+/// [`LocatedBy::AmbiguousContent`] without a version id, so no caller records
+/// it in the ledger or writes metadata onto a sibling's replica.
+///
+/// `content_identity` is the sibling-ledger view used to disown candidates
+/// other source versions already claim; `None` disables content identity
+/// altogether — a fresh write (`ReplicationType::Object`) has no replica to
+/// find, and a same-bytes older generation would be mistaken for one.
+///
+/// `None` when the error stands as-is: a real miss on an adopting target, or
+/// a target whose identity contract is still unknown. A failed lookup is
+/// returned as a HEAD-shaped error so callers keep their "target operation
+/// failed" handling (retry later) instead of re-driving the PUT.
 fn replica_head_fallback<'a>(
     tgt_client: &'a TargetClient,
     source: ReplicaSource<'a>,
@@ -908,9 +934,13 @@ fn replica_head_fallback<'a>(
                 });
             }
         }
-        let encrypted = matches!(identity, Some(ReplicaIdentity::Encrypted { .. }));
         if format_mismatch {
-            if !(encrypted && content_identity.is_some()) {
+            // The current version is one generation of the key, not this
+            // one's replica: matching against it reads every noncurrent
+            // version as missing, and each re-PUT becomes the target's
+            // current version. Only a lookup without content identity, or
+            // without anything to identify, settles for it.
+            if content_identity.is_none() || identity.is_none() {
                 return Some(head_object_fallback(tgt_client, object).await);
             }
         } else if !tgt_client.version_identity_capability().version_addressing_unreliable() {
@@ -921,9 +951,14 @@ fn replica_head_fallback<'a>(
         let candidates = match tgt_client.replica_candidates(&tgt_client.bucket, object, &identity).await {
             Ok(candidates) => Ok(candidates),
             // A target that refused the version-addressed HEAD (a bodiless 403
-            // can be a permission denial) may refuse the listing too: keep the
+            // can be a permission denial) may deny the listing too: keep the
             // current-version fallback, which re-PUTs, instead of stalling.
-            Err(_) if format_mismatch => return Some(head_object_fallback(tgt_client, object).await),
+            // Any other failure (throttling, 5xx, timeout) says nothing about
+            // the replica and is retried later: a re-PUT here would make an
+            // older generation current on a target that orders by upload time.
+            Err(list_err) if format_mismatch && listing_denied(&list_err) => {
+                return Some(head_object_fallback(tgt_client, object).await);
+            }
             Err(list_err) => Err(list_err),
         };
         Some(match candidates {
@@ -938,6 +973,7 @@ fn replica_head_fallback<'a>(
                     (ReplicaLocation::Ambiguous { .. }, ReplicaEvidence::Shape) => None,
                     _ => location.any_version_id(),
                 };
+                let ambiguous = matches!(location, ReplicaLocation::Ambiguous { .. });
                 match assigned_version_id {
                     Some(assigned_version_id) => {
                         debug!(
@@ -948,7 +984,7 @@ fn replica_head_fallback<'a>(
                             object = %object,
                             arn = %tgt_client.arn,
                             assigned_version_id = %assigned_version_id,
-                            ambiguous = matches!(location, ReplicaLocation::Ambiguous { .. }),
+                            ambiguous,
                             evidence = ?evidence,
                             "Located replica by content identity on a target that mints its own version ids"
                         );
@@ -960,6 +996,11 @@ fn replica_head_fallback<'a>(
                         )
                         .await
                         {
+                            Ok(head) if ambiguous => Ok(Some(LocatedReplica {
+                                head,
+                                version_id: None,
+                                by: LocatedBy::AmbiguousContent,
+                            })),
                             Ok(head) => Ok(Some(LocatedReplica {
                                 head,
                                 version_id: Some(assigned_version_id.to_string()),
@@ -967,6 +1008,11 @@ fn replica_head_fallback<'a>(
                             })),
                             // The located version disappeared between LIST and HEAD.
                             Err(e) if head_object_not_found(&e) => Ok(None),
+                            // Listing allowed but GetObjectVersion denied: same
+                            // denial rule as a denied listing above.
+                            Err(e) if format_mismatch && has_raw_status(&e, 403) => {
+                                return Some(head_object_fallback(tgt_client, object).await);
+                            }
                             Err(e) => Err(e),
                         }
                     }
@@ -6743,6 +6789,14 @@ fn resolve_replicate_all_action<'a>(
                         Ok(Some(located)) => {
                             let oi = &located.head;
                             let replica_matches = located_replica_matches(identity.as_ref(), &located);
+                            // A metadata update must land on this version's own
+                            // replica; with several same-bytes candidates and no
+                            // ledger entry, any choice may be a sibling's.
+                            if roi.op_type == ReplicationType::Metadata && located.by == LocatedBy::AmbiguousContent {
+                                rinfo.error = Some(AMBIGUOUS_REPLICA_ERROR.to_string());
+                                rinfo.duration = (OffsetDateTime::now_utc() - start_time).unsigned_abs();
+                                return None;
+                            }
                             if require_existing_target && !replica_matches {
                                 rinfo.error = Some("replica metadata target does not contain matching object data".to_string());
                                 rinfo.duration = (OffsetDateTime::now_utc() - start_time).unsigned_abs();
@@ -8814,6 +8868,234 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn existing_object_redrive_locates_noncurrent_plaintext_replica_on_a_target_that_rejects_source_ids() {
+        // A target that rejects the RustFS uuid (400) mints its own ids. This
+        // version's replica is noncurrent there; the current version is a
+        // newer generation. Comparing against the current version would
+        // re-PUT this version and make it the target's current one.
+        const CURRENT_ID: &str = "4_z0000000000000000000000_current";
+        const CURRENT_ETAG: &str = "00112233445566778899aabbccddeeff";
+        let (endpoint, server) = spawn_scripted_target_server(3, |line| {
+            if line.starts_with("GET ") && line.contains("versions") {
+                return xml_response(
+                    "200 OK",
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>target-bucket</Name><Prefix>object</Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Version><Key>object</Key><VersionId>{CURRENT_ID}</VersionId><IsLatest>true</IsLatest><LastModified>2026-09-06T10:00:01.000Z</LastModified><ETag>&quot;{CURRENT_ETAG}&quot;</ETag><Size>4</Size><StorageClass>STANDARD</StorageClass></Version><Version><Key>object</Key><VersionId>{DRIFTED_ASSIGNED_VERSION_ID}</VersionId><IsLatest>false</IsLatest><LastModified>2026-09-06T10:00:00.000Z</LastModified><ETag>&quot;{DRIFTED_ETAG}&quot;</ETag><Size>4</Size><StorageClass>STANDARD</StorageClass></Version></ListVersionsResult>"
+                    ),
+                );
+            }
+            if line.starts_with("HEAD ") && line.contains(&format!("versionId={DRIFTED_ASSIGNED_VERSION_ID}")) {
+                return format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"{DRIFTED_ETAG}\"\r\nContent-Length: 4\r\nx-amz-version-id: {DRIFTED_ASSIGNED_VERSION_ID}\r\nLast-Modified: Sun, 06 Sep 2026 10:00:00 GMT\r\nConnection: close\r\n\r\n"
+                );
+            }
+            if line.starts_with("HEAD ") && line.contains("versionId=") {
+                return empty_response("400 Bad Request");
+            }
+            if line.starts_with("HEAD ") {
+                return format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"{CURRENT_ETAG}\"\r\nContent-Length: 4\r\nx-amz-version-id: {CURRENT_ID}\r\nLast-Modified: Sun, 06 Sep 2026 10:00:01 GMT\r\nConnection: close\r\n\r\n"
+                );
+            }
+            empty_response("500 Unexpected")
+        });
+        let target = test_target_client(endpoint);
+        let (mut roi, object_info) = drifted_roi_and_object();
+        roi.op_type = ReplicationType::ExistingObject;
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        assert!(
+            matches!(action, Some((ReplicationAction::None, _))),
+            "a noncurrent replica the target lists must not be uploaded again: {action:?}"
+        );
+        assert!(rinfo.error.is_none(), "{:?}", rinfo.error);
+        assert_eq!(rinfo.target_version_id.as_deref(), Some(DRIFTED_ASSIGNED_VERSION_ID));
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 3, "HEAD by source id, ListObjectVersions, HEAD by assigned id: {seen:?}");
+        assert!(seen[1].starts_with("GET ") && seen[1].contains("versions"), "{}", seen[1]);
+        assert!(seen[2].contains(DRIFTED_ASSIGNED_VERSION_ID), "{}", seen[2]);
+    }
+
+    const SAME_BYTES_NEWEST_ID: &str = "4_z_same_bytes_newest";
+    const OTHER_BYTES_ID: &str = "4_z_other_bytes";
+    const SAME_BYTES_OLDEST_ID: &str = "4_z_same_bytes_oldest";
+    const OTHER_ETAG: &str = "00112233445566778899aabbccddeeff";
+
+    /// ListObjectVersions under `object`, newest first: `(version id, ETag)`.
+    fn etag_versions_response(versions: &[(&str, &str)]) -> String {
+        let versions = versions
+            .iter()
+            .enumerate()
+            .map(|(index, (version_id, etag))| {
+                format!(
+                    "<Version><Key>object</Key><VersionId>{version_id}</VersionId><IsLatest>{}</IsLatest><LastModified>2026-09-06T10:00:0{}.000Z</LastModified><ETag>&quot;{etag}&quot;</ETag><Size>4</Size><StorageClass>STANDARD</StorageClass></Version>",
+                    index == 0,
+                    9 - index
+                )
+            })
+            .collect::<String>();
+        xml_response(
+            "200 OK",
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>target-bucket</Name><Prefix>object</Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{versions}</ListVersionsResult>"
+            ),
+        )
+    }
+
+    fn etag_head_response(version_id: &str, etag: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Length: 4\r\nx-amz-version-id: {version_id}\r\nLast-Modified: Sun, 06 Sep 2026 10:00:09 GMT\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    /// A target that rejects source ids (400) and holds A, B, A for the key
+    /// (newest first: A, B, A), with the source version under test being A.
+    fn spawn_same_bytes_generations_target(requests: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        spawn_scripted_target_server(requests, |line| {
+            if line.starts_with("GET ") && line.contains("versions") {
+                return etag_versions_response(&[
+                    (SAME_BYTES_NEWEST_ID, DRIFTED_ETAG),
+                    (OTHER_BYTES_ID, OTHER_ETAG),
+                    (SAME_BYTES_OLDEST_ID, DRIFTED_ETAG),
+                ]);
+            }
+            for (version_id, etag) in [
+                (SAME_BYTES_NEWEST_ID, DRIFTED_ETAG),
+                (OTHER_BYTES_ID, OTHER_ETAG),
+                (SAME_BYTES_OLDEST_ID, DRIFTED_ETAG),
+            ] {
+                if line.starts_with("HEAD ") && line.contains(&format!("versionId={version_id}")) {
+                    return etag_head_response(version_id, etag);
+                }
+            }
+            if line.starts_with("HEAD ") && line.contains("versionId=") {
+                return empty_response("400 Bad Request");
+            }
+            if line.starts_with("HEAD ") {
+                return etag_head_response(SAME_BYTES_NEWEST_ID, DRIFTED_ETAG);
+            }
+            empty_response("500 Unexpected")
+        })
+    }
+
+    #[tokio::test]
+    async fn same_bytes_generations_confirm_presence_without_claiming_a_replica() {
+        // Source A, B, A replicated to A, B, A; the target was re-added, so
+        // no ledger. The oldest A must not claim the newest A (or vice
+        // versa): a later purge through that ledger entry would remove the
+        // target's current version.
+        let (endpoint, server) = spawn_same_bytes_generations_target(3);
+        let target = test_target_client(endpoint);
+        let (mut roi, object_info) = drifted_roi_and_object();
+        roi.op_type = ReplicationType::ExistingObject;
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        assert!(
+            matches!(action, Some((ReplicationAction::None, _))),
+            "the bytes are on the target, so nothing is uploaded: {action:?}"
+        );
+        assert!(rinfo.error.is_none(), "{:?}", rinfo.error);
+        assert!(
+            rinfo.target_version_id.is_none(),
+            "an ambiguous replica must not be recorded in the ledger: {:?}",
+            rinfo.target_version_id
+        );
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 3, "HEAD by source id, ListObjectVersions, HEAD of one candidate: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn same_bytes_generations_refuse_a_metadata_update() {
+        let (endpoint, server) = spawn_same_bytes_generations_target(3);
+        let target = test_target_client(endpoint);
+        let (mut roi, object_info) = drifted_roi_and_object();
+        roi.op_type = ReplicationType::Metadata;
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        assert!(action.is_none(), "{action:?}");
+        assert_eq!(rinfo.error.as_deref(), Some(AMBIGUOUS_REPLICA_ERROR));
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 3, "no metadata write may follow the lookup: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn transient_listing_failure_is_retried_instead_of_re_sending() {
+        // 503 says nothing about the replica. Falling back to the current
+        // version would re-send this noncurrent version, and on a target that
+        // orders by upload time the re-send would become current.
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |line| {
+            if line.starts_with("GET ") && line.contains("versions") {
+                return empty_response("503 Service Unavailable");
+            }
+            if line.starts_with("HEAD ") && line.contains("versionId=") {
+                return empty_response("400 Bad Request");
+            }
+            if line.starts_with("HEAD ") {
+                return etag_head_response(SAME_BYTES_NEWEST_ID, OTHER_ETAG);
+            }
+            empty_response("500 Unexpected")
+        });
+        let target = test_target_client(endpoint.clone());
+        let (mut roi, object_info) = drifted_roi_and_object();
+        roi.op_type = ReplicationType::ExistingObject;
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(action.is_none(), "a failed listing must not re-send the version: {action:?} {seen:?}");
+        assert!(rinfo.error.is_some(), "{rinfo:?}");
+        assert!(
+            !seen
+                .iter()
+                .any(|line| line.starts_with("HEAD ") && !line.contains("versionId=")),
+            "no current-version fallback on a transient listing failure: {seen:?}"
+        );
+        assert!(seen.iter().any(|line| line.contains("versions")), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn denied_head_of_a_located_replica_falls_back_to_the_current_version() {
+        // ListBucketVersions allowed, GetObjectVersion denied: the located id
+        // cannot be read, and retrying would never complete. Same rule as a
+        // denied listing: compare against the current version instead.
+        let (endpoint, server) = spawn_scripted_target_server(4, |line| {
+            if line.starts_with("GET ") && line.contains("versions") {
+                return etag_versions_response(&[(OTHER_BYTES_ID, OTHER_ETAG), (SAME_BYTES_OLDEST_ID, DRIFTED_ETAG)]);
+            }
+            if line.starts_with("HEAD ") && line.contains(&format!("versionId={SAME_BYTES_OLDEST_ID}")) {
+                return empty_response("403 Forbidden");
+            }
+            if line.starts_with("HEAD ") && line.contains("versionId=") {
+                return empty_response("400 Bad Request");
+            }
+            if line.starts_with("HEAD ") {
+                return etag_head_response(OTHER_BYTES_ID, OTHER_ETAG);
+            }
+            empty_response("500 Unexpected")
+        });
+        let target = test_target_client(endpoint);
+        let (mut roi, object_info) = drifted_roi_and_object();
+        roi.op_type = ReplicationType::ExistingObject;
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        assert!(matches!(action, Some((ReplicationAction::All, _))), "{action:?}");
+        assert!(rinfo.error.is_none(), "{:?}", rinfo.error);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 4, "HEAD by source id, listing, denied HEAD, current-version HEAD: {seen:?}");
+        assert!(seen[3].starts_with("HEAD ") && !seen[3].contains("versionId="), "{}", seen[3]);
+    }
+
+    #[tokio::test]
     async fn heal_redrive_never_adopts_an_unversioned_null_version_by_shape() {
         // An unversioned target's `null` version holds whatever generation
         // was written last; a same-size newer generation must not be claimed.
@@ -9653,6 +9935,9 @@ mod tests {
                     raw.extend_from_slice(&chunk[..bytes_read]);
                 }
                 let request_line = head.lines().next().unwrap_or_default().to_string();
+                if request_line.starts_with(&format!("GET {SCRIPTED_SERVER_STOP_PATH} ")) {
+                    break;
+                }
                 // Bucket heartbeats can interleave with the scripted object requests.
                 if let Some(path) = request_line.strip_prefix("HEAD ")
                     && matches!(path.split([' ', '?']).next(), Some("/target-bucket" | "/target-bucket/"))
@@ -9670,6 +9955,20 @@ mod tests {
             seen
         });
         (endpoint, handle)
+    }
+
+    const SCRIPTED_SERVER_STOP_PATH: &str = "/__stop-scripted-server";
+
+    /// Ends a [`spawn_scripted_target_server`] started with `usize::MAX`
+    /// requests, for tests where the request count depends on SDK retries.
+    fn stop_scripted_target_server(endpoint: &str) {
+        use std::io::Write;
+
+        let mut stream = std::net::TcpStream::connect(endpoint.trim_start_matches("http://"))
+            .expect("test HTTP server should accept the stop request");
+        stream
+            .write_all(format!("GET {SCRIPTED_SERVER_STOP_PATH} HTTP/1.1\r\nHost: stop\r\n\r\n").as_bytes())
+            .expect("stop request should be written");
     }
 
     fn empty_response(status: &str) -> String {

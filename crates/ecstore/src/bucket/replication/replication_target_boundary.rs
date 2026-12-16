@@ -39,9 +39,9 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 pub(crate) use crate::bucket::bucket_target_sys::{
-    AdvancedPutOptions, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions, PutObjectPartOptions,
-    RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity, ReplicaLocation,
-    ReplicaTagRepairError, S3ClientError, TargetClient, resolve_read_api_version_id,
+    AdvancedPutOptions, EncryptedReplicaShape, HeadObjectSdkError, ListObjectVersionsSdkError, PutObjectOptions,
+    PutObjectPartOptions, RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity,
+    ReplicaLocation, ReplicaTagRepairError, S3ClientError, TargetClient, resolve_read_api_version_id,
 };
 pub(crate) use crate::bucket::target::{BucketTarget, BucketTargets};
 pub use rustfs_replication::SsecPassthroughCapability;

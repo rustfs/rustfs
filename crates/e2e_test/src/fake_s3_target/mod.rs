@@ -567,6 +567,14 @@ struct StoreState {
     /// version id the target never had answers 404 `NoSuchVersion` instead of
     /// the idempotent 204 RustFS/MinIO give.
     reject_unknown_version_deletes: bool,
+    /// Models AWS S3 / Backblaze B2: a HEAD, GET or other version-addressed
+    /// read of a version id the target does not hold answers 400
+    /// `InvalidArgument` (a foreign id is malformed there) instead of 404.
+    reject_foreign_version_ids: bool,
+    /// Models AWS S3 / Backblaze B2: a PutObject is stamped with the time the
+    /// target received it, never the forwarded source mtime, so a re-sent
+    /// older generation becomes the key's current version.
+    stamp_own_upload_times: bool,
     /// Models MinIO and its derivatives (Storj): `X-Minio-Internal-` is a reserved
     /// metadata prefix, so a PutObject or UploadPart carrying any such request
     /// header is refused with `InvalidArgument` (rustfs#8362).
@@ -1032,6 +1040,22 @@ impl FakeS3Target {
         lock(&self.backend.store).reject_unknown_version_deletes = enabled;
     }
 
+    /// AWS S3 / Backblaze B2 mode: a version-addressed read (HEAD, GET,
+    /// tagging, retention, legal hold) of a version id the target does not
+    /// hold answers 400 `InvalidArgument` instead of 404 `NoSuchVersion`.
+    /// Minted ids share the UUID format RustFS sends, so a well-formed id the
+    /// target no longer holds also answers 400 (AWS answers 404 for that).
+    pub fn reject_foreign_version_ids(&self, enabled: bool) {
+        lock(&self.backend.store).reject_foreign_version_ids = enabled;
+    }
+
+    /// AWS S3 / Backblaze B2 mode: stamp every PutObject with the time the
+    /// target received it instead of the forwarded source mtime, so the last
+    /// upload of a key is its current version.
+    pub fn stamp_own_upload_times(&self, enabled: bool) {
+        lock(&self.backend.store).stamp_own_upload_times = enabled;
+    }
+
     /// Refuse every PutObject / UploadPart that carries an `x-minio-internal-*`
     /// request header, the way MinIO and Storj do.
     pub fn reject_reserved_internal_headers(&self, enabled: bool) {
@@ -1182,7 +1206,7 @@ impl FakeS3Target {
         lock(&self.control).requests.drain(..).collect()
     }
 
-    /// Stored versions for one key as `(version_id, is_delete_marker)`, oldest
+    /// Stored versions for one key as `(version_id, is_delete_marker)`, newest
     /// first. Empty when the bucket or key does not exist. Lets purge tests
     /// assert on the target's actual state instead of inferring it from the
     /// request journal (a versioned DELETE is a silent no-op for missing ids).
@@ -2073,24 +2097,17 @@ fn find_version(state: &StoreState, bucket: &str, key: &str, version_id: Option<
         .buckets
         .get(bucket)
         .ok_or_else(|| s3_error!(NoSuchBucket, "bucket does not exist"))?;
-    let versions = bucket.objects.get(key).ok_or_else(|| {
-        if version_id.is_some() {
-            s3_error!(NoSuchVersion, "object version does not exist")
-        } else {
-            s3_error!(NoSuchKey, "object does not exist")
-        }
-    })?;
+    let missing = || match version_id {
+        Some(_) if state.reject_foreign_version_ids => s3_error!(InvalidArgument, "invalid version id"),
+        Some(_) => s3_error!(NoSuchVersion, "object version does not exist"),
+        None => s3_error!(NoSuchKey, "object does not exist"),
+    };
+    let versions = bucket.objects.get(key).ok_or_else(missing)?;
     let version = match version_id {
         Some(version_id) => versions.iter().find(|version| version.version_id == version_id),
         None => versions.first(),
     }
-    .ok_or_else(|| {
-        if version_id.is_some() {
-            s3_error!(NoSuchVersion, "object version does not exist")
-        } else {
-            s3_error!(NoSuchKey, "object does not exist")
-        }
-    })?;
+    .ok_or_else(missing)?;
     if version.delete_marker {
         return Err(marker_error(version, version_id.is_some()));
     }
@@ -2929,6 +2946,109 @@ mod tests {
             assert_eq!(error.raw_response().map(|response| response.status().as_u16()), Some($status));
             assert_eq!(error.as_service_error().and_then(|error| error.meta().code()), Some($code));
         }};
+    }
+
+    #[tokio::test]
+    async fn own_upload_times_make_a_resent_older_generation_current() -> Result<(), BoxError> {
+        let target = FakeS3Target::start().await?;
+        target.create_bucket("target-bucket");
+        let client = client(&target);
+        let older_mtime = "2026-01-01T00:00:00Z";
+        let newer_mtime = "2026-01-02T00:00:00Z";
+        put_source_version(
+            &client,
+            "target-bucket",
+            "kept",
+            "00000000-0000-4000-8000-000000000002",
+            Some(newer_mtime),
+            b"newer",
+        )
+        .await?;
+        put_source_version(
+            &client,
+            "target-bucket",
+            "kept",
+            "00000000-0000-4000-8000-000000000001",
+            Some(older_mtime),
+            b"older",
+        )
+        .await?;
+        assert_eq!(get_bytes(&client, "target-bucket", "kept", None).await?, Bytes::from_static(b"newer"));
+
+        target.stamp_own_upload_times(true);
+        put_source_version(
+            &client,
+            "target-bucket",
+            "stamped",
+            "00000000-0000-4000-8000-000000000004",
+            Some(newer_mtime),
+            b"newer",
+        )
+        .await?;
+        put_source_version(
+            &client,
+            "target-bucket",
+            "stamped",
+            "00000000-0000-4000-8000-000000000003",
+            Some(older_mtime),
+            b"older",
+        )
+        .await?;
+        assert_eq!(get_bytes(&client, "target-bucket", "stamped", None).await?, Bytes::from_static(b"older"));
+
+        target.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn foreign_version_id_reads_answer_400_only_when_enabled() -> Result<(), BoxError> {
+        let target = FakeS3Target::start().await?;
+        target.create_bucket("target-bucket");
+        target.assign_own_version_ids(true);
+        let client = client(&target);
+        let put = client
+            .put_object()
+            .bucket("target-bucket")
+            .key("key")
+            .body(ByteStream::from_static(b"body"))
+            .send()
+            .await?;
+        let foreign = "00000000-0000-4000-8000-000000000000";
+        let head_foreign = || {
+            client
+                .head_object()
+                .bucket("target-bucket")
+                .key("key")
+                .version_id(foreign)
+                .send()
+        };
+
+        let default_miss = head_foreign().await.expect_err("an unknown version must not be found");
+        assert_eq!(default_miss.raw_response().map(|response| response.status().as_u16()), Some(404));
+
+        target.reject_foreign_version_ids(true);
+        let rejected = head_foreign().await.expect_err("a foreign version id must be rejected");
+        assert_eq!(rejected.raw_response().map(|response| response.status().as_u16()), Some(400));
+        let get_rejected = client
+            .get_object()
+            .bucket("target-bucket")
+            .key("key")
+            .version_id(foreign)
+            .send()
+            .await
+            .expect_err("a foreign version id must be rejected on GET too");
+        assert_sdk_error!(get_rejected, 400, "InvalidArgument");
+        let held = client
+            .head_object()
+            .bucket("target-bucket")
+            .key("key")
+            .version_id(put.version_id().expect("PUT must return a version"))
+            .send()
+            .await?;
+        assert_eq!(held.content_length(), Some(4));
+
+        target.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]

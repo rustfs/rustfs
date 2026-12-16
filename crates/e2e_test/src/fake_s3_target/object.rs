@@ -29,7 +29,16 @@ impl FakeBackend {
             .map_err(|_| s3_error!(ServiceUnavailable, "fake target body limiter closed"))?;
         let headers = req.headers;
         let input = req.input;
-        let (assign_own, drop_unlisted, require_checksum, ignore_source_etags, drop_replica_marker, limits, versioned) = {
+        let (
+            assign_own,
+            drop_unlisted,
+            require_checksum,
+            ignore_source_etags,
+            drop_replica_marker,
+            stamp_own_time,
+            limits,
+            versioned,
+        ) = {
             let state = lock(&self.store);
             (
                 state.assign_own_version_ids,
@@ -37,6 +46,7 @@ impl FakeBackend {
                 state.require_checksum_for_object_lock,
                 state.ignore_source_etags,
                 state.drop_replica_source_version_marker,
+                state.stamp_own_upload_times,
                 state.limits,
                 bucket_versioned(&state, input.bucket.as_str()),
             )
@@ -102,7 +112,11 @@ impl FakeBackend {
             version_id: version_id.clone(),
             body,
             e_tag: e_tag.clone(),
-            last_modified: source_mtime(&headers),
+            last_modified: if stamp_own_time {
+                now_timestamp()
+            } else {
+                source_mtime(&headers)
+            },
             delete_marker: false,
             content_type: input.content_type,
             metadata,

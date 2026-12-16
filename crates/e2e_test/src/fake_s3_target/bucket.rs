@@ -195,8 +195,11 @@ impl FakeBackend {
 
         let mut versions = Vec::new();
         let mut delete_markers = Vec::new();
+        // S3 lists each key's versions newest first, the current one with
+        // `IsLatest`; replica lookups on targets that mint their own ids
+        // depend on that order.
         'keys: for key in keys {
-            for version in bucket_state.objects[key].iter().rev() {
+            for (index, version) in bucket_state.objects[key].iter().enumerate() {
                 if versions.len() + delete_markers.len() >= max_keys {
                     break 'keys;
                 }
@@ -204,6 +207,7 @@ impl FakeBackend {
                     delete_markers.push(dto::DeleteMarkerEntry {
                         key: ObjectKey::new(key.clone()).map_err(S3Error::internal_error)?,
                         version_id: version.version_id.clone().into(),
+                        is_latest: index == 0,
                         last_modified: version.last_modified,
                         ..Default::default()
                     });
@@ -211,6 +215,7 @@ impl FakeBackend {
                     versions.push(dto::ObjectVersion {
                         key: ObjectKey::new(key.clone()).map_err(S3Error::internal_error)?,
                         version_id: version.version_id.clone().into(),
+                        is_latest: index == 0,
                         last_modified: version.last_modified,
                         e_tag: Some(ETag::from_stored(version.e_tag.clone())),
                         size: i64::try_from(version.body.len()).map_err(S3Error::internal_error)?,

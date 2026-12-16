@@ -1317,6 +1317,203 @@ async fn matrix_mint_own_version_ids_addresses_mutations_through_the_ledger() ->
     Ok(())
 }
 
+/// rustfs#10480: a target that mints its own version ids and rejects a
+/// foreign version id with 400 (AWS S3, Backblaze B2). Once the target is
+/// removed and added again it has a new ARN, so no source version has a
+/// ledger entry for it. A full copy of existing objects must then locate every
+/// replica the target already lists. Comparing each version against the
+/// target's current version instead uploads every noncurrent version again,
+/// and the last one uploaded becomes the target's current version.
+///
+/// The first and last generations carry the same bytes, so content identity
+/// alone cannot tell their replicas apart. Neither may be recorded as the
+/// other's: a later permanent delete of the oldest source version must not
+/// remove the target's current version.
+#[tokio::test]
+async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_history() -> TestResult {
+    init_logging();
+
+    let target = FakeS3Target::start().await?;
+    let target_bucket = "matrix-mint-own-readd-dst".to_string();
+    target.create_bucket(target_bucket.clone());
+    TargetMode::MintOwnVersionIds.apply(&target);
+    target.reject_foreign_version_ids(true);
+    target.stamp_own_upload_times(true);
+
+    let mut env_vars = replication_fast_env();
+    env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    env_vars.extend_from_slice(&[
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("HTTP_PROXY", ""),
+        ("HTTPS_PROXY", ""),
+        // Leave the resync walk (oldest version first) as the only actor, so
+        // the oldest generation is always the first to look for its replica.
+        ("RUSTFS_SCANNER_ENABLED", "false"),
+    ]);
+    let env = OdmTestEnv::start_with(OdmEnvOptions {
+        env: env_vars,
+        ..OdmEnvOptions::default()
+    })
+    .await?;
+    let source_env = &env.rustfs;
+
+    let source_bucket = "matrix-mint-own-readd-src";
+    let source_client = source_env.create_s3_client();
+    source_client.create_bucket().bucket(source_bucket).send().await?;
+    enable_bucket_versioning(source_env, source_bucket).await?;
+    let target_address = target.address();
+    let target_options = || ReplicationTargetOptions {
+        endpoint: &target_address,
+        access_key: FAKE_ACCESS_KEY,
+        secret_key: FAKE_SECRET_KEY,
+        target_bucket: &target_bucket,
+        secure: false,
+        skip_tls_verify: false,
+        ca_cert_pem: None,
+    };
+    let first_arn = set_replication_target_with_options(source_env, source_bucket, target_options()).await?;
+    put_bucket_replication(source_env, source_bucket, &first_arn).await?;
+
+    let key = "readd/mutable.bin";
+    let generations = [0x21_u8, 0x22, 0x21];
+    let mut source_versions = Vec::new();
+    for fill in generations {
+        let put = source_client
+            .put_object()
+            .bucket(source_bucket)
+            .key(key)
+            .body(ByteStream::from(payload(4 * 1024, fill)))
+            .send()
+            .await?;
+        source_versions.push(put.version_id().ok_or("source PUT returned no version id")?.to_string());
+        assert_eq!(
+            wait_for_terminal_replication_status(&source_client, source_bucket, key).await?,
+            "COMPLETED"
+        );
+    }
+    wait_until("every generation replicated", || async {
+        Ok(target.stored_versions(&target_bucket, key).len() == generations.len())
+    })
+    .await?;
+    let replicas = target.stored_versions(&target_bucket, key);
+    let target_client = fake_source_client(&target);
+    // The generation the target serves for a GET without a version id.
+    let current_generation = || async {
+        let body = target_client
+            .get_object()
+            .bucket(&target_bucket)
+            .key(key)
+            .send()
+            .await?
+            .body
+            .collect()
+            .await?
+            .into_bytes();
+        Ok::<_, Box<dyn Error + Send + Sync>>(generations.into_iter().find(|fill| payload(4 * 1024, *fill) == body))
+    };
+    assert_eq!(current_generation().await?, generations.last().copied());
+    let put_count = || {
+        target
+            .requests()
+            .iter()
+            .filter(|record| record.key.as_deref() == Some(key) && record.operation == FakeTargetOperation::PutObject)
+            .count()
+    };
+    assert_eq!(put_count(), generations.len());
+
+    // Remove the target and add it again: deleting the replication
+    // configuration removes its target, and the new one gets a new ARN
+    // without ledger entries.
+    let response = delete_bucket_replication(source_env, source_bucket).await?;
+    assert!(response.status().is_success(), "DeleteBucketReplication: {}", response.status());
+    let second_arn = set_replication_target_with_options(source_env, source_bucket, target_options()).await?;
+    assert_ne!(second_arn, first_arn, "a re-added target must get a new ARN");
+    put_bucket_replication_with_delete_statuses(source_env, source_bucket, &second_arn, "Enabled", Some("Enabled")).await?;
+
+    let (reset_arn, _reset_id) = start_bucket_replication_reset(source_env, source_bucket).await?;
+    assert_eq!(reset_arn, second_arn);
+    let resync = async {
+        loop {
+            let status = get_replication_reset_status(source_env, source_bucket, &second_arn).await?;
+            if let Some(entry) = status.targets.iter().find(|entry| entry.arn == second_arn)
+                && entry.status == "Completed"
+            {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(entry.replicated_count);
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    let replicated = timeout(Duration::from_secs(90), resync)
+        .await
+        .map_err(|_| "existing-object resync did not complete within 90 seconds")??;
+    assert!(
+        replicated >= i64::try_from(generations.len())?,
+        "resync must count every located replica as replicated, got {replicated}"
+    );
+
+    // Any re-driven upload shows up as an extra target version and a
+    // different current body.
+    for _ in 0..12 {
+        let versions = target.stored_versions(&target_bucket, key);
+        if versions != replicas {
+            record_replay_trace(&target, &target_bucket, key)?;
+            return Err(format!(
+                "{key}: the full copy re-sent versions the target already lists: {versions:?}; current generation {:?}",
+                current_generation().await?
+            )
+            .into());
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(
+        put_count(),
+        generations.len(),
+        "a version the target already lists must not be uploaded again"
+    );
+    assert_eq!(
+        current_generation().await?,
+        generations.last().copied(),
+        "the target's current version must stay the source's current one"
+    );
+
+    // Permanently delete the oldest source version. Its replica cannot be
+    // told apart from the newest one's, so the target must keep both rather
+    // than remove its current version.
+    let journaled = target.requests().len();
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(key)
+        .version_id(&source_versions[0])
+        .send()
+        .await?;
+    wait_until("the version delete reached the target", || async {
+        // A listing carries the key only as its prefix, which the journal
+        // does not record; nothing else lists while the scanner is off.
+        Ok(target.requests().iter().skip(journaled).any(|record| {
+            record.operation == FakeTargetOperation::ListObjectVersions
+                || (record.key.as_deref() == Some(key)
+                    && matches!(record.operation, FakeTargetOperation::HeadObject | FakeTargetOperation::DeleteObject))
+        }))
+    })
+    .await?;
+    for _ in 0..12 {
+        let versions = target.stored_versions(&target_bucket, key);
+        if versions.first() != replicas.first() {
+            return Err(format!(
+                "{key}: deleting the oldest source version removed the target's current version: {versions:?} (was {replicas:?}); current generation {:?}",
+                current_generation().await?
+            )
+            .into());
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(current_generation().await?, generations.last().copied());
+
+    target.shutdown().await;
+    Ok(())
+}
+
 /// rustfs/backlog#2340 (pending purge lifecycle): a permanent delete whose
 /// replication keeps failing leaves the version in xl.meta as a PENDING purge,
 /// hidden from listings. Once the bucket's replication configuration is
