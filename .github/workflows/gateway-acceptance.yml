@@ -281,12 +281,24 @@ jobs:
         run: |
           set -uo pipefail
           python3 -m pip install --disable-pip-version-check "pyyaml==6.0.2"
+          install_client() {
+            local client="$1" log="$2"
+            if bash ci/compat/install_clients.sh --clients "$client" > "$log" 2>&1; then
+              return 0
+            fi
+            # Retry a reset Go module download once, retaining both attempts for diagnosis.
+            grep -Eq 'stream error: stream ID [0-9]+; INTERNAL_ERROR; received from peer' "$log" || return 1
+            echo "Retrying interrupted download for $client"
+            bash ci/compat/install_clients.sh --clients "$client" >> "$log" 2>&1
+          }
+
           installed=()
           for client in $(python3 -c 'import tomllib; print(" ".join(sorted(tomllib.load(open("compat/versions.toml", "rb"))["clients"])))'); do
-            if bash ci/compat/install_clients.sh --clients "$client" > "../lane/install-${client}.log" 2>&1; then
+            log="../lane/install-${client}.log"
+            if install_client "$client" "$log"; then
               installed+=("$client")
             else
-              echo "${client}: skipped: $(tail -n 1 "../lane/install-${client}.log")" >> ../lane/skipped-clients.txt
+              echo "${client}: skipped: $(tail -n 1 "$log")" >> ../lane/skipped-clients.txt
             fi
           done
           echo "COMPAT_CLIENTS=$(IFS=,; echo "${installed[*]}")" >> "$GITHUB_ENV"
