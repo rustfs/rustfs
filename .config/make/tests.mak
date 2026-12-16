@@ -44,6 +44,7 @@ script-tests: ## Run shell script tests
 	./scripts/test_internode_msgpack_peer_canary_runner.sh
 	./scripts/test_object_batch_bench_enhanced.sh
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_performance_workloads.py
+	$(RUSTFS_PYTHON_BIN) -m unittest scripts.test_legacy_replica_batch
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_warp_raw_quality.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_inline_docker_lab.py
 	./scripts/test_package_service_scripts.sh
