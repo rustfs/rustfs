@@ -256,6 +256,8 @@ pub struct BucketQuotaResponse {
     /// never reported as zero.
     pub size: Option<u64>,
     pub quota_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reservation_protocol: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -565,7 +567,16 @@ impl Operation for SetBucketQuotaHandler {
             return Err(s3_error!(InvalidArgument, "vector storage buckets require quota reservation protocol 2"));
         }
 
-        let effective_protocol = match request.reservation_protocol {
+        let metadata_sys_lock = bucket_metadata_from_context()
+            .ok_or_else(|| s3_error!(InternalError, "{}", rustfs_config::QUOTA_METADATA_SYSTEM_ERROR_MSG))?;
+        let mut quota_checker = QuotaChecker::new(metadata_sys_lock);
+        let requested_protocol = if request.reservation_protocol.is_none() && request.quota.is_some() {
+            let existing = quota_checker.get_quota_config(&bucket).await.map_err(ApiError::from)?;
+            existing.reservation_protocol
+        } else {
+            request.reservation_protocol
+        };
+        let effective_protocol = match requested_protocol {
             Some(protocol) => Some(protocol),
             None if rustfs_utils::get_env_bool("RUSTFS_QUOTA_V2", false) => {
                 Some(crate::admin::storage_api::bucket::quota::QUOTA_RESERVATION_PROTOCOL_V2)
@@ -584,10 +595,6 @@ impl Operation for SetBucketQuotaHandler {
                 return Err(rustfs_s3_types::s3_error!(InvalidArgument, "unsupported quota reservation protocol"));
             }
         };
-
-        let metadata_sys_lock = bucket_metadata_from_context()
-            .ok_or_else(|| s3_error!(InternalError, "{}", rustfs_config::QUOTA_METADATA_SYSTEM_ERROR_MSG))?;
-        let mut quota_checker = QuotaChecker::new(metadata_sys_lock.clone());
 
         let updated_at = match fleet_proof.as_ref() {
             Some(fleet_proof) => {
@@ -644,6 +651,7 @@ impl Operation for SetBucketQuotaHandler {
                     quota: quota.quota,
                     size: current_usage,
                     quota_type: rustfs_config::QUOTA_TYPE_HARD.to_string(),
+                    reservation_protocol: quota.reservation_protocol,
                 },
                 metadata_reload,
             };
@@ -720,6 +728,7 @@ impl Operation for GetBucketQuotaHandler {
             quota: quota.quota,
             size: current_usage,
             quota_type: rustfs_config::QUOTA_TYPE_HARD.to_string(),
+            reservation_protocol: quota.reservation_protocol,
         };
 
         let json =
@@ -837,6 +846,7 @@ impl Operation for ClearBucketQuotaHandler {
                 quota: None,
                 size: current_usage,
                 quota_type: rustfs_config::QUOTA_TYPE_HARD.to_string(),
+                reservation_protocol: None,
             },
             metadata_reload,
         };
@@ -1192,6 +1202,7 @@ mod tests {
             quota: Some(4096),
             size: None,
             quota_type: default_quota_type(),
+            reservation_protocol: None,
         };
         let original = serde_json::to_value(&quota).expect("serialize GET response");
         assert!(original.get("metadata_reload").is_none());
@@ -1366,6 +1377,7 @@ mod tests {
             quota: Some(2147483648),
             size: Some(1073741824),
             quota_type: rustfs_config::QUOTA_TYPE_HARD.to_string(),
+            reservation_protocol: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -1381,6 +1393,7 @@ mod tests {
             quota: Some(2147483648),
             size: None,
             quota_type: rustfs_config::QUOTA_TYPE_HARD.to_string(),
+            reservation_protocol: None,
         };
 
         let json: serde_json::Value = serde_json::to_value(&response).unwrap();
@@ -1394,6 +1407,7 @@ mod tests {
             quota: Some(2048),
             size: Some(0),
             quota_type: default_quota_type(),
+            reservation_protocol: None,
         };
         let stats = BucketQuotaStats {
             bucket: "test-bucket".to_string(),

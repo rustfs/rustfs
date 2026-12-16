@@ -52,9 +52,12 @@ When reclaiming a whole grant, the allocator first clears any bootstrap usage me
 
 `reservation_protocol: 2` is serialized with `reservation_quota`. A node that
 does not understand v2 must reject the configuration rather than treating it
-as the legacy snapshot protocol. Operators must upgrade the whole fleet before
-calling `BucketQuota::new_sharded`. Downgrades require clearing or reconciling
-all v2 allocator/shard ledgers first; v1 and v2 ledgers are never mixed.
+as the legacy snapshot protocol. Initial activation requires every configured
+node to advertise sharded quota support in the fleet capability probe. The
+generic cross-pool fence capability alone does not authorize activation.
+After activation, keep the on-disk protocol and use a binary that supports
+it when replacing a node. The allocator and shard ledgers are tied to the
+bucket incarnation and the quota configuration revision.
 
 The default `BucketQuota::new` remains protocol v1. This keeps existing
 deployments compatible until an operator has completed the rollout and chosen
@@ -125,6 +128,10 @@ Two triggers exist and both go through the same guarded save:
   schedules the re-save in the background; it is never blocked or failed by
   the attempt. An attempt that does not settle the bucket is retried no
   sooner than five minutes later.
+- At object write ingress after the fleet capability is confirmed. The
+  ingress resolves the current protocol before taking locks that protect
+  object or metadata reads. The storage commit still reads the persisted
+  bucket configuration under its metadata guard.
 - In bulk, with `POST /rustfs/admin/v3/quota-migration`
   (`admin:SetBucketQuota`). The sweep visits every bucket and answers with a
   per-bucket report:
@@ -148,8 +155,7 @@ failed bucket does not stop the sweep; run the command again after fixing the
 cause.
 
 The save keeps the admin save's preconditions: the whole-fleet capability
-proof must be live (a mixed-version fleet fails the attempt rather than
-exposing protocol v2 to a node that would fail closed on it), the bucket
+proof must confirm sharded quota support on all configured nodes, the bucket
 incarnation must still match, and the quota revision must be the one that was
 read. A quota edited in between is reported as `quota_revision_changed` and
 left for the next attempt. A protocol this node does not understand is never

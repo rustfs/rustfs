@@ -2461,7 +2461,7 @@ impl DefaultObjectUsecase {
         let size = resolve_extract_authoritative_size(envelope.headers(), content_length)?;
         validate_new_object_key(&key, "PUT")?;
         validate_table_catalog_object_mutation(&bucket, &key).await?;
-        let extract_quota_check = self.check_bucket_quota(&bucket, QuotaOperation::PutObject, 0).await?;
+        let extract_quota_check = self.check_bucket_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 0).await?;
         // A zero-byte lookup does not enforce the legacy snapshot limit itself.
         // Durable overwrites still require the authoritative net-delta check.
         if let Some(quota_check) = extract_quota_check.as_ref() {
