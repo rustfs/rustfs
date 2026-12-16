@@ -161,7 +161,7 @@ impl<'a> TableCommitHistoryIndex<'a> {
         };
         if vector_entry {
             vector_history_valid &=
-                vector_cursor.is_some_and(|cursor| cursor.is_initial()) && !version_token_reused && !cycle_detected;
+                vector_cursor.is_some_and(|cursor| cursor.is_initial(state.1)) && !version_token_reused && !cycle_detected;
         }
         Self {
             table_id: &table.table_id,
@@ -697,6 +697,22 @@ impl CatalogCommitFields {
     }
 }
 
+// Maintenance starts with an Enroll receipt. A v4 chain must reach its active v3 predecessor.
+pub(crate) fn is_initial_vector_history_state(
+    version: u16,
+    generation: u64,
+    maintenance: Option<&VectorMaintenanceBindingV1>,
+    state: &TableCatalogEntryState,
+    token: &str,
+) -> bool {
+    generation == 1
+        && version == 3
+        && maintenance.is_none()
+        && state == &TableCatalogEntryState::Active
+        && !token.starts_with("vector-")
+        && !token.starts_with("delete-")
+}
+
 pub(crate) fn vector_committed_history_versions(
     entry: &TableEntry,
     records: &[impl std::borrow::Borrow<CommitLogEntry>],
@@ -730,7 +746,11 @@ pub(crate) fn vector_committed_history_versions(
             return Err(TableCatalogStoreError::Invalid("Vector history reuses a version token".to_string()));
         }
         let Some(candidate) = by_state.get(&(token.as_str(), metadata.object_key().as_str())) else {
-            if generation != 1 || (matches!(entry.version, 3 | 4) && state != &TableCatalogEntryState::Active) {
+            let initial = match record_version {
+                2 => generation == 1,
+                _ => is_initial_vector_history_state(record_version, generation, maintenance, state, &token),
+            };
+            if !initial {
                 return Err(TableCatalogStoreError::Invalid("Vector history is incomplete".to_string()));
             }
             versions.push(CatalogCommittedVersion::new(metadata, descriptor, None)?);
@@ -955,8 +975,8 @@ impl<'a> VectorHistoryCursor<'a> {
         true
     }
 
-    fn is_initial(&self) -> bool {
-        self.generation == 1 && self.version == 3 && self.maintenance.is_none() && self.state == &TableCatalogEntryState::Active
+    fn is_initial(&self, token: &str) -> bool {
+        is_initial_vector_history_state(self.version, self.generation, self.maintenance, self.state, token)
     }
 }
 

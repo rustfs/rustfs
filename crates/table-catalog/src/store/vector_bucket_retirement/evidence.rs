@@ -58,6 +58,58 @@ pub(super) struct IndexedRetiredResource {
     dependencies_by_key: BTreeMap<String, Vec<Ref>>,
 }
 
+impl IndexedRetiredResource {
+    // An interrupted write can leave pages behind when a later commit changes the
+    // head. Only the bucket writer can reclaim them. They never prove data coverage.
+    fn verify_interrupted_pages(
+        &self,
+        prefix: &str,
+        logs: &[&CommitLogEntry],
+        owned_sources: &mut BTreeSet<String>,
+        verify_source: impl Fn(&Ref) -> TableCatalogStoreResult<()>,
+    ) -> TableCatalogStoreResult<()> {
+        let page_prefix = format!("{prefix}{}/", VectorRetirementEvidenceV1::PAGE_DIR);
+        let mut heads = BTreeMap::new();
+        let mut intents = BTreeSet::new();
+        for (target, source) in &self.items {
+            let Source::Evidence(page) = source else { continue };
+            if !target.object_key.starts_with(&page_prefix) || owned_sources.contains(&target.object_key) {
+                continue;
+            }
+            let base = &page.base_head;
+            if !page.is_page()
+                || base.entry_version != 4
+                || (base.state == TableCatalogEntryState::Deleted) != page.delete_intent_ref.is_some()
+                || heads
+                    .insert(base.version_token.as_str(), base)
+                    .is_some_and(|other| other != base)
+            {
+                return Err(evidence_error("invalid unpublished retirement evidence page"));
+            }
+            if let Some(intent) = &page.delete_intent_ref
+                && intents.insert(ref_identity(intent))
+            {
+                verify_source(intent)?;
+            }
+            owned_sources.insert(target.object_key.clone());
+        }
+        for log in logs {
+            if heads.is_empty() {
+                break;
+            }
+            if let Some(base) = heads.remove(log.new_version_token.as_str())
+                && (log.status != CommitLogStatus::Committed || committed_head(log)? != *base)
+            {
+                return Err(evidence_error("retirement evidence page has a different committed head"));
+            }
+        }
+        if !heads.is_empty() {
+            return Err(evidence_error("retirement evidence page has no committed head"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct IndexedBucketCatalog {
     raw_objects: BTreeMap<String, TableCatalogObject>,
     pub(super) targets_in_order: Vec<VectorCatalogRetirementTargetV1>,
@@ -80,6 +132,26 @@ impl IndexedBucketCatalog {
         exact.verify_read(object)?;
         fence.ensure_held()?;
         Ok(object)
+    }
+
+    fn read_retirement_evidence(
+        &self,
+        root: &Ref,
+        prefix: &str,
+        fence: &TableCatalogObjectMutationFence,
+        owned_sources: &mut BTreeSet<String>,
+    ) -> TableCatalogStoreResult<VectorRetirementEvidenceV1> {
+        let object = self.read_exact_ref(root, fence)?;
+        let mut evidence = decode_vector_maintenance_record::<VectorRetirementEvidenceV1>(&object.data)?;
+        evidence.validate_pages(prefix)?;
+        for reference in std::mem::take(&mut evidence.pages) {
+            let page = self.read_exact_ref(&reference, fence)?;
+            evidence.add_page(&page.data)?;
+            owned_sources.insert(reference.object_key);
+        }
+        evidence.validate_logical()?;
+        owned_sources.insert(root.object_key.clone());
+        Ok(evidence)
     }
 
     fn read_job(
@@ -173,9 +245,15 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         match parts.next() {
             Some("delete-intent.json") => Ok(parts.next().is_none()),
             Some("maintenance") if parts.next() == Some("v1") => match parts.next() {
-                Some("jobs" | "sources" | "evidence" | "plans" | "authorizations" | "progress") => {
-                    Ok(parts.next().is_some_and(digest_file) && parts.next().is_none())
-                }
+                Some(
+                    "jobs"
+                    | "sources"
+                    | "evidence"
+                    | VectorRetirementEvidenceV1::PAGE_DIR
+                    | "plans"
+                    | "authorizations"
+                    | "progress",
+                ) => Ok(parts.next().is_some_and(digest_file) && parts.next().is_none()),
                 Some("results") => {
                     let job = parts.next();
                     let attempt = parts.next();
@@ -1134,7 +1212,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     }
 }
 
-type ValidatedRetirementsMap = BTreeMap<Uuid, (Ref, VectorRetirementAuthorizationV1, Ref, VectorRetirementProgressV1)>;
+struct ValidatedRetirements {
+    by_id: BTreeMap<Uuid, (Ref, VectorRetirementAuthorizationV1, Ref, VectorRetirementProgressV1)>,
+    // Each key identifies one exact object in the immutable bucket index.
+    owned_sources: BTreeSet<String>,
+}
 
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     fn bucket_verify_deleted_data_indexed(
@@ -1142,7 +1224,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         resource_index: &IndexedRetiredResource,
         index: &IndexedBucketCatalog,
         fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<ValidatedRetirementsMap> {
+    ) -> TableCatalogStoreResult<ValidatedRetirements> {
         let current = &resource_index.snapshot;
         fence.ensure_held()?;
         if current.state != VectorMaintenanceResourceState::Deleted {
@@ -1157,20 +1239,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         let published_chain = self.collect_published_retirements_indexed(&current.resource, binding, index, fence)?;
         let selected = published_chain
             .iter()
-            .find(|(_, auth)| auth.delete_intent_ref.is_some() && current.head.as_ref() == Some(&auth.base_head))
+            .find(|(_, auth)| auth.has_deleted_evidence_for(current))
             .map(|(_, auth)| auth.clone())
             .ok_or_else(|| evidence_error("Deleted resource lacks original complete retirement evidence"))?;
         let plan_object = index.read_exact_ref(&selected.plan_ref, fence)?;
         let plan = decode_vector_maintenance_record::<VectorRetirementPlanV1>(&plan_object.data)?;
-        let evidence_object = index.read_exact_ref(&selected.reference_evidence_ref, fence)?;
-        let mut evidence = decode_vector_maintenance_record::<VectorRetirementEvidenceV1>(&evidence_object.data)?;
         let prefix = self.paths.vector_maintenance_prefix(&current.resource)?;
-        evidence.validate_pages(&prefix)?;
-        for reference in std::mem::take(&mut evidence.pages) {
-            let page = index.read_exact_ref(&reference, fence)?;
-            evidence.add_page(&page.data)?;
-        }
-        evidence.validate_logical()?;
+        let mut owned_sources = BTreeSet::new();
+        let evidence = index.read_retirement_evidence(&selected.reference_evidence_ref, &prefix, fence, &mut owned_sources)?;
         if plan.resource != selected.resource
             || plan.targets != selected.targets
             || plan.evidence_ref != selected.reference_evidence_ref
@@ -1184,29 +1260,24 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             .delete_intent_ref
             .as_ref()
             .ok_or_else(|| maintenance_error("deleted retirement evidence lacks its intent"))?;
-        if !copy_ref
-            .object_key
-            .starts_with(&format!("{}sources/", self.paths.vector_maintenance_prefix(&current.resource)?))
-        {
-            return Err(maintenance_error("retirement evidence requires an immutable deletion source"));
-        }
-        let copy = index.read_exact_ref(copy_ref, fence)?;
-        let previous: VectorIndexDeleteIntent =
-            serde_json::from_slice(&copy.data).map_err(|error| maintenance_error(&error.to_string()))?;
-        let present_ref: Ref = (&current.observed_object).into();
-        let present_object = index.read_exact_ref(&present_ref, fence)?;
-        let present: VectorIndexDeleteIntent =
-            serde_json::from_slice(&present_object.data).map_err(|error| maintenance_error(&error.to_string()))?;
-        previous.validate()?;
+        let present_ref = (&current.observed_object).into();
+        let present: VectorIndexDeleteIntent = decode_source(index.read_exact_ref(&present_ref, fence)?)?;
         present.validate()?;
-        // Maintenance publication updates only the outer binding and timestamp of this deletion.
-        let mut original_deletion = (*previous).clone();
-        original_deletion.updated_at = present.updated_at.clone();
-        if original_deletion != *present || previous.phase != VectorIndexDeletePhase::LogicallyDeleted {
-            return Err(TableCatalogStoreError::Conflict(
-                "retirement evidence belongs to another deletion transaction".into(),
-            ));
-        }
+        let verify_source = |reference: &Ref| {
+            if reference.object_key != format!("{prefix}sources/{}.json", reference.content_sha256) {
+                return Err(maintenance_error("retirement evidence requires an immutable deletion source"));
+            }
+            let previous: VectorIndexDeleteIntent = decode_source(index.read_exact_ref(reference, fence)?)?;
+            previous.validate()?;
+            // Publication updates only the outer binding and timestamp of this deletion.
+            let mut deletion = (*previous).clone();
+            deletion.updated_at = present.updated_at.clone();
+            if deletion != *present || previous.phase != VectorIndexDeletePhase::LogicallyDeleted {
+                return Err(evidence_error("retirement evidence belongs to another deletion transaction"));
+            }
+            Ok(())
+        };
+        verify_source(copy_ref)?;
         let logs: Vec<&CommitLogEntry> = resource_index
             .items
             .iter()
@@ -1297,6 +1368,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         for (auth_ref, auth) in published_chain {
             let (progress_ref, progress) =
                 self.bucket_completed_retirement_indexed(current, &auth_ref, &auth, &published_by_id, index, fence)?;
+            // Earlier batches can own distinct pages even when they retired the same deleted head.
+            if !owned_sources.contains(&auth.reference_evidence_ref.object_key) {
+                index.read_retirement_evidence(&auth.reference_evidence_ref, &prefix, fence, &mut owned_sources)?;
+                if let Some(intent) = &auth.delete_intent_ref {
+                    verify_source(intent)?;
+                }
+            }
+            owned_sources.insert(auth.plan_ref.object_key.clone());
             completed_by_id.insert(auth.retirement_id, (auth_ref, auth, progress_ref, progress));
         }
         let confirmed_targets: BTreeMap<_, _> = completed_by_id
@@ -1316,8 +1395,12 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 return Err(evidence_error("committed data reference lacks exact original retirement confirmation"));
             }
         }
+        resource_index.verify_interrupted_pages(&prefix, &logs, &mut owned_sources, verify_source)?;
         fence.ensure_held()?;
-        Ok(completed_by_id)
+        Ok(ValidatedRetirements {
+            by_id: completed_by_id,
+            owned_sources,
+        })
     }
 
     #[cfg(test)]
@@ -1347,7 +1430,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     fn collect_resource_facts_indexed(
         &self,
         resource_index: &IndexedRetiredResource,
-        completed_retirements: &ValidatedRetirementsMap,
+        completed_retirements: &ValidatedRetirements,
         published_by_id: &BTreeMap<Uuid, VectorRetirementAuthorizationV1>,
         index: &IndexedBucketCatalog,
         fence: &TableCatalogObjectMutationFence,
@@ -1441,7 +1524,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     }
                 }
                 (Kind::RetirementAuthorization, Source::Authorization(auth)) => {
-                    let (progress_ref, progress) = match completed_retirements.get(&auth.retirement_id) {
+                    let (progress_ref, progress) = match completed_retirements.by_id.get(&auth.retirement_id) {
                         Some((expected_auth_ref, expected_auth, progress_ref, progress))
                             if expected_auth == auth.as_ref() && *expected_auth_ref == reference =>
                         {
@@ -1471,10 +1554,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     }
                 }
                 (Kind::RetirementEvidence | Kind::RetirementPlan, _) => {
-                    let referenced = completed_retirements.values().any(|(_, auth, _, _)| {
-                        covers_reference(&reference, &auth.plan_ref) || covers_reference(&reference, &auth.reference_evidence_ref)
-                    });
-                    if !referenced {
+                    if !completed_retirements.owned_sources.contains(&reference.object_key) {
                         return Err(evidence_error("retirement plan or evidence has no published owner"));
                     }
                 }
@@ -1494,7 +1574,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 (Kind::RetirementProgress, Source::Progress(progress)) => {
                     let object = index.read_exact_ref(&progress.authorization_ref, fence)?;
                     let auth = decode_vector_maintenance_record::<VectorRetirementAuthorizationV1>(&object.data)?;
-                    let observed = match completed_retirements.get(&auth.retirement_id) {
+                    let observed = match completed_retirements.by_id.get(&auth.retirement_id) {
                         Some((expected_auth_ref, expected_auth, progress_ref, _))
                             if expected_auth == &auth && *expected_auth_ref == progress.authorization_ref =>
                         {
@@ -1543,6 +1623,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .ok_or_else(|| evidence_error("resource lacks its complete logical deletion record"))?;
             let completed_retirements = self.bucket_verify_deleted_data_indexed(resource_index, index, fence)?;
             let published_by_id: BTreeMap<Uuid, VectorRetirementAuthorizationV1> = completed_retirements
+                .by_id
                 .iter()
                 .map(|(id, (_, auth, _, _))| (*id, auth.clone()))
                 .collect();

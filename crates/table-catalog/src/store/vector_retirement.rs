@@ -266,12 +266,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 ));
             };
             let mut finalized = BTreeMap::new();
-            let history = self
+            let (history, _) = self
                 .vector_gc_versions(
                     &entry,
                     current,
                     &mut Vec::new(),
                     matches!(evidence.retention, VectorHistoryRetentionV1::Last { .. }).then_some(&mut finalized),
+                    VECTOR_MAINTENANCE_HISTORY_MAX_BYTES,
                 )
                 .await?;
             let expired = expired_vector_manifests(&history, &finalized, &evidence.retention, OffsetDateTime::now_utc());
@@ -355,10 +356,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .ok_or_else(|| TableCatalogStoreError::Unsupported("MaintenanceEnrollmentRequired".into()))?;
             let mut selected = None;
             self.visit_vector_retirements(&current.resource, binding, |authorization| {
-                if selected.is_none()
-                    && authorization.delete_intent_ref.is_some()
-                    && current.head.as_ref() == Some(&authorization.base_head)
-                {
+                if selected.is_none() && authorization.has_deleted_evidence_for(current) {
                     selected = Some(authorization.clone());
                 }
                 Ok(())
@@ -1235,6 +1233,16 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         page: &'a mut Vec<(CatalogObjectKey, TableCatalogObjectMetadata)>,
         retention: &'a VectorHistoryRetentionV1,
     ) -> BoxFuture<'a, TableCatalogStoreResult<(Vec<CatalogCommittedVersion>, BTreeSet<String>)>> {
+        self.read_vector_gc_history_with_budget(guard, page, retention, VECTOR_MAINTENANCE_HISTORY_MAX_BYTES)
+    }
+
+    fn read_vector_gc_history_with_budget<'a>(
+        &'a self,
+        guard: &'a VectorCatalogOperationGuard,
+        page: &'a mut Vec<(CatalogObjectKey, TableCatalogObjectMetadata)>,
+        retention: &'a VectorHistoryRetentionV1,
+        limit: usize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<(Vec<CatalogCommittedVersion>, BTreeSet<String>)>> {
         Box::pin(async move {
             self.validate_vector_operation_guard(guard)?;
             let snapshot = self.read_vector_maintenance_resource_with_guard(guard).await?;
@@ -1252,15 +1260,24 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 ));
             };
             let mut finalized = BTreeMap::new();
-            let history = self
+            let (history, mut candidate_budget) = self
                 .vector_gc_versions(
                     &entry,
                     &snapshot,
                     page,
                     matches!(retention, VectorHistoryRetentionV1::Last { .. }).then_some(&mut finalized),
+                    limit,
                 )
                 .await?;
-            self.visit_vector_receipts(&entry, |_| Ok(())).await?;
+            self.visit_vector_receipts(&entry, |log| {
+                if log.status == CommitLogStatus::Failed
+                    && let Some(remaining) = &mut candidate_budget
+                {
+                    history::charge_candidate(remaining, &log)?;
+                }
+                Ok(())
+            })
+            .await?;
             let expired = expired_vector_manifests(&history, &finalized, retention, OffsetDateTime::now_utc());
             guard.check_held()?;
             Ok((history, expired))
@@ -1271,15 +1288,27 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         &'a self,
         guard: &'a VectorCatalogOperationGuard,
     ) -> BoxFuture<'a, TableCatalogStoreResult<usize>> {
+        self.reclaim_failed_vector_logs_with_budget(guard, VECTOR_MAINTENANCE_HISTORY_MAX_BYTES)
+    }
+
+    fn reclaim_failed_vector_logs_with_budget<'a>(
+        &'a self,
+        guard: &'a VectorCatalogOperationGuard,
+        mut remaining: usize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<usize>> {
         Box::pin(async move {
             self.validate_vector_operation_guard(guard)?;
             let snapshot = self.read_vector_maintenance_resource_with_guard(guard).await?;
             let entry = self.read_vector_maintenance_entry_with_operation_guard(guard).await?;
             self.walk_vector_history(&entry.entry, |_, _| Ok(())).await?;
-            let mut failed_logs = Vec::new();
+            let mut failed_logs = BTreeSet::new();
             self.visit_vector_receipts(&entry.entry, |log| {
                 if log.status == CommitLogStatus::Failed {
-                    failed_logs.push(log.commit_id);
+                    let bytes = std::mem::size_of_val(&log.commit_id).saturating_add(log.commit_id.capacity());
+                    remaining = remaining.checked_sub(bytes).ok_or_else(|| {
+                        TableCatalogStoreError::Unavailable("CapacityExceeded: failed Vector commit IDs".into())
+                    })?;
+                    failed_logs.insert(log.commit_id);
                 }
                 Ok(())
             })
@@ -1291,7 +1320,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let jobs_prefix = format!("{}jobs/", self.paths.vector_maintenance_prefix(resource)?);
             let page_limit = NonZeroUsize::new(64).ok_or_else(|| maintenance_error("invalid job page size"))?;
             let mut after = None;
-            let mut protected_commit_ids = BTreeSet::new();
+            // Remove protected IDs in place so the job scan retains no additional IDs.
             loop {
                 let page = self
                     .backend
@@ -1314,7 +1343,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     for attempt in 1..=job.policy.max_attempts {
                         for stage in job.kind().engine_stages() {
                             if let Ok(stage_id) = vector_maintenance_stage_commit_id(*job.job_id(), attempt, stage) {
-                                protected_commit_ids.insert(stage_id.as_str().to_owned());
+                                failed_logs.remove(stage_id.as_str());
                             }
                         }
                     }
@@ -1326,13 +1355,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             .await?;
                         let source_log: CommitLogEntry =
                             serde_json::from_slice(&source_obj.data).map_err(|e| maintenance_error(&e.to_string()))?;
-                        protected_commit_ids.insert(source_log.commit_id);
+                        failed_logs.remove(&source_log.commit_id);
                     }
                     if let Some(result_ref) = &job.result_ref {
                         let result_obj = self.maintenance_read_ref(&CatalogMetadataRef::try_from(result_ref)?).await?;
                         let result = decode_vector_maintenance_record::<VectorMaintenanceResultV1>(&result_obj.data)?;
                         for stage in result.stages {
-                            protected_commit_ids.insert(stage.commit_id);
+                            failed_logs.remove(&stage.commit_id);
                         }
                     }
                 }
@@ -1349,9 +1378,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let cutoff = OffsetDateTime::now_utc() - Duration::seconds(cutoff_seconds);
             let mut reclaimed = 0usize;
             for id in failed_logs {
-                if protected_commit_ids.contains(&id) {
-                    continue;
-                }
                 let path = self
                     .paths
                     .commit_log_entry_path(&entry.entry.table_bucket, &entry.entry.table_id, &id);
@@ -2159,6 +2185,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         &'a self,
         guard: &'a VectorCatalogOperationGuard,
     ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<CatalogCommittedVersion>>> {
+        self.read_vector_candidate_roots_with_budget(guard, VECTOR_MAINTENANCE_HISTORY_MAX_BYTES)
+    }
+
+    fn read_vector_candidate_roots_with_budget<'a>(
+        &'a self,
+        guard: &'a VectorCatalogOperationGuard,
+        mut remaining: usize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<CatalogCommittedVersion>>> {
         Box::pin(async move {
             let entry = self.read_vector_maintenance_entry_with_operation_guard(guard).await?;
             self.walk_vector_history(&entry.entry, |_, _| Ok(())).await?;
@@ -2166,6 +2200,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let unresolved = self
                 .visit_vector_receipts(&entry.entry, |log| {
                     if log.status == CommitLogStatus::Failed {
+                        history::charge_candidate(&mut remaining, &log)?;
                         roots.push(history::candidate_version(&log)?);
                     }
                     Ok(())
@@ -3273,6 +3308,133 @@ fn expired_vector_manifests(
         successor_time = version.commit_id().and_then(|id| finalized.get(id.as_str())).copied();
     }
     expired
+}
+
+#[cfg(test)]
+async fn seed_failed_vector_candidates(
+    fixture: &crate::tests::prepared_commit::PreparedFixture,
+    count: usize,
+) -> (VectorCatalogOperationGuard, usize) {
+    use crate::tests::prepared_commit::prepared_candidate_for_operation;
+
+    const PAYLOAD: usize = 4096;
+    let store = &fixture.store;
+    let initial = VectorCatalogEntry::from_entry(fixture.entry.clone()).unwrap();
+    let head = initial.head();
+    let (guard, _) = store
+        .begin_vector_operation(&fixture.bucket, head.namespace(), head.name())
+        .await
+        .unwrap();
+    let candidate = prepared_candidate_for_operation(fixture, &Uuid::new_v4().to_string(), b"next", "append").await;
+    let mut log = store
+        .commit_vector_prepared_with_guard(&guard, candidate, initial.definition())
+        .await
+        .unwrap()
+        .commit_log;
+    log.status = CommitLogStatus::Failed;
+    log.vector_commit_binding.as_mut().unwrap().descriptor.payload_base64 = base64_simd::STANDARD.encode_to_string([1; PAYLOAD]);
+    for _ in 0..count {
+        log.commit_id = Uuid::new_v4().to_string();
+        log.idempotency_key = Some(log.commit_id.clone());
+        log.new_version_token = format!("vector-{}", table_catalog_path_hash(&log.commit_id));
+        let binding = log.vector_commit_binding.as_mut().unwrap();
+        binding.candidate_metadata.object_key =
+            format!("{}_versions/{}/2.manifest", head.resource_identity().dataset_prefix(), log.commit_id);
+        binding.descriptor.metadata.clone_from(&binding.candidate_metadata);
+        log.new_metadata_location.clone_from(&binding.candidate_metadata.object_key);
+        let path = store
+            .paths
+            .commit_log_entry_path(&fixture.entry.table_bucket, &fixture.entry.table_id, &log.commit_id);
+        fixture
+            .backend
+            .seed_object(RUSTFS_META_BUCKET, &path, serde_json::to_vec(&log).unwrap())
+            .await;
+    }
+
+    let mut remaining = VECTOR_MAINTENANCE_HISTORY_MAX_BYTES;
+    history::charge_candidate(&mut remaining, &log).unwrap();
+    let per_candidate = VECTOR_MAINTENANCE_HISTORY_MAX_BYTES - remaining;
+    assert!(per_candidate > PAYLOAD);
+    (guard, count * per_candidate)
+}
+
+#[tokio::test]
+async fn failed_vector_candidates_share_descriptor_budget_across_receipt_pages() {
+    const ROOTS: usize = 65;
+    let fixture = crate::tests::prepared_commit::prepared_v3_fixture().await;
+    let (guard, exact) = seed_failed_vector_candidates(&fixture, ROOTS).await;
+    let store = &fixture.store;
+    let roots = store.read_vector_candidate_roots_with_budget(&guard, exact).await.unwrap();
+    assert_eq!(roots.len(), ROOTS);
+    let result = store.read_vector_candidate_roots_with_budget(&guard, exact - 1).await;
+    assert!(matches!(result, Err(TableCatalogStoreError::Unavailable(message)) if message.contains("CapacityExceeded")));
+}
+
+#[tokio::test]
+async fn failed_vector_commit_id_budget_is_checked_before_reclaiming_logs() {
+    let fixture = crate::tests::prepared_commit::prepared_v3_fixture().await;
+    let (guard, _) = seed_failed_vector_candidates(&fixture, 2).await;
+    let store = &fixture.store;
+    let one_id = std::mem::size_of::<String>() + Uuid::nil().to_string().len();
+    let result = store.reclaim_failed_vector_logs_with_budget(&guard, one_id).await;
+    assert!(matches!(result, Err(TableCatalogStoreError::Unavailable(message)) if message.contains("CapacityExceeded")));
+    let roots = store
+        .read_vector_maintenance_candidate_roots_with_guard(&guard)
+        .await
+        .unwrap();
+    assert_eq!(roots.len(), 2);
+    assert_eq!(
+        store
+            .reclaim_expired_failed_vector_commit_logs_with_guard(&guard)
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(
+        store
+            .read_vector_maintenance_candidate_roots_with_guard(&guard)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn vector_gc_shares_live_history_budget_with_failed_candidates_on_nonempty_pages() {
+    let fixture = crate::tests::prepared_commit::prepared_v3_fixture().await;
+    let (guard, budget) = seed_failed_vector_candidates(&fixture, 1).await;
+    let store = &fixture.store;
+    let retention = VectorHistoryRetentionV1::All;
+    let (history, _) = store
+        .read_vector_gc_history_with_budget(&guard, &mut Vec::new(), &retention, budget)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        store
+            .read_vector_candidate_roots_with_budget(&guard, budget)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let key = fixture.initial.object_key();
+    let metadata = fixture
+        .backend
+        .object_metadata(fixture.bucket.storage_bucket_id().as_str(), key.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut page = vec![(key.clone(), metadata)];
+    let result = store
+        .read_vector_gc_history_with_budget(&guard, &mut page, &retention, budget)
+        .await;
+    assert!(matches!(result, Err(TableCatalogStoreError::Unavailable(message)) if message.contains("CapacityExceeded")));
+    let (history, _) = store
+        .read_vector_gc_history_with_guard(&guard, &mut page, &retention)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
 }
 
 #[test]

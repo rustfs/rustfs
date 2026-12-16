@@ -1406,6 +1406,12 @@ impl VectorMaintenanceRecord for VectorRetirementPlanV1 {
         ensure(self.version == 1, "unsupported retirement plan version")?;
         self.resource.validate()?;
         reference(&self.evidence_ref)?;
+        ensure(
+            self.evidence_ref
+                .object_key
+                .ends_with(&format!("/evidence/{}.json", self.evidence_ref.content_sha256)),
+            "retirement plan requires an evidence root",
+        )?;
         targets(&self.resource, &self.targets)
     }
 }
