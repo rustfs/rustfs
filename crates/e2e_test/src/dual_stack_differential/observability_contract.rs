@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! SDK responses, audit receipts and HTTP counters for isolated successful PUTs and a missing-object GET.
+//! SDK responses, audit receipts and exported counters for PUT, GET and multipart completion.
 use super::reference::{SideA, binary_version};
 use super::{BoxError, RustFSTestEnvironment, rustfs_binary_path};
 use crate::common::admin_request;
-use aws_sdk_s3::{operation::RequestId, primitives::ByteStream};
+use aws_sdk_s3::{
+    operation::RequestId,
+    primitives::ByteStream,
+    types::{CompletedMultipartUpload, CompletedPart},
+};
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http_body_util::{BodyExt, Empty, Limited};
@@ -43,6 +47,8 @@ use tokio::time::{sleep, timeout};
 
 const BODY: &[u8] = b"observability contract";
 const HTTP_COUNTER: &str = "rustfs_s3_http_requests_total";
+const OPERATIONS_COUNTER: &str = "rustfs_s3_operations_total";
+const COMPLETE: &str = "s3:CompleteMultipartUpload";
 const PUT: &str = "s3:PutObject";
 const MAX_EXPORT: usize = 8 * 1024 * 1024;
 const CONTRACT: &str = include_str!("../../../gateway-adapter/tests/fixtures/observability-contract.json");
@@ -59,6 +65,8 @@ struct Contract {
 struct HttpCounts {
     put_success: u64,
     get_error: u64,
+    complete_success: u64,
+    unknown_post_success: u64,
 }
 
 impl HttpCounts {
@@ -66,6 +74,8 @@ impl HttpCounts {
         match (method, op, outcome) {
             ("PUT", PUT, "2xx") => Some(&mut self.put_success),
             ("GET", "s3:GetObject", "4xx") => Some(&mut self.get_error),
+            ("POST", COMPLETE, "2xx") => Some(&mut self.complete_success),
+            ("POST", "unknown", "2xx") => Some(&mut self.unknown_post_success),
             _ => None,
         }
     }
@@ -76,6 +86,7 @@ struct Observations {
     labels: BTreeMap<String, BTreeSet<String>>,
     exports: usize,
     http: HttpCounts,
+    complete_operations: u64,
     audits: BTreeMap<String, String>,
     error: Option<&'static str>,
 }
@@ -126,9 +137,6 @@ impl Observations {
                 Some(Data::Sum(sum)) => {
                     for point in sum.data_points {
                         record(&point.attributes);
-                        if metric.name != HTTP_COUNTER {
-                            continue;
-                        }
                         let attr = |key: &str| {
                             point
                                 .attributes
@@ -140,15 +148,20 @@ impl Observations {
                                 })
                                 .unwrap_or_default()
                         };
-                        if let Some(count) = self.http.series(attr("method"), attr("op"), attr("outcome")) {
+                        let count = match metric.name.as_str() {
+                            HTTP_COUNTER => self.http.series(attr("method"), attr("op"), attr("outcome")),
+                            OPERATIONS_COUNTER if attr("op") == COMPLETE => Some(&mut self.complete_operations),
+                            _ => None,
+                        };
+                        if let Some(count) = count {
                             *count = match point.value {
                                 Some(number_data_point::Value::AsInt(n)) => {
-                                    u64::try_from(n).map_err(|_| "negative HTTP counter")?
+                                    u64::try_from(n).map_err(|_| "negative S3 counter")?
                                 }
                                 Some(number_data_point::Value::AsDouble(n)) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => {
                                     n as u64
                                 }
-                                _ => return Err("invalid HTTP counter"),
+                                _ => return Err("invalid S3 counter"),
                             };
                         }
                     }
@@ -330,6 +343,7 @@ async fn check(side: SideA) -> Result<(), BoxError> {
         ("NO_PROXY", "127.0.0.1,localhost"),
         ("no_proxy", "127.0.0.1,localhost"),
     ];
+    let current = matches!(&side, SideA::SameBinary);
     match side {
         SideA::SameBinary => env.start_rustfs_server_without_cleanup_with_env(&vars).await?,
         SideA::Reference(path) => {
@@ -340,7 +354,10 @@ async fn check(side: SideA) -> Result<(), BoxError> {
     let client = env.create_s3_client();
     client.create_bucket().bucket(&bucket).send().await?;
     wait_for(&state, |s| s.exports > 0 && s.labels.contains_key(HTTP_COUNTER)).await?;
-    let start = state.lock().expect("collector mutex").http;
+    let (start, complete_operations_before) = {
+        let snapshot = state.lock().expect("collector mutex");
+        (snapshot.http, snapshot.complete_operations)
+    };
     let before = admin_http_counts(&env).await?;
     let mut expected = BTreeMap::new();
     let etag = format!("\"{}\"", hex_simd::encode_to_string(Md5::digest(BODY), hex_simd::AsciiCase::Lower));
@@ -372,13 +389,54 @@ async fn check(side: SideA) -> Result<(), BoxError> {
         missing.as_service_error().is_some_and(|err| err.is_no_such_key()),
         "missing-object GET must return NoSuchKey"
     );
+    if current {
+        let key = "multipart-contract";
+        let upload = client.create_multipart_upload().bucket(&bucket).key(key).send().await?;
+        let id = upload.upload_id().ok_or("CreateMultipartUpload omitted its upload ID")?;
+        let mut parts = CompletedMultipartUpload::builder();
+        for (number, body) in [
+            (1, ByteStream::from(vec![0x61; 5 * 1024 * 1024])),
+            (2, ByteStream::from_static(BODY)),
+        ] {
+            let part = client
+                .upload_part()
+                .bucket(&bucket)
+                .key(key)
+                .upload_id(id)
+                .part_number(number)
+                .body(body)
+                .send()
+                .await?;
+            let etag = part.e_tag().ok_or("UploadPart omitted its ETag")?;
+            parts = parts.parts(CompletedPart::builder().part_number(number).e_tag(etag).build());
+        }
+        let output = client
+            .complete_multipart_upload()
+            .bucket(&bucket)
+            .key(key)
+            .upload_id(id)
+            .multipart_upload(parts.build())
+            .send()
+            .await?;
+        assert_eq!(output.key(), Some(key));
+    }
     let after = admin_http_counts(&env).await?;
     assert_eq!(after.put_success.checked_sub(before.put_success), Some(contract.sdk_puts));
     assert_eq!(after.get_error.checked_sub(before.get_error), Some(1), "admin GetObject 4xx delta");
+    if current {
+        assert_eq!(
+            after.complete_success.checked_sub(before.complete_success),
+            Some(1),
+            "admin CompleteMultipartUpload delta"
+        );
+        assert_eq!(after.unknown_post_success, before.unknown_post_success, "admin unknown POST delta");
+    }
     client.list_objects_v2().bucket(&bucket).send().await?;
     wait_for(&state, |s| {
         s.http.put_success >= start.put_success + contract.sdk_puts
             && s.http.get_error > start.get_error
+            && (!current
+                || (s.http.complete_success > start.complete_success && s.complete_operations > complete_operations_before))
             && s.audits.len() >= expected.len()
             && s.labels.len() == contract.s3_metrics.len()
     })
@@ -396,6 +454,19 @@ async fn check(side: SideA) -> Result<(), BoxError> {
         "OTLP PUT delta"
     );
     assert_eq!(observed.http.get_error.checked_sub(start.get_error), Some(1), "OTLP GetObject 4xx delta");
+    if current {
+        assert_eq!(
+            observed.http.complete_success.checked_sub(start.complete_success),
+            Some(1),
+            "OTLP CompleteMultipartUpload delta"
+        );
+        assert_eq!(observed.http.unknown_post_success, start.unknown_post_success, "OTLP unknown POST delta");
+        assert_eq!(
+            observed.complete_operations.checked_sub(complete_operations_before),
+            Some(1),
+            "OTLP CompleteMultipartUpload operation count"
+        );
+    }
     assert!(
         observed.audits == expected,
         "audit IDs and objects must match each successful SDK PUT once"
