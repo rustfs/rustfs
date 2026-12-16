@@ -194,6 +194,32 @@ impl Intercept for HeadObjectTaggingCapture {
     }
 }
 
+/// Captures the native versioning capability omitted from the SDK's typed response.
+#[derive(Clone, Debug, Default)]
+struct NativeReplicaVersionCapture(Arc<std::sync::atomic::AtomicBool>);
+
+impl Intercept for NativeReplicaVersionCapture {
+    fn name(&self) -> &'static str {
+        "NativeReplicaVersionCapture"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), aws_sdk_s3::error::BoxError> {
+        let response = context.response();
+        self.0.store(
+            response.status().as_u16() == 200
+                && response.headers().get(rustfs_utils::http::REPLICA_VERSION_ADOPTION_HEADER)
+                    == Some(rustfs_utils::http::REPLICA_VERSION_ADOPTION_VALUE),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(())
+    }
+}
+
 /// Whether an edited bucket target still addresses the same remote service
 /// (endpoint, bucket, path style, TLS and identity), so a verdict learned
 /// about that service stays valid across the edit.
@@ -2419,6 +2445,29 @@ impl TargetClient {
                 Err(e) => Err(e.into()),
             }
         })
+    }
+
+    /// Before a target's first named write, discover native version adoption through
+    /// its authorized versioning response. A refusal or an older response keeps the
+    /// existing marker path. Successful PUTs remain the durable identity evidence.
+    pub(super) async fn confirms_native_replica_versions(&self, version: Option<Uuid>) -> bool {
+        if self.is_site_replication_peer()
+            || self.version_identity_capability() != VersionIdentityCapability::Unknown
+            || version.is_none_or(|id| id.is_nil())
+        {
+            return false;
+        }
+        let capture = NativeReplicaVersionCapture::default();
+        let result = self
+            .client
+            .get_bucket_versioning()
+            .bucket(&self.bucket)
+            .customize()
+            .interceptor(capture.clone())
+            .send()
+            .await;
+        result.is_ok_and(|versioning| replication_target_versioning_enabled(versioning.status.as_ref()))
+            && capture.0.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn head_object<'a>(

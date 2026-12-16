@@ -6086,7 +6086,9 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             rinfo.size = size;
             rinfo.replication_action = replication_action;
 
-            let (put_opts, is_multipart) = match replication_put_object_options_for_target(&tgt_client, &object_info) {
+            let adopt_version = tgt_client.confirms_native_replica_versions(object_info.version_id).await;
+            let options = replication_put_object_options_for_target(&tgt_client, &object_info, adopt_version);
+            let (put_opts, is_multipart) = match options {
                 Ok((put_opts, is_mp)) => (put_opts, is_mp),
                 Err(e) => {
                     // Unsupported source metadata (e.g. managed SSE) is a fail-closed
@@ -6336,7 +6338,9 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         // The target client has no metadata-only operation. Reuse the existing
         // object transport so metadata changes carry tags and object-lock state
         // atomically with the source version.
-        let (put_opts, is_multipart) = match replication_put_object_options_for_target(&tgt_client, &object_info) {
+        let adopt_version = tgt_client.confirms_native_replica_versions(object_info.version_id).await;
+        let options = replication_put_object_options_for_target(&tgt_client, &object_info, adopt_version);
+        let (put_opts, is_multipart) = match options {
             Ok((put_opts, is_mp)) => (put_opts, is_mp),
             Err(e) => {
                 fail_replicate_all_put_options(
@@ -8227,7 +8231,7 @@ mod tests {
 
         let mut operator_target = test_target_client("http://127.0.0.1:1".to_string());
         let (options, _) =
-            replication_put_object_options_for_target(&operator_target, &object_info).expect("put options must build");
+            replication_put_object_options_for_target(&operator_target, &object_info, false).expect("put options must build");
         assert_eq!(options.user_metadata.get(AMZ_SERVER_SIDE_ENCRYPTION), Some(&"aws:kms".to_string()));
         assert!(!options.user_metadata.contains_key(AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID));
 
@@ -8235,7 +8239,8 @@ mod tests {
             .expect("test target is uniquely owned")
             .site_peer_deployment_id = "peer-deployment".to_string();
         let site_peer = operator_target;
-        let (options, _) = replication_put_object_options_for_target(&site_peer, &object_info).expect("put options must build");
+        let (options, _) =
+            replication_put_object_options_for_target(&site_peer, &object_info, false).expect("put options must build");
         assert_eq!(options.user_metadata.get(AMZ_SERVER_SIDE_ENCRYPTION), Some(&"aws:kms".to_string()));
         assert_eq!(
             options.user_metadata.get(AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID),
@@ -8617,6 +8622,33 @@ mod tests {
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>target-bucket</Name><Prefix>object</Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{versions}</ListVersionsResult>"
             ),
         )
+    }
+
+    #[tokio::test]
+    async fn native_version_adoption_requires_a_successful_enabled_versioning_response() {
+        let version = Some(Uuid::new_v4());
+        for (status, advertised, expected) in [("Enabled", true, true), ("Enabled", false, false), ("Suspended", true, false)] {
+            let (endpoint, server) = spawn_scripted_target_server(1, move |line| {
+                assert!(line.starts_with("GET ") && line.contains("versioning"), "{line}");
+                let body = format!("<VersioningConfiguration><Status>{status}</Status></VersioningConfiguration>");
+                let mut response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len(),
+                );
+                if advertised {
+                    response.push_str(&format!(
+                        "{}: {}\r\n",
+                        rustfs_utils::http::REPLICA_VERSION_ADOPTION_HEADER,
+                        rustfs_utils::http::REPLICA_VERSION_ADOPTION_VALUE,
+                    ));
+                }
+                response + "\r\n" + &body
+            });
+            let target = test_target_client(endpoint);
+            assert_eq!(target.confirms_native_replica_versions(version).await, expected);
+            assert_eq!(target.version_identity_capability(), VersionIdentityCapability::Unknown);
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
     }
 
     fn computed_etag_head_response(version_id: &str, size: i64) -> String {
@@ -9884,7 +9916,7 @@ mod tests {
             let mut rinfo = replicate_all_target_info(&roi, &target);
             let action = resolve_heal_action(&target, &roi, info.clone(), &mut rinfo).await;
             assert!(matches!(action, Some((ReplicationAction::All, _))));
-            let (opts, _) = replication_put_object_options_for_target(&target, &info).unwrap();
+            let (opts, _) = replication_put_object_options_for_target(&target, &info, false).unwrap();
             let marker = opts.custom_header["x-amz-meta-rustfs-replication-source-version"]
                 .to_str()
                 .unwrap();

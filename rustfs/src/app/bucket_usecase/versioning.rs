@@ -15,6 +15,7 @@
 //! Bucket versioning use-case operations.
 
 use super::*;
+use crate::app::Answered;
 use crate::app::storage_api::bucket_usecase::bucket::{ObjectLockConfigExt as _, VersioningConfigExt as _};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 
@@ -24,8 +25,11 @@ const MAX_EXCLUDED_PREFIXES: usize = 100;
 const MAX_EXCLUDED_PREFIX_BYTES: usize = 1024;
 
 fn versioning_configuration_has_object_lock_incompatible_settings(config: &PersistedVersioningConfiguration) -> bool {
-    config.suspended()
-        || config.exclude_folders.unwrap_or(false)
+    config.suspended() || versioning_configuration_excludes_keys(config)
+}
+
+fn versioning_configuration_excludes_keys(config: &PersistedVersioningConfiguration) -> bool {
+    config.exclude_folders.unwrap_or(false)
         || config
             .excluded_prefixes
             .as_ref()
@@ -109,7 +113,7 @@ impl DefaultBucketUsecase {
     pub fn execute_get_bucket_versioning<'a>(
         &'a self,
         input: gateway_dto::GetBucketVersioningInput,
-    ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::GetBucketVersioningOutput>> {
+    ) -> BoxFuture<'a, rustfs_s3_types::S3Result<Answered<gateway_dto::GetBucketVersioningOutput>>> {
         tracing::Instrument::instrument(
             async move {
                 let Some(store) = self.object_store() else {
@@ -124,10 +128,18 @@ impl DefaultBucketUsecase {
                 let config = BucketVersioningSys::get(input.bucket.as_str())
                     .await
                     .map_err(ApiError::from)?;
-                Ok(gateway_dto::GetBucketVersioningOutput {
+                let supports_native_versions = config.enabled() && !versioning_configuration_excludes_keys(&config);
+                let mut response = Answered::new(gateway_dto::GetBucketVersioningOutput {
                     status: config.status.map(gateway_dto::Status::custom),
                     ..Default::default()
-                })
+                });
+                if supports_native_versions {
+                    response.headers.insert(
+                        rustfs_utils::http::REPLICA_VERSION_ADOPTION_HEADER,
+                        http::HeaderValue::from_static(rustfs_utils::http::REPLICA_VERSION_ADOPTION_VALUE),
+                    );
+                }
+                Ok(response)
             },
             tracing::debug_span!("execute_get_bucket_versioning"),
         )

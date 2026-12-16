@@ -60,10 +60,10 @@ impl Served for dto::GetBucketVersioning {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            let output = DefaultBucketUsecase::with_context(context)
+            DefaultBucketUsecase::with_context(context)
                 .execute_get_bucket_versioning(request.into_input())
-                .await?;
-            Ok(Resp::new(output))
+                .await
+                .map(super::resp::<Self>)
         })
     }
 }
