@@ -110,6 +110,33 @@ fn scanner_trigger_metrics_have_closed_reasons_and_initial_attempt_only() {
     assert_eq!(recorder.0.lock().expect("trigger counter recorder").len(), 23);
 }
 
+#[tokio::test]
+async fn paused_scanner_observes_movement_completed_during_generation_read() {
+    let (_temp_dir, store) = setup_scanner_cycle_store().await;
+    let lock = store
+        .new_ns_lock(RUSTFS_META_BUCKET, "leader.lock")
+        .await
+        .expect("scanner leader lock should be created");
+    let guard = lock
+        .get_write_lock(Duration::from_secs(1))
+        .await
+        .expect("scanner leader lock should be acquired");
+    let ctx = CancellationToken::new();
+    let movement_changed = Notify::new();
+    let observed_generation = 8;
+    let wait = wait_for_paused_scanner_movement(&ctx, &guard, &movement_changed, observed_generation, || {
+        // The atomic read sees the old generation just as another worker
+        // commits the change and broadcasts it.
+        movement_changed.notify_waiters();
+        observed_generation
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("movement completion must wake the scanner before its recovery poll")
+    );
+}
+
 // Tokio's default test runtime is current-thread: the recorder observes the
 // real spawned scheduler task without installing a process-global recorder.
 #[tokio::test]
