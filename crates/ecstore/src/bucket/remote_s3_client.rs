@@ -175,7 +175,12 @@ pub struct RemoteS3EndpointSpec {
 }
 
 impl RemoteS3EndpointSpec {
-    /// Full endpoint URL (`scheme://host[:port]`) as handed to the SDK.
+    /// Full endpoint URL (`scheme://host[:port]`) in its configured form.
+    ///
+    /// Replication destination identity (fingerprints persisted with retry
+    /// records) is derived from this form, so it keeps an explicit
+    /// scheme-default port. The SDK receives the parsed form instead; see
+    /// `sdk_endpoint_url`.
     pub fn endpoint_url(&self) -> String {
         let trimmed = self.endpoint.trim();
         if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
@@ -436,11 +441,35 @@ pub async fn build_remote_s3_config(spec: &RemoteS3EndpointSpec) -> Result<aws_s
     };
     let creds = remote_sdk_credentials(credentials, SystemTime::now()).map_err(RemoteS3ClientError::Credentials)?;
 
-    let endpoint = spec.endpoint_url();
-    let parsed_endpoint = Url::parse(&endpoint).map_err(|err| RemoteS3ClientError::InvalidEndpoint(err.to_string()))?;
+    let parsed_endpoint = parse_endpoint_url(spec)?;
     validate_remote_endpoint(&parsed_endpoint).map_err(RemoteS3ClientError::EndpointNotAllowed)?;
     let dns_resolver = build_remote_endpoint_dns_resolver(&parsed_endpoint)?;
-    build_remote_s3_config_with_creds_and_resolver(spec, creds, dns_resolver).await
+    build_remote_s3_config_with_creds_and_resolver(spec, &parsed_endpoint, creds, dns_resolver).await
+}
+
+fn parse_endpoint_url(spec: &RemoteS3EndpointSpec) -> Result<Url, RemoteS3ClientError> {
+    Url::parse(&spec.endpoint_url()).map_err(|err| RemoteS3ClientError::InvalidEndpoint(err.to_string()))
+}
+
+/// The endpoint handed to the SDK: the parsed URL, which has no
+/// scheme-default port.
+///
+/// SigV4 signs the host without a scheme-default port, while HTTP/2 sends the
+/// request URI authority verbatim as `:authority`. A stored `host:443` passed
+/// through unchanged therefore reaches the target, or a proxy that forwards
+/// `:authority` as `Host`, as a host that no longer matches the signature.
+///
+/// Besides dropping the default port, `Url` lowercases the host, encodes IDN
+/// hosts as punycode, and normalizes IP literals and percent-encoding.
+fn sdk_endpoint_url(endpoint: &Url) -> String {
+    let rendered = endpoint.as_str();
+    // `Url` serializes an empty path as `/`; omit it so an endpoint without a
+    // path stays a bare `scheme://authority`, as configured.
+    if endpoint.path() == "/" && endpoint.query().is_none() && endpoint.fragment().is_none() {
+        rendered.strip_suffix('/').unwrap_or(rendered).to_owned()
+    } else {
+        rendered.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -452,15 +481,16 @@ async fn build_remote_s3_config_with_resolver(
         return Err(RemoteS3ClientError::MissingCredentials);
     };
     let creds = remote_sdk_credentials(credentials, SystemTime::now()).map_err(RemoteS3ClientError::Credentials)?;
-    build_remote_s3_config_with_creds_and_resolver(spec, creds, dns_resolver).await
+    build_remote_s3_config_with_creds_and_resolver(spec, &parse_endpoint_url(spec)?, creds, dns_resolver).await
 }
 
 async fn build_remote_s3_config_with_creds_and_resolver(
     spec: &RemoteS3EndpointSpec,
+    endpoint: &Url,
     creds: SdkCredentials,
     dns_resolver: OutboundDnsResolver,
 ) -> Result<aws_sdk_s3::config::Builder, RemoteS3ClientError> {
-    let endpoint = spec.endpoint_url();
+    let endpoint = sdk_endpoint_url(endpoint);
     let http_client = build_aws_s3_http_client_for_spec_with_resolver(spec, dns_resolver).await?;
 
     let mut config_builder = S3Config::builder()
@@ -1465,6 +1495,74 @@ mod tests {
         assert!(
             headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
             "request must still be signed"
+        );
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordingUriConnector {
+        request_uris: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SmithyHttpConnector for RecordingUriConnector {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            self.request_uris
+                .lock()
+                .expect("recorded URI lock should not be poisoned")
+                .push(request.uri().to_string());
+            HttpConnectorFuture::ready(Ok(HttpResponse::new(
+                SmithyStatusCode::try_from(200_u16).expect("200 should be a valid response status"),
+                SdkBody::empty(),
+            )))
+        }
+    }
+
+    // See `sdk_endpoint_url` for why a scheme-default port must not reach the wire.
+    #[tokio::test]
+    async fn sdk_requests_leave_scheme_default_port_implicit() {
+        for (endpoint, secure, expected_authority, expected_path) in [
+            ("remote.example.com:443", true, "remote.example.com", Some("/bucket/")),
+            ("https://remote.example.com:443", false, "remote.example.com", Some("/bucket/")),
+            ("remote.example.com:80", false, "remote.example.com", Some("/bucket/")),
+            ("remote.example.com", true, "remote.example.com", Some("/bucket/")),
+            ("remote.example.com:9443", true, "remote.example.com:9443", Some("/bucket/")),
+            ("remote.example.com:443", false, "remote.example.com:443", Some("/bucket/")),
+            ("remote.example.com:80", true, "remote.example.com:80", Some("/bucket/")),
+            ("[fd00::1]:443", true, "[fd00::1]", Some("/bucket/")),
+            // The SDK joins an endpoint path to the request path itself; only the
+            // authority is asserted for a path-bearing endpoint.
+            ("remote.example.com:443/prefix", true, "remote.example.com", None),
+        ] {
+            let request_uris = Arc::new(Mutex::new(Vec::new()));
+            let connector = SharedHttpConnector::new(RecordingUriConnector {
+                request_uris: Arc::clone(&request_uris),
+            });
+            let config = build_remote_s3_config(&spec(endpoint, secure))
+                .await
+                .expect("spec should build")
+                .http_client(http_client_fn(move |_settings, _components| connector.clone()))
+                .build();
+            S3Client::from_conf(config)
+                .head_bucket()
+                .bucket("bucket")
+                .send()
+                .await
+                .expect("recording connector should accept the request");
+
+            let recorded = request_uris.lock().expect("recorded URI lock should not be poisoned");
+            let uri: Uri = recorded[0].parse().expect("recorded request URI should parse");
+            assert_eq!(
+                uri.authority().map(|authority| authority.as_str()),
+                Some(expected_authority),
+                "endpoint {endpoint} (secure={secure}) sent {uri}"
+            );
+            if let Some(expected_path) = expected_path {
+                assert_eq!(uri.path(), expected_path, "endpoint {endpoint} (secure={secure}) sent {uri}");
+            }
+        }
+        assert_eq!(
+            spec("remote.example.com:443", true).endpoint_url(),
+            "https://remote.example.com:443",
+            "the configured form, and the destination identity derived from it, must not change"
         );
     }
 
