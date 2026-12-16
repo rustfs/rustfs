@@ -2411,29 +2411,36 @@ fn bootstrap_sharded_allocator<'a>(
             });
         }
         let mut allocator = QuotaAllocatorLedger::new(data.bucket_incarnation, data.quota_revision, quota_limit);
+        let headroom = quota_limit - usage - growth;
         for (shard_index, initial_usage) in shard_usages.into_iter().enumerate() {
-            let shard_index = u16::try_from(shard_index).map_err(|_| StorageError::PartMissingOrCorrupt)?;
-            // Only positive bootstrap usage lets an older reader recreate a missing shard.
             // An empty requester must be materialized before receiving regular credit.
-            let growth_for_shard = if shard_index == data.shard_index && initial_usage > 0 {
-                growth
-            } else {
-                0
-            };
-            let amount = initial_usage
-                .checked_add(growth_for_shard)
-                .ok_or(StorageError::PartMissingOrCorrupt)?;
-            if amount == 0 {
+            if initial_usage == 0 {
                 continue;
             }
-            allocator.grants.insert(
-                Uuid::new_v4(),
-                AllocatorGrant {
-                    shard_index,
-                    amount,
-                    initial_usage,
-                },
-            );
+            let shard_index = u16::try_from(shard_index).map_err(|_| StorageError::PartMissingOrCorrupt)?;
+            let mut bundled = if shard_index == data.shard_index { growth } else { 0 };
+            let amount = initial_usage.checked_add(bundled).ok_or(StorageError::PartMissingOrCorrupt)?;
+            let mut pieces = split_issued_grant_amounts(amount, amount, amount + headroom);
+            // Every grant must carry positive initial usage for an older reader to
+            // reconstruct a missing shard. If the seed is too small, let the normal
+            // refill publish the growth after materializing the requester.
+            if pieces.len() as u64 > initial_usage {
+                pieces = split_issued_grant_amounts(initial_usage, initial_usage, initial_usage + headroom);
+                bundled = 0;
+            }
+            for amount in pieces {
+                let extra = bundled.min(amount - 1);
+                bundled -= extra;
+                allocator.grants.insert(
+                    Uuid::new_v4(),
+                    AllocatorGrant {
+                        shard_index,
+                        amount,
+                        initial_usage: amount - extra,
+                    },
+                );
+            }
+            debug_assert_eq!(bundled, 0);
         }
         allocator.generation = SHARDED_BOOTSTRAP_GENERATION;
         save_allocator_locked(Arc::clone(store), &data.allocator_object, &allocator, allocator_guard).await?;
@@ -5224,6 +5231,36 @@ mod tests {
             load_shard_locked(Arc::clone(&job.store), &object).await,
             Err(StorageError::ConfigNotFound)
         ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_quota_reuses_bootstrap_credit_after_shrinking_an_existing_object() {
+        let opts = ObjectOptions::default();
+        let other = (0..100)
+            .map(|i| format!("other-{i}"))
+            .find(|key| shard_index(key) != shard_index("seed"))
+            .expect("a different shard");
+        for (capacity, filled, retained) in [(10, 10, 5), (12, 10, 9), (100, 100, 75), (4096, 4096, 2048)] {
+            // The fixture writes a ten-byte seed before enabling sharded quotas.
+            let limit = capacity as u64;
+            let (_dirs, job) = sharded_reconciliation_fixture(limit).await;
+            if filled > 10 {
+                put_test_object(&job, "seed", filled, &opts)
+                    .await
+                    .expect("grow during bootstrap");
+            }
+            put_test_object(&job, "seed", retained, &opts).await.expect("shrink");
+            put_test_object(&job, &other, capacity - retained, &opts)
+                .await
+                .expect("reuse bootstrap credit on another shard");
+            assert_eq!(exact_bucket_usage(&job.store, &job.bucket, None).await.expect("usage"), limit);
+            assert!(matches!(
+                put_test_object(&job, "extra", 1, &opts).await,
+                Err(StorageError::QuotaExceeded { current, limit: cap }) if current == limit && cap == limit
+            ));
+            drain_reconciliation_scheduler(&job).await;
+        }
     }
 
     #[tokio::test]

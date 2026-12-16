@@ -12435,6 +12435,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "hashbrown 0.17.2",
  "hex-simd",
  "hmac 0.13.0",
  "hotpath",

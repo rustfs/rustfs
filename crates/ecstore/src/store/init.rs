@@ -15,7 +15,7 @@
 use super::*;
 use crate::core::pools::{
     PoolMetaReplicaState, PoolMetaWriteState, local_decommission_queue_prefix, persist_pool_meta_identity_for_attested_pools,
-    persist_pool_meta_identity_for_startup, pool_meta_has_active_decommission,
+    persist_pool_meta_identity_for_startup, pool_meta_decommission_recovery_snapshot_changed, pool_meta_has_active_decommission,
 };
 use crate::erasure::coding::encode::init_encode_queue_budget;
 use crate::runtime::instance::InstanceContext;
@@ -420,7 +420,7 @@ async fn reconcile_local_decommission_after_init(store: &Arc<ECStore>, rx: Cance
     if !resume_required {
         return Ok(());
     }
-    if !published && !pool_meta_has_active_decommission(&*store.pool_meta.read().await) {
+    if !published && pool_meta_decommission_recovery_snapshot_changed(&*store.pool_meta.read().await, &pool_meta) {
         return Err(Error::other(
             "decommission worker recovery deferred while data movement operation gate is busy",
         ));

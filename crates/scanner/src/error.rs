@@ -45,6 +45,14 @@ pub enum ScannerError {
     #[error("Scanner error: failed to read persisted scanner cycle state: {0}")]
     CycleStateUnavailable(String),
 
+    /// The current statistics object could not be read at its required quorum.
+    #[error("Scanner error: failed to read scanner usage epoch floor from {path}: {source}")]
+    UsageFloorQuorum {
+        path: String,
+        #[source]
+        source: Box<crate::StorageError>,
+    },
+
     /// A remote namespace scanner request ID was already accepted.
     #[error("Remote namespace scanner request replay detected")]
     RemoteRequestReplay,

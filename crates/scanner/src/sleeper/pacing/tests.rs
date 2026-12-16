@@ -42,7 +42,7 @@ fn debt_boundaries_and_overflow() {
     debt.charge(PACING_QUANTUM + Duration::from_nanos(1), now);
     assert!(debt.due(config, now));
     debt.reset();
-    for _ in 0..PACING_MAX_OBJECTS - 1 {
+    for _ in 0..PACING_MAX_OPERATIONS - 1 {
         debt.charge(Duration::from_nanos(1), now);
     }
     assert!(!debt.due(config, now));
@@ -111,7 +111,7 @@ async fn aged_debt_is_repaid_at_the_next_folder_boundary() {
     let mut debt = PacingDebt::default();
     sleeper.pace_object(&mut debt, Duration::from_micros(20)).await;
     tokio::time::advance(PACING_MAX_AGE).await;
-    sleeper.sleep_folder_paced(&mut debt).await;
+    sleeper.pace_directory(&mut debt, Duration::from_micros(20)).await;
     assert_eq!(debt.pending, Duration::ZERO);
     assert_eq!(debt.batches, 1);
 }
@@ -213,12 +213,11 @@ async fn disk_bound_pacing_does_not_repeat_global_foreground_backoff() {
     // The first operation consumes the token bucket's one-operation burst.
     sleeper.admit_disk_io(1, 0).await;
     let begin = Instant::now();
-    sleeper.sleep_folder_paced(&mut debt).await;
-    assert_eq!(
-        begin.elapsed(),
-        SCANNER_DISK_IO_BUDGET_MAX_WAIT + Duration::from_millis(2),
-        "the per-disk budget and preset folder gap must still apply"
-    );
+    sleeper.admit_disk_io(1, 0).await;
+    sleeper.pace_directory(&mut debt, Duration::from_micros(20)).await;
+    assert_eq!(begin.elapsed(), SCANNER_DISK_IO_BUDGET_MAX_WAIT);
+    assert_eq!(debt.pending(), Duration::from_micros(40));
+    assert_eq!(debt.charged_objects, 100);
     assert_eq!(
         scanner_disk_io_budget_status()
             .into_iter()
@@ -227,6 +226,24 @@ async fn disk_bound_pacing_does_not_repeat_global_foreground_backoff() {
             .charged_ops,
         2
     );
+}
+
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn cheap_directory_opens_batch_and_slow_opens_keep_the_configured_delay() {
+    let _idle = IdleGuard::enabled();
+    let sleeper = DynamicSleeper::new(ScannerSpeed::Default);
+    let mut debt = PacingDebt::default();
+    let start = Instant::now();
+    for _ in 0..100 {
+        sleeper.pace_directory(&mut debt, Duration::from_micros(20)).await;
+    }
+    sleeper.flush_pacing(&mut debt).await;
+    assert_eq!(start.elapsed(), Duration::from_millis(4));
+    let start = Instant::now();
+    sleeper.pace_directory(&mut debt, Duration::from_millis(5)).await;
+    assert_eq!(start.elapsed(), Duration::from_millis(10));
+    assert_eq!(debt.charged_objects, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -246,7 +263,7 @@ async fn foreground_backoff_flushes_tail_without_double_charging_or_max_wait_cap
     let _foreground = ForegroundGuard;
     crate::set_foreground_read_activity(25);
     let start = Instant::now();
-    sleeper.sleep_folder_paced(&mut debt).await;
+    sleeper.pace_directory(&mut debt, Duration::from_micros(20)).await;
     assert_eq!(start.elapsed(), Duration::from_millis(250));
     assert_eq!(debt.pending, Duration::ZERO);
     assert_eq!(debt.batches, 1);
