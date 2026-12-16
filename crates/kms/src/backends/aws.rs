@@ -61,15 +61,17 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use async_trait::async_trait;
+use aws_config::SdkConfig;
 use aws_sdk_kms::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_kms::types::{DataKeySpec, KeySpec as AwsKeySpec, KeyState as AwsKeyState, KeyUsageType, Tag};
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_types::Blob;
 use jiff::ZonedDateTime;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use super::{BackendCapabilities, ExpiredKeyRemoval, KmsBackend, empty_key_page, list_keys_page_size};
-use crate::config::{BackendConfig, KmsConfig};
+use crate::config::{AwsKmsConfig, BackendConfig, KmsConfig};
 use crate::encryption::{DataKeyEnvelope, is_data_key_envelope};
 use crate::error::{KmsError, Result};
 use crate::policy::{self, AttemptError, ErrorClass, OpClass, RetryPolicy, classify_status};
@@ -306,6 +308,25 @@ fn native_ciphertext(ciphertext: &[u8]) -> Result<Cow<'_, [u8]>> {
     Ok(Cow::Owned(envelope.encrypted_key))
 }
 
+/// The endpoint handed to the SDK: the parsed URL, which has no
+/// scheme-default port.
+///
+/// SigV4 signs the host without a scheme-default port, while HTTP/2 sends the
+/// request URI authority verbatim as `:authority`. A configured `host:443`
+/// passed through unchanged therefore reaches the endpoint, or a proxy that
+/// forwards `:authority` as `Host`, as a host that no longer matches the
+/// signature. The stored configuration keeps the form the operator wrote.
+fn sdk_endpoint_url(endpoint: &Url) -> String {
+    let rendered = endpoint.as_str();
+    // `Url` serializes an empty path as `/`; omit it so an endpoint without a
+    // path stays a bare `scheme://authority`, as configured.
+    if endpoint.path() == "/" && endpoint.query().is_none() && endpoint.fragment().is_none() {
+        rendered.strip_suffix('/').unwrap_or(rendered).to_owned()
+    } else {
+        rendered.to_owned()
+    }
+}
+
 impl AwsKmsBackend {
     /// Build the backend from a KMS configuration.
     ///
@@ -326,25 +347,31 @@ impl AwsKmsBackend {
         if let Some(region) = &aws_backend_config.region {
             loader = loader.region(aws_sdk_kms::config::Region::new(region.clone()));
         }
-        let sdk_config = loader.load().await;
+        Self::from_sdk_config(&config, &aws_backend_config, &loader.load().await)
+    }
+
+    /// Build the backend from the loaded shared SDK configuration.
+    fn from_sdk_config(config: &KmsConfig, aws_backend_config: &AwsKmsConfig, sdk_config: &SdkConfig) -> Result<Self> {
         let Some(region) = sdk_config.region() else {
             return Err(KmsError::configuration_error(
                 "AWS KMS backend could not resolve a region; set the backend region or AWS_REGION",
             ));
         };
 
-        let mut builder = aws_sdk_kms::config::Builder::from(&sdk_config)
+        let mut builder = aws_sdk_kms::config::Builder::from(sdk_config)
             // `crate::policy` owns retries and timeouts; leaving the SDK's own
             // retry loop enabled would multiply the configured attempt budget
             // and replay mutations the policy deliberately runs once.
             .retry_config(aws_sdk_kms::config::retry::RetryConfig::disabled());
         if let Some(endpoint_url) = &aws_backend_config.endpoint_url {
-            builder = builder.endpoint_url(endpoint_url);
+            let parsed = Url::parse(endpoint_url)
+                .map_err(|error| KmsError::configuration_error(format!("AWS KMS endpoint URL is invalid: {error}")))?;
+            builder = builder.endpoint_url(sdk_endpoint_url(&parsed));
         }
 
         Ok(Self::with_client(
             aws_sdk_kms::Client::from_conf(builder.build()),
-            &config,
+            config,
             aws_backend_config.endpoint_url.as_deref().unwrap_or_default(),
             region.as_ref(),
         ))
@@ -891,11 +918,16 @@ impl KmsBackend for AwsKmsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_sdk_kms::config::SharedCredentialsProvider;
     use aws_sdk_kms::config::{BehaviorVersion, Credentials, Region};
     use aws_smithy_http_client::test_util::{NeverClient, ReplayEvent, StaticReplayClient};
+    use aws_smithy_runtime_api::client::http::{HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn};
+    use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+    use aws_smithy_runtime_api::http::StatusCode;
     use aws_smithy_types::body::SdkBody;
     use base64_simd::STANDARD as BASE64;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     /// AWS KMS speaks awsJson1_1; every request goes to `/` on the regional
     /// endpoint, so the replayed request side carries no useful assertion.
@@ -987,6 +1019,98 @@ mod tests {
     fn capabilities_snapshot(capabilities: BackendCapabilities) -> std::collections::BTreeMap<String, bool> {
         serde_json::from_value(serde_json::to_value(capabilities).expect("capabilities should serialize"))
             .expect("capabilities should deserialize into a flat bool map")
+    }
+
+    /// Records the URI of every request and answers with a fixed body.
+    #[derive(Debug, Clone)]
+    struct RecordingUriConnector {
+        request_uris: Arc<Mutex<Vec<String>>>,
+        body: String,
+    }
+
+    impl HttpConnector for RecordingUriConnector {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            self.request_uris
+                .lock()
+                .expect("recorded URI lock should not be poisoned")
+                .push(request.uri().to_string());
+            let mut response = HttpResponse::new(
+                StatusCode::try_from(200_u16).expect("200 should be a valid response status"),
+                SdkBody::from(self.body.clone()),
+            );
+            response.headers_mut().insert("content-type", "application/x-amz-json-1.1");
+            HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+
+    // See `sdk_endpoint_url` for why a scheme-default port must not reach the wire.
+    #[tokio::test]
+    async fn sdk_requests_leave_scheme_default_port_implicit() {
+        for (endpoint, expected_authority) in [
+            ("https://kms.example.com:443", "kms.example.com"),
+            ("https://kms.example.com:443/", "kms.example.com"),
+            ("http://kms.example.com:80", "kms.example.com"),
+            ("https://kms.example.com", "kms.example.com"),
+            ("https://kms.example.com:8443", "kms.example.com:8443"),
+            ("http://kms.example.com:443", "kms.example.com:443"),
+            ("https://[fd00::1]:443", "[fd00::1]"),
+            ("https://kms.example.com:443/prefix", "kms.example.com"),
+        ] {
+            let request_uris = Arc::new(Mutex::new(Vec::new()));
+            let connector = SharedHttpConnector::new(RecordingUriConnector {
+                request_uris: Arc::clone(&request_uris),
+                body: key_metadata_json("recorded-key", "Enabled").to_string(),
+            });
+            let sdk_config = SdkConfig::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-east-1"))
+                .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                    "AKIDTEST", "secret", None, None, "recorded",
+                )))
+                .http_client(http_client_fn(move |_settings, _components| connector.clone()))
+                .build();
+            let mut config = aws_config(endpoint, "us-east-1");
+            config.allow_insecure_dev_defaults = true;
+            let BackendConfig::Aws(aws_backend_config) = &config.backend_config else {
+                panic!("AWS constructor must create an AWS backend configuration");
+            };
+            let backend = AwsKmsBackend::from_sdk_config(&config, aws_backend_config, &sdk_config)
+                .unwrap_or_else(|error| panic!("endpoint {endpoint} should build: {error}"));
+
+            backend
+                .describe_key(DescribeKeyRequest {
+                    key_id: "recorded-key".to_string(),
+                })
+                .await
+                .unwrap_or_else(|error| panic!("endpoint {endpoint} should accept the request: {error}"));
+
+            let recorded = request_uris.lock().expect("recorded URI lock should not be poisoned");
+            assert_eq!(recorded.len(), 1, "endpoint {endpoint} sent {recorded:?}");
+            let uri: http::Uri = recorded[0].parse().expect("recorded request URI should parse");
+            assert_eq!(
+                uri.authority().map(|authority| authority.as_str()),
+                Some(expected_authority),
+                "endpoint {endpoint} sent {uri}"
+            );
+            let BackendConfig::Aws(aws_backend_config) = &config.backend_config else {
+                unreachable!("checked above");
+            };
+            assert_eq!(
+                aws_backend_config.endpoint_url.as_deref(),
+                Some(endpoint),
+                "the configured endpoint must not be rewritten"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unparsable_endpoint_is_a_configuration_error() {
+        let error = AwsKmsBackend::new(aws_config("https://kms example.com", "us-east-1"))
+            .await
+            .err()
+            .expect("an unparsable endpoint must not build a backend");
+
+        assert!(matches!(error, KmsError::ConfigurationError { .. }), "unexpected error: {error:?}");
     }
 
     #[tokio::test]
