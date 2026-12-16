@@ -4860,7 +4860,7 @@ pub(crate) fn rename_all_with_precondition_and_parent_sync_std(
             let pinned = preparation
                 .parent_guard
                 .as_mut()
-                .and_then(Vec::pop)
+                .and_then(ExistingBaseDirectoryGuard::pop)
                 .ok_or_else(|| io::Error::other("source metadata parent was not pinned"))?;
             let opened = std::fs::File::from(pinned);
             fsync_directory_handle_std(parent, Some(&opened))?;
@@ -5159,7 +5159,7 @@ fn open_existing_directory_below_base_std(
             Mode::empty(),
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
         ) {
-            Ok(leaf) => return Ok(vec![leaf]),
+            Ok(leaf) => return Ok(smallvec::smallvec![leaf]),
             Err(rustix::io::Errno::NOSYS) => {}
             Err(err) => return Err(err.into()),
         }
@@ -5175,7 +5175,7 @@ fn open_existing_directory_below_base_std(
             Mode::empty(),
         )?
     };
-    let mut parents = vec![base];
+    let mut parents: ExistingBaseDirectoryGuard = smallvec::smallvec![base];
     for component in relative.components() {
         let Component::Normal(component) = component else { continue };
         let parent = parents
@@ -7081,7 +7081,8 @@ impl ExistingBaseDirectoryGuard {
 }
 
 #[cfg(unix)]
-pub(crate) type ExistingBaseDirectoryGuard = Vec<std::os::fd::OwnedFd>;
+// Pin the bucket plus three key components inline. Longer paths keep every descriptor.
+pub(crate) type ExistingBaseDirectoryGuard = smallvec::SmallVec<[std::os::fd::OwnedFd; 4]>;
 
 #[cfg(all(not(unix), not(windows)))]
 pub(crate) type ExistingBaseDirectoryGuard = ();
@@ -7154,7 +7155,7 @@ struct LinuxCommitDirectories {
     destination_path: PathBuf,
     source: std::sync::OnceLock<LinuxCommitDirectory>,
     destination: std::sync::OnceLock<LinuxCommitDirectory>,
-    destination_ancestors: std::sync::OnceLock<Vec<std::fs::File>>,
+    destination_ancestors: std::sync::OnceLock<smallvec::SmallVec<[std::fs::File; 4]>>,
     destination_base: PathBuf,
 }
 
@@ -9074,7 +9075,7 @@ pub(crate) fn sync_multipart_owned_record_parents_options(
             return Ok(());
         }
         #[cfg(unix)]
-        if let Some(fd) = pinned_parents.as_mut().and_then(Vec::pop) {
+        if let Some(fd) = pinned_parents.as_mut().and_then(ExistingBaseDirectoryGuard::pop) {
             let opened = std::fs::File::from(fd);
             fsync_directory_handle_std(directory, Some(&opened))?;
         } else {
@@ -9905,7 +9906,7 @@ pub(crate) fn mkdir_all_below_existing_base_std(
             }
             base
         };
-        let mut parents = vec![base];
+        let mut parents: ExistingBaseDirectoryGuard = smallvec::smallvec![base];
 
         #[cfg(test)]
         let mut walked_path = base_dir.to_path_buf();
@@ -10756,6 +10757,28 @@ mod tests {
         assert_eq!(default_global_file_sync_limit(64, 1024), MAX_GLOBAL_FILE_SYNCS);
         assert_eq!(default_global_file_sync_limit(64, 128), 64);
         assert_eq!(default_global_file_sync_limit(0, 0), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_guards_pin_each_parent_across_inline_capacity() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempdir().expect("disk");
+        let publication = PublicationRoot::new(root.path()).expect("root");
+        let base = root.path().join("bucket");
+        std::fs::create_dir(&base).expect("bucket");
+        for (name, count) in [("key", 2), ("a/b/key", 4), ("a/b/c/d/e/f/g/h/key", 10)] {
+            let dst = base.join(name);
+            let guards = super::mkdir_all_below_existing_base_std(&dst, &base, &publication).expect("pinned directory chain");
+            assert_eq!(guards.len(), count);
+            assert_eq!(guards.spilled(), count > 4, "shallow metadata paths should not allocate guard storage");
+            for (fd, ancestor) in guards.into_iter().rev().zip(dst.ancestors()) {
+                let pinned = std::fs::File::from(fd).metadata().expect("pinned descriptor");
+                let actual = std::fs::metadata(ancestor).expect("directory still present");
+                assert_eq!((pinned.dev(), pinned.ino()), (actual.dev(), actual.ino()));
+            }
+        }
     }
 
     #[cfg(unix)]
