@@ -29,7 +29,16 @@ impl FakeBackend {
             .map_err(|_| s3_error!(ServiceUnavailable, "fake target body limiter closed"))?;
         let headers = req.headers;
         let input = req.input;
-        let (assign_own, drop_unlisted, require_checksum, ignore_source_etags, drop_replica_marker, limits, versioned) = {
+        let (
+            assign_own,
+            drop_unlisted,
+            require_checksum,
+            ignore_source_etags,
+            drop_replica_marker,
+            limits,
+            versioned,
+            locked_by_default,
+        ) = {
             let state = lock(&self.store);
             (
                 state.assign_own_version_ids,
@@ -39,11 +48,13 @@ impl FakeBackend {
                 state.drop_replica_source_version_marker,
                 state.limits,
                 bucket_versioned(&state, input.bucket.as_str()),
+                bucket_default_retention(&state, input.bucket.as_str()),
             )
         };
         let transport = TransportSnapshot::from_headers(&headers);
+        // A default retention locks the version as surely as lock headers do.
         if require_checksum
-            && transport.object_lock_params
+            && (transport.object_lock_params || locked_by_default)
             && transport.content_md5.is_none()
             && transport.checksum_headers.is_empty()
         {
