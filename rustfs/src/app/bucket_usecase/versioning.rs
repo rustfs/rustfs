@@ -110,7 +110,7 @@ fn validate_bucket_versioning_update<'a>(
 
 impl DefaultBucketUsecase {
     /// The bucket's versioning status. A bucket that never configured versioning answers no status.
-    pub fn execute_get_bucket_versioning<'a>(
+    pub(crate) fn execute_get_bucket_versioning<'a>(
         &'a self,
         input: gateway_dto::GetBucketVersioningInput,
     ) -> BoxFuture<'a, rustfs_s3_types::S3Result<Answered<gateway_dto::GetBucketVersioningOutput>>> {
