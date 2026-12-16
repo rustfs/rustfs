@@ -15044,6 +15044,8 @@ mod tests {
             }
 
             let file_infos = rename_commit_fileinfos(object, DISKS, "early-old-dir-quorum-etag");
+            // Exercise a successful tail before timeout, even when the last disk is slow.
+            let grace = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_EARLY_ACK_TAIL_GRACE);
             let barrier = rename_fanout_barrier::arm(object, 3, rename_fanout_barrier::PHASE_RENAME);
             let mut rename = Box::pin(SetDisks::rename_data_owned(
                 &disks,
@@ -15071,12 +15073,16 @@ mod tests {
             );
             let tail_drain = commit.tail_drain.expect("early ACK must return a tail drain");
 
+            grace
+                .wait_until_paused_before(tokio::time::Instant::now() + BARRIER_PAUSE_GUARD)
+                .await;
             barrier.release();
             let outcome = tokio::time::timeout(BARRIER_PAUSE_GUARD, tail_drain)
                 .await
                 .expect("the paused majority-vote disk must drain after release")
                 .expect("background tail task must join")
                 .expect("a committed early-ACK tail must return final observations");
+            drop(grace);
             let cleanup_indexes: Vec<_> = outcome.cleanup.iter().map(|target| target.disk_index).collect();
             assert_eq!(
                 cleanup_indexes,

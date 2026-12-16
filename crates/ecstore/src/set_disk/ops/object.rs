@@ -28686,6 +28686,8 @@ mod put_object_tmp_cleanup_tests {
             }
 
             let rename_tasks = rename_fanout_barrier::observe_tasks(object);
+            // Keep the first tail in its grace period while the second PUT reaches the lock.
+            let grace = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_EARLY_ACK_TAIL_GRACE);
             let rename_barrier = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_RENAME);
             let first_store = Arc::clone(&set_disks);
             let first = tokio::spawn(async move {
@@ -28714,10 +28716,14 @@ mod put_object_tmp_cleanup_tests {
                     .put_object(bucket, object, &mut reader, &ObjectOptions::default())
                     .await
             });
+            second_namespace_barrier.wait_until_paused().await;
+            grace
+                .wait_until_paused_before(tokio::time::Instant::now() + Duration::from_secs(30))
+                .await;
             second_namespace_barrier.release_and_wait_until_namespace_pending().await;
             tokio::task::yield_now().await;
             assert!(
-                !second.is_finished(),
+                !second.is_finished() && !second_namespace_barrier.namespace_acquired(),
                 "second writer must remain blocked until the first early-ACK tail drain releases the namespace lock"
             );
 
@@ -28730,6 +28736,7 @@ mod put_object_tmp_cleanup_tests {
             })
             .await
             .expect("early-ACK tail rename should drain after release");
+            drop(grace);
             second
                 .await
                 .expect("second overwrite task should join")
