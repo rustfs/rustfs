@@ -318,9 +318,17 @@ pub fn register_tier_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
         AdminOperation(&GetTierMutation {}),
     )?;
 
-    let tier_mutation_path = format!("{ADMIN_PREFIX}/v3/tier/{{tier}}/mutations/{{mutation_id}}");
-    r.insert(Method::GET, &tier_mutation_path, AdminOperation(&GetTierMutation {}))?;
-    r.insert(Method::DELETE, &tier_mutation_path, AdminOperation(&CancelTierMutation {}))?;
+    r.insert(
+        Method::GET,
+        format!("{ADMIN_PREFIX}/v3/tier/{{tier}}/mutations/{{mutation_id}}").as_str(),
+        AdminOperation(&GetTierMutation {}),
+    )?;
+
+    r.insert(
+        Method::DELETE,
+        format!("{ADMIN_PREFIX}/v3/tier/{{tier}}/mutations/{{mutation_id}}").as_str(),
+        AdminOperation(&CancelTierMutation {}),
+    )?;
 
     r.insert(
         Method::DELETE,
