@@ -223,6 +223,18 @@ async fn create_user_scoped_to(buckets: [&str; 2]) {
         .expect("attach scoped policy");
 }
 
+async fn assert_missing_lifecycle(client: &Client, bucket: &str) {
+    let error = client
+        .get_bucket_lifecycle_configuration()
+        .bucket(bucket)
+        .send()
+        .await
+        .expect_err("no lifecycle configuration is stored");
+    assert_eq!(error.raw_response().map(|response| response.status().as_u16()), Some(404));
+    assert_eq!(error.code(), Some("NoSuchLifecycleConfiguration"));
+    assert_eq!(error.message(), Some("The lifecycle configuration does not exist"));
+}
+
 /// The three reads answer what is stored, refuse a missing bucket and a missing configuration
 /// with their own codes, and refuse a caller allowed on other buckets only, for an ordinary and a
 /// reserved-shaped name alike.
@@ -255,6 +267,7 @@ async fn the_configuration_reads_answer_what_is_stored(server: RustFSServer) {
         assert_answers_what_is_stored(&root, bucket).await;
     }
 
+    assert_missing_lifecycle(&root, EMPTY_BUCKETS[0]).await;
     assert_stored_configuration_wire(&server).await;
 
     server.shutdown().await;
@@ -679,6 +692,7 @@ async fn lifecycle_delete_preserves_responses_and_storage(server: RustFSServer) 
         assert_eq!(lifecycle_xml_on_disk(bucket).await, LIFECYCLE, "{label} preserves bytes");
     }
 
+    assert_missing_lifecycle(&root, configured).await;
     let missing = root.delete_bucket_lifecycle().bucket("a3-delete-missing").send().await;
     let error = missing.expect_err("missing bucket is refused");
     assert_eq!(
