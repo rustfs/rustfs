@@ -2053,6 +2053,30 @@ fn test_legacy_pending_retry_json_remains_readable() {
 }
 
 #[test]
+fn test_site_replication_bucket_target_omits_scheme_default_port() {
+    let state = SiteReplicationState {
+        service_account_access_key: "svc".to_string(),
+        ..Default::default()
+    };
+    for (url, expected) in [
+        ("https://remote.example.com", "remote.example.com"),
+        ("https://remote.example.com:443", "remote.example.com"),
+        ("http://remote.example.com:80", "remote.example.com"),
+        ("https://remote.example.com:9443", "remote.example.com:9443"),
+        ("http://remote.example.com:9000", "remote.example.com:9000"),
+    ] {
+        let remote = PeerInfo {
+            deployment_id: "remote".to_string(),
+            ..peer("remote", url)
+        };
+        let target = site_replication_bucket_target_for_peer(&TEST_HOST, "photos", &state, &remote, "secret", None)
+            .expect("build target")
+            .expect("target exists");
+        assert_eq!(target.endpoint, expected, "{url}");
+    }
+}
+
+#[test]
 fn test_site_replication_bucket_target_replaces_tls_and_preserves_operational_fields() {
     let local = PeerInfo {
         deployment_id: "local".to_string(),
