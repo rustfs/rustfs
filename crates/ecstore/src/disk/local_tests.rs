@@ -1529,6 +1529,139 @@ async fn read_version_delete_marker_never_enters_inline_shard_math() {
 }
 
 #[tokio::test]
+async fn read_version_prefetches_the_selected_external_part_in_one_job() {
+    let store = tempfile::tempdir().expect("test disk");
+    let endpoint = Endpoint::try_from(store.path().to_str().expect("path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let bucket = "bucket";
+    let object = "versioned-object";
+    ensure_test_volume(&disk, bucket).await;
+    let root = store.path().join(bucket).join(object);
+    let version = Uuid::new_v4();
+    let data_dir = Uuid::new_v4();
+    let part = root.join(data_dir.to_string()).join("part.1");
+    fs::create_dir_all(part.parent().expect("part directory"))
+        .await
+        .expect("data dir");
+    let mut meta = FileMeta::default();
+    let mut external = test_file_info(object, version, Some(data_dir), None);
+    external.mod_time = Some(OffsetDateTime::now_utc() - time::Duration::seconds(60));
+    meta.add_version(external).expect("old version");
+    let mut inline = test_file_info(object, Uuid::new_v4(), Some(Uuid::new_v4()), Some(Bytes::from_static(b"current")));
+    inline.set_inline_data();
+    meta.add_version(inline).expect("current version");
+    let xl = root.join(STORAGE_FORMAT_FILE);
+    fs::write(&xl, meta.marshal_msg().expect("xl.meta")).await.expect("metadata");
+    let read = ReadOptions {
+        read_data: true,
+        ..Default::default()
+    };
+    let id = version.to_string();
+    let head = disk
+        .read_version("", bucket, object, &id, &ReadOptions::default())
+        .await
+        .expect("metadata only");
+    assert_eq!(head.version_id, Some(version));
+    assert!(head.data.is_none());
+    let current = disk
+        .read_version("", bucket, object, "", &read)
+        .await
+        .expect("inline version");
+    assert_eq!(current.data.as_deref(), Some(b"current".as_slice()));
+
+    // A missing part is not a missing version, even for an explicit version ID.
+    let missing_part = disk
+        .read_version("", bucket, object, &id, &read)
+        .await
+        .expect_err("missing part");
+    assert_eq!(missing_part, DiskError::FileNotFound);
+    fs::write(&part, b"x").await.expect("old part");
+    let before = disk.blocking_queue.submitted_jobs_for_test();
+    let old = disk
+        .read_version("", bucket, object, &id, &read)
+        .await
+        .expect("external version");
+    assert_eq!(old.version_id, Some(version));
+    assert_eq!(old.data.as_deref(), Some(b"x".as_slice()));
+    assert!(!old.inline_data());
+    assert_eq!(
+        disk.blocking_queue.submitted_jobs_for_test() - before,
+        1,
+        "metadata and eligible part should share one job"
+    );
+
+    fs::remove_file(&xl).await.expect("remove metadata");
+    let missing_meta = disk
+        .read_version("", bucket, object, &id, &read)
+        .await
+        .expect_err("missing metadata");
+    assert_eq!(missing_meta, DiskError::FileVersionNotFound);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn read_version_cancelled_after_metadata_does_not_open_external_part() {
+    use crate::disk::io_admission::{test_resource_units, with_optional_resource_unit};
+    use os::prepared_publication_test_hooks::{Stage, install_at};
+
+    let store = tempfile::tempdir().expect("test disk");
+    let endpoint = Endpoint::try_from(store.path().to_str().expect("path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let bucket = "bucket";
+    let object = "cancelled-prefetch";
+    ensure_test_volume(&disk, bucket).await;
+    let dir = Uuid::new_v4();
+    let root = disk.io_get_object_path(bucket, object).expect("object");
+    let xl = root.join(STORAGE_FORMAT_FILE);
+    let part = root.join(dir.to_string()).join("part.1");
+    fs::create_dir_all(root.join(dir.to_string())).await.expect("part directory");
+    fs::write(&part, b"x").await.expect("part");
+    fs::write(&xl, test_meta(test_file_info(object, Uuid::new_v4(), Some(dir), None)))
+        .await
+        .expect("metadata");
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let _pause = install_at(Stage::MetadataReadAfterRead, &xl, move || {
+        let _ = started.send(());
+        let _ = resume.blocking_recv();
+    });
+    let (opened, mut observed) = tokio::sync::oneshot::channel();
+    let _probe = install_at(Stage::MetadataReadAfterOpen, &part, move || {
+        let _ = opened.send(());
+    });
+    let (unit, gates) = test_resource_units(1);
+    let opts = ReadOptions {
+        read_data: true,
+        ..Default::default()
+    };
+    with_optional_resource_unit(Some(unit), async {
+        let read = disk.read_version("", bucket, object, "", &opts);
+        tokio::select! {
+            result = read => panic!("read completed before the metadata barrier: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), waiting) => result.expect("metadata barrier").expect("worker"),
+        }
+    })
+    .await;
+    assert_eq!(gates[0].snapshot().active, 1);
+    release.send(()).expect("resume after cancelling the read");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gates[0].snapshot().active != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker completion");
+    assert_eq!(observed.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+    // Prove the layout and hook would see a normal prefetch.
+    let info = disk
+        .read_version("", bucket, object, "", &opts)
+        .await
+        .expect("uninterrupted read");
+    assert_eq!(info.data.as_deref(), Some(b"x".as_slice()));
+    observed.try_recv().expect("part opened on the second read");
+}
+
+#[tokio::test]
 async fn read_version_purge_pending_payload_still_loads_inline_candidate_data() {
     use tempfile::tempdir;
 

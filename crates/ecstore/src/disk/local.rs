@@ -400,6 +400,82 @@ impl Drop for ListingReadAhead<'_> {
 
 const LISTING_META_INITIAL_READ_BYTES: usize = 4 << 10;
 
+fn read_published_file<T>(root: &os::PublicationRoot, path: &Path, read: impl FnOnce(std::io::Result<std::fs::File>) -> T) -> T {
+    let opened = root.open_readonly(path);
+    #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+    if opened.is_ok() {
+        os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::MetadataReadAfterOpen, path);
+    }
+    let result = read(opened);
+    #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+    os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::MetadataReadAfterRead, path);
+    result
+}
+
+enum LocalVersionRead {
+    Metadata(Vec<u8>),
+    Payload(Box<VersionPayload>),
+}
+
+struct VersionPayload {
+    info: Result<FileInfo>,
+    part: Option<(PathBuf, core::result::Result<Vec<u8>, ReadAllError>)>,
+    decode_timing: Option<(std::time::Instant, Duration)>,
+}
+
+fn decode_local_version(data: Vec<u8>, volume: &str, path: &str, version_id: &str, opts: ReadOptions) -> Result<FileInfo> {
+    let fi = rustfs_filemeta::get_file_info_from_vec(
+        data,
+        volume,
+        path,
+        version_id,
+        FileInfoOpts {
+            data: opts.read_data,
+            include_free_versions: opts.incl_free_versions,
+            include_part_checksums: false,
+        },
+    )?;
+    fi.validate_for_metadata_read()?;
+    Ok(fi)
+}
+
+// Resolve legacy data without changing the persisted inline marker. Old maps can
+// still contain bytes for a version whose authoritative part is on disk.
+fn legacy_prefetch_path(fi: &mut FileInfo, path: &str, resolve: impl Fn(&str) -> Result<PathBuf>) -> Result<Option<PathBuf>> {
+    if fi.is_canonical_delete_marker() {
+        return Ok(None);
+    }
+    let part_path = |number| {
+        resolve(&path_join_buf(&[
+            path,
+            fi.data_dir.map_or_else(String::new, |dir| dir.to_string()).as_str(),
+            format!("part.{number}").as_str(),
+        ]))
+    };
+    if fi.data.as_ref().is_some_and(|data| !data.is_empty()) || fi.size == 0 {
+        if fi.inline_data() {
+            return Ok(None);
+        }
+        if fi.size == 0 || fi.version_id.is_none_or(|v| v.is_nil()) {
+            fi.set_inline_data();
+            return Ok(None);
+        }
+        if let Some(part) = fi.parts.first() {
+            let candidate = part_path(part.number)?;
+            if lstat_std(&candidate).is_err() {
+                fi.set_inline_data();
+                return Ok(None);
+            }
+        }
+        fi.data = None;
+    }
+    // Only single-block, eligible external shards may be prefetched.
+    if !should_read_legacy_inline_part(fi, &runtime_sources::storage_class_config_snapshot()) {
+        return Ok(None);
+    }
+    part_path(fi.parts[0].number).map(Some)
+}
+
 fn read_all_data_std(
     opened: std::io::Result<std::fs::File>,
 ) -> core::result::Result<(Vec<u8>, Option<OffsetDateTime>), ReadAllError> {
@@ -13068,6 +13144,15 @@ impl LocalDisk {
         path: PathBuf,
         read_fn: impl FnOnce(std::io::Result<std::fs::File>) -> T + Send + 'static,
     ) -> Result<T> {
+        self.run_metadata_job(io_permit, move |root, _| read_published_file(root, &path, read_fn))
+            .await
+    }
+
+    async fn run_metadata_job<T: Send + 'static>(
+        &self,
+        io_permit: Option<DiskIoPermit>,
+        job: impl FnOnce(&os::PublicationRoot, &dyn Fn() -> bool) -> T + Send + 'static,
+    ) -> Result<T> {
         let root = self.publication_root.clone();
         self.blocking_queue
             .run_metadata_read_cancellable(move |is_cancelled| {
@@ -13075,27 +13160,68 @@ impl LocalDisk {
                     return Err(std::io::Error::other("metadata read worker cancelled"));
                 }
                 let _io_permit = io_permit;
-                #[cfg(all(any(test, feature = "test-util"), not(windows)))]
-                {
-                    let opened = root.open_readonly(&path);
-                    if opened.is_ok() {
-                        os::prepared_publication_test_hooks::run(
-                            os::prepared_publication_test_hooks::Stage::MetadataReadAfterOpen,
-                            &path,
-                        );
-                    }
-                    let result = read_fn(opened);
-                    os::prepared_publication_test_hooks::run(
-                        os::prepared_publication_test_hooks::Stage::MetadataReadAfterRead,
-                        &path,
-                    );
-                    Ok(result)
-                }
-                #[cfg(not(all(any(test, feature = "test-util"), not(windows))))]
-                Ok(read_fn(root.open_readonly(&path)))
+                Ok(job(&root, is_cancelled))
             })
             .await
             .map_err(|err| DiskError::other(err.to_string()))
+    }
+
+    async fn read_version_payload(
+        &self,
+        (volume_dir, file_path): (&Path, &Path),
+        volume: &str,
+        path: &str,
+        version_id: &str,
+        opts: ReadOptions,
+        timed: bool,
+    ) -> Result<LocalVersionRead> {
+        if !opts.read_data {
+            return self
+                .read_raw(volume, volume_dir, file_path, false)
+                .await
+                .map(|(bytes, _)| LocalVersionRead::Metadata(bytes));
+        }
+        if file_path.as_os_str().is_empty() {
+            return Err(DiskError::FileNotFound);
+        }
+        let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
+        let meta_path = file_path.join(STORAGE_FORMAT_FILE);
+        let bucket = volume.to_owned();
+        let path = path.to_owned();
+        let version_id = version_id.to_owned();
+        let resolve = self.part_path_resolver();
+        let raw = self
+            .run_metadata_job(io_permit, move |root, cancelled| {
+                let (data, _) = read_published_file(root, &meta_path, read_all_data_std)?;
+                if data.is_empty() {
+                    return Err(ReadAllError::Disk(DiskError::FileCorrupt));
+                }
+                let started = get_stage_timer_if_enabled(timed);
+                let decoded = decode_local_version(data, &bucket, &path, &version_id, opts);
+                let decode_timing = started.map(|start| (start, start.elapsed()));
+                // Keep part errors separate. Only an absent xl.meta means a missing version.
+                let mut part = None;
+                let info = decoded.and_then(|mut fi| {
+                    if cancelled() {
+                        return Err(DiskError::other("metadata read worker cancelled".to_owned()));
+                    }
+                    if let Some(file) = legacy_prefetch_path(&mut fi, &path, |part| resolve(&bucket, part))? {
+                        if cancelled() {
+                            return Err(DiskError::other("metadata read worker cancelled".to_owned()));
+                        }
+                        let bytes = read_published_file(root, &file, read_all_data_std).map(|(data, _)| data);
+                        part = Some((file, bytes));
+                    }
+                    Ok(fi)
+                });
+                Ok(LocalVersionRead::Payload(Box::new(VersionPayload {
+                    info,
+                    part,
+                    decode_timing,
+                })))
+            })
+            .await?;
+        self.resolve_read_all_result(volume, volume_dir, raw).await
     }
 
     #[hotpath::measure(impl_type = "LocalDisk")]
@@ -20002,13 +20128,35 @@ impl DiskAPI for LocalDisk {
             return Ok(cached_fi);
         }
 
-        let read_data = opts.read_data;
-
         let xlmeta_read_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-        let raw_read_result = self.read_raw(volume, &volume_dir, &file_path, read_data).await;
-        record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READ_VERSION_XLMETA_READ, xlmeta_read_start);
-        let (data, _) = match raw_read_result {
-            Ok(res) => res,
+        let raw = self
+            .read_version_payload((&volume_dir, &file_path), volume, path, version_id, *opts, stage_metrics_enabled)
+            .await;
+        // Report on the caller's recorder. The optional second read is outside both stages.
+        if let (Some(start), Ok(LocalVersionRead::Payload(payload))) = (xlmeta_read_start, &raw)
+            && let Some((decode_start, elapsed)) = payload.decode_timing
+        {
+            rustfs_io_metrics::record_get_object_stage_duration(
+                metrics_path,
+                GET_STAGE_READ_VERSION_XLMETA_READ,
+                decode_start.duration_since(start).as_secs_f64(),
+            );
+            rustfs_io_metrics::record_get_object_stage_duration(
+                metrics_path,
+                GET_STAGE_READ_VERSION_DECODE,
+                elapsed.as_secs_f64(),
+            );
+        } else {
+            record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READ_VERSION_XLMETA_READ, xlmeta_read_start);
+        }
+        let payload = match raw {
+            Ok(LocalVersionRead::Metadata(data)) => {
+                let start = get_stage_timer_if_enabled(stage_metrics_enabled);
+                let info = decode_local_version(data, volume, path, version_id, *opts);
+                record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READ_VERSION_DECODE, start);
+                return info;
+            }
+            Ok(LocalVersionRead::Payload(payload)) => payload,
             Err(e) => {
                 if defer_org_volume_check {
                     self.check_deferred_org_volume(org_volume).await?;
@@ -20020,69 +20168,12 @@ impl DiskAPI for LocalDisk {
                 });
             }
         };
-
-        let decode_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-        let file_info_result: Result<FileInfo> = (|| {
-            let fi = rustfs_filemeta::get_file_info_from_vec(
-                data,
-                volume,
-                path,
-                version_id,
-                FileInfoOpts {
-                    data: read_data,
-                    include_free_versions: opts.incl_free_versions,
-                    include_part_checksums: false,
-                },
-            )?;
-            fi.validate_for_metadata_read()?;
-            Ok(fi)
-        })();
-        record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READ_VERSION_DECODE, decode_start);
-        let mut fi = file_info_result?;
-        if fi.is_canonical_delete_marker() {
-            return Ok(fi);
-        }
-
-        if opts.read_data {
-            if fi.data.as_ref().is_some_and(|d| !d.is_empty()) || fi.size == 0 {
-                if fi.inline_data() {
-                    return Ok(fi);
-                }
-
-                if fi.size == 0 || fi.version_id.is_none_or(|v| v.is_nil()) {
-                    fi.set_inline_data();
-                    return Ok(fi);
-                };
-                if let Some(part) = fi.parts.first() {
-                    let part_path = format!("part.{}", part.number);
-                    let part_path = path_join_buf(&[
-                        path,
-                        fi.data_dir.map_or_else(|| "".to_string(), |dir| dir.to_string()).as_str(),
-                        part_path.as_str(),
-                    ]);
-                    let part_path = self.io_get_object_path(volume, part_path.as_str())?;
-                    if lstat(&part_path).await.is_err() {
-                        fi.set_inline_data();
-                        return Ok(fi);
-                    }
-                }
-
-                fi.data = None;
-            }
-
-            // Keep legacy external prefetch within one block during metadata
-            // fanout. Persisted inline payloads are loaded by their marker and
-            // can contain several frames without reading external part files.
-            let storage_class_config = runtime_sources::storage_class_config_snapshot();
-            if should_read_legacy_inline_part(&fi, storage_class_config.as_ref()) {
-                let part_path = path_join_buf(&[
-                    path,
-                    fi.data_dir.map_or_else(|| "".to_string(), |dir| dir.to_string()).as_str(),
-                    format!("part.{}", fi.parts[0].number).as_str(),
-                ]);
-                let part_path = self.io_get_object_path(volume, part_path.as_str())?;
-
-                let data = self.read_all_data(volume, volume_dir, part_path.clone()).await.map_err(|e| {
+        let mut fi = payload.info?;
+        if let Some((part_path, read)) = payload.part {
+            let data = self
+                .resolve_read_all_result(volume, &volume_dir, read)
+                .await
+                .inspect_err(|e| {
                     warn!(
                         event = EVENT_DISK_LOCAL_READ_VERSION_FALLBACK,
                         component = LOG_COMPONENT_ECSTORE,
@@ -20092,12 +20183,9 @@ impl DiskAPI for LocalDisk {
                         error = %e,
                         "Disk local read_version fallback failed"
                     );
-                    e
                 })?;
-                fi.data = Some(Bytes::from(data));
-            }
+            fi.data = Some(Bytes::from(data));
         }
-
         Ok(fi)
     }
 
