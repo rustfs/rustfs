@@ -10786,6 +10786,18 @@ impl LocalDisk {
         self.io_get_bucket_path(bucket)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn metadata_path_too_long(&self, bucket: &str, key: &str) -> bool {
+        let root = self.io_root();
+        // Avoid building paths for ordinary PUTs. Near the limit, use the
+        // commit path builder so normalization and separators agree exactly.
+        if root.as_os_str().len() + bucket.len() + key.len() + STORAGE_FORMAT_FILE.len() + 3 <= os::MACOS_PATH_LIMIT {
+            return false;
+        }
+        let (_, path) = build_local_disk_object_path(root, bucket, &format!("{key}/{STORAGE_FORMAT_FILE}"));
+        path.to_string_lossy().len() > os::MACOS_PATH_LIMIT
+    }
+
     fn io_get_object_path(&self, bucket: &str, key: &str) -> Result<PathBuf> {
         Ok(self.io_get_bucket_and_object_path(bucket, key)?.1)
     }

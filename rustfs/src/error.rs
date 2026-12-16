@@ -1170,7 +1170,9 @@ impl ApiError {
             StorageError::BucketNotFound(_) => S3ErrorCode::NoSuchBucket,
             StorageError::BucketNotEmpty(_) | StorageError::BucketNotEmptyWithDetails { .. } => S3ErrorCode::BucketNotEmpty,
             StorageError::BucketNameInvalid(_) => S3ErrorCode::InvalidBucketName,
-            StorageError::ObjectNameInvalid(_, _) => S3ErrorCode::InvalidArgument,
+            // A disk can reject the complete metadata path even when every key
+            // segment fits. Match the object-level conversion in to_object_err.
+            StorageError::FileNameTooLong | StorageError::ObjectNameInvalid(_, _) => S3ErrorCode::InvalidArgument,
             StorageError::BucketExists(_) => S3ErrorCode::BucketAlreadyOwnedByYou,
             StorageError::DiskFull | StorageError::StorageFull => S3ErrorCode::ServiceUnavailable,
             // Retryable on an upgraded node (or once the cluster upgrade
@@ -2907,6 +2909,7 @@ mod tests {
                 StorageError::ObjectNameInvalid("test".into(), "test".into()),
                 S3ErrorCode::InvalidArgument,
             ),
+            (StorageError::FileNameTooLong, S3ErrorCode::InvalidArgument),
             (StorageError::BucketExists("test".into()), S3ErrorCode::BucketAlreadyOwnedByYou),
             (StorageError::DiskFull, S3ErrorCode::ServiceUnavailable),
             (StorageError::StorageFull, S3ErrorCode::ServiceUnavailable),

@@ -55,10 +55,11 @@ impl Drop for StageTimer {
     }
 }
 
+pub(super) const MACOS_PATH_LIMIT: usize = 1016;
+
 /// Check path length according to OS limits.
 pub fn check_path_length(path_name: &str) -> Result<()> {
-    // Apple OS X path length is limited to 1016
-    if cfg!(target_os = "macos") && path_name.len() > 1016 {
+    if cfg!(target_os = "macos") && path_name.len() > MACOS_PATH_LIMIT {
         return Err(DiskError::FileNameTooLong);
     }
 

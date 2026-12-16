@@ -455,19 +455,25 @@ const MAX_OBJECT_KEY_SEGMENT_BYTES: usize = 255;
 /// directory-object key (trailing `/`) is stored with the `__XLDIR__` suffix
 /// appended, shrinking its budget accordingly.
 fn object_key_segments_fit_on_disk(object: &str) -> bool {
-    let trailing_dir = object.ends_with('/');
-    let segments: Vec<&str> = object.split('/').collect();
-    let last_nonempty = segments.iter().rposition(|s| !s.is_empty());
-    for (index, segment) in segments.iter().enumerate() {
-        let mut budget = MAX_OBJECT_KEY_SEGMENT_BYTES;
-        if trailing_dir && Some(index) == last_nonempty {
-            budget = budget.saturating_sub(rustfs_utils::path::GLOBAL_DIR_SUFFIX.len());
-        }
-        if segment.len() > budget {
+    let last_budget = if object.ends_with('/') {
+        MAX_OBJECT_KEY_SEGMENT_BYTES - rustfs_utils::path::GLOBAL_DIR_SUFFIX.len()
+    } else {
+        MAX_OBJECT_KEY_SEGMENT_BYTES
+    };
+    if object.len() <= last_budget {
+        return true;
+    }
+
+    let mut last = 0;
+    for segment in object.split('/') {
+        if segment.len() > MAX_OBJECT_KEY_SEGMENT_BYTES {
             return false;
         }
+        if !segment.is_empty() {
+            last = segment.len();
+        }
     }
-    true
+    last <= last_budget
 }
 
 pub fn check_bucket_and_object_names(bucket: &str, object: &str) -> Result<()> {
@@ -689,6 +695,17 @@ mod tests {
             check_put_object_args("bucket", &format!("{}/", "e".repeat(dir_budget + 1))),
             Err(StorageError::ObjectNameInvalid(_, _))
         ));
+    }
+
+    #[test]
+    fn directory_suffix_only_counts_against_the_last_nonempty_segment() {
+        let full = "a".repeat(MAX_OBJECT_KEY_SEGMENT_BYTES);
+        let budget = MAX_OBJECT_KEY_SEGMENT_BYTES - rustfs_utils::path::GLOBAL_DIR_SUFFIX.len();
+        let leaf = "b".repeat(budget);
+        assert!(object_key_segments_fit_on_disk(&format!("{full}//{leaf}///")));
+        assert!(!object_key_segments_fit_on_disk(&format!("{full}//{leaf}c///")));
+        assert!(!object_key_segments_fit_on_disk(&format!("{full}a/{leaf}/")));
+        assert!(!object_key_segments_fit_on_disk(&format!("{full}a/{leaf}")));
     }
 
     #[test]
