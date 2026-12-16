@@ -1404,6 +1404,37 @@ impl SetDisks {
         }) {
             Ok(v) => v,
             Err(raw_err) => {
+                if raw_err == DiskError::FileNotFound
+                    && dangling_read == DanglingRead::ReportNotFound
+                    && !is_meta_bucket
+                    && opts.version_id.is_none()
+                    && !opts.versioned
+                    && !opts.version_suspended
+                    && !opts.incl_free_versions
+                    && (!opts.no_lock || opts.metadata_cache_safe)
+                    && !opts.suppress_read_repair
+                    && !opts.data_movement
+                    && !opts.replication_request
+                    && Self::all_not_found_metadata(&errs)
+                    && crate::set_disk::DELETE_INFO_LOOKUP.try_with(|_| ()).is_err()
+                    && crate::set_disk::get_object_read_policy() != crate::set_disk::GetObjectReadPolicy::CopySource
+                    && Self::local_miss_has_mutation_hint(&disks, &errs, bucket, object)
+                    && Self::local_miss_may_rollback(&disks, bucket, object, opts.expected_bucket_incarnation_id)
+                        .boxed()
+                        .await
+                {
+                    let error = to_object_err(DiskError::ErasureReadQuorum.into(), vec![bucket, object, vid]);
+                    rustfs_io_metrics::record_get_object_metadata_quorum_result(
+                        metadata_metrics_path,
+                        metadata_quorum_outcome(&error),
+                    );
+                    record_get_stage_duration_if_enabled(
+                        GET_OBJECT_PATH_SET_DISK,
+                        GET_STAGE_METADATA_RESOLVE,
+                        metadata_resolve_stage_start,
+                    );
+                    return Err(error);
+                }
                 if raw_err == DiskError::ErasureReadQuorum
                     && vid.is_empty()
                     && dangling_read.skips_dangling_versions()

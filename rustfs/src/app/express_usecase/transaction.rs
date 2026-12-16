@@ -13,29 +13,66 @@
 // limitations under the License.
 
 use super::*;
+use bytes::Bytes;
 use rustfs_lock::NamespaceLockGuard;
 use rustfs_s3express::state::GcCandidate;
+mod ownership;
+pub(super) use ownership::{Reservation, reserve_segment};
 
 // Bound the retained serialization and skip large namespaces. The decoded
 // copy and its allocations are additional to this byte budget.
 const PUBLICATION_LIMIT: usize = 256 * 1024;
 
+// Size is an allocation hint only. A regular append adds one descriptor,
+// so leave room for it and for read_to_end to observe EOF. Never trust a
+// metadata length as a read limit or let it request an unbounded allocation.
+pub(super) fn checkpoint_buffer(size: i64) -> Vec<u8> {
+    let hint = usize::try_from(size).unwrap_or_default();
+    Vec::with_capacity(hint.saturating_add(2048).min(PUBLICATION_LIMIT))
+}
+
+fn encode_checkpoint(state: &ZonalStateMachine, mut buffer: Vec<u8>) -> Result<Vec<u8>, ExpressError> {
+    buffer.clear();
+    serde_json::to_writer(&mut buffer, state)
+        .map_err(|e| ExpressError::InternalError(format!("Failed to encode Express state: {e}")))?;
+    Ok(buffer)
+}
+
+// Share immutable bytes between the conditional PUT and the private draft.
+// A checkpoint can shrink abruptly after a delete. Don't retain a formerly
+// large allocation behind a small serialized snapshot.
+fn checkpoint_bytes(body: Vec<u8>) -> Bytes {
+    if body.len() <= PUBLICATION_LIMIT && body.capacity() > PUBLICATION_LIMIT {
+        return Bytes::from(body.into_boxed_slice());
+    }
+    Bytes::from(body)
+}
+
+fn checkpoint_reader(body: Bytes) -> Result<PutObjReader, ExpressError> {
+    // Preserve the exact stream hash check performed by PutObjReader::from_vec.
+    let sha256 = (!body.is_empty()).then(|| faster_hex::hex_string(&Sha256::digest(&body)));
+    PutObjReader::from_prehashed_bytes(body, sha256)
+        .map_err(|e| ExpressError::InternalError(format!("Cannot open Express checkpoint write: {e}")))
+}
+
 pub(super) struct Publication<S = ECStore> {
     store: std::sync::Weak<S>,
-    body: Vec<u8>,
+    body: Bytes,
     state: Box<ZonalStateMachine>,
-    // An allocation right is local only. Reading a GC record never creates one.
+    // V7 snapshot fixture only. V8 never issues speculative addresses.
+    #[cfg(test)]
     next_append: Option<Uuid>,
 }
 
 impl<S> Publication<S> {
     // Snapshot the private candidate before publish() folds in node-local
     // metrics. Install it only after the conditional write succeeds.
-    fn draft(store: &Arc<S>, body: &[u8], state: &ZonalStateMachine) -> Option<Self> {
+    fn draft(store: &Arc<S>, body: &Bytes, state: &ZonalStateMachine) -> Option<Self> {
         (body.len() <= PUBLICATION_LIMIT && state.append_checksums_sanitized).then(|| Self {
             store: Arc::downgrade(store),
-            body: body.to_vec(),
+            body: body.clone(),
             state: Box::new(state.clone()),
+            #[cfg(test)]
             next_append: None,
         })
     }
@@ -52,9 +89,12 @@ impl<S> Publication<S> {
     }
 
     fn matches(&self, store: &Arc<S>, etag: &str, bytes: &[u8]) -> bool {
-        self.store.ptr_eq(&Arc::downgrade(store)) && self.state.checkpoint_etag.as_deref() == Some(etag) && self.body == bytes
+        self.store.ptr_eq(&Arc::downgrade(store))
+            && self.state.checkpoint_etag.as_deref() == Some(etag)
+            && self.body.as_ref() == bytes
     }
 
+    #[cfg(test)]
     fn take_append(&mut self, store: &Arc<S>, bucket: Uuid, object: Uuid, part: u32, now: i64) -> Option<PhysicalSegmentRef> {
         let attempt = self.next_append?;
         let [pending] = self.state.gc_queue.as_slice() else { return None };
@@ -162,6 +202,7 @@ fn matches_pending_segment(pending: &GcCandidate, cmd: &ZonalCommand) -> bool {
 
 // At most one speculative address. It represents no payload and is never
 // included in an object's segments. A restart can only reclaim it.
+#[cfg(test)]
 fn plan_append(
     state: &mut ZonalStateMachine,
     result: &CommandResult,
@@ -207,6 +248,7 @@ fn plan_append(
     Some(attempt_id)
 }
 
+#[cfg(test)]
 fn still_reserved(
     state: &ZonalStateMachine,
     name: &str,
@@ -232,70 +274,15 @@ fn still_reserved(
         })
 }
 
-// Use the same object-before-commit lock order as reserve_segment. The GC
-// writer may have deleted a key but not yet published the acknowledgement;
-// holding only the object lock is insufficient. No guard spans two requests.
-pub(super) async fn claim_append(
-    store: &Arc<ECStore>,
-    engine: &ExpressEngine,
-    name: &str,
-    key: &str,
-    bucket: Uuid,
-    object: Uuid,
-    part: u32,
-) -> Result<Option<(PhysicalSegmentRef, NamespaceLockGuard)>, ExpressError> {
-    let Some(address) = LOCAL_EXPRESS_COMMIT_LOCK
-        .try_lock()
-        .ok()
-        .and_then(|mut slot| slot.as_mut()?.take_append(store, bucket, object, part, now_unix_secs()))
-    else {
-        return Ok(None);
-    };
-    let reader = object_lock(store, engine, address.pool_uuid, bucket, object)
-        .await?
-        .get_read_lock(Duration::from_secs(30))
-        .await
-        .map_err(|e| ExpressError::ServiceUnavailable(format!("Failed to lock Express append reservation: {e}")))?;
-    let local = LOCAL_EXPRESS_COMMIT_LOCK.lock().await;
-    let Some(snapshot) = local.as_ref() else { return Ok(None) };
-    if !still_reserved(&snapshot.state, name, key, bucket, object, &address, now_unix_secs()) {
-        return Ok(None);
-    }
-    let guard = commit_guard(store).await?;
-    request_view::invalidate();
-    let started_at = now_unix_secs();
-    let (checkpoint, watermark) = tokio::join!(
-        Box::pin(read_checkpoint_body(store, None)),
-        read_meta_bytes_optional(store, EXPRESS_REVOCATION_META_KEY),
-    );
-    check_guard(&guard)?;
-    check_guard(&reader)?;
-    let CheckpointBody::Loaded(bytes, etag) = checkpoint? else { return Ok(None) };
-    if !snapshot.matches(store, &etag, &bytes) || snapshot.state.applied_index != engine.state.read().applied_index {
-        return Ok(None);
-    }
-    apply_watermark_read(engine, watermark, started_at)?;
-    let live = live_directory_pools(store, engine).await?;
-    store
-        .ensure_directory_write_capability()
-        .map_err(|_| ExpressError::ServiceUnavailable("S3 Express write capability changed".into()))?;
-    check_guard(&guard)?;
-    check_guard(&reader)?;
-    if !live
-        .pools
-        .get(&address.pool_uuid)
-        .is_some_and(|pool| !pool.decommissioned && pool.pool_index == 0)
-        || store.pools[0].get_disks_by_key(&address.physical_key).set_index != address.set_idx
-        || !still_reserved(&snapshot.state, name, key, bucket, object, &address, now_unix_secs())
-    {
-        return Ok(None);
-    }
-    Ok(Some((address, reader)))
-}
-
 pub(super) fn apply_command(state: &mut ZonalStateMachine, cmd: ZonalCommand) -> Result<CommandResult, ExpressError> {
+    let affected = ownership::affected_keys(state, &cmd)?;
+    let v8 = state.gc_queue.is_empty();
     let mut page = None;
     if let Some(attempt) = pending_attempt(&cmd) {
+        if v8 {
+            let owner = ownership::consume(state, attempt)?;
+            state.gc_queue.push(owner);
+        }
         // A cancelled writer can outlive its lock. Never publish a segment once its reservation was reclaimed.
         let pos = state
             .gc_queue
@@ -336,39 +323,10 @@ pub(super) fn apply_command(state: &mut ZonalStateMachine, cmd: ZonalCommand) ->
             .ok_or_else(|| ExpressError::ServiceUnavailable("Missing Express append target".into()))?;
         manifest::install(obj, bucket, page, &mut state.gc_queue)?;
     }
+    if v8 {
+        ownership::decide(state, affected)?;
+    }
     Ok(result)
-}
-
-// The reservation is durable before the physical PUT. Its removal and publication of the
-// object/part share a single commit. Cancellation and lost replies need no compensating delete.
-pub(super) async fn reserve_segment(
-    store: &Arc<ECStore>,
-    engine: &ExpressEngine,
-    bucket_instance_id: Uuid,
-    object_id: Uuid,
-    segment: &PhysicalSegmentRef,
-    page: Option<&PhysicalSegmentRef>,
-) -> Result<NamespaceLockGuard, ExpressError> {
-    let guard = object_lock(store, engine, segment.pool_uuid, bucket_instance_id, object_id)
-        .await?
-        .get_read_lock(Duration::from_secs(30))
-        .await
-        .map_err(|e| ExpressError::ServiceUnavailable(format!("Failed to reserve Express segment: {e}")))?;
-    update_state(store, engine, false, &[&guard], |sm| {
-        check_guard(&guard)?;
-        sm.applied_index = next_index(sm)?;
-        sm.gc_queue.push(GcCandidate {
-            tx_id: segment.attempt_id,
-            bucket_instance_id,
-            object_id,
-            content_gen: 0,
-            segments: std::iter::once(segment).chain(page).cloned().collect(),
-            eligible_after_unix: now_unix_secs().saturating_add(5),
-        });
-        Ok(CommandResult::Empty)
-    })
-    .await?;
-    Ok(guard)
 }
 
 pub(crate) async fn distributed_commit(
@@ -383,30 +341,22 @@ pub(crate) async fn distributed_commit(
 }
 
 pub(super) async fn commit_reserved(
-    reservation: &NamespaceLockGuard,
+    reservation: Reservation,
     store: &Arc<ECStore>,
     engine: &ExpressEngine,
     cmd: ZonalCommand,
 ) -> Result<CommandResult, ExpressError> {
-    let ahead = match &cmd {
-        ZonalCommand::PutObjectOrAppend {
-            bucket_instance_id,
-            write_offset_bytes: Some(_),
-            new_segment,
-            ..
-        } if store.pools.len() == 1 => Some((*bucket_instance_id, new_segment.pool_uuid)),
-        _ => None,
-    };
-    let gc = Reclamation::Foreground(pending_attempt(&cmd));
-    update_with_append(store, engine, gc, &[reservation], ahead, |sm| {
-        check_guard(reservation)?;
+    let result = update_state(store, engine, true, &[&reservation], |sm| {
+        check_guard(&reservation)?;
+        if pending_attempt(&cmd) != Some(reservation.id()) {
+            return Err(ExpressError::ServiceUnavailable("Wrong directory write owner".into()));
+        }
         apply_command(sm, cmd)
     })
-    .await
+    .await;
+    reservation.resolve(result).await
 }
 
-// Only states read from ECStore or successfully persisted by the holder of the commit lock
-// can enter the read cache. A slow publisher must not replace a newer remote snapshot.
 pub(super) fn publish(engine: &ExpressEngine, mut state: ZonalStateMachine) {
     let mut local = engine.state.write();
     if state.applied_index > local.applied_index {
@@ -450,6 +400,7 @@ async fn persist_and_publish<F: std::future::Future<Output = Result<Option<Strin
     Ok(etag)
 }
 
+#[cfg(test)]
 fn encode_candidate(state: &mut ZonalStateMachine, next: Option<Uuid>) -> Result<(Vec<u8>, Option<Uuid>), ExpressError> {
     let encode = |state: &ZonalStateMachine| {
         serde_json::to_vec(state).map_err(|e| ExpressError::InternalError(format!("Failed to encode Express state: {e}")))
@@ -484,16 +435,22 @@ pub(super) async fn update_state(
     engine: &ExpressEngine,
     reclaim: bool,
     reservations: &[&NamespaceLockGuard],
-    update: impl FnOnce(&mut ZonalStateMachine) -> Result<CommandResult, ExpressError>,
+    update: impl FnOnce(&mut ZonalStateMachine) -> Result<CommandResult, ExpressError> + Send,
 ) -> Result<CommandResult, ExpressError> {
-    let gc = if reclaim {
-        Reclamation::Foreground(None)
-    } else {
-        Reclamation::Skip
-    };
-    update_with_append(store, engine, gc, reservations, None, update).await
+    let mut completed = ownership::Completion::new(store, engine);
+    let result = persist_update(store, engine, reservations, |state| {
+        let result = update(state)?;
+        if reclaim {
+            completed.track(state)?;
+        }
+        Ok(result)
+    })
+    .await?;
+    completed.finish(engine).await?;
+    Ok(result)
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 enum Reclamation {
     Skip,
@@ -501,6 +458,7 @@ enum Reclamation {
     Maintenance(i64),
 }
 
+#[cfg(test)]
 impl Reclamation {
     fn budget(self, pools: usize) -> usize {
         match self {
@@ -522,13 +480,41 @@ impl Reclamation {
     }
 }
 
-async fn update_with_append(
+// A read can race a newer local publication. Under the exclusive
+// checkpoint lock even that regression is invalid. Equal durable revisions
+// must identify exactly the same content on both paths.
+pub(super) fn confirm_revision(
+    local: &ZonalStateMachine,
+    index: u64,
+    etag: Option<&str>,
+    exclusive: bool,
+) -> Result<(), ExpressError> {
+    if (exclusive && index < local.applied_index)
+        || (index == local.applied_index && local.checkpoint_etag.as_deref().is_some_and(|tag| Some(tag) != etag))
+    {
+        return Err(ExpressError::ServiceUnavailable("Conflicting Express checkpoint revision".into()));
+    }
+    Ok(())
+}
+
+async fn persist_update(
     store: &Arc<ECStore>,
     engine: &ExpressEngine,
-    gc: Reclamation,
     reservations: &[&NamespaceLockGuard],
-    ahead: Option<(Uuid, Uuid)>,
-    update: impl FnOnce(&mut ZonalStateMachine) -> Result<CommandResult, ExpressError>,
+    update: impl FnOnce(&mut ZonalStateMachine) -> Result<CommandResult, ExpressError> + Send,
+) -> Result<CommandResult, ExpressError> {
+    persist_candidate(store, engine, reservations, Box::new(update)).await
+}
+
+// Keep the conditional write machinery independent of every command's
+// closure and future type. This also bounds the request future's stack.
+type ApplyCandidate<'a> = Box<dyn FnOnce(&mut ZonalStateMachine) -> Result<CommandResult, ExpressError> + Send + 'a>;
+
+async fn persist_candidate(
+    store: &Arc<ECStore>,
+    engine: &ExpressEngine,
+    reservations: &[&NamespaceLockGuard],
+    update: ApplyCandidate<'_>,
 ) -> Result<CommandResult, ExpressError> {
     let mut local = LOCAL_EXPRESS_COMMIT_LOCK.lock().await;
     let guard = commit_guard(store).await?;
@@ -537,39 +523,31 @@ async fn update_with_append(
     request_view::invalidate();
     let started_at = now_unix_secs();
     let (checkpoint, watermark) = tokio::join!(
-        Box::pin(load_state(store, None, local.take())),
+        Box::pin(load_state_buffered(store, None, local.take())),
         read_meta_bytes_optional(store, EXPRESS_REVOCATION_META_KEY),
     );
-    let (mut state, etag) = match checkpoint? {
+    let (checkpoint, buffer) = checkpoint?;
+    let (mut state, etag) = match checkpoint {
         Checkpoint::Loaded(state, etag) => (*state, Some(etag)),
         Checkpoint::Absent => (ZonalStateMachine::default(), None),
         Checkpoint::Unchanged => return Err(ExpressError::InternalError("Missing private Express checkpoint".into())),
     };
-    if state.applied_index < engine.state.read().applied_index {
-        return Err(ExpressError::ServiceUnavailable("Express authoritative state regressed".into()));
-    }
+    confirm_revision(&engine.state.read(), state.applied_index, etag.as_deref(), true)?;
     check_guard(&guard)?;
     apply_watermark_read(engine, watermark, started_at)?;
-    // Other nodes may have drained the queue while this sweep waited.
-    // Only publish the untouched authoritative snapshot. A nonempty
-    // backlog still advances the GC cursor even if every reader is busy.
-    if gc.redundant(&state) {
-        check_guard(&guard)?;
-        publish(engine, state);
-        return Ok(CommandResult::Empty);
+    if !state.gc_queue.is_empty() {
+        // A legacy v7 record can denote either a reservation or an unlinked
+        // upload. Refuse migration until ownership is established offline.
+        return Err(ExpressError::ServiceUnavailable("Unresolved legacy directory records".into()));
     }
     sync_same_az_expanded_pools(store, engine, &mut state).await?;
     check_guard(&guard)?;
-    if !matches!(gc, Reclamation::Skip) && !state.gc_queue.is_empty() {
-        reclaim_segments(store, engine, &guard, &mut state, gc).await?;
-    }
+    state.new_directory_decisions.clear();
     let result = update(&mut state)?;
-    let next = ahead.and_then(|(bucket, pool)| {
-        plan_append(&mut state, &result, bucket, pool, now_unix_secs(), |key| {
-            store.pools[0].get_disks_by_key(key).set_index
-        })
-    });
-    let (encoded, next) = encode_candidate(&mut state, next)?;
+    if !state.gc_queue.is_empty() || !state.new_directory_decisions.is_empty() {
+        return Err(ExpressError::InternalError("Unbound directory operation".into()));
+    }
+    let encoded = checkpoint_bytes(encode_checkpoint(&state, buffer)?);
     check_guard(&guard)?;
     store
         .ensure_directory_write_capability()
@@ -584,133 +562,103 @@ async fn update_with_append(
     let committed = persist_and_publish(
         engine,
         state,
-        write_meta_bytes(store, EXPRESS_STATE_META_KEY, encoded, etag, &guard, reservations),
+        write_meta(store, EXPRESS_STATE_META_KEY, checkpoint_reader(encoded)?, etag, &guard, reservations),
     )
     .await?;
-    *local = draft.and_then(|snapshot| snapshot.confirmed(committed)).map(|mut snapshot| {
-        snapshot.next_append = next;
-        snapshot
-    });
+    *local = draft.and_then(|snapshot| snapshot.confirmed(committed));
     Ok(result)
 }
 
-async fn reclaim_segments(
-    store: &Arc<ECStore>,
-    engine: &ExpressEngine,
-    commit_guard: &NamespaceLockGuard,
-    state: &mut ZonalStateMachine,
-    gc: Reclamation,
-) -> Result<(), ExpressError> {
-    let now = now_unix_secs();
-    let mut deleted = BTreeMap::new();
-    // This is a budget of physical segments, not transactions. One expired
-    // upload can have thousands of parts. Never wait indefinitely on readers.
-    // Materialize at most one retired page per pass. The live namespace
-    // never references its children independently once a page is linked.
-    let mut expanded = false;
-    for candidate in state.collect_gc_batch(now, gc.budget(store.pools.len())) {
-        // The current writer already holds this object's read fence.
-        // apply_command must still find and consume its exact reservation.
-        if gc.protects(&candidate) {
-            continue;
+// Recovery listens for changes in disk availability, capabilities and
+// topology. The lifecycle timer cannot schedule physical deletion retries.
+async fn recover_on_changes(server: &ServerContextSlot) {
+    let first = loop {
+        if let Some(context) = server.installed_app_context() {
+            break context;
         }
-        if engine.has_active_local_read_lease(candidate.bucket_instance_id, candidate.object_id, candidate.content_gen, now) {
-            continue;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    let mut availability = first.object_store().subscribe_directory_recovery();
+    let mut topology = first.object_store().subscribe_topology_generation();
+    drop(first);
+    loop {
+        let Some(context) = server.installed_app_context() else { return };
+        if let Err(error) = ownership::recover(&context).await {
+            warn!(%error, "Directory operation recovery incomplete");
         }
-        // Each segment is protected by its own pool's reader lock. A reader or
-        // an offline pool must not stall reclamation in the other pools.
-        let mut by_pool = BTreeMap::new();
-        for segment in candidate.segments {
-            if candidate.content_gen != 0 && manifest::is_page(&segment) {
-                if !expanded {
-                    expanded = true;
-                    if let Err(err) = manifest::expand_retired(store, engine, state, candidate.tx_id, &segment).await {
-                        warn!(error=%err, "Express retired page retained for retry");
-                    }
+        drop(context);
+        tokio::select! {
+            changed = topology.changed() => {
+                if changed.is_err() { return; }
+                if let Some(current) = server.subscribe_transport_topology() {
+                    topology = current;
                 }
-                continue;
             }
-            by_pool
-                .entry(segment.pool_uuid)
-                .or_insert_with(Vec::new)
-                .push(segment.physical_key);
-        }
-        for (pool, keys) in by_pool {
-            check_guard(commit_guard)?;
-            let lock = object_lock(store, engine, pool, candidate.bucket_instance_id, candidate.object_id);
-            // Bound topology contention during GC as well as reader contention.
-            let Ok(Ok(lock)) = tokio::time::timeout(Duration::from_millis(25), lock).await else {
-                continue;
-            };
-            let Ok(exclusive) = lock.get_write_lock_quiet(Duration::from_millis(25)).await else {
-                continue;
-            };
-            for key in keys {
-                check_guard(commit_guard)?;
-                if check_guard(&exclusive).is_err() {
-                    break;
-                }
-                let mut opts = ObjectOptions::default();
-                opts.add_namespace_lock_guard(commit_guard);
-                opts.add_namespace_lock_guard(&exclusive);
-                if delete_segment_best_effort(store, engine, pool, &key, opts).await {
-                    deleted
-                        .entry((candidate.tx_id, pool))
-                        .or_insert_with(std::collections::BTreeSet::new)
-                        .insert(key);
+            event = availability.recv() => match event {
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Coalesce bursts. Any signal following this point remains
+                    // available even if it arrives in the middle of recovery.
+                    let _ = availability.try_recv();
                 }
             }
         }
     }
-    // A failed publication leaves the durable queue unchanged. A subsequent
-    // attempt can confirm the absence of each segment that was already removed.
-    state.acknowledge_gc_segments(&deleted);
-    Ok(())
 }
 
-// A periodic sweep is also needed when a bucket has no further writes after its last delete.
 pub(crate) fn spawn_maintenance(server: Arc<ServerContextSlot>, shutdown: tokio_util::sync::CancellationToken) {
+    DirectoryPublication::install_repair_authority(repair::check);
     if ![ENV_RUSTFS_ZONE_ID, ENV_RUSTFS_ZONES]
         .iter()
         .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()))
     {
         return;
     }
+    let probe_stop = shutdown.clone();
+    let probe_server = server.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = probe_stop.cancelled() => {}
+            () = crate::storage::storage_api::NotificationSys::run_directory_writer_probe(|| {
+                let context = probe_server.installed_app_context()?;
+                let store = context.object_store();
+                if store.is_retired() {
+                    return None;
+                }
+                directory_zone_digest(store.pools.len())
+            }) => {}
+        }
+    });
+    let recovery_server = server.clone();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            () = recover_on_changes(&recovery_server) => {}
+        }
+    });
     tokio::spawn(async move {
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(1), Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut stagger = true;
+        let mut startup = true;
         loop {
             tokio::select! {
-                _ = shutdown.cancelled()=>return,
-                _ = tick.tick()=>{}
+                _ = shutdown.cancelled() => return,
+                _ = tick.tick() => {}
             }
-            let Some(context) = server.app_context() else { continue };
+            let Some(context) = server.installed_app_context() else { continue };
             tokio::select! {
-                _ = shutdown.cancelled()=>return,
+                _ = shutdown.cancelled() => return,
                 () = async {
-                    // Preserve the initial startup sweep. Spread subsequent
-                    // ticks across peers without extending the one-minute interval.
-                    if stagger {
-                        stagger = false;
-                        let name = context.local_node_name().get().await;
-                        tick.reset_after(maintenance_offset(&name));
+                    if startup {
+                        tick.reset_after(maintenance_offset(&context.local_node_name().get().await));
+                        startup = false;
                     }
-                    // Drain a backlog in bounded commits. Release the commit
-                    // lock between batches and back off on contention/errors.
-                    for _ in 0..128 {
-                        match sweep(&context,now_unix_secs()).await {
-                            Ok(Sweep::More) => tokio::time::sleep(Duration::from_millis(200)).await,
-                            Ok(Sweep::Idle) => return,
-                            Ok(Sweep::CheckInventory) => break,
-                            Err(err) => {
-                                warn!(error=%err,"Express maintenance deferred");
-                                break;
-                            }
-                        }
+                    if let Err(error) = lifecycle(&context, now_unix_secs()).await {
+                        warn!(%error, "Directory lifecycle evaluation failed");
                     }
                     inventory::run_due_inventory(Some(context)).await;
-                }=>{}
+                } => {}
             }
         }
     });
@@ -725,21 +673,18 @@ fn due_commands(state: &ZonalStateMachine, now: i64) -> Vec<ZonalCommand> {
         .values()
         .filter(|b| b.lifecycle.is_some() && b.state == rustfs_s3express::state::DirectoryBucketState::Active)
         .flat_map(|b| state.evaluate_lifecycle_expirations(&b.name, day))
-        .filter(|cmd| match cmd {
-            ZonalCommand::DeleteObject {
-                bucket_instance_id, key, ..
-            } => expired.insert((*bucket_instance_id, false, key.clone())),
-            ZonalCommand::AbortMultipartUpload {
-                bucket_instance_id,
-                upload_id,
-                ..
-            } => expired.insert((*bucket_instance_id, true, upload_id.clone())),
+        // The first decision claims its key until disk confirmation. Resolve
+        // MPU IDs against this checkpoint so a second expiration for the same
+        // name cannot roll back the entire batch, including unrelated keys.
+        .filter(|cmd| match ownership::affected_keys(state, cmd) {
+            Ok(Some((bucket, keys))) if keys.len() == 1 => expired.insert((bucket, keys)),
             _ => false,
         })
         .take(64)
         .collect()
 }
 
+#[cfg(test)]
 fn gc_backlog(state: &ZonalStateMachine, now: i64) -> (usize, usize) {
     let mut pages = 0;
     let mut leaves = 0;
@@ -763,48 +708,26 @@ fn maintenance_offset(name: &str) -> Duration {
     Duration::from_millis(10_000 + hash % 50_000)
 }
 
-enum Sweep {
-    Idle,
-    CheckInventory,
-    More,
-}
-
-async fn sweep(context: &AppContext, now: i64) -> Result<Sweep, ExpressError> {
+async fn lifecycle(context: &AppContext, now: i64) -> Result<(), ExpressError> {
     let engine = get_or_init_express_engine(Some(context)).await?;
     let store = current_object_store_handle_for_context(Some(context))
         .ok_or_else(|| ExpressError::ServiceUnavailable("Object store not initialized".into()))?;
     sync_from_ecstore(&store, &engine).await?;
-    let before = {
-        let sm = engine.state.read();
-        let work = gc_backlog(&sm, now);
-        if work == (0, 0) && due_commands(&sm, now).is_empty() {
-            // The just-confirmed checkpoint can rule out pending
-            // deliveries. A job still goes through the full schedule and
-            // delivery checks; errors retry through the independent path.
-            return Ok(if inventory::scheduled(&sm, now).next().is_some() {
-                Sweep::CheckInventory
-            } else {
-                Sweep::Idle
-            });
+    if due_commands(&engine.state.read(), now).is_empty() {
+        return Ok(());
+    }
+    update_state(&store, &engine, true, &[], |state| {
+        let commands = due_commands(state, now);
+        if commands.is_empty() {
+            state.applied_index = next_index(state)?;
         }
-        work
-    };
-    update_with_append(&store, &engine, Reclamation::Maintenance(now), &[], None, |sm| {
-        // Evaluate again against the locked snapshot. A removed rule or replaced object must win.
-        let index = next_index(sm)?;
-        for cmd in due_commands(sm, now) {
-            sm.apply(index, cmd)?;
+        for cmd in commands {
+            apply_command(state, cmd)?;
         }
-        sm.applied_index = index;
         Ok(CommandResult::Empty)
     })
     .await?;
-    let after = gc_backlog(&engine.state.read(), now);
-    Ok(if after != (0, 0) && after < before {
-        Sweep::More
-    } else {
-        Sweep::CheckInventory
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -824,6 +747,20 @@ mod tests {
     fn engine() -> ExpressEngine {
         ExpressEngine::in_memory(Uuid::new_v4(), "test".into(), "account".into(), b"synthetic")
     }
+    #[test]
+    fn directory_revision_rejects_forks_and_exclusive_rollback() {
+        let mut local = state(9);
+        local.checkpoint_etag = Some("current".into());
+        for exclusive in [true, false] {
+            assert!(confirm_revision(&local, 9, Some("different"), exclusive).is_err());
+            assert!(confirm_revision(&local, 9, None, exclusive).is_err());
+            assert!(confirm_revision(&local, 9, Some("current"), exclusive).is_ok());
+            assert!(confirm_revision(&local, 10, Some("newer"), exclusive).is_ok());
+        }
+        assert!(confirm_revision(&local, 8, Some("older"), true).is_err());
+        assert!(confirm_revision(&local, 8, Some("older"), false).is_ok());
+    }
+
     fn state(index: u64) -> ZonalStateMachine {
         ZonalStateMachine {
             applied_index: index,
@@ -831,18 +768,83 @@ mod tests {
         }
     }
     #[test]
+    fn checkpoint_encoding_reuses_validated_input_and_discards_old_suffixes() {
+        let mut checkpoint = state(1);
+        checkpoint.legacy_general_reserved_names.insert("before".repeat(8192));
+        let prior = serde_json::to_vec(&checkpoint).expect("prior body");
+        let mut buffer = checkpoint_buffer(prior.len() as i64);
+        buffer.extend_from_slice(&prior);
+        let allocation = buffer.as_ptr();
+        checkpoint.applied_index = 2;
+        checkpoint.legacy_general_reserved_names.insert("added".repeat(256));
+        let buffer = encode_checkpoint(&checkpoint, buffer).expect("growing checkpoint");
+        assert_eq!(allocation, buffer.as_ptr());
+        assert_eq!(buffer, serde_json::to_vec(&checkpoint).expect("grown reference"));
+        checkpoint.applied_index = 3;
+        checkpoint.legacy_general_reserved_names.clear();
+        let buffer = encode_checkpoint(&checkpoint, buffer).expect("shrinking checkpoint");
+        assert_eq!(allocation, buffer.as_ptr());
+        assert_eq!(buffer, serde_json::to_vec(&checkpoint).expect("shrunk reference"));
+    }
+
+    #[test]
+    fn checkpoint_size_hint_limits_preallocation_only() {
+        let mut checkpoint = state(4);
+        checkpoint
+            .legacy_general_reserved_names
+            .insert("z".repeat(PUBLICATION_LIMIT + 1));
+        let expected = serde_json::to_vec(&checkpoint).expect("large reference");
+        for hint in [-1, 0, 1, i64::MAX] {
+            let buffer = checkpoint_buffer(hint);
+            assert!(buffer.capacity() <= PUBLICATION_LIMIT);
+            assert_eq!(encode_checkpoint(&checkpoint, buffer).expect("full body"), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_reader_preserves_payload_and_legacy_sha256_checks() {
+        use rustfs_rio::HashReaderMut;
+        for size in [0, 1, 65536, PUBLICATION_LIMIT + 1] {
+            let data = vec![0xA5; size];
+            let reference = PutObjReader::from_vec(data.clone());
+            let mut reader = checkpoint_reader(checkpoint_bytes(data.clone())).expect("shared body");
+            assert_eq!(reader.size(), reference.size());
+            assert_eq!(reader.actual_size(), reference.actual_size());
+            assert_eq!(reader.as_hash_reader().content_sha256(), reference.as_hash_reader().content_sha256());
+            let mut bytes = Vec::new();
+            reader.stream.read_to_end(&mut bytes).await.expect("validated stream");
+            assert_eq!(bytes, data);
+        }
+    }
+
+    #[test]
+    fn checkpoint_draft_shares_exact_bytes_after_a_shrinking_publication() {
+        let mut checkpoint = state(5);
+        checkpoint.sanitize_legacy_append_checksums();
+        let oversized = Vec::with_capacity(PUBLICATION_LIMIT * 2);
+        let bytes = checkpoint_bytes(encode_checkpoint(&checkpoint, oversized).expect("short body"));
+        let store = Arc::new(());
+        let draft = Publication::draft(&store, &bytes, &checkpoint).expect("bounded draft");
+        assert_eq!(draft.body.as_ptr(), bytes.as_ptr());
+        drop(bytes);
+        let retained = draft.body.try_into_mut().expect("draft owns the only reference");
+        assert!(retained.capacity() <= PUBLICATION_LIMIT);
+        assert_eq!(&retained[..], serde_json::to_vec(&checkpoint).expect("complete reference"));
+    }
+
+    #[test]
     fn publication_reuse_requires_the_exact_durable_body_and_store() {
         let store = Arc::new(1);
         let mut original = state(7);
         original.sanitize_legacy_append_checksums();
-        let body = serde_json::to_vec(&original).expect("serialize checkpoint");
+        let body = checkpoint_bytes(serde_json::to_vec(&original).expect("serialize checkpoint"));
         let snapshot = || {
             Publication::draft(&store, &body, &original)
                 .expect("eligible checkpoint")
                 .confirmed(Some("revision".to_owned()))
                 .expect("confirmed checkpoint")
         };
-        let mut changed = body.clone();
+        let mut changed = body.to_vec();
         changed[0] ^= 1;
         assert!(snapshot().into_candidate(&store, "revision", &changed).is_none());
         assert!(snapshot().into_candidate(&store, "revision", &body[1..]).is_none());
@@ -859,10 +861,10 @@ mod tests {
     fn publication_ignores_legacy_oversize_and_unconfirmed_snapshots() {
         let store = Arc::new(());
         let mut checkpoint = state(3);
-        assert!(Publication::draft(&store, b"legacy", &checkpoint).is_none());
+        assert!(Publication::draft(&store, &Bytes::from_static(b"legacy"), &checkpoint).is_none());
         checkpoint.sanitize_legacy_append_checksums();
-        assert!(Publication::draft(&store, &vec![0; PUBLICATION_LIMIT + 1], &checkpoint).is_none());
-        let body = serde_json::to_vec(&checkpoint).expect("serialize checkpoint");
+        assert!(Publication::draft(&store, &Bytes::from(vec![0; PUBLICATION_LIMIT + 1]), &checkpoint).is_none());
+        let body = checkpoint_bytes(serde_json::to_vec(&checkpoint).expect("serialize checkpoint"));
         for tag in [None, Some(String::new())] {
             assert!(
                 Publication::draft(&store, &body, &checkpoint)
@@ -953,6 +955,147 @@ mod tests {
         }
 
         #[test]
+        fn directory_lifecycle_serializes_expirations_by_key_and_keeps_other_keys_moving() {
+            let (mut sm, _) = planned();
+            sm.gc_queue.clear();
+            let bucket = sm.buckets.get_mut(NAME).expect("bucket");
+            bucket.lifecycle = Some(DirectoryLifecycleConfig {
+                version: 1,
+                rules: vec![rustfs_s3express::state::DirectoryLifecycleRule {
+                    id: "expire".into(),
+                    prefix: String::new(),
+                    enabled: true,
+                    expiration_days: Some(1),
+                    abort_incomplete_multipart_days: Some(1),
+                    object_size_greater_than: None,
+                    object_size_less_than: None,
+                }],
+            });
+            for (id, key) in [("a", "log"), ("b", "log"), ("c", "other")] {
+                let object_id = Uuid::new_v4();
+                let attempt = Uuid::new_v4();
+                let mut segment = bucket.objects["log"].segments[0].clone();
+                segment.segment_id = 1;
+                segment.attempt_id = attempt;
+                segment.physical_key = internal_physical_key(BUCKET, object_id, 1, attempt);
+                let part = MultipartPartRecord {
+                    part_number: 1,
+                    etag: id.into(),
+                    size: segment.plain_len,
+                    last_modified_unix: NOW,
+                    checksum_raw: None,
+                    internal_crcs: None,
+                    segment,
+                };
+                let upload = MultipartUploadRecord {
+                    upload_id: id.into(),
+                    bucket_instance_id: BUCKET,
+                    key: key.into(),
+                    object_id,
+                    initiated_at_unix: NOW,
+                    content_type: "text/plain".into(),
+                    user_metadata: BTreeMap::new(),
+                    encryption_algorithm: DirectorySseAlgorithm::Aes256,
+                    kms_key_id: None,
+                    bucket_key_enabled: false,
+                    checksum_algorithm: None,
+                    checksum_type: None,
+                    parts: BTreeMap::from([(1, part)]),
+                };
+                bucket.uploads.insert(id.into(), upload);
+            }
+
+            let due = 2 * 86_400;
+            let mut batch = due_commands(&sm, due).into_iter();
+            assert_eq!(batch.len(), 2, "the object and both uploads share one lock scope");
+            let expire = batch.next().expect("object due");
+            assert!(matches!(expire, ZonalCommand::DeleteObject { .. }));
+            apply_command(&mut sm, expire).expect("decide object expiry");
+            let remaining = due_commands(&sm, due);
+            assert!(matches!(remaining.as_slice(), [ZonalCommand::AbortMultipartUpload { upload_id, .. }] if upload_id == "c"));
+            apply_command(&mut sm, batch.next().expect("independent upload")).expect("decide unrelated abort");
+            assert!(due_commands(&sm, due).is_empty(), "the same key still has a durable owner");
+
+            for left in [1, 0] {
+                // Simulate the checkpoint after the previous batch was fully acknowledged.
+                sm.new_directory_decisions.clear();
+                sm.directory_operations.clear();
+                let mut due_now = due_commands(&sm, due);
+                assert_eq!(due_now.len(), 1, "two different upload IDs still conflict on their key");
+                apply_command(&mut sm, due_now.pop().expect("one due upload")).expect("decide abort");
+                assert_eq!(sm.buckets[NAME].uploads.len(), left);
+                assert!(due_commands(&sm, due).is_empty());
+            }
+        }
+
+        #[test]
+        fn directory_transaction_recovery_preserves_decision_and_isolates_only_affected_keys() {
+            use rustfs_s3express::state::DirectoryDecision;
+            let (mut sm, _) = planned();
+            // Create a v8 fixture with the same two immutable parts.
+            sm.gc_queue.clear();
+            let delete = ZonalCommand::DeleteObject {
+                tx_id: Uuid::new_v4(),
+                bucket_name: NAME.into(),
+                bucket_instance_id: BUCKET,
+                key: "log".into(),
+                conditions: ObjectConditions::default(),
+                now_unix: NOW,
+            };
+            let result = apply_command(&mut sm, delete.clone()).expect("decide deletion");
+            assert!(matches!(result, CommandResult::Deleted { existed: true }));
+            assert!(sm.gc_queue.is_empty());
+            let mut durable: ZonalStateMachine =
+                serde_json::from_slice(&serde_json::to_vec(&sm).expect("checkpoint")).expect("recover");
+            assert!(durable.require_available_key(BUCKET, "log").is_err());
+            assert!(durable.require_available_key(BUCKET, "unrelated").is_ok());
+            assert!(durable.require_available_key(Uuid::new_v4(), "log").is_ok());
+            assert!(apply_command(&mut durable, delete).is_err());
+            let op = durable.directory_operations.values().next().expect("in flight");
+            assert_eq!(op.decision, DirectoryDecision::Commit);
+            assert_eq!(op.segments.len(), 2);
+            assert!(
+                durable
+                    .apply(
+                        6,
+                        ZonalCommand::DeleteDirectoryBucket {
+                            bucket_name: NAME.into(),
+                            bucket_instance_id: BUCKET
+                        }
+                    )
+                    .is_err()
+            );
+        }
+
+        #[test]
+        fn directory_prepared_append_consumed_exactly_once_and_never_speculated() {
+            use rustfs_s3express::state::{DirectoryDecision, DirectoryOperation};
+            let (mut sm, id) = planned();
+            sm.gc_queue.clear();
+            let command = append(2, id);
+            let ZonalCommand::PutObjectOrAppend { new_segment, .. } = &command else { unreachable!() };
+            let op = DirectoryOperation {
+                decision: DirectoryDecision::Prepared,
+                affected_keys: vec![],
+                bucket_instance_id: BUCKET,
+                object_id: OBJECT,
+                content_gen: 0,
+                segments: vec![new_segment.clone()],
+            };
+            sm.directory_operations.insert(id, op);
+            let bytes = serde_json::to_vec(&sm).expect("prepare");
+            assert!(!String::from_utf8_lossy(&bytes).contains("gc_queue"));
+            let mut candidate: ZonalStateMachine = serde_json::from_slice(&bytes).expect("read prepared");
+            let mut aborted = candidate.clone();
+            aborted.directory_operations.get_mut(&id).expect("owner").decision = DirectoryDecision::Abort;
+            assert!(apply_command(&mut aborted, command.clone()).is_err());
+            apply_command(&mut candidate, command.clone()).expect("commit");
+            assert_eq!(candidate.buckets[NAME].objects["log"].part_count, 3);
+            assert!(candidate.directory_operations.is_empty() && candidate.gc_queue.is_empty());
+            assert!(apply_command(&mut candidate, command).is_err());
+        }
+
+        #[test]
         fn maintenance_rechecks_the_locked_checkpoint_after_a_peer_drains_the_queue() {
             let (mut sm, id) = planned();
             let sweep = Reclamation::Maintenance(NOW + 5);
@@ -1026,7 +1169,7 @@ mod tests {
         fn only_one_competing_writer_can_claim_a_confirmed_address() {
             let (sm, attempt) = planned();
             let store = Arc::new(());
-            let body = serde_json::to_vec(&sm).expect("checkpoint");
+            let body = checkpoint_bytes(serde_json::to_vec(&sm).expect("checkpoint"));
             let mut snapshot = Publication::draft(&store, &body, &sm)
                 .and_then(|s| s.confirmed(Some("v3".into())))
                 .expect("confirmed");
@@ -1050,7 +1193,7 @@ mod tests {
         fn recovered_or_unconfirmed_addresses_are_only_gc_work() {
             let (sm, attempt) = planned();
             let store = Arc::new(());
-            let body = serde_json::to_vec(&sm).expect("checkpoint");
+            let body = checkpoint_bytes(serde_json::to_vec(&sm).expect("checkpoint"));
             let draft = Publication::draft(&store, &body, &sm).expect("draft");
             assert!(draft.confirmed(None).is_none());
             let mut recovered: ZonalStateMachine = serde_json::from_slice(&body).expect("restart after lost reply");

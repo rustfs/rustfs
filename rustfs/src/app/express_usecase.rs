@@ -23,7 +23,7 @@ use crate::runtime_sources::{
 use http::HeaderMap;
 use rustfs_ecstore::api::disk::RUSTFS_META_BUCKET;
 use rustfs_ecstore::api::object::{ObjectOptions, PutObjReader};
-use rustfs_ecstore::api::storage::ECStore;
+use rustfs_ecstore::api::storage::{DirectoryPublication, ECStore};
 use rustfs_s3_types::{S3Error, S3ErrorCode};
 use rustfs_s3express::checksum::{ExpressChecksumAlgorithm, ExpressChecksumType};
 use rustfs_s3express::encryption::{
@@ -46,7 +46,7 @@ use rustfs_s3express::{
     ExpressEngine, ExpressError, global_express_engine, install_global_express_engine, install_global_express_sync_hook,
 };
 use rustfs_storage_api::bucket::{BucketOperations, BucketOptions};
-use rustfs_storage_api::object::{HTTPRangeSpec, NamespaceLocking, ObjectIO, ObjectOperations};
+use rustfs_storage_api::object::{HTTPRangeSpec, NamespaceLocking, ObjectIO};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -60,7 +60,7 @@ use uuid::Uuid;
 static LOCAL_EXPRESS_COMMIT_LOCK: tokio::sync::Mutex<Option<transaction::Publication>> = tokio::sync::Mutex::const_new(None);
 
 const EXPRESS_STATE_META_KEY: &str = "s3express/state.json";
-const EXPRESS_REVOCATION_META_KEY: &str = "s3express/revocation.json";
+const EXPRESS_REVOCATION_META_KEY: &str = ECStore::EXPRESS_REVOCATION_META_KEY;
 const EXPRESS_LOCK_OBJECT: &str = "s3express/zonal-log.lock";
 const DEFAULT_ACCOUNT_ID: &str = "123456789012";
 
@@ -172,18 +172,13 @@ async fn apply_iam_revocation(
     engine: &ExpressEngine,
     change: IamRevocation<'_>,
 ) -> Result<(), S3Error> {
-    let mut applied = false;
+    let mut pending = Some(change);
     let result = if let Some(store) = store {
-        update_revocation_watermark(store, engine, || {
-            // Advance the epoch only after merging the latest cluster value under the lock.
-            change.apply(engine);
-            applied = true;
-        })
-        .await
+        update_revocation_watermark(store, engine, &mut pending).await
     } else {
         Err(ExpressError::ServiceUnavailable("Object store not initialized".into()))
     };
-    if !applied {
+    if let Some(change) = pending {
         // Preserve immediate local revocation even if the lock or authoritative read failed.
         change.apply(engine);
     }
@@ -270,8 +265,16 @@ pub(crate) async fn get_or_init_express_engine(context: Option<&AppContext>) -> 
         return Ok(existing);
     }
 
+    // The startup recovery task and the first request can race. Only one
+    // engine may own reservations for a cluster, including cancellation.
+    static INIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _initialization = INIT.lock().await;
     let store = current_object_store_handle_for_context(context)
         .ok_or_else(|| ExpressError::ServiceUnavailable("Object store not initialized".into()))?;
+    if let Some(existing) = global_express_engine() {
+        refresh_pools_into_registry(&store, &existing).await?;
+        return Ok(existing);
+    }
     let region = current_region()
         .map(|r| r.as_str().to_owned())
         .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned());
@@ -346,6 +349,41 @@ async fn live_directory_pools(store: &ECStore, engine: &ExpressEngine) -> Result
     directory_pools_from_meta(store, &engine.state.read(), &meta)
 }
 
+fn configured_zones(pool_count: usize) -> Result<BTreeMap<usize, String>, ExpressError> {
+    let zones_env = std::env::var(ENV_RUSTFS_ZONES).ok().unwrap_or_default();
+    let single_zone = std::env::var(ENV_RUSTFS_ZONE_ID)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if !zones_env.trim().is_empty() {
+        ZoneTopologyRegistry::parse_zones_env(&zones_env, pool_count)
+    } else if let Some(zone) = single_zone {
+        ZoneTopologyRegistry::parse_zones_env(&zone, pool_count)
+    } else {
+        Ok(BTreeMap::new())
+    }
+}
+
+// Only Express peers exchange this digest. The existing topology challenge
+// covers membership. Bind the AZ assigned to every pool, including gaps,
+// using the same normalized mapping as the actual directory write path.
+pub(crate) fn directory_zone_digest(pool_count: usize) -> Option<[u8; 32]> {
+    let zones = configured_zones(pool_count).ok()?;
+    if !cfg!(unix) || zones.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"rustfs-directory-zones-v1");
+    hash.update((pool_count as u64).to_be_bytes());
+    for (idx, zone) in zones {
+        hash.update((idx as u64).to_be_bytes());
+        hash.update((zone.len() as u64).to_be_bytes());
+        hash.update(zone.as_bytes());
+    }
+    Some(hash.finalize().into())
+}
+
 fn directory_pools_from_meta(
     store: &ECStore,
     state: &ZonalStateMachine,
@@ -355,19 +393,7 @@ fn directory_pools_from_meta(
         return Err(ExpressError::ServiceUnavailable("Directory storage topology was replaced".into()));
     }
     let pool_count = store.pools.len();
-    let zones_env = std::env::var(ENV_RUSTFS_ZONES).ok().unwrap_or_default();
-    let single_zone = std::env::var(ENV_RUSTFS_ZONE_ID)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-
-    let parsed_map = if !zones_env.trim().is_empty() {
-        ZoneTopologyRegistry::parse_zones_env(&zones_env, pool_count)?
-    } else if let Some(zone) = single_zone {
-        ZoneTopologyRegistry::parse_zones_env(&zone, pool_count)?
-    } else {
-        BTreeMap::new()
-    };
+    let parsed_map = configured_zones(pool_count)?;
 
     let live = store.pools.iter().enumerate().map(|(idx, pool)| {
         let zone_id = parsed_map.get(&idx).cloned();
@@ -390,7 +416,9 @@ fn directory_pools_from_meta(
 
 fn deterministic_pool_uuid(cluster_id: Uuid, pool_idx: usize, member_digest: &str, state: &ZonalStateMachine) -> Uuid {
     let mut h = Sha256::new();
-    if state.pool_identities.is_empty() && (!state.buckets.is_empty() || !state.gc_queue.is_empty()) {
+    if state.pool_identities.is_empty()
+        && (!state.buckets.is_empty() || !state.gc_queue.is_empty() || !state.directory_operations.is_empty())
+    {
         // Only the legacy checkpoint lacks layout identities. After its
         // first successful update the persisted member digest owns this UUID.
         h.update(b"rustfs-pool-uuid-v1:");
@@ -409,15 +437,87 @@ fn deterministic_pool_uuid(cluster_id: Uuid, pool_idx: usize, member_digest: &st
 
 mod inventory;
 mod manifest;
+
+fn sealed_pages_enabled() -> bool {
+    std::env::var("RUSTFS_S3EXPRESS_SEALED_PAGES").as_deref() == Ok("1")
+}
+
 mod reader;
+mod remote_batch;
+mod repair;
 mod request_view;
 mod segment_keys;
 mod transaction;
+pub(crate) use remote_batch::SegmentBatchItem;
 pub(crate) use request_view::with_request_read_scope;
 use request_view::{Purpose, sync_request_view};
 pub(crate) use transaction::distributed_commit;
 use transaction::reserve_segment;
 pub(crate) use transaction::spawn_maintenance;
+
+// Register before reading state so even a removal racing the read revokes
+// this attempt. The disk rechecks under its own metadata lease and never
+// holds it across a network read.
+pub(crate) fn remote_segment_permit<'a>(
+    store: &'a Arc<ECStore>,
+    key: &'a str,
+    healing: bool,
+) -> futures::future::BoxFuture<'a, Option<DirectoryPublication>> {
+    Box::pin(async move {
+        if healing {
+            return DirectoryPublication::authorize_repair(store, key).await.ok();
+        }
+        let mut permit = DirectoryPublication::register(key).ok()?;
+        let Checkpoint::Loaded(state, _) = load_state(store, None).await.ok()? else { return None };
+        let prepared = prepared_segment(&state, key)?;
+        let meta = read_pool_meta(&store.pool_meta).await.ok()?;
+        let slot = remote_segment_slot(store, key, &state, &meta, prepared)?;
+        permit.confirm(slot).ok()?;
+        Some(permit)
+    })
+}
+
+// Preserve the pool metadata guard through confirmation. A batch needing
+// fresh authority must release this guard before reading another checkpoint.
+fn remote_segment_slot(
+    store: &ECStore,
+    key: &str,
+    state: &ZonalStateMachine,
+    meta: &PoolMeta,
+    (bucket_id, segment): (Uuid, &PhysicalSegmentRef),
+) -> Option<(usize, usize)> {
+    let bucket = state.buckets.values().find(|b| b.bucket_instance_id == bucket_id)?;
+    let live = directory_pools_from_meta(store, state, meta).ok()?;
+    let pool = bound_pool_index(&live, &bucket.zone_id, &bucket.allowed_pool_uuids, segment.pool_uuid).ok()?;
+    if meta.is_suspended(pool) || store.pools.get(pool)?.get_disks_by_key(key).set_index != segment.set_idx {
+        return None;
+    }
+    Some((pool, segment.set_idx))
+}
+
+fn prepared_segment<'a>(state: &'a ZonalStateMachine, key: &str) -> Option<(Uuid, &'a PhysicalSegmentRef)> {
+    let mut found = None;
+    for (id, op) in &state.directory_operations {
+        for segment in op.segments.iter().filter(|s| s.physical_key == key) {
+            if found.is_some()
+                || op.decision != rustfs_s3express::state::DirectoryDecision::Prepared
+                || op.content_gen != 0
+                || op.segments.first()?.attempt_id != *id
+                || !(segment.layout_gen == 2 || manifest::is_page(segment))
+                || key != internal_physical_key(op.bucket_instance_id, op.object_id, segment.segment_id, segment.attempt_id)
+            {
+                return None;
+            }
+            found = Some((op.bucket_instance_id, segment));
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+fn has_prepared_segment(state: &ZonalStateMachine, key: &str) -> bool {
+    prepared_segment(state, key).is_some()
+}
 
 enum Checkpoint {
     Absent,
@@ -462,11 +562,12 @@ async fn read_checkpoint_body(store: &Arc<ECStore>, cached: Option<&str>) -> Res
         return Ok(CheckpointBody::Unchanged);
     }
     let etag = etag.to_owned();
+    let size = prepared.object_info().size;
     let mut reader = prepared
         .into_reader()
         .await
         .map_err(|err| ExpressError::ServiceUnavailable(format!("Cannot open Express checkpoint: {err}")))?;
-    let mut bytes = Vec::new();
+    let mut bytes = transaction::checkpoint_buffer(size);
     reader
         .stream
         .read_to_end(&mut bytes)
@@ -475,24 +576,48 @@ async fn read_checkpoint_body(store: &Arc<ECStore>, cached: Option<&str>) -> Res
     Ok(CheckpointBody::Loaded(bytes, etag))
 }
 
-async fn load_state(
+// Legacy snapshots require gc_queue. New snapshots require the operation
+// map even when it is empty. Serde defaults alone cannot distinguish a
+// missing ownership table from an intentionally empty one.
+fn validate_checkpoint_format(bytes: &[u8]) -> Result<(), ExpressError> {
+    #[derive(serde::Deserialize)]
+    struct Marker {
+        #[serde(alias = "gc_queue")]
+        directory_operations: serde::de::IgnoredAny,
+    }
+    let Marker {
+        directory_operations: _marker,
+    } = serde_json::from_slice(bytes)
+        .map_err(|_| ExpressError::ServiceUnavailable("Missing or ambiguous directory ownership format".into()))?;
+    Ok(())
+}
+
+async fn load_state(store: &Arc<ECStore>, cached: Option<&str>) -> Result<Checkpoint, ExpressError> {
+    let (state, _) = load_state_buffered(store, cached, None).await?;
+    Ok(state)
+}
+
+// Only a writer retains the read allocation. Finish validating the entire
+// immutable predecessor before handing its storage back for the next JSON body.
+async fn load_state_buffered(
     store: &Arc<ECStore>,
     cached: Option<&str>,
     previous: Option<transaction::Publication>,
-) -> Result<Checkpoint, ExpressError> {
+) -> Result<(Checkpoint, Vec<u8>), ExpressError> {
     let (bytes, etag) = match read_checkpoint_body(store, cached).await? {
-        CheckpointBody::Absent => return Ok(Checkpoint::Absent),
-        CheckpointBody::Unchanged => return Ok(Checkpoint::Unchanged),
+        CheckpointBody::Absent => return Ok((Checkpoint::Absent, Vec::new())),
+        CheckpointBody::Unchanged => return Ok((Checkpoint::Unchanged, Vec::new())),
         CheckpointBody::Loaded(bytes, etag) => (bytes, etag),
     };
     if let Some(state) = previous.and_then(|snapshot| snapshot.into_candidate(store, &etag, &bytes)) {
-        return Ok(Checkpoint::Loaded(state, etag));
+        return Ok((Checkpoint::Loaded(state, etag), bytes));
     }
+    validate_checkpoint_format(&bytes)?;
     let mut state: Box<ZonalStateMachine> =
         serde_json::from_slice(&bytes).map_err(|e| ExpressError::ServiceUnavailable(format!("Invalid Express state: {e}")))?;
     state.sanitize_legacy_append_checksums();
     state.checkpoint_etag = Some(etag.clone());
-    Ok(Checkpoint::Loaded(state, etag))
+    Ok((Checkpoint::Loaded(state, etag), bytes))
 }
 
 fn decode_watermark(bytes: &[u8]) -> Result<RevocationWatermark, ExpressError> {
@@ -523,9 +648,21 @@ fn apply_watermark_read(
 }
 
 async fn sync_watermark(store: &Arc<ECStore>, engine: &ExpressEngine) -> Result<Option<String>, ExpressError> {
+    sync_watermark_at(store, engine, store.topology_generation()).await
+}
+
+async fn sync_watermark_at(
+    store: &Arc<ECStore>,
+    engine: &ExpressEngine,
+    generation: u64,
+) -> Result<Option<String>, ExpressError> {
     request_view::invalidate();
     let started_at = now_unix_secs();
-    apply_watermark_read(engine, read_meta_bytes_optional(store, EXPRESS_REVOCATION_META_KEY).await, started_at)
+    let read = read_meta_bytes_optional(store, EXPRESS_REVOCATION_META_KEY).await;
+    if store.is_retired() || generation != store.topology_generation() {
+        return Err(ExpressError::ServiceUnavailable("Express topology changed during revocation read".into()));
+    }
+    apply_watermark_read(engine, read, started_at)
 }
 
 // Resolve both keys concurrently on a multi-pool cluster. Keep the watermark
@@ -537,40 +674,37 @@ async fn read_confirmed_checkpoint(
     engine: &ExpressEngine,
     cached: Option<&str>,
 ) -> Result<Checkpoint, ExpressError> {
-    if store.pools.len() < 2 || engine.sessions.current_revocation_epoch() == 0 {
-        let state = load_state(store, cached, None).await?;
-        sync_watermark(store, engine).await?;
+    let generation = store.topology_generation();
+    if store.pools.len() < 2 {
+        let state = load_state(store, cached).await?;
+        sync_watermark_at(store, engine, generation).await?;
         return Ok(state);
     }
 
     let started_at = now_unix_secs();
-    let options = ObjectOptions::default();
-    let (state, prepared) = tokio::join!(
-        Box::pin(load_state(store, cached, None)),
-        store.prepare_get_object_reader(RUSTFS_META_BUCKET, EXPRESS_REVOCATION_META_KEY, None, HeaderMap::new(), &options)
-    );
+    let (state, lookup) = tokio::join!(Box::pin(load_state(store, cached)), Box::pin(store.read_express_revocation_locked()));
     let state = state?;
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(err) if rustfs_ecstore::api::error::is_err_object_not_found(&err) => {
-            // Absence has no lock. Only a subsequent authoritative read can confirm it.
-            sync_watermark(store, engine).await?;
+    let Some(mut lookup) =
+        lookup.map_err(|err| ExpressError::ServiceUnavailable(format!("Cannot read Express revocation state: {err}")))?
+    else {
+        sync_watermark_at(store, engine, generation).await?;
+        return Ok(state);
+    };
+    let read = match lookup.reader.take() {
+        Some(reader) => read_meta_body(reader, EXPRESS_REVOCATION_META_KEY).await.map(Some),
+        None if engine.sessions.current_revocation_epoch() != 0 => {
+            // A previously observed watermark disappeared. Keep the serial
+            // recheck, releasing our lock before queuing behind any writer.
+            drop(lookup);
+            sync_watermark_at(store, engine, generation).await?;
             return Ok(state);
         }
-        Err(err) => {
-            return Err(ExpressError::ServiceUnavailable(format!(
-                "Cannot prepare Express revocation state: {err}"
-            )));
-        }
+        None => Ok(None),
     };
-    if !prepared.has_live_read_lock() {
-        return Err(ExpressError::ServiceUnavailable("Lost Express revocation read lock".into()));
+    if !lookup.has_live_read_lock() || store.is_retired() || generation != store.topology_generation() {
+        return Err(ExpressError::ServiceUnavailable("Lost Express revocation read authority".into()));
     }
-    let reader = prepared
-        .into_reader()
-        .await
-        .map_err(|err| ExpressError::ServiceUnavailable(format!("Cannot open Express revocation state: {err}")))?;
-    apply_watermark_read(engine, read_meta_body(reader, EXPRESS_REVOCATION_META_KEY).await.map(Some), started_at)?;
+    apply_watermark_read(engine, read, started_at)?;
     Ok(state)
 }
 
@@ -583,7 +717,14 @@ pub(crate) async fn sync_from_ecstore(store: &Arc<ECStore>, engine: &ExpressEngi
     let state = read_confirmed_checkpoint(store, engine, cached.as_deref()).await?;
     match state {
         Checkpoint::Loaded(remote, etag) => {
+            // Compare with the revision observed BEFORE the read. Racing a
+            // later publication is fine. An older authoritative reply cannot
+            // justify using newer in-memory removal decisions.
+            if remote.applied_index < index {
+                return Err(ExpressError::ServiceUnavailable("Express checkpoint regressed during read".into()));
+            }
             let index = remote.applied_index;
+            transaction::confirm_revision(&engine.state.read(), index, Some(&etag), false)?;
             transaction::publish(engine, *remote);
             request_view::confirm(store, engine, index, etag);
         }
@@ -642,13 +783,52 @@ async fn sync_same_az_expanded_pools(
 /// Persist a cluster-wide revocation watermark update with lock-serialized read-merge-write
 /// so concurrent revocations across cluster nodes never overwrite each other.
 pub(crate) async fn publish_revocation_watermark(store: &Arc<ECStore>, engine: &ExpressEngine) -> Result<(), ExpressError> {
-    update_revocation_watermark(store, engine, || {}).await
+    update_revocation_watermark(store, engine, &mut None).await
+}
+
+// The first directory bucket and every later checkpoint use the same
+// distributed commit lock. An empty local cache or missing zone setting
+// alone cannot prove that another node has never issued a session.
+async fn unused_directory_store(store: &ECStore, engine: &ExpressEngine) -> bool {
+    if store.pools.is_empty()
+        || store.id != engine.cluster_id
+        || store.is_retired()
+        || engine.zones.read().pools.values().any(|pool| pool.zone_id.is_some())
+    {
+        return false;
+    }
+    // Ask every pool, including suspended or rebalancing members, without
+    // consuming a checkpoint body. A missing version, failed read or any
+    // existing checkpoint must keep the normal revocation publication.
+    let opts = ObjectOptions {
+        skip_decommissioned: false,
+        skip_rebalancing: false,
+        ..Default::default()
+    };
+    let read = store
+        .prepare_get_object_reader(RUSTFS_META_BUCKET, EXPRESS_STATE_META_KEY, None, HeaderMap::new(), &opts)
+        .await;
+    if !matches!(read, Err(rustfs_ecstore::api::error::Error::ObjectNotFound(bucket, key))
+        if bucket == RUSTFS_META_BUCKET && key == EXPRESS_STATE_META_KEY)
+    {
+        return false;
+    }
+    let state = engine.state.read();
+    state.applied_index == 0
+        && state.checkpoint_etag.is_none()
+        && state.buckets.is_empty()
+        && state.deleted_instances.is_empty()
+        && state.pool_identities.is_empty()
+        && state.directory_operations.is_empty()
+        && state.gc_queue.is_empty()
+        && engine.sessions.current_revocation_epoch() == 0
+        && engine.sessions.issued_count.load(std::sync::atomic::Ordering::Relaxed) == 0
 }
 
 async fn update_revocation_watermark(
     store: &Arc<ECStore>,
     engine: &ExpressEngine,
-    apply: impl FnOnce(),
+    pending_iam: &mut Option<IamRevocation<'_>>,
 ) -> Result<(), ExpressError> {
     let _local_guard = LOCAL_EXPRESS_COMMIT_LOCK.lock().await;
 
@@ -661,15 +841,28 @@ async fn update_revocation_watermark(
         .await
         .map_err(|e| ExpressError::ServiceUnavailable(format!("Revocation lock timeout: {e}")))?;
 
+    let generation = store.topology_generation();
     let etag = sync_watermark(store, engine).await?;
+    let skip = pending_iam.is_some()
+        && etag.is_none()
+        && unused_directory_store(store, engine).await
+        && !store.is_retired()
+        && generation == store.topology_generation();
     transaction::check_guard(&guard)?;
-    apply();
+    if let Some(change) = pending_iam.take() {
+        if skip {
+            // Do not create an Express metadata prefix on a standard-only
+            // pool. Its presence would prevent normal pool decommissioning.
+            return Ok(());
+        }
+        change.apply(engine);
+    }
     let watermark = engine.sessions.export_revocation_watermark();
     let rev_bytes = serde_json::to_vec(&watermark)
         .map_err(|e| ExpressError::InternalError(format!("Failed to encode revocation watermark: {e}")))?;
     transaction::check_guard(&guard)?;
     let started_at = now_unix_secs();
-    write_meta_bytes(store, EXPRESS_REVOCATION_META_KEY, rev_bytes, etag, &guard, &[])
+    write_meta(store, EXPRESS_REVOCATION_META_KEY, PutObjReader::from_vec(rev_bytes), etag, &guard, &[])
         .await
         .map_err(|err| ExpressError::ServiceUnavailable(format!("Cannot persist Express revocation state: {err}")))?;
     transaction::check_guard(&guard)?;
@@ -687,30 +880,23 @@ async fn write_physical_segment(
     zone_id: &str,
     object_id: Uuid,
     segment_id: u32,
-    append_key: Option<&str>,
+    append_offset: Option<u64>,
     page: Option<manifest::Draft>,
     plaintext: Vec<u8>,
     encryption_alg: DirectorySseAlgorithm,
     kms_key_id: Option<&str>,
     bucket_key_enabled: bool,
-) -> Result<(PhysicalSegmentRef, rustfs_lock::NamespaceLockGuard), ExpressError> {
-    // The attempt is part of the encryption identity. Resolve it before sealing.
-    let prepared = match append_key {
-        Some(key) if page.is_none() && store.pools.len() == 1 => {
-            Box::pin(transaction::claim_append(
-                store,
-                engine,
-                bucket_name,
-                key,
-                bucket_instance_id,
-                object_id,
-                segment_id,
-            ))
-            .await?
-        }
-        _ => None,
-    };
-    let attempt_id = prepared.as_ref().map_or_else(Uuid::new_v4, |(address, _)| address.attempt_id);
+) -> Result<
+    (
+        PhysicalSegmentRef,
+        transaction::Reservation,
+        Option<manifest::Frame>,
+        Option<manifest::PageProof>,
+    ),
+    ExpressError,
+> {
+    // Every physical write gets a fresh encryption identity and immutable address.
+    let attempt_id = Uuid::new_v4();
     let physical_key = internal_physical_key(bucket_instance_id, object_id, segment_id, attempt_id);
     let plain_len = plaintext.len() as u64;
     let sha256_hex = faster_hex::hex_string(&Sha256::digest(&plaintext));
@@ -759,34 +945,50 @@ async fn write_physical_segment(
         page.reference.set_idx = pool.get_disks_by_key(&page.reference.physical_key).set_index;
         page
     });
-    let guard = if let Some((address, guard)) = prepared {
-        // Selection still uses actual ciphertext length and current capacity.
-        if !transaction::same_address(&address, &segment) {
-            return Err(ExpressError::ServiceUnavailable("Directory append destination changed".into()));
+    let mut permits = std::iter::once(&segment)
+        .chain(page.as_ref().map(|p| &p.reference))
+        .map(|s| DirectoryPublication::register(&s.physical_key))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ExpressError::ServiceUnavailable("Directory publication admission failed".into()))?;
+    let guard = reserve_segment(
+        store,
+        engine,
+        bucket_instance_id,
+        object_id,
+        &segment,
+        page.as_ref().map(|p| &p.reference),
+    )
+    .await?;
+    // Compact descriptors are always readable. Packing immutable payload
+    // frames is a separate opt-in for experiments on an upgraded fleet.
+    let frame = append_offset
+        .filter(|_| sealed_pages_enabled())
+        .and_then(|offset| manifest::capture(bucket_instance_id, object_id, &segment, offset, &ciphertext));
+    let mut proof = None;
+    let write = async {
+        let destinations = std::iter::once(segment.set_idx).chain(page.as_ref().map(|p| p.reference.set_idx));
+        for (permit, set_idx) in permits.iter_mut().zip(destinations) {
+            permit
+                .confirm((pool_idx, set_idx))
+                .map_err(|_| ExpressError::ServiceUnavailable("Directory publication revoked".into()))?;
         }
-        transaction::check_guard(&guard)?;
-        guard
-    } else {
-        reserve_segment(
-            store,
-            engine,
-            bucket_instance_id,
-            object_id,
-            &segment,
-            page.as_ref().map(|p| &p.reference),
-        )
-        .await?
-    };
-    let committed = live_directory_pools(store, engine).await?;
-    if committed.pool_index_for_uuid(pool_uuid) != Some(pool_idx) {
-        return Err(ExpressError::ServiceUnavailable("Directory pool changed during reservation".into()));
+        let committed = live_directory_pools(store, engine).await?;
+        if committed.pool_index_for_uuid(pool_uuid) != Some(pool_idx) {
+            return Err(ExpressError::ServiceUnavailable("Directory pool changed during reservation".into()));
+        }
+        if let Some(page) = page {
+            proof = page.proof;
+            write_segment_to_pool(store, pool_idx, &page.reference.physical_key, page.bytes, &guard, &permits[1]).await?;
+            transaction::check_guard(&guard)?;
+        }
+        write_segment_to_pool(store, pool_idx, &segment.physical_key, ciphertext, &guard, &permits[0]).await?;
+        Ok(())
     }
-    if let Some(page) = page {
-        write_segment_to_pool(store, pool_idx, &page.reference.physical_key, page.bytes, &guard).await?;
-        transaction::check_guard(&guard)?;
+    .await;
+    if let Err(error) = write {
+        return guard.resolve(Err(error)).await;
     }
-    write_segment_to_pool(store, pool_idx, &segment.physical_key, ciphertext, &guard).await?;
-    Ok((segment, guard))
+    Ok((segment, guard, frame, proof))
 }
 
 /// Source metadata and bytes from a single object read, including the checksum
@@ -1312,6 +1514,7 @@ impl ExpressUsecase {
                     && let Some(obj) = b.objects.get(key)
                 {
                     if b.bucket_instance_id == bucket.bucket_instance_id && body.len() as u64 <= MAX_SINGLE_APPEND_BYTES {
+                        sm.require_available_key(b.bucket_instance_id, key)?;
                         obj.preflight_append(&conditions, offset, eff_alg, eff_kms.as_deref())?;
                     }
                     // Segment zero is reserved for a new identity, even when the old payload was empty.
@@ -1323,7 +1526,16 @@ impl ExpressUsecase {
                             && matches!(c.algorithm, ExpressChecksumAlgorithm::Sha1 | ExpressChecksumAlgorithm::Sha256))
                         .then_some(c.algorithm)
                     });
-                    (obj.object_id, next, implicit_sha, manifest::draft(obj)?)
+                    (
+                        obj.object_id,
+                        next,
+                        implicit_sha,
+                        if sealed_pages_enabled() {
+                            manifest::draft_compact(obj, bucket.bucket_instance_id)?
+                        } else {
+                            manifest::draft(obj)?
+                        },
+                    )
                 } else {
                     (Uuid::new_v4(), 0, None, None)
                 }
@@ -1336,7 +1548,7 @@ impl ExpressUsecase {
                 .clone()
                 .or_else(|| implicit_sha.map(|alg| alg.compute_raw(&body)));
 
-            let (new_segment, reservation) = write_physical_segment(
+            let (new_segment, reservation, frame, _proof) = write_physical_segment(
                 &store,
                 &engine,
                 bucket_name,
@@ -1344,7 +1556,7 @@ impl ExpressUsecase {
                 &bucket.zone_id,
                 target_object_id,
                 next_seg_id,
-                write_offset_bytes.map(|_| key),
+                Some(write_offset_bytes.unwrap_or(0)),
                 page,
                 if write_offset_bytes.is_some() && attempt < 2 {
                     body.clone()
@@ -1358,7 +1570,7 @@ impl ExpressUsecase {
             .await?;
             transaction::check_guard(&reservation)?;
             let commit_res = transaction::commit_reserved(
-                &reservation,
+                reservation,
                 &store,
                 &engine,
                 ZonalCommand::PutObjectOrAppend {
@@ -1385,7 +1597,10 @@ impl ExpressUsecase {
             .await;
 
             match commit_res {
-                Ok(res) => return Ok((res, eff_alg, eff_kms, eff_bkey)),
+                Ok(res) => {
+                    manifest::remember(frame);
+                    return Ok((res, eff_alg, eff_kms, eff_bkey));
+                }
                 Err(ExpressError::Custom { ref code, .. }) if code == "RetryAppendSeal" && attempt < 2 => {
                     continue;
                 }
@@ -1458,8 +1673,16 @@ impl ExpressUsecase {
             .ok_or_else(|| ExpressError::ServiceUnavailable("Object store not initialized".into()))?;
         let engine = get_or_init_express_engine(context).await?;
         sync_request_view(&store, &engine, Purpose::Metadata).await?;
-        let entry = with_active_bucket(&engine, bucket_name, |b| b.objects.get(key).cloned())?
-            .ok_or_else(|| ExpressError::NoSuchKey(key.to_owned()))?;
+        let entry = {
+            let sm = engine.state.read();
+            let bucket = active_bucket(&sm, bucket_name)?;
+            sm.require_available_key(bucket.bucket_instance_id, key)?;
+            bucket
+                .objects
+                .get(key)
+                .cloned()
+                .ok_or_else(|| ExpressError::NoSuchKey(key.to_owned()))?
+        };
         if needs_parts && entry.segments.iter().any(manifest::is_page) {
             return Ok(Self::read_snapshot(context, bucket_name, key).await?.entry);
         }
@@ -1606,7 +1829,7 @@ impl ExpressUsecase {
             .checksum_algorithm
             .is_none()
             .then(|| PrecomputedSegmentCrcs::compute(&body));
-        let (seg, reservation) = write_physical_segment(
+        let (seg, reservation, _, _) = write_physical_segment(
             &store,
             &engine,
             bucket_name,
@@ -1634,7 +1857,7 @@ impl ExpressUsecase {
             segment: seg,
         };
         transaction::commit_reserved(
-            &reservation,
+            reservation,
             &store,
             &engine,
             ZonalCommand::UploadPart {
@@ -2114,10 +2337,11 @@ async fn write_segment_to_pool(
     key: &str,
     bytes: Vec<u8>,
     reservation: &rustfs_lock::NamespaceLockGuard,
+    permit: &DirectoryPublication,
 ) -> Result<(), ExpressError> {
     let mut reader = PutObjReader::from_vec(bytes);
     store
-        .put_directory_segment(pool_idx, key, &mut reader, reservation)
+        .put_prepared_directory_segment(pool_idx, key, &mut reader, reservation, permit)
         .await
         .map_err(|_| ExpressError::ServiceUnavailable("Directory segment write failed".into()))?;
     Ok(())
@@ -2171,6 +2395,10 @@ async fn read_segment_from_pool(
     } else {
         None
     };
+    if segment.layout_gen == 2 && segment.encryption.is_none() {
+        // Manifest frames carry a logical extent independent of their wire size.
+        return read_segment_bytes(reader.stream.take(4 * 1024 * 1024 + 1), None).await;
+    }
     read_segment_bytes(reader.stream, encrypted_len).await
 }
 
@@ -2189,41 +2417,12 @@ async fn read_segment_bytes(stream: impl tokio::io::AsyncRead + Unpin, expected:
     Ok(out)
 }
 
+#[cfg(test)]
 fn segment_is_gone<T>(result: rustfs_ecstore::api::error::Result<T>) -> bool {
     match result {
         Ok(_) => true,
         Err(error) => rustfs_ecstore::api::error::is_err_object_not_found(&error),
     }
-}
-
-async fn delete_segment_best_effort(
-    store: &Arc<ECStore>,
-    engine: &ExpressEngine,
-    pool_uuid: Uuid,
-    key: &str,
-    opts: ObjectOptions,
-) -> bool {
-    if !key
-        .strip_prefix(rustfs_s3express::naming::INTERNAL_PHYSICAL_NAMESPACE_PREFIX)
-        .is_some_and(|rest| rest.starts_with('/'))
-    {
-        return false;
-    }
-    let idx = {
-        // GC holds the commit lock and can visit 32 segments. Defer busy
-        // segments instead of multiplying the foreground timeout by 32.
-        let Ok(meta) = store.pool_meta.try_read() else { return false };
-        let sm = engine.state.read();
-        // Keep GC pending until this binding is durable, even on the first
-        // write after upgrading from a snapshot without pool identities.
-        let Some(record) = sm.pool_identities.get(&pool_uuid) else { return false };
-        let Some(zone_id) = record.zone_id.as_deref() else { return false };
-        let Ok(live) = directory_pools_from_meta(store, &sm, &meta) else { return false };
-        let Ok(idx) = bound_pool_index(&live, zone_id, &[pool_uuid], pool_uuid) else { return false };
-        idx
-    };
-    let Some(pool) = store.pools.get(idx) else { return false };
-    segment_is_gone(pool.delete_object(RUSTFS_META_BUCKET, key, opts).await)
 }
 
 fn publication_condition(etag: Option<String>) -> rustfs_storage_api::object::HTTPPreconditions {
@@ -2240,15 +2439,14 @@ fn publication_condition(etag: Option<String>) -> rustfs_storage_api::object::HT
     }
 }
 
-async fn write_meta_bytes(
+async fn write_meta(
     store: &Arc<ECStore>,
     key: &str,
-    bytes: Vec<u8>,
+    mut reader: PutObjReader,
     etag: Option<String>,
     guard: &rustfs_lock::NamespaceLockGuard,
     reservations: &[&rustfs_lock::NamespaceLockGuard],
 ) -> Result<Option<String>, ExpressError> {
-    let mut reader = PutObjReader::from_vec(bytes);
     // A delayed PUT must not replace a different writer's committed snapshot after a lease expires.
     let mut opts = ObjectOptions {
         write_completion: crate::app::storage_api::object_usecase::WriteCompletion::TailDrained,
@@ -2301,6 +2499,21 @@ async fn read_meta_bytes_optional(store: &Arc<ECStore>, key: &str) -> Result<Opt
 
 #[cfg(test)]
 mod directory_storage_tests {
+    #[test]
+    fn directory_checkpoint_requires_one_unambiguous_ownership_marker() {
+        for valid in [r#"{"gc_queue":[]}"#, r#"{"directory_operations":{}}"#] {
+            super::validate_checkpoint_format(valid.as_bytes()).expect("known format");
+        }
+        for invalid in [
+            r#"{}"#,
+            r#"{"gc_queue":[],"directory_operations":{}}"#,
+            r#"{"nested":{"directory_operations":{}}}"#,
+            r#"{"directory_operations":{},"directory_operations":{}}"#,
+        ] {
+            assert!(super::validate_checkpoint_format(invalid.as_bytes()).is_err());
+        }
+    }
+
     use super::*;
     use rustfs_ecstore::api::error::Error;
 
@@ -2564,6 +2777,195 @@ mod directory_storage_tests {
         let existing = publication_condition(Some("stored".into()));
         assert_eq!(existing.if_match.as_deref(), Some("stored"));
         assert!(existing.if_none_match.is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn express_initial_revocation_lookup_excludes_publication_until_cancel_then_observes_first_write() {
+        crate::app::gating_test_env::run_large_stack_test("express-first-revocation", || async {
+            let (_temp, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            let peer = ExpressEngine::in_memory(store.id, "region".into(), "account".into(), b"test");
+            let writer = ExpressEngine::in_memory(store.id, "region".into(), "account".into(), b"test");
+            let checkpoint = store
+                .new_ns_lock(RUSTFS_META_BUCKET, EXPRESS_STATE_META_KEY)
+                .await
+                .expect("checkpoint lock");
+            let blocked = checkpoint
+                .get_write_lock(Duration::from_secs(5))
+                .await
+                .expect("stall checkpoint");
+            let revocation = store
+                .new_ns_lock(RUSTFS_META_BUCKET, EXPRESS_REVOCATION_META_KEY)
+                .await
+                .expect("watermark lock");
+            let before = peer.sessions.export_revocation_watermark().freshness_lease_until_unix;
+
+            // A serial fallback may not advance the lease on a retired topology.
+            assert!(matches!(
+                sync_watermark_at(&store, &peer, store.topology_generation().wrapping_add(1)).await,
+                Err(ExpressError::ServiceUnavailable(message)) if message.contains("topology changed")
+            ));
+            assert_eq!(peer.sessions.export_revocation_watermark().freshness_lease_until_unix, before);
+
+            let absent = store
+                .read_express_revocation_locked()
+                .await
+                .expect("quorum lookup")
+                .expect("locking enabled");
+            assert!(absent.reader.is_none());
+            assert!(absent.has_live_read_lock());
+            assert!(revocation.get_write_lock(Duration::from_millis(100)).await.is_err());
+            drop(absent);
+
+            // The speculative GET must run while the checkpoint is stalled.
+            // Its negative answer is neither a lease nor permission to publish.
+            let mut pending = Box::pin(sync_from_ecstore(&store, &peer));
+            tokio::select! {
+                biased;
+                result = &mut pending => panic!("checkpoint should be blocked: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(5), async {
+                    while let Ok(guard) = revocation.get_write_lock(Duration::from_millis(100)).await {
+                        drop(guard);
+                        tokio::task::yield_now().await;
+                    }
+                }) => result.expect("missing watermark must retain the fixed read lock"),
+            }
+            assert_eq!(peer.sessions.export_revocation_watermark().freshness_lease_until_unix, before);
+            writer.sessions.revoke_principal("one");
+            let mut first = Box::pin(publish_revocation_watermark(&store, &writer));
+            assert!(tokio::time::timeout(Duration::from_millis(100), &mut first).await.is_err());
+            drop(pending);
+            drop(blocked);
+            tokio::time::timeout(Duration::from_secs(10), first)
+                .await
+                .expect("cancelled lookup must release its read lock")
+                .expect("first publication");
+            assert_eq!(peer.sessions.current_revocation_epoch(), 0);
+            sync_from_ecstore(&store, &peer).await.expect("first remote revocation");
+            let observed = peer.sessions.export_revocation_watermark();
+            assert_eq!(observed.global_epoch, 1);
+            assert_eq!(observed.principal_min_epoch.get("one"), Some(&1));
+            let mut latest = store.read_express_revocation_locked().await.unwrap().expect("locked read");
+            let body = latest.reader.take().expect("published revocation");
+            read_meta_body(body, EXPRESS_REVOCATION_META_KEY)
+                .await
+                .expect("consume the stream");
+            assert!(latest.has_live_read_lock());
+            assert!(revocation.get_write_lock(Duration::from_millis(100)).await.is_err());
+            drop(latest);
+            writer.sessions.revoke_principal("two");
+            publish_revocation_watermark(&store, &writer)
+                .await
+                .expect("second publication");
+            sync_from_ecstore(&store, &peer).await.expect("refresh a nonzero epoch");
+            assert_eq!(peer.sessions.export_revocation_watermark().principal_min_epoch.get("two"), Some(&2));
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn express_bad_first_watermark_cannot_confirm_a_checkpoint_or_refresh_its_lease() {
+        crate::app::gating_test_env::run_large_stack_test("express-invalid-first-revocation", || async {
+            let (_temp, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            let peer = ExpressEngine::in_memory(store.id, "region".into(), "account".into(), b"test");
+            let state = ZonalStateMachine {
+                applied_index: 1,
+                ..Default::default()
+            };
+            let before = peer.sessions.export_revocation_watermark().freshness_lease_until_unix;
+            for (pool, key, data) in [
+                (0usize, EXPRESS_STATE_META_KEY, serde_json::to_vec(&state).expect("checkpoint")),
+                (1, EXPRESS_REVOCATION_META_KEY, b"invalid".to_vec()),
+            ] {
+                store.pools[pool]
+                    .put_object(RUSTFS_META_BUCKET, key, &mut PutObjReader::from_vec(data), &ObjectOptions::default())
+                    .await
+                    .expect("seed metadata");
+            }
+            assert!(matches!(sync_from_ecstore(&store, &peer).await,
+                Err(ExpressError::ServiceUnavailable(message)) if message.contains("Invalid Express revocation state")
+            ));
+            assert_eq!(peer.state.read().applied_index, 0);
+            assert_eq!(peer.sessions.export_revocation_watermark().freshness_lease_until_unix, before);
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn express_ordinary_iam_does_not_pin_unused_pools_and_rechecks_the_first_checkpoint() {
+        crate::app::gating_test_env::run_large_stack_test("express-iam-clean-pools", || async {
+            let (_temp, paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            let engine = ExpressEngine::in_memory(store.id, "region".into(), "account".into(), b"test");
+            assert_eq!(store.pools.len(), 2);
+            for change in [IamRevocation::Principals(&["one", "two"]), IamRevocation::Policy] {
+                apply_iam_revocation(Some(&store), &engine, change)
+                    .await
+                    .expect("ordinary IAM update");
+            }
+            assert_eq!(engine.sessions.current_revocation_epoch(), 0);
+            for disk in paths.iter().flatten() {
+                let prefix = disk.join(RUSTFS_META_BUCKET).join("s3express");
+                if prefix.try_exists().expect("inspect metadata prefix") {
+                    assert!(std::fs::read_dir(prefix).expect("read metadata prefix").next().is_none());
+                }
+            }
+
+            // Simulate a checkpoint published on another pool by a peer.
+            // The local engine still knows no buckets and has no zone mapping.
+            let state = ZonalStateMachine {
+                applied_index: 1,
+                ..Default::default()
+            };
+            store.pools[1]
+                .put_object(
+                    RUSTFS_META_BUCKET,
+                    EXPRESS_STATE_META_KEY,
+                    &mut PutObjReader::from_vec(serde_json::to_vec(&state).expect("checkpoint")),
+                    &ObjectOptions::default(),
+                )
+                .await
+                .expect("checkpoint on pool one");
+            apply_iam_revocation(Some(&store), &engine, IamRevocation::Principals(&["one"]))
+                .await
+                .expect("publish revocation");
+            let peer = ExpressEngine::in_memory(store.id, "region".into(), "account".into(), b"test");
+            assert!(sync_watermark(&store, &peer).await.expect("peer read").is_some());
+            let observed = peer.sessions.export_revocation_watermark();
+            assert_eq!(observed.global_epoch, 1);
+            assert_eq!(observed.principal_min_epoch.get("one"), Some(&1));
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn express_iam_preserves_prior_watermarks_and_local_history_without_a_checkpoint() {
+        crate::app::gating_test_env::run_large_stack_test("express-iam-prior-watermark", || async {
+            let (_temp, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            let engine = ExpressEngine::in_memory(store.id, "region".into(), "account".into(), b"test");
+            engine.state.write().applied_index = 1;
+            assert!(!unused_directory_store(&store, &engine).await);
+            engine.state.write().applied_index = 0;
+            engine.sessions.revoke_principal("prior");
+            assert!(!unused_directory_store(&store, &engine).await);
+            publish_revocation_watermark(&store, &engine)
+                .await
+                .expect("explicit publication");
+
+            let peer = ExpressEngine::in_memory(store.id, "region".into(), "account".into(), b"test");
+            apply_iam_revocation(Some(&store), &peer, IamRevocation::Policy)
+                .await
+                .expect("merge and publish");
+            assert!(
+                sync_watermark(&store, &engine)
+                    .await
+                    .expect("read merged watermark")
+                    .is_some()
+            );
+            let observed = engine.sessions.export_revocation_watermark();
+            assert_eq!(observed.principal_min_epoch.get("prior"), Some(&1));
+            assert_eq!(observed.global_epoch, 2);
+            assert_eq!(observed.iam_min_epoch, 2);
+        });
     }
 
     #[test]

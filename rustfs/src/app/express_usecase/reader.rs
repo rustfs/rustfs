@@ -31,11 +31,31 @@ struct Reader {
     zone: String,
     pools: Vec<Uuid>,
     policy_epoch: u64,
+    tail: std::collections::BTreeSet<Uuid>,
+}
+
+// Only direct leaves of the active tail can participate in a future seal.
+// Select before expanding old pages, so a large GET cannot evict the tail
+// by admitting every historical frame to the cache.
+fn tail_attempts(parts: &[PhysicalSegmentRef], count: u32) -> std::collections::BTreeSet<Uuid> {
+    let Some(n) = usize::try_from(count).ok().and_then(|n| n.checked_sub(1)) else {
+        return Default::default();
+    };
+    parts
+        .iter()
+        .rev()
+        .take(n % manifest::WIDTH + 1)
+        .take_while(|p| !manifest::is_page(p))
+        .filter(|p| p.layout_gen == 2 && p.inline_bytes.is_none())
+        .map(|p| p.attempt_id)
+        .collect()
 }
 
 pub(crate) struct ReadSnapshot {
     reader: Arc<Reader>,
     pub(crate) entry: DirectoryObjectEntry,
+    /// Zero-based logical part ordinal of the first retained segment.
+    pub(crate) first_part: usize,
 }
 
 fn select_range(size: u64, range: Option<(u64, u64)>) -> Result<Range<u64>, ExpressError> {
@@ -55,6 +75,7 @@ type LockHint = (Uuid, Uuid, u64, std::collections::BTreeSet<Uuid>);
 fn current_entry(engine: &ExpressEngine, bucket_name: &str, key: &str) -> Result<LockHint, ExpressError> {
     let sm = engine.state.read();
     let bucket = active_bucket(&sm, bucket_name)?;
+    sm.require_available_key(bucket.bucket_instance_id, key)?;
     let object = bucket
         .objects
         .get(key)
@@ -90,6 +111,16 @@ impl ExpressUsecase {
         bucket_name: &str,
         key: &str,
     ) -> Result<ReadSnapshot, ExpressError> {
+        Self::read_snapshot_for_get(context, bucket_name, key, None, |_| None).await
+    }
+
+    pub(crate) async fn read_snapshot_for_get(
+        context: Option<&AppContext>,
+        bucket_name: &str,
+        key: &str,
+        part_number: Option<i32>,
+        range_for_size: impl Fn(u64) -> Option<(u64, u64)>,
+    ) -> Result<ReadSnapshot, ExpressError> {
         let store = current_object_store_handle_for_context(context)
             .ok_or_else(|| ExpressError::ServiceUnavailable("Object store not initialized".into()))?;
         let engine = get_or_init_express_engine(context).await?;
@@ -119,12 +150,13 @@ impl ExpressUsecase {
                     .map_err(|e| ExpressError::ServiceUnavailable(format!("Express snapshot contention: {e}")))?;
                 guards.push(guard);
             }
-            // GC could have finished after lookup but before admission. Re-select under the guard.
+            // A removal may have finished after lookup. Re-select under the guard.
             sync_from_ecstore(&store, &engine).await?;
             guards.iter().try_for_each(check_guard)?;
             let (mut entry, zone, allowed, policy_epoch) = {
                 let sm = engine.state.read();
                 let bucket = active_bucket(&sm, bucket_name)?;
+                sm.require_available_key(bucket.bucket_instance_id, key)?;
                 let entry = bucket
                     .objects
                     .get(key)
@@ -139,7 +171,22 @@ impl ExpressUsecase {
                     bucket.config_generation,
                 )
             };
-            manifest::expand(&store, &engine, bucket_id, &zone, &allowed, &mut entry).await?;
+            // Recompute suffixes and ordinals on each admission attempt. The
+            // gateway evaluates preconditions and rejects malformed selectors
+            // against this same generation, in its original protocol order.
+            let window = match (part_number, range_for_size(entry.logical_size)) {
+                (None, Some((start, end))) => manifest::ReadWindow::Bytes(start..end.saturating_add(1)),
+                (Some(n), None) if n > 0 => manifest::ReadWindow::Part(
+                    usize::try_from(n - 1).map_err(|_| ExpressError::InternalError("Invalid part ordinal".into()))?,
+                ),
+                _ => manifest::ReadWindow::All,
+            };
+            let tail = if sealed_pages_enabled() {
+                tail_attempts(&entry.segments, entry.part_count)
+            } else {
+                Default::default()
+            };
+            let first_part = manifest::expand(&store, &engine, bucket_id, &zone, &allowed, &mut entry, window).await?;
             guards.iter().try_for_each(check_guard)?;
             // A page can span old and new pools after expansion. Reacquire
             // in UUID order and revalidate before touching any data segment.
@@ -157,8 +204,10 @@ impl ExpressUsecase {
                     zone,
                     pools: allowed,
                     policy_epoch,
+                    tail,
                 }),
                 entry,
+                first_part,
             });
         }
         Err(ExpressError::ServiceUnavailable("Express object changed during read admission".into()))
@@ -175,7 +224,31 @@ fn verify_legacy_digest(bytes: &[u8], expected: &str) -> Result<(), ExpressError
 impl Reader {
     async fn read(&self, segment: &PhysicalSegmentRef, principal: &str) -> Result<Bytes, ExpressError> {
         self.guards.iter().try_for_each(check_guard)?;
-        let bytes = if let Some(inline) = &segment.inline_bytes
+        if manifest::is_page(segment) && !manifest::is_data_page(segment) {
+            return Err(ExpressError::ServiceUnavailable("Unexpanded directory index".into()));
+        }
+        let mut frame = None;
+        let bytes = if manifest::is_data_page(segment) {
+            let ciphertext = segment
+                .inline_bytes
+                .clone()
+                .ok_or_else(|| ExpressError::ServiceUnavailable("Missing directory frame".into()))?;
+            let meta = segment
+                .encryption
+                .as_ref()
+                .ok_or_else(|| ExpressError::ServiceUnavailable("Missing directory frame encryption".into()))?;
+            let id = DirectoryEncryptionIdentity {
+                bucket_instance_id: self.bucket,
+                object_id: self.object,
+                segment_id: segment.segment_id,
+                attempt_id: segment.attempt_id,
+                format_version: meta.format_version,
+            };
+            let plaintext =
+                segment_keys::open(&self.engine.encryption, &id, meta, principal, self.policy_epoch, ciphertext).await?;
+            verify_legacy_digest(&plaintext, &segment.sha256_hex)?;
+            plaintext
+        } else if let Some(inline) = &segment.inline_bytes
             && segment
                 .encryption
                 .as_ref()
@@ -193,6 +266,9 @@ impl Reader {
                     attempt_id: segment.attempt_id,
                     format_version: meta.format_version,
                 };
+                if self.tail.contains(&segment.attempt_id) {
+                    frame = manifest::capture(self.bucket, self.object, segment, segment.offset_in_object, &data);
+                }
                 segment_keys::open(&self.engine.encryption, &id, meta, principal, self.policy_epoch, data).await?
             } else {
                 verify_legacy_digest(&data, &segment.sha256_hex)?;
@@ -202,6 +278,10 @@ impl Reader {
         self.guards.iter().try_for_each(check_guard)?;
         if u64::try_from(bytes.len()).ok() != Some(segment.plain_len) {
             return Err(ExpressError::InternalError("Express segment length mismatch".into()));
+        }
+        if frame.is_some() {
+            verify_legacy_digest(&bytes, &segment.sha256_hex)?;
+            manifest::remember(frame);
         }
         Ok(Bytes::from(bytes))
     }
@@ -347,6 +427,19 @@ mod tests {
     use super::*;
     use rustfs_s3express::encryption::DirectoryObjectEncryptionMeta;
     use std::cell::Cell;
+
+    #[test]
+    fn only_direct_tail_leaves_can_be_reused_after_a_read() {
+        let mut segments = small_segments(66);
+        assert!(tail_attempts(&segments, 0).is_empty());
+        assert_eq!(tail_attempts(&segments, 64).len(), 64);
+        assert_eq!(tail_attempts(&segments, 65), [segments[65].attempt_id].into());
+        assert_eq!(tail_attempts(&segments, 66), [segments[64].attempt_id, segments[65].attempt_id].into());
+        segments[64].layout_gen = rustfs_s3express::state::MANIFEST_PAGE_LAYOUT;
+        assert_eq!(tail_attempts(&segments, 67), [segments[65].attempt_id].into());
+        segments[65].inline_bytes = Some(vec![1, 2]);
+        assert!(tail_attempts(&segments, 67).is_empty());
+    }
 
     fn small_segments(count: u32) -> Vec<PhysicalSegmentRef> {
         (0..count)

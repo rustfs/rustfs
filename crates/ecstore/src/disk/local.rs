@@ -30,6 +30,8 @@ pub(super) mod delete_recovery;
 pub(crate) use delete_log::force_enable_for_test as force_delete_log_for_test;
 pub(crate) use delete_recovery::DiscoverySession;
 mod delete_reserve;
+pub(crate) mod express;
+pub(crate) mod express_checkpoint;
 #[cfg(all(unix, test))]
 #[path = "fd_cache_tests.rs"]
 mod fd_cache_tests;
@@ -11240,6 +11242,8 @@ impl LocalDisk {
         let preopened_delete_dir = delete_recovery::PreopenedDeleteDir::Unopened;
         if pool_meta_native::is_object(&self.root, volume, path) {
             self.check_pool_meta_undo(&mut fi, &opts, &file_path).await?;
+        } else if opts.undo_write && express_checkpoint::is_checkpoint(volume, path) {
+            self.check_directory_checkpoint(&file_path, &mut fi, Some(&opts)).await?;
         }
         if opts.old_data_dir.is_some() && opts.undo_write {
             if opts.undo_delete
@@ -12054,6 +12058,9 @@ impl LocalDisk {
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<()> {
         let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
+        if let Some((id, key)) = express::decode(volume, path, &opt)? {
+            return self.delete_express_attempt(id, key, namespace_owner).await;
+        }
         if volume == RUSTFS_META_BUCKET {
             crate::bucket::metadata_sys::maybe_bump_local_meta_mutation_gen_for_path(volume, path);
         }
@@ -13219,6 +13226,12 @@ impl LocalDisk {
                 return Err(DiskError::ConditionalDeleteConflict);
             };
             self.check_pool_meta_undo(&mut fi.clone(), opts, object_dir).await?;
+        } else if opts.undo_write && express_checkpoint::is_checkpoint(volume, path) {
+            let [fi] = fis else {
+                return Err(DiskError::ConditionalDeleteConflict);
+            };
+            self.check_directory_checkpoint(object_dir, &mut fi.clone(), Some(opts))
+                .await?;
         }
 
         if let Some(rollback_dir) = opts.old_data_dir

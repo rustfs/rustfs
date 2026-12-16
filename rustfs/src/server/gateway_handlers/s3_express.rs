@@ -2200,6 +2200,15 @@ struct ReadSelection {
 }
 
 fn select_read(entry: &DirectoryObjectEntry, range: Option<&str>, part_number: Option<i32>) -> S3Result<ReadSelection> {
+    select_read_window(entry, range, part_number, 0)
+}
+
+fn select_read_window(
+    entry: &DirectoryObjectEntry,
+    range: Option<&str>,
+    part_number: Option<i32>,
+    first_part: usize,
+) -> S3Result<ReadSelection> {
     let (range, parts_count, length) = match (range, part_number) {
         (Some(_), Some(_)) => return Err(s3_error!(InvalidArgument, "Range and partNumber cannot be combined")),
         (Some(raw), None) => {
@@ -2210,6 +2219,7 @@ fn select_read(entry: &DirectoryObjectEntry, range: Option<&str>, part_number: O
             let part = usize::try_from(number)
                 .ok()
                 .and_then(|n| n.checked_sub(1))
+                .and_then(|i| i.checked_sub(first_part))
                 .and_then(|i| entry.segments.get(i))
                 .ok_or_else(|| {
                     let mut err = S3Error::with_message(
@@ -2248,7 +2258,11 @@ pub(super) async fn execute_get_object(
         return Err(s3_error!(NotImplemented, "VersionId and SSE-C are not supported for directory buckets"));
     }
     let (principal, _, _, _) = caller_principal(&envelope);
-    let snapshot = ExpressUsecase::read_snapshot(context, &target.bucket_name, input.key.as_str())
+    let raw_range = input.range.as_ref().map(|r| r.as_str());
+    let snapshot =
+        ExpressUsecase::read_snapshot_for_get(context, &target.bucket_name, input.key.as_str(), input.part_number, |size| {
+            raw_range.and_then(|raw| parse_http_byte_range(raw, size).ok())
+        })
         .await
         .map_err(express_err_to_s3_error)?;
     let entry = &snapshot.entry;
@@ -2267,7 +2281,7 @@ pub(super) async fn execute_get_object(
         return Ok(Resp::with_status(dto::GetObjectOutput::default(), 304).with_extra_headers(hdrs));
     }
 
-    let selection = select_read(entry, input.range.as_ref().map(|r| r.as_str()), input.part_number)?;
+    let selection = select_read_window(entry, raw_range, input.part_number, snapshot.first_part)?;
     let body = if selection.content_length == 0 {
         ByteStream::from_bytes(Bytes::new())
     } else {
@@ -3607,5 +3621,66 @@ mod range_tests {
                 prop_assert!(first<=last && i64::try_from(last).is_ok());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod projected_read_tests {
+    use super::*;
+    use rustfs_s3express::state::PhysicalSegmentRef;
+
+    #[test]
+    fn projected_get_preserves_original_part_number_total_size_and_conditions() {
+        let mut entry = DirectoryObjectEntry {
+            object_id: uuid::Uuid::new_v4(),
+            content_gen: 70,
+            name_rev: 2,
+            logical_size: 390,
+            etag: "latest".to_owned(),
+            created_at_unix: 1,
+            last_modified_unix: 2,
+            content_type: String::new(),
+            user_metadata: BTreeMap::new(),
+            storage_class: STORAGE_CLASS_EXPRESS_ONEZONE.to_owned(),
+            encryption_algorithm: DirectorySseAlgorithm::Aes256,
+            kms_key_id: None,
+            bucket_key_enabled: false,
+            checksum: None,
+            internal_crcs: None,
+            part_count: 65,
+            is_inline: false,
+            segments: vec![PhysicalSegmentRef {
+                segment_id: 64,
+                attempt_id: uuid::Uuid::new_v4(),
+                pool_uuid: uuid::Uuid::new_v4(),
+                set_idx: 0,
+                physical_key: String::new(),
+                layout_gen: 2,
+                offset_in_object: 384,
+                plain_len: 6,
+                sha256_hex: String::new(),
+                encryption: None,
+                inline_bytes: None,
+            }],
+        };
+        let part = select_read_window(&entry, None, Some(65), 64).expect("tail part");
+        assert_eq!(part.parts_count, Some(65));
+        assert_eq!(part.content_length, 6);
+        assert_eq!(part.content_range.as_deref(), Some("bytes 384-389/390"));
+        let suffix = select_read_window(&entry, Some("bytes=-2"), None, 64).expect("suffix");
+        assert_eq!(suffix.range, Some((388, 389)));
+        assert_eq!(suffix.content_range.as_deref(), Some("bytes 388-389/390"));
+        assert!(select_read_window(&entry, None, Some(64), 64).is_err());
+        assert!(select_read_window(&entry, None, Some(66), 64).is_err());
+        assert!(select_read_window(&entry, Some("bytes=0-"), Some(65), 64).is_err());
+        assert!(evaluate_read_preconditions(&entry, Some("old"), None, None, None).is_err());
+        assert_eq!(
+            evaluate_read_preconditions(&entry, None, Some("latest"), None, None).expect("etag"),
+            Some(304)
+        );
+        entry.segments[0].plain_len = 0;
+        entry.logical_size = 384;
+        let empty = select_read_window(&entry, None, Some(65), 64).expect("empty part");
+        assert_eq!((empty.content_length, empty.range, empty.parts_count), (0, None, Some(65)));
     }
 }

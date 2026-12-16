@@ -19,6 +19,8 @@
 //! bounds are unchanged, and the impls reach shared primitives through the
 //! SetDisks core (io_primitives) via inherent calls.
 
+mod express_checkpoint;
+
 use crate::core::pools::DecommissionCapacityAdmission;
 use crate::disk::CurrentDeleteGeneration;
 use crate::disk::cleanup_runtime::{self, OLD_DATA_CLEANUP_RECEIPT_FILE};
@@ -5971,12 +5973,43 @@ impl SetDisks {
             let commit_ready_precondition_and_timestamp_started = rustfs_io_metrics::put_stage_timer();
 
             let opts = commit_opts.as_ref();
-            let (put_predecessors, local_head) = if let Some(store) = multipool_store {
+            let mut checkpoint_checked = false;
+            let mut checkpoint_predecessors = None;
+            if opts.http_preconditions.is_some() && crate::disk::local::express_checkpoint::is_checkpoint(bucket, object) {
+                if store.is_some_and(ECStore::single_pool)
+                    && multipool_store.is_none()
+                    && !self.ctx.lock_manager().is_disabled()
+                    && object_lock_guard.as_ref().is_some_and(|guard| !guard.is_lock_lost())
+                {
+                    checkpoint_checked = self
+                        .try_bind_checkpoint_match(bucket, object, opts, &shuffle_disks, &mut parts_metadatas)
+                        .boxed()
+                        .await?;
+                } else if let Some(store) = multipool_locks
+                    && !decommission_object_lock_guard.is_empty()
+                    && decommission_object_lock_guard.iter().all(|guard| !guard.is_lock_lost())
+                {
+                    checkpoint_predecessors = store
+                        .try_directory_checkpoint_predecessors(self, bucket, object, opts, &shuffle_disks, &mut parts_metadatas)
+                        .boxed()
+                        .await?;
+                }
+                if !checkpoint_checked && checkpoint_predecessors.is_none() {
+                    // Capture physical parents before the existing logical precondition.
+                    // A writer delayed after checking an old ETag cannot rebind to new heads.
+                    let (parents, errors) =
+                        Self::read_all_fileinfo(&shuffle_disks, bucket, bucket, object, "", false, false, false).await?;
+                    crate::disk::local::express_checkpoint::bind(&mut parts_metadatas, &parents, &errors)?;
+                }
+            }
+            let (put_predecessors, local_head) = if checkpoint_predecessors.is_some() {
+                (checkpoint_predecessors, None)
+            } else if let Some(store) = multipool_store {
                 (Some(store.multipool_put_predecessors(bucket, object, opts).boxed().await?), None)
             } else if Self::orders_single_pool_versions(bucket, opts, &write_context) {
                 (None, Some(self.single_pool_put_predecessor(bucket, object, opts).boxed().await?))
             } else {
-                if opts.http_preconditions.is_some()
+                if !checkpoint_checked && opts.http_preconditions.is_some()
                     && let Some(err) = self.check_write_precondition(bucket, object, opts).await
                 {
                     return Err(err);
@@ -7219,6 +7252,9 @@ impl SetDisks {
                         .map(|source| ObjectInfo::from_owned_file_info(source, &commit_bucket, &commit_object, commit_versioned));
                 }
                 let mut fi = rename_commit.committed_file_info;
+                if crate::disk::local::express_checkpoint::is_checkpoint(&commit_bucket, &commit_object) {
+                    crate::disk::local::express_checkpoint::strip(&mut fi);
+                }
                 let lock_held_post_rename_started = rustfs_io_metrics::put_stage_timer();
                 if let (Some(source), Some(free_version_id)) =
                     (put_tier_free_version_source.as_ref(), commit_put_tier_free_version_id)

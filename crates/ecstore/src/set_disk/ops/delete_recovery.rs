@@ -922,6 +922,72 @@ pub(in crate::set_disk) enum BatchDeleteFastCommitState {
 }
 
 impl SetDisks {
+    /// A retained gate is only an admission hint. Looking it up is read-only.
+    pub(in crate::set_disk) fn local_miss_has_mutation_hint(
+        disks: &[Option<DiskStore>],
+        errors: &[Option<DiskError>],
+        bucket: &str,
+        object: &str,
+    ) -> bool {
+        disks.iter().zip(errors).any(|(slot, error)| {
+            matches!(error, Some(DiskError::FileNotFound))
+                && slot.as_ref().is_some_and(|disk| {
+                    disk.is_local() && crate::disk::os::metadata_mutation_retained(&disk.path().join(bucket).join(object))
+                })
+        })
+    }
+
+    /// Read-only guard for one undecided, unversioned delete. Only validated
+    /// on-disk evidence can change the reply. Leave multi-transaction histories
+    /// to the existing fenced recovery path.
+    pub(in crate::set_disk) async fn local_miss_may_rollback(
+        disks: &[Option<DiskStore>],
+        bucket: &str,
+        object: &str,
+        incarnation: Option<Uuid>,
+    ) -> bool {
+        let budget = crate::object_api::DeleteRecoveryWorkBudget::for_disks(disks.len());
+        let mut transactions = BTreeSet::new();
+        // No peer discovery unless a local drive reports an exact-key transaction.
+        for local in [true, false] {
+            let participants = disks.iter().flatten().filter(|disk| disk.is_local() == local);
+            let pages = join_all(participants.map(|disk| discover_bounded(disk, bucket, object, &budget))).await;
+            for page in pages.into_iter().flatten() {
+                transactions.extend(page.into_iter().map(|id| id.transaction));
+            }
+            if transactions.len() != 1 {
+                return false;
+            }
+        }
+        let Some(transaction) = transactions.pop_first() else { return false };
+        let copies = inspect(disks, bucket, object, transaction, Some(&budget)).await;
+        let mut pending = false;
+        for copy in copies.into_iter().flatten() {
+            let Some(journal) = copy.journal else { continue };
+            if journal.transaction != transaction
+                || journal.volume != bucket
+                || journal.object != object
+                || journal.protocol_version != DELETE_RECOVERY_PROTOCOL_VERSION
+                || incarnation.is_some_and(|id| journal.bucket_incarnation != Some(id))
+            {
+                continue;
+            }
+            // A published same-transaction decision on any participant wins,
+            // including a finished receipt whose peers have yet to clean up.
+            if receipt(copy.state) {
+                return false;
+            }
+            pending |= copy.state == DeleteRecoveryState::NewPrepared
+                && copy.current_digest.is_none()
+                && copy.rollback_data_complete
+                && journal.target_digest.is_none()
+                && journal.original_digest.is_some()
+                && journal.deleted_versions.as_slice() == [Uuid::nil()]
+                && matches!(journal.original_versions.as_slice(), [v] if !v.deleted && v.version_id.is_none_or(|id| id.is_nil()));
+        }
+        pending
+    }
+
     /// With the lifecycle fence held by the caller, check the exact set without
     /// repairing payloads or settling delete transactions.
     pub(crate) async fn probe_mrf_unversioned_absence(
@@ -3165,6 +3231,143 @@ mod tests {
                 .transactions
                 .is_empty()
         );
+    }
+
+    async fn check_get_before_rollback(bucket: &str, prepared: usize, offline: bool) {
+        let (_dirs, store, disks) = fixture_with_drive_count(bucket, 6).await;
+        let original = b"135";
+        put(&store, bucket, original, false).await;
+        // The coordinator disappeared before publishing a decision. The fixture
+        // owns recovery, so background workers cannot race this observation.
+        applied(&store, &disks, bucket, None, prepared).await;
+        let set = &store.pools[0].disk_set[0];
+        if offline {
+            let mut slots = set.disks.write().await;
+            for slot in slots.iter_mut().skip(prepared) {
+                *slot = None;
+            }
+        }
+        let head = store.get_object_info(bucket, "object", &ObjectOptions::default()).await;
+        let first = match store
+            .get_object_reader(bucket, "object", None, http::HeaderMap::new(), &ObjectOptions::default())
+            .await
+        {
+            Ok(mut reader) => {
+                let mut bytes = Vec::new();
+                reader.stream.read_to_end(&mut bytes).await.expect("read before rollback");
+                Ok(bytes)
+            }
+            Err(error) => Err(error),
+        };
+        if offline {
+            let mut slots = set.disks.write().await;
+            for (slot, disk) in slots.iter_mut().zip(&disks).skip(prepared) {
+                *slot = Some(disk.clone());
+            }
+        }
+        store
+            .recover_delete_transactions(bucket, &HealOpts::default())
+            .await
+            .expect("settle the undecided deletion");
+        assert_eq!(body(&store, bucket, None).await.as_slice(), original);
+        match first {
+            Ok(bytes) => assert_eq!(bytes.as_slice(), original),
+            Err(crate::error::StorageError::ErasureReadQuorum | crate::error::StorageError::InsufficientReadQuorum(_, _)) => {}
+            Err(error) => panic!("GET before rollback with {prepared} prepared disks returned {error:?}, then 135"),
+        }
+        match head {
+            Ok(info) => assert_eq!(info.size, 3),
+            Err(crate::error::StorageError::ErasureReadQuorum | crate::error::StorageError::InsufficientReadQuorum(_, _)) => {}
+            Err(error) => panic!("HEAD before rollback with {prepared} prepared disks returned {error:?}, then 135"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_get_before_rollback_with_every_replica_prepared() {
+        check_get_before_rollback("recover-get-all-prepared", 6, false).await;
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_get_before_rollback_with_only_prepared_replicas_online() {
+        check_get_before_rollback("recover-get-half-prepared", 3, true).await;
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_get_after_commit_preserves_definitive_miss() {
+        let bucket = "recover-get-committed";
+        let (_dirs, store, disks) = fixture_with_drive_count(bucket, 6).await;
+        let assert_absent = || async {
+            let head = store.get_object_info(bucket, "object", &ObjectOptions::default()).await;
+            let get = store
+                .get_object_reader(bucket, "object", None, http::HeaderMap::new(), &ObjectOptions::default())
+                .await;
+            assert!(matches!(head, Err(crate::error::StorageError::ObjectNotFound(_, _))));
+            assert!(matches!(get, Err(crate::error::StorageError::ObjectNotFound(_, _))));
+        };
+        assert_absent().await;
+        put(&store, bucket, b"135", false).await;
+        let tx = applied(&store, &disks, bucket, None, 6).await;
+        for disk in disks.iter().take(4) {
+            publish(disk, bucket, tx).await;
+        }
+        assert_absent().await;
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_read_guard_keeps_clean_misses_and_certified_absence() {
+        let bucket = "recover-ro-guard";
+        let (_dirs, store, disks) = fixture_with_drive_count(bucket, 6).await;
+        let opts = ObjectOptions::default();
+        let assert_missing = || async {
+            let head = store
+                .get_object_info_for_head(bucket, "object", &opts)
+                .await
+                .expect_err("missing HEAD");
+            assert!(crate::error::is_err_object_not_found(&head), "{head:?}");
+            let get = store
+                .get_object_reader(bucket, "object", None, http::HeaderMap::new(), &opts)
+                .await
+                .err()
+                .expect("missing GET");
+            assert!(crate::error::is_err_object_not_found(&get), "{get:?}");
+        };
+        assert_missing().await;
+        put(&store, bucket, b"135", false).await;
+        let transaction = applied(&store, &disks, bucket, None, disks.len()).await;
+        let head = store
+            .get_object_info_for_head(bucket, "object", &opts)
+            .await
+            .expect_err("ambiguous HEAD");
+        assert!(
+            matches!(head, StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(_, _)),
+            "HEAD exposed undecided absence: {head:?}"
+        );
+        let before_delete = store
+            .get_object_info_for_delete(bucket, "object", &opts)
+            .await
+            .expect_err("no visible delete source");
+        assert!(crate::error::is_err_object_not_found(&before_delete), "{before_delete:?}");
+        let historical = ObjectOptions {
+            version_id: Some(Uuid::new_v4().to_string()),
+            versioned: true,
+            ..Default::default()
+        };
+        let error = store
+            .get_object_info_for_head(bucket, "object", &historical)
+            .await
+            .expect_err("unrelated explicit version");
+        assert!(crate::error::is_err_version_not_found(&error), "{error:?}");
+        for disk in &disks {
+            let copy = disk
+                .inspect_delete_transaction(bucket, "object", transaction)
+                .await
+                .expect("read-only guard preserved the preparation");
+            assert_eq!(copy.state, DeleteRecoveryState::NewPrepared);
+        }
+        // All drives applied the preparation. One surviving receipt certifies
+        // the decision while the remaining five drives are still prepared.
+        publish(&disks[0], bucket, transaction).await;
+        assert_missing().await;
     }
 
     #[tokio::test]

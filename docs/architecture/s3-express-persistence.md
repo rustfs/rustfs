@@ -10,15 +10,15 @@ The system bucket `.rustfs.sys` contains the following objects. Paths in this ta
 
 | Object key | Contents | Authority |
 |---|---|---|
-| `s3express/state.json` | Directory namespace, bucket configuration, uploads, pool identities and reclamation work | One conditional ECStore PUT publishes a new checkpoint |
+| `s3express/state.json` | Directory namespace, bucket configuration, uploads, pool identities and unfinished operations | One conditional ECStore PUT publishes a new checkpoint |
 | `s3express/revocation.json` | Session revocation watermark | Separate conditional ECStore PUT |
-| `__rustfs_dir_internal__/<bucket-instance>/<object-id>/seg-<segment-id>/<attempt-id>` | Immutable encrypted segment or append index page | The checkpoint determines whether the object is live, reserved or pending removal |
+| `__rustfs_dir_internal__/<bucket-instance>/<object-id>/seg-<segment-id>/<attempt-id>` | Immutable encrypted segment, index page or data page | The checkpoint determines whether the object is live, reserved or pending removal |
 
 `internal_physical_key` in `crates/s3express/src/naming.rs` formats the numeric segment ID with at least five decimal digits. The attempt UUID distinguishes retries and replacement parts. Public object names never enter this path.
 
 `s3express/zonal-log.lock` names a namespace lock. It contains no replayable log. The runtime uses `SingleNodeFunctional` and `LocalOnlyReplicator` in `crates/s3express/src/lib.rs`. In that mode `read_barrier` in `crates/s3express/src/consensus.rs` requires zero remote acknowledgments. Recovery reads ECStore objects. There is no production Raft group, zonal WAL replay or independent consensus read index.
 
-The checkpoint and watermark use general ECStore placement and lookup. Multi-pool reads select a candidate across pools. A readable candidate alone cannot prove that an unreachable pool has no newer revision. One lock serializes checkpoint changes across all buckets and Availability Zones (AZs). A failure of the authoritative metadata set can affect buckets in other AZs. The AZ restriction on physical segments does not provide independent metadata availability.
+The checkpoint and watermark use general ECStore placement and lookup. Multi-pool reads select a candidate across pools. For these two exact system keys, each pool must return a candidate or a definite miss. A failed or omitted pool blocks the read even when another pool returns a readable revision. This trades availability during an outage for protection against selecting an older checkpoint or revocation record. One lock serializes checkpoint changes across all buckets and Availability Zones (AZs). A failure of the authoritative metadata set can affect buckets in other AZs. The AZ restriction on physical segments does not provide independent metadata availability.
 
 ## Checkpoint encoding
 
@@ -28,7 +28,8 @@ The checkpoint and watermark use general ECStore placement and lookup. Multi-poo
 - `buckets` maps public names to bucket instances. Each instance owns its object map, active uploads, configuration and rename results. A recreated bucket receives a new instance ID.
 - Each object entry records `object_id`, `content_gen`, `name_rev`, logical length, ETag, checksums and an ordered list of physical references. The public ETag and checkpoint ETag serve different purposes.
 - `access_points` and each bucket's `rename_idempotency` use arrays of key-value pairs. Each key is a two-string array. Changing these to JSON maps breaks the tuple key decoder.
-- `pool_identities` records durable layout membership and AZ assignments. The bucket stores its primary and allowed pool UUIDs. `gc_queue` holds reservations and retired references.
+- `pool_identities` records durable layout membership and AZ assignments. The bucket stores its primary and allowed pool UUIDs.
+- The reader requires exactly one ownership field. A v7 checkpoint carries `gc_queue`. A v8 checkpoint carries `directory_operations`, even when empty. An operation records its decision, affected names, bucket instance, object, generation and remaining physical references. New state-machine effects are converted to operation records before publication. The runtime refuses to publish a checkpoint with unresolved legacy entries.
 - `sanitize_legacy_append_checksums` suppresses legacy digests that cannot be shown to cover the prefix. The next successful checkpoint records `append_checksums_sanitized`. Missing prefix checksums cannot be reconstructed from a suffix digest.
 
 ## Segments and pages
@@ -40,12 +41,15 @@ The checkpoint and watermark use general ECStore placement and lookup. Multi-poo
 | `1` | Legacy data reference. Older writers used `set_idx` for a pool position. Resolve the pool by UUID. |
 | `2` | Physical data reference. Verify the key hashes to the recorded set within the resolved pool. |
 | `"append-page-v1"` | Immutable index page. Its segment ID is the zero-based first covered position. Its length describes the logical extent and its digest covers the encoded page bytes. |
+| `"append-data-v1"` | Immutable page containing a compact index and 64 encrypted frames. It owns the payload bytes for those parts. |
 
-The page marker is a string on disk. The decoder rejects numeric `3` as a page marker. Older readers that require a numeric layout cannot consume a checkpoint containing pages.
+The decoder rejects numeric `3` and `4` as page markers. In a v8 object's JSON segment list, data page references use the 11 fields of `PhysicalSegmentRef` in declaration order, including both trailing optional fields. The reader also accepts named fields. The physical page bytes have a separate encoding.
 
-`draft` in `rustfs/src/app/express_usecase/manifest.rs` can fold a trailing group of 64 encrypted layout-2 references into a JSON array on the next append. The maximum encoded page size is 4 MiB. The page contains descriptors only. Legacy entries, multipart completions and ineligible groups can retain individual references.
+`draft` in `rustfs/src/app/express_usecase/manifest.rs` can fold a trailing group of 64 encrypted layout-2 references into a JSON index on the next append. The default index contains descriptors only and can occupy up to 4 MiB. Every referenced segment remains live.
 
-A page shares a pool and publication with the new segment. Its children may reside in different pools in the same AZ. Readers verify the digest, physical identities, number of children and contiguous extents before using the descriptors. A failed check stops the read.
+Only `RUSTFS_S3EXPRESS_SEALED_PAGES=1` enables writing compact pages. The experiment requires locally wrapped AES256 segments without bucket keys. A process can pack the original ciphertext when it has all 64 matching frames and the index, header and frames together fit in 32 KiB. The transient cache holds at most 4,096 frames and 8 MiB of ciphertext. A cache miss or oversized group can leave a compact index with separate payloads. KMS wrapping and ineligible groups retain the ordinary index or individual references. V8 readers support both page formats regardless of the switch.
+
+A page shares a pool and publication with the new segment. The original segments may reside in different pools in the same AZ. The writer checks the locked tail against the proposed index and requires a matching in-memory proof of the index and page digests for packed data. Only a committed data page transfers its original segments to a removal operation. Readers verify each selected page's digest, physical identities, number of children and contiguous extents. Each frame retains its original authenticated encryption identity.
 
 ### Encryption compatibility
 
@@ -59,78 +63,80 @@ A page shares a pool and publication with the new segment. Its children may resi
 
 ## Publication and ambiguous outcomes
 
-For each checkpoint change, `update_with_append` in `rustfs/src/app/express_usecase/transaction.rs` takes a local mutex and the distributed checkpoint write lock. It loads a private candidate, checks for index regression, synchronizes revocations and validates the live topology. A payload write uses a reservation checkpoint and a separate publication checkpoint. The commit lock is released between them.
+For each checkpoint change, `persist_candidate` in `rustfs/src/app/express_usecase/transaction.rs` takes a local mutex and the distributed checkpoint write lock. It loads a private candidate, checks for index regression, synchronizes revocations and validates the live topology. A payload write uses a reservation checkpoint and a separate publication checkpoint. The commit lock is released between them.
 
 The writer reads the checkpoint body and the revocation record concurrently under the same distributed lock used by the revocation publisher. It checks the guard and the checkpoint index before accepting the watermark. The local commit mutex may retain one private copy of the last confirmed reservation-related publication, including up to 256 KiB of serialized bytes plus its decoded representation. A subsequent writer still reads the entire authoritative body and may consume this copy once if the store instance, nonempty ETag and every byte match. The saved copy precedes node-local metric merging. Other bodies use the normal decoder and compatibility checks. This optimization does not change the wire format or the conditional write.
 
-1. For a payload write, acquire the pool's shared reader lock for the bucket instance and object ID. Require a durable `GcCandidate` with `content_gen` zero, the attempt ID and the proposed physical references before issuing physical PUTs.
-2. Write the optional page and the encrypted segment to the selected pool under the reservation guard. ECStore checks the destination against suspension and rebalance under the data movement gate.
-3. Reopen the current checkpoint under the commit lock. Require the reservation, apply the operation's conditions and remove the reservation in the same candidate that makes the new references visible.
-4. Check the guard and writer capability. `write_meta_bytes` forwards the lock fences and requests `TailDrained` completion. Use `If-Match` with the observed ETag or `If-None-Match` with `*` for creation.
-5. Publish the private candidate in memory only after ECStore reports success. A data commit has no subsequent watermark write. A successful write without a returned ETag forces a fresh checkpoint read.
+1. Allocate fresh immutable addresses for the payload and any page. Register publication permits, take the operation lock at `s3express/operations/<attempt-id>` and publish a `Prepared` record with `content_gen` zero and the exact proposed references. V8 makes no speculative reservation for the next append.
+2. Confirm the permits for the selected pool and sets. Write the optional page and the encrypted segment under the operation guard. ECStore checks suspension and rebalance under the data movement gate. Remote targets register before checking the durable reservation.
+3. Reopen the current checkpoint under the commit lock. Require the reservation, apply the request conditions and remove the reservation in the same candidate that makes the new references visible. Record any superseded references in `Commit` operations.
+4. Check the guard and writer capability. `write_meta` forwards lock fences and requests `TailDrained` completion. Use `If-Match` with the observed ETag or `If-None-Match` with `*` for creation.
+5. Publish the private candidate in memory only after ECStore reports success. A data commit has no subsequent watermark write. A successful write without a returned ETag forces a fresh checkpoint read. Complete any removal decisions outside the checkpoint lock before returning success.
 
-### Reserving the next append address
+### Conditional checkpoint replacement
 
-In a single pool, an append publication with at least two parts and an empty reclamation queue can also reserve one fresh address for the next append. This saves one conditional checkpoint PUT when the same process receives the next request. At a page boundary or the part limit, the writer omits that reservation. The address is a layout-2 GC entry with an empty digest, zero length and no encryption metadata or inline bytes. It never becomes an object segment. The final publication requires an encrypted segment matching the reserved bucket instance, object ID, segment ID, attempt ID, pool, set, layout and key.
+During an eligible multi-pool checkpoint update, the preflight takes shared object locks while checking every pool. A unique live unversioned copy on an active destination can supply the placement hint. Duplicate copies, movement or ambiguous placement use normal selection. This hint expires before the commit check. The writer still takes the publication locks, reads the physical parents and evaluates the current cross-pool condition after staging.
 
-Only a confirmed conditional publication with an ETag can grant the issuing process a one-use claim on that address. The claim lives in the bounded private checkpoint copy. Each claim is consumed before waiting for locks. No lock persists between requests. A claimant takes the object reader lock and then the commit locks. While holding them, it rereads the full checkpoint and revocation record, compares the store, ETag, bytes, revision and live target, checks the five-second eligibility window and validates the pool. This covers the interval between physical reclamation and durable GC acknowledgement. The writer still selects the destination using the actual ciphertext size and fences the write. The ordinary publication rechecks the reservation and operation conditions.
+For conditional PUTs of `s3express/state.json`, the coordinator binds each target to its observed predecessor before evaluating the logical condition. A healthy `If-Match` can reuse one complete, uncached target-pool read under the commit locks when the disk identities, erasure layout and metadata agree. In a multi-pool cluster the coordinator reads every other pool concurrently and tests the logical condition against the global winner. Incomplete parent evidence requires a separate physical read and a fresh logical check. A failed quorum read blocks publication.
 
-After contention, a stale claim, a different node, a restart or an uncertain publication, an unclaimed address remains eligible for ordinary GC. No reader reconstructs a claim from a checkpoint. A miss takes the regular reservation path with a new UUID. Storage, lock and validation errors still fail the request. Multi-pool and multipart writes retain their separate reservation writes. This uses the existing v7 GC record and does not change the page encoding.
+The disk checks the predecessor under its metadata mutation lease. A missing response cannot establish absence. A present predecessor must match the observed modification time, ETag and data directory. Eligible inline Linux commits can reuse the checked destination descriptor for rollback. Undo checks the current write and any backup against the original condition. These checks supplement the ECStore quorum and synchronization rules.
 
-`RenameObject` checks source and destination conditions and changes both names in one candidate. It retains the source object identity, content generation and physical references. An overwritten destination enters the same checkpoint's reclamation queue. The same principal, client token and request fingerprint can replay the recorded result within the one-hour retention window.
+`RenameObject` checks source and destination conditions and changes both names in one candidate. It retains the source object identity, content generation and physical references. An overwritten destination enters a removal decision covering both names. Once finalization completes, the same principal, client token and request fingerprint can replay the recorded result within the one-hour retention window.
 
 | Failure boundary | Recovery rule |
 |---|---|
-| Reservation committed, payload missing or incomplete | Leave the reservation for reclamation. The attempted payload is unreachable through the new name. |
-| Publication rejected or request cancelled | Discard the private candidate. Never delete the new segment on the strength of a client error. |
+| Reservation committed, payload missing or incomplete | Reacquire the operation lock and reread the decision. Change a remaining `Prepared` record to `Abort` durably before removing its proposed writes. |
+| Publication rejected or request cancelled | Discard the unpublished candidate. Resume the recorded operation IDs. Never delete a segment on the strength of a client error. |
 | ECStore may have committed before the reply was lost | Refresh the checkpoint and inspect the object, upload or rename result. Reconcile the offset and generation before retrying an append. |
-| Cleanup succeeded but checkpoint acknowledgment failed | Retry from the durable queue. Confirmed absence can discharge a pending deletion. |
+| Removal succeeded but checkpoint acknowledgment failed | Retry the exact remaining addresses. Confirm absence on every original member before acknowledging the operation. |
 
 A timeout alone cannot identify which publication succeeded. This protocol provides no general exactly-once guarantee for retries.
 
-## Reads and reclamation
+## Reads and physical removal
 
 `load_state` checks the prepared ECStore reader's lock and ETag before decoding. Matching revisions avoid body decoding. `sync_from_ecstore` confirms the separate watermark even on a checkpoint hit. Request-local reuse requires matching engine, store, index and ETag.
 
 The in-memory publisher accepts a strictly higher index. Equal-index divergent documents have no automatic conflict resolution. Preserve both revisions and stop mutations if recovery encounters this condition. A local index alone cannot establish quorum freshness.
 
-`read_snapshot` in `rustfs/src/app/express_usecase/reader.rs` acquires shared locks scoped to the pool, bucket instance and object ID in pool UUID order and reloads the entry under those locks. It retries when identity or generation changes or a page reveals additional pools. Conditions, range selection and streamed bytes use the same snapshot. The reader checks its guards around segment reads.
+The reader in `rustfs/src/app/express_usecase/reader.rs` acquires shared locks scoped to the pool, bucket instance and object ID in pool UUID order and reloads the entry under those locks. It retries when identity or generation changes or a page reveals additional pools. A range or part GET checks the complete root layout and expands only the selected pages. Conditions, range selection and streamed bytes use the same snapshot. The reader checks its guards around segment reads.
 
-`reclaim_segments` requires an exclusive lock for the same pool, bucket instance and object ID. Reservations and replaced objects also carry a five-second eligibility delay. Correctness depends on mutual exclusion even after that delay. A busy reader, unresolved pool or failed delete leaves work pending. Multipart completion also queues uploaded parts omitted from the final selection.
+`drive_operation` in `rustfs/src/app/express_usecase/transaction/ownership.rs` holds the operation lock and processes up to 64 recorded references per batch. A committed index page must first have its children recorded in a conditional checkpoint update. An aborted page reservation owns only its proposed writes. A packed data page already contains its frames. Multipart completion records unused uploaded parts for removal.
 
-A background pass selects up to 32 physical references. A foreground commit selects at most two in multi-pool deployments and 32 in one pool. It skips its own pending reservation while holding the object read fence. Each pass expands at most one retired page. A periodic sweep rechecks for eligible work under the commit lock and can skip publication if another node has completed the work. A busy or unavailable target remains queued and advances the selection cursor on the next committed sweep. The page and its children become durable cleanup work before removal. An abandoned page reservation owns only its proposed writes. Its children can still be live in the previous object.
+For each pool the operation waits for an exclusive lock on the same bucket instance and object ID used by readers. It verifies the physical set and member IDs. Each disk revokes outstanding permits for the exact address under the destination metadata lease, validates the bounded layout, unlinks the files directly and synchronizes the parent. The coordinator requires every member to confirm absence and checks for handle replacement before acknowledging the batch. A repair requires fresh evidence of a live reference or a committed index still needed to resolve its children. A stale repair cannot use a prepared writer's permit.
 
-Periodic maintenance retries queued work when an AZ is configured. Recovery relies on recorded references. There is no general scan for unregistered orphan segments from older writers.
+Pending removal can block affected keys, overlapping listings and bucket deletion. The operation table admits up to 256 entries per bucket and 4,096 in the checkpoint. Cancellation can trigger retries by operation ID. With a zone configured, recovery also checks the table on startup, topology changes, disk recovery and newly available writer proofs. A recovery event makes at most three attempts per ID. If a failure outlasts those attempts, progress may require another event or a controlled restart. Lifecycle and inventory timers do not schedule retries. There is no age-based garbage collection or orphan scan.
 
 ## Revocation and recovery
 
 `RevocationWatermark` in `crates/s3express/src/session.rs` records a global epoch, IAM and principal minimum epochs, revoked bucket instances, bucket policy epochs, access point scope versions and a minimum signing key ID. The process-local freshness deadline is excluded from JSON.
 
+A multi-pool read can overlap the two lookups. Even a missing watermark keeps its namespace read lock through the checkpoint lookup. The reader rechecks the lock and topology after reading the body. If a previously observed watermark is missing, the reader drops the lock before a fresh serial lookup. A revocation writer may wait for this bounded read. A cancelled read does not confirm a lease. When locking is disabled, the caller reads the watermark after the checkpoint.
+
 A bucket deletion or policy update can publish the checkpoint and then fail to publish a related revocation. The two objects have separate commit points.
 
-IAM revocation merges the latest stored watermark under the shared publication lock before advancing the epoch. An unconfirmed publication can return an availability error after the IAM change has already taken effect. Reconcile the IAM mutation and watermark independently.
+IAM revocation merges the latest stored watermark under the shared publication lock before advancing the epoch. On a store with no configured directory zone, the IAM path can skip creating the first watermark when the checkpoint lookup returns object not found, the local directory and session state show no prior use and the store topology remains stable. This avoids creating an Express prefix on an unused pool. An unconfirmed publication can return an availability error after the IAM change has already taken effect. Reconcile the IAM mutation and watermark independently.
 
 A node can observe an absent watermark before its first confirmed publication. A missing or lower epoch after that confirmation fails the check. A successful confirmation uses the start of the observation to calculate a 30-second local lease. This lease governs session freshness only.
 
 ## Upgrade, restart and pool removal
 
 1. Preserve the cluster identity, formatted member IDs, `RUSTFS_ZONE_ID` or `RUSTFS_ZONES` mapping and access to every required key provider. Keep the checkpoint, watermark, pages and payloads together when evaluating a restore.
-2. Upgrade all peers before enabling new writes. `ensure_directory_write_capability` in `crates/ecstore/src/store/rebalance.rs` requires a current proof covering all configured remote peers at directory writer policy version 7 or higher. A topology change or expired proof can block publication.
+2. On v7, pause writes, drain readers and let the original fleet clear its legacy queue. Follow the [offline upgrade checks](../operations/s3-express-one-zone.md#upgrading-an-experimental-deployment) before cutover. V8 writes require Unix and a current directory writer proof covering all remote peers at policy version 8 or higher with the same zone mapping. The ordinary cross-pool probe remains at v7. A single server requires no remote proof.
 3. For legacy checkpoints without `pool_identities`, preserve the original pool ordering through the first successful binding update. The legacy UUID calculation uses the index. Subsequent lookups match the stored UUID by the digest of the formatted erasure layout and cluster ID.
 4. On restart, compare the checkpoint and watermark with the last known durable revisions. A fresh process cannot infer a lost document from an empty local cache. Verify every referenced pool, representative encrypted, paged and multipart objects, and pending work before restoring client traffic.
-5. Treat rollback to an older writer as unsupported once incompatible records exist. A capability check in a newer binary cannot stop an older binary from overwriting fields it does not understand.
+5. Keep old writers offline after cutover. The first v8 checkpoint omits the v7-required `gc_queue` field even when packed pages are disabled. Reverting the page switch cannot downgrade an existing checkpoint.
 
 `ensure_directory_decommission_safe` in `crates/ecstore/src/core/pools.rs` checks the source sets for both internal prefixes and checks other pools for active or unresolved bindings. Evidence of Express ownership or insufficient evidence of absence blocks removal. There is no automatic AZ-preserving migration of these records.
 
 ## Capacity limits and evidence for changes
 
-A cache miss or commit can read and decode the entire checkpoint. A commit serializes the full document while holding the shared publication lock. Reclamation still scans live references. Append pages and ordered listing reduce particular costs while leaving the global metadata dependency intact.
+A cache miss or commit can read and decode the entire checkpoint. Each reservation, publication and removal acknowledgment serializes the full document under the shared publication lock. Measure default indexing and optional packing separately. Even a packed page temporarily coexists with the original segments until removal succeeds.
 
 The GET stream reads successive segments without applying the 5 GiB single-write limit to the assembled object. A small range still reads and decrypts the entire overlapping segment. PUT and UploadPart can buffer a full request up to 5 GiB, and append retries can retain a copy. There is no aggregate Express memory admission budget.
 
 Evidence for stronger durability or scalability claims must cover the following cases.
 
 - Inject lock loss, cancellation and lost replies on multiple nodes at each publication boundary. Record the checkpoint index and ETag, externally visible bytes, reservation status and eventual cleanup after restart.
-- Exercise concurrent GET, rename, overwrite and reclamation across pools. Confirm that a held reader prevents removal and that delayed cleanup resumes after release.
+- Exercise concurrent GET, rename, overwrite and physical removal across pools. Confirm that a held reader prevents removal and that the waiting operation resumes after release.
 - Verify mixed-version refusal, legacy binding upgrades, missing providers, metadata quorum loss, interrupted pool removal and recovery from a consistent restore.
 - Measure peak memory for large ranges and concurrent uploads, plus checkpoint size, lock wait and publication latency as object count grows. Independent AZ availability requires a sharded metadata design and evidence from failures confined to one zone.

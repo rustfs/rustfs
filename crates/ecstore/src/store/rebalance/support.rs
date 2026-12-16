@@ -311,6 +311,23 @@ pub(in crate::store) fn resolve_latest_object_info_candidates_with_pool_state(
     object: &str,
     opts: &ObjectOptions,
 ) -> Result<(ObjectInfo, usize)> {
+    // A directory checkpoint and its independent revocation watermark are
+    // authority records. A readable older pool cannot prove freshness if
+    // another pool failed to answer. A definite miss on an empty pool is OK.
+    if bucket == crate::disk::RUSTFS_META_BUCKET && matches!(object, "s3express/state.json" | "s3express/revocation.json") {
+        if !suspended_pools.is_empty() && candidates.len() != suspended_pools.len() {
+            return Err(Error::ErasureReadQuorum);
+        }
+        for candidate in &candidates {
+            match (&candidate.info, &candidate.err) {
+                (Some(_), None) => {}
+                (None, Some(err)) if is_err_object_not_found(err) || is_err_version_not_found(err) => {}
+                (None, Some(err)) => return Err(err.clone()),
+                _ => return Err(Error::ErasureReadQuorum),
+            }
+        }
+    }
+
     let latest_mod_time = candidates.iter().filter_map(latest_candidate_mod_time).max();
 
     if let Some(latest_mod_time) = latest_mod_time {
@@ -367,6 +384,81 @@ pub(in crate::store) fn resolve_latest_object_info_candidates_with_pool_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn directory_read_candidates(error: Error) -> Vec<LatestObjectInfoCandidate> {
+        vec![
+            LatestObjectInfoCandidate {
+                info: Some(ObjectInfo {
+                    mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+                    etag: Some("older".to_owned()),
+                    ..Default::default()
+                }),
+                idx: 0,
+                err: None,
+            },
+            LatestObjectInfoCandidate {
+                info: None,
+                idx: 1,
+                err: Some(error),
+            },
+        ]
+    }
+
+    #[test]
+    fn directory_authority_requires_a_definite_answer_from_each_pool() {
+        let bucket = crate::disk::RUSTFS_META_BUCKET;
+        for key in ["s3express/state.json", "s3express/revocation.json"] {
+            for reverse in [false, true] {
+                let mut candidates = directory_read_candidates(Error::ErasureReadQuorum);
+                if reverse {
+                    candidates.reverse();
+                }
+                assert_eq!(
+                    resolve_latest_object_info_candidates(candidates, bucket, key, &ObjectOptions::default())
+                        .expect_err("a pool without quorum might hold a newer revision"),
+                    Error::ErasureReadQuorum
+                );
+            }
+            let mut incomplete = directory_read_candidates(Error::ErasureReadQuorum);
+            incomplete.pop();
+            assert_eq!(
+                resolve_latest_object_info_candidates_with_pool_state(
+                    incomplete,
+                    &[false, true],
+                    bucket,
+                    key,
+                    &ObjectOptions::default(),
+                )
+                .expect_err("an omitted pool supplies no proof of absence"),
+                Error::ErasureReadQuorum
+            );
+            let absent = Error::ObjectNotFound(bucket.to_owned(), key.to_owned());
+            let (info, idx) =
+                resolve_latest_object_info_candidates(directory_read_candidates(absent), bucket, key, &ObjectOptions::default())
+                    .expect("an empty expansion pool is a definite answer");
+            assert_eq!(idx, 0);
+            assert_eq!(info.etag.as_deref(), Some("older"));
+        }
+    }
+
+    #[test]
+    fn directory_authority_does_not_change_standard_object_resolution() {
+        for (bucket, key) in [
+            ("ordinary-bucket", "s3express/state.json"),
+            ("ordinary-bucket", "s3express/revocation.json"),
+            (crate::disk::RUSTFS_META_BUCKET, "s3express/state.json.old"),
+            (crate::disk::RUSTFS_META_BUCKET, "pool.bin"),
+        ] {
+            let (_, idx) = resolve_latest_object_info_candidates(
+                directory_read_candidates(Error::ErasureReadQuorum),
+                bucket,
+                key,
+                &ObjectOptions::default(),
+            )
+            .expect("existing resolution for unrelated metadata and user keys");
+            assert_eq!(idx, 0);
+        }
+    }
 
     #[test]
     fn prepared_pool_refetch_identity_fails_closed_on_generation_change() {

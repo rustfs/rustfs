@@ -2757,6 +2757,17 @@ impl SetDisks {
                             None
                         };
 
+                        // For Express, the source quorum may predate an already
+                        // decided release. Check current ownership before disarming
+                        // staging. Remote targets independently do this on receipt.
+                        let _repair_permit =
+                            if bucket == crate::disk::RUSTFS_META_BUCKET && crate::disk::local::express::valid_key(object) {
+                                let store = self.ctx.live_store().ok_or(DiskError::DiskOngoingReq)?;
+                                Some(crate::api::storage::DirectoryPublication::authorize_repair(&store, object).await?)
+                            } else {
+                                None
+                            };
+
                         // From here the staged data is renamed into place. The guard
                         // must not remove the prefix under a rename that outlives a
                         // dropped future.

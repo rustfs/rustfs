@@ -421,7 +421,7 @@ async fn deliver_to_source(
         }
         let object_id = Uuid::new_v4();
         let crcs = PrecomputedSegmentCrcs::compute(&body);
-        let (segment, lock) = write_physical_segment(
+        let (segment, lock, _, _) = write_physical_segment(
             store,
             engine,
             &bucket.name,
@@ -462,8 +462,10 @@ async fn deliver_to_source(
             now_unix: manifest.generated_at_unix,
         });
     }
-    let locks: Vec<_> = std::iter::once(job).chain(reservations.iter()).collect();
-    transaction::update_state(store, engine, true, &locks, |state| {
+    let locks: Vec<_> = std::iter::once(job)
+        .chain(reservations.iter().map(|owner| &**owner))
+        .collect();
+    let result = transaction::update_state(store, engine, true, &locks, |state| {
         let current = state.buckets.get(&bucket.name).filter(|b| {
             b.state == DirectoryBucketState::Active
                 && b.bucket_instance_id == bucket.bucket_instance_id
@@ -486,8 +488,12 @@ async fn deliver_to_source(
             },
         )
     })
-    .await?;
-    Ok(())
+    .await;
+    let success = result.is_ok();
+    for owner in reservations {
+        owner.finish(success).await?;
+    }
+    result.map(|_| ())
 }
 
 async fn deliver(

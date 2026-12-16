@@ -127,9 +127,10 @@ const REMOTE_VERSION_STATE_PROBE_BOOTSTRAP_INTERVAL: Duration = Duration::from_m
 const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = 2;
 const TIER_DELETE_JOURNAL_POLICY_SUPPORTED_VERSION: u32 = 3;
 const DECOMMISSION_TARGET_FENCE_POLICY_SUPPORTED_VERSION: u32 = 4;
-// A v6 reader preserves pool identities and segment reservations but cannot
-// preserve the paged directory snapshot manifest introduced by v7.
-const DIRECTORY_WRITER_POLICY_SUPPORTED_VERSION: u32 = 7;
+// Directory policy v8 gates the operation-owned checkpoint, compact manifests
+// and exact per-drive removal. Existing cross-pool policies retain their
+// independent minimum versions, including throughout a rolling upgrade.
+const DIRECTORY_WRITER_POLICY_SUPPORTED_VERSION: u32 = 8;
 const LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION: u32 = 7;
 /// Version 5 preserves explicit transition state/destination bindings and
 /// supports exact-generation metadata repair with strong all-copy readback.
@@ -162,9 +163,15 @@ type CrossPoolFencePolicyResult = Result<BTreeMap<String, Uuid>>;
 fn cross_pool_fence_fleet_result(
     results: impl IntoIterator<Item = Result<(String, u32, Uuid)>>,
 ) -> Result<(BTreeMap<String, Uuid>, u32)> {
-    let mut peer_epochs = BTreeMap::new();
     // Include the local member even when all remote peers advertise a newer policy.
-    let mut minimum_version = LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION;
+    storage_policy_fleet_result(results, LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION)
+}
+
+fn storage_policy_fleet_result(
+    results: impl IntoIterator<Item = Result<(String, u32, Uuid)>>,
+    mut minimum_version: u32,
+) -> Result<(BTreeMap<String, Uuid>, u32)> {
+    let mut peer_epochs = BTreeMap::new();
     for result in results {
         let (peer, version, epoch) = result?;
         if version < CROSS_POOL_FENCE_SUPPORTED_VERSION {
@@ -704,6 +711,33 @@ fn directory_writer_policy_result(probe: &Result<(BTreeMap<String, Uuid>, u32)>)
         Ok((peers, version)) if *version >= DIRECTORY_WRITER_POLICY_SUPPORTED_VERSION => Ok(peers.clone()),
         _ => Err(Error::other("S3 Express requires every peer to support the directory writer policy")),
     }
+}
+
+// Distinguish a newly usable Express writer cohort from the periodic
+// renewal of the same proof. Decide under the proof lock; signal outside it.
+fn publish_directory_writer_probe_result(
+    slot: &std::sync::RwLock<FleetCapabilityProofState>,
+    topology: &str,
+    result: CrossPoolFencePolicyResult,
+    now: Instant,
+) -> (Option<Error>, bool) {
+    let Ok(peers) = result else {
+        return (publish_fleet_capability_probe_result(slot, topology, result, now), false);
+    };
+    let mut state = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let previous = state
+        .proof
+        .as_ref()
+        .filter(|proof| now < proof.expires_at)
+        .map(|proof| Arc::clone(&proof.generation));
+    let error = publish_fleet_capability_proof_ok_state(&mut state, topology, peers, now);
+    let recovered = error.is_none()
+        && !state.topology_conflict
+        && state
+            .proof
+            .as_ref()
+            .is_some_and(|proof| previous.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &proof.generation)));
+    (error, recovered)
 }
 
 fn directory_writer_proof_covers(
@@ -2018,7 +2052,6 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
                     transition_transaction_compaction_probe
                 )
             };
-            let directory_result = directory_writer_policy_result(&fence_probe);
             let (fence_result, journal_result, decommission_target_fence_result, reconcile_result) = match fence_probe {
                 Ok((peer_epochs, minimum_version)) => cross_pool_fence_policy_results(peer_epochs, minimum_version),
                 Err(err) => {
@@ -2153,16 +2186,6 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
                     "notification capability probe"
                 );
             }
-            if !topology_conflict
-                && let Some(err) = publish_fleet_capability_probe_result(
-                    directory_writer_fleet_proof_slot(),
-                    topology_fingerprint,
-                    directory_result,
-                    Instant::now(),
-                )
-            {
-                debug!(error = %err, "S3 Express directory writer capability unavailable");
-            }
             let probe_degraded = topology_conflict
                 || decommission_target_fence_fleet_proof_slot()
                     .read()
@@ -2283,6 +2306,69 @@ pub struct NotificationSys {
 impl NotificationSys {
     /// Policy advertised by the node RPC and included in the local fleet minimum.
     pub const CROSS_POOL_FENCE_POLICY_VERSION: u32 = LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION;
+    pub const DIRECTORY_WRITER_VERSION: u32 = DIRECTORY_WRITER_POLICY_SUPPORTED_VERSION;
+
+    /// Only the configured Express service drives this proof. It has a
+    /// distinct challenge and timeout, so older peers do not change the
+    /// response or delay proof publication for normal S3 operations.
+    pub async fn run_directory_writer_probe(local_zones: impl Fn() -> Option<[u8; 32]> + Send + Sync) {
+        let mut staggered = false;
+        loop {
+            let (Some(topology), Some(sys)) = (current_probe_topology(), get_global_notification_sys()) else {
+                sleep(REMOTE_VERSION_STATE_PROBE_BOOTSTRAP_INTERVAL).await;
+                continue;
+            };
+            let n = sys.peer_clients.len();
+            if n >= LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD && !staggered {
+                staggered = true;
+                sleep(large_fleet_probe_jitter(15_000)).await;
+                continue;
+            }
+            let result = if let Some(zones) = local_zones() {
+                timeout(fleet_capability_probe_timeout(n), sys.probe_directory_writers(&topology, zones))
+                    .await
+                    .unwrap_or_else(|_| Err(Error::other("Directory writer capability timed out")))
+            } else {
+                Err(Error::other("Local S3 Express zone mapping unavailable"))
+            };
+            if !current_probe_topology().is_some_and(|t| Arc::ptr_eq(&t, &topology))
+                || !get_global_notification_sys().is_some_and(|current| Arc::ptr_eq(&current, &sys))
+            {
+                continue;
+            }
+            let (error, recovered) = publish_directory_writer_probe_result(
+                directory_writer_fleet_proof_slot(),
+                &topology,
+                directory_writer_policy_result(&result),
+                Instant::now(),
+            );
+            if recovered {
+                crate::runtime::directory_recovery::HINTS.signal();
+            }
+            if let Some(err) = error {
+                debug!(error = %err, "S3 Express directory writer capability unavailable");
+            }
+            drop(sys);
+            sleep(fleet_capability_probe_interval(n)).await;
+        }
+    }
+
+    async fn probe_directory_writers(&self, topology: &str, zones: [u8; 32]) -> Result<(BTreeMap<String, Uuid>, u32)> {
+        if self.peer_clients.len() != self.peer_topology_hosts.len() {
+            return Err(Error::other("Directory writer fleet membership is incomplete"));
+        }
+        let results = stream::iter(0..self.peer_clients.len())
+            .map(|idx| async move {
+                let client = self.peer_clients[idx]
+                    .as_ref()
+                    .ok_or_else(|| Error::other("Directory writer peer is unreachable"))?;
+                client.probe_directory_writer(topology.to_owned(), zones).await
+            })
+            .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        storage_policy_fleet_result(results, DIRECTORY_WRITER_POLICY_SUPPORTED_VERSION)
+    }
 
     pub fn new(eps: EndpointServerPools) -> BoxFuture<'static, Self> {
         Box::pin(async move {
@@ -5282,7 +5368,31 @@ mod tests {
     }
 
     #[test]
-    fn directory_writes_require_the_current_topology_and_every_peer_at_v7() {
+    fn directory_recovery_only_wakes_on_a_new_or_restored_writer_proof() {
+        let slot = std::sync::RwLock::new(FleetCapabilityProofState::default());
+        let peers = BTreeMap::from([("test:9000".to_owned(), Uuid::from_u128(1))]);
+        let now = Instant::now();
+        let publish = |topology, peers, now| {
+            let (err, wake) = publish_directory_writer_probe_result(&slot, topology, Ok(peers), now);
+            assert!(err.is_none());
+            wake
+        };
+        assert!(publish("a", peers.clone(), now));
+        assert!(!publish("a", peers.clone(), now));
+        let expired = now + Duration::from_secs(3600);
+        assert!(publish("a", peers.clone(), expired));
+        assert!(!publish("a", peers.clone(), expired));
+        let (err, wake) = publish_directory_writer_probe_result(&slot, "a", Err(Error::other("peer down")), expired);
+        assert!(err.is_some() && !wake);
+        assert!(publish("a", peers.clone(), expired));
+        assert!(publish("b", peers, expired));
+        let restarted = BTreeMap::from([("test:9000".to_owned(), Uuid::from_u128(2))]);
+        assert!(publish("b", restarted.clone(), expired));
+        assert!(!publish("b", restarted, expired));
+    }
+
+    #[test]
+    fn directory_writes_require_the_current_topology_and_every_peer_at_v8() {
         let peers = BTreeMap::from([("node-b:9000".to_owned(), Uuid::new_v4())]);
         let mut expected = BTreeSet::from(["node-b:9000".to_owned()]);
         let now = Instant::now();
@@ -5291,7 +5401,8 @@ mod tests {
         assert!(directory_writer_policy_result(&Ok((peers.clone(), 6))).is_err());
         assert!(directory_writer_policy_result(&Err(Error::other("unreachable"))).is_err());
         assert!(!directory_writer_proof_covers(&state, "active", &expected, now));
-        let approved = directory_writer_policy_result(&Ok((peers, 7))).expect("all v7 peers");
+        assert!(directory_writer_policy_result(&Ok((peers.clone(), 7))).is_err());
+        let approved = directory_writer_policy_result(&Ok((peers, 8))).expect("all v8 peers");
         assert!(publish_fleet_capability_proof_ok_state(&mut state, "active", approved, now).is_none());
         assert!(directory_writer_proof_covers(&state, "active", &expected, now));
         assert!(!directory_writer_proof_covers(&state, "changed", &expected, now));
@@ -5314,22 +5425,29 @@ mod tests {
         let expected = BTreeSet::from(["node-b:9000".to_owned(), "node-c:9000".to_owned()]);
         let now = Instant::now();
         for (versions, writable) in [
-            ([7, 7], true),
+            ([8, 8], true),
+            ([7, 8], false),
+            ([8, 7], false),
             ([6, 7], false),
             ([7, 6], false),
             ([6, 6], false),
-            ([7, 7], true),
+            ([7, 7], false),
             ([8, 8], true),
+            ([9, 9], true),
         ] {
-            let probe = cross_pool_fence_fleet_result(
+            let responses = || {
                 expected
                     .iter()
                     .zip(versions)
-                    .map(|(peer, version)| Ok((peer.clone(), version, Uuid::new_v4()))),
-            );
+                    .map(|(peer, version)| Ok((peer.clone(), version, Uuid::new_v4())))
+            };
+            let legacy = cross_pool_fence_fleet_result(responses()).expect("existing wire policy");
+            assert_eq!(legacy.1, 7_u32.min(versions[0]).min(versions[1]));
+            assert!(directory_writer_policy_result(&Ok(legacy)).is_err());
+            let probe = storage_policy_fleet_result(responses(), DIRECTORY_WRITER_POLICY_SUPPORTED_VERSION);
             let directory = directory_writer_policy_result(&probe);
             let (peers, minimum) = probe.expect("all peers support the older independent policies");
-            assert_eq!(minimum, 7_u32.min(versions[0]).min(versions[1]));
+            assert_eq!(minimum, 8_u32.min(versions[0]).min(versions[1]));
             let (generic, journal, decommission, reconcile) = cross_pool_fence_policy_results(peers, minimum);
             assert!(generic.is_ok() && journal.is_ok() && decommission.is_ok() && reconcile.is_ok());
             assert_eq!(publish_fleet_capability_probe_result(&slot, "active", directory, now).is_none(), writable);

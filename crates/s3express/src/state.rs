@@ -22,7 +22,7 @@
 //! - Snapshot-isolated `ListObjectsV2` with MPU-only `CommonPrefixes` & tamper-proof cursors
 //! - Conditional `DeleteObject` (missing + Size/Mtime -> 204; mismatch -> 412) and per-object `DeleteObjects`
 //! - Atomic MPU `Create`/`UploadPart`/`Complete`/`Abort`/`ListParts`/`ListMultipartUploads`
-//! - Read leases + deferred reference-counted GC (never reclaims in-use segments)
+//! - Reader protections and operation ownership, with v7 snapshot compatibility
 //! - Versioned Policy, Encryption (immutable KMS key), Lifecycle, Inventory, Metrics, Access Points, Tags
 
 use crate::ExpressError;
@@ -147,13 +147,17 @@ pub struct PhysicalSegmentRef {
 /// A page is an immutable index of physical segment descriptors, never user data.
 /// Use a different wire type so a v6 reader cannot interpret a page as one part.
 pub const MANIFEST_PAGE_LAYOUT: u64 = 3;
+/// Immutable, authenticated ciphertext frames and their descriptor table.
+pub const DATA_PAGE_LAYOUT: u64 = 4;
 mod segment_layout {
-    use super::MANIFEST_PAGE_LAYOUT;
+    use super::{DATA_PAGE_LAYOUT, MANIFEST_PAGE_LAYOUT};
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
     pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
         if *value == MANIFEST_PAGE_LAYOUT {
             serializer.serialize_str("append-page-v1")
+        } else if *value == DATA_PAGE_LAYOUT {
+            serializer.serialize_str("append-data-v1")
         } else {
             serializer.serialize_u64(*value)
         }
@@ -167,11 +171,46 @@ mod segment_layout {
             Page(String),
         }
         match Layout::deserialize(deserializer)? {
-            Layout::Legacy(n) if n != MANIFEST_PAGE_LAYOUT => Ok(n),
+            Layout::Legacy(n) if !matches!(n, MANIFEST_PAGE_LAYOUT | DATA_PAGE_LAYOUT) => Ok(n),
             Layout::Page(s) if s == "append-page-v1" => Ok(MANIFEST_PAGE_LAYOUT),
+            Layout::Page(s) if s == "append-data-v1" => Ok(DATA_PAGE_LAYOUT),
             _ => Err(D::Error::custom("unknown directory segment layout")),
         }
     }
+}
+
+// Serde accepts both maps and positional structs. Keep v7 records, direct
+// leaves and standalone page bytes unchanged. Only v8 data-page references
+// in the checkpoint use positional encoding, avoiding repeated field names
+// on every append. Preserve the explicit layout tag and all 11 fields.
+// This order is a wire contract, including both optional trailing fields.
+fn serialize_object_segments<S: serde::Serializer>(segments: &[PhysicalSegmentRef], serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    #[derive(Serialize)]
+    struct Layout(#[serde(with = "segment_layout")] u64);
+
+    let positional = serializer.is_human_readable();
+    let mut list = serializer.serialize_seq(Some(segments.len()))?;
+    for s in segments {
+        if positional && s.layout_gen == DATA_PAGE_LAYOUT {
+            list.serialize_element(&(
+                s.segment_id,
+                s.attempt_id,
+                s.pool_uuid,
+                s.set_idx,
+                &s.physical_key,
+                Layout(s.layout_gen),
+                s.offset_in_object,
+                s.plain_len,
+                &s.sha256_hex,
+                &s.encryption,
+                &s.inline_bytes,
+            ))?;
+        } else {
+            list.serialize_element(s)?;
+        }
+    }
+    list.end()
 }
 
 /// Authoritative directory object entry stored in the zonal name index.
@@ -196,6 +235,7 @@ pub struct DirectoryObjectEntry {
     pub internal_crcs: Option<PrecomputedSegmentCrcs>,
     pub part_count: u32,
     pub is_inline: bool,
+    #[serde(serialize_with = "serialize_object_segments")]
     pub segments: Vec<PhysicalSegmentRef>,
 }
 
@@ -293,6 +333,28 @@ pub struct GcCandidate {
     pub content_gen: u64,
     pub segments: Vec<PhysicalSegmentRef>,
     pub eligible_after_unix: i64,
+}
+
+/// A durable, exclusive allocation or a decided removal. No age or TTL
+/// participates in ownership. Only a prepared write can be published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirectoryDecision {
+    Prepared,
+    Abort,
+    Commit,
+}
+
+/// Physical extents still owned by a particular directory operation. For
+/// retired manifests, children must be disposed of before the page itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryOperation {
+    pub decision: DirectoryDecision,
+    pub affected_keys: Vec<String>,
+    pub bucket_instance_id: Uuid,
+    pub object_id: Uuid,
+    pub content_gen: u64,
+    pub segments: Vec<PhysicalSegmentRef>,
 }
 
 /// Active reader snapshot protection preventing GC of segments currently being read (I-09).
@@ -824,8 +886,17 @@ pub struct ZonalStateMachine {
     pub access_points: BTreeMap<(String, String), AccessPointRecord>,
     /// Index from access point alias -> `(account_id, name)`.
     pub access_point_aliases: BTreeMap<String, (String, String)>,
-    /// Deferred GC queue of unreferenced physical segments.
+    /// Legacy v7 records and private effects produced by apply(). The v8
+    /// publisher converts new effects to operation ownership before a CAS.
+    /// A v7 reader requires this field, so omission also fences old writers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gc_queue: Vec<GcCandidate>,
+    /// Only unfinished operations. Each owner has a unique namespace lock.
+    #[serde(default)]
+    pub directory_operations: BTreeMap<Uuid, DirectoryOperation>,
+    /// Private effects of the current mutation. Drained before publication.
+    #[serde(skip)]
+    pub new_directory_decisions: Vec<Uuid>,
     /// Active read leases protecting segments from premature GC.
     pub active_read_leases: BTreeMap<Uuid, ActiveReadLease>,
     /// Counter proving RenameObject performs zero physical payload copies.
@@ -833,6 +904,19 @@ pub struct ZonalStateMachine {
 }
 
 impl ZonalStateMachine {
+    /// Reads of a decided mutation wait for physical completion. Other names
+    /// remain independent, including when a drive is temporarily unavailable.
+    pub fn require_available_key(&self, bucket: Uuid, key: &str) -> Result<(), ExpressError> {
+        if self
+            .directory_operations
+            .values()
+            .any(|op| op.bucket_instance_id == bucket && op.affected_keys.iter().any(|k| k == key))
+        {
+            return Err(ExpressError::ServiceUnavailable("Directory key is being finalized".into()));
+        }
+        Ok(())
+    }
+
     /// Older snapshots could label a digest covering just the appended suffix as a whole object.
     /// There is no prefix digest to combine in that format. Preserve the data and suppress the
     /// unverified checksum, including on subsequent appends. A plain MPU starts at generation one.
@@ -967,6 +1051,14 @@ impl ZonalStateMachine {
                 bucket_name,
                 bucket_instance_id,
             } => {
+                self.active_bucket_mut(&bucket_name, Some(bucket_instance_id))?;
+                if self
+                    .directory_operations
+                    .values()
+                    .any(|op| op.bucket_instance_id == bucket_instance_id)
+                {
+                    return Err(ExpressError::ServiceUnavailable("Directory operation still owns bucket data".into()));
+                }
                 let b = self.active_bucket_mut(&bucket_name, Some(bucket_instance_id))?;
                 if !b.objects.is_empty() || !b.uploads.is_empty() {
                     return Err(ExpressError::BucketNotEmpty(format!(
@@ -2092,12 +2184,24 @@ impl ZonalStateMachine {
             .ok_or_else(|| ExpressError::NoSuchBucket(bucket_name.to_owned()))?;
 
         let prefix_str = prefix.unwrap_or("");
-        if let Some(scope) = ap_scope
-            && !scope.allows_list_prefix(prefix_str)
-        {
-            return Err(ExpressError::AccessDenied(format!(
-                "ListObjectsV2 prefix '{prefix_str}' is outside access point scope prefixes"
-            )));
+        if let Some(scope) = ap_scope {
+            scope.check_access("ListObjectsV2", None)?;
+            if !scope.allows_list_prefix(prefix_str) {
+                return Err(ExpressError::AccessDenied(format!(
+                    "ListObjectsV2 prefix '{prefix_str}' is outside access point scope prefixes"
+                )));
+            }
+        }
+        // An ancestor prefix may overlap both visible and hidden keys. Apply
+        // the same scope as the listing before exposing a pending operation.
+        if self.directory_operations.values().any(|op| {
+            op.bucket_instance_id == b.bucket_instance_id
+                && op
+                    .affected_keys
+                    .iter()
+                    .any(|key| key.starts_with(prefix_str) && ap_scope.is_none_or(|scope| scope.matches_key(key)))
+        }) {
+            return Err(ExpressError::ServiceUnavailable("Directory prefix is being finalized".into()));
         }
 
         let delim = delimiter.filter(|d| !d.is_empty());
@@ -2728,6 +2832,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn data_page_checkpoint_preserves_tag_order_and_legacy_records() {
+        #[derive(Serialize)]
+        struct List<'a>(#[serde(serialize_with = "serialize_object_segments")] &'a [PhysicalSegmentRef]);
+        let leaf = mk_seg(POOL, "leaf", b"original");
+        let mut page = mk_seg(POOL, "sealed", b"");
+        page.layout_gen = DATA_PAGE_LAYOUT;
+        page.inline_bytes = None;
+        page.set_idx = 3;
+        page.segment_id = 64;
+        page.offset_in_object = 384;
+        page.plain_len = 385;
+        let mut index = page.clone();
+        index.layout_gen = MANIFEST_PAGE_LAYOUT;
+        let mixed = vec![leaf, index, page];
+        let old = serde_json::to_value(&mixed).expect("named references");
+        let compact = serde_json::to_value(List(&mixed)).expect("positional data page");
+        assert_eq!(compact[0], old[0]);
+        assert_eq!(compact[1], old[1]);
+        assert_eq!(compact[2][5], "append-data-v1");
+        assert_eq!(compact[2][6], 384);
+        assert_eq!(compact[2][7], 385);
+        assert_eq!(serde_json::from_value::<Vec<PhysicalSegmentRef>>(old).expect("old wire format"), mixed);
+        assert_eq!(
+            serde_json::from_value::<Vec<PhysicalSegmentRef>>(compact.clone()).expect("new wire format"),
+            mixed
+        );
+        for tag in [serde_json::json!(4), serde_json::json!("append-data-v2")] {
+            let mut wrong = compact.clone();
+            wrong[2][5] = tag;
+            assert!(serde_json::from_value::<Vec<PhysicalSegmentRef>>(wrong).is_err());
+        }
+        let mut truncated = compact;
+        truncated[2].as_array_mut().expect("sequence").truncate(8);
+        assert!(serde_json::from_value::<Vec<PhysicalSegmentRef>>(truncated).is_err());
+    }
+
     const BUCKET: &str = "test--use1-az4--x-s3";
     const INSTANCE: Uuid = Uuid::from_u128(1);
     const POOL: Uuid = Uuid::from_u128(2);
@@ -3233,6 +3374,83 @@ mod tests {
         assert!(matches!(sm.apply(6, abort(None)), Err(ExpressError::NoSuchUpload(_))));
         assert_eq!(sm.gc_queue.len(), 1);
         assert_eq!(sm.gc_queue[0].segments.len(), 2);
+    }
+
+    fn pending_listing(keys: &[&str]) -> ZonalStateMachine {
+        let mut sm = test_state();
+        sm.directory_operations.insert(
+            Uuid::new_v4(),
+            DirectoryOperation {
+                decision: DirectoryDecision::Commit,
+                affected_keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+                bucket_instance_id: INSTANCE,
+                object_id: Uuid::new_v4(),
+                content_gen: 1,
+                segments: vec![mk_seg(POOL, "retired", b"old")],
+            },
+        );
+        sm
+    }
+
+    #[test]
+    fn directory_listing_ignores_pending_keys_outside_access_point_scope() {
+        let mut sm = pending_listing(&["dir/public-other/gone"]);
+        for key in ["dir/public/file", "dir/public-other/hidden"] {
+            sm.apply(sm.applied_index + 1, write_cmd(key, None, b"x", None))
+                .expect("seed key");
+        }
+        prepare_upload(&mut sm, "dir/public/uploads/file", "visible", None);
+        prepare_upload(&mut sm, "dir/private/uploads/file", "hidden", None);
+        for allowed in ["dir/public/", "dir/public/*"] {
+            let scope = AccessPointScope {
+                permissions: vec!["ListBucket".into()],
+                prefixes: vec![allowed.into()],
+            };
+            for prefix in [None, Some("dir/"), Some("dir/public/")] {
+                let page = sm
+                    .list_objects_v2(BUCKET, None, prefix, None, None, 1, Some(&scope), &[9; 32], 1008)
+                    .expect("only visible names affect the page");
+                assert_eq!(page.key_count, 1);
+                assert_eq!(page.contents[0].0, "dir/public/file");
+                assert!(page.common_prefixes.is_empty() && !page.is_truncated && page.next_continuation_token.is_none());
+            }
+            let grouped = sm
+                .list_objects_v2(BUCKET, Some("/"), Some("dir/"), None, None, 1, Some(&scope), &[9; 32], 1008)
+                .expect("only visible groups");
+            assert_eq!(grouped.common_prefixes, ["dir/public/"]);
+            assert!(grouped.contents.is_empty() && !grouped.is_truncated);
+            for denied in ["dir/public-other/", "dir/absent/"] {
+                assert!(matches!(
+                    sm.list_objects_v2(BUCKET, None, Some(denied), None, None, 1, Some(&scope), &[9; 32], 1008),
+                    Err(ExpressError::AccessDenied(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn directory_listing_blocks_either_visible_name_of_a_pending_rename() {
+        let sm = pending_listing(&["dir/private/old", "dir/public/new"]);
+        for prefix in ["dir/private/", "dir/public/*", "*"] {
+            let scope = AccessPointScope {
+                permissions: vec!["ListBucket".into()],
+                prefixes: vec![prefix.into()],
+            };
+            for ap in [Some(&scope), None] {
+                assert!(matches!(
+                    sm.list_objects_v2(BUCKET, Some("/"), Some("dir/"), None, None, 1, ap, &[9; 32], 1008),
+                    Err(ExpressError::ServiceUnavailable(_))
+                ));
+            }
+        }
+        let denied = AccessPointScope {
+            permissions: vec!["GetObject".into()],
+            prefixes: vec!["dir/public/".into()],
+        };
+        assert!(matches!(
+            sm.list_objects_v2(BUCKET, None, None, None, None, 1, Some(&denied), &[9; 32], 1008),
+            Err(ExpressError::AccessDenied(_))
+        ));
     }
 
     #[test]

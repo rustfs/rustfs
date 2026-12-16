@@ -1596,6 +1596,7 @@ impl DiskHealthTracker {
         }
         if prev_state != RuntimeDriveHealthState::Online && runtime_state == RuntimeDriveHealthState::Online {
             self.online_recovery_epoch.fetch_add(1, Ordering::AcqRel);
+            crate::runtime::directory_recovery::HINTS.signal();
         }
     }
 
@@ -7400,6 +7401,21 @@ mod tests {
         temp_env::with_var(rustfs_config::ENV_DRIVE_ACTIVE_CHECK_TIMEOUT_SECS, Some("1"), || {
             assert_eq!(get_drive_active_check_timeout(), Duration::from_secs(1));
         });
+    }
+
+    #[test]
+    fn directory_recovery_wakes_when_an_existing_handle_returns_online() {
+        let health = DiskHealthTracker::new();
+        let epoch = health.online_recovery_epoch();
+        health.publish_state(RuntimeDriveHealthState::Offline, DISK_HEALTH_FAULTY);
+        let mut hints = crate::runtime::directory_recovery::HINTS.subscribe();
+        health.publish_state(RuntimeDriveHealthState::Online, DISK_HEALTH_OK);
+        assert!(matches!(
+            hints.try_recv(),
+            Ok(()) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+        ));
+        health.publish_state(RuntimeDriveHealthState::Online, DISK_HEALTH_OK);
+        assert_eq!(health.online_recovery_epoch(), epoch + 1);
     }
 
     #[test]
