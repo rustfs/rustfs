@@ -2948,7 +2948,7 @@ impl DiskBlockingLane {
 #[derive(Default)]
 struct DiskBlockingQueueState {
     jobs: VecDeque<Box<dyn FnOnce() + Send>>,
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     submitted_jobs: usize,
     active_workers: usize,
     idle_workers: usize,
@@ -3081,7 +3081,7 @@ impl DiskBlockingQueue {
         let should_spawn = {
             let mut state = self.lane(lane).state.lock();
             state.jobs.push_back(job);
-            #[cfg(all(test, unix))]
+            #[cfg(test)]
             {
                 state.submitted_jobs += 1;
             }
@@ -3099,7 +3099,7 @@ impl DiskBlockingQueue {
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn submitted_jobs_for_test(&self) -> usize {
         self.lanes.iter().map(|lane| lane.state.lock().submitted_jobs).sum()
     }
