@@ -1260,6 +1260,33 @@ fn inline_metadata_rollback_dir_avoids_real_data_dir_collision() {
 }
 
 #[tokio::test]
+async fn rename_data_keeps_previous_inline_shards_across_append_and_replacement() {
+    let dir = tempfile::tempdir().expect("create disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "inline-history";
+    let object = "dir/object";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+
+    let path = dir.path().join(bucket).join(object).join(STORAGE_FORMAT_FILE);
+    let mut expected = FileMeta::new();
+    for (index, id) in [1, 2, 0, 1, 0, 3].into_iter().enumerate() {
+        let bytes = Bytes::from(vec![index as u8; 2048]);
+        let mut fi = test_file_info(object, Uuid::from_u128(id), None, Some(bytes));
+        fi.set_inline_data();
+        expected.add_version(fi.clone()).expect("build owned metadata");
+        let result = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, &format!("stage-{index}"), fi, bucket, object)
+            .await
+            .expect("commit version");
+        assert_eq!(result.sign, rename_data_versions_signature(&expected));
+        let bytes = fs::read(&path).await.expect("reopen committed metadata");
+        assert_eq!(FileMeta::load(&bytes).expect("decode versions"), expected);
+    }
+}
+
+#[tokio::test]
 async fn inline_overwrite_does_not_report_rollback_dir_for_cleanup() {
     let dir = tempfile::tempdir().expect("temp dir should be created");
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("temp dir should be utf8")).expect("endpoint should parse");

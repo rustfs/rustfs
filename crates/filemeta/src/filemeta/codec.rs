@@ -778,8 +778,30 @@ impl FileMeta {
 
     #[hotpath::measure(impl_type = "FileMeta")]
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr =
-            Vec::with_capacity(24 + self.versions.iter().map(|v| 48 + v.meta.len()).sum::<usize>() + self.data.as_slice().len());
+        let mut wr = self.marshal_versions(self.data.as_slice().len())?;
+        wr.write_all(self.data.as_slice())?;
+        Ok(wr)
+    }
+
+    /// Encode a single inline update into the validated map borrowed from
+    /// [`Self::load_with_borrowed_inline_data`]. The version headers must already
+    /// include the update. The old and new shards go straight into the output.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a missing or ambiguous update, a map decoding error, or a
+    /// serialization error.
+    pub fn marshal_msg_with_inline_replacement(&self, previous: &[u8], version: Uuid) -> Result<Vec<u8>> {
+        let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
+        let key = data_key_for_version(Some(version), &mut key_buffer);
+        let value = InlineData::only_value(self.data.as_slice(), key).ok_or(Error::FileCorrupt)?;
+        InlineData::encode_replacement(previous, key, value, legacy_data_key_for_version(Some(version)), |size| {
+            self.marshal_versions(size)
+        })
+    }
+
+    fn marshal_versions(&self, inline_size: usize) -> Result<Vec<u8>> {
+        let mut wr = Vec::with_capacity(24 + self.versions.iter().map(|v| 48 + v.meta.len()).sum::<usize>() + inline_size);
 
         // header
         wr.write_all(XL_FILE_HEADER.as_slice())?;
@@ -817,9 +839,6 @@ impl FileMeta {
         byteorder::BigEndian::write_u32(&mut crc_buf[1..], crc);
 
         wr.write_all(&crc_buf)?;
-
-        wr.write_all(self.data.as_slice())?;
-
         Ok(wr)
     }
 
