@@ -3394,6 +3394,46 @@ impl HealManager {
         Ok(Some(report))
     }
 
+    pub(crate) async fn mrf_task_observation(&self, task_id: &str) -> Option<(HealRequestSource, &'static str)> {
+        fn status_label(status: &HealTaskStatus) -> &'static str {
+            match status {
+                HealTaskStatus::Pending => "pending",
+                HealTaskStatus::Running => "running",
+                HealTaskStatus::Retrying { .. } => "retrying",
+                HealTaskStatus::Completed => "execution_completed",
+                HealTaskStatus::Failed { .. } => "failed",
+                HealTaskStatus::Cancelled => "cancelled",
+                HealTaskStatus::Timeout => "timed_out",
+            }
+        }
+
+        // Task IDs in attempts are canonical. Use point lookups and check
+        // expiry on the selected entry. Scheduler writes own retention.
+        let active = self.active_heals.lock().await.get(task_id).cloned();
+        if let Some(task) = active {
+            return Some((task.source, status_label(&task.get_status().await)));
+        }
+        if let Some(retrying) = self.retrying_heals.lock().await.get(task_id) {
+            return Some((retrying.request.source, "retrying"));
+        }
+        let now = self.runtime.now_system();
+        let matches = |entry: &&Arc<CompletedHealStatus>| entry.task_id == task_id && entry.retained_at(now);
+        let completed = self.completed_heals.lock().await.get(task_id).filter(matches).cloned();
+        if let Some(entry) = completed.as_ref().filter(|entry| completed_status_is_retrying(&entry.status)) {
+            return Some((entry.source, status_label(&entry.status)));
+        }
+        if let Some(source) = self.heal_queue.lock().await.task_source(task_id) {
+            return Some((source, "pending"));
+        }
+        let completed = completed.or_else(|| {
+            lock_displaced_terminals(&self.displaced_terminals)
+                .get(task_id)
+                .filter(matches)
+                .cloned()
+        });
+        completed.map(|entry| (entry.source, status_label(&entry.status)))
+    }
+
     /// Incremental variant of [`Self::get_task_report_for_path`] (HS-06).
     pub async fn get_task_report_for_path_since(
         &self,
