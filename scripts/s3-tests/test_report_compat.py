@@ -140,16 +140,21 @@ class ReportCompatTests(unittest.TestCase):
                 '<testsuite><testcase name="test_setup"><failure message="assertion"/>'
                 '<error message="fixture setup failed"/></testcase></testsuite>'
             )
-            (directory / "implemented_tests.txt").write_text("test_setup\n")
-            result = subprocess.run(
-                [sys.executable, str(REPORT_PATH), "--junit", str(junit), "--lists-dir", str(directory),
-                 "--fail-on-regression"],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(result.returncode, 2, result.stderr)
-            self.assertIn("fixture setup failed", result.stdout)
+            for classification, expected in (("implemented", 2), ("unimplemented", 0), ("excluded", 0)):
+                with self.subTest(classification=classification):
+                    test_list = directory / f"{classification}_tests.txt"
+                    test_list.write_text("test_setup\n")
+                    result = subprocess.run(
+                        [sys.executable, str(REPORT_PATH), "--junit", str(junit), "--lists-dir", str(directory),
+                         "--fail-on-regression", "--fail-on-unclassified"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertIn("fixture setup failed", result.stdout)
+                    test_list.unlink()
+
 
     def test_timeout_is_an_infrastructure_failure_regardless_of_classification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

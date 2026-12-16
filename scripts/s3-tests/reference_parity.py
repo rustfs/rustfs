@@ -135,13 +135,13 @@ def read_selected(path):
 
 
 def target_states(directory):
-    """Return (nodeids, {nodeid: state}, [flaky nodeids]) for one target run."""
+    """Return the selected ids, final states, flaky ids, and rerun states."""
     directory = Path(directory)
     if not directory.is_dir():
         raise InputError(f"{directory}: report directory is missing")
     nodeids, by_case = read_selected(directory / "selected-nodeids.txt")
     try:
-        first, _ = junit_diff.parse_report(str(directory / "junit.xml"), reject_errors=True)
+        first, _ = junit_diff.parse_report(str(directory / "junit.xml"), reject_infrastructure=True)
     except junit_diff.InputError as exc:
         raise InputError(str(exc)) from exc
     unexpected = sorted(set(first) - set(by_case))
@@ -149,10 +149,11 @@ def target_states(directory):
         raise InputError(f"{directory}: junit.xml has unselected cases: {', '.join(unexpected[:5])}")
     states = {by_case[case]: state for case, state in first.items()}
     flaky = []
+    rerun_states = {}
     rerun_path = directory / "rerun-junit.xml"
     if rerun_path.exists():
         try:
-            rerun, _ = junit_diff.parse_report(str(rerun_path), reject_errors=True)
+            rerun, _ = junit_diff.parse_report(str(rerun_path), reject_infrastructure=True)
         except junit_diff.InputError as exc:
             raise InputError(str(exc)) from exc
         for case, state in sorted(rerun.items()):
@@ -162,16 +163,17 @@ def target_states(directory):
             if state == PASS:
                 flaky.append(nodeid)
             states[nodeid] = state
+            rerun_states[nodeid] = state
         missing = sorted(case for case, state in first.items() if state == FAIL and case not in rerun)
         if missing:
             raise InputError(f"{rerun_path}: missing rerun results: {', '.join(missing[:5])}")
     for nodeid in nodeids:
         states.setdefault(nodeid, MISSING)
-    return nodeids, states, flaky
+    return nodeids, states, flaky, rerun_states
 
 
 def failed_names(directory):
-    _, states, _ = target_states(directory)
+    _, states, _, _ = target_states(directory)
     names = []
     for nodeid, state in states.items():
         if state == FAIL:
@@ -242,17 +244,19 @@ def compare(targets, reports, tolerated_path):
     if any(version is not None for _, version in tolerated.values()):
         release = reference_release_version(Path(reports) / reference)
     selected = runs[reference][0]
-    for name, (nodeids, _, _) in runs.items():
+    for name, (nodeids, _, _, _) in runs.items():
         if nodeids != selected:
             raise InputError(f"{name}: selected node ids differ from the {reference} run")
-    ref_states = runs[reference][1]
+    _, ref_states, _, ref_reruns = runs[reference]
     differences = []
     for name in candidates:
         states = runs[name][1]
         for nodeid in selected:
             if ref_states[nodeid] != states[nodeid]:
                 issue, version = tolerated.get((name, nodeid), (None, None))
-                if version is not None and (release, ref_states[nodeid], states[nodeid]) != (version, FAIL, PASS):
+                if version is not None and (release, ref_reruns.get(nodeid), states[nodeid]) != (
+                    version, FAIL, PASS
+                ):
                     issue = None
                 differences.append({"target": name, "nodeid": nodeid, "reference": ref_states[nodeid],
                                     "candidate": states[nodeid], "tolerated": issue})
@@ -260,6 +264,8 @@ def compare(targets, reports, tolerated_path):
     stale = [{"target": t, "nodeid": n, "issue": i}
              for (t, n), (i, _) in sorted(tolerated.items()) if (t, n) not in seen]
     incomplete = {name: [n for n in selected if run[1][n] == MISSING] for name, run in runs.items()}
+    skipped_reruns = {name: sorted(nodeid for nodeid, outcome in run[3].items() if outcome == SKIP)
+                      for name, run in runs.items()}
     return {
         "reference": reference,
         "candidates": candidates,
@@ -268,12 +274,13 @@ def compare(targets, reports, tolerated_path):
         "flaky": {name: run[2] for name, run in runs.items()},
         "differences": differences,
         "stale_tolerated": stale,
+        "skipped_reruns": {name: ids for name, ids in skipped_reruns.items() if ids},
         "incomplete": {name: ids for name, ids in incomplete.items() if ids},
     }
 
 
 def failed(summary):
-    return bool(summary["stale_tolerated"] or summary["incomplete"]
+    return bool(summary["stale_tolerated"] or summary["incomplete"] or summary["skipped_reruns"]
                 or any(not d["tolerated"] for d in summary["differences"]))
 
 
@@ -297,6 +304,9 @@ def render(summary):
     if summary["incomplete"]:
         out += ["", "### Incomplete runs (selected node ids without a result)", ""]
         out += [f"- `{name}`: {len(ids)} missing, first `{ids[0]}`" for name, ids in summary["incomplete"].items()]
+    if summary["skipped_reruns"]:
+        out += ["", "### Skipped reruns (initial failures remain unconfirmed)", ""]
+        out += [f"- `{name}`: {len(ids)} skipped, first `{ids[0]}`" for name, ids in summary["skipped_reruns"].items()]
     flaky = [(name, ids) for name, ids in summary["flaky"].items() if ids]
     if flaky:
         out += ["", "### Flaky (failed, then passed the single rerun; not a difference)", ""]

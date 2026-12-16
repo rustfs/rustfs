@@ -4,8 +4,8 @@
 #
 #   <target> | <pytest node id> | <tracking issue URL> | <reason> [| <reference version>]
 #
-# A version-scoped entry only covers reference fail -> candidate pass on that
-# exact release. A reverse difference, skip, or a newer reference still fails.
+# A version-scoped entry requires a confirming reference rerun failure and a
+# candidate pass on that exact release. A reverse difference, skip, or a newer reference still fails.
 #
 # <target> is a candidate name from .config/reference-parity-targets.toml, the
 # node id is exactly as the lane prints it (s3tests/functional/test_s3.py::...),

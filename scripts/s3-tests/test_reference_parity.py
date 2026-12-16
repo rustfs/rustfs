@@ -34,6 +34,7 @@ def junit(states):
     cases = []
     for name, state in states.items():
         body = {"pass": "", "fail": "<failure message='x'/>", "error": "<error message='x'/>",
+                "timeout": "<failure message='Failed: Timeout (&gt;300.0s)'/>",
                 "skip": "<skipped/>"}[state]
         cases.append(f'<testcase classname="{CLASSNAME}" name="{name}">{body}</testcase>')
     return f'<testsuites><testsuite name="pytest">{"".join(cases)}</testsuite></testsuites>'
@@ -318,7 +319,8 @@ class CompareTests(unittest.TestCase):
         ):
             with self.subTest(release=release, reference=reference, candidate=candidate):
                 lane = Lane(self)
-                report = lane.target("reference", {**BASE, "test_a": reference})
+                report = lane.target("reference", {**BASE, "test_a": reference},
+                                 rerun={"test_a": "fail"} if reference == "fail" else None)
                 (report / "target.txt").write_text(f"version=rustfs {release} build time: example\n")
                 lane.target("candidate-legacy", {**BASE, "test_a": candidate})
                 lane.tolerated.write_text(f"candidate-legacy | {PREFIX}test_a | {ISSUE} | fixed behavior | 1.0.5\n")
@@ -341,6 +343,41 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(data["differences"][0]["reference"], "skip")
         self.assertIsNone(data["differences"][0]["tolerated"])
         self.assertEqual(data["stale_tolerated"][0]["nodeid"], PREFIX + "test_a")
+
+    def test_skipped_rerun_does_not_erase_a_candidate_regression(self):
+        lane = Lane(self)
+        lane.target("reference", {**BASE, "test_a": "skip"})
+        lane.target("candidate-legacy", {**BASE, "test_a": "fail"}, rerun={"test_a": "skip"})
+        code, out, err, report = lane.compare()
+        self.assertEqual(code, 1, err)
+        self.assertEqual(report["differences"], [])
+        self.assertEqual(report["skipped_reruns"], {"candidate-legacy": [PREFIX + "test_a"]})
+        self.assertIn("initial failures remain unconfirmed", out)
+
+    def test_reference_timeout_is_rejected_before_version_scoped_tolerance(self):
+        for first, rerun in (("timeout", None), ("fail", {"test_a": "timeout"})):
+            with self.subTest(first=first, rerun=rerun):
+                lane = Lane(self)
+                reference = lane.target("reference", {**BASE, "test_a": first}, rerun=rerun)
+                (reference / "target.txt").write_text("version=rustfs 1.0.5\n")
+                lane.target("candidate-legacy", BASE)
+                lane.tolerated.write_text(f"candidate-legacy | {PREFIX}test_a | {ISSUE} | fixed behavior | 1.0.5\n")
+                code, _, err, report = lane.compare()
+                self.assertEqual(code, 2)
+                self.assertIn("test_a timed out in pytest", err)
+                self.assertIsNone(report)
+
+    def test_version_scoped_tolerance_requires_a_confirming_reference_rerun(self):
+        lane = Lane(self)
+        reference = lane.target("reference", {**BASE, "test_a": "fail"})
+        (reference / "target.txt").write_text("version=rustfs 1.0.5\n")
+        lane.target("candidate-legacy", BASE)
+        lane.tolerated.write_text(f"candidate-legacy | {PREFIX}test_a | {ISSUE} | fixed behavior | 1.0.5\n")
+
+        code, _, err, report = lane.compare()
+        self.assertEqual(code, 1, err)
+        self.assertIsNone(report["differences"][0]["tolerated"])
+        self.assertEqual(report["stale_tolerated"][0]["nodeid"], PREFIX + "test_a")
 
     def test_version_scoped_tolerance_requires_valid_reference_metadata(self):
         lane = Lane(self)

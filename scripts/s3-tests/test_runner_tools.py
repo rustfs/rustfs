@@ -30,8 +30,11 @@ class RunnerToolsTests(unittest.TestCase):
             root = Path(directory)
             artifacts = root / "artifacts"
             artifacts.mkdir()
-            shutil.copy(Path(__file__).with_name("report_compat.py"), root)
-            (root / "implemented_tests.txt").write_text("test_green\n")
+            scripts = root / "scripts" / "s3-tests"
+            scripts.mkdir(parents=True)
+            shutil.copy(Path(__file__).with_name("report_compat.py"), scripts)
+            shutil.copy(Path(__file__).resolve().parents[1] / "junit_diff.py", scripts.parent)
+            (scripts / "implemented_tests.txt").write_text("test_green\n")
             selected = artifacts / "selected-nodeids.txt"
             selected.write_text("s3tests/functional/test_s3.py::test_green\n")
             junit = artifacts / "junit.xml"
@@ -42,7 +45,7 @@ class RunnerToolsTests(unittest.TestCase):
             log_helpers = 'log_info() { :; }\nlog_error() { printf "%s\n" "$*" >&2; }\n'
             result = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", log_helpers + report_stage],
-                env={**os.environ, "SCRIPT_DIR": str(root), "ARTIFACTS_DIR": str(artifacts),
+                env={**os.environ, "SCRIPT_DIR": str(scripts), "ARTIFACTS_DIR": str(artifacts),
                      "SELECTED_NODEIDS": str(selected), "TEST_EXIT_CODE": "0", "TEST_SCOPE": "implemented",
                      "DEPLOY_MODE": "existing", "TEST_MODE": "single"},
                 capture_output=True,

@@ -36,6 +36,9 @@ import sys
 import traceback
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from junit_diff import timed_out_in_pytest  # noqa: E402
+
 LIST_FILES = {
     "implemented": "implemented_tests.txt",
     "unimplemented": "unimplemented_tests.txt",
@@ -105,11 +108,10 @@ def parse_junit(path: pathlib.Path) -> tuple[dict[str, str], list[str], list[tup
             results[name] = status
         node = case.find("failure") if status == "failed" else case.find("error")
         if node is not None:
-            details = " ".join(filter(None, [node.get("message", ""), node.text or ""]))
             message = node.get("message") or next(iter((node.text or "").strip().splitlines()), "")
             failures.append((case.get("classname", ""), name, case.get("time", "0"), message))
-            if re.search(r"\bTimeout\s*(?:>|\()", details, re.IGNORECASE):
-                timed_out.append(name)
+        if timed_out_in_pytest(case):
+            timed_out.append(name)
     return results, timed_out, failures
 
 
@@ -333,7 +335,9 @@ def main() -> int:
         if len(failures) > 20:
             print(f"[ERROR] - ... {len(failures) - 20} additional failed testcases omitted")
 
-    if timed_out or missing_results or "error" in exact_results.values():
+    implemented_errors = any(status == "error" and base_name(name) in lists["implemented"]
+                             for name, status in exact_results.items())
+    if timed_out or missing_results or implemented_errors:
         return 2
     if args.fail_on_regression and regressions:
         return 1

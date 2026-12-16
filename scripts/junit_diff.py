@@ -29,6 +29,7 @@ malformed input.
 
 import argparse
 import json
+import re
 import sys
 import xml.etree.ElementTree as ET
 
@@ -48,7 +49,14 @@ def case_id(classname, name):
     return f"{classname}::{name}" if classname else name
 
 
-def parse_report(path, *, reject_errors=False):
+def timed_out_in_pytest(case):
+    return any(
+        re.search(r"\bTimeout\s*(?:>|\()", f"{node.get('message', '')} {node.text or ''}", re.IGNORECASE)
+        for node in case if node.tag in {"failure", "error"}
+    )
+
+
+def parse_report(path, *, reject_infrastructure=False):
     """Return ({case_id: state}, [flaky case ids]) for one JUnit file."""
     try:
         with open(path, "rb") as handle:
@@ -74,7 +82,9 @@ def parse_report(path, *, reject_errors=False):
         if cid in states:
             raise InputError(f"{path}: duplicate case {cid}")
         tags = {child.tag for child in case}
-        if reject_errors and "error" in tags:
+        if reject_infrastructure and timed_out_in_pytest(case):
+            raise InputError(f"{path}: {cid} timed out in pytest")
+        if reject_infrastructure and "error" in tags:
             raise InputError(f"{path}: {cid} has a JUnit infrastructure error")
         if tags & {"failure", "error"}:
             state = FAIL
