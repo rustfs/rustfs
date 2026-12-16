@@ -2293,6 +2293,8 @@ fn run_server<'a>(
 
         #[cfg(all(test, unix))]
         let catalog_worker_context = server_ctx.clone();
+        // Deferred IAM bootstrap can make the server ready before lifecycle startup finishes.
+        let shutdown = crate::server::ShutdownSignal::listen();
         let service_runtime = match init_startup_runtime_services(
             &config,
             active_endpoint_pools,
@@ -2337,6 +2339,7 @@ fn run_server<'a>(
                 shutdown_token: ctx,
                 readiness,
             },
+            shutdown,
             #[cfg(feature = "internode-transport")]
             peer_control,
         )
