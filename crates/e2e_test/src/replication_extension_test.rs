@@ -564,14 +564,24 @@ async fn put_bucket_replication_rules(
     bucket: &str,
     target_arns: &[&str],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let rules: Vec<(&str, &str)> = target_arns.iter().map(|arn| (*arn, "Enabled")).collect();
+    put_bucket_replication_rules_with_status(env, bucket, &rules).await
+}
+
+/// One rule per `(target ARN, rule status)`, in priority order.
+async fn put_bucket_replication_rules_with_status(
+    env: &RustFSTestEnvironment,
+    bucket: &str,
+    target_rules: &[(&str, &str)],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut rules = String::new();
-    for (idx, target_arn) in target_arns.iter().enumerate() {
+    for (idx, (target_arn, rule_status)) in target_rules.iter().enumerate() {
         rules.push_str(&format!(
             r#"
   <Rule>
     <ID>rule-{}</ID>
     <Priority>{}</Priority>
-    <Status>Enabled</Status>
+    <Status>{}</Status>
     <DeleteMarkerReplication>
       <Status>Enabled</Status>
     </DeleteMarkerReplication>
@@ -584,6 +594,7 @@ async fn put_bucket_replication_rules(
   </Rule>"#,
             idx + 1,
             idx + 1,
+            rule_status,
             target_arn
         ));
     }
@@ -11808,5 +11819,165 @@ async fn test_bucket_replication_sse_c_compressed_passthrough() -> TestResult {
         failures.is_empty(),
         "SSE-C compressed passthrough replicas must decrypt to the source bytes: {failures:?}"
     );
+    Ok(())
+}
+
+async fn scanner_cycle(env: &RustFSTestEnvironment) -> Result<u64, Box<dyn Error + Send + Sync>> {
+    let url = format!("{}/rustfs/admin/v3/scanner/status", env.url);
+    let response = signed_request(http::Method::GET, &url, &env.access_key, &env.secret_key, None, None).await?;
+    let report: serde_json::Value = response.json().await?;
+    report["metrics"]["current_cycle"]
+        .as_u64()
+        .ok_or_else(|| format!("scanner status has no current_cycle: {report}").into())
+}
+
+/// rustfs#10476: a version that failed to replicate to a target the bucket no
+/// longer replicates to kept that target's FAILED in its per-target status, so
+/// HEAD reported FAILED although the current target held the version, and the
+/// scanner requeued the version against the current target on every cycle.
+/// Once the old target is deleted and the version replicated to the current
+/// one, the old target's status must be gone and the scanner must leave the
+/// version alone; while the old target is still defined, its status stays.
+/// A delete marker whose stored replication decision names only the old
+/// target keeps that target's status rather than being written back with
+/// none, which would remove the marker from the source.
+#[tokio::test]
+async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestResult {
+    init_logging();
+
+    let removed = FakeS3Target::start().await?;
+    let removed_bucket = "removed-target-dst";
+    removed.create_bucket(removed_bucket);
+    removed.inject(FakeTargetOperation::PutObject, FakeTargetFault::Status(StatusCode::FORBIDDEN), 1_000);
+    removed.inject(FakeTargetOperation::DeleteObject, FakeTargetFault::Status(StatusCode::FORBIDDEN), 1_000);
+    let current = FakeS3Target::start().await?;
+    let current_bucket = "current-target-dst";
+    current.create_bucket(current_bucket);
+
+    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut env_vars = replication_fast_env();
+    env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    env_vars.extend_from_slice(FAST_SCANNER_ENV);
+    env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
+    source_env.start_rustfs_server_with_env(vec![], &env_vars).await?;
+
+    let source_bucket = "removed-target-src";
+    let key = "pinned.bin";
+    let source_client = source_env.create_s3_client();
+    source_client.create_bucket().bucket(source_bucket).send().await?;
+    enable_bucket_versioning(&source_env, source_bucket).await?;
+
+    let target_options = |endpoint, target_bucket| ReplicationTargetOptions {
+        endpoint,
+        access_key: FAKE_ACCESS_KEY,
+        secret_key: FAKE_SECRET_KEY,
+        target_bucket,
+        secure: false,
+        skip_tls_verify: false,
+        ca_cert_pem: None,
+    };
+    let removed_address = removed.address();
+    let removed_arn =
+        set_replication_target_with_options(&source_env, source_bucket, target_options(&removed_address, removed_bucket)).await?;
+    put_bucket_replication(&source_env, source_bucket, &removed_arn).await?;
+    source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .body(ByteStream::from_static(b"pinned payload"))
+        .send()
+        .await?;
+    wait_for_source_replication_status(&source_client, source_bucket, key, "FAILED", false).await?;
+    let marker_key = "pinned-marker.bin";
+    source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(marker_key)
+        .body(ByteStream::from_static(b"marked payload"))
+        .send()
+        .await?;
+    wait_for_source_replication_status(&source_client, source_bucket, marker_key, "FAILED", false).await?;
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(marker_key)
+        .send()
+        .await?;
+    wait_for_source_delete_marker_replication_failed(&source_env, source_bucket, marker_key).await?;
+
+    // Replicate to the current target only; a disabled rule still names the
+    // old one, which does not stop its removal. The old target is still
+    // defined, so a rule may name it again: until it is deleted, its FAILED
+    // must keep the version unreplicated even after the current target holds it.
+    let current_address = current.address();
+    let current_arn =
+        set_replication_target_with_options(&source_env, source_bucket, target_options(&current_address, current_bucket)).await?;
+    assert_ne!(current_arn, removed_arn);
+    put_bucket_replication_rules_with_status(
+        &source_env,
+        source_bucket,
+        &[(current_arn.as_str(), "Enabled"), (removed_arn.as_str(), "Disabled")],
+    )
+    .await?;
+    let wait = async {
+        while current.stored_versions(current_bucket, key).is_empty() {
+            sleep(Duration::from_millis(200)).await;
+        }
+        let settled = scanner_cycle(&source_env).await? + 2;
+        while scanner_cycle(&source_env).await? < settled {
+            sleep(Duration::from_millis(250)).await;
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    };
+    timeout(Duration::from_secs(60), wait)
+        .await
+        .map_err(|_| "the current target did not receive the version within 60 seconds")??;
+    let head = source_client.head_object().bucket(source_bucket).key(key).send().await?;
+    assert_eq!(
+        head.replication_status().map(|status| status.as_str()),
+        Some("FAILED"),
+        "a target that is still defined keeps its status"
+    );
+
+    // Delete the old target outright.
+    let response = remove_replication_target(&source_env, source_bucket, &removed_arn).await?;
+    assert!(response.status().is_success(), "removing the old target failed: {}", response.status());
+
+    // The scanner heals the FAILED version onto the current target, and the
+    // removed target's status no longer decides what HEAD reports.
+    wait_for_source_replication_status(&source_client, source_bucket, key, "COMPLETED", false).await?;
+    assert_eq!(current.stored_versions(current_bucket, key).len(), 1);
+
+    // Nothing is left to heal: further scanner cycles send the current target
+    // no more requests for this version.
+    let head_requests = current.count_requests(FakeTargetOperation::HeadObject, key);
+    let put_requests = current.count_requests(FakeTargetOperation::PutObject, key);
+    let start_cycle = scanner_cycle(&source_env).await?;
+    let wait = async {
+        while scanner_cycle(&source_env).await? < start_cycle + 3 {
+            sleep(Duration::from_millis(250)).await;
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    };
+    timeout(Duration::from_secs(60), wait)
+        .await
+        .map_err(|_| "the scanner did not complete three cycles within 60 seconds")??;
+    assert_eq!(current.count_requests(FakeTargetOperation::HeadObject, key), head_requests);
+    assert_eq!(current.count_requests(FakeTargetOperation::PutObject, key), put_requests);
+    let head = source_client.head_object().bucket(source_bucket).key(key).send().await?;
+    assert_eq!(head.replication_status().map(|status| status.as_str()), Some("COMPLETED"));
+    // The marker's stored decision names only the removed target, so every
+    // scanner cycle above healed it against that target alone. Dropping the
+    // marker's last status would have written it back with none and removed
+    // it from the source.
+    assert!(
+        delete_marker_last_modified(&source_client, source_bucket, marker_key)
+            .await?
+            .is_some(),
+        "the source delete marker must survive the writeback"
+    );
+
+    removed.shutdown().await;
+    current.shutdown().await;
     Ok(())
 }
