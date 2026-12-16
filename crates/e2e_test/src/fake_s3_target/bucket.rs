@@ -57,10 +57,10 @@ impl FakeBackend {
     ) -> S3Result<TargetResponse<dto::GetObjectLockConfigurationOutput>> {
         let fault = request_fault(&req);
         apply_non_body_fault(fault.as_ref(), &self.control).await?;
-        let object_lock = lock(&self.store)
+        let (object_lock, default_retention) = lock(&self.store)
             .buckets
             .get(req.input.bucket.as_str())
-            .map(|bucket| bucket.object_lock)
+            .map(|bucket| (bucket.object_lock, bucket.default_retention))
             .ok_or_else(|| s3_error!(NoSuchBucket, "bucket does not exist"))?;
         if !object_lock {
             return Err(s3_error!(
@@ -72,7 +72,13 @@ impl FakeBackend {
             TargetResponse::new(dto::GetObjectLockConfigurationOutput {
                 object_lock_configuration: Some(dto::ObjectLockConfiguration {
                     object_lock_enabled: Some(dto::ObjectLockEnabled::ENABLED),
-                    ..Default::default()
+                    rule: default_retention.then(|| dto::ObjectLockRule {
+                        default_retention: Some(dto::DefaultRetention {
+                            mode: Some(dto::Mode::GOVERNANCE),
+                            days: Some(1),
+                            ..Default::default()
+                        }),
+                    }),
                 }),
             }),
             fault.as_ref(),

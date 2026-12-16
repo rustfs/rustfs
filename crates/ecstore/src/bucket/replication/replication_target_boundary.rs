@@ -39,6 +39,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use url::Url;
 
+#[cfg(test)]
+pub(crate) use crate::bucket::bucket_target_sys::TargetCapabilities;
 pub(crate) use crate::bucket::bucket_target_sys::{
     AdvancedPutOptions, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions, PutObjectPartOptions,
     RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity, ReplicaLocation,
@@ -754,6 +756,7 @@ mod tests {
         TargetClient {
             source_bucket: "source".to_owned(),
             capabilities: Default::default(),
+            upload_slots: None,
             endpoint,
             credentials: None,
             bucket: "target".to_owned(),
