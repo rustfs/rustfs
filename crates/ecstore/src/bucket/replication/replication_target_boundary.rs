@@ -223,8 +223,8 @@ impl ReplicationTargetStore {
         BucketTargetSys::get().is_target_offline(target_client).await
     }
 
-    pub(crate) async fn mark_target_offline(target_client: &Arc<TargetClient>) {
-        BucketTargetSys::get().mark_target_offline(target_client).await
+    pub(crate) async fn mark_target_offline_if_unreachable(target_client: &Arc<TargetClient>) {
+        BucketTargetSys::get().mark_target_offline_if_unreachable(target_client).await
     }
 
     #[cfg(test)]
