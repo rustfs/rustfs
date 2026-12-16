@@ -10,8 +10,10 @@ if [[ "${1:-}" == "--update-baseline" ]]; then
   MODE="update"
 fi
 
+# Store the result in the caller-supplied variable to keep the per-import
+# classifiers in this shell. The second argument holds the input.
 classify_source_layer() {
-  local file="$1"
+  local file="$2"
 
   if [[ "$file" == rustfs/src/server/* ]] ||
     [[ "$file" == rustfs/src/startup_*.rs ]] ||
@@ -19,56 +21,56 @@ classify_source_layer() {
     [[ "$file" == rustfs/src/main.rs ]] ||
     [[ "$file" == rustfs/src/lib.rs ]] ||
     [[ "$file" == rustfs/src/embedded.rs ]]; then
-    printf 'composition'
+    printf -v "$1" 'composition'
   elif [[ "$file" == rustfs/src/app/* ]]; then
-    printf 'app'
+    printf -v "$1" 'app'
   elif [[ "$file" == rustfs/src/protocols/client.rs ]] || [[ "$file" == rustfs/src/protocols/client/* ]]; then
-    printf 'interface'
+    printf -v "$1" 'interface'
   elif [[ "$file" == rustfs/src/admin/* ]] || [[ "$file" == rustfs/src/storage/ecfs.rs ]] ||
     [[ "$file" == rustfs/src/storage/legacy_edge/* ]] || [[ "$file" == rustfs/src/storage/s3_api/* ]] ||
     [[ "$file" == rustfs/src/storage/s3_compat/* ]] ||
     [[ "$file" == rustfs/src/vector/protocol/gateway_error_bridge.rs ]]; then
-    printf 'interface'
+    printf -v "$1" 'interface'
   elif [[ "$file" == rustfs/src/* ]]; then
-    printf 'infra'
+    printf -v "$1" 'infra'
   else
-    printf 'unknown'
+    printf -v "$1" 'unknown'
   fi
 }
 
 classify_target_layer() {
-  local path="$1"
+  local path="$2"
   local root="${path%%::*}"
   local storage_path
 
   case "$root" in
     init | main | lib | embedded | startup_*)
-      printf 'composition'
+      printf -v "$1" 'composition'
       ;;
     server)
       # Server files are composition roots when they import lower layers, but
       # their exported HTTP contracts belong to the interface boundary.
-      printf 'interface'
+      printf -v "$1" 'interface'
       ;;
     protocols)
       case "${path#protocols::}" in
-        client | client::* | ProtocolStorageClient | ProtocolStorageClient::*) printf 'interface' ;;
-        *) printf 'infra' ;;
+        client | client::* | ProtocolStorageClient | ProtocolStorageClient::*) printf -v "$1" 'interface' ;;
+        *) printf -v "$1" 'infra' ;;
       esac
       ;;
     app)
-      printf 'app'
+      printf -v "$1" 'app'
       ;;
     admin)
-      printf 'interface'
+      printf -v "$1" 'interface'
       ;;
     vector)
       case "${path#vector::}" in
         protocol::gateway_error_bridge | protocol::gateway_error_bridge::*)
-          printf 'interface'
+          printf -v "$1" 'interface'
           ;;
         *)
-          printf 'infra'
+          printf -v "$1" 'infra'
           ;;
       esac
       ;;
@@ -78,33 +80,33 @@ classify_target_layer() {
         [[ "$storage_path" == "legacy_edge" ]] || [[ "$storage_path" == legacy_edge::* ]] ||
         [[ "$storage_path" == "s3_api" ]] || [[ "$storage_path" == s3_api::* ]] ||
         [[ "$storage_path" == "s3_compat" ]] || [[ "$storage_path" == s3_compat::* ]]; then
-        printf 'interface'
+        printf -v "$1" 'interface'
       else
-        printf 'infra'
+        printf -v "$1" 'infra'
       fi
       ;;
     *)
-      printf 'infra'
+      printf -v "$1" 'infra'
       ;;
   esac
 }
 
 layer_rank() {
-  case "$1" in
+  case "$2" in
     composition)
-      printf '4'
+      printf -v "$1" '4'
       ;;
     interface)
-      printf '3'
+      printf -v "$1" '3'
       ;;
     app)
-      printf '2'
+      printf -v "$1" '2'
       ;;
     infra)
-      printf '1'
+      printf -v "$1" '1'
       ;;
     *)
-      printf '0'
+      printf -v "$1" '0'
       ;;
   esac
 }
@@ -112,8 +114,8 @@ layer_rank() {
 is_reverse_dependency() {
   local source_rank target_rank
 
-  source_rank="$(layer_rank "$1")"
-  target_rank="$(layer_rank "$2")"
+  layer_rank source_rank "$1"
+  layer_rank target_rank "$2"
   (( source_rank < target_rank ))
 }
 
@@ -135,18 +137,18 @@ assert_dependency_direction() {
 
 run_layer_model_self_tests() {
   local server_source app_source storage_source server_target admin_target app_target storage_target
-  local s3_compat_source s3_compat_target
+  local s3_compat_source s3_compat_target probe
 
-  server_source="$(classify_source_layer rustfs/src/server/http.rs)"
-  app_source="$(classify_source_layer rustfs/src/app/bucket_usecase.rs)"
-  storage_source="$(classify_source_layer rustfs/src/storage/rpc/node_service.rs)"
-  server_target="$(classify_target_layer server::http)"
-  admin_target="$(classify_target_layer admin::router)"
-  app_target="$(classify_target_layer app::bucket_usecase)"
-  storage_target="$(classify_target_layer storage::rpc)"
+  classify_source_layer server_source rustfs/src/server/http.rs
+  classify_source_layer app_source rustfs/src/app/bucket_usecase.rs
+  classify_source_layer storage_source rustfs/src/storage/rpc/node_service.rs
+  classify_target_layer server_target server::http
+  classify_target_layer admin_target admin::router
+  classify_target_layer app_target app::bucket_usecase
+  classify_target_layer storage_target storage::rpc
   # The s3s edge adapters convert wire requests into app types, as ecfs.rs does.
-  s3_compat_source="$(classify_source_layer rustfs/src/storage/s3_compat/envelope.rs)"
-  s3_compat_target="$(classify_target_layer storage::s3_compat::envelope)"
+  classify_source_layer s3_compat_source rustfs/src/storage/s3_compat/envelope.rs
+  classify_target_layer s3_compat_target storage::s3_compat::envelope
 
   assert_dependency_direction 'allowed' "$server_source" "$admin_target"
   assert_dependency_direction 'allowed' "$server_source" "$app_target"
@@ -183,24 +185,32 @@ run_layer_model_self_tests() {
   assert_target_layer 'infra' vector::service
   assert_target_layer 'infra' vector::pagination
   assert_target_layer 'infra' vector::lance
-  assert_dependency_direction 'allowed' "$app_source" "$(classify_target_layer vector::engine)"
-  assert_dependency_direction 'reverse' "$app_source" "$(classify_target_layer vector::protocol::gateway_error_bridge)"
+  classify_target_layer probe vector::engine
+  assert_dependency_direction 'allowed' "$app_source" "$probe"
+  classify_target_layer probe vector::protocol::gateway_error_bridge
+  assert_dependency_direction 'reverse' "$app_source" "$probe"
   assert_source_layer 'infra' rustfs/src/protocols/client_helper.rs
   assert_target_layer 'interface' protocols::client
   assert_target_layer 'interface' protocols::client::ProtocolStorageClient
   assert_target_layer 'interface' protocols::ProtocolStorageClient
   assert_target_layer 'infra' protocols::client_helper
-  assert_dependency_direction 'allowed' "$(classify_source_layer rustfs/src/protocols/client/owned.rs)" "$app_target"
-  assert_dependency_direction 'reverse' "$app_source" "$(classify_target_layer protocols::client::ProtocolStorageClient)"
-  assert_dependency_direction 'reverse' "$app_source" "$(classify_target_layer protocols::ProtocolStorageClient)"
+  classify_source_layer probe rustfs/src/protocols/client/owned.rs
+  assert_dependency_direction 'allowed' "$probe" "$app_target"
+  classify_target_layer probe protocols::client::ProtocolStorageClient
+  assert_dependency_direction 'reverse' "$app_source" "$probe"
+  classify_target_layer probe protocols::ProtocolStorageClient
+  assert_dependency_direction 'reverse' "$app_source" "$probe"
   assert_source_layer 'app' rustfs/src/app/bucket_usecase/cors.rs
   assert_source_layer 'app' rustfs/src/app/multipart_usecase/complete.rs
   assert_target_layer 'interface' storage::legacy_edge
   assert_target_layer 'interface' storage::legacy_edge::object_meta
   assert_target_layer 'infra' storage::legacy_edge_helper
-  assert_dependency_direction 'allowed' "$(classify_source_layer rustfs/src/storage/legacy_edge/bucket_core.rs)" "$app_target"
-  assert_dependency_direction 'reverse' "$app_source" "$(classify_target_layer storage::legacy_edge::bucket_core)"
-  assert_dependency_direction 'reverse' "$storage_source" "$(classify_target_layer storage::legacy_edge)"
+  classify_source_layer probe rustfs/src/storage/legacy_edge/bucket_core.rs
+  assert_dependency_direction 'allowed' "$probe" "$app_target"
+  classify_target_layer probe storage::legacy_edge::bucket_core
+  assert_dependency_direction 'reverse' "$app_source" "$probe"
+  classify_target_layer probe storage::legacy_edge
+  assert_dependency_direction 'reverse' "$storage_source" "$probe"
   assert_dedicated_test_file 'yes' rustfs/src/app/lifecycle_transition_api_test.rs
   assert_dedicated_test_file 'yes' rustfs/src/app/lifecycle_transition_api_test/put.rs
   assert_dedicated_test_file 'yes' rustfs/src/app/vector_access_tests.rs
@@ -219,7 +229,7 @@ run_layer_model_self_tests() {
 assert_source_layer() {
   local expected="$1" file="$2" actual
 
-  actual="$(classify_source_layer "$file")"
+  classify_source_layer actual "$file"
   if [[ "$actual" != "$expected" ]]; then
     printf 'Layer dependency guard self-test failed: %s classified as %s (expected %s)\n' "$file" "$actual" "$expected" >&2
     exit 1
@@ -229,7 +239,7 @@ assert_source_layer() {
 assert_target_layer() {
   local expected="$1" path="$2" actual
 
-  actual="$(classify_target_layer "$path")"
+  classify_target_layer actual "$path"
   if [[ "$actual" != "$expected" ]]; then
     printf 'Layer dependency guard self-test failed: crate::%s classified as %s (expected %s)\n' "$path" "$actual" "$expected" >&2
     exit 1
@@ -246,118 +256,6 @@ assert_dedicated_test_file() {
     printf 'Layer dependency guard self-test failed: %s dedicated test file = %s (expected %s)\n' "$file" "$actual" "$expected" >&2
     exit 1
   fi
-}
-
-normalize_import_group_item() {
-  local prefix="$1"
-  local item="$2"
-  local path nested_prefix nested_items
-
-  item="$(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+as[[:space:]].*$//' <<<"$item")"
-  item="$(sed -E 's/[[:space:]]//g' <<<"$item")"
-  prefix="$(sed -E 's/[[:space:]]//g' <<<"$prefix")"
-
-  [[ -z "$item" ]] && return 0
-  if [[ "$item" == "self" ]]; then
-    prefix="${prefix%::}"
-    [[ -n "$prefix" ]] && printf '%s\n' "$prefix"
-    return 0
-  fi
-
-  if [[ "$item" == *"{"* ]]; then
-    nested_prefix="${item%%\{*}"
-    nested_items="${item#*\{}"
-    nested_items="${nested_items%\}*}"
-    nested_prefix="${nested_prefix%::}"
-    if [[ -n "$prefix" ]]; then
-      nested_prefix="${prefix}::${nested_prefix}"
-    fi
-    normalize_import_group "$nested_prefix" "$nested_items"
-    return 0
-  fi
-
-  if [[ -n "$prefix" ]]; then
-    path="${prefix}::${item}"
-  else
-    path="$item"
-  fi
-
-  if [[ "$path" == *"::*" ]]; then
-    path="${path%::*}"
-  fi
-  while [[ "$path" == *"::" ]]; do
-    path="${path%::}"
-  done
-
-  [[ -n "$path" ]] && printf '%s\n' "$path"
-}
-
-normalize_import_group() {
-  local prefix="$1"
-  local group="$2"
-  local item="" char depth=0 i
-
-  for ((i = 0; i < ${#group}; i++)); do
-    char="${group:i:1}"
-    case "$char" in
-      "{")
-        depth=$((depth + 1))
-        ;;
-      "}")
-        depth=$((depth - 1))
-        ;;
-      ",")
-        if (( depth == 0 )); then
-          normalize_import_group_item "$prefix" "$item"
-          item=""
-          continue
-        fi
-        ;;
-    esac
-    item+="$char"
-  done
-
-  normalize_import_group_item "$prefix" "$item"
-}
-
-normalize_import_path() {
-  local text="$1"
-  local path
-
-  path="$(sed -E 's/.*use[[:space:]]+crate::([^;]+);?.*/\1/' <<<"$text")"
-  if [[ -z "$path" ]] || [[ "$path" == "$text" ]]; then
-    return 0
-  fi
-
-  path="$(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' <<<"$path")"
-  if [[ "$path" == *"{"* ]]; then
-    local prefix group
-
-    prefix=""
-    group="$path"
-    if [[ "$path" != \{* ]]; then
-      prefix="${path%%\{*}"
-      group="${path#*\{}"
-    else
-      group="${path#\{}"
-    fi
-    group="${group%\}*}"
-    prefix="${prefix%::}"
-    normalize_import_group "$prefix" "$group"
-    return 0
-  fi
-
-  path="$(sed -E 's/[[:space:]]+as[[:space:]].*$//' <<<"$path")"
-  path="$(sed -E 's/[[:space:]]//g' <<<"$path")"
-
-  if [[ "$path" == *"::*" ]]; then
-    path="${path%::*}"
-  fi
-  while [[ "$path" == *"::" ]]; do
-    path="${path%::}"
-  done
-
-  printf '%s\n' "$path"
 }
 
 # The guard is file-scoped: dedicated test modules are excluded, while inline
@@ -382,7 +280,7 @@ list_rust_sources() {
   fi
 }
 
-emit_crate_use_statements() {
+emit_crate_use_paths() {
   local -a files=()
   local file
   while IFS= read -r file; do
@@ -394,12 +292,29 @@ emit_crate_use_statements() {
 
   if (( ${#files[@]} > 0 )); then
     (cd "$ROOT_DIR" && perl -0777 -ne '
-      while (/\buse\s+crate::.*?;/sg) {
-        my $statement = $&;
-        my $line = substr($_, 0, $-[0]) =~ tr/\n//;
-        $line += 1;
-        $statement =~ s/\s+/ /g;
-        print "$ARGV:$line:$statement\n";
+      use strict;
+      use warnings;
+      while (/\buse\s+crate::(.*?);/sg) {
+        my $tree = $1;
+        my $line = (substr($_, 0, $-[0]) =~ tr/\n//) + 1;
+        # Keep one prefix per open group. An alias belongs to the current
+        # leaf, so it cannot swallow later siblings in a nested group.
+        my @prefixes = ("");
+        while ($tree =~ /([^,{}]*)([,{}]|\z)/g) {
+          my ($part, $delimiter) = ($1, $2);
+          $part =~ s/\s+as\s+.*//s;
+          $part =~ s/\s+//g;
+          if ($delimiter eq "{") {
+            push @prefixes, $prefixes[-1] . $part;
+            next;
+          }
+          if (length $part) {
+            my $path = $prefixes[-1] . $part;
+            $path =~ s/::(?:self|\*)\z//;
+            print "$ARGV:$line:$path\n" if length $path;
+          }
+          pop @prefixes if $delimiter eq "}" && @prefixes > 1;
+        }
       }
     ' "${files[@]}")
   fi
@@ -572,7 +487,7 @@ emit_crate_inline_paths() {
 }
 
 run_inline_crate_path_self_tests() {
-  local probe_dir probe_file output app_layer target_layer
+  local probe_dir probe_file output app_layer target_layer probe
   probe_dir="$(mktemp -d)"
   probe_file="${probe_dir}/probe.rs"
   cat >"$probe_file" <<'EOF'
@@ -639,11 +554,13 @@ EOF
     fi
   done
 
-  app_layer="$(classify_source_layer rustfs/src/app/vector_usecase/dataset.rs)"
-  target_layer="$(classify_target_layer startup_services::ManagedLanceObjects)"
+  classify_source_layer app_layer rustfs/src/app/vector_usecase/dataset.rs
+  classify_target_layer target_layer startup_services::ManagedLanceObjects
   assert_dependency_direction 'reverse' "$app_layer" "$target_layer"
-  assert_dependency_direction 'reverse' "$app_layer" "$(classify_target_layer startup_background::background_node_admission)"
-  assert_dependency_direction 'allowed' "$app_layer" "$(classify_target_layer table_catalog::Namespace::parse)"
+  classify_target_layer probe startup_background::background_node_admission
+  assert_dependency_direction 'reverse' "$app_layer" "$probe"
+  classify_target_layer probe table_catalog::Namespace::parse
+  assert_dependency_direction 'allowed' "$app_layer" "$probe"
 }
 
 write_baseline_file() {
@@ -810,23 +727,25 @@ CURRENT_BASELINE="${TMP_DIR}/current_baseline.txt"
 : >"$VIOLATIONS_RAW"
 : >"$EDGES_RAW"
 
-while IFS= read -r line; do
-  file="${line%%:*}"
-  rest="${line#*:}"
-  lineno="${rest%%:*}"
-  text="${rest#*:}"
+# Complete both scanners before evaluating the guard so a failed scanner
+# cannot look like an empty list of imports.
+emit_crate_use_paths >"${TMP_DIR}/imports.txt"
+emit_crate_inline_paths >>"${TMP_DIR}/imports.txt"
+record_dependencies() {
+  local file rest line import_path source_layer target_layer
+  while IFS= read -r line; do
+    file="${line%%:*}"
+    rest="${line#*:}"
+    import_path="${rest#*:}"
 
-  source_layer="$(classify_source_layer "$file")"
-  if [[ "$source_layer" == "unknown" ]]; then
-    continue
-  fi
+    [[ -z "$import_path" ]] && continue
 
-  while IFS= read -r import_path; do
-    if [[ -z "$import_path" ]]; then
+    classify_source_layer source_layer "$file"
+    if [[ "$source_layer" == "unknown" ]]; then
       continue
     fi
 
-    target_layer="$(classify_target_layer "$import_path")"
+    classify_target_layer target_layer "$import_path"
     if [[ "$target_layer" == "unknown" ]]; then
       continue
     fi
@@ -838,50 +757,18 @@ while IFS= read -r line; do
     if is_reverse_dependency "$source_layer" "$target_layer"; then
       printf 'dep|%s|%s->%s|crate::%s\n' "$file" "$source_layer" "$target_layer" "$import_path" >>"$VIOLATIONS_RAW"
     fi
-  done < <(normalize_import_path "$text")
-done < <(emit_crate_use_statements)
-
-while IFS= read -r line; do
-  file="${line%%:*}"
-  rest="${line#*:}"
-  lineno="${rest%%:*}"
-  import_path="${rest#*:}"
-
-  [[ -z "$import_path" ]] && continue
-
-  source_layer="$(classify_source_layer "$file")"
-  if [[ "$source_layer" == "unknown" ]]; then
-    continue
-  fi
-
-  target_layer="$(classify_target_layer "$import_path")"
-  if [[ "$target_layer" == "unknown" ]]; then
-    continue
-  fi
-
-  if [[ "$source_layer" != "$target_layer" ]]; then
-    printf '%s->%s\n' "$source_layer" "$target_layer" >>"$EDGES_RAW"
-  fi
-
-  if is_reverse_dependency "$source_layer" "$target_layer"; then
-    printf 'dep|%s|%s->%s|crate::%s\n' "$file" "$source_layer" "$target_layer" "$import_path" >>"$VIOLATIONS_RAW"
-  fi
-done < <(emit_crate_inline_paths)
+  done
+}
+record_dependencies <"${TMP_DIR}/imports.txt"
 
 sort -u "$VIOLATIONS_RAW" >"${TMP_DIR}/violations_sorted.txt"
 
-sort -u "$EDGES_RAW" >"${TMP_DIR}/edges_sorted.txt"
-while IFS= read -r edge; do
-  [[ -z "$edge" ]] && continue
-  left="${edge%%->*}"
-  right="${edge#*->}"
-  reverse="${right}->${left}"
-  if grep -Fxq "$reverse" "${TMP_DIR}/edges_sorted.txt"; then
-    if [[ "$left" < "$right" ]]; then
-      printf 'cycle|%s<->%s\n' "$left" "$right"
-    fi
-  fi
-done <"${TMP_DIR}/edges_sorted.txt" | sort -u >"${TMP_DIR}/cycles_sorted.txt"
+# With unique edges in order, the second half of each cycle names the
+# lexically earlier endpoint on the right.
+sort -u "$EDGES_RAW" | awk -F'->' '
+  ($2, $1) in seen { print "cycle|" $2 "<->" $1 }
+  { seen[$1, $2] = 1 }
+' >"${TMP_DIR}/cycles_sorted.txt"
 
 cat "${TMP_DIR}/violations_sorted.txt" "${TMP_DIR}/cycles_sorted.txt" | sort -u >"$CURRENT_BASELINE"
 
