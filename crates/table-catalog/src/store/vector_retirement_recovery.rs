@@ -368,6 +368,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     job_id: next.job_id,
                     recorded_by_job_id: next.job_id,
                     attempt: next.attempt,
+                    text_retry_generation: next.text_retry_generation,
                     resource: next.resource.clone(),
                     finished_at: next.updated_at.clone(),
                     effect: VectorMaintenanceResultEffect::Retired,

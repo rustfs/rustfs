@@ -119,6 +119,7 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
                 put("before").await;
                 add("body").await;
                 let discovered = read().await;
+                let interrupted = interrupt_text_build(&fixture, &catalog, &discovered).await;
                 put("after-discovery").await;
                 let (first, second) = tokio::join!(
                     run_text_build_batch(fixture.app.clone(), catalog.clone(), &discovered),
@@ -160,7 +161,14 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
                     timeout(Duration::from_secs(60), async {
                         loop {
                             let entry = read().await;
-                            if checkpoint(&entry).is_none() {
+                            // The foreground put superseded the interrupted job.
+                            // Its original head is absent from the active checkpoint.
+                            let recovered = catalog
+                                .read_vector_maintenance_job(resource, interrupted)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            if checkpoint(&entry).is_none() && *recovered.job().state() == VectorMaintenanceJobState::Succeeded {
                                 assert_eq!(
                                     *VectorMaintenanceHeadV1::from_entry(&entry)
                                         .expect("active head")
@@ -169,11 +177,11 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
                                 );
                                 break;
                             }
-                            tokio::task::yield_now().await;
+                            tokio::time::sleep(Duration::from_millis(25)).await;
                         }
                     })
                     .await
-                    .expect("background build reaches ACTIVE");
+                    .expect("restart resolves the superseded job and reaches ACTIVE");
                 };
                 wait_active().await;
                 add("title").await;
@@ -201,6 +209,58 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
             })
         },
     );
+}
+
+async fn interrupt_text_build(fixture: &Fixture, catalog: &Catalog, entry: &VectorCatalogEntry) -> uuid::Uuid {
+    let head = entry.head();
+    let resource = head.resource_identity();
+    let observed = catalog
+        .read_vector_maintenance_resource(resource, head.namespace(), head.name())
+        .await
+        .unwrap();
+    let (account, _) = resolve_identity(&fixture.app, "").await.unwrap();
+    let identity = VectorMaintenanceExecutionIdentityV1::try_new(account.account().into(), *account.user_generation()).unwrap();
+    let spec = VectorMaintenanceSemanticSpec::try_new(
+        VectorMaintenanceResourceV1::try_new(resource, head.namespace(), head.name()).unwrap(),
+        VectorMaintenanceKind::TextBuild,
+        VectorMaintenanceOrigin::MetadataUpdate,
+        VectorMaintenanceInputV1::try_new(observed.head().cloned(), None, None).unwrap(),
+        identity.clone(),
+        None,
+        VectorMaintenancePolicyV1::try_new(900, 60, 3, 1, 1).unwrap(),
+    )
+    .unwrap();
+    let job = catalog
+        .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(spec).unwrap())
+        .await
+        .unwrap();
+    let id = *job.job().job_id();
+    let claim = catalog
+        .claim_vector_maintenance_job(
+            resource,
+            id,
+            VectorMaintenanceClaimCondition::from_snapshot(&job, observed),
+            VectorMaintenanceWorker::try_new("interrupted-worker".into(), uuid::Uuid::new_v4(), identity).unwrap(),
+            uuid::Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+    let VectorMaintenanceClaimOutcome::Acquired(work) = claim else {
+        panic!("expected a new text build lease");
+    };
+    let dispatch = catalog.begin_vector_maintenance_dispatch(work.lease()).await.unwrap();
+    let interrupted = catalog
+        .finish_vector_maintenance_job(
+            &dispatch,
+            *work.snapshot().job().revision(),
+            VectorMaintenanceExecutionOutcome::Unknown {
+                reason: VectorMaintenanceFailureCode::Interrupted,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(*interrupted.job().state(), VectorMaintenanceJobState::RecoveryRequired);
+    id
 }
 
 #[test]

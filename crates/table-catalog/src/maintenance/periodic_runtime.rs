@@ -116,6 +116,7 @@ where
         let text_build_notify = scheduler.text_build_notify();
         let mut scan_text = text_build_notify.is_some();
         let mut degraded = false;
+        let mut recover_text = !scheduler.periodic_enabled() && scan_text;
         loop {
             if scheduler.has_fatal_failure() {
                 cancellation.cancel();
@@ -141,7 +142,19 @@ where
                         let result = finish_owned_catalog_pass(scheduler.run_pass(&cancellation, deadline), &cancellation, deadline, EVENT_VECTOR_SCHEDULER).await;
                         observe_vector_pass(result.map_err(|_| ()), &mut degraded);
                     }
+                    recover_text = !scheduler.periodic_enabled() && scan_text;
                     next_discovery = Instant::now() + tick_delay(interval);
+                }
+                // Only startup and the periodic tick start a recovery sweep.
+                // Each bounded page yields to active workers and checkpoint discovery.
+                _ = tokio::task::yield_now(), if recover_text && !scan_text => {
+                    recover_text = false;
+                    if server.has_installed_app_context() {
+                        let deadline = Instant::now() + pass_budget;
+                        let result = finish_owned_catalog_pass(scheduler.run_discovery(&cancellation, deadline, false), &cancellation, deadline, EVENT_VECTOR_SCHEDULER).await;
+                        recover_text = result.as_ref().is_ok_and(|report| report.more_text_pages);
+                        observe_vector_pass(result.map_err(|_| ()), &mut degraded);
+                    }
                 }
                 _ = tokio::time::sleep_until(retry_deadline), if retry_delay.is_some() => {
                     if scheduler.start_ready(&cancellation).await.is_err() {

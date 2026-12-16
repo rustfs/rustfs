@@ -67,6 +67,8 @@ Catalog cleanup publishes an immutable retirement authority under `s3vectors/cat
 
 ## Failure and shutdown handling
 
+A text build reuses its durable job while the input and Catalog head stay unchanged. Retries use exponential backoff up to the configured maximum. A worker that exhausts its attempts advances the retry generation under the job lease and uses new stage identities. Restarting a node preserves the retry deadline. All Vector nodes must support retry generations in job and result records.
+
 New admissions stop when the worker loses authorization, reaches its concurrency/memory/queue budget, or receives shutdown cancellation. In-flight operations retain their Catalog and storage guards until underlying I/O completes so recorded outcomes reflect actual storage state. Shutdown drains worker handles and propagates nested errors or timeouts; inspect `vector_maintenance_admission` events and `.rustfs.sys` job/retirement records before retrying failed work, and never manually delete uncertain candidate or journal files.
 
 ## Upgrading Vector indexes
