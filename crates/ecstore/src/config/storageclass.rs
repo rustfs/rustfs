@@ -353,13 +353,14 @@ impl Config {
     /// metadata rewrites. For larger ones, estimate the inline payload of a
     /// history of similarly sized versions. Explicit limits always win.
     pub(crate) fn versioned_inline_history_fits(&self, shard_size: i64, prior_versions: usize) -> bool {
-        const MIN_SHARD_SIZE: i64 = 8 * 1024;
-        const INLINE_HISTORY_BUDGET: usize = 512 * 1024;
+        const MIN_SHARD_SIZE: i64 = 4 * 1024;
         if self.inline_block_explicit || self.inline_block() != DEFAULT_INLINE_BLOCK || shard_size < MIN_SHARD_SIZE {
             return true;
         }
-        usize::try_from(shard_size)
-            .is_ok_and(|size| size.saturating_mul(prior_versions.saturating_add(1)) <= INLINE_HISTORY_BUDGET)
+        // For sub-8 KiB shards, a separate part costs more than the metadata
+        // rewrite until a longer history has accumulated.
+        let budget = if shard_size < 8 * 1024 { 768 * 1024 } else { 512 * 1024 };
+        usize::try_from(shard_size).is_ok_and(|size| size.saturating_mul(prior_versions.saturating_add(1)) <= budget)
     }
 
     pub fn capacity_optimized(&self) -> bool {
@@ -722,6 +723,13 @@ mod tests {
         assert!(!default.versioned_inline_history_fits(16 * 1024, 32));
         assert!(default.versioned_inline_history_fits(8 * 1024, 63));
         assert!(!default.versioned_inline_history_fits(8 * 1024, 64));
+        assert!(default.versioned_inline_history_fits(4 * 1024 - 1, usize::MAX));
+        assert!(default.versioned_inline_history_fits(4 * 1024, 191));
+        assert!(!default.versioned_inline_history_fits(4 * 1024, 192));
+        assert!(default.versioned_inline_history_fits(6 * 1024, 127));
+        assert!(!default.versioned_inline_history_fits(6 * 1024, 128));
+        assert!(default.versioned_inline_history_fits(8 * 1024 - 1, 95));
+        assert!(!default.versioned_inline_history_fits(8 * 1024 - 1, 96));
         assert!(default.versioned_inline_history_fits(0, usize::MAX));
         assert!(default.versioned_inline_history_fits(2048, usize::MAX));
         assert!(!default.versioned_inline_history_fits(16 * 1024, usize::MAX));
@@ -739,6 +747,8 @@ mod tests {
             ..Default::default()
         };
         assert!(explicit.versioned_inline_history_fits(16 * 1024, 128));
+        assert!(explicit.versioned_inline_history_fits(4 * 1024, 512));
+        assert!(custom.versioned_inline_history_fits(6 * 1024, 512));
     }
 
     #[test]
