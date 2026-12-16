@@ -39,6 +39,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use url::Url;
 
+#[cfg(test)]
+pub(crate) use crate::bucket::bucket_target_sys::TargetCapabilities;
 pub(crate) use crate::bucket::bucket_target_sys::{
     AdvancedPutOptions, EncryptedReplicaShape, HeadObjectSdkError, ListObjectVersionsSdkError, PutObjectOptions,
     PutObjectPartOptions, RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity,

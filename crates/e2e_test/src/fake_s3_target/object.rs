@@ -38,6 +38,7 @@ impl FakeBackend {
             stamp_own_time,
             limits,
             versioned,
+            locked_by_default,
         ) = {
             let state = lock(&self.store);
             (
@@ -49,11 +50,13 @@ impl FakeBackend {
                 state.stamp_own_upload_times,
                 state.limits,
                 bucket_versioned(&state, input.bucket.as_str()),
+                bucket_default_retention(&state, input.bucket.as_str()),
             )
         };
         let transport = TransportSnapshot::from_headers(&headers);
+        // A default retention locks the version as surely as lock headers do.
         if require_checksum
-            && transport.object_lock_params
+            && (transport.object_lock_params || locked_by_default)
             && transport.content_md5.is_none()
             && transport.checksum_headers.is_empty()
         {
