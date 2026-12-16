@@ -415,10 +415,13 @@ async fn held_absence_probe_rotates_due_keys_and_rejects_a_superseded_lease() {
     let uncommitted = admit(&mut writes, &bucket, "uncommitted", Some(source), false);
     for key in [&first, &second, &uncommitted] {
         let entry = writes.entries.get_mut(key).expect("retained entry");
-        entry.state = ResponsibilityState::HeldUnverifiedLegacy {
-            bucket_incarnation_id: source,
-            since_ms: 0,
-        };
+        writes.index.transition(
+            entry,
+            ResponsibilityState::HeldUnverifiedLegacy {
+                bucket_incarnation_id: source,
+                since_ms: 0,
+            },
+        );
     }
     let now = Instant::now();
     let backlog = writes.held_absence_backlog(now);
@@ -524,10 +527,14 @@ async fn legacy_generation_unknown_retires_when_the_observed_generation_is_delet
     let observed = Uuid::new_v4();
     let mut writes = PartialWrites::default();
     let key = admit(&mut writes, &bucket, "legacy-object", None, true);
-    writes.entries.get_mut(&key).expect("retained legacy fixture").state = ResponsibilityState::LegacyGenerationUnknown {
-        observed_bucket_incarnation_id: observed,
-        detected_at_ms: 17,
-    };
+    let entry = writes.entries.get_mut(&key).expect("retained legacy fixture");
+    writes.index.transition(
+        entry,
+        ResponsibilityState::LegacyGenerationUnknown {
+            observed_bucket_incarnation_id: observed,
+            detected_at_ms: 17,
+        },
+    );
     let storage = Arc::new(RetirementStorage::new(Vec::new(), Duration::ZERO));
     storage.result.store(1, Ordering::Relaxed);
     let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);

@@ -16,7 +16,7 @@ use super::*;
 use crate::heal::mrf_queue::{
     MrfLifecycleControlError, MrfQueue, MrfRuntime,
     management::ManagementHistory,
-    snapshot::{ManifestFault, TEST_MANIFEST_FAULT},
+    snapshot::{PublicationFault, TEST_PUBLICATION_FAULT},
 };
 use crate::heal::storage::{HealListItem, HealObjectInfo};
 use crate::heal::storage_api::storage::{BucketInfo, DiskSetSelector};
@@ -634,8 +634,8 @@ fn failed_risk_acceptance_does_not_replay_a_receipt_after_slot_reuse() {
                 action: MrfManagementAction::AcceptUnverifiedRisk(audit),
             }
         };
-        let failed = TEST_MANIFEST_FAULT
-            .scope(ManifestFault::LockContention, original.guarded_action(&manager, request()))
+        let failed = TEST_PUBLICATION_FAULT
+            .scope(PublicationFault::LockContention, original.guarded_action(&manager, request()))
             .await;
         assert!(matches!(failed, Err(MrfLifecycleControlError::Persistence)));
         assert_eq!(original.next_checkpoint_sequence, sequence);
@@ -693,7 +693,74 @@ fn failed_risk_acceptance_does_not_replay_a_receipt_after_slot_reuse() {
     });
 }
 
-async fn repair_last_responsibility(runtime: &mut MrfRuntime) -> Uuid {
+#[test]
+#[serial]
+fn deferred_history_cas_cannot_install_an_abandoned_receipt() {
+    with_writer_fixture(|| async {
+        use crate::heal::mrf_queue::{
+            HISTORY_PATHS, HistoryRecords, MrfManagementAction, MrfManagementActionRequest, journal_disks, read_replay_source,
+        };
+        use crate::heal::storage_api::owner::{EcstoreConditionalFileUpdate, EcstoreDiskAPI};
+
+        let mut runtime = runtime();
+        let (id, anchor) = admit_anchored(&mut runtime, "late-history");
+        assert!(runtime.flush().await);
+        let owner = runtime.checkpoint_owner;
+        let sequence = runtime.next_checkpoint_sequence;
+        // An earlier attempt left exactly the history a rollback would write.
+        // A delayed conditional replacement could match those bytes again.
+        let empty = HistoryRecords::default().encode(owner, sequence).expect("empty history");
+        for disk in journal_disks().await {
+            let path = EcstoreDiskAPI::path(disk.as_ref())
+                .join(crate::heal::RUSTFS_META_BUCKET)
+                .join(HISTORY_PATHS[1]);
+            std::fs::write(path, &empty).expect("prime inactive slot");
+        }
+        let manager = HealManager::new_without_root_recovery_for_test(
+            Arc::new(ProbeStorage {
+                lookup: Mutex::new(Lookup::Identity(Some(anchor.bucket_incarnation_id))),
+                calls: AtomicUsize::new(0),
+            }),
+            None,
+        );
+        let request_id = Uuid::new_v4();
+        let request = MrfManagementActionRequest {
+            responsibility_id: id,
+            request_id,
+            expected_revision: runtime
+                .partial_writes
+                .management_revision(id, owner)
+                .expect("active revision"),
+            actor: "operator".to_owned(),
+            action: MrfManagementAction::Recheck {
+                expected_bucket_incarnation_id: anchor.bucket_incarnation_id,
+            },
+        };
+        let (sender, mut workers) = tokio::sync::mpsc::unbounded_channel();
+        let result = TEST_PUBLICATION_FAULT
+            .scope(PublicationFault::DeferHistory(sender), runtime.guarded_action(&manager, request))
+            .await;
+        assert!(matches!(result, Err(MrfLifecycleControlError::Persistence)));
+        assert!(!workers.is_empty());
+        assert!(runtime.flush().await, "publish the rollback before late CAS completes");
+        assert_eq!(runtime.runtime_checkpoint, Some((owner, sequence + 1)));
+        while let Ok(worker) = workers.try_recv() {
+            assert!(matches!(worker.complete().await, EcstoreConditionalFileUpdate::Mismatch));
+        }
+        let limit = runtime.config.journal_max_bytes;
+        let replay = read_replay_source(limit, limit.saturating_mul(4))
+            .await
+            .expect("read rollback")
+            .expect("checkpoint");
+        let mut history = ManagementHistory::default();
+        history.restore(replay.history);
+        assert!(history.is_readable());
+        assert!(history.receipt(id, request_id, unix_now_ms()).action.is_none());
+    });
+}
+
+async fn repair_one_responsibility(runtime: &mut MrfRuntime) -> Uuid {
+    let remaining = runtime.partial_writes.depth();
     let (id, anchor) = admit_anchored(runtime, "last-repair");
     assert!(runtime.flush().await);
     rustfs_common::mrf_channel::note_mrf_verified_repair(MrfVerifiedRepairEvent {
@@ -708,7 +775,7 @@ async fn repair_last_responsibility(runtime: &mut MrfRuntime) -> Uuid {
         disposition: MrfVerifiedRepairDisposition::Repaired,
     });
     runtime.discharge_durable_replay_anchors();
-    assert_eq!(runtime.partial_writes.depth(), 0);
+    assert_eq!(runtime.partial_writes.depth(), remaining);
     assert!(runtime.dirty);
     id
 }
@@ -718,12 +785,12 @@ async fn repair_last_responsibility(runtime: &mut MrfRuntime) -> Uuid {
 fn terminal_only_lost_acknowledgement_uses_exact_readback() {
     with_writer_fixture(|| async {
         let mut runtime = runtime();
-        let id = repair_last_responsibility(&mut runtime).await;
+        let id = repair_one_responsibility(&mut runtime).await;
         let sequence = runtime.next_checkpoint_sequence;
-        assert!(TEST_MANIFEST_FAULT.scope(ManifestFault::LoseAck, runtime.flush()).await);
+        assert!(TEST_PUBLICATION_FAULT.scope(PublicationFault::LoseAck, runtime.flush()).await);
         assert_eq!(runtime.runtime_checkpoint, Some((runtime.checkpoint_owner, sequence)));
         assert!(!runtime.dirty);
-        assert!(runtime.partial_writes.pending_terminal.is_none());
+        assert!(runtime.partial_writes.pending_checkpoint.is_none());
         assert_eq!(
             runtime
                 .management_history()
@@ -737,11 +804,15 @@ fn terminal_only_lost_acknowledgement_uses_exact_readback() {
     });
 }
 
-async fn complete_late_terminal_commit(runtime: &mut MrfRuntime) -> (Uuid, u64) {
-    let id = repair_last_responsibility(runtime).await;
+async fn complete_late_repair_commit(runtime: &mut MrfRuntime) -> (Uuid, u64) {
+    let id = repair_one_responsibility(runtime).await;
     let sequence = runtime.next_checkpoint_sequence;
     let (sender, mut delayed) = tokio::sync::mpsc::unbounded_channel();
-    assert!(!TEST_MANIFEST_FAULT.scope(ManifestFault::Defer(sender), runtime.flush()).await);
+    assert!(
+        !TEST_PUBLICATION_FAULT
+            .scope(PublicationFault::Defer(sender), runtime.flush())
+            .await
+    );
     assert_eq!(runtime.next_checkpoint_sequence, sequence);
     assert!(runtime.dirty);
     assert!(
@@ -761,12 +832,44 @@ async fn complete_late_terminal_commit(runtime: &mut MrfRuntime) -> (Uuid, u64) 
 
 #[test]
 #[serial]
+fn nonempty_late_commit_preserves_remaining_and_new_admissions() {
+    with_writer_fixture(|| async {
+        let mut runtime = runtime();
+        let (remaining, _) = admit_anchored(&mut runtime, "remaining");
+        let (repaired, sequence) = complete_late_repair_commit(&mut runtime).await;
+        let (incoming, _) = admit_anchored(&mut runtime, "new-admission");
+        assert!(runtime.flush().await);
+        assert_eq!(runtime.runtime_checkpoint, Some((runtime.checkpoint_owner, sequence + 1)));
+        assert!(runtime.partial_writes.pending_checkpoint.is_none());
+        let limit = runtime.config.journal_max_bytes;
+        let replay = crate::heal::mrf_queue::read_replay_source(limit, limit.saturating_mul(4))
+            .await
+            .expect("read successor")
+            .expect("committed successor");
+        assert_eq!(replay.intents.len(), 2);
+        let ids: HashSet<_> = replay.lifecycle.iter().map(|item| item.responsibility_id).collect();
+        assert_eq!(ids, HashSet::from([remaining, incoming]));
+        let mut history = ManagementHistory::default();
+        history.restore(replay.history);
+        assert_eq!(
+            history
+                .diagnostics(repaired, unix_now_ms())
+                .terminal
+                .expect("durable repair evidence")
+                .state,
+            "repair_evidence"
+        );
+    });
+}
+
+#[test]
+#[serial]
 fn terminal_only_conflict_rejects_different_history_at_the_same_sequence() {
     with_writer_fixture(|| async {
         use crate::heal::mrf_queue::{HISTORY_PATHS, HistoryRecords, journal_disks};
         use crate::heal::storage_api::EcstoreDiskAPI;
         let mut runtime = runtime();
-        let (id, sequence) = complete_late_terminal_commit(&mut runtime).await;
+        let (id, sequence) = complete_late_repair_commit(&mut runtime).await;
         let other = HistoryRecords::default()
             .encode(runtime.checkpoint_owner, sequence)
             .expect("valid empty companion");
@@ -795,7 +898,7 @@ fn terminal_only_conflict_rejects_different_history_at_the_same_sequence() {
 fn terminal_only_late_commit_allows_the_next_durable_admission() {
     with_writer_fixture(|| async {
         let mut runtime = runtime();
-        let (id, sequence) = complete_late_terminal_commit(&mut runtime).await;
+        let (id, sequence) = complete_late_repair_commit(&mut runtime).await;
         // The first readback missed the commit. The retry now sees Conflict
         // and must also persist the new work before acknowledging admission.
         runtime
@@ -1183,10 +1286,22 @@ fn unknown_source_deleted_bucket_writer_failed_companion_keeps_owner_until_bound
 #[test]
 #[serial]
 fn unknown_source_deleted_bucket_writer_lost_result_is_resolved_by_exact_commit_readback() {
-    with_writer_fixture(|| async {
+    check_lifecycle_readback(false);
+}
+
+#[test]
+#[serial]
+fn lifecycle_retry_requires_the_frozen_history_before_publishing_evidence() {
+    check_lifecycle_readback(true);
+}
+
+fn check_lifecycle_readback(with_history: bool) {
+    with_writer_fixture(move || async move {
         use crate::heal::mrf_queue::{
-            MRF_LIFECYCLE_PATHS, encode_mrf_lifecycle_checkpoint, intent_digest, journal_disks, snapshot,
+            HISTORY_PATHS, HistoryRecords, MRF_LIFECYCLE_PATHS, encode_mrf_lifecycle_checkpoint, intent_digest, journal_disks,
+            snapshot,
         };
+        use crate::heal::storage_api::EcstoreDiskAPI;
 
         let storage = Arc::new(ProbeStorage {
             lookup: Mutex::new(Lookup::Identity(None)),
@@ -1215,13 +1330,27 @@ fn unknown_source_deleted_bucket_writer_lost_result_is_resolved_by_exact_commit_
             .partial_writes
             .dispatch_collecting_lifecycle_change(&manager, &runtime.config)
             .await;
-        let pending = runtime
+        let mut pending = runtime
             .partial_writes
             .take_unresolved_generation_candidate()
             .expect("unresolved proposal");
         let record = pending.record.clone();
-        runtime.partial_writes.pending_lifecycle_transition = Some(pending);
+        let proof = Uuid::new_v4();
+        let now = unix_now_ms();
+        if with_history {
+            runtime
+                .partial_writes
+                .management_history
+                .stage_terminal(proof, "verified_absence", now);
+            pending.history = runtime.partial_writes.management_history.candidate(now);
+        }
         let sequence = runtime.next_checkpoint_sequence;
+        let owner = runtime.checkpoint_owner;
+        let expected_history = pending
+            .history
+            .as_ref()
+            .map(|history| history.encode(owner, sequence).expect("frozen history"));
+        runtime.partial_writes.pending_lifecycle_transition = Some(pending);
         let payload = runtime.snapshot().authoritative;
         let lifecycle = encode_mrf_lifecycle_checkpoint(
             2,
@@ -1255,7 +1384,55 @@ fn unknown_source_deleted_bucket_writer_lost_result_is_resolved_by_exact_commit_
                 .await
                 .is_none()
         );
+        if let Some(expected) = expected_history {
+            let paths: Vec<_> = journal_disks()
+                .await
+                .iter()
+                .map(|disk| {
+                    EcstoreDiskAPI::path(disk.as_ref())
+                        .join(crate::heal::RUSTFS_META_BUCKET)
+                        .join(HISTORY_PATHS[1])
+                })
+                .collect();
+            let other = HistoryRecords::default().encode(owner, sequence).expect("different history");
+            for history in [None, Some(other)] {
+                if let Some(bytes) = history {
+                    for path in &paths {
+                        std::fs::write(path, &bytes).expect("different history at the same sequence");
+                    }
+                }
+                assert!(!runtime.flush().await, "missing or different history must keep the retry pending");
+                assert_eq!(runtime.lifecycle_format_version, 1);
+                assert_eq!(runtime.next_checkpoint_sequence, sequence);
+                assert!(
+                    runtime
+                        .management_history()
+                        .expect("previous history")
+                        .diagnostics(proof, now)
+                        .terminal
+                        .is_none()
+                );
+                runtime
+                    .partial_writes
+                    .pending_lifecycle_transition
+                    .as_mut()
+                    .expect("retry remains pending")
+                    .next_attempt = Instant::now();
+            }
+            for path in paths {
+                std::fs::write(path, &expected).expect("restore exact history");
+            }
+        }
         assert!(runtime.flush().await, "an exact committed result needs no new writer authority");
+        assert_eq!(
+            runtime
+                .management_history()
+                .expect("resolved history")
+                .diagnostics(proof, now)
+                .terminal
+                .is_some(),
+            with_history
+        );
         assert_eq!(runtime.lifecycle_format_version, 2);
         assert_eq!(runtime.next_checkpoint_sequence, sequence + 1);
         let restored = runtime.partial_writes.checkpoint_records(intent_digest);

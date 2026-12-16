@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // Licensed under the Apache License, Version 2.0.
 
-use super::super::snapshot::SnapshotError;
+use super::super::{MrfLifecycleControlError, snapshot::SnapshotError};
 use super::{
     MrfManagementActionResult, MrfManagementAttempt, MrfManagementDiagnostics, MrfManagementReceipt, MrfManagementTerminal,
 };
@@ -142,6 +142,26 @@ impl ManagementHistory {
         }
     }
 
+    // A request ID names one action on this owner. Receipt queries still
+    // require the exact target and must never disclose another target's action.
+    pub fn action_committed(&self, candidate: &StoredAction, now: u64) -> Result<bool, MrfLifecycleControlError> {
+        let mut matched = false;
+        for previous in self
+            .committed
+            .actions
+            .iter()
+            .filter(|entry| entry.request_id == candidate.request_id && within_retention(entry.accepted_at_ms, now))
+        {
+            if previous.action.responsibility_id != candidate.action.responsibility_id
+                || previous.request_digest != candidate.request_digest
+            {
+                return Err(MrfLifecycleControlError::RequestIdConflict);
+            }
+            matched = true;
+        }
+        Ok(matched)
+    }
+
     pub fn find_action(&self, id: Uuid, request_id: Uuid, now: u64) -> Option<&StoredAction> {
         self.committed.actions.iter().find(|entry| {
             entry.action.responsibility_id == id && entry.request_id == request_id && within_retention(entry.accepted_at_ms, now)
@@ -241,9 +261,10 @@ impl ManagementHistory {
         // The newly staged value wins by identity, independent of timestamps.
         candidate.actions.retain(|entry| {
             within_retention(entry.accepted_at_ms, now)
-                && self.staged_action.as_ref().is_none_or(|staged| {
-                    staged.action.responsibility_id != entry.action.responsibility_id || staged.request_id != entry.request_id
-                })
+                && self
+                    .staged_action
+                    .as_ref()
+                    .is_none_or(|staged| staged.request_id != entry.request_id)
         });
         let replaced: HashSet<_> = self.staged_terminals.iter().map(|proof| proof.responsibility_id).collect();
         candidate.terminals.retain(|entry| {

@@ -23,7 +23,7 @@ use rustfs_common::mrf_channel::{
 };
 use rustfs_heal_contracts::heal_channel::HealAdmissionResult;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -332,6 +332,93 @@ pub(super) struct PartialWriteLifecycleSummary {
     pub oldest_operator_accepted_at_ms: Option<u64>,
 }
 
+// The admission consumer also serves management reads. Keep one ordered
+// ID entry per responsibility so even an empty page never scans the backlog.
+#[derive(Default)]
+struct ResponsibilityIndex {
+    active: BTreeMap<Uuid, PartialWriteKey>,
+    parked: BTreeMap<Uuid, PartialWriteKey>,
+    held_since: BTreeSet<(u64, Uuid)>,
+    accepted_at: BTreeSet<(u64, Uuid)>,
+    blocked_generation: usize,
+    blocked_legacy: usize,
+    generation_unknown: usize,
+    incarnation_changed: usize,
+}
+
+impl ResponsibilityIndex {
+    fn get(&self, id: &Uuid) -> Option<&PartialWriteKey> {
+        self.active.get(id).or_else(|| self.parked.get(id))
+    }
+
+    fn insert(&mut self, entry: &Responsibility, key: PartialWriteKey) {
+        if entry.is_parked() {
+            self.parked.insert(entry.responsibility_id, key);
+            self.track_parked(entry, true);
+        } else {
+            self.active.insert(entry.responsibility_id, key);
+        }
+    }
+
+    fn remove(&mut self, entry: &Responsibility) {
+        if entry.is_parked() {
+            self.parked.remove(&entry.responsibility_id);
+            self.track_parked(entry, false);
+        } else {
+            self.active.remove(&entry.responsibility_id);
+        }
+    }
+
+    fn transition(&mut self, entry: &mut Responsibility, state: ResponsibilityState) {
+        self.remove(entry);
+        entry.revision = entry.revision.wrapping_add(1);
+        entry.state = state;
+        self.insert(entry, PartialWriteKey::new(&entry.intent, entry.source_bucket_incarnation_id));
+    }
+
+    fn track_parked(&mut self, entry: &Responsibility, adding: bool) {
+        let timestamp = |set: &mut BTreeSet<_>, time| {
+            let key = (time, entry.responsibility_id);
+            if adding {
+                set.insert(key);
+            } else {
+                set.remove(&key);
+            }
+        };
+        let count = match &entry.state {
+            ResponsibilityState::HeldUnverifiedLegacy { since_ms, .. } => return timestamp(&mut self.held_since, *since_ms),
+            ResponsibilityState::OperatorAcceptedUnverified { accepted_at_ms, .. } => {
+                return timestamp(&mut self.accepted_at, *accepted_at_ms);
+            }
+            ResponsibilityState::BlockedDeleteGenerationConflict { .. } => &mut self.blocked_generation,
+            ResponsibilityState::BlockedDeleteLegacyAmbiguous { .. } => &mut self.blocked_legacy,
+            ResponsibilityState::BucketIncarnationChanged { .. } => &mut self.incarnation_changed,
+            // An unbound active record is held until its generation is observed.
+            ResponsibilityState::Active {}
+            | ResponsibilityState::LegacyGenerationUnknown { .. }
+            | ResponsibilityState::SourceAndCurrentGenerationUnknown { .. } => &mut self.generation_unknown,
+        };
+        if adding {
+            *count += 1;
+        } else {
+            *count -= 1;
+        }
+    }
+
+    fn summary(&self) -> PartialWriteLifecycleSummary {
+        PartialWriteLifecycleSummary {
+            held_count: self.held_since.len(),
+            blocked_delete_generation_count: self.blocked_generation,
+            blocked_delete_legacy_ambiguous_count: self.blocked_legacy,
+            legacy_generation_unknown_count: self.generation_unknown,
+            bucket_incarnation_changed_count: self.incarnation_changed,
+            operator_accepted_count: self.accepted_at.len(),
+            oldest_unverified_legacy_enqueued_at_ms: self.held_since.first().map(|(time, _)| *time),
+            oldest_operator_accepted_at_ms: self.accepted_at.first().map(|(time, _)| *time),
+        }
+    }
+}
+
 pub(super) struct PendingLifecycleTransition {
     pub history: Option<super::management::HistoryRecords>,
     pub intent: MrfIntent,
@@ -401,7 +488,7 @@ impl ResponsibilityCost {
 #[derive(Default)]
 pub(super) struct PartialWrites {
     entries: HashMap<PartialWriteKey, Responsibility>,
-    by_id: BTreeMap<Uuid, PartialWriteKey>,
+    index: ResponsibilityIndex,
     pub(super) management_history: super::management::ManagementHistory,
     retry_order: VecDeque<PartialWriteKey>,
     retry_index: HashSet<PartialWriteKey>,
@@ -410,7 +497,7 @@ pub(super) struct PartialWrites {
     retirement_checks: HashMap<BucketGeneration, (HealInstant, bool)>,
     unresolved_generation_candidate: Option<PartialWriteKey>,
     pub(super) pending_lifecycle_transition: Option<PendingLifecycleTransition>,
-    pub(super) pending_terminal: Option<super::PendingTerminalCheckpoint>,
+    pub(super) pending_checkpoint: Option<super::PendingCheckpoint>,
     cost: ResponsibilityCost,
     pub(super) runtime: HealRuntime,
 }
@@ -431,6 +518,8 @@ impl PartialWrites {
             + std::mem::size_of::<Responsibility>()
             + 5 * std::mem::size_of::<PartialWriteKey>()
             + std::mem::size_of::<Uuid>()
+            // At most one timestamp index entry, including after parking.
+            + std::mem::size_of::<(u64, Uuid)>()
             + LIFECYCLE_CHECKPOINT_RECORD_OVERHEAD_BYTES
             // Reserve the observation transition before admitting an intent.
             + state.estimated_bytes().max(std::mem::size_of::<Uuid>() + std::mem::size_of::<u64>())
@@ -520,35 +609,33 @@ impl PartialWrites {
             self.identity_probe_order.push_back(key.clone());
         }
         if let Some(previous) = previous {
-            self.by_id.remove(&previous.responsibility_id);
+            self.index.remove(previous);
         }
         let responsibility_id = self.runtime.gen_uuid_v4();
-        self.by_id.insert(responsibility_id, key.clone());
-        self.entries.insert(
-            key,
-            Responsibility {
-                intent,
-                anchor: None,
-                persisted: false,
-                responsibility_id,
-                revision: 0,
-                source_bucket_incarnation_id,
-                last_operator_acceptance: None,
-                state: ResponsibilityState::Active {},
-                retry_queued,
-                next_attempt: self.runtime.now_instant()
-                    + if source_bucket_incarnation_id.is_none() {
-                        MAX_UNVERIFIED_RETRY_BACKOFF
-                    } else {
-                        Duration::ZERO
-                    },
-                attempt_in_flight: false,
-                consecutive_unverified_attempts: 0,
-                last_identity_probe_result: None,
-                last_identity_probe_at_ms: None,
-                first_unresolved_at_ms: None,
-            },
-        );
+        let entry = Responsibility {
+            intent,
+            anchor: None,
+            persisted: false,
+            responsibility_id,
+            revision: 0,
+            source_bucket_incarnation_id,
+            last_operator_acceptance: None,
+            state: ResponsibilityState::Active {},
+            retry_queued,
+            next_attempt: self.runtime.now_instant()
+                + if source_bucket_incarnation_id.is_none() {
+                    MAX_UNVERIFIED_RETRY_BACKOFF
+                } else {
+                    Duration::ZERO
+                },
+            attempt_in_flight: false,
+            consecutive_unverified_attempts: 0,
+            last_identity_probe_result: None,
+            last_identity_probe_at_ms: None,
+            first_unresolved_at_ms: None,
+        };
+        self.index.insert(&entry, key.clone());
+        self.entries.insert(key, entry);
         self.cost = next_cost;
         Ok(())
     }
@@ -746,45 +833,13 @@ impl PartialWrites {
             return false;
         }
         let old_cost = Self::entry_cost(entry);
-        entry.revision = entry.revision.wrapping_add(1);
-        entry.state = state;
+        self.index.transition(entry, state);
         self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
         true
     }
 
     pub(super) fn lifecycle_summary(&self) -> PartialWriteLifecycleSummary {
-        let mut summary = PartialWriteLifecycleSummary::default();
-        for entry in self.entries.values() {
-            match &entry.state {
-                ResponsibilityState::Active {} => {
-                    if entry.generation_unobserved() {
-                        summary.legacy_generation_unknown_count += 1;
-                    }
-                }
-                ResponsibilityState::BlockedDeleteGenerationConflict { .. } => summary.blocked_delete_generation_count += 1,
-                ResponsibilityState::BlockedDeleteLegacyAmbiguous { .. } => summary.blocked_delete_legacy_ambiguous_count += 1,
-                ResponsibilityState::HeldUnverifiedLegacy { since_ms, .. } => {
-                    summary.held_count += 1;
-                    summary.oldest_unverified_legacy_enqueued_at_ms = Some(
-                        summary
-                            .oldest_unverified_legacy_enqueued_at_ms
-                            .map_or(*since_ms, |oldest| oldest.min(*since_ms)),
-                    );
-                }
-                ResponsibilityState::LegacyGenerationUnknown { .. }
-                | ResponsibilityState::SourceAndCurrentGenerationUnknown { .. } => summary.legacy_generation_unknown_count += 1,
-                ResponsibilityState::BucketIncarnationChanged { .. } => summary.bucket_incarnation_changed_count += 1,
-                ResponsibilityState::OperatorAcceptedUnverified { accepted_at_ms, .. } => {
-                    summary.operator_accepted_count += 1;
-                    summary.oldest_operator_accepted_at_ms = Some(
-                        summary
-                            .oldest_operator_accepted_at_ms
-                            .map_or(*accepted_at_ms, |oldest| oldest.min(*accepted_at_ms)),
-                    );
-                }
-            }
-        }
-        summary
+        self.index.summary()
     }
 
     pub(super) fn checkpoint_records(
@@ -818,13 +873,13 @@ impl PartialWrites {
             return false;
         }
         let old_cost = Self::entry_cost(entry);
-        self.by_id.remove(&entry.responsibility_id);
-        self.by_id.insert(record.responsibility_id, key);
+        self.index.remove(entry);
         entry.responsibility_id = record.responsibility_id;
         entry.source_bucket_incarnation_id = record.source_bucket_incarnation_id;
         entry.last_operator_acceptance = record.last_operator_acceptance.clone();
         entry.revision = entry.revision.wrapping_add(1);
         entry.state = record.state.clone();
+        self.index.insert(entry, key);
         if let ResponsibilityState::SourceAndCurrentGenerationUnknown {
             next_probe_at_ms,
             probe_attempts,
@@ -847,23 +902,23 @@ impl PartialWrites {
         &self,
         responsibility_id: Uuid,
     ) -> Option<(MrfIntent, ResponsibilityState, Option<Uuid>)> {
-        self.entries
-            .values()
-            .find(|entry| entry.responsibility_id == responsibility_id)
+        self.index
+            .get(&responsibility_id)
+            .and_then(|key| self.entries.get(key))
             .map(|entry| (entry.intent.clone(), entry.state.clone(), entry.source_bucket_incarnation_id))
     }
 
     pub(super) fn is_active_responsibility(&self, responsibility_id: Uuid) -> bool {
-        self.entries
-            .values()
-            .find(|entry| entry.responsibility_id == responsibility_id)
+        self.index
+            .get(&responsibility_id)
+            .and_then(|key| self.entries.get(key))
             .is_some_and(|entry| !entry.is_parked())
     }
 
     pub(super) fn last_operator_acceptance(&self, responsibility_id: Uuid) -> Option<MrfOperatorAcceptance> {
-        self.entries
-            .values()
-            .find(|entry| entry.responsibility_id == responsibility_id)
+        self.index
+            .get(&responsibility_id)
+            .and_then(|key| self.entries.get(key))
             .and_then(|entry| entry.last_operator_acceptance.clone())
     }
 
@@ -884,9 +939,9 @@ impl PartialWrites {
         } = request;
         validate_operator_audit_fields(&actor, &reason, &reference, request_id)?;
         let entry = self
-            .entries
-            .values_mut()
-            .find(|entry| entry.responsibility_id == responsibility_id)
+            .index
+            .get(&responsibility_id)
+            .and_then(|key| self.entries.get_mut(key))
             .ok_or("responsibility not found or generation changed")?;
         let (current_incarnation, has_incarnation_mismatch) = match &entry.state {
             ResponsibilityState::HeldUnverifiedLegacy {
@@ -979,8 +1034,7 @@ impl PartialWrites {
         if next_cost.resident > byte_budget {
             return Err("durable responsibility byte budget is exhausted");
         }
-        entry.revision = entry.revision.wrapping_add(1);
-        entry.state = next_state;
+        self.index.transition(entry, next_state);
         entry.last_operator_acceptance = Some(acceptance);
         self.cost = next_cost;
         Ok((previous, previous_acceptance))
@@ -992,9 +1046,9 @@ impl PartialWrites {
         expected_bucket_incarnation_id: Uuid,
     ) -> Result<(MrfIntent, ResponsibilityState), &'static str> {
         let entry = self
-            .entries
-            .values_mut()
-            .find(|entry| entry.responsibility_id == responsibility_id)
+            .index
+            .get(&responsibility_id)
+            .and_then(|key| self.entries.get_mut(key))
             .ok_or("responsibility not found or generation changed")?;
         let current_incarnation = entry
             .state
@@ -1019,8 +1073,7 @@ impl PartialWrites {
         }
         let previous = entry.state.clone();
         let old_cost = Self::entry_cost(entry);
-        entry.revision = entry.revision.wrapping_add(1);
-        entry.state = ResponsibilityState::Active {};
+        self.index.transition(entry, ResponsibilityState::Active {});
         self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
         entry.persisted = false;
         entry.next_attempt = self.runtime.now_instant();
@@ -1111,16 +1164,11 @@ impl PartialWrites {
         state: ResponsibilityState,
         last_operator_acceptance: Option<MrfOperatorAcceptance>,
     ) -> bool {
-        let Some(entry) = self
-            .entries
-            .values_mut()
-            .find(|entry| entry.responsibility_id == responsibility_id)
-        else {
+        let Some(entry) = self.index.get(&responsibility_id).and_then(|key| self.entries.get_mut(key)) else {
             return false;
         };
         let old_cost = Self::entry_cost(entry);
-        entry.revision = entry.revision.wrapping_add(1);
-        entry.state = state;
+        self.index.transition(entry, state);
         entry.last_operator_acceptance = last_operator_acceptance;
         self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
         entry.persisted = true;
@@ -1146,11 +1194,11 @@ impl PartialWrites {
     ) -> (Vec<MrfLegacyResponsibility>, Option<Uuid>) {
         use std::ops::Bound::{Excluded, Unbounded};
         let start = after.map_or(Unbounded, Excluded);
-        let mut entries = self
-            .by_id
+        let ids = if parked { &self.index.parked } else { &self.index.active };
+        let mut entries = ids
             .range((start, Unbounded))
-            .filter_map(|(_, key)| self.entries.get(key))
-            .filter(|entry| entry.is_parked() == parked);
+            .take(limit.saturating_add(1))
+            .filter_map(|(_, key)| self.entries.get(key));
         let rows: Vec<_> = entries
             .by_ref()
             .take(limit)
@@ -1161,19 +1209,19 @@ impl PartialWrites {
     }
 
     pub(super) fn responsibility(&self, id: Uuid) -> Option<MrfLegacyResponsibility> {
-        let entry = self.entries.get(self.by_id.get(&id)?)?;
+        let entry = self.entries.get(self.index.get(&id)?)?;
         Some(self.responsibility_row(entry))
     }
 
     pub(super) fn rotate_management_revision(&mut self, id: Uuid) {
-        if let Some(entry) = self.by_id.get(&id).and_then(|key| self.entries.get_mut(key)) {
+        if let Some(entry) = self.index.get(&id).and_then(|key| self.entries.get_mut(key)) {
             entry.revision = entry.revision.wrapping_add(1);
         }
     }
 
     pub(super) fn management_revision(&self, id: Uuid, owner: Uuid) -> Option<String> {
         use sha2::{Digest as _, Sha256};
-        let entry = self.entries.get(self.by_id.get(&id)?)?;
+        let entry = self.entries.get(self.index.get(&id)?)?;
         let row = self.responsibility_row(entry);
         let stable = (
             row.responsibility_id,
@@ -1274,9 +1322,9 @@ impl PartialWrites {
         source_bucket_incarnation_id: Option<Uuid>,
     ) -> Result<(ResponsibilityState, Option<MrfOperatorAcceptance>), &'static str> {
         let entry = self
-            .entries
-            .values_mut()
-            .find(|entry| entry.responsibility_id == responsibility_id)
+            .index
+            .get(&responsibility_id)
+            .and_then(|key| self.entries.get_mut(key))
             .ok_or("responsibility not found or generation changed")?;
         if entry.state.bucket_incarnation_id() != expected_bucket_incarnation_id {
             return Err("responsibility changed; refresh the listing");
@@ -1292,17 +1340,19 @@ impl PartialWrites {
         let previous_acceptance = entry.last_operator_acceptance.clone();
         if source_bucket_incarnation_id.is_some_and(|source| source != observed_bucket_incarnation_id) {
             let old_cost = Self::entry_cost(entry);
-            entry.revision = entry.revision.wrapping_add(1);
-            entry.state = ResponsibilityState::BucketIncarnationChanged {
-                source_bucket_incarnation_id: match source_bucket_incarnation_id {
-                    Some(source) => source,
-                    None => {
-                        return Err("source incarnation changed while refreshing responsibility");
-                    }
+            self.index.transition(
+                entry,
+                ResponsibilityState::BucketIncarnationChanged {
+                    source_bucket_incarnation_id: match source_bucket_incarnation_id {
+                        Some(source) => source,
+                        None => {
+                            return Err("source incarnation changed while refreshing responsibility");
+                        }
+                    },
+                    observed_bucket_incarnation_id,
+                    detected_at_ms: self.runtime.now_unix_millis(),
                 },
-                observed_bucket_incarnation_id,
-                detected_at_ms: self.runtime.now_unix_millis(),
-            };
+            );
             self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
             entry.retry_queued = false;
         } else if source_bucket_incarnation_id.is_none() {
@@ -1315,11 +1365,13 @@ impl PartialWrites {
                 } => since_ms,
                 _ => self.runtime.now_unix_millis(),
             };
-            entry.revision = entry.revision.wrapping_add(1);
-            entry.state = ResponsibilityState::LegacyGenerationUnknown {
-                observed_bucket_incarnation_id,
-                detected_at_ms,
-            };
+            self.index.transition(
+                entry,
+                ResponsibilityState::LegacyGenerationUnknown {
+                    observed_bucket_incarnation_id,
+                    detected_at_ms,
+                },
+            );
             self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
             entry.retry_queued = false;
         }
@@ -1423,12 +1475,14 @@ impl PartialWrites {
                 {
                     let old_cost = Self::entry_cost(entry);
                     let detected_at_ms = self.runtime.now_unix_millis();
-                    entry.revision = entry.revision.wrapping_add(1);
-                    entry.state = ResponsibilityState::BucketIncarnationChanged {
-                        source_bucket_incarnation_id,
-                        observed_bucket_incarnation_id: anchor.bucket_incarnation_id,
-                        detected_at_ms,
-                    };
+                    self.index.transition(
+                        entry,
+                        ResponsibilityState::BucketIncarnationChanged {
+                            source_bucket_incarnation_id,
+                            observed_bucket_incarnation_id: anchor.bucket_incarnation_id,
+                            detected_at_ms,
+                        },
+                    );
                     self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
                     entry.retry_queued = false;
                     lifecycle_changed = true;
@@ -1525,11 +1579,13 @@ impl PartialWrites {
             match result {
                 Ok(Ok(Some(observed_bucket_incarnation_id))) => {
                     let old_cost = Self::entry_cost(entry);
-                    entry.revision = entry.revision.wrapping_add(1);
-                    entry.state = ResponsibilityState::LegacyGenerationUnknown {
-                        observed_bucket_incarnation_id,
-                        detected_at_ms,
-                    };
+                    self.index.transition(
+                        entry,
+                        ResponsibilityState::LegacyGenerationUnknown {
+                            observed_bucket_incarnation_id,
+                            detected_at_ms,
+                        },
+                    );
                     entry.last_identity_probe_result = Some("known");
                     self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
                     return true;
@@ -1632,11 +1688,11 @@ impl PartialWrites {
     pub(super) fn retain_unproven(&mut self, remaining: &HashSet<MrfDurableRepairAnchor>) -> bool {
         let before = self.entries.len();
         let cost = &mut self.cost;
-        let by_id = &mut self.by_id;
+        let index = &mut self.index;
         self.entries.retain(|_, entry| {
             let keep = entry.anchor.as_ref().is_none_or(|anchor| remaining.contains(anchor));
             if !keep {
-                by_id.remove(&entry.responsibility_id);
+                index.remove(entry);
                 *cost = cost.replace(Self::entry_cost(entry), ResponsibilityCost::default());
                 release_mrf_intent(&entry.intent);
             }
@@ -1874,6 +1930,61 @@ mod tests {
     }
 
     #[test]
+    fn responsibility_index_tracks_rollback_replay_and_removal() {
+        let mut writes = PartialWrites::default();
+        let source = Uuid::new_v4();
+        let mut anchors = Vec::new();
+        for i in 0..1024 {
+            let item = intent(&format!("index-{i}"));
+            writes
+                .admit_with_source_incarnation(item.clone(), Some(source), 1024, 8 * 1024 * 1024)
+                .expect("active admission");
+            let anchor = MrfDurableRepairAnchor::from_intent(&item, source).expect("bound anchor");
+            let entry = writes
+                .entries
+                .get_mut(&PartialWriteKey::from_anchor(&anchor))
+                .expect("active entry");
+            entry.anchor = Some(anchor.clone());
+            anchors.push(anchor);
+        }
+        writes.mark_persisted();
+        assert!(writes.index.parked.is_empty());
+        let (rows, next) = writes.list_by_state(None, 1, true);
+        assert!(rows.is_empty() && next.is_none());
+        for anchor in &anchors {
+            assert!(writes.park_unverified_legacy(anchor));
+        }
+        assert!(writes.index.active.is_empty());
+        let (rows, next) = writes.list_by_state(None, 1, false);
+        assert!(rows.is_empty() && next.is_none());
+        let summary = writes.lifecycle_summary();
+        assert_eq!(summary.held_count, anchors.len());
+        let (first, cursor) = writes.list_by_state(None, 1, true);
+        let id = first[0].responsibility_id;
+        assert_eq!(cursor, Some(id));
+        let checkpoint = writes
+            .checkpoint_records(super::super::intent_digest)
+            .into_iter()
+            .find(|r| r.responsibility_id == id)
+            .expect("held checkpoint");
+        let (item, _) = writes.recheck(id, source).expect("recheck one record");
+        assert_eq!(writes.list_by_state(None, 1, false).0[0].responsibility_id, id);
+        assert_eq!(writes.lifecycle_summary().held_count, anchors.len() - 1);
+        assert!(writes.restore_state(&item, &checkpoint));
+        assert_eq!(writes.lifecycle_summary(), summary);
+        let (previous, audit) = writes
+            .record_operator_acceptance(usize::MAX, risk_acceptance(id, source, false, false, "Reviewed index", "INC-42"))
+            .expect("stage acceptance");
+        assert_eq!(writes.lifecycle_summary().operator_accepted_count, 1);
+        assert!(writes.restore_operator_state(id, previous, audit));
+        assert_eq!(writes.lifecycle_summary(), summary);
+        assert!(writes.retain_unproven(&HashSet::new()));
+        assert!(writes.index.parked.is_empty());
+        assert_eq!(writes.lifecycle_summary(), PartialWriteLifecycleSummary::default());
+        assert!(writes.responsibility(id).is_none());
+    }
+
+    #[test]
     fn management_query_scale_baseline_and_active_lookup() {
         for budget in [8 * 1024 * 1024, 128 * 1024 * 1024] {
             let mut writes = PartialWrites::default();
@@ -1975,7 +2086,7 @@ mod tests {
                 .expect("admit lifecycle responsibility");
             let key = PartialWriteKey::new(&item, source);
             let entry = writes.entries.get_mut(&key).expect("retained lifecycle responsibility");
-            entry.state = state;
+            writes.index.transition(entry, state);
             entry.persisted = index % 2 == 0;
             entry.next_attempt = Instant::now() + Duration::from_secs(60);
             entry.attempt_in_flight = index % 2 != 0;
@@ -2908,11 +3019,14 @@ mod tests {
             .expect("retain generation-bound durable intent");
         let key = PartialWriteKey::new(&item, Some(source));
         let entry = writes.entries.get_mut(&key).expect("resident intent");
-        entry.state = ResponsibilityState::BucketIncarnationChanged {
-            source_bucket_incarnation_id: source,
-            observed_bucket_incarnation_id: observed,
-            detected_at_ms: unix_now_ms(),
-        };
+        writes.index.transition(
+            entry,
+            ResponsibilityState::BucketIncarnationChanged {
+                source_bucket_incarnation_id: source,
+                observed_bucket_incarnation_id: observed,
+                detected_at_ms: unix_now_ms(),
+            },
+        );
         let responsibility_id = entry.responsibility_id;
 
         assert!(
@@ -3417,9 +3531,9 @@ mod tests {
                 .expect("retain durable intent");
             let key = PartialWriteKey::new(&item, Some(incarnation));
             let entry = writes.entries.get_mut(&key).expect("resident intent");
-            writes.by_id.remove(&entry.responsibility_id);
+            writes.index.remove(entry);
             entry.responsibility_id = Uuid::from_u128(u128::try_from(index + 1).expect("small test index"));
-            writes.by_id.insert(entry.responsibility_id, key);
+            writes.index.insert(entry, key);
             let anchor = MrfDurableRepairAnchor::from_intent(&item, incarnation).expect("exact durable anchor");
             entry.anchor = Some(anchor.clone());
             assert!(writes.park_unverified_legacy(&anchor));

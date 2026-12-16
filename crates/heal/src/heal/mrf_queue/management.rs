@@ -375,12 +375,14 @@ pub(super) fn publish_summary(runtime: &MrfRuntime, counts: &super::partial_writ
         + counts.legacy_generation_unknown_count
         + counts.bucket_incarnation_changed_count
         + counts.operator_accepted_count;
+    let history = &runtime.partial_writes.management_history;
+    let checkpoint = history.pending_replay.or(runtime.runtime_checkpoint);
     let summary = MrfLifecycleSummary {
         contract_version: 1,
         sampled_at_ms: now_ms(),
-        checkpoint_readable: runtime.replay_readable,
-        checkpoint_owner: runtime.runtime_checkpoint.map(|(owner, _)| owner),
-        checkpoint_sequence: runtime.runtime_checkpoint.map(|(_, sequence)| sequence),
+        checkpoint_readable: runtime.replay_readable && history.is_readable(),
+        checkpoint_owner: checkpoint.map(|(owner, _)| owner),
+        checkpoint_sequence: checkpoint.map(|(_, sequence)| sequence),
         active_responsibility_count: runtime.partial_writes.depth().saturating_sub(unverified),
         held_count,
         legacy_generation_unknown_count: counts.legacy_generation_unknown_count,
@@ -581,6 +583,23 @@ mod tests {
             assert_eq!(runtime.snapshot(), before);
         }
 
+        let blocked = Uuid::new_v4();
+        runtime.restore_management_history(
+            Err(super::super::snapshot::SnapshotError::Unsupported),
+            Some(super::super::ReplayCleanup::Committed {
+                owner: blocked,
+                sequence: 42,
+            }),
+        );
+        publish_summary(&runtime, &runtime.partial_writes.lifecycle_summary());
+        let blocked_summary = lifecycle_summary().expect("history failure remains observable");
+        assert!(!blocked_summary.checkpoint_readable);
+        assert_eq!(blocked_summary.checkpoint_owner, Some(blocked));
+        assert_eq!(blocked_summary.checkpoint_sequence, Some(42));
+        runtime.restore_management_history(Ok(None), None);
+        publish_summary(&runtime, &runtime.partial_writes.lifecycle_summary());
+        assert!(lifecycle_summary().expect("readable again").checkpoint_readable);
+
         runtime.replay_readable = false;
         publish_summary(&runtime, &runtime.partial_writes.lifecycle_summary());
         assert!(
@@ -653,6 +672,33 @@ mod tests {
             runtime.guarded_action(&manager, request(revision, "different-actor")).await,
             Err(MrfLifecycleControlError::RequestIdConflict)
         ));
+        let other = runtime
+            .list_unverified_legacy(None, 1)
+            .expect("other target")
+            .responsibilities[0]
+            .responsibility_id;
+        let mut reused = request(
+            runtime
+                .partial_writes
+                .management_revision(other, owner)
+                .expect("current revision"),
+            "operator",
+        );
+        reused.responsibility_id = other;
+        assert!(matches!(
+            runtime.guarded_action(&manager, reused).await,
+            Err(MrfLifecycleControlError::RequestIdConflict)
+        ));
+        assert_eq!(runtime.runtime_checkpoint, Some((owner, sequence)));
+        assert!(
+            runtime
+                .management_history()
+                .expect("readable history")
+                .receipt(other, request_id, now_ms())
+                .action
+                .is_none()
+        );
+
         let restored = super::super::read_management_history(owner, sequence, runtime.config.journal_max_bytes)
             .await
             .expect("load committed receipt");

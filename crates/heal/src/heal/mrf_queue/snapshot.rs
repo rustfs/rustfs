@@ -67,6 +67,8 @@ pub enum SnapshotError {
     Conflict,
     #[error("MRF checkpoint has no writable replica")]
     NoWritableReplica,
+    #[error("MRF checkpoint staging CAS outcome is unknown")]
+    StagingOutcomeUnknown,
     #[error("MRF checkpoint manifest CAS outcome is unknown")]
     ManifestOutcomeUnknown,
     #[error("MRF lifecycle writer capability is unavailable")]
@@ -276,19 +278,19 @@ fn select_snapshot(selected: &mut Option<CommittedSnapshot>, candidate: Committe
     Ok(())
 }
 
-// Scope faults to the publishing test task. Payload and companion writes
-// always complete through the real disk API before the manifest is affected.
+// Scope faults to the publishing test task, at the actual disk CAS boundary.
 #[cfg(test)]
 #[derive(Clone)]
-pub(super) enum ManifestFault {
+pub(super) enum PublicationFault {
     #[cfg(unix)]
     LockContention,
-    Defer(tokio::sync::mpsc::UnboundedSender<DeferredManifest>),
+    Defer(tokio::sync::mpsc::UnboundedSender<DeferredCas>),
+    DeferHistory(tokio::sync::mpsc::UnboundedSender<DeferredCas>),
     LoseAck,
 }
 
 #[cfg(test)]
-pub(super) struct DeferredManifest {
+pub(super) struct DeferredCas {
     disk: EcstoreDiskStore,
     path: String,
     expected: Option<EcstoreDiskBytes>,
@@ -296,16 +298,21 @@ pub(super) struct DeferredManifest {
 }
 
 #[cfg(test)]
-impl DeferredManifest {
+impl DeferredCas {
+    pub(super) async fn complete(self) -> EcstoreConditionalFileUpdate {
+        cas_replace_expected(&self.disk, &self.path, self.expected, self.replacement)
+            .await
+            .expect("complete deferred CAS")
+    }
+
     pub(super) async fn commit(self) {
-        let result = cas_replace_expected(&self.disk, &self.path, self.expected, self.replacement).await;
-        assert!(matches!(result, Ok(EcstoreConditionalFileUpdate::Updated)));
+        assert!(matches!(self.complete().await, EcstoreConditionalFileUpdate::Updated));
     }
 }
 
 #[cfg(test)]
 tokio::task_local! {
-    pub(super) static TEST_MANIFEST_FAULT: ManifestFault;
+    pub(super) static TEST_PUBLICATION_FAULT: PublicationFault;
     static TEST_RECOVERY_DISK_DELAY: (std::path::PathBuf, std::time::Duration);
     static TEST_RECOVERY_PAYLOAD_DELAY: (std::path::PathBuf, std::time::Duration);
 }
@@ -502,9 +509,28 @@ async fn cas_replace(
     path: &str,
     replacement: EcstoreDiskBytes,
     limit: usize,
+    unresolved: &AtomicUsize,
 ) -> Result<EcstoreConditionalFileUpdate, SnapshotError> {
     let expected = read_bounded(disk, path, limit).await?.map(EcstoreDiskBytes::from);
-    cas_replace_expected(disk, path, expected, replacement).await
+    tracked_cas(disk, path, expected, replacement, unresolved).await
+}
+
+// A timed-out or cancelled future can leave a native worker running. Count
+// only submitted writes, so a failed read or a definitive rejection is safe
+// to retry without treating the generation as uncertain.
+async fn tracked_cas(
+    disk: &EcstoreDiskStore,
+    path: &str,
+    expected: Option<EcstoreDiskBytes>,
+    replacement: EcstoreDiskBytes,
+    unresolved: &AtomicUsize,
+) -> Result<EcstoreConditionalFileUpdate, SnapshotError> {
+    unresolved.fetch_add(1, Ordering::Relaxed);
+    let result = cas_replace_expected(disk, path, expected, replacement).await;
+    if result.is_ok() || matches!(&result, Err(SnapshotError::Disk(error)) if error.is_conditional_file_not_committed()) {
+        unresolved.fetch_sub(1, Ordering::Relaxed);
+    }
+    result
 }
 
 async fn cas_replace_expected(
@@ -514,12 +540,15 @@ async fn cas_replace_expected(
     replacement: EcstoreDiskBytes,
 ) -> Result<EcstoreConditionalFileUpdate, SnapshotError> {
     #[cfg(test)]
-    let fault = TEST_MANIFEST_FAULT
+    let fault = TEST_PUBLICATION_FAULT
         .try_with(Clone::clone)
         .ok()
-        .filter(|_| MANIFEST_PATHS.contains(&path));
+        .filter(|fault| match fault {
+            PublicationFault::DeferHistory(_) => super::HISTORY_PATHS.contains(&path),
+            _ => MANIFEST_PATHS.contains(&path),
+        });
     #[cfg(all(test, unix))]
-    let _lock = matches!(fault, Some(ManifestFault::LockContention)).then(|| {
+    let _lock = matches!(fault, Some(PublicationFault::LockContention)).then(|| {
         let file = std::fs::File::open(
             EcstoreDiskAPI::path(disk.as_ref())
                 .join(RUSTFS_META_BUCKET)
@@ -530,10 +559,10 @@ async fn cas_replace_expected(
         file
     });
     #[cfg(test)]
-    if let Some(ManifestFault::Defer(sender)) = &fault {
+    if let Some(PublicationFault::Defer(sender) | PublicationFault::DeferHistory(sender)) = &fault {
         assert!(
             sender
-                .send(DeferredManifest {
+                .send(DeferredCas {
                     disk: disk.clone(),
                     path: path.to_owned(),
                     expected,
@@ -547,7 +576,7 @@ async fn cas_replace_expected(
         .await
         .map_err(SnapshotError::Disk);
     #[cfg(test)]
-    if matches!(fault, Some(ManifestFault::LoseAck)) && matches!(result, Ok(EcstoreConditionalFileUpdate::Updated)) {
+    if matches!(fault, Some(PublicationFault::LoseAck)) && matches!(result, Ok(EcstoreConditionalFileUpdate::Updated)) {
         return Err(SnapshotError::Disk(EcstoreDiskError::Timeout));
     }
     result
@@ -692,9 +721,8 @@ where
     let payload = &payload;
     let companions = &companions;
     let commit_allowed = &commit_allowed;
-    // A cancelled disk future can leave a blocking CAS running. Count each
-    // admitted manifest independently until its outcome is definitive.
-    let unresolved = &AtomicUsize::new(0);
+    let staging = &AtomicUsize::new(0);
+    let manifests = &AtomicUsize::new(0);
     let results = journal_disk_io_bounded(
         &disks,
         |disk| async move {
@@ -702,12 +730,12 @@ where
             let manifest_written: Result<bool, SnapshotError> = async {
                 let expected_manifest = read_bounded(&disk, MANIFEST_PATHS[slot], MANIFEST_LEN).await?;
                 validate_reusable_manifest_slot(expected_manifest.as_deref(), sequence, limit)?;
-                match cas_replace(&disk, PAYLOAD_PATHS[slot], payload.clone(), limit).await? {
+                match cas_replace(&disk, PAYLOAD_PATHS[slot], payload.clone(), limit, staging).await? {
                     EcstoreConditionalFileUpdate::Updated => payload_written = true,
                     EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch => return Ok(false),
                 }
                 for (companion_paths, companion_bytes, companion_limit) in companions {
-                    match cas_replace(&disk, companion_paths[slot], companion_bytes.clone(), *companion_limit).await? {
+                    match cas_replace(&disk, companion_paths[slot], companion_bytes.clone(), *companion_limit, staging).await? {
                         EcstoreConditionalFileUpdate::Updated => {}
                         EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch => return Ok(false),
                     }
@@ -715,19 +743,14 @@ where
                 if !commit_allowed(SnapshotPublicationStage::Manifest).await {
                     return Err(SnapshotError::WriterCapabilityUnavailable);
                 }
-                unresolved.fetch_add(1, Ordering::Relaxed);
-                let result = cas_replace_expected(
+                let result = tracked_cas(
                     &disk,
                     MANIFEST_PATHS[slot],
                     expected_manifest.map(EcstoreDiskBytes::from),
                     manifest.clone(),
+                    manifests,
                 )
                 .await;
-                if result.is_ok()
-                    || matches!(&result, Err(SnapshotError::Disk(error)) if error.is_conditional_file_not_committed())
-                {
-                    unresolved.fetch_sub(1, Ordering::Relaxed);
-                }
                 Ok(matches!(result?, EcstoreConditionalFileUpdate::Updated))
             }
             .await;
@@ -751,8 +774,11 @@ where
         }
     }
     if manifest_replicas == 0 {
-        if unresolved.load(Ordering::Relaxed) != 0 {
+        if manifests.load(Ordering::Relaxed) != 0 {
             return Err(SnapshotError::ManifestOutcomeUnknown);
+        }
+        if staging.load(Ordering::Relaxed) != 0 {
+            return Err(SnapshotError::StagingOutcomeUnknown);
         }
         return Err(first_error.unwrap_or(SnapshotError::NoWritableReplica));
     }
@@ -2149,9 +2175,15 @@ mod tests {
             .await
             .ok();
         assert_eq!(
-            cas_replace(&store, PAYLOAD_PATHS[1], EcstoreDiskBytes::copy_from_slice(&next), 4096)
-                .await
-                .expect("successor payload CAS"),
+            cas_replace(
+                &store,
+                PAYLOAD_PATHS[1],
+                EcstoreDiskBytes::copy_from_slice(&next),
+                4096,
+                &AtomicUsize::new(0)
+            )
+            .await
+            .expect("successor payload CAS"),
             EcstoreConditionalFileUpdate::Updated
         );
         install(&store, MANIFEST_PATHS[1], &damaged_manifest).await;
