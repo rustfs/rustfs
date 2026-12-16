@@ -754,6 +754,7 @@ mod tests {
         TargetClient {
             source_bucket: "source".to_owned(),
             capabilities: Default::default(),
+            upload_slots: None,
             endpoint,
             credentials: None,
             bucket: "target".to_owned(),
