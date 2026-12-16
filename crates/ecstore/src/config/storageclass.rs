@@ -353,7 +353,7 @@ impl Config {
     /// metadata rewrites. For larger ones, estimate the inline payload of a
     /// history of similarly sized versions. Explicit limits always win.
     pub(crate) fn versioned_inline_history_fits(&self, shard_size: i64, prior_versions: usize) -> bool {
-        const MIN_SHARD_SIZE: i64 = 8 * 1024;
+        const MIN_SHARD_SIZE: i64 = 4 * 1024;
         const INLINE_HISTORY_BUDGET: usize = 512 * 1024;
         if self.inline_block_explicit || self.inline_block() != DEFAULT_INLINE_BLOCK || shard_size < MIN_SHARD_SIZE {
             return true;
@@ -722,6 +722,11 @@ mod tests {
         assert!(!default.versioned_inline_history_fits(16 * 1024, 32));
         assert!(default.versioned_inline_history_fits(8 * 1024, 63));
         assert!(!default.versioned_inline_history_fits(8 * 1024, 64));
+        assert!(default.versioned_inline_history_fits(4 * 1024, 127));
+        assert!(!default.versioned_inline_history_fits(4 * 1024, 128));
+        assert!(default.versioned_inline_history_fits(4 * 1024 - 1, 512));
+        assert!(default.versioned_inline_history_fits(6 * 1024, 84));
+        assert!(!default.versioned_inline_history_fits(6 * 1024, 85));
         assert!(default.versioned_inline_history_fits(0, usize::MAX));
         assert!(default.versioned_inline_history_fits(2048, usize::MAX));
         assert!(!default.versioned_inline_history_fits(16 * 1024, usize::MAX));
@@ -739,6 +744,8 @@ mod tests {
             ..Default::default()
         };
         assert!(explicit.versioned_inline_history_fits(16 * 1024, 128));
+        assert!(explicit.versioned_inline_history_fits(4 * 1024, 512));
+        assert!(custom.versioned_inline_history_fits(4 * 1024, 512));
     }
 
     #[test]
