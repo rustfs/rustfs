@@ -11,7 +11,7 @@ on:
         description: Regression scope
         required: true
         type: choice
-        options: [quota-forward, native-version]
+        options: [quota-forward, native-version, scanner-movement]
 
 permissions:
   contents: read
@@ -48,8 +48,13 @@ jobs:
           set -euo pipefail
           cargo fmt --all --check
           scripts/check_logging_guardrails.sh
-          cargo clippy --locked -p rustfs -p rustfs-ecstore --lib --tests -- -D warnings
+          if [[ "$REGRESSION_SUITE" == scanner-movement ]]; then
+            cargo clippy --locked -p rustfs-scanner --lib --tests -- -D warnings
+          else
+            cargo clippy --locked -p rustfs -p rustfs-ecstore --lib --tests -- -D warnings
+          fi
       - name: Run selected ecstore regression tests
+        if: inputs.suite != 'scanner-movement'
         run: |
           set -euo pipefail
           if [[ "$REGRESSION_SUITE" == quota-forward ]]; then
@@ -58,3 +63,27 @@ jobs:
             filter='test(/native_version_adoption_requires/) | test(/lost.*reply/)'
           fi
           cargo nextest run --locked -p rustfs-ecstore --lib --no-tests fail -E "$filter"
+      - name: Verify the paused scanner wakeup and cancellation
+        if: inputs.suite == 'scanner-movement'
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p rustfs-scanner --lib --no-tests fail -E 'test(/paused_scanner_observes_movement_completed_during_generation_read/) | test(/scanner_trigger_metrics_keep_paused_startup_outside_runner_boundary/)'
+      - name: Reproduce the lost wakeup with the old ordering
+        if: inputs.suite == 'scanner-movement'
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          path = Path('crates/scanner/src/scanner.rs')
+          text = path.read_text()
+          registration = "    let movement_notification = movement_changed.notified();\n    tokio::pin!(movement_notification);\n    movement_notification.as_mut().enable();\n"
+          generation_check = "    if current_generation() != observed_generation {\n        return true;\n    }\n"
+          assert text.count(registration) == text.count(generation_check) == 1
+          path.write_text(text.replace(registration, '').replace(generation_check, generation_check + registration))
+          PYTHON
+          if cargo nextest run --locked -p rustfs-scanner --lib --no-tests fail -E 'test(/paused_scanner_observes_movement_completed_during_generation_read/)' > "$RUNNER_TEMP/old-order.log" 2>&1; then
+            cat "$RUNNER_TEMP/old-order.log"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/old-order.log"
+          rg -F 'movement completion must wake the scanner before its recovery poll' "$RUNNER_TEMP/old-order.log"
