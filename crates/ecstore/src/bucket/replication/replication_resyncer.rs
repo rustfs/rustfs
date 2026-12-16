@@ -3475,6 +3475,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 &dobj.delete_object.replication_state.clone().unwrap_or_default(),
                 delete_version_id,
             );
+            drop_deleted_target_statuses(&bucket, &mut drs, &rinfos).await;
             // Only this attempt can acknowledge delivery. The merged state may
             // also contain IDs and successful statuses from an earlier run.
             if let Some(delivery) = resync_marker {
@@ -4289,6 +4290,38 @@ fn unavailable_delete_target_info(dobj: &DeletedObjectReplicationInfo, arn: &str
         rinfo.error = Some(TARGET_CLIENT_UNAVAILABLE_ERROR.to_string());
     }
     rinfo
+}
+
+/// Drop the replication status of every target that is gone from the bucket
+/// — named by no rule and no longer defined as a bucket target. Such a
+/// target never reports again, so its last status (often FAILED) would pin
+/// the composite status forever: HEAD would keep reporting it and the scanner
+/// would requeue the version on every cycle. A target whose rule was dropped
+/// but which is still defined keeps its status: a rule may name it again, and
+/// the versions it never received must then still read as unreplicated.
+///
+/// Targets this attempt reached are kept even if the configuration read is
+/// older than the decision that chose them; a target that had no client
+/// (deleted after the work was queued) is not. Nothing is dropped when the
+/// configuration or the target list cannot be read.
+async fn drop_deleted_target_statuses(bucket: &str, state: &mut ReplicationState, rinfos: &ReplicatedInfos) {
+    let reached = |arn: &str| {
+        rinfos
+            .targets
+            .iter()
+            .any(|target| target.arn == arn && target.error.as_deref() != Some(TARGET_CLIENT_UNAVAILABLE_ERROR))
+    };
+    if state.targets.keys().all(|arn| reached(arn)) {
+        return;
+    }
+    let Some(mut retained) = configured_replication_arns(bucket).await else {
+        return;
+    };
+    let Ok(targets) = ReplicationTargetStore::list_bucket_targets(bucket).await else {
+        return;
+    };
+    retained.extend(targets.targets.into_iter().map(|target| target.arn));
+    state.retain_replication_targets(|arn| retained.contains(arn) || reached(arn));
 }
 
 /// The target ARNs the bucket's replication configuration still names, or
@@ -5540,6 +5573,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
 
             let previous_state = roi.replication_state.clone().unwrap_or_default();
             let mut merged_state = get_replication_state(&rinfos, &previous_state, version_id.clone());
+            drop_deleted_target_statuses(&bucket, &mut merged_state, &rinfos).await;
             let replication_status = merged_state.composite_replication_status();
             let new_replication_internal = merged_state.replication_status_internal.clone();
             let mut object_info = roi.to_object_info();
