@@ -1388,7 +1388,7 @@ async fn test_namespace_lock_distributed_read_lock_succeeds_with_two_nodes_one_o
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_namespace_lock_distributed_write_lock_fails_with_two_nodes_one_offline() {
     let manager = Arc::new(GlobalLockManager::new());
     let client_ok: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(manager));
@@ -1402,9 +1402,8 @@ async fn test_namespace_lock_distributed_write_lock_fails_with_two_nodes_one_off
         .await
         .expect_err("write lock should fail with one healthy node in a two-node cluster");
 
-    let err_str = err.to_string().to_lowercase();
     assert!(
-        err_str.contains("quorum") || err_str.contains("not reached"),
+        matches!(err, LockError::QuorumNotReached { required: 2, .. }),
         "expected quorum error, got: {err}"
     );
 }
