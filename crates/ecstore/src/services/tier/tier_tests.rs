@@ -13393,6 +13393,20 @@ async fn coordinator_recovery_aborts_cancelled_noop_edit_with_matching_digest() 
                 assert_eq!(durable.state, TierMutationIntentState::Aborted);
                 assert!(durable.committed_config_etag.is_none());
 
+                store
+                    .fail_next_delete_with_prefix(
+                        crate::services::tier::tier_mutation_intent::TIER_COORDINATOR_MUTATION_INTENT_RECORD_PREFIX,
+                    )
+                    .await;
+                TIER_DRIVER_TEST_FACTORY
+                    .scope(healthy_driver_factory(), TierConfigMgr::reload_handle_outcome(&manager, store.clone()))
+                    .await
+                    .expect_err("the coordinator record remains after the injected deletion failure");
+                let (pending, _) = ProofControl::read(store.clone(), intent.mutation_id).await.unwrap().unwrap();
+                assert_eq!(pending.state, ProofState::Cancelled);
+                assert_eq!(pending.status_state(), ProofState::CancelCleanupPending);
+                assert!(pending.status("COLD-A").is_cancelling());
+
                 let outcome = TIER_DRIVER_TEST_FACTORY
                     .scope(healthy_driver_factory(), TierConfigMgr::reload_handle_outcome(&manager, store.clone()))
                     .await
@@ -13407,6 +13421,8 @@ async fn coordinator_recovery_aborts_cancelled_noop_edit_with_matching_digest() 
         .expect("load terminal proof")
         .expect("terminal control should remain queryable");
     assert_eq!(control.state, ProofState::Cancelled);
+    assert_eq!(control.status_state(), ProofState::Cancelled);
+    assert!(!control.status("COLD-A").is_cancelling());
     assert_eq!(lock_unpoisoned(&calls).as_slice(), &[format!("peer-a:abort:{}", intent.mutation_id)]);
     let persisted = load_tier_config_for_recovery(store.clone())
         .await
@@ -14039,4 +14055,82 @@ async fn distributed_tier_owner_requires_remote_prepare_peers() {
     let (current, etag) = load_tier_config_for_update(store).await.unwrap();
     assert_eq!(etag, old_etag);
     assert!(current.tiers.contains_key("COLD-A"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_proof_keeps_live_progress_after_cancellation_is_accepted() {
+    let intent = prepared_remove_intent("COLD-A", uuid::Uuid::new_v4());
+    let progress = TierProofProgress::start(&intent);
+    let mut control = ProofControl::new(&intent);
+    for _ in 0..5 {
+        progress.advance();
+    }
+    control.state = ProofState::Cancelling;
+    tokio::time::advance(Duration::from_millis(47)).await;
+    assert!(!progress.seal());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let status = serde_json::to_value(control.status("COLD-A")).unwrap();
+    assert_eq!(status["state"], "cancelling");
+    assert_eq!(status["progressSeq"], 5);
+    assert_eq!(status["idleMillis"], 47);
+}
+
+#[test]
+fn tier_reference_walk_cursor_advances_from_markers_into_children() {
+    let mut cursor = TierReferenceWalkCursor::default();
+    let marker_version = uuid::Uuid::from_u128(1);
+    let second_version = uuid::Uuid::from_u128(2);
+
+    assert!(cursor.record("folder/".to_owned(), Some(marker_version), false));
+    assert!(!cursor.record("folder/".to_owned(), Some(marker_version), false));
+    assert!(cursor.record("folder/".to_owned(), Some(second_version), false));
+    for object in ["folder/a", "folder/a/", "folder/a/child", "folder/b", "folder0"] {
+        assert!(cursor.record(object.to_owned(), None, false), "walk advanced to {object}");
+    }
+    assert!(!cursor.record("folder/a".to_owned(), Some(second_version), false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn tier_proof_gc_catches_up_while_committed_refresh_is_blocked() {
+    let store = Arc::new(CasConfigStore::default());
+    let early = uuid::Uuid::from_u128(1);
+    let later = uuid::Uuid::from_u128(129);
+    let cleaned_at = i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap()
+        - PROOF_GC_RETENTION_NANOS
+        - PROOF_GC_NANOS_PER_SECOND;
+    let finished_at = cleaned_at / PROOF_GC_NANOS_PER_SECOND;
+    insert_tier_proof_gc_control(&store, early, Some(finished_at), Some(cleaned_at)).await;
+    for i in 2..129 {
+        insert_tier_proof_gc_control(&store, uuid::Uuid::from_u128(i), None, None).await;
+    }
+    insert_tier_proof_gc_control(&store, later, Some(finished_at), Some(cleaned_at)).await;
+
+    let manager = TierConfigMgr::new();
+    let reload = store.pause_next_list_with_prefix(TIER_MUTATION_INTENT_RECORD_PREFIX).await;
+    TierConfigMgr::request_committed_mutation_refresh(&manager).await;
+    let start = Instant::now();
+    let worker = tokio::spawn(TierConfigMgr::refresh_tier_config_handle_with(manager, store.clone()));
+    tokio::time::timeout(Duration::from_secs(1), reload.arrived.notified())
+        .await
+        .expect("the committed refresh should start and remain blocked");
+    let second_page = store.pause_list_with_prefix_after("tier/controls/", 1).await;
+    let catch_up_at = start + TIER_PROOF_GC_INTERVAL + TIER_PROOF_GC_PAGE_DELAY;
+    timeout_at(catch_up_at + Duration::from_secs(1), second_page.arrived.notified())
+        .await
+        .expect("proof collection should schedule a second page during the blocked refresh");
+    assert!(Instant::now() >= catch_up_at, "catch-up pages must be paced");
+    assert!(ProofControl::read(store.clone(), early).await.unwrap().is_none());
+    assert!(ProofControl::read(store.clone(), later).await.unwrap().is_some());
+
+    let next_sweep = store.pause_next_list_with_prefix("tier/controls/").await;
+    let next_sweep_at = Instant::now() + TIER_PROOF_GC_INTERVAL;
+    second_page.release.add_permits(1);
+    timeout_at(next_sweep_at + Duration::from_secs(1), next_sweep.arrived.notified())
+        .await
+        .expect("proof collection should resume its ordinary interval after completing this sweep");
+    assert!(Instant::now() >= next_sweep_at);
+    assert!(ProofControl::read(store, later).await.unwrap().is_none());
+
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
 }

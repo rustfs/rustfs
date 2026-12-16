@@ -102,6 +102,8 @@ use super::{
 };
 
 const TIER_CFG_REFRESH: Duration = Duration::from_secs(15 * 60);
+const TIER_PROOF_GC_INTERVAL: Duration = Duration::from_secs(60);
+const TIER_PROOF_GC_PAGE_DELAY: Duration = Duration::from_secs(5);
 const TIER_OPERATION_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const TIER_REMOTE_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const TIER_MUTATION_PEER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1656,12 +1658,7 @@ struct TierReferenceWalkCursor {
 
 impl TierReferenceWalkCursor {
     fn record(&mut self, object: String, version_id: Option<uuid::Uuid>, free_version: bool) -> bool {
-        // ObjectInfo decodes directory markers. Compare in storage order.
-        let object = if object.ends_with(SLASH_SEPARATOR) {
-            rustfs_utils::path::encode_dir_object(&object)
-        } else {
-            object
-        };
+        // The walk emits logical names, including a directory marker before its children.
         match self.object.as_ref().map(|current| object.cmp(current)) {
             Some(std::cmp::Ordering::Less) => return false,
             Some(std::cmp::Ordering::Equal) => {}
@@ -6249,7 +6246,7 @@ impl TierConfigMgr {
             let record = record.filter(|record| record.has_tier(tier)).ok_or_else(missing)?;
             if cancel
                 && !matches!(
-                    record.state,
+                    record.status_state(),
                     ProofState::Cancelling | ProofState::CancelCleanupPending | ProofState::Cancelled
                 )
             {
@@ -6273,7 +6270,7 @@ impl TierConfigMgr {
                     .await
                     .map_err(|_| storage_error())?
                 && record.matches(&intent)
-                && record.state.active()
+                && record.status_state().active()
             {
                 return Ok(record.status(tier));
             }
@@ -7701,61 +7698,13 @@ impl TierConfigMgr {
 
     pub(crate) async fn refresh_tier_config_handle(handle: Arc<RwLock<Self>>, api: Arc<ECStore>) {
         let instance_ctx = api.ctx.clone();
-        Self::refresh_tier_config_handle_with_weak(handle, instance_ctx, Arc::downgrade(&api)).await;
-    }
+        let shutdown = api.background_cancel_token().unwrap_or_default();
+        let weak_api = Arc::downgrade(&api);
+        drop(api);
 
-    async fn refresh_tier_config_handle_with_weak(
-        handle: Arc<RwLock<Self>>,
-        instance_ctx: Arc<crate::runtime::instance::InstanceContext>,
-        api: Weak<ECStore>,
-    ) {
-        // The periodic refresh remains the recovery fallback; committed mutations
-        // notify this worker so a successful peer commit converges immediately.
-        let mutation_refresh = Self::mutation_refresh_notifier(&handle).await;
-        let r = rand::rng().random_range(0.0..1.0);
-        let rand_interval = || Duration::from_secs((r * 60_f64).round() as u64);
-
-        let refresh_interval = TIER_CFG_REFRESH + rand_interval();
-        let mut t = delayed_tier_refresh_interval(refresh_interval);
-        let mut proof_gc_marker = None;
-        loop {
-            select! {
-                _ = t.tick() => {
-                    let Some(api) = instance_ctx.live_store().or_else(|| Weak::upgrade(&api)) else {
-                        return;
-                    };
-                    if let Err(err) = Self::reload_handle_with(&handle, api.clone()).await {
-                        warn!(
-                            event = EVENT_TIER_CONFIG_REFRESH,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_TIER,
-                            trigger = "periodic",
-                            result = "failed",
-                            error = ?err,
-                            "tier configuration refresh"
-                        );
-                    }
-                    match super::tier_proof::collect_terminal_proofs(api, proof_gc_marker.clone()).await {
-                        Ok(next) => proof_gc_marker = next,
-                        Err(err) => warn!(
-                            event = EVENT_TIER_CONFIG_REFRESH,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_TIER,
-                            trigger = "proof_status_retention",
-                            result = "failed",
-                            error = ?err,
-                            "tier proof status retention"
-                        ),
-                    }
-                }
-                _ = mutation_refresh.notified() => {
-                    let Some(api) = instance_ctx.live_store().or_else(|| Weak::upgrade(&api)) else {
-                        return;
-                    };
-                    Self::reload_after_committed_mutation(&handle, api).await;
-                }
-            }
-            t.reset();
+        select! {
+            () = shutdown.cancelled() => {}
+            () = Self::refresh_tier_config_handle_with_store(handle, || instance_ctx.live_store().or_else(|| weak_api.upgrade())) => {}
         }
     }
 
@@ -7768,39 +7717,104 @@ impl TierConfigMgr {
             + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
             + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
     {
-        // The periodic refresh remains the recovery fallback; committed mutations
-        // notify this worker so a successful peer commit converges immediately.
-        let mutation_refresh = Self::mutation_refresh_notifier(&handle).await;
-        let r = rand::rng().random_range(0.0..1.0);
-        let rand_interval = || Duration::from_secs((r * 60_f64).round() as u64);
+        Self::refresh_tier_config_handle_with_store(handle, || Some(api.clone())).await;
+    }
 
-        let refresh_interval = TIER_CFG_REFRESH + rand_interval();
-        let mut t = delayed_tier_refresh_interval(refresh_interval);
-        loop {
-            select! {
-                _ = t.tick() => {
-                    if let Err(err) = Self::reload_handle_with(&handle, api.clone()).await {
+    async fn refresh_tier_config_handle_with_store<S>(handle: Arc<RwLock<Self>>, current_store: impl Fn() -> Option<Arc<S>>)
+    where
+        S: EcstoreObjectIO
+            + EcstoreObjectOperations
+            + TierMutationTopology
+            + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
+            + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
+    {
+        let refresh_config = async {
+            // Peer commit notifications let this worker converge sooner than the periodic refresh.
+            let mutation_refresh = Self::mutation_refresh_notifier(&handle).await;
+            let jitter = Duration::from_secs(rand::rng().random_range(0..=60));
+            let mut refresh = delayed_tier_refresh_interval(TIER_CFG_REFRESH + jitter);
+            loop {
+                select! {
+                    _ = refresh.tick() => {
+                        let Some(api) = current_store() else {
+                            return;
+                        };
+                        if let Err(err) = Self::reload_handle_with(&handle, api).await {
+                            warn!(
+                                event = EVENT_TIER_CONFIG_REFRESH,
+                                component = LOG_COMPONENT_ECSTORE,
+                                subsystem = LOG_SUBSYSTEM_TIER,
+                                trigger = "periodic",
+                                result = "failed",
+                                error = ?err,
+                                "tier configuration refresh"
+                            );
+                        }
+                    }
+                    _ = mutation_refresh.notified() => {
+                        Self::reload_after_committed_mutation_with_store(&handle, &current_store).await;
+                    }
+                }
+                refresh.reset();
+            }
+        };
+
+        // Proof collection must continue while the config worker handles notifications or retries.
+        let collect_proofs = async {
+            let mut marker = None;
+            let mut delay = TIER_PROOF_GC_INTERVAL;
+            loop {
+                tokio::time::sleep(delay).await;
+                let Some(api) = current_store() else {
+                    return;
+                };
+                match super::tier_proof::collect_terminal_proofs(api, marker.clone()).await {
+                    Ok(next) => {
+                        marker = next;
+                        delay = if marker.is_some() {
+                            TIER_PROOF_GC_PAGE_DELAY
+                        } else {
+                            TIER_PROOF_GC_INTERVAL
+                        };
+                    }
+                    Err(err) => {
                         warn!(
                             event = EVENT_TIER_CONFIG_REFRESH,
                             component = LOG_COMPONENT_ECSTORE,
                             subsystem = LOG_SUBSYSTEM_TIER,
-                            trigger = "periodic",
+                            trigger = "proof_status_retention",
                             result = "failed",
                             error = ?err,
-                            "tier configuration refresh"
+                            "tier proof status retention"
                         );
+                        delay = TIER_PROOF_GC_INTERVAL;
                     }
                 }
-                _ = mutation_refresh.notified() => {
-                    Self::reload_after_committed_mutation(&handle, api.clone()).await;
-                }
             }
-            t.reset();
+        };
+
+        select! {
+            () = refresh_config => {}
+            () = collect_proofs => {}
         }
     }
 
+    #[cfg(test)]
     async fn reload_after_committed_mutation<S>(handle: &Arc<RwLock<Self>>, api: Arc<S>)
     where
+        S: EcstoreObjectIO
+            + EcstoreObjectOperations
+            + TierMutationTopology
+            + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
+            + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
+    {
+        Self::reload_after_committed_mutation_with_store(handle, &|| Some(api.clone())).await;
+    }
+
+    async fn reload_after_committed_mutation_with_store<S>(
+        handle: &Arc<RwLock<Self>>,
+        current_store: &impl Fn() -> Option<Arc<S>>,
+    ) where
         S: EcstoreObjectIO
             + EcstoreObjectOperations
             + TierMutationTopology
@@ -7811,17 +7825,20 @@ impl TierConfigMgr {
         // durable committed fence is gone, while bounding the retry delay.
         let mut retry_attempt = 0_u32;
         loop {
+            let Some(api) = current_store() else {
+                return;
+            };
             match Self::reload_handle_outcome(handle, api.clone()).await {
                 Ok(TierReloadOutcome::Converged) => return,
                 Ok(TierReloadOutcome::RecoveryDeferred) => {
+                    drop(api);
                     tokio::time::sleep(tier_mutation_refresh_retry_delay(retry_attempt)).await;
                     retry_attempt = retry_attempt.saturating_add(1);
                 }
                 Err(err) => {
                     let has_runtime_fence = Self::has_committed_mutation_block(handle).await;
-                    let has_cleanup = Self::terminal_mutation_cleanup_requires_retry(
-                        Self::has_retryable_terminal_mutation_cleanup(api.clone()).await,
-                    );
+                    let has_cleanup =
+                        Self::terminal_mutation_cleanup_requires_retry(Self::has_retryable_terminal_mutation_cleanup(api).await);
                     if !has_runtime_fence && !has_cleanup {
                         warn!(
                             event = EVENT_TIER_CONFIG_REFRESH,
@@ -7863,10 +7880,12 @@ impl TierConfigMgr {
                         );
                     }
                     tokio::time::sleep(delay).await;
+                    let Some(api) = current_store() else {
+                        return;
+                    };
                     let has_runtime_fence = Self::has_committed_mutation_block(handle).await;
-                    let has_cleanup = Self::terminal_mutation_cleanup_requires_retry(
-                        Self::has_retryable_terminal_mutation_cleanup(api.clone()).await,
-                    );
+                    let has_cleanup =
+                        Self::terminal_mutation_cleanup_requires_retry(Self::has_retryable_terminal_mutation_cleanup(api).await);
                     if !has_runtime_fence && !has_cleanup {
                         return;
                     }

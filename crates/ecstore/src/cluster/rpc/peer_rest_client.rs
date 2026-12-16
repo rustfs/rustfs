@@ -5424,6 +5424,22 @@ mod tests {
         }
     }
 
+    fn signed_tier_mutation_owner_lock_capability(
+        mut response: TierMutationControlResponse,
+        member: &str,
+        epoch: Uuid,
+        challenge: Uuid,
+    ) -> TierMutationControlResponse {
+        let body =
+            rustfs_protos::canonical_tier_mutation_owner_lock_capability_body(member, epoch, challenge, &response.response_proof)
+                .expect("small capability proof body");
+        response.owner_lock_epoch = Bytes::copy_from_slice(epoch.as_bytes());
+        response.owner_lock_proof = crate::cluster::rpc::sign_tonic_rpc_response_proof(&body)
+            .expect("owner-lock capability should sign")
+            .into();
+        response
+    }
+
     #[test]
     fn tier_mutation_response_proof_binds_phase_payload_state_and_error() {
         runtime_sources::ensure_test_rpc_secret();
@@ -5508,7 +5524,7 @@ mod tests {
             error_info: None,
             failure_class: TierMutationFailureClass::Unspecified as i32,
         };
-        let mut response = signed_tier_mutation_response(fixture());
+        let response = signed_tier_mutation_response(fixture());
         let member = "node-a:9000";
         let challenge = Uuid::new_v4();
 
@@ -5517,13 +5533,7 @@ mod tests {
             .expect("old peers must still authenticate Prepare without an owner-lock capability");
 
         let epoch = Uuid::new_v4();
-        let body =
-            rustfs_protos::canonical_tier_mutation_owner_lock_capability_body(member, epoch, challenge, &response.response_proof)
-                .expect("small capability proof body");
-        response.owner_lock_epoch = Bytes::copy_from_slice(epoch.as_bytes());
-        response.owner_lock_proof = crate::cluster::rpc::sign_tonic_rpc_response_proof(&body)
-            .expect("owner-lock capability should sign")
-            .into();
+        let response = signed_tier_mutation_owner_lock_capability(response, member, epoch, challenge);
         assert_eq!(verify_tier_mutation_owner_lock_epoch(Some(challenge), member, &response), Some(epoch));
         validate_tier_mutation_response_proof(version, phase, mutation_id, payload, &response)
             .expect("the extension preserves the legacy response proof");
@@ -5570,6 +5580,102 @@ mod tests {
             },
         ] {
             assert_eq!(verify_tier_mutation_owner_lock_epoch(Some(challenge), member, &tampered), None);
+        }
+    }
+
+    mod tier_owner_lock_capability_proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn prepare_response(mutation_id: Uuid, payload: &[u8]) -> TierMutationControlResponse {
+            signed_tier_mutation_response(TierMutationResponseFixture {
+                version: rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION,
+                phase: TierMutationRpcPhase::Prepare,
+                mutation_id,
+                canonical_payload: payload,
+                success: true,
+                state: TierMutationPeerState::Prepared as i32,
+                applied: true,
+                error_info: None,
+                failure_class: TierMutationFailureClass::Unspecified as i32,
+            })
+        }
+
+        proptest! {
+            #[test]
+            fn tier_owner_lock_capability_rejects_malformed_epoch_and_proof_lengths(
+                raw_epoch in prop_oneof![prop::collection::vec(any::<u8>(), 0..16), prop::collection::vec(any::<u8>(), 17..=64)],
+                epoch in 1..=u128::MAX,
+                challenge in 1..=u128::MAX,
+                proof_len in 0..=rustfs_protos::TIER_MUTATION_RPC_MAX_RESPONSE_PROOF_SIZE + 32,
+                pad in any::<u8>(),
+            ) {
+                runtime_sources::ensure_test_rpc_secret();
+                let epoch = Uuid::from_u128(epoch);
+                let challenge = Uuid::from_u128(challenge);
+                let member = "node-a:9000";
+                let base = prepare_response(challenge, b"tier-mutation-prepare");
+                let valid = signed_tier_mutation_owner_lock_capability(base.clone(), member, epoch, challenge);
+                let decode = |response: &TierMutationControlResponse| verify_tier_mutation_owner_lock_epoch(Some(challenge), member, response);
+                prop_assert_eq!(decode(&valid), Some(epoch));
+
+                let nil = signed_tier_mutation_owner_lock_capability(base, member, Uuid::nil(), challenge);
+                prop_assert_eq!(decode(&nil), None);
+                for malformed_epoch in [Vec::new(), vec![pad; 15], vec![pad; 17], raw_epoch] {
+                    let invalid = TierMutationControlResponse { owner_lock_epoch: malformed_epoch.into(), ..valid.clone() };
+                    prop_assert_eq!(decode(&invalid), None);
+                }
+
+                let tag_len = valid.owner_lock_proof.len();
+                let cap = rustfs_protos::TIER_MUTATION_RPC_MAX_RESPONSE_PROOF_SIZE;
+                for len in [0, tag_len - 1, tag_len, tag_len + 1, cap - 1, cap, cap + 1, proof_len] {
+                    let mut proof = valid.owner_lock_proof.to_vec();
+                    proof.resize(len, pad);
+                    if len == tag_len {
+                        proof[0] ^= 1;
+                    }
+                    let invalid = TierMutationControlResponse { owner_lock_proof: proof.into(), ..valid.clone() };
+                    prop_assert_eq!(decode(&invalid), None, "invalid proof length or tag at {} bytes", len);
+                }
+            }
+
+            #[test]
+            fn tier_owner_lock_capability_binds_member_epoch_challenge_and_base_response(
+                member_label in "[a-z][a-z0-9-]{0,24}",
+                epoch in 2..=u128::MAX,
+                challenge in 2..=u128::MAX,
+                mutation_id in 1..=u128::MAX,
+                mut payload in prop::collection::vec(any::<u8>(), 0..128),
+            ) {
+                runtime_sources::ensure_test_rpc_secret();
+                let member = format!("{member_label}:9000");
+                let wrong_member = format!("{member_label}-other:9000");
+                let wrong_epoch = Uuid::from_u128(epoch ^ 1);
+                let wrong_challenge = Uuid::from_u128(challenge ^ 1);
+                let epoch = Uuid::from_u128(epoch);
+                let challenge = Uuid::from_u128(challenge);
+                let mutation_id = Uuid::from_u128(mutation_id);
+                let valid = signed_tier_mutation_owner_lock_capability(
+                    prepare_response(mutation_id, &payload), &member, epoch, challenge,
+                );
+                prop_assert_eq!(verify_tier_mutation_owner_lock_epoch(Some(challenge), &member, &valid), Some(epoch));
+                prop_assert_eq!(verify_tier_mutation_owner_lock_epoch(Some(challenge), &wrong_member, &valid), None);
+                prop_assert_eq!(verify_tier_mutation_owner_lock_epoch(Some(wrong_challenge), &member, &valid), None);
+                prop_assert_eq!(verify_tier_mutation_owner_lock_epoch(None, &member, &valid), None);
+
+                payload.push(0);
+                let other = prepare_response(mutation_id, &payload);
+                for invalid in [
+                    TierMutationControlResponse {
+                        owner_lock_epoch: Bytes::copy_from_slice(wrong_epoch.as_bytes()), ..valid.clone()
+                    },
+                    TierMutationControlResponse { response_proof: other.response_proof, ..valid.clone() },
+                    TierMutationControlResponse { success: false, ..valid.clone() },
+                    TierMutationControlResponse { state: TierMutationPeerState::Committed as i32, ..valid },
+                ] {
+                    prop_assert_eq!(verify_tier_mutation_owner_lock_epoch(Some(challenge), &member, &invalid), None);
+                }
+            }
         }
     }
 

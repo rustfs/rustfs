@@ -159,8 +159,18 @@ impl ProofControl {
         self.intent.affected_targets.iter().any(|target| target.tier_name == tier)
     }
 
+    pub(super) fn status_state(&self) -> ProofState {
+        match (self.state, self.cleanup_confirmed_at_unix_nanos) {
+            (ProofState::Cancelled, None) => ProofState::CancelCleanupPending,
+            (ProofState::TimedOut, None) => ProofState::TimeoutCleanupPending,
+            (ProofState::Aborted, None) => ProofState::Aborting,
+            (state, _) => state,
+        }
+    }
+
     pub(super) fn status(&self, tier: &str) -> TierProofStatus {
-        let (progress_seq, idle_millis) = if self.state == ProofState::Scanning {
+        let state = self.status_state();
+        let (progress_seq, idle_millis) = if state.active() {
             let registered = LIVE_PROGRESS
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
@@ -174,7 +184,7 @@ impl ProofControl {
             mutation_id: self.intent.mutation_id,
             tier: tier.to_owned(),
             kind: self.intent.kind,
-            state: self.state,
+            state,
             progress_seq,
             idle_millis,
         }
@@ -421,7 +431,12 @@ fn utc_now_unix_nanos() -> i64 {
     i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap_or(i64::MAX)
 }
 
-pub(super) async fn collect_terminal_proofs(api: Arc<crate::store::ECStore>, marker: Option<String>) -> Result<Option<String>> {
+pub(super) async fn collect_terminal_proofs<S>(api: Arc<S>, marker: Option<String>) -> Result<Option<String>>
+where
+    S: EcstoreObjectIO
+        + EcstoreObjectOperations
+        + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
+{
     collect_terminal_proofs_with_clock(api, marker, utc_now_unix_nanos).await
 }
 

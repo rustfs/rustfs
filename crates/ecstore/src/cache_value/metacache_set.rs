@@ -119,7 +119,10 @@ async fn peek_past_directory_progress<R: AsyncRead + Unpin>(
         let Ok(directory) = std::str::from_utf8(&entry.metadata) else {
             return PeekOutcome::Error(rustfs_filemeta::Error::FileCorrupt);
         };
-        if directory.starts_with('/') || !directory.ends_with('/') {
+        if directory.strip_suffix('/').is_none_or(|path| {
+            path.split('/')
+                .any(|component| matches!(component, "" | "." | "..") || component.as_bytes().contains(&0))
+        }) {
             return PeekOutcome::Error(rustfs_filemeta::Error::FileCorrupt);
         }
         // Directory reads advance in depth-first key order. Remember only the
@@ -2948,5 +2951,126 @@ mod tests {
             total_preserved_all_four > 0,
             "seeded schedule must exercise preserve_replica_metadata on 4-disk agreement"
         );
+    }
+}
+
+#[cfg(test)]
+mod directory_progress_properties {
+    use super::*;
+    use proptest::prelude::*;
+    use rustfs_filemeta::MetacacheWriter;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn progress_observer() -> (Arc<AtomicUsize>, DirectoryWalkProgress) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let observe = Arc::clone(&count);
+        let report = Arc::new(move || {
+            observe.fetch_add(1, Ordering::Relaxed);
+        });
+        (count, report)
+    }
+
+    fn ordinary_entry(name: &str, metadata: Vec<u8>) -> MetaCacheEntry {
+        MetaCacheEntry {
+            name: name.to_owned(),
+            metadata,
+            ..Default::default()
+        }
+    }
+
+    async fn stream(entries: &[MetaCacheEntry], close: bool) -> Vec<u8> {
+        let mut wire = Vec::new();
+        let mut writer = MetacacheWriter::new(&mut wire);
+        for entry in entries {
+            writer.write_obj(entry).await.expect("write metacache record");
+        }
+        if close {
+            writer.close().await.expect("close metacache stream");
+        }
+        wire
+    }
+
+    async fn next_entry(reader: &mut MetacacheReader<&[u8]>, cursor: &mut String, report: &DirectoryWalkProgress) -> PeekOutcome {
+        peek_past_directory_progress(&CancellationToken::new(), reader, Duration::from_secs(1), cursor, report).await
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn directory_progress_prop_rejects_malformed_records_without_consuming_object_rows(
+            metadata in prop_oneof![
+                Just(Vec::new()),
+                "[a-z]{1,30}".prop_map(String::into_bytes),
+                "/[a-z]{0,30}/".prop_map(String::into_bytes),
+                "[a-z]{1,30}//child/".prop_map(String::into_bytes),
+                prop::sample::select(vec![b"./".to_vec(), b"a/../b/".to_vec(), b"a/\0b/".to_vec()]),
+                prop::collection::vec(any::<u8>(), 0..128).prop_map(|mut bytes| {
+                    bytes.extend_from_slice(b"\xff/");
+                    bytes
+                }),
+            ],
+            trailing_metadata in prop::collection::vec(any::<u8>(), 0..128),
+        ) {
+            tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+                let first = ordinary_entry("first/", metadata.clone());
+                let last = ordinary_entry("last", trailing_metadata);
+                let malformed = ordinary_entry("", metadata);
+                let wire = stream(&[first.clone(), malformed, last.clone()], true).await;
+                let mut reader = MetacacheReader::new(wire.as_slice());
+                let (count, report) = progress_observer();
+                let mut cursor = "known/".to_owned();
+
+                let outcome = next_entry(&mut reader, &mut cursor, &report).await;
+                prop_assert!(matches!(outcome, PeekOutcome::Ready(Some(entry)) if entry == first));
+                let outcome = next_entry(&mut reader, &mut cursor, &report).await;
+                prop_assert!(matches!(outcome, PeekOutcome::Error(rustfs_filemeta::Error::FileCorrupt)));
+                prop_assert_eq!(count.load(Ordering::Relaxed), 0);
+                prop_assert_eq!(cursor.as_str(), "known/");
+                let outcome = next_entry(&mut reader, &mut cursor, &report).await;
+                prop_assert!(matches!(outcome, PeekOutcome::Ready(Some(entry)) if entry == last));
+                Ok(())
+            })?;
+        }
+
+        #[test]
+        fn directory_progress_prop_accepts_wire_boundaries_and_fails_truncated_records(
+            len in prop::sample::select(vec![2usize, 3, 254, 255, 256, 257, 1023, 1024, 1025]),
+            cut in any::<usize>(),
+        ) {
+            tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+                let directory = format!("{}{}", "x".repeat(len % 2), "x/".repeat(len / 2));
+                let first = ordinary_entry("first", vec![1, 2, 3]);
+                let progress = ordinary_entry("", directory.as_bytes().to_vec());
+                let last = ordinary_entry("last/", directory.as_bytes().to_vec());
+                let before = stream(std::slice::from_ref(&first), false).await.len();
+                let with_progress = stream(&[first.clone(), progress.clone()], false).await;
+                let frame_len = with_progress.len() - before;
+
+                for partial in [1, 1 + cut % (frame_len - 1), frame_len - 1] {
+                    let mut reader = MetacacheReader::new(&with_progress[..before + partial]);
+                    let (count, report) = progress_observer();
+                    let mut cursor = String::new();
+                    let outcome = next_entry(&mut reader, &mut cursor, &report).await;
+                    prop_assert!(matches!(outcome, PeekOutcome::Ready(Some(entry)) if entry == first));
+                    let outcome = next_entry(&mut reader, &mut cursor, &report).await;
+                    prop_assert!(matches!(outcome, PeekOutcome::Error(rustfs_filemeta::Error::FileCorrupt)));
+                    prop_assert_eq!(count.load(Ordering::Relaxed), 0);
+                    prop_assert!(cursor.is_empty());
+                }
+
+                let wire = stream(&[first.clone(), progress, last.clone()], true).await;
+                let mut reader = MetacacheReader::new(wire.as_slice());
+                let (count, report) = progress_observer();
+                let mut cursor = String::new();
+                let outcome = next_entry(&mut reader, &mut cursor, &report).await;
+                prop_assert!(matches!(outcome, PeekOutcome::Ready(Some(entry)) if entry == first));
+                let outcome = next_entry(&mut reader, &mut cursor, &report).await;
+                prop_assert!(matches!(outcome, PeekOutcome::Ready(Some(entry)) if entry == last));
+                prop_assert_eq!(count.load(Ordering::Relaxed), 1);
+                prop_assert_eq!(cursor, directory);
+                Ok(())
+            })?;
+        }
     }
 }
