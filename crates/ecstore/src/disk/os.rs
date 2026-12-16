@@ -8229,6 +8229,17 @@ fn read_windows_relative_file(file_path: &Path, parent_guard: &ExistingBaseDirec
     Ok(Some(data))
 }
 
+#[cfg(any(unix, windows))]
+pub(crate) fn lock_conditional_file(lock: &std::fs::File) -> io::Result<()> {
+    lock.try_lock().map_err(|error| {
+        let error = match error {
+            std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+            std::fs::TryLockError::Error(error) => error,
+        };
+        DiskError::conditional_file_not_committed(error)
+    })
+}
+
 #[cfg(windows)]
 pub(crate) fn compare_and_update_control_file(
     file_path: &Path,
@@ -8247,12 +8258,13 @@ pub(crate) fn compare_and_update_control_file(
         },
     };
 
+    let not_committed = DiskError::conditional_file_not_committed;
     let parent = file_path
         .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "conditional file has no parent"))?;
-    let parent_guard = lock_windows_directory_tree(parent, publication_root)?;
+        .ok_or_else(|| not_committed(io::Error::new(io::ErrorKind::InvalidInput, "conditional file has no parent")))?;
+    let parent_guard = lock_windows_directory_tree(parent, publication_root).map_err(not_committed)?;
     let lock = open_windows_relative(
-        parent_guard.last_handle()?,
+        parent_guard.last_handle().map_err(not_committed)?,
         std::ffi::OsStr::new(".rustfs-cas.lock"),
         SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -8260,13 +8272,10 @@ pub(crate) fn compare_and_update_control_file(
         FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
         FILE_ATTRIBUTE_NORMAL,
         true,
-    )?;
-    validate_windows_owned_file(&lock)?;
-    match lock.as_file().try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Err(io::Error::from(io::ErrorKind::WouldBlock)),
-        Err(std::fs::TryLockError::Error(err)) => return Err(err),
-    }
+    )
+    .map_err(not_committed)?;
+    validate_windows_owned_file(&lock).map_err(not_committed)?;
+    lock_conditional_file(lock.as_file())?;
 
     let current = read_windows_relative_file(file_path, &parent_guard)?;
     let matches = match (&current, expected) {

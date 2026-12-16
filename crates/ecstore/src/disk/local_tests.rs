@@ -24951,6 +24951,7 @@ fn conditional_file_comparison_requires_an_exact_match_across_chunks() {
 #[cfg(unix)]
 #[tokio::test]
 async fn conditional_file_update_dir_fsync_failure_restores_previous_bytes() {
+    use crate::disk::{Disk, disk_store::LocalDiskWrapper};
     use tempfile::tempdir;
 
     let dir = tempdir().expect("temp dir should be created");
@@ -24970,13 +24971,19 @@ async fn conditional_file_update_dir_fsync_failure_restores_previous_bytes() {
         .get_object_path(RUSTFS_META_BUCKET, HEALING_MARKER_PATH)
         .expect("marker path should resolve");
     let parent = marker_path.parent().expect("marker path should have a parent");
-    os::fsync_dir_recorder::set_failure(parent, ErrorKind::Other);
+    os::fsync_dir_recorder::set_failure(parent, ErrorKind::WouldBlock);
 
+    let disk = Disk::Local(Box::new(LocalDiskWrapper::new(Arc::new(disk), false)));
     let err = disk
-        .compare_and_update_file(RUSTFS_META_BUCKET, HEALING_MARKER_PATH, Some(previous.clone()), Some(successor))
+        .compare_and_update_local_file_while_waiting(
+            RUSTFS_META_BUCKET,
+            HEALING_MARKER_PATH,
+            Some(previous.clone()),
+            Some(successor),
+        )
         .await
         .expect_err("directory fsync failure must fail the CAS update");
-    assert!(matches!(err, DiskError::Io(ref err) if err.kind() == ErrorKind::Other));
+    assert!(matches!(err, DiskError::Io(ref err) if err.kind() == ErrorKind::WouldBlock));
     assert!(
         !err.is_conditional_file_not_committed(),
         "an error after publication rename must remain commit-ambiguous"
@@ -25335,46 +25342,9 @@ fn cancelled_mrf_payload_cas_cannot_overwrite_the_reused_slot() {
     });
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
-async fn conditional_file_update_returns_would_block_when_marker_lock_is_contended() {
-    use rustix::fs::{FlockOperation, flock};
-
-    let dir = tempfile::tempdir().expect("temp dir should be created");
-    let endpoint = Endpoint::try_from(dir.path().to_str().expect("temp dir should be utf8")).expect("endpoint should parse");
-    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
-    ensure_test_volume(&disk, RUSTFS_META_BUCKET).await;
-    let marker_path = disk
-        .get_object_path(RUSTFS_META_BUCKET, HEALING_MARKER_PATH)
-        .expect("marker path should resolve");
-    let lock_path = marker_path
-        .parent()
-        .expect("marker path should have a parent")
-        .join(".rustfs-cas.lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .expect("marker lock should open");
-    flock(&lock, FlockOperation::LockExclusive).expect("marker lock should be held");
-
-    let err = tokio::time::timeout(
-        Duration::from_secs(1),
-        disk.compare_and_update_file(RUSTFS_META_BUCKET, HEALING_MARKER_PATH, None, Some(Bytes::from_static(b"owner"))),
-    )
-    .await
-    .expect("contended conditional update must not block")
-    .expect_err("contended conditional update must retry");
-
-    assert!(matches!(err, DiskError::Io(ref err) if err.kind() == ErrorKind::WouldBlock));
-    assert!(err.is_conditional_file_not_committed(), "lock contention cannot publish target bytes");
-}
-
-#[cfg(windows)]
-#[tokio::test]
-async fn windows_conditional_file_update_returns_would_block_when_marker_lock_is_contended() {
+async fn windows_and_unix_conditional_file_update_retries_after_lock_contention() {
     let dir = tempfile::tempdir().expect("temp dir should be created");
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("temp dir should be utf8")).expect("endpoint should parse");
     let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
@@ -25404,6 +25374,14 @@ async fn windows_conditional_file_update_returns_would_block_when_marker_lock_is
     .expect_err("contended conditional update must retry");
 
     assert!(matches!(err, DiskError::Io(ref err) if err.kind() == ErrorKind::WouldBlock));
+    assert!(err.is_conditional_file_not_committed(), "lock contention cannot publish target bytes");
+    drop(lock);
+    assert_eq!(
+        disk.compare_and_update_file(RUSTFS_META_BUCKET, HEALING_MARKER_PATH, None, Some(Bytes::from_static(b"retry")))
+            .await
+            .expect("lock release allows a retry"),
+        ConditionalFileUpdate::Updated
+    );
 }
 
 #[cfg(target_os = "linux")]

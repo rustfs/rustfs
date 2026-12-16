@@ -9099,7 +9099,7 @@ fn volume_mutation_fence_registry(root: &Path) -> Arc<VolumeMutationFenceRegistr
 }
 
 tokio::task_local! {
-    pub(super) static CANCEL_CONDITIONAL_FILE_ON_DROP: ();
+    pub(super) static SCOPED_CONDITIONAL_FILE_UPDATE: ();
 }
 
 struct MutationCancelOnDrop {
@@ -17140,7 +17140,7 @@ impl DiskAPI for LocalDisk {
         multipart_staging::reject_reserved_anchor(path)?;
         pool_meta_native::reject_raw_path(&self.root, volume, path)?;
         let authority = crate::services::notification_sys::current_mrf_lifecycle_publication();
-        let cancelled = CANCEL_CONDITIONAL_FILE_ON_DROP
+        let cancelled = SCOPED_CONDITIONAL_FILE_UPDATE
             .try_with(|_| Arc::new(AtomicBool::new(false)))
             .ok();
         let _cancel_on_drop = cancelled.as_ref().map(|flag| MutationCancelOnDrop::new(Arc::clone(flag)));
@@ -17167,7 +17167,6 @@ impl DiskAPI for LocalDisk {
         };
         #[cfg(unix)]
         {
-            use rustix::fs::{FlockOperation, flock};
             use std::io::Write as _;
 
             let file_path = self.io_get_object_path(volume, path)?;
@@ -17196,9 +17195,7 @@ impl DiskAPI for LocalDisk {
                     .write(true)
                     .open(&lock_path)
                     .map_err(DiskError::conditional_file_not_committed)?;
-                flock(&lock, FlockOperation::NonBlockingLockExclusive)
-                    .map_err(std::io::Error::from)
-                    .map_err(DiskError::conditional_file_not_committed)?;
+                os::lock_conditional_file(&lock)?;
                 let result = (|| {
                     match std::fs::File::open(&file_path) {
                         Ok(file) => {
@@ -17294,7 +17291,7 @@ impl DiskAPI for LocalDisk {
                     }
                     Ok(ConditionalFileUpdate::Updated)
                 })();
-                let _ = flock(&lock, FlockOperation::Unlock);
+                drop(lock);
                 result
             })
             .await

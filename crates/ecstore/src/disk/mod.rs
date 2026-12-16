@@ -367,8 +367,9 @@ pub enum Disk {
 
 impl Disk {
     /// Compare and update a local checkpoint file with cancellation fenced
-    /// under the same directory lock as publication. If cancellation races
-    /// with publication past that fence, the caller still needs readback.
+    /// under the same directory lock as publication. Disk wrapper rejections
+    /// before the operation starts carry the not-committed marker. A timeout
+    /// after the operation starts may still require readback.
     ///
     /// # Errors
     /// Returns a disk error on failed publication or use on a remote disk.
@@ -382,7 +383,7 @@ impl Disk {
         if !self.is_local() {
             return Err(DiskError::MethodNotAllowed);
         }
-        local::CANCEL_CONDITIONAL_FILE_ON_DROP
+        local::SCOPED_CONDITIONAL_FILE_UPDATE
             .scope((), self.compare_and_update_file(volume, path, expected, replacement))
             .await
     }
