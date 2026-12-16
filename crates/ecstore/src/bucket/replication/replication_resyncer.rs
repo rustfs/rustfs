@@ -8246,7 +8246,9 @@ mod tests {
         assert_eq!(persisted.targets_map["arn:same"].resync_status, ResyncStatusType::ResyncCompleted);
     }
 
-    use super::super::replication_target_boundary::{BucketTarget, BucketTargets, replication_put_object_options};
+    use super::super::replication_target_boundary::{
+        BucketTarget, BucketTargets, TargetCapabilities, replication_put_object_options,
+    };
     use super::*;
     use rustfs_gateway_types::dto::Status;
     use rustfs_gateway_types::persistence::PersistedVersioningConfiguration as VersioningConfiguration;
@@ -8303,7 +8305,7 @@ mod tests {
 
         Arc::new(TargetClient {
             source_bucket: "source".to_owned(),
-            capabilities: crate::bucket::bucket_target_sys::TargetCapabilities::without_default_retention(),
+            capabilities: TargetCapabilities::without_default_retention(),
             endpoint,
             credentials: None,
             bucket: "target-bucket".to_string(),
