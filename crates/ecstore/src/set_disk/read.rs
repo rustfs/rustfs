@@ -373,10 +373,71 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GetObjectDownstreamWriter<W> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MetadataReadPurpose {
+#[derive(Clone, Copy)]
+enum MetadataReadPurpose<'a> {
     FullLayout,
     GetObjectReader,
+    DeleteSource(&'a DeleteSourceRepair),
+}
+
+/// A probe under the DELETE write lock can see an offline peer. Repairing its
+/// source before the mutation finishes competes for that same lock. Once a
+/// permanent delete commits, the delete journal owns offline reconciliation.
+/// Any other exit (including cancellation) keeps normal read-repair admission.
+#[derive(Default)]
+pub(super) struct DeleteSourceRepair(std::sync::OnceLock<Box<PendingDeleteSourceRepair>>);
+
+struct PendingDeleteSourceRepair {
+    runtime: tokio::runtime::Handle,
+    bucket: String,
+    object: String,
+    pool: usize,
+    set: usize,
+}
+
+impl DeleteSourceRepair {
+    fn defer(&self, fi: &FileInfo, errors: &[Option<DiskError>], pool: usize, set: usize) -> bool {
+        if fi.deleted
+            || fi.version_id.is_some()
+            || !errors
+                .iter()
+                .flatten()
+                .all(super::ops::delete_recovery::unavailable_participant)
+        {
+            return false;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return false };
+        self.0
+            .set(Box::new(PendingDeleteSourceRepair {
+                runtime,
+                bucket: fi.volume.clone(),
+                object: fi.name.clone(),
+                pool,
+                set,
+            }))
+            .is_ok()
+    }
+
+    pub(super) fn committed(mut self) {
+        let _ = self.0.take();
+    }
+}
+
+impl Drop for DeleteSourceRepair {
+    fn drop(&mut self) {
+        if let Some(repair) = self.0.take() {
+            let PendingDeleteSourceRepair {
+                runtime,
+                bucket,
+                object,
+                pool,
+                set,
+            } = *repair;
+            runtime.spawn(async move {
+                submit_read_repair_heal(&bucket, &object, None, pool, set, None, "metadata_read_error").await;
+            });
+        }
+    }
 }
 
 /// Upper bound on exact-version reads a latest read spends looking past
@@ -1118,7 +1179,7 @@ impl SetDisks {
         opts: &ObjectOptions,
         read_data: bool,
         allow_early_stop: bool,
-        purpose: MetadataReadPurpose,
+        purpose: MetadataReadPurpose<'_>,
         dangling_read: DanglingRead,
     ) -> Result<GetObjectFileInfo> {
         let vid = opts.version_id.as_deref().unwrap_or_default();
@@ -1156,7 +1217,7 @@ impl SetDisks {
                         || (cached.capability == GetObjectMetadataCacheCapability::QuorumSelected
                             && read_data
                             && allow_early_stop)
-                        || (purpose == MetadataReadPurpose::GetObjectReader
+                        || (matches!(purpose, MetadataReadPurpose::GetObjectReader)
                             && cached.capability == GetObjectMetadataCacheCapability::ConditionOnly
                             && allow_early_stop
                             && crate::object_api::get_object_read_condition_is_terminal(
@@ -1235,7 +1296,7 @@ impl SetDisks {
         // read_metadata_observed (see read_all_fileinfo_early_stop in
         // core/metadata_read.rs); unsafe requests and callers that opt out
         // (allow_early_stop=false) fall back to full-wait.
-        let allow_read_version_coalescing = purpose == MetadataReadPurpose::GetObjectReader
+        let allow_read_version_coalescing = matches!(purpose, MetadataReadPurpose::GetObjectReader)
             && !is_meta_bucket
             && crate::runtime::global::get_metadata_read_version_coalescing_service_ready();
         let metadata_read = async {
@@ -1500,21 +1561,25 @@ impl SetDisks {
                     )
                 )
             });
-            submit_read_repair_heal_with_submitter(
-                ReadRepairHealSubmission {
-                    bucket: &fi.volume,
-                    object: &fi.name,
-                    version_id: version_id.as_deref(),
-                    pool_index: self.pool_index,
-                    set_index: self.set_index,
-                    part_number: None,
-                    reason: "metadata_read_error",
-                    mrf_intent: (has_metadata_corruption && !crate::bucket::utils::is_meta_bucketname(&fi.volume))
-                        .then_some((rustfs_common::mrf_channel::MrfKind::MetadataCorruption, None)),
-                },
-                send_read_repair_heal_request,
-            )
-            .await;
+            if !matches!(purpose, MetadataReadPurpose::DeleteSource(repair)
+                if repair.defer(&fi, &errs, self.pool_index, self.set_index))
+            {
+                submit_read_repair_heal_with_submitter(
+                    ReadRepairHealSubmission {
+                        bucket: &fi.volume,
+                        object: &fi.name,
+                        version_id: version_id.as_deref(),
+                        pool_index: self.pool_index,
+                        set_index: self.set_index,
+                        part_number: None,
+                        reason: "metadata_read_error",
+                        mrf_intent: (has_metadata_corruption && !crate::bucket::utils::is_meta_bucketname(&fi.volume))
+                            .then_some((rustfs_common::mrf_channel::MrfKind::MetadataCorruption, None)),
+                    },
+                    send_read_repair_heal_request,
+                )
+                .await;
+            }
             let mut snapshot = GetObjectFileInfo::owned(fi, parts_metadata, op_online_disks);
             snapshot.set_verified_inline_body(verified_inline_body);
             snapshot
@@ -1691,7 +1756,7 @@ impl SetDisks {
         object: &'a str,
         opts: &'a ObjectOptions,
         read_data: bool,
-        (purpose, parent): (MetadataReadPurpose, DanglingRead),
+        (purpose, parent): (MetadataReadPurpose<'a>, DanglingRead),
         disks: &'a [Option<DiskStore>],
     ) -> futures::future::BoxFuture<'a, Option<GetObjectFileInfo>> {
         async move {
@@ -1957,11 +2022,49 @@ impl SetDisks {
         object: &str,
         opts: &ObjectOptions,
     ) -> (ObjectInfo, FileInfo, usize, Option<StorageError>) {
+        self.get_delete_source_info(bucket, object, opts, None).await
+    }
+
+    pub(super) async fn get_delete_source_info(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        repair: Option<&DeleteSourceRepair>,
+    ) -> (ObjectInfo, FileInfo, usize, Option<StorageError>) {
         // Unversioned/latest-version deletes discard `parts_metadata` and
         // `op_online_disks`, and `latest_early_stop_decision` requires write
         // quorum agreement with zero conflicts, NotFound, or hard errors.
         let allow_early_stop = opts.version_id.as_deref().is_none_or(str::is_empty);
-        let snapshot = match self.get_object_fileinfo(bucket, object, opts, false, allow_early_stop).await {
+        let purpose = match repair {
+            Some(repair)
+                if !crate::bucket::utils::is_meta_bucketname(bucket)
+                    && opts.expected_bucket_incarnation_id.is_some_and(|id| !id.is_nil())
+                    && !opts.versioned
+                    && !opts.version_suspended
+                    && opts.version_id.is_none()
+                    && !opts.delete_marker
+                    && !opts.data_movement
+                    && !opts.replication_request
+                    && !opts.transition.expire_restored
+                    && opts.http_preconditions.is_none() =>
+            {
+                MetadataReadPurpose::DeleteSource(repair)
+            }
+            _ => MetadataReadPurpose::FullLayout,
+        };
+        let snapshot = match self
+            .get_object_fileinfo_gated_inner(
+                bucket,
+                object,
+                opts,
+                false,
+                allow_early_stop,
+                purpose,
+                DanglingRead::KeepQuorumError,
+            )
+            .await
+        {
             Ok(snapshot) => snapshot,
             Err(e) => return (ObjectInfo::default(), FileInfo::default(), 0, Some(e)),
         };
@@ -5416,6 +5519,125 @@ mod metadata_cache_tests {
                     );
                     assert!(!missing.exists(), "the read-only probe must not restore metadata");
                 }
+                release_read_repair_heal_reservation(&reservation).await;
+            });
+        });
+    }
+
+    #[test]
+    fn delete_source_repair_defers_only_offline_unversioned_probes_and_replays_uncommitted_work() {
+        use crate::object_api::{PutObjReader, WriteCompletion};
+        use crate::storage_api_contracts::object::ObjectIO;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let recorder = crate::test_metrics::CapturingRecorder::default();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+                let (dirs, set) = crate::ecstore_validation_blackbox::make_local_set_disks_with_ctx(4, 2, ctx).await;
+                let bucket = format!("delete-source-{}", Uuid::new_v4());
+                let object = "object";
+                for disk in set.disks.read().await.iter().flatten() {
+                    disk.make_volume(&bucket).await.expect("create volume");
+                }
+                set.put_object(
+                    &bucket,
+                    object,
+                    &mut PutObjReader::from_vec(vec![7; 1024]),
+                    &ObjectOptions {
+                        write_completion: WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("commit object");
+                // Observe the real admission boundary without installing a process-wide heal worker.
+                let reservation = reserve_read_repair_heal(&bucket, object, None, 0, 0)
+                    .await
+                    .expect("reserve source");
+                let submissions = || recorder.counter_value("rustfs_heal_read_repair_dedup_total", &[("reason", "duplicate")]);
+                let unavailable = set.disks.write().await[0].take();
+                let opts = ObjectOptions {
+                    expected_bucket_incarnation_id: Some(Uuid::new_v4()),
+                    // Require a full fanout so the injected replica is always observed,
+                    // even if three healthy drives answer first.
+                    incl_free_versions: true,
+                    ..Default::default()
+                };
+                set.get_object_fileinfo_for_object_read(&bucket, object, &opts, false, false)
+                    .await
+                    .expect("normal read at quorum");
+                assert_eq!(submissions(), 1, "normal reads still repair");
+                for other in [
+                    ObjectOptions {
+                        versioned: true,
+                        ..opts.clone()
+                    },
+                    ObjectOptions {
+                        version_suspended: true,
+                        ..opts.clone()
+                    },
+                    ObjectOptions {
+                        replication_request: true,
+                        ..opts.clone()
+                    },
+                    ObjectOptions {
+                        expected_bucket_incarnation_id: None,
+                        ..opts.clone()
+                    },
+                ] {
+                    let before = submissions();
+                    let repair = DeleteSourceRepair::default();
+                    let (_, _, _, err) = set.get_delete_source_info(&bucket, object, &other, Some(&repair)).await;
+                    assert!(err.is_none(), "metadata read failed: {err:?}");
+                    assert_eq!(submissions(), before + 1, "special or unfenced requests still repair immediately");
+                }
+                let before = submissions();
+                let repair = DeleteSourceRepair::default();
+                let (_, _, _, err) = set.get_delete_source_info(&bucket, object, &opts, Some(&repair)).await;
+                assert!(err.is_none(), "metadata read failed: {err:?}");
+                assert_eq!(submissions(), before, "source repair must wait for the delete decision");
+                assert!(repair.0.get().is_some(), "the request must be retained until commit");
+                repair.committed();
+
+                for cancelled in [false, true] {
+                    let before = submissions();
+                    let repair = DeleteSourceRepair::default();
+                    let (_, _, _, err) = set.get_delete_source_info(&bucket, object, &opts, Some(&repair)).await;
+                    assert!(err.is_none(), "metadata read failed: {err:?}");
+                    assert_eq!(submissions(), before);
+                    if cancelled {
+                        let mut pending = Box::pin(async move {
+                            let _repair = repair;
+                            std::future::pending::<()>().await;
+                        });
+                        assert!(futures::poll!(&mut pending).is_pending());
+                        drop(pending);
+                    } else {
+                        drop(repair);
+                    }
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while submissions() == before {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("abandoning the delete must resubmit its deferred repair");
+                    assert_eq!(submissions(), before + 1);
+                }
+                assert_eq!(submissions(), before + 2, "only the uncommitted probes resubmit");
+
+                set.disks.write().await[0] = unavailable;
+                tokio::fs::remove_file(dirs[0].path().join(&bucket).join(object).join("xl.meta"))
+                    .await
+                    .expect("remove one metadata replica");
+                let repair = DeleteSourceRepair::default();
+                let (_, _, _, err) = set.get_delete_source_info(&bucket, object, &opts, Some(&repair)).await;
+                assert!(err.is_none(), "metadata read failed: {err:?}");
+                assert_eq!(submissions(), before + 3, "missing replica on an online drive still repairs");
                 release_read_repair_heal_reservation(&reservation).await;
             });
         });

@@ -93,7 +93,8 @@ pub fn validate_directory_kms_key_id(raw: &str) -> Result<String, ExpressError> 
     let lower = trimmed.to_ascii_lowercase();
     if lower == "aws/s3" || lower.ends_with(":alias/aws/s3") || lower.starts_with("alias/") || lower.contains(":alias/") {
         return Err(ExpressError::InvalidArgument(
-            "Directory buckets require a customer-managed symmetric KMS key ID or ARN; aliases and aws/s3 are not supported".into(),
+            "Directory buckets require a customer-managed symmetric KMS key ID or ARN; aliases and aws/s3 are not supported"
+                .into(),
         ));
     }
     Ok(trimmed.to_owned())
@@ -124,9 +125,7 @@ pub fn validate_bucket_encryption_update(
                 ));
             }
             let raw_key = requested.kms_master_key_id.as_deref().ok_or_else(|| {
-                ExpressError::InvalidArgument(
-                    "KMSMasterKeyID is required for aws:kms on directory buckets".into(),
-                )
+                ExpressError::InvalidArgument("KMSMasterKeyID is required for aws:kms on directory buckets".into())
             })?;
             let canonical = validate_directory_kms_key_id(raw_key)?;
             if let Some(existing) = bound_kms_key
@@ -237,6 +236,7 @@ pub struct DirectoryEncryptionIdentity {
 
 impl DirectoryEncryptionIdentity {
     pub const FORMAT_V1: u8 = 1;
+    pub const FORMAT_WRAPPED: u8 = 2;
 
     #[must_use]
     pub fn aad_bytes(&self) -> Vec<u8> {
@@ -248,6 +248,13 @@ impl DirectoryEncryptionIdentity {
     }
 }
 
+/// The provider is part of the on-disk format. Never try a different provider on unwrap failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WrappedSegmentKey {
+    Local(Vec<u8>),
+    Kms(Vec<u8>),
+}
+
 /// Stored metadata for an encrypted directory object/segment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryObjectEncryptionMeta {
@@ -255,7 +262,8 @@ pub struct DirectoryObjectEncryptionMeta {
     pub kms_key_id: Option<String>,
     pub bucket_key_enabled: bool,
     pub format_version: u8,
-    /// Per-segment wrapped DEK / nonce envelope (never contains plaintext secret in logs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_key: Option<WrappedSegmentKey>,
     pub nonce: [u8; NONCE_LEN],
 }
 
@@ -292,6 +300,12 @@ pub struct DirectoryEncryptionEngine {
     kms_key_versions: RwLock<HashMap<String, u64>>,
 }
 
+impl Drop for DirectoryEncryptionEngine {
+    fn drop(&mut self) {
+        self.master_s3_key.zeroize();
+    }
+}
+
 impl DirectoryEncryptionEngine {
     #[must_use]
     pub fn new(master_s3_key: [u8; 32]) -> Self {
@@ -307,9 +321,7 @@ impl DirectoryEncryptionEngine {
     pub fn set_kms_key_disabled(&self, kms_key_id: &str, disabled: bool) {
         self.disabled_kms_keys.write().insert(kms_key_id.to_owned(), disabled);
         if disabled {
-            self.decrypt_cache
-                .write()
-                .retain(|k, _| k.kms_key_id != kms_key_id);
+            self.decrypt_cache.write().retain(|k, _| k.kms_key_id != kms_key_id);
         }
     }
 
@@ -345,9 +357,7 @@ impl DirectoryEncryptionEngine {
         if let Some(kid) = kms_key_id
             && self.disabled_kms_keys.read().get(kid).copied().unwrap_or(false)
         {
-            return Err(ExpressError::AccessDenied(format!(
-                "KMS key '{kid}' is disabled or unavailable"
-            )));
+            return Err(ExpressError::AccessDenied(format!("KMS key '{kid}' is disabled or unavailable")));
         }
         let mut hasher = Sha256::new();
         hasher.update(b"rustfs-dir-bkt-key-v1:");
@@ -362,10 +372,7 @@ impl DirectoryEncryptionEngine {
     }
 
     /// Derive a unique per-attempt 256-bit segment key from a bucket-scoped key material.
-    fn derive_segment_key_from_bucket_key(
-        bucket_key: &[u8; 32],
-        identity: &DirectoryEncryptionIdentity,
-    ) -> [u8; 32] {
+    fn derive_segment_key_from_bucket_key(bucket_key: &[u8; 32], identity: &DirectoryEncryptionIdentity) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(b"rustfs-dir-seg-key-v2:");
         hasher.update(bucket_key);
@@ -385,6 +392,24 @@ impl DirectoryEncryptionEngine {
         bucket_key_enabled: bool,
         plaintext: &[u8],
     ) -> Result<(Vec<u8>, DirectoryObjectEncryptionMeta), ExpressError> {
+        self.seal_segment_owned(identity, algorithm, kms_key_id, bucket_key_enabled, plaintext.to_vec())
+    }
+
+    /// Physical length of one sealed segment. Its nonce is stored in the metadata.
+    #[must_use]
+    pub fn sealed_segment_len(plaintext_len: u64) -> Option<u64> {
+        plaintext_len.checked_add(AES_256_GCM.tag_len() as u64)
+    }
+
+    /// Seal a request buffer in place when the writer no longer needs the plaintext.
+    pub fn seal_segment_owned(
+        &self,
+        identity: &DirectoryEncryptionIdentity,
+        algorithm: DirectorySseAlgorithm,
+        kms_key_id: Option<&str>,
+        bucket_key_enabled: bool,
+        mut buf: Vec<u8>,
+    ) -> Result<(Vec<u8>, DirectoryObjectEncryptionMeta), ExpressError> {
         let mut bucket_key = self.derive_bucket_key(identity.bucket_instance_id, algorithm, kms_key_id)?;
         let mut key_bytes = Self::derive_segment_key_from_bucket_key(&bucket_key, identity);
         bucket_key.zeroize();
@@ -396,13 +421,10 @@ impl DirectoryEncryptionEngine {
         key_bytes.zeroize();
         let key = LessSafeKey::new(unbound);
         let aad_bytes = identity.aad_bytes();
-        let mut buf = plaintext.to_vec();
-        key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce_bytes),
-            Aad::from(&aad_bytes),
-            &mut buf,
-        )
-        .map_err(|_| ExpressError::InternalError("Segment encryption failed".into()))?;
+        buf.try_reserve(AES_256_GCM.tag_len())
+            .map_err(|_| ExpressError::ServiceUnavailable("Insufficient space for segment tag".into()))?;
+        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(&aad_bytes), &mut buf)
+            .map_err(|_| ExpressError::InternalError("Segment encryption failed".into()))?;
 
         Ok((
             buf,
@@ -411,6 +433,7 @@ impl DirectoryEncryptionEngine {
                 kms_key_id: kms_key_id.map(ToOwned::to_owned),
                 bucket_key_enabled,
                 format_version: identity.format_version,
+                wrapped_key: None,
                 nonce: nonce_bytes,
             },
         ))
@@ -426,14 +449,26 @@ impl DirectoryEncryptionEngine {
         now_unix: i64,
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, ExpressError> {
+        self.open_segment_owned(identity, meta, principal, policy_epoch, now_unix, ciphertext.to_vec())
+    }
+
+    /// Consume the ciphertext allocation and return the authenticated plaintext in place.
+    pub fn open_segment_owned(
+        &self,
+        identity: &DirectoryEncryptionIdentity,
+        meta: &DirectoryObjectEncryptionMeta,
+        principal: &str,
+        policy_epoch: u64,
+        now_unix: i64,
+        mut buf: Vec<u8>,
+    ) -> Result<Vec<u8>, ExpressError> {
         let mut bucket_key = if meta.algorithm == DirectorySseAlgorithm::AwsKms {
-            let kid = meta.kms_key_id.as_deref().ok_or_else(|| {
-                ExpressError::InternalError("Encrypted SSE-KMS segment missing kms_key_id".into())
-            })?;
+            let kid = meta
+                .kms_key_id
+                .as_deref()
+                .ok_or_else(|| ExpressError::InternalError("Encrypted SSE-KMS segment missing kms_key_id".into()))?;
             if self.disabled_kms_keys.read().get(kid).copied().unwrap_or(false) {
-                return Err(ExpressError::AccessDenied(format!(
-                    "KMS key '{kid}' is disabled"
-                )));
+                return Err(ExpressError::AccessDenied(format!("KMS key '{kid}' is disabled")));
             }
             let key_version = self.kms_key_versions.read().get(kid).copied().unwrap_or(1);
             let cache_key = DecryptCacheKey {
@@ -477,15 +512,12 @@ impl DirectoryEncryptionEngine {
         key_bytes.zeroize();
         let key = LessSafeKey::new(unbound);
         let aad_bytes = identity.aad_bytes();
-        let mut buf = ciphertext.to_vec();
         let plain = key
-            .open_in_place(
-                Nonce::assume_unique_for_key(meta.nonce),
-                Aad::from(&aad_bytes),
-                &mut buf,
-            )
+            .open_in_place(Nonce::assume_unique_for_key(meta.nonce), Aad::from(&aad_bytes), &mut buf)
             .map_err(|_| ExpressError::InternalError("Segment decryption integrity check failed".into()))?;
-        Ok(plain.to_vec())
+        let len = plain.len();
+        buf.truncate(len);
+        Ok(buf)
     }
 }
 

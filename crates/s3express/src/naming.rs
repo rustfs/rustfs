@@ -187,9 +187,7 @@ pub fn validate_directory_access_point_name(
         || !starts_and_ends_alnum(base_name)
         || !starts_and_ends_alnum(az_id)
     {
-        return Err(ExpressError::InvalidArgument(
-            "Invalid directory bucket access point name syntax".into(),
-        ));
+        return Err(ExpressError::InvalidArgument("Invalid directory bucket access point name syntax".into()));
     }
     if let Some(expected) = expected_az_id
         && az_id != expected
@@ -262,9 +260,7 @@ pub fn validate_directory_list_params(
     if let Some(sa) = start_after
         && !sa.is_empty()
     {
-        return Err(ExpressError::InvalidArgument(
-            "start-after is not supported for directory buckets".into(),
-        ));
+        return Err(ExpressError::InvalidArgument("start-after is not supported for directory buckets".into()));
     }
     if let Some(d) = delimiter
         && !d.is_empty()
@@ -297,9 +293,7 @@ pub fn validate_rename_key(key: &str, label: &str) -> Result<(), ExpressError> {
         )));
     }
     if key.len() > 1024 {
-        return Err(ExpressError::InvalidArgument(format!(
-            "{label} key exceeds maximum length of 1024 bytes"
-        )));
+        return Err(ExpressError::InvalidArgument(format!("{label} key exceeds maximum length of 1024 bytes")));
     }
     Ok(())
 }
@@ -331,8 +325,7 @@ pub fn parse_rename_source(raw_header: &str, _current_bucket: &str) -> Result<St
 }
 
 fn is_lower_alnum_hyphen(s: &str) -> bool {
-    s.bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn starts_and_ends_alnum(s: &str) -> bool {
@@ -342,8 +335,7 @@ fn starts_and_ends_alnum(s: &str) -> bool {
     }
     let first = b[0];
     let last = b[b.len() - 1];
-    (first.is_ascii_lowercase() || first.is_ascii_digit())
-        && (last.is_ascii_lowercase() || last.is_ascii_digit())
+    (first.is_ascii_lowercase() || first.is_ascii_digit()) && (last.is_ascii_lowercase() || last.is_ascii_digit())
 }
 
 #[cfg(test)]

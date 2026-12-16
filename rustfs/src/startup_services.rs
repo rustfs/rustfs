@@ -81,6 +81,7 @@ pub(crate) async fn init_embedded_startup_runtime_services(
             .map_err(|err| std::io::Error::other(format!("IAM bootstrap setup: {err}")))?;
         init_embedded_notification_runtime(endpoint_pools, buckets).await;
 
+        crate::app::express_usecase::spawn_maintenance(server_ctx.clone(), ctx.clone());
         Ok(EmbeddedStartupServiceRuntime {
             vector_maintenance: crate::app::vector_usecase::maintenance::spawn(
                 server_ctx.clone(),
@@ -148,6 +149,7 @@ pub(crate) async fn init_startup_runtime_services(
         let table_maintenance = maintenance_config
             .map(|config| crate::table_catalog::PeriodicMaintenanceRuntime::spawn(config, server_ctx.clone(), &ctx));
 
+        crate::app::express_usecase::spawn_maintenance(server_ctx.clone(), ctx.clone());
         Ok(StartupServiceRuntime {
             vector_maintenance: crate::app::vector_usecase::maintenance::spawn(
                 server_ctx.clone(),

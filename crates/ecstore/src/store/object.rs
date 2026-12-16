@@ -1048,6 +1048,16 @@ pub struct PreparedGetObjectReader {
 }
 
 impl PreparedGetObjectReader {
+    /// True only while this prepared snapshot still holds a live namespace
+    /// read lock. A caller coordinating two objects must check at the join
+    /// point, before relying on a lookup that completed earlier.
+    #[must_use]
+    pub fn has_live_read_lock(&self) -> bool {
+        self.read_lock_guard
+            .as_ref()
+            .is_some_and(|guard| !guard.is_lock_lost() && !guard.guard.as_ref().is_released())
+    }
+
     /// Returns the fresh metadata snapshot protected by this prepared read.
     pub fn object_info(&self) -> &ObjectInfo {
         self.metadata.object_info()
@@ -15560,7 +15570,14 @@ mod tests {
             .await
             .expect("prepared reader metadata should resolve");
         assert_prepared_reader_blocks_writer(&store, bucket, object).await;
+        assert!(prepared.has_live_read_lock());
         assert_eq!(prepared.into_object_info().size, payload.len() as i64);
+
+        let unlocked = store
+            .prepare_get_object_reader(bucket, object, None, HeaderMap::new(), &put_opts)
+            .await
+            .expect("a caller-managed snapshot has no read guard");
+        assert!(!unlocked.has_live_read_lock());
 
         drop(acquire_prepared_reader_writer(&store, bucket, object).await);
     }

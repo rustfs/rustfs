@@ -112,9 +112,7 @@ impl Served for dto::DeleteBucketPolicy {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let bucket = request.input().bucket.as_str();
-            if let Some(target) =
-                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), bucket).await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), bucket).await? {
                 return super::s3_express::execute_delete_bucket_policy(context.as_deref(), &target).await;
             }
             DefaultBucketUsecase::with_context(context)
@@ -142,10 +140,7 @@ impl Served for dto::PutBucketPolicy {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
-            if let Some(target) =
-                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
-                    .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
                 return super::s3_express::execute_put_bucket_policy(context.as_deref(), &target, &input.policy).await;
             }
             DefaultBucketUsecase::with_context(context)
@@ -173,10 +168,7 @@ impl Served for dto::GetBucketPolicy {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
-            if let Some(target) =
-                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
-                    .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
                 return super::s3_express::execute_get_bucket_policy(context.as_deref(), &target).await;
             }
             let output = DefaultBucketUsecase::with_context(context)

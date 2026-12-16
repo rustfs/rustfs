@@ -62,10 +62,7 @@ impl Served for dto::GetBucketLifecycleConfiguration {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
-            if let Some(target) =
-                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
-                    .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
                 return super::s3_express::execute_get_bucket_lifecycle(context.as_deref(), &target).await;
             }
             let output = DefaultBucketUsecase::with_context(context)
@@ -236,13 +233,10 @@ impl Served for dto::PutBucketLifecycleConfiguration {
         Box::pin(async move {
             let dates = request.context().lifecycle_request_dates().cloned();
             let input = request.into_input();
-            if let Some(target) =
-                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
-                    .await
-            {
-                let cfg = input.lifecycle_configuration.ok_or_else(|| {
-                    rustfs_s3_types::s3_error!(MalformedXML, "PutBucketLifecycleConfiguration requires a body")
-                })?;
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+                let cfg = input
+                    .lifecycle_configuration
+                    .ok_or_else(|| rustfs_s3_types::s3_error!(MalformedXML, "PutBucketLifecycleConfiguration requires a body"))?;
                 return super::s3_express::execute_put_bucket_lifecycle(context.as_deref(), &target, cfg).await;
             }
             let prepared = prepare_lifecycle_configuration(input.lifecycle_configuration, dates.as_deref());
@@ -271,9 +265,7 @@ impl Served for dto::DeleteBucketLifecycle {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let bucket = request.input().bucket.as_str();
-            if let Some(target) =
-                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), bucket).await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), bucket).await? {
                 return super::s3_express::execute_delete_bucket_lifecycle(context.as_deref(), &target).await;
             }
             let output = DefaultBucketUsecase::with_context(context)

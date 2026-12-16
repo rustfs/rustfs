@@ -2435,9 +2435,10 @@ fn marker_source_to_repair(
 }
 
 fn unavailable(error: &DiskError) -> bool {
-    if unsupported_recovery(error) {
-        return true;
-    }
+    unsupported_recovery(error) || unavailable_participant(error)
+}
+
+pub(in crate::set_disk) fn unavailable_participant(error: &DiskError) -> bool {
     match error {
         DiskError::DiskNotFound
         | DiskError::FaultyDisk
@@ -4671,6 +4672,48 @@ mod tests {
             .delete_bucket(bucket, &DeleteBucketOptions::default())
             .await
             .expect("proof collection follows complete convergence");
+    }
+
+    #[tokio::test]
+    async fn delete_source_repair_committed_delete_reconciles_a_returning_offline_replica() {
+        let bucket = "recover-offline-delete-source";
+        let (dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, &[25; 4096], false).await;
+        let incarnation = store.bucket_incarnation_id_from_disk(bucket).await.expect("bucket identity");
+        let set = &store.pools[0].disk_set[0];
+        let metadata = |idx: usize| dirs[idx].path().join(bucket).join("object").join(STORAGE_FORMAT_FILE);
+        assert!(metadata(0).exists(), "the offline drive starts with live data");
+        set.disks.write().await[0] = None;
+        store
+            .delete_object(bucket, "object", ObjectOptions::default())
+            .await
+            .expect("commit a permanent delete");
+        assert!(metadata(0).exists(), "an offline replica cannot participate");
+        assert!((1..4).all(|idx| !metadata(idx).exists()), "online replicas committed the delete");
+        assert!(
+            store
+                .ctx
+                .delete_recovery_hints()
+                .is_pending(&crate::store::delete_recovery_runtime::DeleteRecoveryKey {
+                    pool: 0,
+                    set: 0,
+                    bucket: bucket.to_owned(),
+                    object: "object".to_owned(),
+                    incarnation: Some(incarnation),
+                }),
+            "the delete journal must retain responsibility for the offline peer"
+        );
+        set.disks.write().await[0] = Some(disks[0].clone());
+        store
+            .recover_delete_transactions(bucket, &HealOpts::default())
+            .await
+            .expect("adopt committed delete");
+        assert!((0..4).all(|idx| !metadata(idx).exists()), "no replica may resurrect the old generation");
+        let error = store
+            .get_object_info(bucket, "object", &ObjectOptions::default())
+            .await
+            .expect_err("object remains deleted");
+        assert!(crate::error::is_err_object_not_found(&error), "expected confirmed absence: {error:?}");
     }
 
     #[tokio::test]

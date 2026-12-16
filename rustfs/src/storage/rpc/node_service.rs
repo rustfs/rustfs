@@ -217,8 +217,10 @@ static NODE_CAPABILITY_SERVER_EPOCH: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4
 // v3 additionally promises the v6 tier-delete dispatch-manifest policy; v4
 // promises the sticky per-target decommission capacity fence; v5 supports
 // conditional transition-state repair and preserves its destination binding.
+// v6 also preserves directory pool identities and pending segment reservations.
+// v7 preserves paged directory snapshot manifests across subsequent writes.
 // Normal object operations reuse the periodic topology capability probe.
-const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = 5;
+const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = crate::storage::storage_api::NotificationSys::CROSS_POOL_FENCE_POLICY_VERSION;
 
 fn encode_heal_capability_response(
     topology_member: &str,
@@ -3729,10 +3731,10 @@ mod tests {
     }
 
     use super::{
-        CROSS_POOL_FENCE_SUPPORTED_VERSION, CollectMetricsOpts, DiskStore, Error, HEAL_CONTROL_PAYLOAD_MAX_SIZE,
-        KMS_SIGNAL_SUBSYSTEM, MetricType, Node as _, NodeService, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS,
-        SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION, SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION, SCANNER_PUBLICATION_LEASE_TTL_MS,
-        SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, STORAGE_CLASS_SUB_SYS, admit_heal_control_replay,
+        CollectMetricsOpts, DiskStore, Error, HEAL_CONTROL_PAYLOAD_MAX_SIZE, KMS_SIGNAL_SUBSYSTEM, MetricType, Node as _,
+        NodeService, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION,
+        SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION, SCANNER_PUBLICATION_LEASE_TTL_MS, SERVICE_SIGNAL_REFRESH_CONFIG,
+        SERVICE_SIGNAL_RELOAD_DYNAMIC, STORAGE_CLASS_SUB_SYS, admit_heal_control_replay,
         background_rebalance_start_error_message, execute_heal_control_envelope_with_manager,
         initialize_heal_topology_fingerprint, initialize_heal_topology_fingerprint_with_probe,
         is_rebalance_start_fleet_proof_retryable, legacy_scanner_activity_response, make_heal_control_server,
@@ -7716,7 +7718,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cross_pool_fence_probe_authenticates_supported_v4_state() {
+    async fn cross_pool_fence_probe_advertises_v7_directory_manifest_support() {
         let _ = rustfs_credentials::set_global_rpc_secret("cross-pool-fence-node-service-test-secret".to_string());
         let endpoints = heal_control_test_endpoints_with_coordinator("node-0", true);
         assert!(
@@ -7781,7 +7783,7 @@ mod tests {
 
         assert!(response.success);
         assert_eq!(response.error_info, None);
-        assert_eq!(&response.result[..4], &CROSS_POOL_FENCE_SUPPORTED_VERSION.to_be_bytes());
+        assert_eq!(&response.result[..4], &7_u32.to_be_bytes());
         let (topology_member, process_epoch) = rustfs_protos::decode_remote_version_state_capability(&response.result[4..])
             .expect("capability identity should decode");
         assert_eq!(topology_member, "node-a:9000");

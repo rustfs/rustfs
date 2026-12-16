@@ -73,12 +73,7 @@ impl Served for dto::HeadObject {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            if let Some(target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
-                context.as_deref(),
-                request.input().bucket.as_str(),
-            )
-            .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
                 return super::s3_express::execute_head_object(context.as_deref(), &target, request.into_input()).await;
             }
             if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
@@ -135,12 +130,7 @@ impl Served for dto::GetObject {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            if let Some(target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
-                context.as_deref(),
-                request.input().bucket.as_str(),
-            )
-            .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
                 return super::s3_express::execute_get_object(context.as_deref(), envelope, &target, request.into_input()).await;
             }
             if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
@@ -184,10 +174,7 @@ impl Served for dto::GetObjectAttributes {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
-            if let Some(target) =
-                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
-                    .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
                 return super::s3_express::execute_get_object_attributes(context.as_deref(), &target, input).await;
             }
             let fields = GetObjectAttributesFields {

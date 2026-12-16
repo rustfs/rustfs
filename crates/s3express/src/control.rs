@@ -41,23 +41,48 @@ pub const S3_CONTROL_XMLNS: &str = "http://awss3control.amazonaws.com/doc/2018-0
 /// Classified S3 Control operation routed from HTTP method, path, and query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum S3ControlRoute {
-    CreateAccessPoint { name: String },
-    GetAccessPoint { name: String },
-    DeleteAccessPoint { name: String },
+    CreateAccessPoint {
+        name: String,
+    },
+    GetAccessPoint {
+        name: String,
+    },
+    DeleteAccessPoint {
+        name: String,
+    },
     ListAccessPointsForDirectoryBuckets {
         directory_bucket: Option<String>,
         next_token: Option<String>,
         max_results: usize,
     },
-    PutAccessPointPolicy { name: String },
-    GetAccessPointPolicy { name: String },
-    DeleteAccessPointPolicy { name: String },
-    PutAccessPointScope { name: String },
-    GetAccessPointScope { name: String },
-    DeleteAccessPointScope { name: String },
-    TagResource { resource_arn: String },
-    UntagResource { resource_arn: String, tag_keys: Vec<String> },
-    ListTagsForResource { resource_arn: String },
+    PutAccessPointPolicy {
+        name: String,
+    },
+    GetAccessPointPolicy {
+        name: String,
+    },
+    DeleteAccessPointPolicy {
+        name: String,
+    },
+    PutAccessPointScope {
+        name: String,
+    },
+    GetAccessPointScope {
+        name: String,
+    },
+    DeleteAccessPointScope {
+        name: String,
+    },
+    TagResource {
+        resource_arn: String,
+    },
+    UntagResource {
+        resource_arn: String,
+        tag_keys: Vec<String>,
+    },
+    ListTagsForResource {
+        resource_arn: String,
+    },
 }
 
 impl S3ControlRoute {
@@ -116,7 +141,9 @@ pub fn parse_s3_control_route(method: &Method, path: &str, query: Option<&str>) 
 
     if path == "/v20180820/accesspointfordirectory" {
         if *method != Method::GET {
-            return Err(ExpressError::MethodNotAllowed("Expected GET for ListAccessPointsForDirectoryBuckets".into()));
+            return Err(ExpressError::MethodNotAllowed(
+                "Expected GET for ListAccessPointsForDirectoryBuckets".into(),
+            ));
         }
         let directory_bucket = qparams.get("directoryBucket").and_then(|v| v.first()).cloned();
         let next_token = qparams.get("nextToken").and_then(|v| v.first()).cloned();
@@ -195,8 +222,8 @@ pub struct CreateAccessPointXmlInput {
 /// Uses a real streaming XML parser (`quick-xml`) so namespaces/attributes (`<Scope xmlns="...">`)
 /// are handled accurately and malformed/unclosed XML is rejected with `400 MalformedXML`.
 pub fn parse_create_access_point_xml(body: &[u8]) -> Result<CreateAccessPointXmlInput, ExpressError> {
-    let text = std::str::from_utf8(body)
-        .map_err(|_| ExpressError::MalformedXml("Invalid UTF-8 in CreateAccessPointRequest".into()))?;
+    let text =
+        std::str::from_utf8(body).map_err(|_| ExpressError::MalformedXml("Invalid UTF-8 in CreateAccessPointRequest".into()))?;
     let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);
 
@@ -370,8 +397,7 @@ pub fn parse_access_point_scope_xml(body: &[u8]) -> Result<AccessPointScope, Exp
 
 /// Parse `TagResource` XML body (`<Tags><Tag><Key>..</Key><Value>..</Value></Tag></Tags>`).
 pub fn parse_tag_resource_xml(body: &[u8]) -> Result<BTreeMap<String, String>, ExpressError> {
-    let text = std::str::from_utf8(body)
-        .map_err(|_| ExpressError::MalformedXml("Invalid UTF-8 in TagResourceRequest".into()))?;
+    let text = std::str::from_utf8(body).map_err(|_| ExpressError::MalformedXml("Invalid UTF-8 in TagResourceRequest".into()))?;
     let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);
     let mut stack: Vec<String> = Vec::new();
@@ -462,10 +488,7 @@ pub fn render_get_access_point_xml(ap: &AccessPointRecord) -> String {
 
 /// Render `ListAccessPointsForDirectoryBucketsResult` XML response.
 #[must_use]
-pub fn render_list_directory_access_points_xml(
-    items: &[&AccessPointRecord],
-    next_token: Option<&str>,
-) -> String {
+pub fn render_list_directory_access_points_xml(items: &[&AccessPointRecord], next_token: Option<&str>) -> String {
     let mut entries = String::new();
     for ap in items {
         entries.push_str(&format!(
@@ -517,11 +540,7 @@ pub fn render_get_access_point_scope_xml(scope: &AccessPointScope) -> String {
 pub fn render_list_tags_xml(tags: &BTreeMap<String, String>) -> String {
     let mut items = String::new();
     for (k, v) in tags {
-        items.push_str(&format!(
-            "<Tag><Key>{}</Key><Value>{}</Value></Tag>",
-            xml_escape(k),
-            xml_escape(v)
-        ));
+        items.push_str(&format!("<Tag><Key>{}</Key><Value>{}</Value></Tag>", xml_escape(k), xml_escape(v)));
     }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><ListTagsForResourceResult xmlns="{S3_CONTROL_XMLNS}"><Tags>{items}</Tags></ListTagsForResourceResult>"#
@@ -567,16 +586,66 @@ mod tests {
             (Method::PUT, "/v20180820/accesspoint/ap--use1-az4--xa-s3", None, "CreateAccessPoint"),
             (Method::GET, "/v20180820/accesspoint/ap--use1-az4--xa-s3", None, "GetAccessPoint"),
             (Method::DELETE, "/v20180820/accesspoint/ap--use1-az4--xa-s3", None, "DeleteAccessPoint"),
-            (Method::GET, "/v20180820/accesspointfordirectory", Some("directoryBucket=b--use1-az4--x-s3&maxResults=50"), "ListAccessPointsForDirectoryBuckets"),
-            (Method::PUT, "/v20180820/accesspoint/ap--use1-az4--xa-s3/policy", None, "PutAccessPointPolicy"),
-            (Method::GET, "/v20180820/accesspoint/ap--use1-az4--xa-s3/policy", None, "GetAccessPointPolicy"),
-            (Method::DELETE, "/v20180820/accesspoint/ap--use1-az4--xa-s3/policy", None, "DeleteAccessPointPolicy"),
-            (Method::PUT, "/v20180820/accesspoint/ap--use1-az4--xa-s3/scope", None, "PutAccessPointScope"),
-            (Method::GET, "/v20180820/accesspoint/ap--use1-az4--xa-s3/scope", None, "GetAccessPointScope"),
-            (Method::DELETE, "/v20180820/accesspoint/ap--use1-az4--xa-s3/scope", None, "DeleteAccessPointScope"),
-            (Method::POST, "/v20180820/tags/arn%3Aaws%3As3express%3Aus-east-1%3A123%3Abucket%2Fb--use1-az4--x-s3", None, "TagResource"),
-            (Method::DELETE, "/v20180820/tags/arn%3Aaws%3As3express%3Aus-east-1%3A123%3Abucket%2Fb--use1-az4--x-s3", Some("tagKeys=env&tagKeys=team"), "UntagResource"),
-            (Method::GET, "/v20180820/tags/arn%3Aaws%3As3express%3Aus-east-1%3A123%3Abucket%2Fb--use1-az4--x-s3", None, "ListTagsForResource"),
+            (
+                Method::GET,
+                "/v20180820/accesspointfordirectory",
+                Some("directoryBucket=b--use1-az4--x-s3&maxResults=50"),
+                "ListAccessPointsForDirectoryBuckets",
+            ),
+            (
+                Method::PUT,
+                "/v20180820/accesspoint/ap--use1-az4--xa-s3/policy",
+                None,
+                "PutAccessPointPolicy",
+            ),
+            (
+                Method::GET,
+                "/v20180820/accesspoint/ap--use1-az4--xa-s3/policy",
+                None,
+                "GetAccessPointPolicy",
+            ),
+            (
+                Method::DELETE,
+                "/v20180820/accesspoint/ap--use1-az4--xa-s3/policy",
+                None,
+                "DeleteAccessPointPolicy",
+            ),
+            (
+                Method::PUT,
+                "/v20180820/accesspoint/ap--use1-az4--xa-s3/scope",
+                None,
+                "PutAccessPointScope",
+            ),
+            (
+                Method::GET,
+                "/v20180820/accesspoint/ap--use1-az4--xa-s3/scope",
+                None,
+                "GetAccessPointScope",
+            ),
+            (
+                Method::DELETE,
+                "/v20180820/accesspoint/ap--use1-az4--xa-s3/scope",
+                None,
+                "DeleteAccessPointScope",
+            ),
+            (
+                Method::POST,
+                "/v20180820/tags/arn%3Aaws%3As3express%3Aus-east-1%3A123%3Abucket%2Fb--use1-az4--x-s3",
+                None,
+                "TagResource",
+            ),
+            (
+                Method::DELETE,
+                "/v20180820/tags/arn%3Aaws%3As3express%3Aus-east-1%3A123%3Abucket%2Fb--use1-az4--x-s3",
+                Some("tagKeys=env&tagKeys=team"),
+                "UntagResource",
+            ),
+            (
+                Method::GET,
+                "/v20180820/tags/arn%3Aaws%3As3express%3Aus-east-1%3A123%3Abucket%2Fb--use1-az4--x-s3",
+                None,
+                "ListTagsForResource",
+            ),
         ];
         for (m, p, q, expected) in cases {
             assert!(claims_s3_control_request(p));

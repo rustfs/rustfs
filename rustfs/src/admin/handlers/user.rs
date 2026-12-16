@@ -457,7 +457,9 @@ impl Operation for SetUserStatus {
             .set_user_status(ak, status.clone())
             .await
             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("failed to set user status: {e}")))?;
-        crate::app::express_usecase::revoke_express_principal_cluster_wide(None, ak).await;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation =
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(revocation_context.as_deref(), [ak]).await;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "iam-user".to_string(),
@@ -488,6 +490,7 @@ impl Operation for SetUserStatus {
                 "admin user state"
             );
         }
+        revocation?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
@@ -600,7 +603,9 @@ impl Operation for RemoveUser {
         }
 
         iam_store.delete_user(ak, true).await.map_err(iam_error_to_s3_error)?;
-        crate::app::express_usecase::revoke_express_principal_cluster_wide(None, ak).await;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation =
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(revocation_context.as_deref(), [ak]).await;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "iam-user".to_string(),
@@ -627,6 +632,7 @@ impl Operation for RemoveUser {
                 "admin user state"
             );
         }
+        revocation?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));

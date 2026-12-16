@@ -113,10 +113,7 @@ impl Served for dto::HeadBucket {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
-            if let Some(target) =
-                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
-                    .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
                 return super::s3_express::execute_head_bucket(context.as_deref(), &target).await;
             }
             let output = DefaultBucketUsecase::with_context(context).execute_head_bucket(input).await?;
@@ -157,7 +154,10 @@ impl Served for dto::CreateBucket {
                     "CreateBucket on an S3 Express endpoint requires a Directory BucketConfiguration"
                 ));
             }
-            if crate::app::express_usecase::ExpressUsecase::is_directory_bucket(context.as_deref(), input.bucket.as_str()).await {
+            if super::ExpressUsecase::is_directory_bucket(context.as_deref(), input.bucket.as_str())
+                .await
+                .map_err(super::express_err_to_s3_error)?
+            {
                 return Err(s3_error!(
                     BucketAlreadyExists,
                     "Bucket name is already owned by an active S3 Express directory bucket"
@@ -251,10 +251,7 @@ impl Served for dto::DeleteBucket {
         Box::pin(async move {
             reject_unsupported_delete_bucket_query(request.context().raw_query())?;
             let input = request.into_input();
-            if let Some(target) =
-                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
-                    .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
                 return super::s3_express::execute_delete_bucket(context.as_deref(), &target).await;
             }
             let output = DefaultBucketUsecase::with_context(context)

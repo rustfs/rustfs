@@ -27,6 +27,7 @@
 
 use super::{DiskStore, HealDiskExt as _, local_disk_map_read};
 use crate::heal::manager::{HealManager, MrfRepairNoticeTarget};
+use crate::heal::storage::MrfSetReadiness;
 use crate::heal::storage_api::{
     EcstoreMrfLifecycleWriterFleetProofToken, ecstore_acquire_mrf_lifecycle_writer_fleet_proof, ecstore_is_meta_bucketname,
     ecstore_mrf_lifecycle_writer_fleet_proof_current, ecstore_mrf_lifecycle_writer_fleet_proof_matches,
@@ -2946,6 +2947,81 @@ async fn replay_into(
     }
 }
 
+/// Peer boot notifications can precede disk registration. Readiness gates
+/// early wakes only. Due work follows the normal retry clock.
+#[derive(Default)]
+struct MrfRecoveryMonitor {
+    previous: Option<MrfSetReadiness>,
+    legacy_counts: HashMap<(u32, u32), usize>,
+    pending_global_wake: bool,
+}
+
+impl MrfRecoveryMonitor {
+    fn observe(
+        &mut self,
+        sample: MrfSetReadiness,
+        peer: bool,
+        writes: &mut PartialWrites,
+        in_flight: impl FnOnce() -> Option<HashSet<MrfDurableRepairAnchor>>,
+    ) -> bool {
+        self.pending_global_wake |= peer;
+        let all_ready = sample.all_ready && !sample.ready.is_empty();
+        let global = all_ready && self.pending_global_wake;
+        if global {
+            self.pending_global_wake = false;
+        }
+        if peer {
+            if !sample.ready.is_empty() {
+                writes.wake_ready_scopes(&sample.ready, all_ready, in_flight().as_ref());
+            }
+        } else if let Some(previous) = &self.previous {
+            let recovered: HashSet<_> = sample.ready.difference(&previous.ready).copied().collect();
+            let include_unscoped = all_ready && !previous.all_ready;
+            if !recovered.is_empty() || include_unscoped {
+                writes.wake_ready_scopes(&recovered, include_unscoped, in_flight().as_ref());
+            }
+        }
+        self.previous = Some(sample);
+        global
+    }
+
+    async fn check(&mut self, manager: &HealManager, runtime: &mut MrfRuntime, peer: bool) {
+        if runtime.partial_writes.depth() == 0 && runtime.backoff_until.is_none() && self.legacy_counts.is_empty() {
+            self.previous = None;
+            self.pending_global_wake = false;
+            return;
+        }
+        if let Some(sample) = manager.mrf_set_readiness().await {
+            if self.observe(sample, peer, &mut runtime.partial_writes, || manager.try_in_flight_durable_mrf_anchors()) {
+                runtime.backoff_until = None;
+            }
+            return;
+        }
+        // Legacy providers have no configured widths. Keep their original
+        // peer and online-count wake behavior.
+        if peer {
+            runtime.backoff_until = None;
+            let in_flight = manager.try_in_flight_durable_mrf_anchors();
+            runtime.partial_writes.wake_all_active_scopes(in_flight.as_ref());
+        } else if runtime.partial_writes.depth() > 0 || !self.legacy_counts.is_empty() {
+            let mut recovered = HashSet::new();
+            for (scope, online) in manager.online_drive_counts_by_set().await {
+                if self
+                    .legacy_counts
+                    .insert(scope, online)
+                    .is_some_and(|previous| online > previous)
+                {
+                    recovered.insert(scope);
+                }
+            }
+            if !recovered.is_empty() {
+                let in_flight = manager.try_in_flight_durable_mrf_anchors();
+                runtime.partial_writes.wake_recovered_scopes(&recovered, in_flight.as_ref());
+            }
+        }
+    }
+}
+
 /// Replay the journal, then keep draining the channel into the heal manager
 /// while persisting the pending snapshot.
 async fn run_mrf_consumer(
@@ -3012,7 +3088,8 @@ async fn run_mrf_consumer_with_stop(
     let mut flush_tick = heal_runtime.interval_delay(runtime.config.flush_interval);
     let mut batch: Vec<MrfIntent> = Vec::with_capacity(runtime.config.replay_batch);
     let mut durable_batch = Vec::with_capacity(runtime.config.replay_batch);
-    let mut observed_online_drives: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut recovery = MrfRecoveryMonitor::default();
+    let mut peer_probe_since_tick = false;
     let mut held_probe = tokio::task::JoinSet::new();
     let mut retirement_probe = tokio::task::JoinSet::new();
     let mut next_held_probe = heal_runtime.now_instant();
@@ -3125,11 +3202,11 @@ async fn run_mrf_consumer_with_stop(
                 };
                 runtime.handle_lifecycle_command(manager.as_ref(), command).await;
             }
-            _ = peer_recovery_notify.notified() => {
-                runtime.backoff_until = None;
+            _ = peer_recovery_notify.notified(), if !peer_probe_since_tick => {
+                // Coalesce connection churn into at most one extra probe per tick.
+                peer_probe_since_tick = true;
                 runtime.discharge_durable_replay_anchors();
-                let in_flight = manager.try_in_flight_durable_mrf_anchors();
-                runtime.partial_writes.wake_all_active_scopes(in_flight.as_ref());
+                recovery.check(manager.as_ref(), &mut runtime, true).await;
                 runtime.dispatch(manager.as_ref()).await;
                 if runtime.dirty {
                     runtime.flush().await;
@@ -3219,27 +3296,9 @@ async fn run_mrf_consumer_with_stop(
                 counter!("rustfs_heal_mrf_held_absence_probe_total", "result" => result).increment(1);
             }
             _ = flush_tick.tick() => {
+                peer_probe_since_tick = false;
                 runtime.discharge_durable_replay_anchors();
-                if runtime.partial_writes.depth() > 0 {
-                    let mut recovered_scopes = HashSet::new();
-                    for (scope, online_count) in manager.online_drive_counts_by_set().await {
-                        if let Some(previous) = observed_online_drives.insert(scope, online_count)
-                            && online_count > previous
-                        {
-                            recovered_scopes.insert(scope);
-                        }
-                    }
-                    if !recovered_scopes.is_empty() {
-                        let in_flight = manager.try_in_flight_durable_mrf_anchors();
-                        runtime
-                            .partial_writes
-                            .wake_recovered_scopes(&recovered_scopes, in_flight.as_ref());
-                    }
-                } else if !observed_online_drives.is_empty() {
-                    for (scope, online_count) in manager.online_drive_counts_by_set().await {
-                        observed_online_drives.insert(scope, online_count);
-                    }
-                }
+                recovery.check(manager.as_ref(), &mut runtime, false).await;
                 let now = heal_runtime.now_instant();
                 let can_probe = runtime.replay_readable && held_probe.is_empty() && now >= next_held_probe;
                 let (retirement, held) = runtime.partial_writes.plan_maintenance(

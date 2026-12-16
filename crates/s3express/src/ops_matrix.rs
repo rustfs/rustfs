@@ -28,10 +28,7 @@ pub enum DirectoryOpDisposition {
     /// S3 Control target operation outside the S3 model (13 ops).
     ControlTarget,
     /// Explicitly unsupported on directory buckets (66 S3 model ops) -> 501 NotImplemented or 400 InvalidRequest.
-    Unsupported {
-        http_status: u16,
-        code: &'static str,
-    },
+    Unsupported { http_status: u16, code: &'static str },
     /// Unclassified in AWS directory bucket docs (11 S3 model ops) -> closed by default until frozen.
     ClosedUnclassified,
 }
@@ -132,12 +129,7 @@ pub const TARGET_S3_CONTROL_OPS: &[&str] = &[
 ];
 
 /// Operations that use caller IAM credentials (NOT Express session tokens) even on zonal endpoints.
-pub const CALLER_IAM_ONLY_OPS: &[&str] = &[
-    "CreateSession",
-    "HeadBucket",
-    "CopyObject",
-    "UploadPartCopy",
-];
+pub const CALLER_IAM_ONLY_OPS: &[&str] = &["CreateSession", "HeadBucket", "CopyObject", "UploadPartCopy"];
 
 /// Classify any S3 or S3 Control operation name for a directory bucket.
 #[must_use]
@@ -242,9 +234,7 @@ pub fn classify_directory_operation(op_name: &str) -> DirectoryOpDisposition {
 pub fn enforce_directory_op_allowed(op_name: &str, via_access_point: bool) -> Result<DirectoryOpDisposition, ExpressError> {
     let disp = classify_directory_operation(op_name);
     match disp {
-        DirectoryOpDisposition::TargetRegional
-        | DirectoryOpDisposition::TargetZonal
-        | DirectoryOpDisposition::ControlTarget => {
+        DirectoryOpDisposition::TargetRegional | DirectoryOpDisposition::TargetZonal | DirectoryOpDisposition::ControlTarget => {
             if via_access_point && !ACCESS_POINT_ALLOWED_DATA_OPS.contains(&op_name) {
                 return Err(ExpressError::NotImplemented(format!(
                     "Operation '{op_name}' is not supported via a directory bucket access point"

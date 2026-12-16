@@ -58,6 +58,7 @@ pub(crate) mod test_support;
 
 pub(super) use self::access::verified_signature;
 pub(crate) use self::error::handler_error;
+use crate::app::express_usecase::{DirectoryTarget, ExpressUsecase, express_err_to_s3_error};
 use crate::app::{Answered, RequestEnvelope};
 use crate::runtime_sources::{AppContext, ServerContextSlot};
 use futures::future::BoxFuture;
@@ -67,6 +68,13 @@ use rustfs_s3_ops::S3Operation;
 use rustfs_s3_types::S3Result;
 use std::future::Future;
 use std::sync::Arc;
+
+async fn resolve_directory_target(context: Option<&AppContext>, bucket: &str) -> S3Result<Option<DirectoryTarget>> {
+    ExpressUsecase::resolve_directory_target(context, bucket)
+        .await
+        .transpose()
+        .map_err(express_err_to_s3_error)
+}
 
 /// The backend every gateway operation is served by: the server whose use cases answer.
 pub(crate) struct GatewayBackend {
@@ -88,9 +96,9 @@ impl GatewayBackend {
                 .map_err(handler_error)?;
             let app_context = self.server_ctx.app_context();
             let dir_target = match request.context().bucket().map(|b| b.as_str()) {
-                Some(bucket) => {
-                    crate::app::express_usecase::ExpressUsecase::resolve_directory_target(app_context.as_deref(), bucket).await
-                }
+                Some(bucket) => resolve_directory_target(app_context.as_deref(), bucket)
+                    .await
+                    .map_err(handler_error)?,
                 None => None,
             };
             let authorized = if let Some(ref target) = dir_target {
@@ -108,10 +116,7 @@ impl GatewayBackend {
             {
                 let b = request.context().bucket().map(|b| b.as_str()).unwrap_or("");
                 if rustfs_s3express::naming::has_reserved_directory_suffix(b) {
-                    Err(rustfs_s3_types::s3_error!(
-                        NoSuchBucket,
-                        "The specified directory bucket does not exist"
-                    ))
+                    Err(rustfs_s3_types::s3_error!(NoSuchBucket, "The specified directory bucket does not exist"))
                 } else {
                     Err(rustfs_s3_types::s3_error!(
                         InvalidRequest,
@@ -308,6 +313,20 @@ mod tests {
             known.iter().any(|operation| !serves(OPERATIONS, operation)),
             "the probe needs an unserved operation"
         );
+    }
+
+    #[test]
+    fn directory_lookup_failure_and_absence_have_distinct_wire_errors() {
+        use rustfs_gateway_types::ErrorCode;
+        use rustfs_s3express::ExpressError;
+
+        let unavailable = ExpressError::ServiceUnavailable("Directory topology unavailable".into());
+        let missing = ExpressError::NoSuchBucket("logs--use1-az1--x-s3".into());
+        assert_eq!(
+            handler_error(express_err_to_s3_error(unavailable)).code(),
+            &ErrorCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(handler_error(express_err_to_s3_error(missing)).code(), &ErrorCode::NO_SUCH_BUCKET);
     }
 
     fn refusal() -> HandlerError {

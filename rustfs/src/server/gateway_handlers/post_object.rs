@@ -74,8 +74,9 @@ impl PostObjectHandler for GatewayBackend {
         Box::pin(async move {
             let mut envelope = admission.await.map_err(handler_error)?;
             let app_ctx = self.server_ctx.app_context();
-            if crate::app::express_usecase::ExpressUsecase::resolve_directory_target(app_ctx.as_deref(), &bucket)
+            if super::resolve_directory_target(app_ctx.as_deref(), &bucket)
                 .await
+                .map_err(handler_error)?
                 .is_some()
             {
                 return Err(handler_error(s3_error!(

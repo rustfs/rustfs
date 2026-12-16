@@ -125,6 +125,21 @@ impl<'de> serde::Deserialize<'de> for Principal {
 }
 
 impl Principal {
+    /// Restrict a private copy of a bucket policy to the named internal service
+    /// before using the ordinary resource, condition and explicit-deny checks.
+    /// An AWS access key with the service's spelling is a distinct identity.
+    #[must_use]
+    pub fn for_service(&self, service: &str) -> Self {
+        if !service.is_empty() && (self.service.contains(service) || self.aws.contains("*")) {
+            Self {
+                aws: HashSet::from([service.to_owned()]),
+                service: HashSet::new(),
+            }
+        } else {
+            Self::default()
+        }
+    }
+
     pub fn is_match(&self, principal: &str) -> bool {
         for pattern in self.aws.iter() {
             if wildcard::is_simple_match(pattern, principal) {
@@ -162,6 +177,19 @@ mod test {
     use super::*;
     use serde_json;
     use test_case::test_case;
+
+    #[test]
+    fn service_evaluation_is_separate_from_access_key_matching() {
+        let service = "s3.amazonaws.com";
+        let named: Principal = serde_json::from_str(r#"{"Service":"s3.amazonaws.com"}"#).expect("service principal");
+        let user: Principal = serde_json::from_str(r#"{"AWS":"s3.amazonaws.com"}"#).expect("user principal");
+        let public: Principal = serde_json::from_str(r#""*""#).expect("public principal");
+        assert!(named.for_service(service).is_match(service));
+        assert!(!named.is_match(service));
+        assert!(!named.for_service("other.amazonaws.com").is_match("other.amazonaws.com"));
+        assert!(!user.for_service(service).is_match(service));
+        assert!(public.for_service(service).is_match(service));
+    }
 
     #[test_case(r#""*""#, true ; "wildcard_string")]
     #[test_case(r#"{"AWS": "*"}"#, true ; "aws_object_single_string")]

@@ -184,23 +184,14 @@ impl ChecksumType {
             Self::CRC32 => {
                 let a = u32::from_be_bytes(crc1.try_into().ok()?);
                 let b = u32::from_be_bytes(crc2.try_into().ok()?);
-                let out = crc_fast::checksum_combine(
-                    crc_fast::CrcAlgorithm::Crc32IsoHdlc,
-                    u64::from(a),
-                    u64::from(b),
-                    len2,
-                ) as u32;
+                let out =
+                    crc_fast::checksum_combine(crc_fast::CrcAlgorithm::Crc32IsoHdlc, u64::from(a), u64::from(b), len2) as u32;
                 Some(out.to_be_bytes().to_vec())
             }
             Self::CRC32C => {
                 let a = u32::from_be_bytes(crc1.try_into().ok()?);
                 let b = u32::from_be_bytes(crc2.try_into().ok()?);
-                let out = crc_fast::checksum_combine(
-                    crc_fast::CrcAlgorithm::Crc32Iscsi,
-                    u64::from(a),
-                    u64::from(b),
-                    len2,
-                ) as u32;
+                let out = crc_fast::checksum_combine(crc_fast::CrcAlgorithm::Crc32Iscsi, u64::from(a), u64::from(b), len2) as u32;
                 Some(out.to_be_bytes().to_vec())
             }
             Self::CRC64_NVME => {

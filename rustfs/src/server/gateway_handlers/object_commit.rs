@@ -63,10 +63,7 @@ impl Served for dto::CompleteMultipartUpload {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
-            if let Some(target) =
-                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
-                    .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
                 return super::s3_express::execute_complete_multipart_upload(context.as_deref(), &target, input).await;
             }
             let output = DefaultMultipartUsecase::with_context(context)
@@ -90,9 +87,12 @@ impl Served for dto::CopyObject {
             let source = copy_source(request)?;
             let app_ctx = server.app_context();
             let version_id = request_version_id(envelope);
-            if let Some(CopySourceValue::Bucket { bucket: src_b, key: src_k, version_id: src_ver }) = &source
-                && let Some(src_target) =
-                    crate::app::express_usecase::ExpressUsecase::resolve_directory_target(app_ctx.as_deref(), src_b).await
+            if let Some(CopySourceValue::Bucket {
+                bucket: src_b,
+                key: src_k,
+                version_id: src_ver,
+            }) = &source
+                && let Some(src_target) = super::resolve_directory_target(app_ctx.as_deref(), src_b).await?
             {
                 if crate::auth::extract_s3_express_session_token(envelope.uri(), envelope.headers())
                     .map_err(|msg| s3_error!(InvalidArgument, "{msg}"))?
@@ -169,28 +169,29 @@ impl Served for dto::CopyObject {
             if let Some(CopySourceValue::Bucket {
                 bucket: src_b,
                 key: src_k,
-                ..
+                version_id: src_ver,
             }) = &source
             {
-                if let Some(dest_target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
-                    context.as_deref(),
-                    request.input().bucket.as_str(),
-                )
-                .await
+                if let Some(dest_target) =
+                    super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await?
                 {
                     return super::s3_express::execute_copy_object(
                         context.as_deref(),
                         envelope,
                         &dest_target,
-                        src_b,
-                        src_k,
+                        CopySourceObject {
+                            bucket: src_b,
+                            key: src_k,
+                            version_id: src_ver.as_deref(),
+                        },
                         request.into_input(),
                     )
                     .await;
                 }
-                if let Some(src_target) =
-                    crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), src_b).await
-                {
+                if let Some(src_target) = super::resolve_directory_target(context.as_deref(), src_b).await? {
+                    if src_ver.as_deref().is_some_and(|version| version != "null") {
+                        return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
+                    }
                     return super::s3_express::execute_copy_from_directory_to_general(
                         context.as_deref(),
                         envelope,
@@ -223,9 +224,12 @@ impl Served for dto::UploadPartCopy {
             let input = request.input();
             let source = copy_source(request)?;
             let app_ctx = server.app_context();
-            if let Some(CopySourceValue::Bucket { bucket: src_b, key: src_k, version_id: src_ver }) = &source
-                && let Some(src_target) =
-                    crate::app::express_usecase::ExpressUsecase::resolve_directory_target(app_ctx.as_deref(), src_b).await
+            if let Some(CopySourceValue::Bucket {
+                bucket: src_b,
+                key: src_k,
+                version_id: src_ver,
+            }) = &source
+                && let Some(src_target) = super::resolve_directory_target(app_ctx.as_deref(), src_b).await?
             {
                 if crate::auth::extract_s3_express_session_token(envelope.uri(), envelope.headers())
                     .map_err(|msg| s3_error!(InvalidArgument, "{msg}"))?
@@ -283,28 +287,29 @@ impl Served for dto::UploadPartCopy {
             if let CopySourceValue::Bucket {
                 bucket: ref src_b,
                 key: ref src_k,
-                ..
+                version_id: ref src_ver,
             } = source
             {
-                if let Some(dest_target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
-                    context.as_deref(),
-                    request.input().bucket.as_str(),
-                )
-                .await
+                if let Some(dest_target) =
+                    super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await?
                 {
                     return super::s3_express::execute_upload_part_copy(
                         context.as_deref(),
                         envelope,
                         &dest_target,
-                        src_b,
-                        src_k,
+                        CopySourceObject {
+                            bucket: src_b,
+                            key: src_k,
+                            version_id: src_ver.as_deref(),
+                        },
                         request.into_input(),
                     )
                     .await;
                 }
-                if let Some(src_target) =
-                    crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), src_b).await
-                {
+                if let Some(src_target) = super::resolve_directory_target(context.as_deref(), src_b).await? {
+                    if src_ver.as_deref().is_some_and(|version| version != "null") {
+                        return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
+                    }
                     return super::s3_express::execute_upload_part_copy_from_directory_to_general(
                         context.as_deref(),
                         envelope,

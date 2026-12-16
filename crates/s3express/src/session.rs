@@ -22,7 +22,7 @@ use crate::{
 };
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use base64_simd::URL_SAFE_NO_PAD;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -262,9 +262,52 @@ pub struct RevocationWatermark {
     pub access_point_min_scope: BTreeMap<String, u64>,
     /// Minimum valid signing key ID (old rotated-out keys rejected).
     pub min_valid_key_id: u32,
-    /// Unix timestamp of the last verified freshness lease from cluster authority.
-    /// `None` in single-node mode; in distributed mode, if expired, node fails closed!
+    /// Process-local deadline derived from a successful authoritative read. A timestamp
+    /// recorded by a different node must never renew this node's lease.
+    #[serde(skip)]
     pub freshness_lease_until_unix: Option<i64>,
+}
+
+/// Time allowed between a successful metadata read and local session admission.
+const WATERMARK_LEASE_SECS: i64 = 30;
+
+type TokenDigest = [u8; 32];
+
+/// Keep one recency record per digest, including when concurrent misses insert the same token.
+#[derive(Default)]
+struct VerificationCache {
+    entries: HashMap<TokenDigest, (u128, Arc<SealedSessionPayload>)>,
+    recency: BTreeMap<u128, TokenDigest>,
+    tick: u128,
+}
+
+impl VerificationCache {
+    fn get(&mut self, digest: &TokenDigest) -> Option<Arc<SealedSessionPayload>> {
+        let (last, payload) = self.entries.get_mut(digest)?;
+        self.recency.remove(last);
+        self.tick += 1;
+        *last = self.tick;
+        self.recency.insert(*last, *digest);
+        Some(Arc::clone(payload))
+    }
+
+    fn insert(&mut self, digest: TokenDigest, payload: Arc<SealedSessionPayload>) {
+        self.tick += 1;
+        if let Some((last, _)) = self.entries.insert(digest, (self.tick, payload)) {
+            self.recency.remove(&last);
+        }
+        self.recency.insert(self.tick, digest);
+        if self.entries.len() > MAX_VERIFY_CACHE_ENTRIES
+            && let Some((_, oldest)) = self.recency.pop_first()
+        {
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.recency.clear();
+    }
 }
 
 /// Thread-safe sealed session issuer, verifier, key ring, hot cache, and revocation gate.
@@ -273,8 +316,10 @@ pub struct SessionManager {
     keys: RwLock<BTreeMap<u32, SealingKeyEntry>>,
     active_key_id: AtomicU64,
     revocation: RwLock<RevocationWatermark>,
+    /// The persisted floor is distinct from local revocations awaiting publication.
+    confirmed_epoch: Mutex<Option<u64>>,
     /// Hot in-memory verification cache keyed by SHA-256 digest of raw token bytes.
-    verify_cache: RwLock<HashMap<[u8; 32], Arc<SealedSessionPayload>>>,
+    verify_cache: Mutex<VerificationCache>,
     /// Monotonic floor to guard against OS clock rollback extending session lifetime.
     high_water_clock_unix: AtomicU64,
     /// Metric counters.
@@ -302,7 +347,8 @@ impl SessionManager {
             keys: RwLock::new(keys),
             active_key_id: AtomicU64::new(1),
             revocation: RwLock::new(RevocationWatermark::default()),
-            verify_cache: RwLock::new(HashMap::with_capacity(256)),
+            confirmed_epoch: Mutex::new(None),
+            verify_cache: Mutex::new(VerificationCache::default()),
             high_water_clock_unix: AtomicU64::new(0),
             issued_count: AtomicU64::new(0),
             cache_hit_count: AtomicU64::new(0),
@@ -356,7 +402,7 @@ impl SessionManager {
             },
         );
         self.active_key_id.store(u64::from(next_id), Ordering::Release);
-        self.verify_cache.write().clear();
+        self.verify_cache.lock().clear();
         next_id
     }
 
@@ -365,17 +411,27 @@ impl SessionManager {
         let mut rev = self.revocation.write();
         rev.min_valid_key_id = rev.min_valid_key_id.max(min_key_id);
         rev.global_epoch = rev.global_epoch.saturating_add(1);
-        self.verify_cache.write().clear();
+        self.verify_cache.lock().clear();
         rev.global_epoch
     }
 
     /// Revoke all existing sessions for a principal (disabled user, policy change, explicit Deny).
     pub fn revoke_principal(&self, principal: &str) -> u64 {
+        self.revoke_principals(&[principal])
+    }
+
+    /// Apply a single group change atomically and clear the cache only once.
+    pub fn revoke_principals(&self, principals: &[&str]) -> u64 {
         let mut rev = self.revocation.write();
+        if principals.is_empty() {
+            return rev.global_epoch;
+        }
         rev.global_epoch = rev.global_epoch.saturating_add(1);
         let epoch = rev.global_epoch;
-        rev.principal_min_epoch.insert(principal.to_owned(), epoch);
-        self.verify_cache.write().clear();
+        for &principal in principals {
+            rev.principal_min_epoch.insert(principal.to_owned(), epoch);
+        }
+        self.verify_cache.lock().clear();
         epoch
     }
 
@@ -385,7 +441,7 @@ impl SessionManager {
         rev.global_epoch = rev.global_epoch.saturating_add(1);
         let epoch = rev.global_epoch;
         rev.revoked_bucket_instances.insert(bucket_instance_id, epoch);
-        self.verify_cache.write().clear();
+        self.verify_cache.lock().clear();
         epoch
     }
 
@@ -396,7 +452,7 @@ impl SessionManager {
         rev.global_epoch = rev.global_epoch.saturating_add(1);
         let cur = rev.bucket_min_policy_epoch.entry(bucket_instance_id).or_insert(0);
         *cur = (*cur).max(min_policy_epoch);
-        self.verify_cache.write().clear();
+        self.verify_cache.lock().clear();
         rev.global_epoch
     }
 
@@ -406,7 +462,7 @@ impl SessionManager {
         rev.global_epoch = rev.global_epoch.saturating_add(1);
         let epoch = rev.global_epoch;
         rev.iam_min_epoch = rev.iam_min_epoch.max(epoch);
-        self.verify_cache.write().clear();
+        self.verify_cache.lock().clear();
         epoch
     }
 
@@ -416,7 +472,7 @@ impl SessionManager {
         rev.global_epoch = rev.global_epoch.saturating_add(1);
         let cur = rev.access_point_min_scope.entry(ap_alias.to_owned()).or_insert(0);
         *cur = (*cur).max(min_scope_version);
-        self.verify_cache.write().clear();
+        self.verify_cache.lock().clear();
         rev.global_epoch
     }
 
@@ -474,41 +530,64 @@ impl SessionManager {
                 changed = true;
             }
         }
-        if let Some(lease) = incoming.freshness_lease_until_unix {
-            rev.freshness_lease_until_unix = Some(rev.freshness_lease_until_unix.map_or(lease, |c| c.max(lease)));
-        }
         if changed {
-            self.verify_cache.write().clear();
+            self.verify_cache.lock().clear();
         }
     }
 
-    /// Set distributed freshness lease expiration (when `Some(ts)` and `now > ts`, node fails closed).
-    pub fn set_freshness_lease(&self, until_unix: Option<i64>) {
-        self.revocation.write().freshness_lease_until_unix = until_unix;
+    /// Confirm a quorum read or write, rejecting metadata loss and known rollbacks.
+    /// A new cluster legitimately has no watermark until its first revocation.
+    /// Standalone in-memory engines do not acquire a lease until attached to storage.
+    pub fn confirm_revocation_watermark(
+        &self,
+        incoming: Option<&RevocationWatermark>,
+        started_at_unix: i64,
+    ) -> Result<(), ExpressError> {
+        let mut confirmed = self.confirmed_epoch.lock();
+        let observed = incoming.map(|wm| wm.global_epoch);
+        if observed < *confirmed {
+            return Err(ExpressError::ServiceUnavailable(
+                "Express revocation watermark missing or regressed".into(),
+            ));
+        }
+        if let Some(wm) = incoming {
+            self.merge_revocation_watermark(wm);
+        }
+        *confirmed = observed;
+        let mut rev = self.revocation.write();
+        let until = started_at_unix.saturating_add(WATERMARK_LEASE_SECS);
+        rev.freshness_lease_until_unix = Some(until.max(rev.freshness_lease_until_unix.unwrap_or_default()));
+        Ok(())
+    }
+
+    fn ensure_freshness(&self, now: i64) -> Result<(), ExpressError> {
+        if self
+            .revocation
+            .read()
+            .freshness_lease_until_unix
+            .is_some_and(|until| now >= until)
+        {
+            self.rejected_count.fetch_add(1, Ordering::Relaxed);
+            return Err(ExpressError::ServiceUnavailable("Express revocation watermark lease expired".into()));
+        }
+        Ok(())
     }
 
     /// Issue a new AES-256-GCM sealed S3 Express session.
     pub fn issue(&self, req: IssueSessionRequest) -> Result<IssuedSession, ExpressError> {
         let now = self.effective_now_unix(Some(req.now_unix));
-        // Enforce distributed freshness lease before issuing
-        if let Some(lease_until) = self.revocation.read().freshness_lease_until_unix
-            && now > lease_until
-        {
-            self.rejected_count.fetch_add(1, Ordering::Relaxed);
-            return Err(ExpressError::ServiceUnavailable(
-                "Unable to verify authorization freshness watermark; refusing CreateSession".into(),
-            ));
-        }
+        self.ensure_freshness(now)?;
 
-        let requested_ttl = req.ttl_secs.unwrap_or(DEFAULT_SESSION_TTL_SECS).clamp(1, DEFAULT_SESSION_TTL_SECS);
+        let requested_ttl = req
+            .ttl_secs
+            .unwrap_or(DEFAULT_SESSION_TTL_SECS)
+            .clamp(1, DEFAULT_SESSION_TTL_SECS);
         let mut expires_at = now.saturating_add(requested_ttl);
         // Never extend past parent STS credential expiration!
         if let Some(parent_exp) = req.parent_expiration_unix {
             if parent_exp <= now {
                 self.rejected_count.fetch_add(1, Ordering::Relaxed);
-                return Err(ExpressError::ExpiredToken(
-                    "Parent credentials have expired".into(),
-                ));
+                return Err(ExpressError::ExpiredToken("Parent credentials have expired".into()));
             }
             expires_at = expires_at.min(parent_exp);
         }
@@ -613,28 +692,16 @@ impl SessionManager {
 
         if session_token.is_empty() || session_token.len() > MAX_SEALED_TOKEN_BYTES {
             self.rejected_count.fetch_add(1, Ordering::Relaxed);
-            return Err(ExpressError::InvalidToken(
-                "Malformed or oversized S3 Express session token".into(),
-            ));
+            return Err(ExpressError::InvalidToken("Malformed or oversized S3 Express session token".into()));
         }
 
-        // Check freshness lease BEFORE consulting cache (fail closed when partitioned/stale!)
-        {
-            let rev = self.revocation.read();
-            if let Some(lease_until) = rev.freshness_lease_until_unix
-                && now > lease_until
-            {
-                self.rejected_count.fetch_add(1, Ordering::Relaxed);
-                return Err(ExpressError::ServiceUnavailable(
-                    "Authorization freshness lease expired; refusing S3 Express request".into(),
-                ));
-            }
-        }
+        self.ensure_freshness(now)?;
 
         let token_hash: [u8; 32] = Sha256::digest(session_token.as_bytes()).into();
 
-        // Fast hot-cache lookup
-        if let Some(cached) = self.verify_cache.read().get(&token_hash).cloned() {
+        // Release the cache mutex before taking the revocation lock in validate_payload_live.
+        let cached = self.verify_cache.lock().get(&token_hash);
+        if let Some(cached) = cached {
             if cached.bucket_instance_id == expected_aad.bucket_instance_id
                 && cached.zone_id == expected_aad.zone_id
                 && cached.account_id == expected_aad.account_id
@@ -652,12 +719,10 @@ impl SessionManager {
         }
 
         self.cache_miss_count.fetch_add(1, Ordering::Relaxed);
-        let raw = URL_SAFE_NO_PAD
-            .decode_to_vec(session_token.as_bytes())
-            .map_err(|_| {
-                self.rejected_count.fetch_add(1, Ordering::Relaxed);
-                ExpressError::InvalidToken("Invalid base64 encoding in S3 Express session token".into())
-            })?;
+        let raw = URL_SAFE_NO_PAD.decode_to_vec(session_token.as_bytes()).map_err(|_| {
+            self.rejected_count.fetch_add(1, Ordering::Relaxed);
+            ExpressError::InvalidToken("Invalid base64 encoding in S3 Express session token".into())
+        })?;
 
         if raw.len() < 1 + 4 + NONCE_LEN + 16 {
             self.rejected_count.fetch_add(1, Ordering::Relaxed);
@@ -694,16 +759,14 @@ impl SessionManager {
         };
 
         let aad_bytes = expected_aad.to_bytes();
-        let unbound = UnboundKey::new(&AES_256_GCM, &raw_key)
-            .map_err(|_| ExpressError::InternalError("Invalid sealing key".into()))?;
+        let unbound =
+            UnboundKey::new(&AES_256_GCM, &raw_key).map_err(|_| ExpressError::InternalError("Invalid sealing key".into()))?;
         let opening_key = LessSafeKey::new(unbound);
         let plaintext = opening_key
             .open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::from(&aad_bytes), &mut ciphertext)
             .map_err(|_| {
                 self.rejected_count.fetch_add(1, Ordering::Relaxed);
-                ExpressError::InvalidToken(
-                    "S3 Express session token authentication failed (tampered or wrong bucket/AZ)".into(),
-                )
+                ExpressError::InvalidToken("S3 Express session token authentication failed (tampered or wrong bucket/AZ)".into())
             })?;
 
         let payload: SealedSessionPayload = serde_json::from_slice(plaintext).map_err(|_| {
@@ -719,13 +782,7 @@ impl SessionManager {
         self.validate_payload_live(&payload, expected_access_key_id, now)?;
 
         let arc = Arc::new(payload);
-        {
-            let mut cache = self.verify_cache.write();
-            if cache.len() >= MAX_VERIFY_CACHE_ENTRIES {
-                cache.clear();
-            }
-            cache.insert(token_hash, Arc::clone(&arc));
-        }
+        self.verify_cache.lock().insert(token_hash, Arc::clone(&arc));
         Ok(arc)
     }
 
@@ -741,21 +798,6 @@ impl SessionManager {
         now_unix: Option<i64>,
     ) -> Result<Arc<SealedSessionPayload>, ExpressError> {
         let now = self.effective_now_unix(now_unix);
-        if session_token.is_empty() || session_token.len() > MAX_SEALED_TOKEN_BYTES {
-            self.rejected_count.fetch_add(1, Ordering::Relaxed);
-            return Err(ExpressError::InvalidToken("Malformed or oversized S3 Express session token".into()));
-        }
-        {
-            let rev = self.revocation.read();
-            if let Some(lease_until) = rev.freshness_lease_until_unix
-                && now > lease_until
-            {
-                self.rejected_count.fetch_add(1, Ordering::Relaxed);
-                return Err(ExpressError::ServiceUnavailable(
-                    "Authorization freshness lease expired; refusing S3 Express request".into(),
-                ));
-            }
-        }
         // Fast path: full live verification (covers cache hits & unexpired tokens)
         match self.verify(session_token, expected_access_key_id, expected_aad, Some(now)) {
             Ok(p) => Ok(p),
@@ -848,9 +890,7 @@ impl SessionManager {
             && payload.temp_access_key_id != ak
         {
             self.rejected_count.fetch_add(1, Ordering::Relaxed);
-            return Err(ExpressError::InvalidToken(
-                "AccessKeyId does not match S3 Express session token".into(),
-            ));
+            return Err(ExpressError::InvalidToken("AccessKeyId does not match S3 Express session token".into()));
         }
         if now >= payload.expires_at_unix {
             self.rejected_count.fetch_add(1, Ordering::Relaxed);
@@ -875,9 +915,7 @@ impl SessionManager {
         }
         if !payload.parent_is_root && payload.revocation_epoch < rev.iam_min_epoch {
             self.rejected_count.fetch_add(1, Ordering::Relaxed);
-            return Err(ExpressError::AccessDenied(
-                "Session has been revoked due to IAM policy update".into(),
-            ));
+            return Err(ExpressError::AccessDenied("Session has been revoked due to IAM policy update".into()));
         }
         if let Some(&min_epoch) = rev.principal_min_epoch.get(&payload.parent_principal)
             && payload.revocation_epoch < min_epoch
@@ -913,6 +951,139 @@ impl SessionManager {
 mod tests {
     use super::*;
 
+    fn issue_request(bucket_instance_id: Uuid, now: i64) -> IssueSessionRequest {
+        IssueSessionRequest {
+            parent_principal: "alice".into(),
+            parent_user: None,
+            parent_is_root: false,
+            parent_expiration_unix: Some(now + 120), // caps 300s to 120s
+            account_id: "123456789012".into(),
+            region: "us-east-1".into(),
+            bucket_name: "app--use1-az4--x-s3".into(),
+            bucket_instance_id,
+            zone_id: "use1-az4".into(),
+            access_point_alias: None,
+            scope_version: 0,
+            mode: SessionMode::ReadOnly,
+            encryption: SessionEncryptionSpec::default(),
+            policy_epoch: 1,
+            now_unix: now,
+            ttl_secs: None,
+        }
+    }
+
+    fn session_aad(cluster_id: Uuid, bucket_instance_id: Uuid) -> SealedTokenAad {
+        SealedTokenAad {
+            cluster_id,
+            account_id: "123456789012".into(),
+            region: "us-east-1".into(),
+            bucket_instance_id,
+            zone_id: "use1-az4".into(),
+            access_point_alias: None,
+        }
+    }
+
+    #[test]
+    fn only_confirmed_watermarks_renew_admission_after_idle() {
+        let cluster = Uuid::new_v4();
+        let bucket = Uuid::new_v4();
+        let manager = SessionManager::new(cluster, [9; 32]);
+        let now = 1_800_000_000;
+        let deadline = now + WATERMARK_LEASE_SECS;
+        let aad = session_aad(cluster, bucket);
+        manager.confirm_revocation_watermark(None, now).expect("no prior watermark");
+        let issued = manager.issue(issue_request(bucket, now)).expect("fresh lease");
+        manager
+            .verify(&issued.session_token, None, &aad, Some(now))
+            .expect("warm cache");
+
+        let remote = RevocationWatermark {
+            freshness_lease_until_unix: Some(i64::MAX),
+            ..Default::default()
+        };
+        manager.merge_revocation_watermark(&remote);
+        let encoded = serde_json::to_value(&remote).expect("serialize watermark");
+        assert!(encoded.get("freshness_lease_until_unix").is_none());
+        assert!(matches!(
+            manager.issue(issue_request(bucket, deadline)),
+            Err(ExpressError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            manager.verify(&issued.session_token, None, &aad, Some(deadline)),
+            Err(ExpressError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            manager.verify_for_gateway_auth(&issued.session_token, None, &aad, Some(deadline)),
+            Err(ExpressError::ServiceUnavailable(_))
+        ));
+        manager
+            .confirm_revocation_watermark(None, deadline)
+            .expect("successful read after idle");
+        manager
+            .verify_for_gateway_auth(&issued.session_token, None, &aad, Some(deadline))
+            .expect("admission restored");
+        manager.issue(issue_request(bucket, deadline)).expect("can issue again");
+    }
+
+    #[test]
+    fn confirmed_floor_survives_missing_and_stale_reads_but_allows_unpublished_changes() {
+        let manager = SessionManager::new(Uuid::new_v4(), [7; 32]);
+        let observed = RevocationWatermark {
+            global_epoch: 10,
+            ..Default::default()
+        };
+        manager
+            .confirm_revocation_watermark(Some(&observed), 1)
+            .expect("initial sync");
+        let epoch = manager.revoke_principals(&["one", "two"]);
+        assert_eq!(epoch, 11);
+        manager
+            .confirm_revocation_watermark(Some(&observed), 2)
+            .expect("pending local change");
+        let older = RevocationWatermark {
+            global_epoch: 9,
+            ..Default::default()
+        };
+        for input in [None, Some(&older)] {
+            assert!(matches!(
+                manager.confirm_revocation_watermark(input, 3),
+                Err(ExpressError::ServiceUnavailable(_))
+            ));
+        }
+        let snapshot = manager.export_revocation_watermark();
+        assert_eq!(snapshot.global_epoch, epoch);
+        assert_eq!(snapshot.principal_min_epoch.get("one"), Some(&epoch));
+        assert_eq!(snapshot.principal_min_epoch.get("two"), Some(&epoch));
+        assert_eq!(snapshot.freshness_lease_until_unix, Some(2 + WATERMARK_LEASE_SECS));
+    }
+
+    #[test]
+    fn cache_capacity_evicts_only_the_least_recently_used_digest() {
+        let cluster = Uuid::new_v4();
+        let bucket = Uuid::new_v4();
+        let manager = SessionManager::new(cluster, [3; 32]);
+        let now = 1_800_000_000;
+        let issued = manager.issue(issue_request(bucket, now)).expect("standalone engine");
+        let aad = session_aad(cluster, bucket);
+        let payload = manager
+            .verify(&issued.session_token, None, &aad, Some(now))
+            .expect("obtain payload");
+        let mut cache = VerificationCache::default();
+        let digest = |idx: usize| -> TokenDigest { Sha256::digest(idx.to_le_bytes()).into() };
+        for idx in 0..MAX_VERIFY_CACHE_ENTRIES {
+            cache.insert(digest(idx), Arc::clone(&payload));
+        }
+        assert!(cache.get(&digest(0)).is_some());
+        cache.insert(digest(2), Arc::clone(&payload));
+        cache.insert(digest(MAX_VERIFY_CACHE_ENTRIES), payload);
+        assert!(cache.get(&digest(0)).is_some());
+        assert!(cache.get(&digest(1)).is_none());
+        assert!(cache.get(&digest(2)).is_some());
+        assert!(cache.get(&digest(MAX_VERIFY_CACHE_ENTRIES)).is_some());
+        assert_eq!(cache.entries.len(), MAX_VERIFY_CACHE_ENTRIES);
+        assert_eq!(cache.recency.len(), MAX_VERIFY_CACHE_ENTRIES);
+    }
+
     #[test]
     fn sealed_session_roundtrip_scope_binding_expiry_and_revocation() {
         let cluster_id = Uuid::new_v4();
@@ -921,26 +1092,7 @@ mod tests {
         let mgr = SessionManager::new(cluster_id, master);
 
         let now = 1_800_000_000i64;
-        let issued = mgr
-            .issue(IssueSessionRequest {
-                parent_principal: "alice".into(),
-                parent_user: None,
-                parent_is_root: false,
-                parent_expiration_unix: Some(now + 120), // caps 300s to 120s
-                account_id: "123456789012".into(),
-                region: "us-east-1".into(),
-                bucket_name: "app--use1-az4--x-s3".into(),
-                bucket_instance_id,
-                zone_id: "use1-az4".into(),
-                access_point_alias: None,
-                scope_version: 0,
-                mode: SessionMode::ReadOnly,
-                encryption: SessionEncryptionSpec::default(),
-                policy_epoch: 1,
-                now_unix: now,
-                ttl_secs: None,
-            })
-            .unwrap();
+        let issued = mgr.issue(issue_request(bucket_instance_id, now)).unwrap();
 
         assert_eq!(issued.expiration_unix, now + 120);
         // Debug formatting must never leak secret or token
@@ -948,14 +1100,7 @@ mod tests {
         assert!(!dbg.contains(&issued.secret_access_key));
         assert!(!dbg.contains(&issued.session_token));
 
-        let aad = SealedTokenAad {
-            cluster_id,
-            account_id: "123456789012".into(),
-            region: "us-east-1".into(),
-            bucket_instance_id,
-            zone_id: "use1-az4".into(),
-            access_point_alias: None,
-        };
+        let aad = session_aad(cluster_id, bucket_instance_id);
 
         // Valid verification + cache hit
         let p1 = mgr
@@ -976,11 +1121,20 @@ mod tests {
             bucket_instance_id: Uuid::new_v4(),
             ..aad.clone()
         };
-        assert!(mgr.verify(&issued.session_token, Some(&issued.access_key_id), &wrong_aad, Some(now + 10)).is_err());
+        assert!(
+            mgr.verify(&issued.session_token, Some(&issued.access_key_id), &wrong_aad, Some(now + 10))
+                .is_err()
+        );
 
         // Clock rollback cannot extend expired token
-        assert!(mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad, Some(now + 120)).is_err());
-        assert!(mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad, Some(now + 50)).is_err());
+        assert!(
+            mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad, Some(now + 120))
+                .is_err()
+        );
+        assert!(
+            mgr.verify(&issued.session_token, Some(&issued.access_key_id), &aad, Some(now + 50))
+                .is_err()
+        );
 
         // Principal revocation invalidates active tokens immediately
         let issued2 = mgr

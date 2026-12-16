@@ -70,12 +70,7 @@ impl Served for dto::PutObject {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            if let Some(target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
-                context.as_deref(),
-                request.input().bucket.as_str(),
-            )
-            .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
                 return super::s3_express::execute_put_object(context.as_deref(), envelope, &target, request.into_input()).await;
             }
             if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
@@ -118,12 +113,7 @@ impl Served for dto::UploadPart {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            if let Some(target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
-                context.as_deref(),
-                request.input().bucket.as_str(),
-            )
-            .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
                 return super::s3_express::execute_upload_part(context.as_deref(), envelope, &target, request.into_input()).await;
             }
             let input = native_part_input(request.into_input(), trailer_checksum_algorithm(&envelope)?);

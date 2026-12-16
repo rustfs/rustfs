@@ -28,9 +28,7 @@ use consensus::{LocalOnlyReplicator, PeerReplicator, RecoveryReport, ZonalCommit
 use encryption::DirectoryEncryptionEngine;
 use parking_lot::RwLock;
 use session::{IssueSessionRequest, IssuedSession, SealedSessionPayload, SealedTokenAad, SessionManager};
-use state::{
-    ActiveReadLease, CommandResult, DirectoryBucketRecord, DirectoryListPage, ZonalCommand, ZonalStateMachine,
-};
+use state::{ActiveReadLease, CommandResult, DirectoryBucketRecord, DirectoryListPage, ZonalCommand, ZonalStateMachine};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -134,14 +132,9 @@ impl ExpressError {
             | Self::ExpiredToken(_)
             | Self::InvalidToken(_) => 400,
             Self::AccessDenied(_) => 403,
-            Self::NoSuchBucket(_)
-            | Self::NoSuchKey(_)
-            | Self::NoSuchUpload(_)
-            | Self::NoSuchConfiguration(_) => 404,
+            Self::NoSuchBucket(_) | Self::NoSuchKey(_) | Self::NoSuchUpload(_) | Self::NoSuchConfiguration(_) => 404,
             Self::MethodNotAllowed(_) => 405,
-            Self::BucketAlreadyOwnedByYou(_)
-            | Self::BucketAlreadyExists(_)
-            | Self::BucketNotEmpty(_) => 409,
+            Self::BucketAlreadyOwnedByYou(_) | Self::BucketAlreadyExists(_) | Self::BucketNotEmpty(_) => 409,
             Self::PreconditionFailed(_) => 412,
             Self::NotModified(_) => 304,
             Self::NotImplemented(_) => 501,
@@ -224,7 +217,7 @@ static GLOBAL_EXPRESS_ENGINE: OnceLock<RwLock<Option<Arc<ExpressEngine>>>> = Onc
 
 /// Async hook allowing `gateway-adapter` to initialize or synchronize the global `ExpressEngine`
 /// from distributed storage (ECStore) on cross-node cache misses without cyclic crate dependencies.
-pub type ExpressSyncFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+pub type ExpressSyncFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ExpressError>> + Send + 'static>>;
 pub type ExpressSyncFn = Arc<dyn Fn() -> ExpressSyncFuture + Send + Sync>;
 
 static GLOBAL_EXPRESS_SYNC_HOOK: OnceLock<RwLock<Option<ExpressSyncFn>>> = OnceLock::new();
@@ -238,9 +231,7 @@ pub fn install_global_express_engine(engine: Arc<ExpressEngine>) {
 /// Get the currently installed global `ExpressEngine`, if initialized.
 #[must_use]
 pub fn global_express_engine() -> Option<Arc<ExpressEngine>> {
-    GLOBAL_EXPRESS_ENGINE
-        .get()
-        .and_then(|slot| slot.read().clone())
+    GLOBAL_EXPRESS_ENGINE.get().and_then(|slot| slot.read().clone())
 }
 
 /// Register the cluster sync callback invoked on cross-node session/bucket cache misses.
@@ -249,12 +240,13 @@ pub fn install_global_express_sync_hook(hook: ExpressSyncFn) {
     *slot.write() = Some(hook);
 }
 
-/// Invoke the registered cluster sync callback (if installed) to refresh global S3 Express state.
-pub async fn sync_global_express_state() {
-    let hook = GLOBAL_EXPRESS_SYNC_HOOK.get().and_then(|slot| slot.read().clone());
-    if let Some(f) = hook {
-        f().await;
-    }
+/// Refresh global S3 Express state. An unavailable authority must not become a cacheable miss.
+pub async fn sync_global_express_state() -> Result<(), ExpressError> {
+    let hook = GLOBAL_EXPRESS_SYNC_HOOK
+        .get()
+        .and_then(|slot| slot.read().clone())
+        .ok_or_else(|| ExpressError::ServiceUnavailable("Express sync service not initialized".into()))?;
+    hook().await
 }
 
 impl ExpressEngine {
@@ -315,10 +307,7 @@ impl ExpressEngine {
             cluster_id,
             region,
             account_id,
-            commit_log: ZonalCommitLog::in_memory(
-                ZonalConsensusMode::SingleNodeFunctional,
-                Arc::new(LocalOnlyReplicator),
-            ),
+            commit_log: ZonalCommitLog::in_memory(ZonalConsensusMode::SingleNodeFunctional, Arc::new(LocalOnlyReplicator)),
             state: RwLock::new(ZonalStateMachine::default()),
             local_read_leases: RwLock::new(HashMap::new()),
             sessions: SessionManager::new(cluster_id, sealing_key),
@@ -408,20 +397,20 @@ impl ExpressEngine {
         self.local_read_leases.write().remove(&lease_id);
     }
 
+    /// Appends reuse immutable segments. Any live generation of this object can
+    /// still reference a segment retired with a later generation.
     #[must_use]
     pub fn has_active_local_read_lease(
         &self,
         bucket_instance_id: Uuid,
         object_id: Uuid,
-        content_gen: u64,
+        _content_gen: u64,
         now_unix: i64,
     ) -> bool {
-        self.local_read_leases.read().values().any(|l| {
-            l.expires_at_unix > now_unix
-                && l.bucket_instance_id == bucket_instance_id
-                && l.object_id == object_id
-                && l.content_gen == content_gen
-        })
+        self.local_read_leases
+            .read()
+            .values()
+            .any(|l| l.expires_at_unix > now_unix && l.bucket_instance_id == bucket_instance_id && l.object_id == object_id)
     }
 
     /// Encode an HMAC-authenticated cursor for `ListDirectoryBuckets` pagination.
@@ -465,9 +454,10 @@ impl ExpressEngine {
         if let Some(ap_key) = sm.access_point_aliases.get(bucket_or_ap)
             && let Some(ap) = sm.access_points.get(ap_key)
         {
-            let backing_active = sm.buckets.get(&ap.bucket_name).is_some_and(|b| {
-                b.state == state::DirectoryBucketState::Active && b.bucket_instance_id == ap.bucket_instance_id
-            });
+            let backing_active = sm
+                .buckets
+                .get(&ap.bucket_name)
+                .is_some_and(|b| b.state == state::DirectoryBucketState::Active && b.bucket_instance_id == ap.bucket_instance_id);
             if !backing_active {
                 return Err(ExpressError::NoSuchBucket(bucket_or_ap.to_owned()));
             }
@@ -555,6 +545,19 @@ mod tests {
     use crate::encryption::{DirectoryEncryptionIdentity, DirectorySseAlgorithm};
     use crate::state::{ObjectConditions, PhysicalSegmentRef, ZonalCommand};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_reader_of_an_earlier_generation_pins_shared_segments_until_release_or_expiry() {
+        let engine = ExpressEngine::in_memory(Uuid::new_v4(), "us-east-1".into(), "123456789012".into(), &[42; 32]);
+        let (bucket, object) = (Uuid::new_v4(), Uuid::new_v4());
+        let lease = engine.acquire_local_read_lease(bucket, object, 1, 60, 1000);
+        assert!(engine.has_active_local_read_lease(bucket, object, 2, 1008));
+        assert!(!engine.has_active_local_read_lease(Uuid::new_v4(), object, 2, 1008));
+        assert!(!engine.has_active_local_read_lease(bucket, Uuid::new_v4(), 2, 1008));
+        assert!(!engine.has_active_local_read_lease(bucket, object, 2, 1060));
+        engine.release_local_read_lease(lease);
+        assert!(!engine.has_active_local_read_lease(bucket, object, 2, 1009));
+    }
 
     #[test]
     fn multi_node_replica_sync_is_strictly_monotonic_and_replay_preserves_etag_and_aad() {

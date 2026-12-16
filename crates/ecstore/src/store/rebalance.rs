@@ -546,7 +546,89 @@ impl ECStore {
         excluded_pool_idx: Option<usize>,
         preferred_pool_idx: Option<usize>,
     ) -> Option<usize> {
-        let mut server_pools = self.get_server_pools_available_space(bucket, object, size).await;
+        let server_pools = self.get_server_pools_available_space(bucket, object, size, None).await;
+        Self::choose_writable_pool(server_pools, excluded_pool_idx, preferred_pool_idx)
+    }
+
+    /// Check this store's live membership against the current directory write
+    /// policy proof. Single-server layouts require no remote acknowledgements.
+    ///
+    /// # Errors
+    /// A retired store, incomplete topology, mixed fleet, or expired capability
+    /// proof cannot authorize publication of a new directory snapshot.
+    pub fn ensure_directory_write_capability(&self) -> Result<()> {
+        self.ensure_not_retired()?;
+        if self.pools.is_empty() || self.pools.iter().any(|pool| pool.endpoints.endpoints.as_ref().is_empty()) {
+            return Err(Error::other("Missing S3 Express pool topology"));
+        }
+        let remote = self
+            .pools
+            .iter()
+            .flat_map(|pool| pool.endpoints.endpoints.as_ref().iter())
+            .filter(|ep| ep.get_type() == EndpointType::Url && !ep.is_local)
+            .map(Endpoint::host_port)
+            .collect::<std::collections::BTreeSet<_>>();
+        if !remote.is_empty() && !crate::services::notification_sys::directory_writer_fleet_ready(&remote) {
+            return Err(Error::other("S3 Express write policy is not confirmed on all peers"));
+        }
+        Ok(())
+    }
+
+    /// Put an immutable segment under the local data movement fence. A
+    /// concurrent operation that suspends this pool waits for its writes.
+    ///
+    /// # Errors
+    /// Fails on a stale topology, missing writer proof, suspended destination,
+    /// invalid segment path, or failed storage write. Never retries on another pool.
+    pub async fn put_directory_segment(
+        &self,
+        idx: usize,
+        key: &str,
+        data: &mut PutObjReader,
+        reservation: &rustfs_lock::NamespaceLockGuard,
+    ) -> Result<()> {
+        use crate::storage_api_contracts::object::ObjectIO as _;
+        let gate = self.ctx.data_movement_operation_gate();
+        let _guard = gate.read().await;
+        self.ensure_directory_write_capability()?;
+        let pool = self
+            .pools
+            .get(idx)
+            .ok_or_else(|| Error::other("Directory pool unavailable"))?;
+        if !key.starts_with("__rustfs_dir_internal__/") || self.is_suspended(idx).await || self.is_pool_rebalancing(idx).await {
+            return Err(Error::other("Directory write destination unavailable"));
+        }
+        if reservation.is_released() || reservation.is_lock_lost() {
+            return Err(Error::other("Directory write reservation lost"));
+        }
+        let mut opts = ObjectOptions {
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        opts.add_namespace_lock_guard(reservation);
+        pool.put_object(RUSTFS_META_BUCKET, key, data, &opts).await?;
+        Ok(())
+    }
+
+    /// Select an unsuspended directory data pool without probing disks outside
+    /// the supplied AZ. The caller must write to exactly the returned pool.
+    /// Returning `None` never authorizes a global placement fallback.
+    pub async fn select_directory_write_pool(&self, bucket: &str, object: &str, size: usize, allowed: &[usize]) -> Option<usize> {
+        if allowed.is_empty() || is_meta_bucketname(bucket) {
+            return None;
+        }
+        let size = i64::try_from(size).ok()?;
+        let pools = self
+            .get_server_pools_available_space(bucket, object, size, Some(allowed))
+            .await;
+        Self::choose_writable_pool(pools, None, None)
+    }
+
+    fn choose_writable_pool(
+        mut server_pools: ServerPoolsAvailableSpace,
+        excluded_pool_idx: Option<usize>,
+        preferred_pool_idx: Option<usize>,
+    ) -> Option<usize> {
         server_pools.filter_max_used(100 - (100_f64 * DISK_RESERVE_FRACTION) as u64);
 
         if let Some(pool) = excluded_pool_idx.and_then(|idx| server_pools.0.get_mut(idx)) {
@@ -579,7 +661,13 @@ impl ECStore {
         None
     }
 
-    async fn get_server_pools_available_space(&self, bucket: &str, object: &str, size: i64) -> ServerPoolsAvailableSpace {
+    async fn get_server_pools_available_space(
+        &self,
+        bucket: &str,
+        object: &str,
+        size: i64,
+        allowed: Option<&[usize]>,
+    ) -> ServerPoolsAvailableSpace {
         const WIDE_POOL_SPACE_CACHE_MIN_SETS: usize = 16;
         let total_sets: usize = self.pools.iter().map(|pool| pool.set_count).sum();
         let use_cache = total_sets > WIDE_POOL_SPACE_CACHE_MIN_SETS;
@@ -588,6 +676,9 @@ impl ECStore {
         let mut n_sets = vec![0; self.pools.len()];
         let mut infos = vec![Vec::new(); self.pools.len()];
         let pool_inputs = join_all(self.pools.iter().enumerate().map(|(idx, pool)| async move {
+            if allowed.is_some_and(|ids| !ids.contains(&idx)) {
+                return (idx, 0, Vec::new());
+            }
             if self.is_suspended(idx).await || self.is_pool_rebalancing(idx).await {
                 return (idx, 0, Vec::new());
             }
@@ -613,6 +704,13 @@ impl ECStore {
             #[cfg(all(test, feature = "test-util"))]
             let disk_infos = pool_space_for_test(self.id, idx, disk_infos);
 
+            if allowed.is_some() {
+                let data = pool.set_drive_count.saturating_sub(pool.default_parity_count);
+                let quorum = data + usize::from(data == pool.default_parity_count);
+                if disk_infos.iter().flatten().filter(|disk| disk.total > 0).count() < quorum {
+                    return (idx, 0, Vec::new());
+                }
+            }
             (idx, pool.set_count, disk_infos)
         }))
         .await;

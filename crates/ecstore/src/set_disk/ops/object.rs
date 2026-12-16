@@ -14286,8 +14286,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let mut version_found = true;
         // delete_object_version below derives its own majority quorum from the
         // disk array, so the object-derived quorum here is unused.
+        let source_repair = crate::set_disk::read::DeleteSourceRepair::default();
         let (mut goi, mut authoritative_file_info, _write_quorum, mut gerr) =
-            self.get_object_info_fileinfo_and_quorum(bucket, object, &opts).await;
+            self.get_delete_source_info(bucket, object, &opts, Some(&source_repair)).await;
         // A quorum-resolved marker returns not-found with a populated name.
         // Only missing metadata needs recovery; unrelated legacy residue or
         // an offline disk must not block a new marker write at quorum.
@@ -14334,7 +14335,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 });
             }
             if recovery.rolled_back > 0 || recovery.committed > 0 {
-                (goi, authoritative_file_info, _, gerr) = self.get_object_info_fileinfo_and_quorum(bucket, object, &opts).await;
+                (goi, authoritative_file_info, _, gerr) =
+                    self.get_delete_source_info(bucket, object, &opts, Some(&source_repair)).await;
             }
             recovery.no_transactions_at_quorum
         } else {
@@ -14605,6 +14607,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         )
         .await
         .map_err(|e| to_object_err(e, vec![bucket, object]))?;
+        // For a permanent delete the source is superseded only after
+        // publish_delete_commit has transferred cleanup to delete recovery.
+        if !mark_delete && !delete_marker {
+            source_repair.committed();
+        }
         #[cfg(test)]
         pause_delete_object_commit_after_publish(bucket, object).await;
 

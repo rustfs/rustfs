@@ -70,12 +70,7 @@ impl Served for dto::ListObjectsV2 {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            if let Some(target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
-                context.as_deref(),
-                request.input().bucket.as_str(),
-            )
-            .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
                 return super::s3_express::execute_list_objects_v2(context.as_deref(), &target, request.into_input()).await;
             }
             if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
@@ -154,12 +149,7 @@ impl Served for dto::ListMultipartUploads {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            if let Some(target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
-                context.as_deref(),
-                request.input().bucket.as_str(),
-            )
-            .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
                 return super::s3_express::execute_list_multipart_uploads(context.as_deref(), &target, request.into_input())
                     .await;
             }
@@ -189,10 +179,7 @@ impl Served for dto::ListParts {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
-            if let Some(target) =
-                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
-                    .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
                 return super::s3_express::execute_list_parts(context.as_deref(), &target, input).await;
             }
             let fields = ListPartsFields {
@@ -317,12 +304,7 @@ impl Served for dto::CreateMultipartUpload {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            if let Some(target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
-                context.as_deref(),
-                request.input().bucket.as_str(),
-            )
-            .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
                 return super::s3_express::execute_create_multipart_upload(
                     context.as_deref(),
                     envelope,
@@ -391,10 +373,7 @@ impl Served for dto::AbortMultipartUpload {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
-            if let Some(target) =
-                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
-                    .await
-            {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
                 return super::s3_express::execute_abort_multipart_upload(context.as_deref(), &target, input).await;
             }
             let target = reject_abort_capabilities(&envelope).map(|()| AbortMultipartUploadTarget::Gateway {

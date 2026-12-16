@@ -792,7 +792,12 @@ impl Operation for UpdateServiceAccount {
             .update_service_account(&access_key, opts)
             .await
             .map_err(|e| map_service_account_lookup_error(e, "update service account failed"))?;
-        crate::app::express_usecase::revoke_express_principal_cluster_wide(None, &access_key).await;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation = crate::app::express_usecase::revoke_express_principal_cluster_wide(
+            revocation_context.as_deref(),
+            [access_key.as_str()],
+        )
+        .await;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "service-account".to_string(),
@@ -805,6 +810,7 @@ impl Operation for UpdateServiceAccount {
         {
             warn!(access_key = %access_key, error = ?err, "site replication update service account hook failed");
         }
+        revocation?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
@@ -1568,7 +1574,13 @@ impl Operation for DeleteServiceAccount {
         };
 
         if let Some(deleted_at) = deleted_at {
-            crate::app::express_usecase::revoke_express_principal_cluster_wide(None, &query.access_key).await;
+            let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+            let revocation = crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                [query.access_key.as_str()],
+            )
+            .await;
+
             if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
                 r#type: "service-account".to_string(),
                 svc_acc_change: Some(SRSvcAccChange {
@@ -1596,6 +1608,7 @@ impl Operation for DeleteServiceAccount {
                     "admin service account state"
                 );
             }
+            revocation?;
         }
 
         let mut header = HeaderMap::new();

@@ -229,6 +229,8 @@ fn validate_vector_statement(
     Ok(())
 }
 
+// Keep the reviewed expression stable for the source-based mutation check.
+#[rustfmt::skip]
 async fn express_scope_matches(
     resources: &ResourceSet,
     not_resources: &ResourceSet,

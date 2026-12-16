@@ -332,13 +332,25 @@ pub enum S3ExpressAction {
     GetLifecycleConfigurationAction,
     #[strum(serialize = "s3express:PutLifecycleConfiguration")]
     PutLifecycleConfigurationAction,
-    #[strum(serialize = "s3express:GetBucketInventoryConfiguration")]
+    #[strum(
+        to_string = "s3express:GetBucketInventoryConfiguration",
+        serialize = "s3express:GetInventoryConfiguration"
+    )]
     GetBucketInventoryConfigurationAction,
-    #[strum(serialize = "s3express:PutBucketInventoryConfiguration")]
+    #[strum(
+        to_string = "s3express:PutBucketInventoryConfiguration",
+        serialize = "s3express:PutInventoryConfiguration"
+    )]
     PutBucketInventoryConfigurationAction,
-    #[strum(serialize = "s3express:GetBucketMetricsConfiguration")]
+    #[strum(
+        to_string = "s3express:GetBucketMetricsConfiguration",
+        serialize = "s3express:GetMetricsConfiguration"
+    )]
     GetBucketMetricsConfigurationAction,
-    #[strum(serialize = "s3express:PutBucketMetricsConfiguration")]
+    #[strum(
+        to_string = "s3express:PutBucketMetricsConfiguration",
+        serialize = "s3express:PutMetricsConfiguration"
+    )]
     PutBucketMetricsConfigurationAction,
     #[strum(serialize = "s3express:CreateAccessPoint")]
     CreateAccessPointAction,
@@ -1016,6 +1028,19 @@ pub enum KmsAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn express_inventory_and_metrics_accept_aws_action_names_and_preserve_existing_policies() {
+        for op in ["Get", "Put"] {
+            for feature in ["Inventory", "Metrics"] {
+                let aws = format!("s3express:{op}{feature}Configuration");
+                let original = format!("s3express:{op}Bucket{feature}Configuration");
+                let parsed = Action::try_from(aws.as_str()).expect("AWS action");
+                assert_eq!(parsed, Action::try_from(original.as_str()).expect("original action"));
+                assert_eq!(serde_json::to_value(parsed).expect("serialize action"), original);
+            }
+        }
+    }
 
     #[test]
     fn blanket_s3_wildcard_does_not_grant_force_delete() {

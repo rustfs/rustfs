@@ -602,9 +602,7 @@ pub mod default {
                         Statement {
                             sid: "".into(),
                             effect: Effect::Allow,
-                            actions: ActionSet(vec![Action::S3ExpressAction(
-                                crate::policy::action::S3ExpressAction::AllActions,
-                            )]),
+                            actions: ActionSet(vec![Action::S3ExpressAction(crate::policy::action::S3ExpressAction::AllActions)]),
                             not_actions: ActionSet(Default::default()),
                             resources: ResourceSet(vec![Resource::All]),
                             conditions: Functions::default(),

@@ -28,16 +28,14 @@
 use crate::ExpressError;
 use crate::checksum::{ExpressChecksumAlgorithm, ExpressChecksumType, ObjectChecksumState};
 use crate::encryption::{
-    DirectoryBucketEncryptionConfig, DirectoryObjectEncryptionMeta, DirectorySseAlgorithm,
-    validate_bucket_encryption_update,
+    DirectoryBucketEncryptionConfig, DirectoryObjectEncryptionMeta, DirectorySseAlgorithm, validate_bucket_encryption_update,
 };
 use crate::naming::{
-    STORAGE_CLASS_EXPRESS_ONEZONE, directory_access_point_arn, directory_bucket_arn,
-    validate_client_token, validate_directory_access_point_name, validate_directory_bucket_name,
-    validate_directory_list_params, validate_rename_key,
+    STORAGE_CLASS_EXPRESS_ONEZONE, directory_access_point_arn, directory_bucket_arn, validate_client_token,
+    validate_directory_access_point_name, validate_directory_bucket_name, validate_directory_list_params, validate_rename_key,
 };
-use base64_simd::URL_SAFE_NO_PAD;
 use aws_lc_rs::hmac as aws_hmac;
+use base64_simd::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,6 +71,7 @@ pub const MAX_SINGLE_APPEND_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const MIN_MPU_PART_SIZE: u64 = 5 * 1024 * 1024;
 /// Maximum cumulative parts per directory object (MPU parts + appends).
 pub const MAX_OBJECT_PARTS: u32 = 10_000;
+const MAX_INVENTORY_CONFIGURATIONS: usize = 1_000;
 
 /// Precomputed raw CRC digests over a segment's plaintext bytes so non-inline (`> 64 KiB` or
 /// zero-plaintext-in-state.json) appends never fall back to hashing `&[]` when combining CRCs!
@@ -91,6 +90,14 @@ impl PrecomputedSegmentCrcs {
             crc32c: ExpressChecksumAlgorithm::Crc32c.compute_raw(data),
             crc64nvme: ExpressChecksumAlgorithm::Crc64Nvme.compute_raw(data),
         }
+    }
+
+    fn combine(&self, next: &Self, len: u64) -> Result<Self, ExpressError> {
+        Ok(Self {
+            crc32: ExpressChecksumAlgorithm::Crc32.combine_crc(&self.crc32, &next.crc32, len)?,
+            crc32c: ExpressChecksumAlgorithm::Crc32c.combine_crc(&self.crc32c, &next.crc32c, len)?,
+            crc64nvme: ExpressChecksumAlgorithm::Crc64Nvme.combine_crc(&self.crc64nvme, &next.crc64nvme, len)?,
+        })
     }
 
     #[must_use]
@@ -127,6 +134,7 @@ pub struct PhysicalSegmentRef {
     pub pool_uuid: Uuid,
     pub set_idx: usize,
     pub physical_key: String,
+    #[serde(with = "segment_layout")]
     pub layout_gen: u64,
     pub offset_in_object: u64,
     pub plain_len: u64,
@@ -134,6 +142,36 @@ pub struct PhysicalSegmentRef {
     pub encryption: Option<DirectoryObjectEncryptionMeta>,
     /// Optional inline bytes when object is stored inline (`plain_len <= INLINE_DATA_THRESHOLD_BYTES`).
     pub inline_bytes: Option<Vec<u8>>,
+}
+
+/// A page is an immutable index of physical segment descriptors, never user data.
+/// Use a different wire type so a v6 reader cannot interpret a page as one part.
+pub const MANIFEST_PAGE_LAYOUT: u64 = 3;
+mod segment_layout {
+    use super::MANIFEST_PAGE_LAYOUT;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        if *value == MANIFEST_PAGE_LAYOUT {
+            serializer.serialize_str("append-page-v1")
+        } else {
+            serializer.serialize_u64(*value)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Layout {
+            Legacy(u64),
+            Page(String),
+        }
+        match Layout::deserialize(deserializer)? {
+            Layout::Legacy(n) if n != MANIFEST_PAGE_LAYOUT => Ok(n),
+            Layout::Page(s) if s == "append-page-v1" => Ok(MANIFEST_PAGE_LAYOUT),
+            _ => Err(D::Error::custom("unknown directory segment layout")),
+        }
+    }
 }
 
 /// Authoritative directory object entry stored in the zonal name index.
@@ -153,9 +191,56 @@ pub struct DirectoryObjectEntry {
     pub kms_key_id: Option<String>,
     pub bucket_key_enabled: bool,
     pub checksum: Option<ObjectChecksumState>,
+    /// Prefix CRCs for appends that first specify a checksum after earlier unchecksummed writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_crcs: Option<PrecomputedSegmentCrcs>,
     pub part_count: u32,
     pub is_inline: bool,
     pub segments: Vec<PhysicalSegmentRef>,
+}
+
+impl DirectoryObjectEntry {
+    /// Reject known failures before creating a durable reservation or writing a segment.
+    /// The state machine repeats all checks at commit against the authoritative object.
+    pub fn preflight_append(
+        &self,
+        conditions: &ObjectConditions,
+        offset: u64,
+        encryption_algorithm: DirectorySseAlgorithm,
+        kms_key_id: Option<&str>,
+    ) -> Result<(), ExpressError> {
+        check_write_conditions(Some(self), conditions)?;
+        self.next_append_count(offset, encryption_algorithm, kms_key_id).map(|_| ())
+    }
+
+    fn next_append_count(
+        &self,
+        offset: u64,
+        encryption_algorithm: DirectorySseAlgorithm,
+        kms_key_id: Option<&str>,
+    ) -> Result<u32, ExpressError> {
+        // Existing key: offset MUST equal current exact plaintext logical_size!
+        if offset != self.logical_size {
+            return Err(ExpressError::InvalidWriteOffset(format!(
+                "Write offset {offset} does not match current object size {}",
+                self.logical_size
+            )));
+        }
+        // Encryption algorithm & KMS key MUST match existing object!
+        if self.encryption_algorithm != encryption_algorithm || self.kms_key_id.as_deref() != kms_key_id {
+            return Err(ExpressError::EncryptionTypeMismatch(
+                "Append encryption configuration does not match existing object".into(),
+            ));
+        }
+        // Cumulative part limit (including existing MPU parts) MUST NOT exceed 10,000!
+        let next_parts = self.part_count.saturating_add(1);
+        if next_parts > MAX_OBJECT_PARTS {
+            return Err(ExpressError::TooManyParts(format!(
+                "Object has reached maximum cumulative part limit of {MAX_OBJECT_PARTS}"
+            )));
+        }
+        Ok(next_parts)
+    }
 }
 
 /// Active in-progress Multipart Upload record bound to a bucket instance.
@@ -184,6 +269,8 @@ pub struct MultipartPartRecord {
     pub size: u64,
     pub last_modified_unix: i64,
     pub checksum_raw: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_crcs: Option<PrecomputedSegmentCrcs>,
     pub segment: PhysicalSegmentRef,
 }
 
@@ -244,10 +331,24 @@ pub struct InventoryConfiguration {
     pub prefix: Option<String>,
     pub destination_bucket: String,
     pub destination_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_encryption: Option<InventoryEncryption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub included_object_versions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional_fields: Option<Vec<String>>,
     pub format: String,
     pub frequency: String,
     pub raw_xml: String,
     pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InventoryEncryption {
+    SseS3,
+    SseKms(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,16 +424,12 @@ impl AccessPointScope {
         ];
         for p in &self.permissions {
             if !VALID_PERMISSIONS.iter().any(|valid| valid.eq_ignore_ascii_case(p)) {
-                return Err(ExpressError::InvalidArgument(format!(
-                    "Unsupported access point scope permission '{p}'"
-                )));
+                return Err(ExpressError::InvalidArgument(format!("Unsupported access point scope permission '{p}'")));
             }
         }
         for prefix in &self.prefixes {
             if prefix.is_empty() {
-                return Err(ExpressError::InvalidArgument(
-                    "Access point scope prefix cannot be empty".into(),
-                ));
+                return Err(ExpressError::InvalidArgument("Access point scope prefix cannot be empty".into()));
             }
             if prefix != "*" && !prefix.ends_with('/') && !prefix.ends_with("/*") {
                 return Err(ExpressError::InvalidArgument(format!(
@@ -377,11 +474,7 @@ impl AccessPointScope {
     /// Enforce exact 1-to-1 AWS S3 Express access point scope (permissions + prefixes).
     pub fn check_access(&self, op_name: &str, key: Option<&str>) -> Result<(), ExpressError> {
         if !self.permissions.is_empty() {
-            let has = |perm: &str| {
-                self.permissions
-                    .iter()
-                    .any(|p| p == "*" || p.eq_ignore_ascii_case(perm))
-            };
+            let has = |perm: &str| self.permissions.iter().any(|p| p == "*" || p.eq_ignore_ascii_case(perm));
             let allowed = match op_name {
                 "GetObject" | "HeadObject" => has("GetObject"),
                 "GetObjectAttributes" => has("GetObjectAttributes") || has("GetObject"),
@@ -529,6 +622,8 @@ pub enum ZonalCommand {
     },
     RecordInventoryManifest {
         bucket_name: String,
+        #[serde(default)]
+        bucket_instance_id: Option<Uuid>,
         manifest: InventoryManifestRecord,
     },
     PutBucketMetrics {
@@ -561,7 +656,7 @@ pub enum ZonalCommand {
         #[serde(default)]
         segment_precomputed_crcs: Option<PrecomputedSegmentCrcs>,
         /// When inline data was promoted to an immutable physical segment before append, pass promoted segment.
-        promoted_base_segment: Option<PhysicalSegmentRef>,
+        promoted_base_segment: Option<Box<PhysicalSegmentRef>>,
         now_unix: i64,
     },
     RenameObject {
@@ -603,6 +698,10 @@ pub enum ZonalCommand {
         #[serde(default)]
         requested_part_checksums: BTreeMap<u32, (ExpressChecksumAlgorithm, String)>,
         expected_mpu_object_size: Option<u64>,
+        #[serde(default)]
+        expected_checksum: Option<(ExpressChecksumAlgorithm, String)>,
+        #[serde(default)]
+        expected_checksum_type: Option<ExpressChecksumType>,
         conditions: ObjectConditions,
         now_unix: i64,
     },
@@ -611,6 +710,8 @@ pub enum ZonalCommand {
         bucket_name: String,
         bucket_instance_id: Uuid,
         upload_id: String,
+        #[serde(default)]
+        if_match_initiated_time: Option<i64>,
         now_unix: i64,
     },
     CreateAccessPoint {
@@ -701,6 +802,17 @@ pub struct DirectoryListPage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ZonalStateMachine {
     pub applied_index: u64,
+    /// Local validation hint set only after an authoritative read or successful
+    /// conditional write. Never persist an ETag inside the document it identifies.
+    #[serde(skip)]
+    pub checkpoint_etag: Option<String>,
+    /// A successful checkpoint records that legacy suffix-only append digests were removed.
+    #[serde(default)]
+    pub append_checksums_sanitized: bool,
+    /// Bind legacy pool UUIDs to their durable EC layout and AZ. Older snapshots
+    /// acquire this information at their first successful topology validation.
+    #[serde(default)]
+    pub pool_identities: BTreeMap<Uuid, crate::zones::PoolIdentityRecord>,
     /// Reserved legacy general-purpose bucket names that carry `--x-s3` suffix (never converted to directory).
     pub legacy_general_reserved_names: BTreeSet<String>,
     /// Active/Creating/Deleting directory buckets keyed by full bucket name.
@@ -721,13 +833,49 @@ pub struct ZonalStateMachine {
 }
 
 impl ZonalStateMachine {
+    /// Older snapshots could label a digest covering just the appended suffix as a whole object.
+    /// There is no prefix digest to combine in that format. Preserve the data and suppress the
+    /// unverified checksum, including on subsequent appends. A plain MPU starts at generation one.
+    pub fn sanitize_legacy_append_checksums(&mut self) {
+        if self.append_checksums_sanitized {
+            return;
+        }
+        for entry in self.buckets.values_mut().flat_map(|bucket| bucket.objects.values_mut()) {
+            let Some(checksum) = &mut entry.checksum else { continue };
+            if entry.content_gen <= 1 || checksum.part_count >= entry.part_count {
+                continue;
+            }
+            let missing = (entry.part_count - checksum.part_count) as usize;
+            // The old writer also skipped implicit zero-length appends. A full digest is still
+            // sound if its count exceeds the number of appends (it must include the initial MPU),
+            // or if every possibly omitted prefix byte belongs to an empty segment.
+            let includes_base = u64::from(checksum.part_count) >= entry.content_gen;
+            let empty_prefix = entry
+                .segments
+                .get(..missing)
+                .is_some_and(|prefix| prefix.iter().all(|s| s.plain_len == 0));
+            // A non-empty digest with only empty appends cannot have originated from a suffix.
+            let only_empty_appends = entry.segments.iter().skip(1).all(|s| s.plain_len == 0)
+                && checksum.raw_digest != checksum.algorithm.compute_raw(&[]);
+            if checksum.checksum_type == ExpressChecksumType::FullObject && (includes_base || empty_prefix || only_empty_appends)
+            {
+                checksum.part_count = entry.part_count;
+                checksum.part_digests.clear();
+            } else {
+                entry.checksum = None;
+            }
+        }
+        self.append_checksums_sanitized = true;
+    }
+
     /// Apply a single committed command at `commit_index` deterministically.
     pub fn apply(&mut self, commit_index: u64, cmd: ZonalCommand) -> Result<CommandResult, ExpressError> {
+        self.checkpoint_etag = None;
         let res = match cmd {
             ZonalCommand::ReserveLegacyGeneralBucket { bucket_name } => {
-                if self.buckets.contains_key(&bucket_name) {
+                if self.buckets.contains_key(&bucket_name) || self.access_point_aliases.contains_key(&bucket_name) {
                     return Err(ExpressError::BucketAlreadyExists(format!(
-                        "Name '{bucket_name}' already belongs to a directory bucket"
+                        "Name '{bucket_name}' already belongs to a directory bucket or access point"
                     )));
                 }
                 self.legacy_general_reserved_names.insert(bucket_name);
@@ -760,14 +908,14 @@ impl ZonalStateMachine {
                 if self.deleted_instances.contains(&bucket_instance_id) {
                     return Err(ExpressError::InvalidRequest("Cannot reuse a tombstoned bucket instance ID".into()));
                 }
-                if let Some(existing) = self.buckets.get(&bucket_name) {
-                    if existing.state != DirectoryBucketState::Tombstone {
-                        return if existing.account_id == account_id {
-                            Err(ExpressError::BucketAlreadyOwnedByYou(bucket_name))
-                        } else {
-                            Err(ExpressError::BucketAlreadyExists(bucket_name))
-                        };
-                    }
+                if let Some(existing) = self.buckets.get(&bucket_name)
+                    && existing.state != DirectoryBucketState::Tombstone
+                {
+                    return if existing.account_id == account_id {
+                        Err(ExpressError::BucketAlreadyOwnedByYou(bucket_name))
+                    } else {
+                        Err(ExpressError::BucketAlreadyExists(bucket_name))
+                    };
                 }
                 if allowed_pool_uuids.is_empty() || !allowed_pool_uuids.contains(&primary_pool_uuid) {
                     return Err(ExpressError::InvalidRequest(format!(
@@ -804,10 +952,7 @@ impl ZonalStateMachine {
                     cache_epoch: 1,
                 };
                 self.buckets.insert(bucket_name, rec);
-                CommandResult::BucketCreated {
-                    bucket_instance_id,
-                    arn,
-                }
+                CommandResult::BucketCreated { bucket_instance_id, arn }
             }
             ZonalCommand::ActivateDirectoryBucket {
                 bucket_name,
@@ -912,6 +1057,13 @@ impl ZonalStateMachine {
             }
             ZonalCommand::PutBucketInventory { bucket_name, mut config } => {
                 let b = self.active_bucket_mut(&bucket_name, None)?;
+                if b.inventories.len() >= MAX_INVENTORY_CONFIGURATIONS && !b.inventories.contains_key(&config.id) {
+                    return Err(ExpressError::Custom {
+                        status: 400,
+                        code: "TooManyConfigurations".into(),
+                        message: "A bucket can have at most 1,000 inventory configurations".into(),
+                    });
+                }
                 b.config_generation = b.config_generation.saturating_add(1);
                 config.version = b.config_generation;
                 b.inventories.insert(config.id.clone(), config);
@@ -920,16 +1072,19 @@ impl ZonalStateMachine {
             ZonalCommand::DeleteBucketInventory { bucket_name, id } => {
                 let b = self.active_bucket_mut(&bucket_name, None)?;
                 if b.inventories.remove(&id).is_none() {
-                    return Err(ExpressError::NoSuchConfiguration(format!(
-                        "Inventory configuration '{id}' not found"
-                    )));
+                    return Err(ExpressError::NoSuchConfiguration(format!("Inventory configuration '{id}' not found")));
                 }
                 b.config_generation = b.config_generation.saturating_add(1);
                 CommandResult::Empty
             }
-            ZonalCommand::RecordInventoryManifest { bucket_name, manifest } => {
-                let b = self.active_bucket_mut(&bucket_name, None)?;
+            ZonalCommand::RecordInventoryManifest {
+                bucket_name,
+                bucket_instance_id,
+                manifest,
+            } => {
+                let b = self.active_bucket_mut(&bucket_name, bucket_instance_id)?;
                 if let Some(cfg) = b.inventories.get(&manifest.config_id)
+                    && cfg.enabled
                     && cfg.version == manifest.config_version
                     && !b.inventory_manifests.iter().any(|m| m.job_id == manifest.job_id)
                 {
@@ -949,9 +1104,7 @@ impl ZonalStateMachine {
             ZonalCommand::DeleteBucketMetrics { bucket_name, id } => {
                 let b = self.active_bucket_mut(&bucket_name, None)?;
                 if b.metrics_configs.remove(&id).is_none() {
-                    return Err(ExpressError::NoSuchConfiguration(format!(
-                        "Metrics configuration '{id}' not found"
-                    )));
+                    return Err(ExpressError::NoSuchConfiguration(format!("Metrics configuration '{id}' not found")));
                 }
                 b.metrics_counters.remove(&id);
                 b.config_generation = b.config_generation.saturating_add(1);
@@ -964,7 +1117,7 @@ impl ZonalStateMachine {
                 key,
                 write_offset_bytes,
                 expected_conditions,
-                mut new_segment,
+                new_segment,
                 content_type,
                 user_metadata,
                 encryption_algorithm,
@@ -976,29 +1129,26 @@ impl ZonalStateMachine {
                 segment_precomputed_crcs,
                 promoted_base_segment,
                 now_unix,
-            } => {
-                let res = self.apply_put_or_append(
-                    &bucket_name,
-                    bucket_instance_id,
-                    object_id,
-                    key,
-                    write_offset_bytes,
-                    &expected_conditions,
-                    &mut new_segment,
-                    content_type,
-                    user_metadata,
-                    encryption_algorithm,
-                    kms_key_id,
-                    bucket_key_enabled,
-                    checksum_algorithm,
-                    checksum_type,
-                    segment_checksum_raw,
-                    segment_precomputed_crcs.as_ref(),
-                    promoted_base_segment,
-                    now_unix,
-                )?;
-                res
-            }
+            } => self.apply_put_or_append(
+                &bucket_name,
+                bucket_instance_id,
+                object_id,
+                key,
+                write_offset_bytes,
+                &expected_conditions,
+                new_segment,
+                content_type,
+                user_metadata,
+                encryption_algorithm,
+                kms_key_id,
+                bucket_key_enabled,
+                checksum_algorithm,
+                checksum_type,
+                segment_checksum_raw,
+                segment_precomputed_crcs.as_ref(),
+                promoted_base_segment.map(|seg| *seg),
+                now_unix,
+            )?,
             ZonalCommand::RenameObject {
                 tx_id,
                 bucket_name,
@@ -1031,9 +1181,6 @@ impl ZonalStateMachine {
                 now_unix,
             } => self.apply_delete_object(tx_id, &bucket_name, bucket_instance_id, &key, &conditions, now_unix)?,
             ZonalCommand::CreateMultipartUpload { record } => {
-                let b = self.active_bucket_mut(&record.key_bucket_placeholder_check(), None);
-                let _ = b;
-                // Find bucket by instance_id
                 let bucket = self
                     .buckets
                     .values_mut()
@@ -1052,6 +1199,9 @@ impl ZonalStateMachine {
                 let mut gc_cand = None;
                 let etag = {
                     let b = self.active_bucket_mut(&bucket_name, Some(bucket_instance_id))?;
+                    if !b.allowed_pool_uuids.contains(&part.segment.pool_uuid) {
+                        return Err(ExpressError::InvalidRequest("Upload part is outside the bucket's allowed pools".into()));
+                    }
                     let up = b
                         .uploads
                         .get_mut(&upload_id)
@@ -1090,6 +1240,8 @@ impl ZonalStateMachine {
                 requested_parts,
                 requested_part_checksums,
                 expected_mpu_object_size,
+                expected_checksum,
+                expected_checksum_type,
                 conditions,
                 now_unix,
             } => self.apply_complete_mpu(
@@ -1100,6 +1252,8 @@ impl ZonalStateMachine {
                 &requested_parts,
                 &requested_part_checksums,
                 expected_mpu_object_size,
+                expected_checksum.as_ref(),
+                expected_checksum_type,
                 &conditions,
                 now_unix,
             )?,
@@ -1108,23 +1262,28 @@ impl ZonalStateMachine {
                 bucket_name,
                 bucket_instance_id,
                 upload_id,
+                if_match_initiated_time,
                 now_unix,
             } => {
                 let b = self.active_bucket_mut(&bucket_name, Some(bucket_instance_id))?;
-                let removed = b
-                    .uploads
-                    .remove(&upload_id)
-                    .ok_or_else(|| ExpressError::NoSuchUpload(upload_id.clone()))?;
-                let segs: Vec<PhysicalSegmentRef> = removed.parts.into_values().map(|p| p.segment).collect();
-                if !segs.is_empty() {
-                    self.gc_queue.push(GcCandidate {
-                        tx_id,
-                        bucket_instance_id,
-                        object_id: removed.object_id,
-                        content_gen: 0,
-                        segments: segs,
-                        eligible_after_unix: now_unix,
-                    });
+                if let Some(expected) = if_match_initiated_time
+                    && b.uploads.get(&upload_id).is_some_and(|up| up.initiated_at_unix != expected)
+                {
+                    return Err(ExpressError::PreconditionFailed("Multipart initiation time does not match".into()));
+                }
+                if let Some(removed) = b.uploads.remove(&upload_id) {
+                    if !removed.parts.is_empty() {
+                        self.gc_queue.push(GcCandidate {
+                            tx_id,
+                            bucket_instance_id,
+                            object_id: removed.object_id,
+                            content_gen: 0,
+                            segments: removed.parts.into_values().map(|p| p.segment).collect(),
+                            eligible_after_unix: now_unix,
+                        });
+                    }
+                } else if if_match_initiated_time.is_none() {
+                    return Err(ExpressError::NoSuchUpload(upload_id));
                 }
                 CommandResult::Empty
             }
@@ -1145,12 +1304,16 @@ impl ZonalStateMachine {
                     scope.validate()?;
                 }
                 let parsed = validate_directory_access_point_name(&record.name, Some(&b.zone_id))?;
-                let map_key = (record.account_id.clone(), parsed.full_name.clone());
+                if self.legacy_general_reserved_names.contains(&record.alias)
+                    || self.legacy_general_reserved_names.contains(&record.name)
+                {
+                    return Err(ExpressError::BucketAlreadyExists(
+                        "Access point name or alias belongs to a legacy general-purpose bucket".into(),
+                    ));
+                }
+                let map_key = (record.account_id.clone(), parsed.full_name);
                 if self.access_points.contains_key(&map_key) || self.access_point_aliases.contains_key(&record.alias) {
-                    return Err(ExpressError::InvalidRequest(format!(
-                        "Access point '{}' already exists",
-                        record.name
-                    )));
+                    return Err(ExpressError::InvalidRequest(format!("Access point '{}' already exists", record.name)));
                 }
                 let arn = directory_access_point_arn(&record.region, &record.account_id, &record.name);
                 let alias = record.alias.clone();
@@ -1191,11 +1354,7 @@ impl ZonalStateMachine {
                 ap.scope_version = ap.scope_version.saturating_add(1);
                 CommandResult::Empty
             }
-            ZonalCommand::PutAccessPointScope {
-                account_id,
-                name,
-                scope,
-            } => {
+            ZonalCommand::PutAccessPointScope { account_id, name, scope } => {
                 scope.validate()?;
                 let ap = self
                     .access_points
@@ -1238,16 +1397,11 @@ impl ZonalStateMachine {
                     }
                 }
                 if !found {
-                    return Err(ExpressError::NoSuchBucket(format!(
-                        "Resource ARN '{resource_arn}' not found"
-                    )));
+                    return Err(ExpressError::NoSuchBucket(format!("Resource ARN '{resource_arn}' not found")));
                 }
                 CommandResult::Empty
             }
-            ZonalCommand::UntagResource {
-                resource_arn,
-                tag_keys,
-            } => {
+            ZonalCommand::UntagResource { resource_arn, tag_keys } => {
                 let mut found = false;
                 for b in self.buckets.values_mut() {
                     if b.state == DirectoryBucketState::Active && b.arn == resource_arn {
@@ -1271,15 +1425,22 @@ impl ZonalStateMachine {
                     }
                 }
                 if !found {
-                    return Err(ExpressError::NoSuchBucket(format!(
-                        "Resource ARN '{resource_arn}' not found"
-                    )));
+                    return Err(ExpressError::NoSuchBucket(format!("Resource ARN '{resource_arn}' not found")));
                 }
                 CommandResult::Empty
             }
             ZonalCommand::GcReclaimCompleted { tx_ids } => {
+                // A transaction may have returned only a subset of its segments for deletion.
+                // The coordinator holds the commit fence from candidate selection through this acknowledgement.
                 let set: BTreeSet<Uuid> = tx_ids.into_iter().collect();
-                self.gc_queue.retain(|c| !set.contains(&c.tx_id));
+                let live = live_segment_keys(&self.buckets);
+                self.gc_queue.retain_mut(|candidate| {
+                    if !set.contains(&candidate.tx_id) {
+                        return true;
+                    }
+                    candidate.segments.retain(|seg| live.contains(seg.physical_key.as_str()));
+                    !candidate.segments.is_empty()
+                });
                 CommandResult::Empty
             }
         };
@@ -1296,7 +1457,7 @@ impl ZonalStateMachine {
         key: String,
         write_offset_bytes: Option<u64>,
         conditions: &ObjectConditions,
-        new_segment: &mut PhysicalSegmentRef,
+        mut new_segment: PhysicalSegmentRef,
         content_type: String,
         user_metadata: BTreeMap<String, String>,
         encryption_algorithm: DirectorySseAlgorithm,
@@ -1323,8 +1484,14 @@ impl ZonalStateMachine {
             )));
         }
 
-        let existing = b.objects.get(&key);
-        check_write_conditions(existing, conditions)?;
+        let existing = b.objects.get_mut(&key);
+        check_write_conditions(existing.as_deref(), conditions)?;
+
+        // Selection and encryption precede the commit lock. If the base was removed or moved,
+        // preserving its sealed segment number and object ID requires a fresh attempt.
+        if existing.is_none() && write_offset_bytes == Some(0) && new_segment.segment_id != 0 {
+            return Err(stale_append_identity());
+        }
 
         match write_offset_bytes {
             None => {
@@ -1342,6 +1509,7 @@ impl ZonalStateMachine {
                 let etag = opaque_etag(object_id, 1, &new_segment.sha256_hex);
                 let is_inline = new_segment.inline_bytes.is_some();
                 let logical_size = new_segment.plain_len;
+                let tx_id = new_segment.attempt_id;
                 let entry = DirectoryObjectEntry {
                     object_id,
                     content_gen: 1,
@@ -1357,12 +1525,13 @@ impl ZonalStateMachine {
                     kms_key_id,
                     bucket_key_enabled,
                     checksum: checksum.clone(),
+                    internal_crcs: segment_precomputed_crcs.cloned(),
                     part_count: 1,
                     is_inline,
-                    segments: vec![new_segment.clone()],
+                    segments: vec![new_segment],
                 };
                 let old_gc = b.objects.insert(key, entry).map(|old| GcCandidate {
-                    tx_id: new_segment.attempt_id,
+                    tx_id,
                     bucket_instance_id,
                     object_id: old.object_id,
                     content_gen: old.content_gen,
@@ -1418,9 +1587,10 @@ impl ZonalStateMachine {
                             kms_key_id,
                             bucket_key_enabled,
                             checksum: checksum.clone(),
+                            internal_crcs: segment_precomputed_crcs.cloned(),
                             part_count: 1,
                             is_inline,
-                            segments: vec![new_segment.clone()],
+                            segments: vec![new_segment],
                         };
                         b.objects.insert(key, entry);
                         b.cache_epoch = b.cache_epoch.saturating_add(1);
@@ -1433,44 +1603,17 @@ impl ZonalStateMachine {
                         })
                     }
                     Some(cur) => {
-                        // Existing key: offset MUST equal current exact plaintext logical_size!
-                        if offset != cur.logical_size {
-                            return Err(ExpressError::InvalidWriteOffset(format!(
-                                "Write offset {offset} does not match current object size {}",
-                                cur.logical_size
-                            )));
-                        }
-                        // Encryption algorithm & KMS key MUST match existing object!
-                        if cur.encryption_algorithm != encryption_algorithm || cur.kms_key_id != kms_key_id {
-                            return Err(ExpressError::EncryptionTypeMismatch(
-                                "Append encryption configuration does not match existing object".into(),
-                            ));
-                        }
-                        // Cumulative part limit (including existing MPU parts) MUST NOT exceed 10,000!
-                        let next_parts = cur.part_count.saturating_add(1);
-                        if next_parts > MAX_OBJECT_PARTS {
-                            return Err(ExpressError::TooManyParts(format!(
-                                "Object has reached maximum cumulative part limit of {MAX_OBJECT_PARTS}"
-                            )));
-                        }
+                        let next_parts = cur.next_append_count(offset, encryption_algorithm, kms_key_id.as_deref())?;
 
                         // Guard against stale pre-lock segment AAD seal: never mutate `new_segment.segment_id`
                         // or substitute a mismatched `object_id`, because AES-256-GCM AAD was bound to
                         // `(bucket_instance_id, new_object_id, new_segment.segment_id, attempt_id)`.
-                        let expected_seg_id = u32::try_from(if promoted_base_segment.is_some() {
-                            1
-                        } else {
-                            cur.segments.len()
-                        })
-                        .unwrap_or(u32::MAX);
+                        // A sealed page occupies one index slot but represents multiple logical parts.
+                        let expected_seg_id = if promoted_base_segment.is_some() { 1 } else { cur.part_count };
                         if cur.object_id != new_object_id
                             || (new_segment.encryption.is_some() && new_segment.segment_id != expected_seg_id)
                         {
-                            return Err(ExpressError::Custom {
-                                status: 409,
-                                code: "RetryAppendSeal".into(),
-                                message: "Concurrent object mutation changed append encryption identity; retry seal".into(),
-                            });
+                            return Err(stale_append_identity());
                         }
 
                         let new_checksum = match (&cur.checksum, checksum_algorithm, segment_checksum_raw) {
@@ -1480,9 +1623,9 @@ impl ZonalStateMachine {
                             (Some(cur_cs), None, None) => {
                                 // Combine precomputed CRC over actual plaintext (never fall back to `&[]` for plain_len > 0!)
                                 if new_segment.plain_len == 0 {
-                                    Some(cur_cs.clone())
-                                } else if let Some(raw) = segment_precomputed_crcs
-                                    .and_then(|crcs| crcs.for_algorithm(cur_cs.algorithm))
+                                    Some(cur_cs.append_segment(cur_cs.algorithm, cur_cs.algorithm.compute_raw(&[]), 0)?)
+                                } else if let Some(raw) =
+                                    segment_precomputed_crcs.and_then(|crcs| crcs.for_algorithm(cur_cs.algorithm))
                                 {
                                     Some(cur_cs.append_segment(cur_cs.algorithm, raw.to_vec(), new_segment.plain_len)?)
                                 } else if let Some(ref inline) = new_segment.inline_bytes {
@@ -1498,48 +1641,61 @@ impl ZonalStateMachine {
                             }
                             (None, Some(alg), Some(raw)) => {
                                 let ctype = checksum_type.unwrap_or(ExpressChecksumType::FullObject);
-                                Some(ObjectChecksumState::new_single(alg, ctype, raw)?)
+                                alg.validate_type(ctype)?;
+                                // Old snapshots have no prefix CRC. Never label a delta digest as the whole object.
+                                if let Some(prefix) = cur.internal_crcs.as_ref().and_then(|all| all.for_algorithm(alg))
+                                    && ctype == ExpressChecksumType::FullObject
+                                {
+                                    let mut combined = ObjectChecksumState::new_single(
+                                        alg,
+                                        ctype,
+                                        alg.combine_crc(prefix, &raw, new_segment.plain_len)?,
+                                    )?;
+                                    combined.part_count = next_parts;
+                                    combined.part_digests.clear();
+                                    Some(combined)
+                                } else if cur.logical_size == 0 && ctype == ExpressChecksumType::FullObject {
+                                    let mut combined = ObjectChecksumState::new_single(alg, ctype, raw)?;
+                                    combined.part_count = next_parts;
+                                    combined.part_digests.clear();
+                                    Some(combined)
+                                } else {
+                                    None
+                                }
                             }
                             _ => None,
                         };
-
-                        let mut next_segments = if let Some(promoted) = promoted_base_segment {
-                            // Immutable inline-to-segmented promotion (old generation segments untouched!)
-                            vec![promoted]
-                        } else {
-                            cur.segments.clone()
+                        let internal_crcs = match (&cur.internal_crcs, segment_precomputed_crcs) {
+                            (Some(prefix), Some(delta)) => Some(prefix.combine(delta, new_segment.plain_len)?),
+                            (None, Some(delta)) if cur.logical_size == 0 && new_checksum.is_none() => Some(delta.clone()),
+                            _ => None,
                         };
+
                         if new_segment.encryption.is_none() {
                             new_segment.segment_id = expected_seg_id;
                         }
                         new_segment.offset_in_object = cur.logical_size;
-                        next_segments.push(new_segment.clone());
-
                         let next_gen = cur.content_gen.saturating_add(1);
                         let new_size = cur.logical_size.saturating_add(new_segment.plain_len);
-                        let etag = opaque_etag(cur.object_id, next_gen, &new_segment.sha256_hex);
-
                         let obj_id = cur.object_id;
-                        let updated = DirectoryObjectEntry {
-                            object_id: obj_id,
-                            content_gen: next_gen,
-                            name_rev: cur.name_rev.saturating_add(1),
-                            logical_size: new_size,
-                            etag: etag.clone(),
-                            created_at_unix: cur.created_at_unix,
-                            last_modified_unix: now_unix,
-                            content_type: cur.content_type.clone(),
-                            user_metadata: cur.user_metadata.clone(),
-                            storage_class: cur.storage_class.clone(),
-                            encryption_algorithm: cur.encryption_algorithm,
-                            kms_key_id: cur.kms_key_id.clone(),
-                            bucket_key_enabled: cur.bucket_key_enabled,
-                            checksum: new_checksum.clone(),
-                            part_count: next_parts,
-                            is_inline: false,
-                            segments: next_segments,
-                        };
-                        b.objects.insert(key, updated);
+                        let etag = opaque_etag(obj_id, next_gen, &new_segment.sha256_hex);
+
+                        // All fallible checks above precede mutation. Extend the private candidate
+                        // without copying every previous segment and its encryption metadata.
+                        if let Some(promoted) = promoted_base_segment {
+                            cur.segments = vec![promoted, new_segment];
+                        } else {
+                            cur.segments.push(new_segment);
+                        }
+                        cur.content_gen = next_gen;
+                        cur.name_rev = cur.name_rev.saturating_add(1);
+                        cur.logical_size = new_size;
+                        cur.etag = etag.clone();
+                        cur.last_modified_unix = now_unix;
+                        cur.checksum = new_checksum.clone();
+                        cur.internal_crcs = internal_crcs;
+                        cur.part_count = next_parts;
+                        cur.is_inline = false;
                         b.cache_epoch = b.cache_epoch.saturating_add(1);
                         Ok(CommandResult::ObjectCommitted {
                             object_id: obj_id,
@@ -1719,13 +1875,16 @@ impl ZonalStateMachine {
         requested_parts: &[(u32, String)],
         requested_part_checksums: &BTreeMap<u32, (ExpressChecksumAlgorithm, String)>,
         expected_mpu_object_size: Option<u64>,
+        expected_checksum: Option<&(ExpressChecksumAlgorithm, String)>,
+        expected_checksum_type: Option<ExpressChecksumType>,
         conditions: &ObjectConditions,
         now_unix: i64,
     ) -> Result<CommandResult, ExpressError> {
+        if u32::try_from(requested_parts.len()).unwrap_or(u32::MAX) > MAX_OBJECT_PARTS {
+            return Err(ExpressError::TooManyParts("CompleteMultipartUpload exceeds the part limit".into()));
+        }
         if requested_parts.is_empty() {
-            return Err(ExpressError::InvalidArgument(
-                "CompleteMultipartUpload requires at least one part".into(),
-            ));
+            return Err(ExpressError::InvalidArgument("CompleteMultipartUpload requires at least one part".into()));
         }
         let b = self.active_bucket_mut(bucket_name, Some(bucket_instance_id))?;
         let upload = b
@@ -1740,13 +1899,12 @@ impl ZonalStateMachine {
         let mut total_size = 0u64;
         let mut segments = Vec::with_capacity(requested_parts.len());
         let mut part_checksums = Vec::new();
+        let mut internal_crcs = None;
         let mut etag_hasher = Sha256::new();
 
         for (idx, (part_num, req_etag)) in requested_parts.iter().enumerate() {
             if *part_num <= prev_num {
-                return Err(ExpressError::InvalidPartOrder(
-                    "Multipart upload parts must be in ascending order".into(),
-                ));
+                return Err(ExpressError::InvalidPartOrder("Multipart upload parts must be in ascending order".into()));
             }
             // Directory buckets require contiguous 1..=N part numbering
             if *part_num != u32::try_from(idx + 1).unwrap_or(u32::MAX) {
@@ -1755,9 +1913,15 @@ impl ZonalStateMachine {
                 )));
             }
             prev_num = *part_num;
-            let stored = upload.parts.get(part_num).ok_or_else(|| {
-                ExpressError::InvalidPart(format!("Part {part_num} not found for upload {upload_id}"))
-            })?;
+            let stored = upload
+                .parts
+                .get(part_num)
+                .ok_or_else(|| ExpressError::InvalidPart(format!("Part {part_num} not found for upload {upload_id}")))?;
+            if !b.allowed_pool_uuids.contains(&stored.segment.pool_uuid) {
+                return Err(ExpressError::InvalidRequest(
+                    "Completed part is outside the bucket's allowed pools".into(),
+                ));
+            }
             // Enforce AWS 5 MiB EntityTooSmall on every non-final part
             if idx + 1 < requested_parts.len() && stored.size < MIN_MPU_PART_SIZE {
                 return Err(ExpressError::Custom {
@@ -1770,9 +1934,7 @@ impl ZonalStateMachine {
                 });
             }
             if normalize_etag(&stored.etag) != normalize_etag(req_etag) {
-                return Err(ExpressError::InvalidPart(format!(
-                    "ETag mismatch for part {part_num}"
-                )));
+                return Err(ExpressError::InvalidPart(format!("ETag mismatch for part {part_num}")));
             }
             // Verify optional per-part checksum supplied in CompleteMultipartUpload XML
             if let Some((req_alg, req_b64)) = requested_part_checksums.get(part_num) {
@@ -1783,15 +1945,11 @@ impl ZonalStateMachine {
                     )));
                 }
                 let Some(ref stored_raw) = stored.checksum_raw else {
-                    return Err(ExpressError::InvalidPart(format!(
-                        "Part {part_num} has no stored checksum to validate"
-                    )));
+                    return Err(ExpressError::InvalidPart(format!("Part {part_num} has no stored checksum to validate")));
                 };
                 let stored_b64 = base64_simd::STANDARD.encode_to_string(stored_raw);
                 if stored_b64 != req_b64.trim() {
-                    return Err(ExpressError::BadDigest(format!(
-                        "Checksum mismatch for part {part_num}"
-                    )));
+                    return Err(ExpressError::BadDigest(format!("Checksum mismatch for part {part_num}")));
                 }
             }
             // Preserve each part segment's immutable creation `segment_id` so AES-GCM AAD
@@ -1800,8 +1958,19 @@ impl ZonalStateMachine {
             seg.offset_in_object = total_size;
             total_size = total_size.saturating_add(stored.size);
             etag_hasher.update(stored.etag.as_bytes());
-            if let Some(ref c) = stored.checksum_raw {
-                part_checksums.push((c.clone(), stored.size));
+            if upload.checksum_algorithm.is_some() {
+                let raw = stored
+                    .checksum_raw
+                    .as_ref()
+                    .ok_or_else(|| ExpressError::InvalidPart(format!("Part {part_num} has no stored checksum")))?;
+                part_checksums.push((raw.clone(), stored.size));
+            }
+            if upload.checksum_algorithm.is_none() {
+                internal_crcs = match (internal_crcs, &stored.internal_crcs) {
+                    (_, first) if idx == 0 => first.clone(),
+                    (Some(prefix), Some(delta)) => Some(prefix.combine(delta, stored.size)?),
+                    _ => None,
+                };
             }
             segments.push(seg);
         }
@@ -1814,29 +1983,24 @@ impl ZonalStateMachine {
             )));
         }
 
-        // Compute combined checksum if upload had a checksum algorithm
         let final_checksum = if let Some(alg) = upload.checksum_algorithm {
-            if part_checksums.len() == segments.len() && !part_checksums.is_empty() {
-                let ctype = upload.checksum_type.unwrap_or_else(|| {
-                    if alg.supports_full_object_combine() {
-                        ExpressChecksumType::FullObject
-                    } else {
-                        ExpressChecksumType::Composite
-                    }
-                });
-                let mut state = ObjectChecksumState::new_single(alg, ctype, part_checksums[0].0.clone())?;
-                for (raw, len) in part_checksums.iter().skip(1) {
-                    state = state.append_segment(alg, raw.clone(), *len)?;
+            let ctype = upload.checksum_type.unwrap_or_else(|| {
+                if alg.supports_full_object_combine() {
+                    ExpressChecksumType::FullObject
+                } else {
+                    ExpressChecksumType::Composite
                 }
-                Some(state)
-            } else {
-                None
-            }
+            });
+            Some(ObjectChecksumState::from_multipart(alg, ctype, part_checksums)?)
         } else {
             None
         };
+        ObjectChecksumState::validate_completion(final_checksum.as_ref(), expected_checksum, expected_checksum_type)?;
 
-        let upload = b.uploads.remove(upload_id).unwrap();
+        let upload = b
+            .uploads
+            .remove(upload_id)
+            .ok_or_else(|| ExpressError::NoSuchUpload(upload_id.to_owned()))?;
         let etag_hex = faster_hex::hex_string(&etag_hasher.finalize()[..16]);
         let etag = format!("\"{etag_hex}-{}\"", segments.len());
         let part_count = u32::try_from(segments.len()).unwrap_or(u32::MAX);
@@ -1856,11 +2020,19 @@ impl ZonalStateMachine {
             kms_key_id: upload.kms_key_id,
             bucket_key_enabled: upload.bucket_key_enabled,
             checksum: final_checksum.clone(),
+            internal_crcs,
             part_count,
             is_inline: false,
             segments,
         };
 
+        // Completion selects exactly 1..=part_count. Higher-numbered parts now have no owner.
+        let unused_parts: Vec<_> = upload
+            .parts
+            .into_iter()
+            .filter(|(number, _)| *number > part_count)
+            .map(|(_, part)| part.segment)
+            .collect();
         let gc_cand = b.objects.insert(upload.key, entry).map(|old| GcCandidate {
             tx_id,
             bucket_instance_id,
@@ -1872,6 +2044,17 @@ impl ZonalStateMachine {
         b.cache_epoch = b.cache_epoch.saturating_add(1);
         if let Some(cand) = gc_cand {
             self.gc_queue.push(cand);
+        }
+        if !unused_parts.is_empty() {
+            self.gc_queue.push(GcCandidate {
+                // Distinct from the replaced object's transaction and reproducible on replay.
+                tx_id: upload.object_id,
+                bucket_instance_id,
+                object_id: upload.object_id,
+                content_gen: 0,
+                segments: unused_parts,
+                eligible_after_unix: now_unix,
+            });
         }
         Ok(CommandResult::ObjectCommitted {
             object_id: upload.object_id,
@@ -1920,7 +2103,13 @@ impl ZonalStateMachine {
         let delim = delimiter.filter(|d| !d.is_empty());
         let params_hash = list_params_hash(b.bucket_instance_id, delim, prefix_str);
         let resume_after: Option<String> = if let Some(tok) = continuation_token {
-            Some(decode_and_verify_list_cursor(tok, token_mac_key, b.bucket_instance_id, &params_hash, now_unix)?)
+            Some(decode_and_verify_list_cursor(
+                tok,
+                token_mac_key,
+                b.bucket_instance_id,
+                &params_hash,
+                now_unix,
+            )?)
         } else {
             None
         };
@@ -1937,72 +2126,75 @@ impl ZonalStateMachine {
             });
         }
 
-        // Collect deduplicated entries filtered by AP scope BEFORE CommonPrefixes grouping & pagination
-        let mut items: BTreeMap<String, Option<DirectoryObjectEntry>> = BTreeMap::new();
-        for (k, entry) in &b.objects {
-            if !k.starts_with(prefix_str) {
+        // Object names are sorted. Borrow only the page plus one lookahead, and skip entire
+        // directory groups. The cursor is a returned name or prefix, never an upload ID.
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let cursor = resume_after.as_deref();
+        let start = cursor.map_or(Included(prefix_str), Excluded);
+        let mut objects = b.objects.range::<str, _>((start, Unbounded));
+        let mut items: BTreeMap<&str, Option<&DirectoryObjectEntry>> = BTreeMap::new();
+        while let Some((key, entry)) = objects.next() {
+            let Some(tail) = key.strip_prefix(prefix_str) else {
+                break;
+            };
+            if ap_scope.is_some_and(|scope| !scope.matches_key(key)) {
                 continue;
             }
-            if let Some(scope) = ap_scope
-                && !scope.matches_key(k)
+            if delim.is_some()
+                && let Some(pos) = tail.find('/')
             {
-                continue;
-            }
-            if let Some(d) = delim {
-                let tail = &k[prefix_str.len()..];
-                if let Some(pos) = tail.find(d) {
-                    let cp = format!("{}{}", prefix_str, &tail[..pos + d.len()]);
-                    items.entry(cp).or_insert(None);
-                    continue;
+                let slash = prefix_str.len() + pos;
+                let group = &key[..=slash];
+                if cursor.is_none_or(|after| group > after) {
+                    items.insert(group, None);
                 }
+                // The only supported delimiter is '/', whose immediate byte successor is '0'.
+                let next = format!("{}0", &key[..slash]);
+                objects = b.objects.range::<str, _>((Included(next.as_str()), Unbounded));
+            } else {
+                items.insert(key.as_str(), Some(entry));
             }
-            items.insert(k.clone(), Some(entry.clone()));
+            if items.len() > limit {
+                break;
+            }
         }
-        // Include CommonPrefixes formed solely by in-progress MPUs (AWS S3 Express spec)
-        if let Some(d) = delim {
+
+        // Uploads are indexed by upload ID, so merge all matching prefixes but retain only
+        // the smallest page of distinct names. No object metadata is cloned until emission.
+        if delim.is_some() {
             for up in b.uploads.values() {
-                if !up.key.starts_with(prefix_str) {
+                let Some(tail) = up.key.strip_prefix(prefix_str) else {
+                    continue;
+                };
+                if ap_scope.is_some_and(|scope| !scope.matches_key(&up.key)) {
                     continue;
                 }
-                if let Some(scope) = ap_scope
-                    && !scope.matches_key(&up.key)
-                {
-                    continue;
-                }
-                let tail = &up.key[prefix_str.len()..];
-                if let Some(pos) = tail.find(d) {
-                    let cp = format!("{}{}", prefix_str, &tail[..pos + d.len()]);
-                    items.entry(cp).or_insert(None);
+                if let Some(pos) = tail.find('/') {
+                    let group = &up.key[..=prefix_str.len() + pos];
+                    if cursor.is_none_or(|after| group > after) {
+                        items.entry(group).or_insert(None);
+                        if items.len() > limit + 1 {
+                            items.pop_last();
+                        }
+                    }
                 }
             }
         }
 
         let mut contents = Vec::new();
         let mut common_prefixes = Vec::new();
-        let mut last_returned: Option<String> = None;
-        let mut is_truncated = false;
-
-        for (item_key, maybe_obj) in items {
-            if let Some(ref after) = resume_after
-                && item_key <= *after
-            {
-                continue;
-            }
-            if contents.len() + common_prefixes.len() >= limit {
-                is_truncated = true;
-                break;
-            }
-            last_returned = Some(item_key.clone());
+        let mut last_returned = None;
+        let is_truncated = items.len() > limit;
+        for (item_key, maybe_obj) in items.into_iter().take(limit) {
+            last_returned = Some(item_key);
             match maybe_obj {
-                Some(entry) => contents.push((item_key, entry)),
-                None => common_prefixes.push(item_key),
+                Some(entry) => contents.push((item_key.to_owned(), entry.clone())),
+                None => common_prefixes.push(item_key.to_owned()),
             }
         }
 
         let next_continuation_token = if is_truncated {
-            last_returned.map(|cursor| {
-                encode_list_cursor(token_mac_key, b.bucket_instance_id, &params_hash, &cursor, now_unix)
-            })
+            last_returned.map(|cursor| encode_list_cursor(token_mac_key, b.bucket_instance_id, &params_hash, cursor, now_unix))
         } else {
             None
         };
@@ -2048,96 +2240,102 @@ impl ZonalStateMachine {
     /// Return GC candidates that are past their grace period AND have zero live references
     /// in active objects, active MPUs, or active unexpired read leases! (Enforces I-09)
     pub fn collect_safe_gc_candidates(&mut self, now_unix: i64) -> Vec<GcCandidate> {
+        self.collect_gc_batch(now_unix, usize::MAX)
+    }
+
+    /// Bound physical deletion work, including a single large multipart upload.
+    /// Start at a different record after each commit so a pinned reader or an
+    /// unavailable pool cannot permanently hide the rest of the queue.
+    pub fn collect_gc_batch(&mut self, now_unix: i64, mut remaining: usize) -> Vec<GcCandidate> {
         self.active_read_leases.retain(|_, l| l.expires_at_unix > now_unix);
 
-        let mut live_physical_keys: BTreeSet<String> = BTreeSet::new();
-        for b in self.buckets.values() {
-            for obj in b.objects.values() {
-                for seg in &obj.segments {
-                    live_physical_keys.insert(seg.physical_key.clone());
-                }
-            }
-            for up in b.uploads.values() {
-                for part in up.parts.values() {
-                    live_physical_keys.insert(part.segment.physical_key.clone());
-                }
-            }
+        if remaining == 0 || !self.gc_queue.iter().any(|item| item.eligible_after_unix <= now_unix) {
+            return Vec::new();
         }
-
+        let live_physical_keys = live_segment_keys(&self.buckets);
         let mut safe = Vec::new();
-        for cand in &self.gc_queue {
+        let cursor = usize::try_from(self.applied_index).unwrap_or_default();
+        let start = if remaining == usize::MAX {
+            0
+        } else {
+            cursor % self.gc_queue.len()
+        };
+        let (head, tail) = self.gc_queue.split_at(start);
+        for cand in tail.iter().chain(head) {
             if cand.eligible_after_unix > now_unix {
                 continue;
             }
-            let lease_held = self.active_read_leases.values().any(|l| {
-                l.bucket_instance_id == cand.bucket_instance_id
-                    && l.object_id == cand.object_id
-                    && l.content_gen == cand.content_gen
-            });
+            // Append shares prefix segments with earlier generations, even after the last name is deleted.
+            let lease_held = self
+                .active_read_leases
+                .values()
+                .any(|l| l.bucket_instance_id == cand.bucket_instance_id && l.object_id == cand.object_id);
             if lease_held {
                 continue;
             }
-            let unreferenced_segs: Vec<PhysicalSegmentRef> = cand
-                .segments
-                .iter()
-                .filter(|s| !live_physical_keys.contains(&s.physical_key))
-                .cloned()
-                .collect();
+            let offset = if cand.segments.len() > remaining {
+                cursor % cand.segments.len()
+            } else {
+                0
+            };
+            let (prefix, suffix) = cand.segments.split_at(offset);
+            let selectable = || {
+                suffix
+                    .iter()
+                    .chain(prefix)
+                    .filter(|s| !live_physical_keys.contains(s.physical_key.as_str()))
+            };
+            let mut unreferenced_segs: Vec<PhysicalSegmentRef> = if remaining == usize::MAX || cand.content_gen == 0 {
+                selectable().take(remaining).cloned().collect()
+            } else {
+                // Drain previously materialized leaves before expanding another page.
+                selectable()
+                    .filter(|s| s.layout_gen != MANIFEST_PAGE_LAYOUT)
+                    .take(remaining)
+                    .cloned()
+                    .collect()
+            };
+            if remaining != usize::MAX
+                && cand.content_gen != 0
+                && unreferenced_segs.len() < remaining
+                && let Some(page) = selectable().find(|s| s.layout_gen == MANIFEST_PAGE_LAYOUT)
+            {
+                unreferenced_segs.push(page.clone());
+            }
             if !unreferenced_segs.is_empty() {
+                remaining -= unreferenced_segs.len();
                 safe.push(GcCandidate {
+                    tx_id: cand.tx_id,
+                    bucket_instance_id: cand.bucket_instance_id,
+                    object_id: cand.object_id,
+                    content_gen: cand.content_gen,
                     segments: unreferenced_segs,
-                    ..cand.clone()
+                    eligible_after_unix: cand.eligible_after_unix,
                 });
+                if remaining == 0 {
+                    break;
+                }
             }
         }
         safe
     }
 
-    /// Build a consistent Inventory manifest snapshot for a configured Inventory ID.
-    pub fn generate_inventory_manifest(
-        &self,
-        bucket_name: &str,
-        config_id: &str,
-        now_unix: i64,
-    ) -> Result<(InventoryManifestRecord, String), ExpressError> {
-        let b = self
-            .buckets
-            .get(bucket_name)
-            .filter(|b| b.state == DirectoryBucketState::Active)
-            .ok_or_else(|| ExpressError::NoSuchBucket(bucket_name.to_owned()))?;
-        let cfg = b
-            .inventories
-            .get(config_id)
-            .ok_or_else(|| ExpressError::NoSuchConfiguration(format!("Inventory '{config_id}' not found")))?;
-        let prefix = cfg.prefix.as_deref().unwrap_or("");
-        let mut count = 0u64;
-        let mut total_bytes = 0u64;
-        let mut rows = Vec::new();
-        for (k, obj) in &b.objects {
-            if !k.starts_with(prefix) {
-                continue;
-            }
-            count += 1;
-            total_bytes = total_bytes.saturating_add(obj.logical_size);
-            rows.push(format!(
-                "\"{bucket_name}\",\"{k}\",{},\"{}\",\"{}\"",
-                obj.logical_size, obj.etag, obj.storage_class
-            ));
+    /// Called on the private snapshot under the same commit lock as selection.
+    /// Only confirmed physical deletions (or confirmed absence) may leave the queue.
+    pub fn acknowledge_gc_segments(&mut self, deleted: &BTreeMap<(Uuid, Uuid), BTreeSet<String>>) {
+        if deleted.is_empty() {
+            return;
         }
-        let csv_body = rows.join("\n");
-        let manifest_sha256 = faster_hex::hex_string(&Sha256::digest(csv_body.as_bytes()));
-        let rec = InventoryManifestRecord {
-            config_id: cfg.id.clone(),
-            config_version: cfg.version,
-            job_id: Uuid::new_v4(),
-            generated_at_unix: now_unix,
-            snapshot_commit_index: self.applied_index,
-            object_count: count,
-            total_bytes,
-            manifest_sha256,
-            destination_bucket: cfg.destination_bucket.clone(),
-        };
-        Ok((rec, csv_body))
+        let live = live_segment_keys(&self.buckets);
+        self.gc_queue.retain_mut(|cand| {
+            cand.segments.retain(|seg| {
+                !deleted
+                    .get(&(cand.tx_id, seg.pool_uuid))
+                    .is_some_and(|keys| keys.contains(&seg.physical_key))
+                    || live.contains(seg.physical_key.as_str())
+            });
+            !cand.segments.is_empty()
+        });
     }
 
     /// Record request telemetry into all matching MetricsConfigurations on a directory bucket.
@@ -2147,8 +2345,7 @@ impl ZonalStateMachine {
         key: Option<&str>,
         access_point_arn: Option<&str>,
         status: u16,
-        bytes_up: u64,
-        bytes_down: u64,
+        (bytes_up, bytes_down): (u64, u64),
         latency_us: u64,
     ) {
         let Some(b) = self.buckets.get_mut(bucket_name) else {
@@ -2158,10 +2355,7 @@ impl ZonalStateMachine {
             .metrics_configs
             .values()
             .filter(|cfg| {
-                let prefix_ok = cfg
-                    .prefix
-                    .as_deref()
-                    .is_none_or(|p| key.is_some_and(|k| k.starts_with(p)));
+                let prefix_ok = cfg.prefix.as_deref().is_none_or(|p| key.is_some_and(|k| k.starts_with(p)));
                 let ap_ok = cfg
                     .access_point_arn
                     .as_deref()
@@ -2237,6 +2431,7 @@ impl ZonalStateMachine {
                             bucket_name: b.name.clone(),
                             bucket_instance_id: b.bucket_instance_id,
                             upload_id: upload_id.clone(),
+                            if_match_initiated_time: Some(up.initiated_at_unix),
                             now_unix,
                         });
                     }
@@ -2269,9 +2464,24 @@ impl ZonalStateMachine {
     }
 }
 
-impl MultipartUploadRecord {
-    fn key_bucket_placeholder_check(&self) -> String {
-        String::new()
+fn live_segment_keys(buckets: &BTreeMap<String, DirectoryBucketRecord>) -> BTreeSet<&str> {
+    let mut live = BTreeSet::new();
+    for bucket in buckets.values() {
+        for object in bucket.objects.values() {
+            live.extend(object.segments.iter().map(|seg| seg.physical_key.as_str()));
+        }
+        for upload in bucket.uploads.values() {
+            live.extend(upload.parts.values().map(|part| part.segment.physical_key.as_str()));
+        }
+    }
+    live
+}
+
+fn stale_append_identity() -> ExpressError {
+    ExpressError::Custom {
+        status: 409,
+        code: "RetryAppendSeal".into(),
+        message: "Concurrent object mutation changed append encryption identity; retry seal".into(),
     }
 }
 
@@ -2308,28 +2518,20 @@ fn check_write_conditions(existing: Option<&DirectoryObjectEntry>, cond: &Object
     if let Some(ref inm) = cond.if_none_match {
         if inm.trim() == "*" {
             if existing.is_some() {
-                return Err(ExpressError::PreconditionFailed(
-                    "If-None-Match '*' failed: object already exists".into(),
-                ));
+                return Err(ExpressError::PreconditionFailed("If-None-Match '*' failed: object already exists".into()));
             }
         } else if let Some(obj) = existing
             && normalize_etag(&obj.etag) == normalize_etag(inm)
         {
-            return Err(ExpressError::PreconditionFailed(
-                "If-None-Match ETag matched existing object".into(),
-            ));
+            return Err(ExpressError::PreconditionFailed("If-None-Match ETag matched existing object".into()));
         }
     }
     if let Some(ref im) = cond.if_match {
         let Some(obj) = existing else {
-            return Err(ExpressError::PreconditionFailed(
-                "If-Match failed: object does not exist".into(),
-            ));
+            return Err(ExpressError::PreconditionFailed("If-Match failed: object does not exist".into()));
         };
         if im.trim() != "*" && normalize_etag(&obj.etag) != normalize_etag(im) {
-            return Err(ExpressError::PreconditionFailed(
-                "If-Match ETag did not match existing object".into(),
-            ));
+            return Err(ExpressError::PreconditionFailed("If-Match ETag did not match existing object".into()));
         }
     }
     Ok(())
@@ -2360,16 +2562,11 @@ fn check_source_conditions(src: &DirectoryObjectEntry, cond: &ObjectConditions) 
     Ok(())
 }
 
-fn check_dest_rename_conditions(
-    dest: Option<&DirectoryObjectEntry>,
-    cond: &ObjectConditions,
-) -> Result<(), ExpressError> {
+fn check_dest_rename_conditions(dest: Option<&DirectoryObjectEntry>, cond: &ObjectConditions) -> Result<(), ExpressError> {
     if let Some(ref inm) = cond.if_none_match {
         if inm.trim() == "*" {
             if dest.is_some() {
-                return Err(ExpressError::PreconditionFailed(
-                    "Destination exists and If-None-Match is '*'".into(),
-                ));
+                return Err(ExpressError::PreconditionFailed("Destination exists and If-None-Match is '*'".into()));
             }
         } else if let Some(d) = dest
             && normalize_etag(&d.etag) == normalize_etag(inm)
@@ -2406,10 +2603,7 @@ fn check_dest_rename_conditions(
 /// - When the target exists and ANY specified condition (`if_match`, `if_match_size`,
 ///   `if_match_last_modified_time_unix`) fails -> returns `412 PreconditionFailed`.
 /// - When `if_match` is specified and the target is missing -> returns `404 NoSuchKey` (unless `*`? AWS returns 404 on missing key with `If-Match`!).
-pub fn check_delete_conditions(
-    existing: Option<&DirectoryObjectEntry>,
-    cond: &ObjectConditions,
-) -> Result<(), ExpressError> {
+pub fn check_delete_conditions(existing: Option<&DirectoryObjectEntry>, cond: &ObjectConditions) -> Result<(), ExpressError> {
     match existing {
         None => {
             if cond.if_match.is_some() {
@@ -2463,13 +2657,7 @@ fn list_params_hash(bucket_instance_id: Uuid, delimiter: Option<&str>, prefix: &
     faster_hex::hex_string(&h.finalize()[..16])
 }
 
-fn encode_list_cursor(
-    mac_key: &[u8; 32],
-    bucket_instance_id: Uuid,
-    params_hash: &str,
-    cursor: &str,
-    now_unix: i64,
-) -> String {
+fn encode_list_cursor(mac_key: &[u8; 32], bucket_instance_id: Uuid, params_hash: &str, cursor: &str, now_unix: i64) -> String {
     let payload = ListCursorPayload {
         bucket_instance_id,
         params_hash: params_hash.to_owned(),
@@ -2502,8 +2690,8 @@ fn decode_and_verify_list_cursor(
     let key = aws_hmac::Key::new(aws_hmac::HMAC_SHA256, mac_key);
     aws_hmac::verify(&key, json, tag)
         .map_err(|_| ExpressError::InvalidArgument("Invalid continuation-token integrity".into()))?;
-    let payload: ListCursorPayload = serde_json::from_slice(json)
-        .map_err(|_| ExpressError::InvalidArgument("Corrupt continuation-token payload".into()))?;
+    let payload: ListCursorPayload =
+        serde_json::from_slice(json).map_err(|_| ExpressError::InvalidArgument("Corrupt continuation-token payload".into()))?;
     if payload.bucket_instance_id != expected_bucket_instance {
         return Err(ExpressError::InvalidArgument(
             "continuation-token does not belong to this directory bucket instance".into(),
@@ -2515,9 +2703,7 @@ fn decode_and_verify_list_cursor(
         ));
     }
     if now_unix >= payload.expires_at_unix {
-        return Err(ExpressError::InvalidArgument(
-            "continuation-token has expired".into(),
-        ));
+        return Err(ExpressError::InvalidArgument("continuation-token has expired".into()));
     }
     Ok(payload.cursor)
 }
@@ -2540,6 +2726,608 @@ mod tests {
             encryption: None,
             inline_bytes: Some(data.to_vec()),
         }
+    }
+
+    const BUCKET: &str = "test--use1-az4--x-s3";
+    const INSTANCE: Uuid = Uuid::from_u128(1);
+    const POOL: Uuid = Uuid::from_u128(2);
+    const OBJECT: Uuid = Uuid::from_u128(3);
+
+    fn test_state() -> ZonalStateMachine {
+        let mut sm = ZonalStateMachine::default();
+        sm.apply(
+            1,
+            ZonalCommand::CreateDirectoryBucket {
+                bucket_name: BUCKET.into(),
+                bucket_instance_id: INSTANCE,
+                account_id: "111122223333".into(),
+                region: "us-east-1".into(),
+                zone_id: "use1-az4".into(),
+                primary_pool_uuid: POOL,
+                allowed_pool_uuids: vec![POOL],
+                topology_epoch: 1,
+                tags: BTreeMap::new(),
+                now_unix: 1000,
+            },
+        )
+        .expect("create test bucket");
+        sm
+    }
+
+    #[test]
+    fn legacy_reservation_and_directory_alias_exclude_each_other_after_recovery() {
+        let alias = "legacy--use1-az4--xa-s3";
+        let reserve = || ZonalCommand::ReserveLegacyGeneralBucket {
+            bucket_name: alias.into(),
+        };
+        let create = |name: &str| ZonalCommand::CreateAccessPoint {
+            record: AccessPointRecord {
+                name: name.into(),
+                alias: alias.into(),
+                arn: String::new(),
+                account_id: "111122223333".into(),
+                region: "us-east-1".into(),
+                bucket_name: BUCKET.into(),
+                bucket_instance_id: INSTANCE,
+                zone_id: "use1-az4".into(),
+                created_at_unix: 1010,
+                policy_json: None,
+                scope: None,
+                scope_version: 1,
+                tags: BTreeMap::new(),
+            },
+        };
+        let mut state = test_state();
+        state.apply(2, reserve()).expect("reserve historical name");
+        let checkpoint = serde_json::to_vec(&state).expect("encode");
+        let mut restored: ZonalStateMachine = serde_json::from_slice(&checkpoint).expect("restore");
+        for name in [alias, "other--use1-az4--xa-s3"] {
+            assert!(matches!(restored.apply(3, create(name)), Err(ExpressError::BucketAlreadyExists(_))));
+        }
+        assert!(restored.access_points.is_empty() && restored.access_point_aliases.is_empty());
+        assert_eq!(restored.applied_index, 2);
+
+        let mut active = test_state();
+        active.apply(2, create(alias)).expect("available name");
+        assert!(matches!(active.apply(3, reserve()), Err(ExpressError::BucketAlreadyExists(_))));
+        assert!(active.legacy_general_reserved_names.is_empty());
+        assert!(active.access_point_aliases.contains_key(alias));
+    }
+
+    fn write_cmd(key: &str, offset: Option<u64>, data: &[u8], alg: Option<ExpressChecksumAlgorithm>) -> ZonalCommand {
+        let mut segment = mk_seg(POOL, &format!("p-{key}-{offset:?}"), data);
+        segment.inline_bytes = None;
+        ZonalCommand::PutObjectOrAppend {
+            bucket_name: BUCKET.into(),
+            bucket_instance_id: INSTANCE,
+            object_id: OBJECT,
+            key: key.into(),
+            write_offset_bytes: offset,
+            expected_conditions: ObjectConditions::default(),
+            new_segment: segment,
+            content_type: "application/octet-stream".into(),
+            user_metadata: BTreeMap::new(),
+            encryption_algorithm: DirectorySseAlgorithm::Aes256,
+            kms_key_id: None,
+            bucket_key_enabled: false,
+            checksum_algorithm: alg,
+            checksum_type: None,
+            segment_checksum_raw: alg.map(|a| a.compute_raw(data)),
+            segment_precomputed_crcs: alg.is_none().then(|| PrecomputedSegmentCrcs::compute(data)),
+            promoted_base_segment: None,
+            now_unix: 1001,
+        }
+    }
+
+    fn delete_cmd() -> ZonalCommand {
+        ZonalCommand::DeleteObject {
+            tx_id: Uuid::new_v4(),
+            bucket_name: BUCKET.into(),
+            bucket_instance_id: INSTANCE,
+            key: "log".into(),
+            conditions: ObjectConditions::default(),
+            now_unix: 1002,
+        }
+    }
+
+    #[test]
+    fn sealed_zero_offset_append_must_reseal_after_base_disappears() {
+        use crate::encryption::{DirectoryEncryptionEngine, DirectoryEncryptionIdentity};
+        for base in [b"".as_slice(), b"old"] {
+            let mut sm = test_state();
+            sm.apply(2, write_cmd("log", None, base, None)).expect("initial write");
+            let mut pending = write_cmd("log", Some(0), b"next", None);
+            let ZonalCommand::PutObjectOrAppend { new_segment, .. } = &mut pending else { unreachable!() };
+            let identity = DirectoryEncryptionIdentity {
+                bucket_instance_id: INSTANCE,
+                object_id: OBJECT,
+                segment_id: 1,
+                attempt_id: new_segment.attempt_id,
+                format_version: DirectoryEncryptionIdentity::FORMAT_V1,
+            };
+            let (_, meta) = DirectoryEncryptionEngine::new([7; 32])
+                .seal_segment(&identity, DirectorySseAlgorithm::Aes256, None, false, b"next")
+                .expect("seal before delete");
+            new_segment.segment_id = 1;
+            new_segment.encryption = Some(meta);
+            sm.apply(3, delete_cmd()).expect("concurrent delete");
+            assert!(matches!(sm.apply(4, pending), Err(ExpressError::Custom {code, ..}) if code == "RetryAppendSeal"));
+            assert!(sm.buckets[BUCKET].objects.is_empty());
+        }
+    }
+
+    #[test]
+    fn first_explicit_crc_covers_all_prior_unchecksummed_segments() {
+        use ExpressChecksumAlgorithm::{Crc32, Crc32c, Crc64Nvme};
+        for alg in [Crc32, Crc32c, Crc64Nvme] {
+            let mut sm = test_state();
+            sm.apply(2, write_cmd("log", None, b"abc", None))
+                .expect("put without checksum");
+            sm.apply(3, write_cmd("log", Some(3), b"def", None))
+                .expect("append without checksum");
+            let snapshot = serde_json::to_vec(&sm).expect("encode prefix");
+            let mut restored: ZonalStateMachine = serde_json::from_slice(&snapshot).expect("decode prefix");
+            restored
+                .apply(4, write_cmd("log", Some(6), b"ghi", Some(alg)))
+                .expect("first explicit CRC");
+            let entry = &restored.buckets[BUCKET].objects["log"];
+            let checksum = entry.checksum.as_ref().expect("published checksum");
+            assert_eq!(checksum.raw_digest, alg.compute_raw(b"abcdefghi"));
+            assert_eq!(checksum.part_count, 3);
+
+            let mut old = serde_json::to_value(&sm).expect("legacy snapshot");
+            old["buckets"][BUCKET]["objects"]["log"]
+                .as_object_mut()
+                .expect("object")
+                .remove("internal_crcs");
+            let mut legacy: ZonalStateMachine = serde_json::from_value(old).expect("old schema");
+            legacy
+                .apply(4, write_cmd("log", Some(6), b"ghi", Some(alg)))
+                .expect("legacy append");
+            assert!(legacy.buckets[BUCKET].objects["log"].checksum.is_none());
+        }
+    }
+
+    #[test]
+    fn legacy_suffix_only_crc_is_not_advertised_or_extended_after_recovery() {
+        let alg = ExpressChecksumAlgorithm::Crc32c;
+        let mut sm = test_state();
+        sm.apply(2, write_cmd("log", None, b"first", None)).expect("plain prefix");
+        sm.apply(3, write_cmd("log", Some(5), b"tail", Some(alg))).expect("append");
+        let mut old = serde_json::to_value(&sm).expect("encode old snapshot");
+        old.as_object_mut().expect("state").remove("append_checksums_sanitized");
+        let suffix = ObjectChecksumState::new_single(alg, ExpressChecksumType::FullObject, alg.compute_raw(b"tail"))
+            .expect("legacy suffix digest");
+        old["buckets"][BUCKET]["objects"]["log"]["checksum"] = serde_json::to_value(suffix).expect("serialize checksum");
+        let mut restored: ZonalStateMachine = serde_json::from_value(old).expect("read old snapshot");
+        restored.sanitize_legacy_append_checksums();
+        let entry = &restored.buckets[BUCKET].objects["log"];
+        assert!(entry.checksum.is_none());
+        assert_eq!(entry.segments, sm.buckets[BUCKET].objects["log"].segments);
+        restored
+            .apply(4, write_cmd("log", Some(9), b"more", Some(alg)))
+            .expect("later append");
+        assert!(restored.buckets[BUCKET].objects["log"].checksum.is_none());
+        let encoded = serde_json::to_vec(&restored).expect("checkpoint");
+        let reloaded: ZonalStateMachine = serde_json::from_slice(&encoded).expect("restart");
+        assert!(reloaded.append_checksums_sanitized);
+        assert!(reloaded.buckets[BUCKET].objects["log"].checksum.is_none());
+    }
+
+    #[test]
+    fn append_limit_preserves_all_committed_parts_on_rejection() {
+        let mut sm = test_state();
+        let limit = u64::from(MAX_OBJECT_PARTS);
+        for offset in 0..limit {
+            sm.apply(offset + 2, write_cmd("log", Some(offset), b"x", None))
+                .expect("append within limit");
+        }
+        let entry = &sm.buckets[BUCKET].objects["log"];
+        assert_eq!(entry.logical_size, limit);
+        assert_eq!(entry.part_count, MAX_OBJECT_PARTS);
+        assert_eq!(entry.segments.len(), MAX_OBJECT_PARTS as usize);
+        for (id, seg) in entry.segments.iter().enumerate() {
+            assert_eq!(seg.segment_id as usize, id);
+            assert_eq!(seg.offset_in_object, id as u64);
+        }
+        let check = |conditions: &ObjectConditions, offset| {
+            entry.preflight_append(conditions, offset, entry.encryption_algorithm, entry.kms_key_id.as_deref())
+        };
+        let conflict = ObjectConditions {
+            if_none_match: Some("*".into()),
+            ..Default::default()
+        };
+        assert!(matches!(check(&conflict, 0), Err(ExpressError::PreconditionFailed(_))));
+        assert!(matches!(check(&ObjectConditions::default(), 0), Err(ExpressError::InvalidWriteOffset(_))));
+        assert!(matches!(check(&ObjectConditions::default(), limit), Err(ExpressError::TooManyParts(_))));
+        let before = serde_json::to_vec(&sm).expect("snapshot");
+        assert!(matches!(
+            sm.apply(limit + 2, write_cmd("log", Some(limit), b"y", None)),
+            Err(ExpressError::TooManyParts(_))
+        ));
+        assert_eq!(serde_json::to_vec(&sm).expect("snapshot after rejection"), before);
+    }
+
+    #[test]
+    fn empty_append_advances_full_and_composite_part_counts() {
+        let alg = ExpressChecksumAlgorithm::Crc32;
+        for ty in [ExpressChecksumType::FullObject, ExpressChecksumType::Composite] {
+            let mut sm = test_state();
+            let mut put = write_cmd("log", None, b"prefix", Some(alg));
+            if let ZonalCommand::PutObjectOrAppend { checksum_type, .. } = &mut put {
+                *checksum_type = Some(ty);
+            }
+            sm.apply(2, put).expect("checksummed put");
+            sm.apply(3, write_cmd("log", Some(6), b"", None))
+                .expect("implicit empty append");
+            sm.sanitize_legacy_append_checksums();
+            let entry = &sm.buckets[BUCKET].objects["log"];
+            let checksum = entry.checksum.as_ref().expect("checksum");
+            assert_eq!(entry.logical_size, 6);
+            assert_eq!(entry.part_count, 2);
+            assert_eq!(checksum.part_count, 2);
+            if ty == ExpressChecksumType::Composite {
+                let parts = [alg.compute_raw(b"prefix"), alg.compute_raw(b"")];
+                assert_eq!(checksum.raw_digest, alg.compute_composite(&parts).expect("composite"));
+                assert!(checksum.header_value().ends_with("-2"));
+            } else {
+                assert_eq!(checksum.raw_digest, alg.compute_raw(b"prefix"));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_empty_base_and_valid_mpu_retain_correct_checksums() {
+        let alg = ExpressChecksumAlgorithm::Crc64Nvme;
+        let mut sm = test_state();
+        sm.apply(2, write_cmd("empty", None, b"", None)).expect("empty prefix");
+        sm.buckets
+            .get_mut(BUCKET)
+            .expect("bucket")
+            .objects
+            .get_mut("empty")
+            .expect("empty")
+            .internal_crcs = None;
+        sm.apply(3, write_cmd("empty", Some(0), b"data", Some(alg)))
+            .expect("first nonempty data");
+        let entry = &sm.buckets[BUCKET].objects["empty"];
+        let checksum = entry.checksum.as_ref().expect("whole object");
+        assert_eq!(checksum.part_count, 2);
+        assert_eq!(checksum.raw_digest, alg.compute_raw(b"data"));
+
+        sm.apply(4, write_cmd("noop", None, b"data", Some(alg)))
+            .expect("checksummed prefix");
+        sm.apply(5, write_cmd("noop", Some(4), b"", None)).expect("empty append");
+        sm.buckets
+            .get_mut(BUCKET)
+            .expect("bucket")
+            .objects
+            .get_mut("noop")
+            .expect("object")
+            .checksum
+            .as_mut()
+            .expect("digest")
+            .part_count = 1;
+
+        prepare_upload(&mut sm, "log", "u", Some(alg));
+        sm.apply(7, complete_cmd(None, None)).expect("complete MPU");
+        let before = sm.buckets[BUCKET].objects["log"].checksum.clone();
+        sm.sanitize_legacy_append_checksums();
+        assert_eq!(sm.buckets[BUCKET].objects["log"].checksum, before);
+        assert!(before.is_some());
+        let noop = sm.buckets[BUCKET].objects["noop"].checksum.as_ref().expect("valid digest");
+        assert_eq!(noop.raw_digest, alg.compute_raw(b"data"));
+        assert_eq!(noop.part_count, 2);
+    }
+
+    #[test]
+    fn old_reader_protects_prefix_of_later_deleted_generation() {
+        let mut sm = test_state();
+        sm.apply(2, write_cmd("log", None, b"a", None)).expect("put");
+        let lease = sm.acquire_read_lease(INSTANCE, OBJECT, 1, 60, 1001);
+        sm.apply(3, write_cmd("log", Some(1), b"b", None)).expect("append");
+        sm.apply(4, delete_cmd()).expect("delete");
+        assert!(sm.collect_safe_gc_candidates(1008).is_empty());
+        sm.release_read_lease(lease);
+        let ready = sm.collect_safe_gc_candidates(1009);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].segments.len(), 2);
+    }
+
+    #[test]
+    fn bounded_gc_retries_only_unconfirmed_segments_across_restart() {
+        let mut sm = test_state();
+        let tx_id = Uuid::new_v4();
+        sm.gc_queue.push(GcCandidate {
+            tx_id,
+            bucket_instance_id: INSTANCE,
+            object_id: OBJECT,
+            content_gen: 1,
+            segments: (0..70).map(|n| mk_seg(POOL, &format!("part-{n}"), b"x")).collect(),
+            eligible_after_unix: 5,
+        });
+        assert!(sm.collect_gc_batch(4, 32).is_empty());
+        assert!(sm.collect_gc_batch(6, 0).is_empty());
+        let first = sm.collect_gc_batch(6, 32);
+        assert_eq!(first[0].segments.len(), 32);
+        let failed = first[0].segments[1].physical_key.clone();
+        let mut confirmed: BTreeSet<_> = first[0].segments.iter().map(|s| s.physical_key.clone()).collect();
+        confirmed.remove(&failed);
+        sm.acknowledge_gc_segments(&BTreeMap::from([((tx_id, POOL), confirmed.clone())]));
+        let mut recovered: ZonalStateMachine =
+            serde_json::from_slice(&serde_json::to_vec(&sm).expect("serialize")).expect("reload");
+        let pending = &recovered.gc_queue[0].segments;
+        assert_eq!(pending.len(), 39);
+        assert!(pending.iter().any(|s| s.physical_key == failed));
+        assert!(pending.iter().all(|s| !confirmed.contains(&s.physical_key)));
+        for expected in [32, 7] {
+            let batch = recovered.collect_gc_batch(7, 32);
+            assert_eq!(batch[0].segments.len(), expected);
+            let keys = batch[0].segments.iter().map(|s| s.physical_key.clone()).collect();
+            recovered.acknowledge_gc_segments(&BTreeMap::from([((tx_id, POOL), keys)]));
+        }
+        assert!(recovered.gc_queue.is_empty());
+    }
+
+    #[test]
+    fn bounded_gc_rotates_past_a_busy_object_and_keeps_referenced_segments() {
+        let mut sm = test_state();
+        sm.apply(2, write_cmd("log", None, b"x", None)).expect("put");
+        let live = sm.buckets[BUCKET].objects["log"].segments[0].clone();
+        for name in ["one", "two"] {
+            sm.gc_queue.push(GcCandidate {
+                tx_id: Uuid::new_v4(),
+                bucket_instance_id: INSTANCE,
+                object_id: Uuid::new_v4(),
+                content_gen: 1,
+                segments: vec![live.clone(), mk_seg(POOL, name, b"x")],
+                eligible_after_unix: 0,
+            });
+        }
+        let first = sm.collect_gc_batch(10, 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].segments.len(), 1);
+        sm.applied_index += 1;
+        let second = sm.collect_gc_batch(10, 1);
+        assert_ne!(first[0].tx_id, second[0].tx_id);
+        sm.acknowledge_gc_segments(&BTreeMap::from([(
+            (first[0].tx_id, POOL),
+            BTreeSet::from([first[0].segments[0].physical_key.clone(), live.physical_key.clone()]),
+        )]));
+        assert!(sm.gc_queue.iter().all(|c| c.segments.contains(&live)));
+    }
+
+    #[test]
+    fn reclaim_ack_keeps_segments_that_are_still_referenced() {
+        let mut sm = test_state();
+        sm.apply(2, write_cmd("log", None, b"a", None)).expect("put");
+        let live = sm.buckets[BUCKET].objects["log"].segments[0].clone();
+        let tx_id = Uuid::new_v4();
+        sm.gc_queue.push(GcCandidate {
+            tx_id,
+            bucket_instance_id: INSTANCE,
+            object_id: OBJECT,
+            content_gen: 1,
+            segments: vec![live.clone(), mk_seg(POOL, "unused", b"x")],
+            eligible_after_unix: 0,
+        });
+        let ready = sm.collect_safe_gc_candidates(1003);
+        assert_eq!(ready[0].segments.len(), 1);
+        assert_eq!(ready[0].segments[0].physical_key, "unused");
+        sm.apply(3, ZonalCommand::GcReclaimCompleted { tx_ids: vec![tx_id] })
+            .expect("confirm successful subset");
+        assert_eq!(sm.gc_queue[0].segments, [live]);
+        assert!(sm.collect_safe_gc_candidates(1004).is_empty());
+    }
+
+    fn prepare_upload(sm: &mut ZonalStateMachine, key: &str, id: &str, alg: Option<ExpressChecksumAlgorithm>) {
+        let parts = [(1, b"first".as_slice()), (2, b"extra")]
+            .into_iter()
+            .map(|(number, data)| {
+                let mut segment = mk_seg(POOL, &format!("{id}/{number}"), data);
+                segment.segment_id = number;
+                (
+                    number,
+                    MultipartPartRecord {
+                        part_number: number,
+                        etag: format!("etag-{number}"),
+                        size: segment.plain_len,
+                        last_modified_unix: 1004,
+                        checksum_raw: alg.map(|a| a.compute_raw(data)),
+                        internal_crcs: alg.is_none().then(|| PrecomputedSegmentCrcs::compute(data)),
+                        segment,
+                    },
+                )
+            })
+            .collect();
+        let record = MultipartUploadRecord {
+            upload_id: id.into(),
+            bucket_instance_id: INSTANCE,
+            key: key.into(),
+            object_id: Uuid::new_v4(),
+            initiated_at_unix: 1003,
+            content_type: "application/octet-stream".into(),
+            user_metadata: BTreeMap::new(),
+            encryption_algorithm: DirectorySseAlgorithm::Aes256,
+            kms_key_id: None,
+            bucket_key_enabled: false,
+            checksum_algorithm: alg,
+            checksum_type: None,
+            parts,
+        };
+        sm.apply(sm.applied_index + 1, ZonalCommand::CreateMultipartUpload { record })
+            .expect("prepare MPU");
+    }
+
+    fn complete_cmd(
+        expected_checksum: Option<(ExpressChecksumAlgorithm, String)>,
+        expected_checksum_type: Option<ExpressChecksumType>,
+    ) -> ZonalCommand {
+        ZonalCommand::CompleteMultipartUpload {
+            tx_id: Uuid::new_v4(),
+            bucket_name: BUCKET.into(),
+            bucket_instance_id: INSTANCE,
+            upload_id: "u".into(),
+            requested_parts: vec![(1, "etag-1".into())],
+            requested_part_checksums: BTreeMap::new(),
+            expected_mpu_object_size: Some(5),
+            expected_checksum,
+            expected_checksum_type,
+            conditions: ObjectConditions::default(),
+            now_unix: 1005,
+        }
+    }
+
+    #[test]
+    fn complete_validates_before_publication_and_reclaims_only_omitted_parts() {
+        let mut sm = test_state();
+        let alg = ExpressChecksumAlgorithm::Crc32c;
+        let good = (alg, alg.compute_base64(b"first"));
+        prepare_upload(&mut sm, "log", "u", Some(alg));
+        for invalid in [
+            complete_cmd(Some((alg, alg.compute_base64(b"extra"))), None),
+            complete_cmd(Some(good.clone()), Some(ExpressChecksumType::Composite)),
+            complete_cmd(Some((ExpressChecksumAlgorithm::Crc32, good.1.clone())), None),
+        ] {
+            assert!(matches!(sm.apply(3, invalid), Err(ExpressError::BadDigest(_))));
+            assert_eq!(sm.buckets[BUCKET].uploads["u"].parts.len(), 2);
+            assert!(sm.buckets[BUCKET].objects.is_empty());
+            assert!(sm.gc_queue.is_empty());
+        }
+        sm.apply(4, complete_cmd(Some(good), Some(ExpressChecksumType::FullObject)))
+            .expect("valid MPU");
+        let ready = sm.collect_safe_gc_candidates(1006);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].segments.len(), 1);
+        assert_eq!(ready[0].segments[0].physical_key, "u/2");
+        assert_eq!(sm.buckets[BUCKET].objects["log"].segments[0].physical_key, "u/1");
+    }
+
+    #[test]
+    fn complete_preserves_internal_crcs_for_unchecksummed_uploads() {
+        let mut sm = test_state();
+        prepare_upload(&mut sm, "log", "u", None);
+        sm.apply(3, complete_cmd(None, None)).expect("publish part one");
+        let entry = &sm.buckets[BUCKET].objects["log"];
+        assert_eq!(entry.internal_crcs, Some(PrecomputedSegmentCrcs::compute(b"first")));
+        assert!(entry.checksum.is_none());
+    }
+
+    #[test]
+    fn conditional_abort_checks_initiation_before_removing_parts() {
+        let mut sm = test_state();
+        prepare_upload(&mut sm, "log", "u", None);
+        let abort = |when| ZonalCommand::AbortMultipartUpload {
+            tx_id: Uuid::new_v4(),
+            bucket_name: BUCKET.into(),
+            bucket_instance_id: INSTANCE,
+            upload_id: "u".into(),
+            if_match_initiated_time: when,
+            now_unix: 1007,
+        };
+        assert!(matches!(sm.apply(3, abort(Some(1004))), Err(ExpressError::PreconditionFailed(_))));
+        assert_eq!(sm.buckets[BUCKET].uploads["u"].parts.len(), 2);
+        assert!(sm.gc_queue.is_empty());
+        sm.apply(4, abort(Some(1003))).expect("matching condition");
+        sm.apply(5, abort(Some(1003))).expect("conditional abort of absent upload");
+        assert!(matches!(sm.apply(6, abort(None)), Err(ExpressError::NoSuchUpload(_))));
+        assert_eq!(sm.gc_queue.len(), 1);
+        assert_eq!(sm.gc_queue[0].segments.len(), 2);
+    }
+
+    #[test]
+    fn list_paginates_common_prefixes_and_mpu_in_key_order() {
+        let mut sm = test_state();
+        for key in ["dir/a/a", "dir/a/b", "dir/a0", "dir/z", "outside"] {
+            sm.apply(sm.applied_index + 1, write_cmd(key, None, b"x", None))
+                .expect("seed key");
+        }
+        prepare_upload(&mut sm, "dir/a/upload", "duplicate", None);
+        prepare_upload(&mut sm, "dir/b/upload", "mpu-b", None);
+        prepare_upload(&mut sm, "dir/0/upload", "mpu-0", None);
+        let mut cursor = None;
+        let mut results = Vec::new();
+        for n in 0..5 {
+            let page = sm
+                .list_objects_v2(BUCKET, Some("/"), Some("dir/"), None, cursor.as_deref(), 1, None, &[9; 32], 1008)
+                .expect("page with common prefixes");
+            assert_eq!(page.key_count, 1);
+            assert_eq!(page.is_truncated, n < 4);
+            results.extend(page.common_prefixes);
+            results.extend(page.contents.into_iter().map(|(key, _)| key));
+            cursor = page.next_continuation_token;
+        }
+        assert!(cursor.is_none());
+        assert_eq!(results, ["dir/0/", "dir/a/", "dir/a0", "dir/b/", "dir/z"]);
+    }
+
+    #[test]
+    fn inventory_limit_applies_to_new_ids_and_preserves_updates_at_capacity() {
+        let mut sm = test_state();
+        let put = |id: u64, enabled| ZonalCommand::PutBucketInventory {
+            bucket_name: BUCKET.into(),
+            config: InventoryConfiguration {
+                id: id.to_string(),
+                enabled,
+                prefix: None,
+                destination_bucket: "reports".into(),
+                destination_prefix: None,
+                destination_account_id: None,
+                destination_encryption: None,
+                included_object_versions: None,
+                optional_fields: None,
+                format: "CSV".into(),
+                frequency: "Daily".into(),
+                raw_xml: String::new(),
+                version: 0,
+            },
+        };
+        for id in 0..1_000 {
+            sm.apply(id + 2, put(id, true)).expect("available configuration slot");
+        }
+        let before = sm.buckets[BUCKET].config_generation;
+        assert!(matches!(
+            sm.apply(1_002, put(1_000, true)),
+            Err(ExpressError::Custom { status: 400, code, .. }) if code == "TooManyConfigurations"
+        ));
+        assert_eq!(sm.buckets[BUCKET].config_generation, before);
+        sm.apply(1_003, put(0, false)).expect("overwrite existing configuration");
+        let bucket = &sm.buckets[BUCKET];
+        assert_eq!(bucket.inventories.len(), 1_000);
+        assert!(!bucket.inventories.contains_key("1000"));
+        assert!(!bucket.inventories["0"].enabled);
+        assert_eq!(bucket.inventories["0"].version, before + 1);
+    }
+
+    #[test]
+    fn access_point_metrics_require_both_matching_arn_and_prefix() {
+        let mut sm = test_state();
+        let arn = "arn:aws:s3express:us-east-1:111122223333:accesspoint/logs--use1-az4--xa-s3";
+        sm.apply(
+            2,
+            ZonalCommand::PutBucketMetrics {
+                bucket_name: BUCKET.into(),
+                config: MetricsConfiguration {
+                    id: "logs".into(),
+                    prefix: Some("dir/".into()),
+                    access_point_arn: Some(arn.into()),
+                    raw_xml: String::new(),
+                    version: 0,
+                },
+            },
+        )
+        .expect("metrics config");
+        for (key, ap) in [
+            ("dir/log", None),
+            ("other", Some(arn)),
+            ("dir/log", Some("unrelated")),
+            ("dir/log", Some(arn)),
+        ] {
+            sm.record_metrics(BUCKET, Some(key), ap, 200, (0, 7), 4);
+        }
+        let counters = &sm.buckets[BUCKET].metrics_counters["logs"];
+        assert_eq!(counters.requests_total, 1);
+        assert_eq!(counters.bytes_downloaded, 7);
     }
 
     #[test]
@@ -2594,7 +3382,12 @@ mod tests {
                 },
             )
             .unwrap();
-        let CommandResult::ObjectCommitted { object_id: oid1, logical_size: sz1, .. } = r1 else {
+        let CommandResult::ObjectCommitted {
+            object_id: oid1,
+            logical_size: sz1,
+            ..
+        } = r1
+        else {
             panic!("expected ObjectCommitted");
         };
         assert_eq!(sz1, 6);
@@ -2654,7 +3447,14 @@ mod tests {
                 },
             )
             .unwrap();
-        let CommandResult::ObjectCommitted { object_id: oid2, logical_size: sz2, checksum, etag, .. } = r2 else {
+        let CommandResult::ObjectCommitted {
+            object_id: oid2,
+            logical_size: sz2,
+            checksum,
+            etag,
+            ..
+        } = r2
+        else {
             panic!("expected ObjectCommitted");
         };
         assert_eq!(oid1, oid2);
@@ -2688,7 +3488,12 @@ mod tests {
                 },
             )
             .unwrap();
-        let CommandResult::Renamed { object_id: roid, replayed_idempotent, .. } = rr1 else {
+        let CommandResult::Renamed {
+            object_id: roid,
+            replayed_idempotent,
+            ..
+        } = rr1
+        else {
             panic!("expected Renamed");
         };
         assert_eq!(roid, oid1);
@@ -2708,7 +3513,7 @@ mod tests {
                     source_key: "dir/a.log".into(),
                     dest_key: "dir/b.log".into(),
                     source_conditions: ObjectConditions {
-                        if_match: Some(etag.clone()),
+                        if_match: Some(etag),
                         ..Default::default()
                     },
                     dest_conditions: ObjectConditions {
@@ -2719,7 +3524,13 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(matches!(rr2, CommandResult::Renamed { replayed_idempotent: true, .. }));
+        assert!(matches!(
+            rr2,
+            CommandResult::Renamed {
+                replayed_idempotent: true,
+                ..
+            }
+        ));
 
         // Same token + different params -> IdempotentParameterMismatch!
         assert!(matches!(

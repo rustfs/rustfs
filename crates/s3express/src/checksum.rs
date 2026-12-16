@@ -66,9 +66,7 @@ impl ExpressChecksumAlgorithm {
             "CRC64NVME" => Ok(Self::Crc64Nvme),
             "SHA1" => Ok(Self::Sha1),
             "SHA256" => Ok(Self::Sha256),
-            other => Err(ExpressError::InvalidArgument(format!(
-                "Unsupported checksum algorithm '{other}'"
-            ))),
+            other => Err(ExpressError::InvalidArgument(format!("Unsupported checksum algorithm '{other}'"))),
         }
     }
 
@@ -183,17 +181,12 @@ impl ExpressChecksumAlgorithm {
     /// Compute a composite checksum over part raw digests (`H(part1 || part2 || ...)`).
     pub fn compute_composite(self, part_digests: &[Vec<u8>]) -> Result<Vec<u8>, ExpressError> {
         if self == Self::Crc64Nvme {
-            return Err(ExpressError::InvalidRequest(
-                "CRC64NVME does not support COMPOSITE checksums".into(),
-            ));
+            return Err(ExpressError::InvalidRequest("CRC64NVME does not support COMPOSITE checksums".into()));
         }
         let mut concat = Vec::with_capacity(part_digests.len() * self.raw_len());
         for digest in part_digests {
             if digest.len() != self.raw_len() {
-                return Err(ExpressError::InvalidDigest(format!(
-                    "Part digest length mismatch for {}",
-                    self.as_str()
-                )));
+                return Err(ExpressError::InvalidDigest(format!("Part digest length mismatch for {}", self.as_str())));
             }
             concat.extend_from_slice(digest);
         }
@@ -207,10 +200,7 @@ impl ExpressChecksumAlgorithm {
             .decode_to_vec(expected_b64.trim().as_bytes())
             .map_err(|_| ExpressError::InvalidDigest(format!("Malformed base64 checksum for {}", self.as_str())))?;
         if expected.len() != self.raw_len() {
-            return Err(ExpressError::InvalidDigest(format!(
-                "Invalid digest length for {}",
-                self.as_str()
-            )));
+            return Err(ExpressError::InvalidDigest(format!("Invalid digest length for {}", self.as_str())));
         }
         if actual != expected {
             return Err(ExpressError::BadDigest(format!(
@@ -264,6 +254,17 @@ impl ObjectChecksumState {
             return Err(ExpressError::InvalidDigest("Append digest length mismatch".into()));
         }
         match self.checksum_type {
+            ExpressChecksumType::FullObject if append_len == 0 => {
+                // Empty appends advance the object part count without changing its bytes,
+                // including for single-shot SHA digests which cannot otherwise be combined.
+                Ok(Self {
+                    algorithm: self.algorithm,
+                    checksum_type: self.checksum_type,
+                    raw_digest: self.raw_digest.clone(),
+                    part_count: self.part_count.saturating_add(1),
+                    part_digests: Vec::new(),
+                })
+            }
             ExpressChecksumType::FullObject => {
                 if !self.algorithm.supports_full_object_combine() {
                     return Err(ExpressError::InvalidRequest(format!(
@@ -294,6 +295,63 @@ impl ObjectChecksumState {
                 })
             }
         }
+    }
+
+    /// Compute the composite once rather than re-hashing every prefix while completing a large upload.
+    pub(crate) fn from_multipart(
+        algorithm: ExpressChecksumAlgorithm,
+        checksum_type: ExpressChecksumType,
+        parts: Vec<(Vec<u8>, u64)>,
+    ) -> Result<Self, ExpressError> {
+        let part_count = u32::try_from(parts.len()).map_err(|_| ExpressError::TooManyParts("Too many digests".into()))?;
+        if parts.is_empty() {
+            return Err(ExpressError::InvalidPart("No part digests to combine".into()));
+        }
+        if checksum_type == ExpressChecksumType::Composite {
+            let part_digests: Vec<_> = parts.into_iter().map(|(raw, _)| raw).collect();
+            let raw_digest = algorithm.compute_composite(&part_digests)?;
+            return Ok(Self {
+                algorithm,
+                checksum_type,
+                raw_digest,
+                part_count,
+                part_digests,
+            });
+        }
+        let mut parts = parts.into_iter();
+        let (first, _) = parts
+            .next()
+            .ok_or_else(|| ExpressError::InvalidPart("No first digest".into()))?;
+        let mut state = Self::new_single(algorithm, checksum_type, first)?;
+        for (raw, size) in parts {
+            state = state.append_segment(algorithm, raw, size)?;
+        }
+        Ok(state)
+    }
+
+    /// Validate completion headers against the exact parts selected for publication.
+    pub(crate) fn validate_completion(
+        calculated: Option<&Self>,
+        expected: Option<&(ExpressChecksumAlgorithm, String)>,
+        expected_type: Option<ExpressChecksumType>,
+    ) -> Result<(), ExpressError> {
+        if let Some(ty) = expected_type
+            && calculated.map(|cs| cs.checksum_type) != Some(ty)
+        {
+            return Err(ExpressError::BadDigest("Checksum type does not match the multipart upload".into()));
+        }
+        let Some((algorithm, value)) = expected else {
+            return Ok(());
+        };
+        let Some(cs) = calculated.filter(|cs| cs.algorithm == *algorithm) else {
+            return Err(ExpressError::BadDigest("Checksum algorithm does not match the multipart upload".into()));
+        };
+        let value = value.trim();
+        let digest = BASE64.encode_to_string(&cs.raw_digest);
+        if value != digest && !(cs.checksum_type == ExpressChecksumType::Composite && value == cs.header_value()) {
+            return Err(ExpressError::BadDigest("Checksum does not match the completed object".into()));
+        }
+        Ok(())
     }
 
     /// Format the wire checksum header value (`<base64>` for `FULL_OBJECT`, `<base64>-<parts>` for `COMPOSITE`).
@@ -335,6 +393,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completion_verifies_aggregate_not_the_last_part_and_checks_composite_count() {
+        let alg = ExpressChecksumAlgorithm::Sha256;
+        let parts = vec![(alg.compute_raw(b"first"), 5), (alg.compute_raw(b"last"), 4)];
+        let raw = alg.compute_base64(&[parts[0].0.as_slice(), parts[1].0.as_slice()].concat());
+        let combined = ObjectChecksumState::from_multipart(alg, ExpressChecksumType::Composite, parts).expect("composite");
+        assert_eq!(combined.header_value(), format!("{raw}-2"));
+        for value in [raw.clone(), format!("{raw}-2")] {
+            ObjectChecksumState::validate_completion(Some(&combined), Some(&(alg, value)), None).expect("correct digest");
+        }
+        for value in [alg.compute_base64(b"last"), format!("{raw}-1")] {
+            assert!(matches!(
+                ObjectChecksumState::validate_completion(Some(&combined), Some(&(alg, value)), None),
+                Err(ExpressError::BadDigest(_))
+            ));
+        }
+    }
+
+    #[test]
     fn incremental_crc_combine_matches_full_object_for_all_three_crcs() {
         let part1 = b"Hello, RustFS S3 Express One Zone! ";
         let part2 = b"Append segment #2 with binary bytes \x00\xff\x10\x7f.";
@@ -372,12 +448,7 @@ mod tests {
                 .is_err()
         );
         let d1 = ExpressChecksumAlgorithm::Sha256.compute_raw(b"abc");
-        let s = ObjectChecksumState::new_single(
-            ExpressChecksumAlgorithm::Sha256,
-            ExpressChecksumType::FullObject,
-            d1,
-        )
-        .unwrap();
+        let s = ObjectChecksumState::new_single(ExpressChecksumAlgorithm::Sha256, ExpressChecksumType::FullObject, d1).unwrap();
         let d2 = ExpressChecksumAlgorithm::Sha256.compute_raw(b"def");
         assert!(s.append_segment(ExpressChecksumAlgorithm::Sha256, d2, 3).is_err());
     }

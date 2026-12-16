@@ -144,9 +144,7 @@ impl KeyName {
             | KeyName::Sts(_)
             | KeyName::Svc(_)
             | KeyName::S3Express(_)
-            | KeyName::S3Vectors(_) => {
-                true
-            }
+            | KeyName::S3Vectors(_) => true,
             KeyName::S3(S3KeyName::S3IfMatch | S3KeyName::S3IfNoneMatch) => false,
             KeyName::S3(_) => !self.name().starts_with("x-amz-"),
         }
@@ -446,7 +444,7 @@ pub enum AwsKeyName {
     #[strum(serialize = "aws:groups")]
     AWSGroups,
 
-    #[strum(serialize = "aws:SourceArn")]
+    #[strum(to_string = "aws:SourceArn", serialize = "aws:SourceARN")]
     AWSSourceArn,
 
     #[strum(serialize = "aws:SourceAccount")]

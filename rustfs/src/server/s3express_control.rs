@@ -20,7 +20,6 @@
 //! credentials (`s3` or `s3control` service scope) and enforces `s3express:*` IAM policies.
 
 use super::http::{EdgeBody, EdgeError};
-use crate::shared_types::NativeTlsTransport;
 use crate::app::express_usecase::{
     ExpressUsecase, configured_account_id, distributed_commit, get_or_init_express_engine, publish_revocation_watermark,
     sync_from_ecstore,
@@ -28,6 +27,7 @@ use crate::app::express_usecase::{
 use crate::runtime_sources::{
     ServerContextSlot, current_action_credentials, current_iam_handle, current_object_store_handle_for_context,
 };
+use crate::shared_types::NativeTlsTransport;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
@@ -60,11 +60,7 @@ const MAX_CONTROL_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SIGV4_CLOCK_SKEW_SECS: i64 = 15 * 60;
 const AMZ_DATE_FORMAT: &[BorrowedFormatItem<'static>] = format_description!("[year][month][day]T[hour][minute][second]Z");
 /// RFC-3986 unreserved characters (`A-Z a-z 0-9 - _ . ~`) left unencoded in SigV4 canonical query.
-const AWS_RFC3986_SET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
+const AWS_RFC3986_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 
 /// Tower middleware intercepting `/v20180820/{accesspoint,accesspointfordirectory,tags}/...`
 /// for S3 Express One Zone Directory Bucket S3 Control APIs.
@@ -208,8 +204,8 @@ async fn resolve_control_credentials(
     parts: &http::request::Parts,
     access_key: &str,
 ) -> Result<(String, VerifiedControlCaller), ExpressError> {
-    let is_https = parts.uri.scheme_str() == Some("https")
-        || parts.extensions.get::<NativeTlsTransport>().is_some_and(|tls| tls.0);
+    let is_https =
+        parts.uri.scheme_str() == Some("https") || parts.extensions.get::<NativeTlsTransport>().is_some_and(|tls| tls.0);
     let presented_sts_token = parts
         .headers
         .get("x-amz-security-token")
@@ -283,7 +279,7 @@ async fn resolve_control_credentials(
             access_key: access_key.to_owned(),
             is_owner,
             claims,
-            groups: user.credentials.groups.clone(),
+            groups: user.credentials.groups,
             is_https,
         },
     ))
@@ -318,15 +314,11 @@ fn verify_amz_date_and_signed_headers(parts: &http::request::Parts, sig: &SigV4P
     // Require `host`, `x-amz-date`, and every present auth/tenant/payload `x-amz-*` header to be signed!
     for required in ["host", "x-amz-date"] {
         if !sig.signed_headers.iter().any(|h| h == required) {
-            return Err(ExpressError::AccessDenied(format!(
-                "SigV4 SignedHeaders must include '{required}'"
-            )));
+            return Err(ExpressError::AccessDenied(format!("SigV4 SignedHeaders must include '{required}'")));
         }
     }
     for present_must_sign in ["x-amz-account-id", "x-amz-security-token", "x-amz-content-sha256"] {
-        if parts.headers.contains_key(present_must_sign)
-            && !sig.signed_headers.iter().any(|h| h == present_must_sign)
-        {
+        if parts.headers.contains_key(present_must_sign) && !sig.signed_headers.iter().any(|h| h == present_must_sign) {
             return Err(ExpressError::AccessDenied(format!(
                 "SigV4 SignedHeaders must include present header '{present_must_sign}'"
             )));
@@ -413,17 +405,11 @@ fn verify_sigv4_signature(
         .ok_or_else(|| ExpressError::AccessDenied("Missing x-amz-date header".into()))?;
 
     let body_hash = faster_hex::hex_string(&Sha256::digest(body_bytes));
-    let payload_hash = match parts
-        .headers
-        .get("x-amz-content-sha256")
-        .and_then(|v| v.to_str().ok())
-    {
+    let payload_hash = match parts.headers.get("x-amz-content-sha256").and_then(|v| v.to_str().ok()) {
         Some("UNSIGNED-PAYLOAD") => "UNSIGNED-PAYLOAD".to_owned(),
         Some(declared) => {
             if !declared.eq_ignore_ascii_case(&body_hash) {
-                return Err(ExpressError::BadDigest(
-                    "x-amz-content-sha256 did not match request body digest".into(),
-                ));
+                return Err(ExpressError::BadDigest("x-amz-content-sha256 did not match request body digest".into()));
             }
             declared.to_ascii_lowercase()
         }
@@ -458,7 +444,8 @@ fn verify_sigv4_signature(
             .filter_map(|v| v.to_str().ok())
             .map(collapse_header_whitespace)
             .collect();
-        if vals.is_empty() && hname == "host"
+        if vals.is_empty()
+            && hname == "host"
             && let Some(auth) = parts.uri.authority()
         {
             vals.push(auth.as_str().to_owned());
@@ -545,10 +532,7 @@ where
     let store = match current_object_store_handle_for_context(ctx_ref) {
         Some(s) => s,
         None => {
-            return xml_error_response(
-                &ExpressError::ServiceUnavailable("Storage backend unavailable".into()),
-                &request_id,
-            );
+            return xml_error_response(&ExpressError::ServiceUnavailable("Storage backend unavailable".into()), &request_id);
         }
     };
     let engine = match get_or_init_express_engine(ctx_ref).await {
@@ -606,9 +590,7 @@ where
         | S3ControlRoute::DeleteAccessPointPolicy { name }
         | S3ControlRoute::PutAccessPointScope { name }
         | S3ControlRoute::GetAccessPointScope { name }
-        | S3ControlRoute::DeleteAccessPointScope { name } => {
-            directory_access_point_arn(&engine.region, &account_id, name)
-        }
+        | S3ControlRoute::DeleteAccessPointScope { name } => directory_access_point_arn(&engine.region, &account_id, name),
         S3ControlRoute::ListAccessPointsForDirectoryBuckets { directory_bucket, .. } => match directory_bucket {
             Some(b) => directory_bucket_arn(&engine.region, &account_id, b),
             None => "*".to_owned(),
@@ -710,10 +692,7 @@ where
             } else {
                 None
             };
-            Ok((
-                StatusCode::OK,
-                Some(render_list_directory_access_points_xml(&list, next.as_deref())),
-            ))
+            Ok((StatusCode::OK, Some(render_list_directory_access_points_xml(&list, next.as_deref()))))
         }
         S3ControlRoute::PutAccessPointPolicy { name } => match parse_access_point_policy_xml(&body_bytes) {
             Ok(policy_json) => {
@@ -750,9 +729,7 @@ where
             match sm.access_points.get(&(account_id, name.clone())) {
                 Some(ap) => match &ap.policy_json {
                     Some(p) => Ok((StatusCode::OK, Some(render_get_access_point_policy_xml(p)))),
-                    None => Err(ExpressError::NoSuchConfiguration(format!(
-                        "Access point '{name}' has no policy"
-                    ))),
+                    None => Err(ExpressError::NoSuchConfiguration(format!("Access point '{name}' has no policy"))),
                 },
                 None => Err(ExpressError::NoSuchConfiguration(format!("Access point '{name}' not found"))),
             }
@@ -818,9 +795,7 @@ where
             match sm.access_points.get(&(account_id, name.clone())) {
                 Some(ap) => match &ap.scope {
                     Some(s) => Ok((StatusCode::OK, Some(render_get_access_point_scope_xml(s)))),
-                    None => Err(ExpressError::NoSuchConfiguration(format!(
-                        "Access point '{name}' has no scope"
-                    ))),
+                    None => Err(ExpressError::NoSuchConfiguration(format!("Access point '{name}' has no scope"))),
                 },
                 None => Err(ExpressError::NoSuchConfiguration(format!("Access point '{name}' not found"))),
             }
@@ -877,18 +852,14 @@ where
                 });
             match tags {
                 Some(t) => Ok((StatusCode::OK, Some(render_list_tags_xml(&t)))),
-                None => Err(ExpressError::NoSuchBucket(format!(
-                    "Resource ARN '{resource_arn}' not found"
-                ))),
+                None => Err(ExpressError::NoSuchBucket(format!("Resource ARN '{resource_arn}' not found"))),
             }
         }
     };
 
     match result {
         Ok((status, maybe_xml)) => {
-            let mut builder = Response::builder()
-                .status(status)
-                .header("x-amz-request-id", &request_id);
+            let mut builder = Response::builder().status(status).header("x-amz-request-id", &request_id);
             if let Some(xml) = maybe_xml {
                 builder = builder.header(header::CONTENT_TYPE, "application/xml");
                 builder
@@ -913,3 +884,6 @@ fn xml_error_response(err: &ExpressError, request_id: &str) -> Response<EdgeBody
         .body(EdgeBody::new(Body::from(err.to_xml(request_id).into_bytes())))
         .unwrap_or_else(|_| Response::new(EdgeBody::new(Body::empty())))
 }
+
+#[cfg(test)]
+mod properties;

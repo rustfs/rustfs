@@ -44,10 +44,7 @@ pub enum ZonalConsensusMode {
     /// Explicit single-node functional mode (`1x1`, `1x4`). Crash-safe locally; no node fault tolerance.
     SingleNodeFunctional,
     /// Multi-node zonal quorum consensus (`>= 3` voting nodes in the same AZ).
-    MultiNodeQuorum {
-        node_id: String,
-        voting_peers: Vec<String>,
-    },
+    MultiNodeQuorum { node_id: String, voting_peers: Vec<String> },
 }
 
 impl ZonalConsensusMode {
@@ -145,8 +142,7 @@ impl ZonalCommitLog {
         replicator: Arc<dyn PeerReplicator>,
     ) -> Result<(Self, Option<ZonalSnapshot>, Vec<LogRecord>, RecoveryReport), ExpressError> {
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)
-            .map_err(|e| ExpressError::InternalError(format!("Failed to create zonal WAL dir: {e}")))?;
+        fs::create_dir_all(&dir).map_err(|e| ExpressError::InternalError(format!("Failed to create zonal WAL dir: {e}")))?;
 
         let wal_path = dir.join("zonal_commit.wal");
         let snap_path = dir.join("zonal_snapshot.bin");
@@ -478,8 +474,8 @@ impl ZonalCommitLog {
 }
 
 fn encode_wal_record(rec: &LogRecord) -> Result<Vec<u8>, ExpressError> {
-    let payload_len = u32::try_from(rec.payload.len())
-        .map_err(|_| ExpressError::InternalError("WAL record payload exceeds u32".into()))?;
+    let payload_len =
+        u32::try_from(rec.payload.len()).map_err(|_| ExpressError::InternalError("WAL record payload exceeds u32".into()))?;
     let mut header = Vec::with_capacity(WAL_HEADER_LEN + rec.payload.len());
     header.extend_from_slice(WAL_MAGIC);
     header.extend_from_slice(&payload_len.to_be_bytes());
@@ -500,8 +496,7 @@ fn encode_wal_record(rec: &LogRecord) -> Result<Vec<u8>, ExpressError> {
 
 fn scan_wal_records(path: &Path) -> Result<(Vec<LogRecord>, u64, u64), ExpressError> {
     let mut data = Vec::new();
-    let mut f = File::open(path)
-        .map_err(|e| ExpressError::InternalError(format!("Failed to open WAL for scan: {e}")))?;
+    let mut f = File::open(path).map_err(|e| ExpressError::InternalError(format!("Failed to open WAL for scan: {e}")))?;
     f.read_to_end(&mut data)
         .map_err(|e| ExpressError::InternalError(format!("Failed to read WAL: {e}")))?;
 
@@ -512,20 +507,10 @@ fn scan_wal_records(path: &Path) -> Result<(Vec<LogRecord>, u64, u64), ExpressEr
         if &data[offset..offset + 4] != WAL_MAGIC {
             break;
         }
-        let payload_len = u32::from_be_bytes([
-            data[offset + 4],
-            data[offset + 5],
-            data[offset + 6],
-            data[offset + 7],
-        ]) as usize;
+        let payload_len = u32::from_be_bytes([data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7]]) as usize;
         let term = u64::from_be_bytes(data[offset + 8..offset + 16].try_into().unwrap_or([0; 8]));
         let index = u64::from_be_bytes(data[offset + 16..offset + 24].try_into().unwrap_or([0; 8]));
-        let stored_crc = u32::from_be_bytes([
-            data[offset + 24],
-            data[offset + 25],
-            data[offset + 26],
-            data[offset + 27],
-        ]);
+        let stored_crc = u32::from_be_bytes([data[offset + 24], data[offset + 25], data[offset + 26], data[offset + 27]]);
         let end = match offset.checked_add(WAL_HEADER_LEN).and_then(|v| v.checked_add(payload_len)) {
             Some(e) if e <= data.len() => e,
             _ => break, // Torn payload tail
@@ -551,8 +536,7 @@ fn scan_wal_records(path: &Path) -> Result<(Vec<LogRecord>, u64, u64), ExpressEr
 }
 
 fn encode_snapshot(snap: &ZonalSnapshot) -> Result<Vec<u8>, ExpressError> {
-    let body = serde_json::to_vec(snap)
-        .map_err(|e| ExpressError::InternalError(format!("Snapshot serialize failed: {e}")))?;
+    let body = serde_json::to_vec(snap).map_err(|e| ExpressError::InternalError(format!("Snapshot serialize failed: {e}")))?;
     let crc = crc_fast::checksum(CrcAlgorithm::Crc32Iscsi, &body) as u32;
     let mut out = Vec::with_capacity(4 + 4 + body.len());
     out.extend_from_slice(SNAP_MAGIC);
@@ -562,8 +546,7 @@ fn encode_snapshot(snap: &ZonalSnapshot) -> Result<Vec<u8>, ExpressError> {
 }
 
 fn read_verified_snapshot(path: &Path) -> Result<ZonalSnapshot, ExpressError> {
-    let data = fs::read(path)
-        .map_err(|e| ExpressError::InternalError(format!("Snapshot read failed: {e}")))?;
+    let data = fs::read(path).map_err(|e| ExpressError::InternalError(format!("Snapshot read failed: {e}")))?;
     if data.len() < 8 || &data[0..4] != SNAP_MAGIC {
         return Err(ExpressError::InternalError("Corrupt zonal snapshot magic".into()));
     }
@@ -573,15 +556,13 @@ fn read_verified_snapshot(path: &Path) -> Result<ZonalSnapshot, ExpressError> {
     if actual_crc != stored_crc {
         return Err(ExpressError::InternalError("Corrupt zonal snapshot CRC32C mismatch".into()));
     }
-    serde_json::from_slice(body)
-        .map_err(|e| ExpressError::InternalError(format!("Snapshot deserialize failed: {e}")))
+    serde_json::from_slice(body).map_err(|e| ExpressError::InternalError(format!("Snapshot deserialize failed: {e}")))
 }
 
 fn sync_parent_dir(dir: &Path) -> Result<(), ExpressError> {
     #[cfg(unix)]
     {
-        let f = File::open(dir)
-            .map_err(|e| ExpressError::InternalError(format!("Open parent dir for fsync failed: {e}")))?;
+        let f = File::open(dir).map_err(|e| ExpressError::InternalError(format!("Open parent dir for fsync failed: {e}")))?;
         f.sync_all()
             .map_err(|e| ExpressError::InternalError(format!("Parent dir fsync failed: {e}")))?;
     }
@@ -625,8 +606,7 @@ mod tests {
         f.sync_all().unwrap();
 
         let (log2, _, replayed, report) =
-            ZonalCommitLog::open(dir.path(), ZonalConsensusMode::SingleNodeFunctional, Arc::new(LocalOnlyReplicator))
-                .unwrap();
+            ZonalCommitLog::open(dir.path(), ZonalConsensusMode::SingleNodeFunctional, Arc::new(LocalOnlyReplicator)).unwrap();
         assert_eq!(replayed.len(), 2);
         assert_eq!(replayed[0].payload, b"cmd-1");
         assert_eq!(replayed[1].payload, b"cmd-2");
@@ -639,8 +619,7 @@ mod tests {
         drop(log2);
 
         let (_log3, snap3, replayed3, _) =
-            ZonalCommitLog::open(dir.path(), ZonalConsensusMode::SingleNodeFunctional, Arc::new(LocalOnlyReplicator))
-                .unwrap();
+            ZonalCommitLog::open(dir.path(), ZonalConsensusMode::SingleNodeFunctional, Arc::new(LocalOnlyReplicator)).unwrap();
         assert_eq!(snap3.unwrap().last_included_index, 2);
         assert_eq!(replayed3.len(), 1);
         assert_eq!(replayed3[0].payload, b"cmd-3");

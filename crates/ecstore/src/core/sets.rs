@@ -518,6 +518,20 @@ impl Sets {
         self.get_disks(self.get_hashed_set_index(key))
     }
 
+    /// Stable directory-pool identity input. Pool order, mount points, and
+    /// temporary disk availability are not part of the formatted layout.
+    pub fn directory_member_digest(&self, cluster_id: Uuid) -> String {
+        let mut members = Vec::with_capacity(16 + self.format.erasure.sets.iter().map(|set| 8 + 16 * set.len()).sum::<usize>());
+        members.extend_from_slice(cluster_id.as_bytes());
+        for set in &self.format.erasure.sets {
+            members.extend_from_slice(&(set.len() as u64).to_be_bytes());
+            for member in set {
+                members.extend_from_slice(member.as_bytes());
+            }
+        }
+        rustfs_utils::crypto::hex_sha256(&members, str::to_owned)
+    }
+
     pub(crate) fn get_disks_for_heal_object(&self, key: &str, opts: &HealOpts) -> Result<Arc<SetDisks>> {
         match opts.set {
             Some(set_idx) => self.disk_set.get(set_idx).cloned().ok_or_else(|| {

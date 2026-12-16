@@ -101,7 +101,7 @@ impl ZoneTopologyRegistry {
         }
 
         // Semicolon-separated `<az-id>=<idx0>,<idx1>` or comma-separated `pool<idx>=<az-id>`.
-        let entries: Vec<&str> = if trimmed.contains(';') {
+        let entries: Vec<&str> = if trimmed.contains(';') || !trimmed.starts_with("pool") {
             trimmed.split(';').collect()
         } else {
             trimmed.split(',').collect()
@@ -112,16 +112,14 @@ impl ZoneTopologyRegistry {
                 continue;
             }
             let Some((lhs, rhs)) = entry.split_once('=') else {
-                return Err(ExpressError::InvalidArgument(format!(
-                    "Malformed {ENV_RUSTFS_ZONES} entry: '{entry}'"
-                )));
+                return Err(ExpressError::InvalidArgument(format!("Malformed {ENV_RUSTFS_ZONES} entry: '{entry}'")));
             };
             let lhs = lhs.trim();
             let rhs = rhs.trim();
             if let Some(pool_num_str) = lhs.strip_prefix("pool") {
-                let idx: usize = pool_num_str.parse().map_err(|_| {
-                    ExpressError::InvalidArgument(format!("Invalid pool index in {ENV_RUSTFS_ZONES}: '{lhs}'"))
-                })?;
+                let idx: usize = pool_num_str
+                    .parse()
+                    .map_err(|_| ExpressError::InvalidArgument(format!("Invalid pool index in {ENV_RUSTFS_ZONES}: '{lhs}'")))?;
                 validate_zone_id(rhs)?;
                 if let Some(prev) = map.insert(idx, rhs.to_owned())
                     && prev != rhs
@@ -133,9 +131,10 @@ impl ZoneTopologyRegistry {
             } else {
                 validate_zone_id(lhs)?;
                 for idx_str in rhs.split(',') {
-                    let idx: usize = idx_str.trim().parse().map_err(|_| {
-                        ExpressError::InvalidArgument(format!("Invalid pool index '{idx_str}' for zone '{lhs}'"))
-                    })?;
+                    let idx: usize = idx_str
+                        .trim()
+                        .parse()
+                        .map_err(|_| ExpressError::InvalidArgument(format!("Invalid pool index '{idx_str}' for zone '{lhs}'")))?;
                     if let Some(prev) = map.insert(idx, lhs.to_owned())
                         && prev != lhs
                     {
@@ -146,12 +145,65 @@ impl ZoneTopologyRegistry {
                 }
             }
         }
+        if map.keys().any(|&idx| idx >= pool_count) {
+            return Err(ExpressError::InvalidArgument(format!(
+                "{ENV_RUSTFS_ZONES} refers to a pool outside the current topology"
+            )));
+        }
         Ok(map)
+    }
+
+    /// Rebuild the complete live mapping before publishing any changes. Once
+    /// recorded, membership, not the current array index, owns the UUID.
+    ///
+    /// # Errors
+    /// Rejects ambiguous layouts, changes to a recorded identity, or a foreign cluster.
+    pub fn from_live_pools(
+        cluster_id: Uuid,
+        live: impl IntoIterator<Item = PoolIdentityRecord>,
+        persisted: &BTreeMap<Uuid, PoolIdentityRecord>,
+    ) -> Result<Self, ExpressError> {
+        let mut next = Self {
+            cluster_id,
+            ..Self::default()
+        };
+        let mut known = BTreeMap::new();
+        for (id, record) in persisted {
+            if id != &record.pool_uuid
+                || record.cluster_id != cluster_id
+                || record.member_digest.is_empty()
+                || record.format_version != 1
+                || known.insert(record.member_digest.as_str(), record).is_some()
+            {
+                return Err(ExpressError::InvalidRequest("Invalid persisted Express pool identity".into()));
+            }
+        }
+        let mut members = BTreeSet::new();
+        for mut record in live {
+            if record.member_digest.is_empty() || !members.insert(record.member_digest.clone()) {
+                return Err(ExpressError::InvalidRequest("Ambiguous Express pool membership".into()));
+            }
+            if let Some(old) = known.get(record.member_digest.as_str()) {
+                if old.zone_id != record.zone_id {
+                    return Err(ExpressError::InvalidRequest("Express pool changed Availability Zone".into()));
+                }
+                record.pool_uuid = old.pool_uuid;
+                record.decommissioned |= old.decommissioned;
+                record.topology_epoch = record.topology_epoch.max(old.topology_epoch);
+            } else if persisted.contains_key(&record.pool_uuid) {
+                return Err(ExpressError::InvalidRequest("Express pool membership changed without migration".into()));
+            }
+            next.register_pool(record)?;
+        }
+        Ok(next)
     }
 
     /// Register or verify a pool's immutable UUID & AZ assignment.
     /// Rejects duplicate UUIDs with conflicting zone/member digest or same pool spanning zones.
     pub fn register_pool(&mut self, record: PoolIdentityRecord) -> Result<(), ExpressError> {
+        if record.pool_uuid.is_nil() || record.cluster_id != self.cluster_id {
+            return Err(ExpressError::InvalidRequest("Invalid Express pool or cluster identity".into()));
+        }
         if let Some(ref z) = record.zone_id {
             validate_zone_id(z)?;
         }
@@ -172,14 +224,17 @@ impl ZoneTopologyRegistry {
                 )));
             }
         }
-        if let Some(&existing_uuid) = self.index_to_uuid.get(&record.pool_index)
-            && existing_uuid != record.pool_uuid
+        if self
+            .index_to_uuid
+            .get(&record.pool_index)
+            .is_some_and(|id| *id != record.pool_uuid)
         {
-            // Pool array order changed — retain immutable UUID identity and update index map.
-            self.index_to_uuid.insert(record.pool_index, record.pool_uuid);
-        } else {
-            self.index_to_uuid.insert(record.pool_index, record.pool_uuid);
+            return Err(ExpressError::InvalidRequest("Duplicate Express pool index".into()));
         }
+        if let Some(existing) = self.pools.get(&record.pool_uuid) {
+            self.index_to_uuid.remove(&existing.pool_index);
+        }
+        self.index_to_uuid.insert(record.pool_index, record.pool_uuid);
         self.topology_epoch = self.topology_epoch.max(record.topology_epoch);
         self.pools.insert(record.pool_uuid, record);
         Ok(())
@@ -194,6 +249,19 @@ impl ZoneTopologyRegistry {
             .filter(|p| !p.decommissioned && p.zone_id.as_deref() == Some(zone_id))
             .map(|p| p.pool_uuid)
             .collect()
+    }
+
+    /// Extend an existing binding only by same-zone additions. Removal and
+    /// primary changes require a separate migration of the directory index.
+    ///
+    /// # Errors
+    /// Fails if any original binding no longer resolves to an active pool in this AZ.
+    pub fn expanded_binding(&self, zone_id: &str, primary: Uuid, allowed: &[Uuid]) -> Result<Vec<Uuid>, ExpressError> {
+        let active = self.active_pools_in_zone(zone_id);
+        if !allowed.contains(&primary) || allowed.iter().any(|id| !active.contains(id)) {
+            return Err(ExpressError::ServiceUnavailable("Directory pool binding requires recovery".into()));
+        }
+        Ok(active)
     }
 
     /// Return all active pool indices belonging strictly to `zone_id` (preserving original pool indices for ECStore).
@@ -249,9 +317,8 @@ impl ZoneTopologyRegistry {
             (None, None) => a.pool_index.cmp(&b.pool_index),
         });
         let best = candidates[0];
-        if required_bytes > 0
-            && let Some(avail) = best.available_bytes
-            && avail < required_bytes
+        if let Some(avail) = best.available_bytes
+            && (avail == 0 || avail < required_bytes)
         {
             return Err(ExpressError::ServiceUnavailable(format!(
                 "Insufficient capacity in Availability Zone '{zone_id}': need {required_bytes} bytes, max pool free {avail}"
@@ -276,20 +343,22 @@ impl ZoneTopologyRegistry {
             .values()
             .filter(|p| p.pool_uuid != pool_uuid && !p.decommissioned && p.zone_id.as_deref() == Some(zone.as_str()))
             .collect();
-        if has_directory_buckets_in_zone {
-            if remaining.is_empty() {
-                return Err(ExpressError::InvalidRequest(format!(
-                    "Cannot decommission last active pool {pool_uuid} in Availability Zone '{zone}' while directory buckets exist"
-                )));
-            }
-            let any_has_capacity = remaining.iter().any(|p| p.available_bytes.is_none_or(|b| b > 0));
-            if !any_has_capacity {
-                return Err(ExpressError::ServiceUnavailable(format!(
-                    "Cannot decommission pool {pool_uuid}: remaining pools in Availability Zone '{zone}' have 0 available bytes"
-                )));
-            }
+        if has_directory_buckets_in_zone && remaining.is_empty() {
+            return Err(ExpressError::InvalidRequest(format!(
+                "Cannot decommission last active pool {pool_uuid} in Availability Zone '{zone}' while directory buckets exist"
+            )));
         }
-        Ok(remaining.into_iter().map(|p| p.pool_uuid).collect())
+        let targets: Vec<_> = remaining
+            .into_iter()
+            .filter(|p| !has_directory_buckets_in_zone || p.available_bytes.is_some_and(|bytes| bytes > 0))
+            .map(|p| p.pool_uuid)
+            .collect();
+        if has_directory_buckets_in_zone && targets.is_empty() {
+            return Err(ExpressError::ServiceUnavailable(format!(
+                "Cannot decommission pool {pool_uuid}: no confirmed free capacity in Availability Zone '{zone}'"
+            )));
+        }
+        Ok(targets)
     }
 
     /// Update pool free capacity telemetry.
@@ -340,9 +409,7 @@ fn validate_zone_id(zone: &str) -> Result<(), ExpressError> {
         || zone.starts_with('-')
         || zone.ends_with('-')
     {
-        return Err(ExpressError::InvalidArgument(format!(
-            "Invalid Availability Zone ID '{zone}'"
-        )));
+        return Err(ExpressError::InvalidArgument(format!("Invalid Availability Zone ID '{zone}'")));
     }
     Ok(())
 }
@@ -350,6 +417,93 @@ fn validate_zone_id(zone: &str) -> Result<(), ExpressError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pool(cluster_id: Uuid, index: usize, zone: &str) -> PoolIdentityRecord {
+        PoolIdentityRecord {
+            cluster_id,
+            pool_uuid: Uuid::new_v4(),
+            pool_index: index,
+            zone_id: Some(zone.to_owned()),
+            member_digest: format!("layout-{index}"),
+            topology_epoch: 1,
+            format_version: 1,
+            decommissioned: false,
+            available_bytes: None,
+        }
+    }
+
+    #[test]
+    fn directory_pool_reordering_keeps_physical_identity_and_rejects_replacement() {
+        let cluster_id = Uuid::new_v4();
+        let mut a = pool(cluster_id, 0, "az-a");
+        let mut b = pool(cluster_id, 1, "az-b");
+        let a_id = a.pool_uuid;
+        let b_id = b.pool_uuid;
+        let saved = BTreeMap::from([(a_id, a.clone()), (b_id, b.clone())]);
+        a.pool_index = 1;
+        a.pool_uuid = b_id;
+        b.pool_index = 0;
+        b.pool_uuid = a_id;
+        let live = ZoneTopologyRegistry::from_live_pools(cluster_id, [b.clone(), a.clone()], &saved)
+            .expect("reordered disks must retain their recorded pool UUID");
+        assert_eq!(live.pool_index_for_uuid(a_id), Some(1));
+        assert_eq!(live.active_pools_in_zone("az-b"), vec![b_id]);
+        let mut replacement = a.clone();
+        replacement.member_digest = "new-disk-set".into();
+        assert!(ZoneTopologyRegistry::from_live_pools(cluster_id, [b.clone(), replacement], &saved).is_err());
+        a.zone_id = b.zone_id.clone();
+        assert!(ZoneTopologyRegistry::from_live_pools(cluster_id, [a, b], &saved).is_err());
+    }
+
+    #[test]
+    fn directory_expansion_requires_the_previous_binding_and_only_adds_same_zone_pools() {
+        let cluster = Uuid::new_v4();
+        let first = pool(cluster, 0, "az-a");
+        let primary = first.pool_uuid;
+        let peer = pool(cluster, 1, "az-a");
+        let additional = peer.pool_uuid;
+        let remote = pool(cluster, 2, "az-b");
+        let other = remote.pool_uuid;
+        let mut legacy = pool(cluster, 3, "az-a");
+        legacy.zone_id = None;
+        let mut reg = ZoneTopologyRegistry::from_live_pools(cluster, [first, peer, remote, legacy], &BTreeMap::new())
+            .expect("valid expanded layout");
+        let allowed = reg
+            .expanded_binding("az-a", primary, &[primary])
+            .expect("same-zone expansion");
+        assert_eq!(allowed.len(), 2);
+        assert!(allowed.contains(&primary) && allowed.contains(&additional));
+        assert!(reg.expanded_binding("az-a", primary, &[primary, other]).is_err());
+        assert!(reg.expanded_binding("az-a", primary, &[additional]).is_err());
+        reg.pools.get_mut(&primary).expect("primary").decommissioned = true;
+        assert!(reg.expanded_binding("az-a", primary, &allowed).is_err());
+    }
+
+    #[test]
+    fn directory_decommission_requires_confirmed_same_zone_capacity() {
+        let cluster_id = Uuid::new_v4();
+        let a = pool(cluster_id, 0, "az-a");
+        let source = a.pool_uuid;
+        let target = pool(cluster_id, 1, "az-a");
+        let target_id = target.pool_uuid;
+        let mut other = pool(cluster_id, 2, "az-b");
+        other.available_bytes = Some(5000);
+        let mut reg = ZoneTopologyRegistry::from_live_pools(cluster_id, [a, target, other], &BTreeMap::new())
+            .expect("valid live pool inventory");
+        assert!(reg.mark_pool_decommissioned(source, true).is_err());
+        assert!(!reg.pools[&source].decommissioned);
+        reg.set_pool_available_bytes(target_id, Some(0));
+        assert!(reg.mark_pool_decommissioned(source, true).is_err());
+        reg.set_pool_available_bytes(target_id, Some(50));
+        assert_eq!(reg.mark_pool_decommissioned(source, true).expect("verified spare"), vec![target_id]);
+    }
+
+    #[test]
+    fn directory_zone_mapping_checks_indices_and_single_zone_lists() {
+        let map = ZoneTopologyRegistry::parse_zones_env("az-a=0,1", 2).expect("two pools in one AZ");
+        assert_eq!(map.len(), 2);
+        assert!(ZoneTopologyRegistry::parse_zones_env("pool2=az-a", 2).is_err());
+    }
 
     #[test]
     fn parses_zones_env_and_blocks_cross_az_decommission() {
