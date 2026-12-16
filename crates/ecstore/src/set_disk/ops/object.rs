@@ -5158,6 +5158,19 @@ impl SetDisks {
 
         let disks = self.get_disks_internal().await;
 
+        // Do not stage a body and schedule rename recovery for a destination
+        // that cannot fit on any disk. Leave mixed or incomplete sets to quorum.
+        #[cfg(target_os = "macos")]
+        if !opts.data_movement
+            && !is_meta_bucketname(bucket)
+            && !disks.is_empty()
+            && disks.iter().all(|disk| {
+                matches!(disk.as_deref(), Some(crate::disk::Disk::Local(local)) if local.metadata_path_too_long(bucket, object))
+            })
+        {
+            return Err(StorageError::FileNameTooLong);
+        }
+
         let mut object_lock_guard = None;
         let mut decommission_object_lock_guard: Vec<crate::store::ObjectLockDiagGuard> = Vec::new();
         let mut decommission_capacity_guard = None;

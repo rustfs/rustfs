@@ -2460,6 +2460,11 @@ impl LocalDiskWrapper {
         page.finish()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metadata_path_too_long(&self, bucket: &str, key: &str) -> bool {
+        self.disk.metadata_path_too_long(bucket, key)
+    }
+
     pub fn get_object_path_if_local(&self, volume: &str, path: &str) -> crate::disk::error::Result<std::path::PathBuf> {
         self.disk.get_object_path(volume, path)
     }
