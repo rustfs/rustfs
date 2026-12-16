@@ -161,7 +161,7 @@ impl<'a> TableCommitHistoryIndex<'a> {
         };
         if vector_entry {
             vector_history_valid &=
-                vector_cursor.is_some_and(|cursor| cursor.is_initial()) && !version_token_reused && !cycle_detected;
+                vector_cursor.is_some_and(|cursor| cursor.is_initial(state.1)) && !version_token_reused && !cycle_detected;
         }
         Self {
             table_id: &table.table_id,
@@ -697,12 +697,40 @@ impl CatalogCommitFields {
     }
 }
 
+// Maintenance starts with an Enroll receipt. A v4 chain must reach its active v3 predecessor.
+pub(crate) fn is_initial_vector_history_state(
+    version: u16,
+    generation: u64,
+    maintenance: Option<&VectorMaintenanceBindingV1>,
+    state: &TableCatalogEntryState,
+    token: &str,
+) -> bool {
+    generation == 1
+        && version == 3
+        && maintenance.is_none()
+        && state == &TableCatalogEntryState::Active
+        && !token.starts_with("vector-")
+        && !token.starts_with("delete-")
+}
+
 pub(crate) fn vector_committed_history_versions(
     entry: &TableEntry,
-    records: &[CommitLogEntry],
+    records: &[impl std::borrow::Borrow<CommitLogEntry>],
 ) -> TableCatalogStoreResult<Vec<CatalogCommittedVersion>> {
     let head = CatalogHead::from_vector_entry(entry)?;
-    let history_index = TableCommitHistoryIndex::new(entry, records.iter());
+    let history_index = TableCommitHistoryIndex::new(entry, records.iter().map(|entry| entry.borrow()));
+    // Keep ambiguous states distinct from missing states, including at generation one.
+    let mut by_state = BTreeMap::new();
+    for log in records
+        .iter()
+        .map(|entry| entry.borrow())
+        .filter(|log| log.status != CommitLogStatus::Failed)
+    {
+        by_state
+            .entry((log.new_version_token.as_str(), log.new_metadata_location.as_str()))
+            .and_modify(|candidate| *candidate = None)
+            .or_insert(Some(log));
+    }
     let mut metadata = head.metadata().clone();
     let mut descriptor = head.format_descriptor().clone();
     let mut token = head.version_token().as_str().to_string();
@@ -717,25 +745,19 @@ pub(crate) fn vector_committed_history_versions(
         if !seen_tokens.insert(token.clone()) {
             return Err(TableCatalogStoreError::Invalid("Vector history reuses a version token".to_string()));
         }
-        let candidates = records
-            .iter()
-            .filter(|log| {
-                !matches!(log.status, CommitLogStatus::Failed)
-                    && log.new_version_token == token
-                    && log.new_metadata_location == metadata.object_key().as_str()
-            })
-            .collect::<Vec<_>>();
-        if candidates.is_empty() {
-            if generation != 1 || (matches!(entry.version, 3 | 4) && state != &TableCatalogEntryState::Active) {
+        let Some(candidate) = by_state.get(&(token.as_str(), metadata.object_key().as_str())) else {
+            let initial = match record_version {
+                2 => generation == 1,
+                _ => is_initial_vector_history_state(record_version, generation, maintenance, state, &token),
+            };
+            if !initial {
                 return Err(TableCatalogStoreError::Invalid("Vector history is incomplete".to_string()));
             }
             versions.push(CatalogCommittedVersion::new(metadata, descriptor, None)?);
             break;
-        }
-        if candidates.len() != 1 {
-            return Err(TableCatalogStoreError::Invalid("Vector history has ambiguous predecessors".to_string()));
-        }
-        let log = candidates[0];
+        };
+        let log =
+            candidate.ok_or_else(|| TableCatalogStoreError::Invalid("Vector history has ambiguous predecessors".to_string()))?;
         if !history_index.proves_committed(log) {
             return Err(TableCatalogStoreError::Invalid(
                 "Vector history cannot prove committed ancestry".to_string(),
@@ -953,8 +975,8 @@ impl<'a> VectorHistoryCursor<'a> {
         true
     }
 
-    fn is_initial(&self) -> bool {
-        self.generation == 1 && self.version == 3 && self.maintenance.is_none() && self.state == &TableCatalogEntryState::Active
+    fn is_initial(&self, token: &str) -> bool {
+        is_initial_vector_history_state(self.version, self.generation, self.maintenance, self.state, token)
     }
 }
 

@@ -899,7 +899,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             .maintenance_read_ref(&CatalogMetadataRef::try_from(&plan.evidence_ref).unwrap())
             .await
             .unwrap();
-        decode_vector_maintenance_record(&evidence.data).unwrap()
+        self.load_retirement_evidence(&evidence.data).await.unwrap()
     }
 }
 
@@ -1007,8 +1007,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             }
             _ => return Err(TableCatalogStoreError::Conflict("text build resource is transitioning".into())),
         };
-        let logs = self.read_vector_maintenance_commit_logs_bounded(&entry).await?;
-        vector_committed_history_versions(&entry, &logs)?;
         let id = vector_maintenance_stage_commit_id(job.job_id, job.attempt, "text-build")?;
         let path = self
             .paths
@@ -1017,6 +1015,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             snapshot: current.clone(),
             lease: VectorMaintenanceLeaseToken::from_job(job)?,
         };
+        let mut published = None;
+        self.walk_vector_history(&entry, |log, _| {
+            if log.commit_id == id.as_str() {
+                published = Some(log.clone());
+            }
+            Ok(())
+        })
+        .await?;
         let result = if let Some(stored) = self
             .backend
             .read_object_limited(self.catalog_bucket(), &path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
@@ -1024,11 +1030,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         {
             let log: CommitLogEntry =
                 serde_json::from_slice(&stored.data).map_err(|error| maintenance_error(&error.to_string()))?;
-            if log.commit_id != id.as_str() || log.operation != "text-build" || !logs.contains(&log) {
+            object::validate_commit_log_entry_object(&self.paths, &path, &entry.table_bucket, &entry.table_id, &log)?;
+            if log.commit_id != id.as_str()
+                || log.operation != "text-build"
+                || published.as_ref().is_some_and(|receipt| receipt != &log)
+            {
                 return Err(TableCatalogStoreError::Conflict("text build stage history changed".into()));
             }
-            let history = TableCommitHistoryIndex::new(&entry, logs.iter());
-            if history.proves_committed(&log) {
+            if published.is_some() {
                 let base = job
                     .input
                     .base_head
@@ -1083,7 +1092,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             } else {
                 return Err(TableCatalogStoreError::Conflict("text build publication is unresolved".into()));
             }
-        } else if logs.iter().any(|log| log.commit_id == id.as_str()) {
+        } else if published.is_some() {
             return Err(TableCatalogStoreError::Conflict("text build stage disappeared".into()));
         } else {
             None
@@ -3049,6 +3058,8 @@ pub use bucket_retirement::{
     CatalogRetirementObservationHandle, CatalogRetirementObservedOutcome, CatalogRetirementObservedPhase,
     observe_catalog_retirement, with_catalog_retirement_request,
 };
+#[path = "vector_history.rs"]
+mod history;
 #[path = "vector_retirement.rs"]
 mod retirement;
 pub use retirement::*;
