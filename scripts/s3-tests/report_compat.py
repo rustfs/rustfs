@@ -333,13 +333,11 @@ def main() -> int:
         if len(failures) > 20:
             print(f"[ERROR] - ... {len(failures) - 20} additional failed testcases omitted")
 
-    if timed_out:
+    if timed_out or missing_results:
         return 2
     if args.fail_on_regression and regressions:
         return 1
     if args.fail_on_unclassified and (unclassified_passed or unclassified_failed):
-        return 1
-    if args.collected_nodeids and missing_results:
         return 1
     return 0
 

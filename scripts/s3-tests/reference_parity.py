@@ -41,6 +41,7 @@ import junit_diff  # noqa: E402  (sibling script, not a package)
 
 PASS, FAIL, SKIP, MISSING = junit_diff.PASS, junit_diff.FAIL, junit_diff.SKIP, junit_diff.MISSING
 NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
+RELEASE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 ENV_KEY = re.compile(r"RUSTFS_[A-Z0-9_]+")
 ENV_VALUE = re.compile(r"[A-Za-z0-9._,:/=+-]*")
 ISSUE = re.compile(r"https://github\.com/rustfs/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*")
@@ -161,6 +162,9 @@ def target_states(directory):
             if state == PASS:
                 flaky.append(nodeid)
             states[nodeid] = PASS if state == PASS else FAIL
+        missing = sorted(case for case, state in first.items() if state == FAIL and case not in rerun)
+        if missing:
+            raise InputError(f"{rerun_path}: missing rerun results: {', '.join(missing[:5])}")
     for nodeid in nodeids:
         states.setdefault(nodeid, MISSING)
     return nodeids, states, flaky
@@ -191,9 +195,12 @@ def read_tolerated(path, candidates):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         fields = [part.strip() for part in line.split(" | ")]
-        if len(fields) != 4 or not all(fields):
-            raise InputError(f"{path}:{number}: expected '<target> | <node id> | <issue URL> | <reason>'")
-        target, nodeid, issue, _reason = fields
+        if len(fields) not in (4, 5) or not all(fields):
+            raise InputError(f"{path}:{number}: expected '<target> | <node id> | <issue URL> | <reason> [| <reference version>]'")
+        target, nodeid, issue, _reason, *versions = fields
+        version = versions[0] if versions else None
+        if version is not None and not RELEASE_VERSION.fullmatch(version):
+            raise InputError(f"{path}:{number}: invalid reference release version {version!r}")
         if target not in candidates:
             raise InputError(f"{path}:{number}: {target!r} is not a candidate target")
         nodeid_to_case(nodeid)
@@ -201,8 +208,20 @@ def read_tolerated(path, candidates):
             raise InputError(f"{path}:{number}: tracking issue must be a https://github.com/rustfs/<repo>/issues/<n> URL")
         if (target, nodeid) in entries:
             raise InputError(f"{path}:{number}: duplicate entry for {target} {nodeid}")
-        entries[(target, nodeid)] = issue
+        entries[(target, nodeid)] = (issue, version)
     return entries
+
+
+def reference_release_version(directory):
+    path = directory / "target.txt"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InputError(f"{path}: cannot determine the reference release: {exc}") from exc
+    versions = [line.removeprefix("version=").split(maxsplit=2) for line in lines if line.startswith("version=")]
+    if len(versions) != 1 or len(versions[0]) < 2 or versions[0][0] != "rustfs" or not RELEASE_VERSION.fullmatch(versions[0][1]):
+        raise InputError(f"{path}: expected exactly one RustFS reference release version")
+    return versions[0][1]
 
 
 # --- comparison ----------------------------------------------------------------
@@ -219,6 +238,9 @@ def compare(targets, reports, tolerated_path):
     candidates = [t["name"] for t in targets if t["binary"] == "candidate"]
     tolerated = read_tolerated(tolerated_path, set(candidates))
     runs = {t["name"]: target_states(Path(reports) / t["name"]) for t in targets}
+    release = None
+    if any(version is not None for _, version in tolerated.values()):
+        release = reference_release_version(Path(reports) / reference)
     selected = runs[reference][0]
     for name, (nodeids, _, _) in runs.items():
         if nodeids != selected:
@@ -229,11 +251,14 @@ def compare(targets, reports, tolerated_path):
         states = runs[name][1]
         for nodeid in selected:
             if ref_states[nodeid] != states[nodeid]:
-                issue = tolerated.get((name, nodeid))
+                issue, version = tolerated.get((name, nodeid), (None, None))
+                if version is not None and (release, ref_states[nodeid], states[nodeid]) != (version, FAIL, PASS):
+                    issue = None
                 differences.append({"target": name, "nodeid": nodeid, "reference": ref_states[nodeid],
                                     "candidate": states[nodeid], "tolerated": issue})
-    seen = {(d["target"], d["nodeid"]) for d in differences}
-    stale = [{"target": t, "nodeid": n, "issue": i} for (t, n), i in sorted(tolerated.items()) if (t, n) not in seen]
+    seen = {(d["target"], d["nodeid"]) for d in differences if d["tolerated"]}
+    stale = [{"target": t, "nodeid": n, "issue": i}
+             for (t, n), (i, _) in sorted(tolerated.items()) if (t, n) not in seen]
     incomplete = {name: [n for n in selected if run[1][n] == MISSING] for name, run in runs.items()}
     return {
         "reference": reference,

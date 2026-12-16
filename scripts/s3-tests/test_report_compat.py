@@ -53,7 +53,7 @@ class ReportCompatTests(unittest.TestCase):
                 ],
                 check=False, capture_output=True, text=True,
             )
-            self.assertEqual(missing.returncode, 1)
+            self.assertEqual(missing.returncode, 2)
             self.assertIn("1 missing result(s)", missing.stdout)
             results, _, _ = REPORT.parse_junit(junit)
             self.assertEqual(REPORT.load_collected_nodeids(collected) - results.keys(), {"test_one[region::b]"})
@@ -100,7 +100,7 @@ class ReportCompatTests(unittest.TestCase):
                 text=True,
             )
 
-            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.returncode, 2)
             self.assertIn("1 missing result(s)", result.stdout)
 
     def test_preflight_rejects_missing_and_stale_classifications(self) -> None:

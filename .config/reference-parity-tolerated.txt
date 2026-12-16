@@ -1,8 +1,11 @@
 # Tolerated per-test differences of the s3-tests reference parity lane.
 #
-# One entry per line, four fields separated by " | ":
+# One entry per line, fields separated by " | ":
 #
-#   <target> | <pytest node id> | <tracking issue URL> | <reason>
+#   <target> | <pytest node id> | <tracking issue URL> | <reason> [| <reference version>]
+#
+# A version-scoped entry only covers reference fail -> candidate pass on that
+# exact release. A reverse difference, skip, or a newer reference still fails.
 #
 # <target> is a candidate name from .config/reference-parity-targets.toml, the
 # node id is exactly as the lane prints it (s3tests/functional/test_s3.py::...),
@@ -10,3 +13,9 @@
 #
 # Same semantics as scripts/junit_diff.py --allow: an entry whose difference no
 # longer occurs is stale and fails the lane, so remove it when it is fixed.
+
+candidate-legacy | s3tests/functional/test_s3.py::test_get_bucket_policy_status | https://github.com/rustfs/backlog/issues/3568 | Missing policy must return NoSuchBucketPolicy after deletion (#10413) | 1.0.5
+candidate-legacy | s3tests/functional/test_s3.py::test_multipart_copy_invalid_range | https://github.com/rustfs/backlog/issues/3568 | Oversized copy range must return 400 InvalidArgument (#10186) | 1.0.5
+candidate-legacy | s3tests/functional/test_s3.py::test_get_multipart_checksum_object_attributes | https://github.com/rustfs/backlog/issues/3568 | Each part must return its own SHA256 instead of the aggregate composite checksum | 1.0.5
+candidate-legacy | s3tests/functional/test_s3.py::test_get_nonpublicpolicy_acl_bucket_policy_status | https://github.com/rustfs/backlog/issues/3568 | Missing policy must return NoSuchBucketPolicy after deletion (#10413) | 1.0.5
+candidate-legacy | s3tests/functional/test_s3.py::test_get_publicpolicy_acl_bucket_policy_status | https://github.com/rustfs/backlog/issues/3568 | Missing policy must return NoSuchBucketPolicy after deletion (#10413) | 1.0.5

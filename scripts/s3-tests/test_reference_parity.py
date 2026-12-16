@@ -169,6 +169,16 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(data["flaky"]["candidate-legacy"], [])
 
+    def test_incomplete_rerun_cannot_pass_when_first_run_failures_match(self):
+        lane = Lane(self)
+        states = {**BASE, "test_a": "fail", "test_b": "fail"}
+        lane.target("reference", states, rerun={"test_a": "fail", "test_b": "fail"})
+        lane.target("candidate-legacy", states, rerun={"test_a": "fail"})
+        code, _, err, _ = lane.compare()
+        self.assertEqual(code, 2)
+        self.assertIn("missing rerun results", err)
+        self.assertIn("test_b", err)
+
     def test_rerun_of_a_case_that_did_not_fail_is_rejected(self):
         lane = Lane(self)
         lane.target("reference", BASE)
@@ -284,6 +294,40 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(data["flaky"]["candidate-legacy"], [PREFIX + "test_a"])
         self.assertIn("Flaky", out)
+
+    def test_version_scoped_tolerance_requires_reference_failure_and_candidate_pass(self):
+        for release, reference, candidate, exit_code, accepted in (
+            ("1.0.5", "fail", "pass", 0, True),
+            ("1.0.5", "pass", "fail", 1, False),
+            ("1.0.5", "fail", "skip", 1, False),
+            ("1.0.5", "fail", "fail", 1, False),
+            ("1.0.6", "fail", "pass", 1, False),
+        ):
+            with self.subTest(release=release, reference=reference, candidate=candidate):
+                lane = Lane(self)
+                report = lane.target("reference", {**BASE, "test_a": reference})
+                (report / "target.txt").write_text(f"version=rustfs {release} build time: example\n")
+                lane.target("candidate-legacy", {**BASE, "test_a": candidate})
+                lane.tolerated.write_text(f"candidate-legacy | {PREFIX}test_a | {ISSUE} | fixed behavior | 1.0.5\n")
+
+                code, _, err, data = lane.compare()
+                self.assertEqual(code, exit_code, err)
+                self.assertEqual([d["tolerated"] for d in data["differences"] if d["tolerated"]],
+                                 [ISSUE] if accepted else [])
+                self.assertEqual(len(data["stale_tolerated"]), 0 if accepted else 1)
+
+    def test_version_scoped_tolerance_requires_valid_reference_metadata(self):
+        lane = Lane(self)
+        report = lane.target("reference", {**BASE, "test_a": "fail"})
+        lane.target("candidate-legacy", BASE)
+        lane.tolerated.write_text(f"candidate-legacy | {PREFIX}test_a | {ISSUE} | fixed behavior | 1.0.5\n")
+        for metadata in (None, "version=rustfs @candidate\n", "version=rustfs 1.0.5\nversion=other\n"):
+            with self.subTest(metadata=metadata):
+                if metadata is not None:
+                    (report / "target.txt").write_text(metadata)
+                code, _, err, _ = lane.compare()
+                self.assertEqual(code, 2, err)
+                self.assertIn("target.txt", err)
 
     def test_tolerated_difference_passes_and_is_labelled(self):
         lane = Lane(self)
