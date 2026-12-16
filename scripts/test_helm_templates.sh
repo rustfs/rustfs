@@ -263,6 +263,86 @@ if grep -q "RUSTFS_ACCESS_KEY:" <<<"$existing_output"; then
   exit 1
 fi
 
+# Issue #16: rotating the credentials Secret must change the pod template
+# checksum in both workload modes so Helm triggers a rollout.
+standalone_checksum=$(render_standalone_deployment |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+standalone_rotated_access=$(render_standalone_deployment \
+  --set secret.rustfs.access_key=rotated-access-key |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+standalone_rotated_secret=$(render_standalone_deployment \
+  --set secret.rustfs.secret_key=rotated-secret-key |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+if [[ -z "$standalone_checksum" || "$standalone_checksum" == "null" ]]; then
+  echo "Standalone pods must carry a checksum/secret annotation" >&2
+  exit 1
+fi
+if [[ "$standalone_checksum" == "$standalone_rotated_access" ||
+      "$standalone_checksum" == "$standalone_rotated_secret" ]]; then
+  echo "Standalone checksum/secret must change when credentials rotate" >&2
+  exit 1
+fi
+
+distributed_checksum=$(render_distributed_statefulset |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+distributed_rotated_access=$(render_distributed_statefulset \
+  --set secret.rustfs.access_key=rotated-access-key |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+distributed_rotated_secret=$(render_distributed_statefulset \
+  --set secret.rustfs.secret_key=rotated-secret-key |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+if [[ -z "$distributed_checksum" || "$distributed_checksum" == "null" ]]; then
+  echo "Distributed pods must carry a checksum/secret annotation" >&2
+  exit 1
+fi
+if [[ "$distributed_checksum" == "$distributed_rotated_access" ||
+      "$distributed_checksum" == "$distributed_rotated_secret" ]]; then
+  echo "Distributed checksum/secret must change when credentials rotate" >&2
+  exit 1
+fi
+
+standalone_annotated=$(render_standalone_deployment \
+  --set-json 'podAnnotations={"storage.example.com/team":"platform"}')
+standalone_custom_annotation=$(
+  yq eval '.spec.template.metadata.annotations["storage.example.com/team"]' - <<<"$standalone_annotated"
+)
+standalone_annotated_checksum=$(
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' - <<<"$standalone_annotated"
+)
+if [[ "$standalone_custom_annotation" != "platform" ||
+      -z "$standalone_annotated_checksum" ||
+      "$standalone_annotated_checksum" == "null" ]]; then
+  echo "Standalone podAnnotations must be preserved alongside checksum/secret" >&2
+  exit 1
+fi
+
+distributed_annotated=$(render_distributed_statefulset \
+  --set-json 'podAnnotations={"storage.example.com/team":"platform"}')
+distributed_custom_annotation=$(
+  yq eval '.spec.template.metadata.annotations["storage.example.com/team"]' - <<<"$distributed_annotated"
+)
+distributed_annotated_checksum=$(
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' - <<<"$distributed_annotated"
+)
+if [[ "$distributed_custom_annotation" != "platform" ||
+      -z "$distributed_annotated_checksum" ||
+      "$distributed_annotated_checksum" == "null" ]]; then
+  echo "Distributed podAnnotations must be preserved alongside checksum/secret" >&2
+  exit 1
+fi
+
+existing_checksum=$(render_standalone_deployment \
+  --set secret.existingSecret=my-existing-secret |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+existing_other_checksum=$(render_standalone_deployment \
+  --set secret.existingSecret=other-existing-secret |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+if [[ -z "$existing_checksum" || "$existing_checksum" == "null" ||
+      "$existing_checksum" == "$existing_other_checksum" ]]; then
+  echo "existingSecret pods must carry a checksum tied to the selected Secret" >&2
+  exit 1
+fi
+
 # Partial-default credentials (one key set to the well-known default) must
 # fail rendering even when the other key is non-default.
 partial_default_status=0

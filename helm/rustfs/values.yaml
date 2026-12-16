@@ -297,6 +297,8 @@ serviceAccount:
   name: ""
 
 # This is for setting Kubernetes Annotations to a Pod.
+# The chart also sets checksum/secret automatically so credential Secret changes
+# roll the pods; a checksum/secret entry here overrides the generated value.
 # For more information checkout: https://kubernetes.io/docs/concepts/overview/working-with-objects/annotations/
 podAnnotations: {}
 

@@ -86,6 +86,34 @@ Return the secret name
 {{- end }}
 
 {{/*
+Return a checksum of the credentials Secret used by the pods.
+For a chart-managed Secret, hash the rendered secret template so credential
+changes roll the pods. For secret.existingSecret, hash the live Secret data
+when Helm can look it up during install/upgrade so out-of-band rotations also
+roll the pods; offline renders fall back to the Secret name and empty data.
+*/}}
+{{- define "rustfs.secretChecksum" -}}
+{{- if .Values.secret.existingSecret -}}
+{{- $secret := lookup "v1" "Secret" .Release.Namespace .Values.secret.existingSecret | default dict -}}
+{{- $data := get $secret "data" | default dict -}}
+{{- toJson (dict "existingSecret" .Values.secret.existingSecret "data" $data) | sha256sum -}}
+{{- else -}}
+{{- include (print $.Template.BasePath "/secret.yaml") . | sha256sum -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Return pod annotations, always including checksum/secret so credential
+rotation changes the pod template. Entries in podAnnotations override the
+generated checksum if the caller explicitly sets the same key.
+*/}}
+{{- define "rustfs.podAnnotations" -}}
+{{- $annotations := dict "checksum/secret" (include "rustfs.secretChecksum" .) -}}
+{{- $annotations = mergeOverwrite $annotations (default (dict) .Values.podAnnotations) -}}
+{{- toYaml $annotations -}}
+{{- end -}}
+
+{{/*
 Return the name of the Secret holding the Vault KMS token.
 The token is a credential, so it never belongs in the config ConfigMap. It also lives in
 its own Secret rather than in "rustfs.secretName", which may point at an operator-owned
