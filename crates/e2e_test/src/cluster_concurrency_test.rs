@@ -253,6 +253,189 @@ async fn test_conditional_put_basic_cluster() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+const IF_MATCH_RACE_WRITERS_PER_NODE: usize = 2;
+const IF_MATCH_COUNTER_INCREMENTS_PER_WRITER: u64 = 10;
+const IF_MATCH_MAX_ATTEMPTS_PER_WRITER: usize = 2_000;
+
+/// Outcome of one `If-Match` PUT: the new ETag, or `None` for 412.
+async fn if_match_put(
+    client: &Client,
+    key: &str,
+    body: Bytes,
+    etag: &str,
+) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+    match client
+        .put_object()
+        .bucket(BUCKET)
+        .key(key)
+        .body(body.into())
+        .if_match(etag)
+        .send()
+        .await
+    {
+        Ok(resp) => Ok(Some(resp.e_tag().ok_or("If-Match PUT returned no ETag")?.to_string())),
+        Err(SdkError::ServiceError(e)) if e.err().meta().code() == Some("PreconditionFailed") => Ok(None),
+        Err(e) => Err(format!("If-Match PUT failed with something other than 412: {e:?}").into()),
+    }
+}
+
+async fn get_body_and_etag(client: &Client, key: &str) -> Result<(Bytes, String), Box<dyn std::error::Error + Send + Sync>> {
+    let resp = client.get_object().bucket(BUCKET).key(key).send().await?;
+    let etag = resp.e_tag().ok_or("GET returned no ETag")?.to_string();
+    let body = resp.body.collect().await?.into_bytes();
+    Ok((body, etag))
+}
+
+/// Every node receives an `If-Match` PUT carrying the same current ETag at the
+/// same moment. Exactly one may win; the others must get 412, and every node
+/// must then serve the winner's body under the winner's ETag.
+#[tokio::test]
+async fn test_conditional_put_if_match_race_cluster() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    crate::common::init_logging();
+    info!("Starting If-Match conditional PUT race test with auto cluster");
+
+    let mut cluster = RustFSTestClusterEnvironment::new(4).await?;
+    cluster.start().await?;
+    cluster.create_test_bucket(BUCKET).await?;
+    let clients = cluster.create_all_clients()?;
+
+    let key = format!("if-match-race-{}", std::process::id());
+    let mut etag = clients[0]
+        .put_object()
+        .bucket(BUCKET)
+        .key(&key)
+        .body(Bytes::from_static(b"initial").into())
+        .send()
+        .await?
+        .e_tag()
+        .ok_or("initial PUT returned no ETag")?
+        .to_string();
+
+    for iteration in 1..=5 {
+        let barrier = Arc::new(Barrier::new(clients.len()));
+        let handles: Vec<_> = clients
+            .iter()
+            .enumerate()
+            .map(|(writer, client)| {
+                let (client, barrier, key, etag) = (client.clone(), barrier.clone(), key.clone(), etag.clone());
+                let body = Bytes::from(format!("iteration {iteration} writer {writer}"));
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    let outcome = if_match_put(&client, &key, body.clone(), &etag).await;
+                    outcome.map(|won| won.map(|new_etag| (new_etag, body)))
+                })
+            })
+            .collect();
+
+        let mut winners = Vec::new();
+        for handle in handles {
+            if let Some(winner) = handle.await.expect("If-Match writer task panicked")? {
+                winners.push(winner);
+            }
+        }
+        assert_eq!(
+            winners.len(),
+            1,
+            "iteration {iteration}: {} of {} If-Match PUTs on ETag {etag} succeeded",
+            winners.len(),
+            clients.len()
+        );
+        let (winner_etag, winner_body) = winners.pop().expect("exactly one winner");
+
+        for (node, client) in clients.iter().enumerate() {
+            let (body, stored_etag) = get_body_and_etag(client, &key).await?;
+            assert_eq!(stored_etag, winner_etag, "iteration {iteration}: node {node} serves another ETag");
+            assert_eq!(body, winner_body, "iteration {iteration}: node {node} serves another body");
+        }
+        etag = winner_etag;
+    }
+
+    cleanup_object(&clients[0], &key).await?;
+    Ok(())
+}
+
+/// Read-modify-write increments of one counter object from several writers
+/// on every node, each retrying on 412 (the loop-until-win pattern of table
+/// formats that commit through `If-Match`). Every acknowledged swap must be
+/// visible: the final counter equals the number of successful PUTs.
+#[tokio::test]
+async fn test_conditional_put_if_match_counter_has_no_lost_updates() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    crate::common::init_logging();
+    info!("Starting If-Match read-modify-write counter test with auto cluster");
+
+    let mut cluster = RustFSTestClusterEnvironment::new(4).await?;
+    cluster.start().await?;
+    cluster.create_test_bucket(BUCKET).await?;
+    let clients = cluster.create_all_clients()?;
+
+    let key = format!("if-match-counter-{}", std::process::id());
+    clients[0]
+        .put_object()
+        .bucket(BUCKET)
+        .key(&key)
+        .body(Bytes::from_static(b"0").into())
+        .send()
+        .await?;
+
+    let writers: Vec<Client> = clients
+        .iter()
+        .flat_map(|client| std::iter::repeat_n(client.clone(), IF_MATCH_RACE_WRITERS_PER_NODE))
+        .collect();
+    let barrier = Arc::new(Barrier::new(writers.len()));
+    let handles: Vec<_> = writers
+        .into_iter()
+        .enumerate()
+        .map(|(writer, client)| {
+            let (barrier, key) = (barrier.clone(), key.clone());
+            tokio::spawn(async move {
+                barrier.wait().await;
+                let (mut won, mut lost) = (0u64, 0usize);
+                for attempt in 1..=IF_MATCH_MAX_ATTEMPTS_PER_WRITER {
+                    if won == IF_MATCH_COUNTER_INCREMENTS_PER_WRITER {
+                        break;
+                    }
+                    let (body, etag) = get_body_and_etag(&client, &key).await?;
+                    let value: u64 = std::str::from_utf8(&body)?.parse()?;
+                    match if_match_put(&client, &key, Bytes::from((value + 1).to_string()), &etag).await? {
+                        Some(_) => won += 1,
+                        None => {
+                            lost += 1;
+                            // Jittered backoff keeps the losers from re-colliding in lockstep.
+                            let window_ms = 5 * u64::try_from(attempt.min(10)).expect("attempt is at most 10");
+                            let delay_ms = rand::random_range(0..=window_ms);
+                            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+                        }
+                    }
+                }
+                info!("  writer {writer}: {won} swaps won, {lost} lost (412)");
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(won)
+            })
+        })
+        .collect();
+
+    let mut total_won = 0;
+    for handle in handles {
+        let won = handle.await.expect("If-Match counter writer task panicked")?;
+        assert_eq!(
+            won, IF_MATCH_COUNTER_INCREMENTS_PER_WRITER,
+            "a writer gave up after {IF_MATCH_MAX_ATTEMPTS_PER_WRITER} attempts"
+        );
+        total_won += won;
+    }
+
+    for (node, client) in clients.iter().enumerate() {
+        let (body, _) = get_body_and_etag(client, &key).await?;
+        let final_value: u64 = std::str::from_utf8(&body)?.parse()?;
+        assert_eq!(
+            final_value, total_won,
+            "node {node}: counter is {final_value} after {total_won} acknowledged If-Match swaps (lost updates)"
+        );
+    }
+
+    cleanup_object(&clients[0], &key).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_bucket_cors_write_is_visible_on_peer_before_response() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     crate::common::init_logging();
