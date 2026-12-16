@@ -410,15 +410,17 @@ jobs:
           set -euo pipefail
           export no_proxy="$NO_PROXY"
           test -x "$RUSTFS_E2E_REFERENCE_BINARY"
+          # Hold one verified binary receipt across all four exact selections.
+          python3 scripts/e2e_binary.py run --features e2e-test-hooks -- bash -seuo pipefail <<'CONTRACTS'
           failed=0
           for contract in observability middleware; do
             for side in reference current; do
               name="dual_stack_differential::${contract}_contract::${side}_${contract}_contract"
-              python3 scripts/e2e_binary.py run --features e2e-test-hooks -- \
-                cargo nextest run --locked -p e2e_test --lib --no-tests fail -E "test(=$name)" || failed=1
+              cargo nextest run --locked -p e2e_test --lib --no-tests fail -E "test(=$name)" </dev/null || failed=1
             done
           done
           exit "$failed"
+          CONTRACTS
 
   compare:
     name: Compare targets
