@@ -4484,6 +4484,8 @@ async fn test_bucket_replication_forwards_single_part_object_checksums() -> Test
         .bucket(source_bucket)
         .key(crc32_key)
         .body(ByteStream::from_static(body))
+        .metadata("fixture", "retained")
+        .tagging("fixture=retained")
         .checksum_algorithm(aws_sdk_s3::types::ChecksumAlgorithm::Crc32)
         .send()
         .await?;
@@ -4510,6 +4512,30 @@ async fn test_bucket_replication_forwards_single_part_object_checksums() -> Test
         .send()
         .await?;
     assert_eq!(replica.checksum_crc32(), Some(expected_crc32.as_str()), "replica lost the CRC32 checksum");
+    assert_eq!(replica.version_id(), crc32_put.version_id());
+    let metadata = replica.metadata().ok_or("first replica omitted source metadata")?;
+    assert_eq!(metadata.len(), 1, "first replica copied unexpected metadata keys");
+    assert_eq!(metadata.get("fixture").map(String::as_str), Some("retained"));
+    let tags = target_client
+        .get_object_tagging()
+        .bucket(target_bucket)
+        .key(crc32_key)
+        .set_version_id(crc32_put.version_id().map(ToOwned::to_owned))
+        .send()
+        .await?;
+    assert_eq!(tags.tag_set().len(), 1);
+    assert_eq!((tags.tag_set()[0].key(), tags.tag_set()[0].value()), ("fixture", "retained"));
+    let body_read = target_client
+        .get_object()
+        .bucket(target_bucket)
+        .key(crc32_key)
+        .set_version_id(crc32_put.version_id().map(ToOwned::to_owned))
+        .send()
+        .await?
+        .body
+        .collect()
+        .await?;
+    assert_eq!(body_read.into_bytes().as_ref(), body);
     let replica = target_client
         .head_object()
         .bucket(target_bucket)
