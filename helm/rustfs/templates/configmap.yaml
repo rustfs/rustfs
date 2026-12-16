@@ -24,6 +24,11 @@ data:
   {{- if .target_store_dir }}
   RUSTFS_TARGET_STORE_DIR: {{ .target_store_dir | quote }}
   {{- end }}
+  {{- with .replication }}
+    {{- if ne (toString .max_uploads_per_endpoint) "" }}
+  RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT: {{ .max_uploads_per_endpoint | quote }}
+    {{- end }}
+  {{- end }}
   {{- if .domains }}
   RUSTFS_SERVER_DOMAINS: {{ include "rustfs.serverDomains" $ | quote }}
   {{- end }}
