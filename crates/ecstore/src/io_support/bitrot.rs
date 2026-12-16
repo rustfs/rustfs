@@ -52,9 +52,11 @@ tokio::task_local! {
 /// `InMemory` keeps the `Bytes` concrete instead of erasing it behind
 /// `dyn AsyncRead`, so `BitrotReader` can slice the `[hash][data]` block straight
 /// out of the page-cache copy rather than copying it into a scratch buffer first
-/// (rustfs/backlog#1159). Everything else is a stream and keeps the old path.
+/// (rustfs/backlog#1159). A deferred source can do the same after it opens
+/// an in-memory cursor. Other sources keep the streaming path.
 pub enum ShardReader {
     InMemory(Cursor<Bytes>),
+    Deferred(DeferredObjectReader),
     Chunked(ChunkReaderBox),
     Stream(Box<dyn AsyncRead + Send + Sync + Unpin>),
 }
@@ -64,7 +66,7 @@ impl ShardReader {
     pub(crate) fn inline_bytes(&self) -> Option<&Bytes> {
         match self {
             Self::InMemory(cursor) => Some(cursor.get_ref()),
-            Self::Chunked(_) | Self::Stream(_) => None,
+            Self::Chunked(_) | Self::Stream(_) | Self::Deferred(_) => None,
         }
     }
 }
@@ -75,6 +77,7 @@ impl AsyncRead for ShardReader {
             Self::InMemory(cursor) => Pin::new(cursor).poll_read(cx, buf),
             Self::Chunked(reader) => Pin::new(&mut **reader).poll_read(cx, buf),
             Self::Stream(reader) => Pin::new(reader).poll_read(cx, buf),
+            Self::Deferred(reader) => Pin::new(reader).poll_read(cx, buf),
         }
     }
 }
@@ -83,7 +86,14 @@ impl crate::erasure::coding::ShardSource for ShardReader {
     fn try_take_block(&mut self, n: usize) -> Option<Bytes> {
         match self {
             Self::InMemory(cursor) => cursor.try_take_block(n),
-            Self::Chunked(_) | Self::Stream(_) => None,
+            Self::Chunked(_) | Self::Stream(_) | Self::Deferred(_) => None,
+        }
+    }
+
+    fn poll_take_block(&mut self, cx: &mut Context<'_>, n: usize) -> Poll<io::Result<Option<Bytes>>> {
+        match self {
+            Self::Deferred(reader) => reader.poll_with(cx, |inner, _| Poll::Ready(Ok(inner.try_take_block(n)))),
+            _ => Poll::Ready(Ok(self.try_take_block(n))),
         }
     }
 
@@ -266,7 +276,8 @@ impl AsyncRead for FirstReadMetricsReader {
     }
 }
 
-struct DeferredObjectReader {
+/// A shard whose source opens on the first read, after any stripe advances.
+pub struct DeferredObjectReader {
     state: Arc<Mutex<DeferredObjectReaderState>>,
 }
 
@@ -354,6 +365,16 @@ impl DeferredReaderStripeHandle {
 
 impl AsyncRead for DeferredObjectReader {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        self.poll_with(cx, |reader, cx| Pin::new(reader).poll_read(cx, buf))
+    }
+}
+
+impl DeferredObjectReader {
+    fn poll_with<T>(
+        &self,
+        cx: &mut Context<'_>,
+        read: impl FnOnce(&mut ShardReader, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
         loop {
             let mut state = match self.state.lock() {
                 Ok(state) => state,
@@ -385,7 +406,7 @@ impl AsyncRead for DeferredObjectReader {
                         return Poll::Ready(Err(disk_error_to_io_error(err)));
                     }
                 },
-                DeferredObjectReaderState::Ready(reader) => return Pin::new(reader).poll_read(cx, buf),
+                DeferredObjectReaderState::Ready(reader) => return read(reader, cx),
                 DeferredObjectReaderState::Failed => {
                     return Poll::Ready(Err(io::Error::other("deferred bitrot reader already failed")));
                 }
@@ -916,16 +937,10 @@ pub(crate) fn create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
 
     let deferred = DeferredObjectReader::new(source);
     let handle = deferred.stripe_handle(stripe_stride);
-    // The deferred parity reader opens its source lazily, so it cannot hand out an
-    // in-memory block up front; it stays on the streaming path. Parity shards are
-    // only read when a data shard fails, so the fast path is not needed here.
-    let reader = BitrotReader::new_with_frame_size(
-        ShardReader::Stream(Box::new(deferred)),
-        shard_size,
-        frame_size,
-        checksum_algo,
-        skip_verify,
-    );
+    // A healthy read may still need a verification parity shard. Keep its
+    // concrete source available for frame handoff without opening it early.
+    let reader =
+        BitrotReader::new_with_frame_size(ShardReader::Deferred(deferred), shard_size, frame_size, checksum_algo, skip_verify);
     (reader, handle)
 }
 
@@ -2166,6 +2181,76 @@ mod tests {
 
         assert_eq!(n, shard_size);
         assert_eq!(&out[..n], b"efgh");
+    }
+
+    #[tokio::test]
+    async fn deferred_verified_frame_shares_only_the_requested_stripe() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        let mut wire = Vec::new();
+        for data in [b"aaaa", b"bbbb", b"cccc"] {
+            wire.extend_from_slice(algo.hash_encode(data).as_ref());
+            wire.extend_from_slice(data);
+        }
+        let wire = Bytes::from(wire);
+        let start = 4 + 2 * algo.size();
+        let (mut reader, handle) = create_deferred_bitrot_reader_with_stripe_handle(
+            Some(wire.clone()),
+            None,
+            "bucket",
+            "part",
+            0,
+            12,
+            4,
+            algo,
+            false,
+            false,
+        );
+        assert!(handle.advance_stripes(1));
+        let frame = reader.read_verified_shard(4).await.expect("read the second stripe");
+        assert_eq!(frame.as_ref(), b"bbbb");
+        assert_eq!(frame.as_ptr(), wire[start..].as_ptr());
+        assert!(!handle.advance_stripes(1));
+        let mut last = [0; 4];
+        assert_eq!(reader.read(&mut last).await.expect("stream the next stripe"), 4);
+        assert_eq!(&last, b"cccc");
+    }
+
+    #[tokio::test]
+    async fn deferred_verified_frame_rejects_corrupt_and_short_reads() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        let mut wire = algo.hash_encode(b"data").as_ref().to_vec();
+        wire.extend_from_slice(b"DATA");
+        for size in [wire.len(), wire.len() - 1] {
+            let mut reader = create_deferred_bitrot_reader(
+                Some(Bytes::copy_from_slice(&wire[..size])),
+                None,
+                "bucket",
+                "part",
+                0,
+                4,
+                4,
+                algo.clone(),
+                false,
+                false,
+            );
+            assert!(reader.read_verified_shard(4).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_verified_frame_falls_back_after_a_pending_stream_open() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        let mut wire = algo.hash_encode(b"data").as_ref().to_vec();
+        wire.extend_from_slice(b"data");
+        let deferred = DeferredObjectReader {
+            state: Arc::new(Mutex::new(DeferredObjectReaderState::Opening(Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(Some(ShardReader::Stream(Box::new(Cursor::new(wire)))))
+            })))),
+        };
+        let mut reader = BitrotReader::new(ShardReader::Deferred(deferred), 4, algo, false);
+        let bytes = reader.read_verified_shard(4).await.expect("read the complete streamed frame");
+        assert_eq!(bytes.as_ref(), b"data");
     }
 
     #[tokio::test]
