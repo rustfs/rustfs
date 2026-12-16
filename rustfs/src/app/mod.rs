@@ -28,6 +28,7 @@ pub(crate) mod bucket_list_through;
 pub mod bucket_usecase;
 pub mod context;
 pub(crate) mod dto_values;
+pub(crate) mod express_usecase;
 pub(crate) mod metadata_listing;
 pub mod multipart_usecase;
 pub mod object;

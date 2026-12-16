@@ -315,6 +315,13 @@ fn build_backend_info(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum ExistingPoolLookup {
+    Placement,
+    DeleteMarker,
+    CheckpointMatch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LatestObjectInfoPolicy {
     Read,
     ConditionalWrite,
@@ -546,7 +553,155 @@ impl ECStore {
         excluded_pool_idx: Option<usize>,
         preferred_pool_idx: Option<usize>,
     ) -> Option<usize> {
-        let mut server_pools = self.get_server_pools_available_space(bucket, object, size).await;
+        let server_pools = self.get_server_pools_available_space(bucket, object, size, None).await;
+        Self::choose_writable_pool(server_pools, excluded_pool_idx, preferred_pool_idx)
+    }
+
+    /// Check this store's live membership against the current directory write
+    /// policy proof. Single-server layouts require no remote acknowledgements.
+    ///
+    /// # Errors
+    /// A retired store, incomplete topology, mixed fleet, or expired capability
+    /// proof cannot authorize publication of a new directory snapshot.
+    pub fn ensure_directory_write_capability(&self) -> Result<()> {
+        if !cfg!(unix) {
+            return Err(Error::other("Directory segment retirement is unavailable on this platform"));
+        }
+        self.ensure_not_retired()?;
+        if self.pools.is_empty() || self.pools.iter().any(|pool| pool.endpoints.endpoints.as_ref().is_empty()) {
+            return Err(Error::other("Missing S3 Express pool topology"));
+        }
+        let remote = self
+            .pools
+            .iter()
+            .flat_map(|pool| pool.endpoints.endpoints.as_ref().iter())
+            .filter(|ep| ep.get_type() == EndpointType::Url && !ep.is_local)
+            .map(Endpoint::host_port)
+            .collect::<std::collections::BTreeSet<_>>();
+        if !remote.is_empty() && !crate::services::notification_sys::directory_writer_fleet_ready(&remote) {
+            return Err(Error::other("S3 Express write policy is not confirmed on all peers"));
+        }
+        Ok(())
+    }
+
+    /// Put an immutable segment under the local data movement fence. A
+    /// concurrent operation that suspends this pool waits for its writes.
+    ///
+    /// # Errors
+    /// Fails on a stale topology, missing writer proof, suspended destination,
+    /// invalid segment path, or failed storage write. Never retries on another pool.
+    pub async fn put_directory_segment(
+        &self,
+        idx: usize,
+        key: &str,
+        data: &mut PutObjReader,
+        reservation: &rustfs_lock::NamespaceLockGuard,
+    ) -> Result<()> {
+        let mut permit = crate::api::storage::DirectoryPublication::register_local(key)?;
+        if reservation.is_released() || reservation.is_lock_lost() {
+            return Err(Error::other("Directory write reservation lost"));
+        }
+        let pool = self
+            .pools
+            .get(idx)
+            .ok_or_else(|| Error::other("Directory pool unavailable"))?;
+        permit.confirm((idx, pool.get_disks_by_key(key).set_index))?;
+        self.put_prepared_directory_segment(idx, key, data, reservation, &permit)
+            .await
+    }
+
+    /// Write with a permit acquired before publishing the durable reservation.
+    ///
+    /// # Errors
+    /// A permit for a different segment or one revoked during preparation
+    /// cannot authorize this write. Topology and owner checks still apply.
+    pub async fn put_prepared_directory_segment(
+        &self,
+        idx: usize,
+        key: &str,
+        data: &mut PutObjReader,
+        reservation: &rustfs_lock::NamespaceLockGuard,
+        permit: &crate::api::storage::DirectoryPublication,
+    ) -> Result<()> {
+        use crate::storage_api_contracts::object::ObjectIO as _;
+        let gate = self.ctx.data_movement_operation_gate();
+        let _guard = gate.read().await;
+        self.ensure_directory_write_capability()?;
+        let pool = self
+            .pools
+            .get(idx)
+            .ok_or_else(|| Error::other("Directory pool unavailable"))?;
+        permit.check(key, (idx, pool.get_disks_by_key(key).set_index))?;
+        if !key.starts_with("__rustfs_dir_internal__/") || self.is_suspended(idx).await || self.is_pool_rebalancing(idx).await {
+            return Err(Error::other("Directory write destination unavailable"));
+        }
+        if reservation.is_released() || reservation.is_lock_lost() {
+            return Err(Error::other("Directory write reservation lost"));
+        }
+        let mut opts = ObjectOptions {
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        opts.add_namespace_lock_guard(reservation);
+        pool.put_object(RUSTFS_META_BUCKET, key, data, &opts).await?;
+        Ok(())
+    }
+
+    /// Remove exactly one immutable Express attempt and verify absence on
+    /// every member of its original erasure set. The caller must first bind
+    /// the pool UUID and set, close the object to readers and fence future
+    /// writes to this unique address. A failed attempt may be retried with
+    /// the same identity. This is not a fence for reusable storage slots.
+    ///
+    /// # Errors
+    /// Fails closed on stale capabilities, movement, lock loss, membership
+    /// changes, an unknown physical layout or incomplete disk confirmation.
+    pub async fn delete_directory_segment(
+        &self,
+        idx: usize,
+        key: &str,
+        operation: &rustfs_lock::NamespaceLockGuard,
+        exclusive: &rustfs_lock::NamespaceLockGuard,
+    ) -> Result<()> {
+        if !crate::disk::local::express::valid_key(key) {
+            return Err(Error::other("Invalid directory segment address"));
+        }
+        // Match put_directory_segment's data-movement -> physical key order.
+        let gate = self.ctx.data_movement_operation_gate();
+        let _guard = gate.read().await;
+        self.ensure_directory_write_capability()?;
+        let pool = self
+            .pools
+            .get(idx)
+            .ok_or_else(|| Error::other("Directory pool unavailable"))?;
+        if self.is_suspended(idx).await || self.is_pool_rebalancing(idx).await {
+            return Err(Error::other("Directory delete destination unavailable"));
+        }
+        pool.get_disks_by_key(key)
+            .delete_directory_segment(key, operation, exclusive)
+            .await?;
+        self.ensure_directory_write_capability()
+    }
+
+    /// Select an unsuspended directory data pool without probing disks outside
+    /// the supplied AZ. The caller must write to exactly the returned pool.
+    /// Returning `None` never authorizes a global placement fallback.
+    pub async fn select_directory_write_pool(&self, bucket: &str, object: &str, size: usize, allowed: &[usize]) -> Option<usize> {
+        if allowed.is_empty() || is_meta_bucketname(bucket) {
+            return None;
+        }
+        let size = i64::try_from(size).ok()?;
+        let pools = self
+            .get_server_pools_available_space(bucket, object, size, Some(allowed))
+            .await;
+        Self::choose_writable_pool(pools, None, None)
+    }
+
+    fn choose_writable_pool(
+        mut server_pools: ServerPoolsAvailableSpace,
+        excluded_pool_idx: Option<usize>,
+        preferred_pool_idx: Option<usize>,
+    ) -> Option<usize> {
         server_pools.filter_max_used(100 - (100_f64 * DISK_RESERVE_FRACTION) as u64);
 
         if let Some(pool) = excluded_pool_idx.and_then(|idx| server_pools.0.get_mut(idx)) {
@@ -579,7 +734,13 @@ impl ECStore {
         None
     }
 
-    async fn get_server_pools_available_space(&self, bucket: &str, object: &str, size: i64) -> ServerPoolsAvailableSpace {
+    async fn get_server_pools_available_space(
+        &self,
+        bucket: &str,
+        object: &str,
+        size: i64,
+        allowed: Option<&[usize]>,
+    ) -> ServerPoolsAvailableSpace {
         const WIDE_POOL_SPACE_CACHE_MIN_SETS: usize = 16;
         let total_sets: usize = self.pools.iter().map(|pool| pool.set_count).sum();
         let use_cache = total_sets > WIDE_POOL_SPACE_CACHE_MIN_SETS;
@@ -588,6 +749,9 @@ impl ECStore {
         let mut n_sets = vec![0; self.pools.len()];
         let mut infos = vec![Vec::new(); self.pools.len()];
         let pool_inputs = join_all(self.pools.iter().enumerate().map(|(idx, pool)| async move {
+            if allowed.is_some_and(|ids| !ids.contains(&idx)) {
+                return (idx, 0, Vec::new());
+            }
             if self.is_suspended(idx).await || self.is_pool_rebalancing(idx).await {
                 return (idx, 0, Vec::new());
             }
@@ -613,6 +777,13 @@ impl ECStore {
             #[cfg(all(test, feature = "test-util"))]
             let disk_infos = pool_space_for_test(self.id, idx, disk_infos);
 
+            if allowed.is_some() {
+                let data = pool.set_drive_count.saturating_sub(pool.default_parity_count);
+                let quorum = data + usize::from(data == pool.default_parity_count);
+                if disk_infos.iter().flatten().filter(|disk| disk.total > 0).count() < quorum {
+                    return (idx, 0, Vec::new());
+                }
+            }
             (idx, pool.set_count, disk_infos)
         }))
         .await;
@@ -713,8 +884,140 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
     ) -> Result<(PoolObjInfo, Vec<PoolErr>)> {
-        self.internal_get_pool_info_existing_with_opts(bucket, object, opts, false)
+        self.internal_get_pool_info_existing_with_opts(bucket, object, opts, ExistingPoolLookup::Placement)
             .await
+    }
+
+    /// A conditional checkpoint PUT normally probes every pool twice before
+    /// staging. Take the ordinary placement read locks on the first fanout,
+    /// retaining the stricter conditional-write error policy. Do not carry
+    /// this observation across staging as a commit proof.
+    pub(super) async fn directory_checkpoint_preflight(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+    ) -> Result<Option<usize>> {
+        let mut lookup = opts.clone();
+        lookup.http_preconditions = None;
+        lookup.version_id = None;
+        lookup.no_lock = false;
+        lookup.metadata_cache_safe = false;
+        lookup.metadata_cache_fence_proof = None;
+        lookup.suppress_read_repair = true;
+        lookup.skip_decommissioned = false;
+        lookup.skip_rebalancing = false;
+        let current = self
+            .internal_get_pool_info_existing_with_opts(bucket, object, &lookup, ExistingPoolLookup::CheckpointMatch)
+            .await
+            .and_then(|result| lookup.precondition_check(&result.0.object_info).map(|()| result));
+        if let Some(pre) = &opts.http_preconditions
+            && let Some(error) = crate::set_disk::SetDisks::evaluate_write_precondition(
+                current.as_ref().map(|(winner, _)| &winner.object_info).map_err(Clone::clone),
+                pre,
+                bucket,
+                object,
+                opts,
+            )
+        {
+            return Err(error);
+        }
+        let (winner, present) = current?;
+        let info = winner.object_info;
+
+        // Read ties and placement ties have different precedence. Only one
+        // healthy, live, strictly positive-time copy yields the same target
+        // under both rules. Otherwise repeat normal placement, including
+        // decommission and rebalance handling.
+        let idx = winner.index;
+        let target = if matches!(present.as_slice(), [entry] if entry.index == Some(idx) && entry.err.is_none())
+            && info.mod_time.is_some_and(|t| t > OffsetDateTime::UNIX_EPOCH)
+            && info.version_id.is_none_or(|id| id.is_nil())
+            && !info.delete_marker
+            && !self.is_suspended(idx).await
+            && !self.is_pool_rebalancing(idx).await
+        {
+            Some(idx)
+        } else {
+            None
+        };
+        Ok(target)
+    }
+
+    // Run only after the fixed domain and every physical domain are locked.
+    // A healthy target's full logical read can also prove each physical head.
+    // No placement observation, earlier request or other pool supplies a CAS.
+    pub(crate) async fn try_directory_checkpoint_predecessors(
+        &self,
+        target: &crate::set_disk::SetDisks,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        disks: &[Option<DiskStore>],
+        writes: &mut [FileInfo],
+    ) -> Result<Option<Box<super::object::PutPredecessors>>> {
+        use crate::set_disk::SetDisks;
+        let idx = target.pool_index;
+        if self.single_pool()
+            || !SetDisks::is_directory_checkpoint_match(bucket, object, opts)
+            || self
+                .pools
+                .get(idx)
+                .is_none_or(|pool| !std::ptr::eq(pool.get_disks_by_key(object).as_ref(), target))
+        {
+            return Ok(None);
+        }
+        let Some(pre) = &opts.http_preconditions else { return Ok(None) };
+        let mut lookup = opts.clone();
+        lookup.version_id = None;
+        lookup.http_preconditions = None;
+        lookup.no_lock = true;
+        lookup.metadata_cache_safe = false;
+        lookup.metadata_cache_fence_proof = None;
+        lookup.suppress_read_repair = true;
+
+        // Do not short-circuit the fanout. Like ConditionalWrite, visit even
+        // suspended and rebalancing pools and retain input-order errors.
+        let lookup = &lookup;
+        let others = self
+            .pools
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != idx)
+            .map(|(_, pool)| async move { pool.get_object_info(bucket, object, lookup).await.map(Some) });
+        let (selected, mut results) = tokio::join!(
+            target.read_and_bind_checkpoint_pool(bucket, object, lookup, disks, writes),
+            join_all(others),
+        );
+        let proven = matches!(&selected, Ok(Some(_)));
+        results.insert(idx, selected);
+        let mut candidates = Vec::with_capacity(self.pools.len());
+        for (index, result) in results.into_iter().enumerate() {
+            let (info, err) = match result {
+                Ok(Some(info)) => (Some(info), None),
+                Ok(None) => continue,
+                Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => (None, Some(error)),
+                Err(error) => return Err(error),
+            };
+            candidates.push(LatestObjectInfoCandidate { idx: index, info, err });
+        }
+        if !proven {
+            return Ok(None);
+        }
+        let suspended = {
+            let meta = self.pool_meta.read().await;
+            (0..self.pools.len())
+                .map(|index| meta.is_suspended(index))
+                .collect::<Vec<_>>()
+        };
+        let (info, _) = resolve_latest_object_info_candidates_with_pool_state(candidates, &suspended, bucket, object, lookup)?;
+        lookup.precondition_check(&info)?;
+        if let Some(error) = SetDisks::evaluate_write_precondition(Ok(&info), pre, bucket, object, opts) {
+            return Err(error);
+        }
+        self.resolve_put_predecessors(bucket, object, opts, Some(info), opts.replaced_version_id()?)
+            .await
+            .map(Some)
     }
 
     pub(super) async fn get_pool_info_for_delete_marker(
@@ -723,7 +1026,7 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
     ) -> Result<(PoolObjInfo, Vec<PoolErr>)> {
-        self.internal_get_pool_info_existing_with_opts(bucket, object, opts, true)
+        self.internal_get_pool_info_existing_with_opts(bucket, object, opts, ExistingPoolLookup::DeleteMarker)
             .await
     }
 
@@ -732,8 +1035,9 @@ impl ECStore {
         bucket: &str,
         object: &str,
         opts: &ObjectOptions,
-        require_all_pool_reads: bool,
+        policy: ExistingPoolLookup,
     ) -> Result<(PoolObjInfo, Vec<PoolErr>)> {
+        let require_all_pool_reads = policy != ExistingPoolLookup::Placement;
         let mut futures = Vec::new();
         for pool in self.pools.iter() {
             let mut pool_opts = opts.clone();
@@ -765,9 +1069,12 @@ impl ECStore {
                     // current version while another pool is unreadable. Check
                     // both raw and object-scoped quorum errors before sorting.
                     if require_all_pool_reads && !is_err_object_not_found(&e) && !is_err_version_not_found(&e) {
-                        return Err(match e {
-                            Error::ErasureReadQuorum | Error::InsufficientReadQuorum(_, _) => Error::ErasureWriteQuorum,
-                            err => err,
+                        return Err(match (policy, e) {
+                            (
+                                ExistingPoolLookup::DeleteMarker,
+                                Error::ErasureReadQuorum | Error::InsufficientReadQuorum(_, _),
+                            ) => Error::ErasureWriteQuorum,
+                            (_, err) => err,
                         });
                     }
                     ress.push(PoolObjInfo {
@@ -1543,6 +1850,378 @@ mod tests {
         .expect("multi-pool store should initialize");
         crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
         (temp_dir, store, shutdown)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn directory_checkpoint_locked_multipool_read_preserves_parents_and_errors() {
+        let (_dir, store, shutdown) = setup_multi_pool_test_store("express-locked-head", &[4, 4]).await;
+        let bucket = RUSTFS_META_BUCKET;
+        let key = "s3express/state.json";
+        let target = store.pools[1].get_disks_by_key(key);
+        let initial = ObjectOptions {
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        let seed = target
+            .put_object(bucket, key, &mut PutObjReader::from_vec(vec![0x42; 48 * 1024]), &initial)
+            .await
+            .expect("seed target");
+        let opts = ObjectOptions {
+            http_preconditions: Some(crate::storage_api_contracts::object::HTTPPreconditions {
+                if_match: Some(seed.etag.clone().expect("committed ETag")),
+                ..Default::default()
+            }),
+            ..initial
+        };
+        let guards = store
+            .acquire_physical_object_write_locks("put_object_commit", bucket, key, Vec::new())
+            .await
+            .expect("all commit locks");
+        assert!(!guards.is_empty() && guards.iter().all(|guard| !guard.is_lock_lost()));
+        let base = FileInfo::new_for_object(bucket, key, 2, 2);
+        let slots = || {
+            (1..=4)
+                .map(|index| {
+                    let mut write = base.clone();
+                    write.erasure.index = index;
+                    write
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut disks = target.disk_inventory().await;
+        disks.rotate_right(base.erasure.distribution[0] - 1);
+        let mut heads = Vec::new();
+        for disk in &disks {
+            heads.push(
+                disk.as_ref()
+                    .expect("online")
+                    .read_version(bucket, bucket, key, "", &crate::disk::ReadOptions::default())
+                    .await
+                    .expect("physical head"),
+            );
+        }
+        let mut expected = slots();
+        crate::disk::local::express_checkpoint::bind(&mut expected, &heads, &vec![None; disks.len()]).expect("original CAS");
+        let baseline = store
+            .multipool_put_predecessors(bucket, key, &opts)
+            .await
+            .expect("original predecessor");
+        let mut writes = slots();
+        let observed = store
+            .try_directory_checkpoint_predecessors(&target, bucket, key, &opts, &disks, &mut writes)
+            .await
+            .expect("checkpoint predecessor")
+            .expect("complete healthy proof");
+        assert_eq!(
+            observed.current().expect("current").etag,
+            baseline.current().expect("original current").etag
+        );
+        assert_eq!(
+            observed.replaced().expect("replaced").etag,
+            baseline.replaced().expect("original replaced").etag
+        );
+        for (write, old) in writes.iter().zip(&expected) {
+            assert_eq!(write.metadata, old.metadata);
+        }
+
+        let mut stale = opts.clone();
+        stale.http_preconditions.as_mut().expect("condition").if_match = Some("stale".into());
+        assert!(matches!(
+            store
+                .try_directory_checkpoint_predecessors(&target, bucket, key, &stale, &disks, &mut slots())
+                .await,
+            Err(Error::PreconditionFailed)
+        ));
+        for bad in [0, 1] {
+            let mut changed = disks.clone();
+            if bad == 0 {
+                changed[0] = None;
+            } else {
+                changed.swap(0, 1);
+            }
+            let mut untouched = slots();
+            assert!(
+                store
+                    .try_directory_checkpoint_predecessors(&target, bucket, key, &opts, &changed, &mut untouched)
+                    .await
+                    .expect("return to ordinary checks")
+                    .is_none()
+            );
+            assert!(untouched.iter().all(|write| write.metadata.is_empty()));
+        }
+        let other = store.pools[0].get_disks_by_key(key);
+        let saved = std::mem::replace(&mut *other.disks.write().await, vec![None; 4]);
+        let baseline = store
+            .multipool_put_predecessors(bucket, key, &opts)
+            .await
+            .err()
+            .expect("unavailable peer pool");
+        let error = store
+            .try_directory_checkpoint_predecessors(&target, bucket, key, &opts, &disks, &mut slots())
+            .await
+            .err()
+            .expect("unavailable peer pool must block publication");
+        assert_eq!(error, baseline);
+        *other.disks.write().await = saved;
+        drop(guards);
+
+        // The target still has the expected ETag. A newer head elsewhere
+        // must veto the write even when every physical parent matches.
+        let newer = ObjectOptions {
+            mod_time: Some(seed.mod_time.expect("seed time") + TimeDuration::seconds(10)),
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        other
+            .put_object(bucket, key, &mut PutObjReader::from_vec(b"new peer generation".to_vec()), &newer)
+            .await
+            .expect("second copy");
+        let guards = store
+            .acquire_physical_object_write_locks("put_object_commit", bucket, key, Vec::new())
+            .await
+            .expect("reacquire all commit locks");
+        let expected = store
+            .multipool_put_predecessors(bucket, key, &opts)
+            .await
+            .err()
+            .expect("newer peer");
+        assert_eq!(expected, Error::PreconditionFailed);
+        let error = store
+            .try_directory_checkpoint_predecessors(&target, bucket, key, &opts, &disks, &mut slots())
+            .await
+            .err()
+            .expect("cannot condition on the target alone");
+        assert_eq!(error, expected);
+        drop(guards);
+        shutdown.cancel();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn directory_checkpoint_rechecks_parent_after_preflight_while_body_is_staged() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (_dir, store, shutdown) = setup_multi_pool_test_store("express-preflight-race", &[4, 4]).await;
+        let key = "s3express/state.json";
+        let seed = store.pools[1]
+            .put_object(
+                RUSTFS_META_BUCKET,
+                key,
+                &mut PutObjReader::from_vec(b"seed".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("seed");
+        let opts = ObjectOptions {
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            http_preconditions: Some(crate::storage_api_contracts::object::HTTPPreconditions {
+                if_match: Some(seed.etag.expect("seed ETag")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let payload = b"staged-but-late";
+        let (mut tx, rx) = tokio::io::duplex(1);
+        let mut body = PutObjReader::new(
+            rustfs_rio::HashReader::from_stream(rx, payload.len() as i64, payload.len() as i64, None, None, false)
+                .expect("streaming checkpoint"),
+        );
+        let other = Arc::clone(&store);
+        let late_opts = opts.clone();
+        let late = tokio::spawn(async move { other.put_object(RUSTFS_META_BUCKET, key, &mut body, &late_opts).await });
+        // Eight bytes cannot fit the one-byte pipe until the first writer
+        // has passed preflight. Its parent is now valid but not pinned.
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tx.write_all(&payload[..8]).await.expect("begin streaming");
+            let winner = store
+                .put_object(RUSTFS_META_BUCKET, key, &mut PutObjReader::from_vec(b"winner".to_vec()), &opts)
+                .await
+                .expect("competing checkpoint");
+            tx.write_all(&payload[8..]).await.expect("finish streaming");
+            drop(tx);
+            assert_eq!(
+                late.await.expect("late writer").expect_err("superseded parent"),
+                Error::PreconditionFailed
+            );
+            let (current, pool) = store
+                .get_latest_object_info_for_conditional_write(RUSTFS_META_BUCKET, key, &ObjectOptions::default())
+                .await
+                .expect("winner");
+            assert_eq!(pool, 1);
+            assert_eq!(current.etag, winner.etag);
+        })
+        .await
+        .expect("a stalled body must not block the competing commit");
+        shutdown.cancel();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn directory_checkpoint_preflight_preserves_multipool_placement_and_locked_cas() {
+        let (_dir, store, shutdown) = setup_multi_pool_test_store("express-preflight", &[4, 4]).await;
+        let key = "s3express/state.json";
+        let missing = ObjectOptions {
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            http_preconditions: Some(crate::storage_api_contracts::object::HTTPPreconditions {
+                if_match: Some("missing".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let expected = store
+            .read_current_for_put(RUSTFS_META_BUCKET, key, &missing)
+            .await
+            .expect_err("missing parent");
+        assert!(is_err_object_not_found(&expected));
+        assert_eq!(
+            store
+                .directory_checkpoint_preflight(RUSTFS_META_BUCKET, key, &missing)
+                .await
+                .expect_err("must not create on If-Match"),
+            expected
+        );
+        let seed = store.pools[1]
+            .put_object(
+                RUSTFS_META_BUCKET,
+                key,
+                &mut PutObjReader::from_vec(b"seed".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("seed the second pool");
+        let opts = ObjectOptions {
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            http_preconditions: Some(crate::storage_api_contracts::object::HTTPPreconditions {
+                if_match: Some(seed.etag.expect("seed ETag")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let target = store
+            .directory_checkpoint_preflight(RUSTFS_META_BUCKET, key, &opts)
+            .await
+            .expect("unique copy");
+        assert_eq!(target, Some(1));
+        assert_eq!(
+            target,
+            Some(
+                store
+                    .get_pool_idx(RUSTFS_META_BUCKET, key, 1)
+                    .await
+                    .expect("existing placement")
+            )
+        );
+        let updated = store
+            .put_object(RUSTFS_META_BUCKET, key, &mut PutObjReader::from_vec(b"next".to_vec()), &opts)
+            .await
+            .expect("conditional checkpoint");
+        let stale = store
+            .put_object(RUSTFS_META_BUCKET, key, &mut PutObjReader::from_vec(b"late".to_vec()), &opts)
+            .await
+            .expect_err("stale checkpoint must not overwrite the committed revision");
+        assert_eq!(stale, Error::PreconditionFailed);
+        assert_eq!(
+            store.pools[1]
+                .get_object_info(RUSTFS_META_BUCKET, key, &ObjectOptions::default())
+                .await
+                .expect("updated on original pool")
+                .etag,
+            updated.etag
+        );
+        store.pools[0]
+            .put_object(
+                RUSTFS_META_BUCKET,
+                key,
+                &mut PutObjReader::from_vec(b"other".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("create a second copy");
+        let latest = store
+            .get_latest_object_info_for_conditional_write(RUSTFS_META_BUCKET, key, &ObjectOptions::default())
+            .await
+            .expect("latest of both copies")
+            .0;
+        let mut dual = opts;
+        dual.http_preconditions.as_mut().expect("condition").if_match = latest.etag;
+        assert_eq!(
+            store
+                .directory_checkpoint_preflight(RUSTFS_META_BUCKET, key, &dual)
+                .await
+                .expect("multiple copies"),
+            None
+        );
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn directory_segment_delete_needs_every_original_disk_and_preserves_other_pools() {
+        use crate::storage_api_contracts::namespace::NamespaceLocking as _;
+
+        let (temp, store, shutdown) = setup_multi_pool_test_store("directory-segment-delete", &[4, 4]).await;
+        let pool = &store.pools[0];
+        let operation = pool
+            .new_ns_lock(RUSTFS_META_BUCKET, "s3express/test-transaction")
+            .await
+            .expect("operation lock")
+            .get_write_lock(Duration::from_secs(5))
+            .await
+            .expect("operation fence");
+        let mut exclusive = pool
+            .new_ns_lock(RUSTFS_META_BUCKET, "s3express/test-readers")
+            .await
+            .expect("reader lock")
+            .get_write_lock(Duration::from_secs(5))
+            .await
+            .expect("reader fence");
+        let key = format!(
+            "__rustfs_dir_internal__/{}/{}/seg-00000/{}",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4()
+        );
+        for pool in 0..2 {
+            let mut reader = PutObjReader::from_vec(vec![7; 128 * 1024]);
+            store
+                .put_directory_segment(pool, &key, &mut reader, &exclusive)
+                .await
+                .expect("seed immutable segment");
+        }
+        let exists = |pool: usize, index: usize| {
+            temp.path()
+                .join(format!("pool{pool}-disk{index}"))
+                .join(RUSTFS_META_BUCKET)
+                .join(&key)
+                .exists()
+        };
+        let set = pool.get_disks_by_key(&key);
+        pool.stop_endpoint_monitor_for_test().await;
+        let disk = set.disks.write().await[0].take().expect("test disk");
+        assert!(store.delete_directory_segment(0, &key, &operation, &exclusive).await.is_err());
+        assert!((0..4).all(|i| exists(0, i)));
+        set.disks.write().await[0] = Some(disk.clone());
+        let wrong = crate::disk::local::express::request_path(Uuid::new_v4(), &key);
+        let opts = crate::disk::DeleteOptions {
+            immediate: true,
+            ..Default::default()
+        };
+        assert!(disk.delete(RUSTFS_META_BUCKET, &wrong, opts).await.is_err());
+        assert!(exists(0, 0));
+        store
+            .delete_directory_segment(0, &key, &operation, &exclusive)
+            .await
+            .expect("confirm every member");
+        store
+            .delete_directory_segment(0, &key, &operation, &exclusive)
+            .await
+            .expect("replay after lost acknowledgement");
+        assert!((0..4).all(|i| !exists(0, i) && exists(1, i)));
+        exclusive.release();
+        assert!(store.delete_directory_segment(1, &key, &operation, &exclusive).await.is_err());
+        assert!((0..4).all(|i| exists(1, i)));
+        shutdown.cancel();
     }
 
     async fn run_scanner_observed_cleanup(

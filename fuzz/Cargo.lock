@@ -6052,6 +6052,7 @@ dependencies = [
  "rustfs-policy",
  "rustfs-replication",
  "rustfs-rio",
+ "rustfs-s3express",
  "rustfs-s3select-api",
  "rustfs-s3select-query",
  "rustfs-security-governance",
@@ -6062,6 +6063,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tempfile",
  "time",
  "tokio",
  "uuid",
@@ -6070,7 +6072,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-core"
 version = "0.75.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c4367e06be8262c760adf762fa0c89354d2e5b40#c4367e06be8262c760adf762fa0c89354d2e5b40"
+source = "git+https://github.com/rustfs/gateway.git?rev=eb40eaac8c0a42827ee0f6a529a366e0e2d6e957#eb40eaac8c0a42827ee0f6a529a366e0e2d6e957"
 dependencies = [
  "bytes",
  "futures-core",
@@ -6091,7 +6093,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-http"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c4367e06be8262c760adf762fa0c89354d2e5b40#c4367e06be8262c760adf762fa0c89354d2e5b40"
+source = "git+https://github.com/rustfs/gateway.git?rev=eb40eaac8c0a42827ee0f6a529a366e0e2d6e957#eb40eaac8c0a42827ee0f6a529a366e0e2d6e957"
 dependencies = [
  "hmac 0.13.0",
  "http",
@@ -6111,7 +6113,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-sig"
 version = "0.19.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c4367e06be8262c760adf762fa0c89354d2e5b40#c4367e06be8262c760adf762fa0c89354d2e5b40"
+source = "git+https://github.com/rustfs/gateway.git?rev=eb40eaac8c0a42827ee0f6a529a366e0e2d6e957#eb40eaac8c0a42827ee0f6a529a366e0e2d6e957"
 dependencies = [
  "http",
  "rustfs-gateway-http",
@@ -6123,7 +6125,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-stream"
 version = "0.3.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c4367e06be8262c760adf762fa0c89354d2e5b40#c4367e06be8262c760adf762fa0c89354d2e5b40"
+source = "git+https://github.com/rustfs/gateway.git?rev=eb40eaac8c0a42827ee0f6a529a366e0e2d6e957#eb40eaac8c0a42827ee0f6a529a366e0e2d6e957"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6134,7 +6136,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-types"
 version = "0.50.0+aws.2026-12-10"
-source = "git+https://github.com/rustfs/gateway.git?rev=c4367e06be8262c760adf762fa0c89354d2e5b40#c4367e06be8262c760adf762fa0c89354d2e5b40"
+source = "git+https://github.com/rustfs/gateway.git?rev=eb40eaac8c0a42827ee0f6a529a366e0e2d6e957#eb40eaac8c0a42827ee0f6a529a366e0e2d6e957"
 dependencies = [
  "bytes",
  "crc-fast",
@@ -6156,7 +6158,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-xml"
 version = "0.5.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c4367e06be8262c760adf762fa0c89354d2e5b40#c4367e06be8262c760adf762fa0c89354d2e5b40"
+source = "git+https://github.com/rustfs/gateway.git?rev=eb40eaac8c0a42827ee0f6a529a366e0e2d6e957#eb40eaac8c0a42827ee0f6a529a366e0e2d6e957"
 dependencies = [
  "quick-xml",
 ]
@@ -6588,6 +6590,30 @@ dependencies = [
  "pin-project-lite",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rustfs-s3express"
+version = "1.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64-simd",
+ "bytes",
+ "crc-fast",
+ "faster-hex",
+ "http",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "quick-xml",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "thiserror",
+ "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

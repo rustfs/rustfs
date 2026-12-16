@@ -156,7 +156,7 @@ impl std::fmt::Debug for GetObjectBody {
 }
 
 impl GetObjectBody {
-    pub(super) fn stream<S, E>(stream: S) -> Self
+    pub(crate) fn stream<S, E>(stream: S) -> Self
     where
         S: Stream<Item = Result<Bytes, E>> + Send + 'static,
         E: Into<Box<dyn std::error::Error + Send + Sync>>,

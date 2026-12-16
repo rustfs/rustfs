@@ -79,3 +79,64 @@ selected_tests = [
 expected_rejection = "Duplicate (id, arn) QueueConfiguration entries must fail validation with ParseConfigError::DuplicateQueueConfiguration"
 timeout_seconds = 120
 compile_timeout_seconds = 1800
+
+[[cases]]
+id = "s3express_session_allow_non_zonal_ops"
+source_file = "crates/s3express/src/session.rs"
+symbol = "SessionMode::check_operation"
+original_snippet_sha256 = "eb7f8c2eb36d3165d3fb359bfbb03dcaefc8443a5ccce8cb79254e45e1bfa3b4"
+original_snippet = '''
+        if !TARGET_ZONAL_OPS.contains(&op_name) || op_name == "CreateSession" {
+            return Err(ExpressError::AccessDenied(format!(
+                "Operation '{op_name}' cannot be authenticated with an S3 Express session token"
+            )));
+        }'''
+mutated_snippet = '''
+        if !TARGET_ZONAL_OPS.contains(&op_name) || op_name == "CreateSession" {
+            let _ = op_name;
+        }'''
+mutation_description = "Bypass zonal-operation and CreateSession refusal in SessionMode::check_operation"
+package = "rustfs-s3express"
+target_kind = "lib"
+selected_tests = [
+  "session::tests::session_mode_rejects_non_zonal_and_create_session",
+]
+expected_rejection = "S3 Express session tokens must reject all non-zonal operations and CreateSession with ExpressError::AccessDenied"
+timeout_seconds = 120
+compile_timeout_seconds = 1800
+
+[[cases]]
+id = "s3express_policy_allow_s3_wildcard_escape"
+source_file = "crates/policy/src/policy/statement.rs"
+symbol = "express_scope_matches"
+original_snippet_sha256 = "6b49e1c52382352726a7bad62101aa639cdb99b29e372ebfcd4e04d644552b2c"
+original_snippet = '''
+        for resource in resources.iter() {
+            if matches!(resource, Resource::S3Express(_) | Resource::All)
+                && resource
+                    .is_match_with_unresolved(requested, conditions, resolver, deny)
+                    .await
+            {
+                matched = true;
+                break;
+            }
+        }'''
+mutated_snippet = '''
+        for resource in resources.iter() {
+            if resource
+                .is_match_with_unresolved(requested, conditions, resolver, deny)
+                .await
+            {
+                matched = true;
+                break;
+            }
+        }'''
+mutation_description = "Bypass S3Express/All resource family isolation in express_scope_matches so arn:aws:s3:::* satisfies s3express:* actions"
+package = "rustfs-policy"
+target_kind = "lib"
+selected_tests = [
+  "policy::statement::s3vectors_tests::s3express_action_rejects_s3_wildcard_resource_escape",
+]
+expected_rejection = "Resource::S3(\"*\") must not satisfy Action::S3ExpressAction in IAM statement evaluation"
+timeout_seconds = 120
+compile_timeout_seconds = 1800

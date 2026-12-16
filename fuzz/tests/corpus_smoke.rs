@@ -927,3 +927,19 @@ fn smoke_fuzz_delete_legacy_ambiguous_issue_9669() {
         rustfs_fuzz::fuzz_delete_legacy_ambiguous(&input);
     }
 }
+
+#[test]
+fn smoke_fuzz_s3_express_targets() {
+    for (target, func) in [
+        ("express_binding", rustfs_fuzz::fuzz_express_binding as fn(&[u8])),
+        ("express_session", rustfs_fuzz::fuzz_express_session as fn(&[u8])),
+        ("express_append_meta", rustfs_fuzz::fuzz_express_append_meta as fn(&[u8])),
+        ("express_rename_journal", rustfs_fuzz::fuzz_express_rename_journal as fn(&[u8])),
+        ("express_listing", rustfs_fuzz::fuzz_express_listing as fn(&[u8])),
+    ] {
+        replay_checked_in_corpus(target, func);
+        for input in synthetic_corpus(0xE12E_5500_0001, 64) {
+            func(&input);
+        }
+    }
+}

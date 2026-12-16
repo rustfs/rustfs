@@ -158,6 +158,13 @@ fn resource_may_name_bucket(resource: &Resource, bucket: &str) -> bool {
         }
         Resource::Kms(_) => bucket.is_empty(),
         Resource::S3Vectors(_) => false,
+        Resource::S3Express(arn) => {
+            bucket.is_empty()
+                || arn.ends_with(":*")
+                || arn
+                    .split_once(":bucket/")
+                    .is_some_and(|(_, pat)| wildcard::is_match(pat, bucket))
+        }
     }
 }
 

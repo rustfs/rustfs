@@ -2757,6 +2757,17 @@ impl SetDisks {
                             None
                         };
 
+                        // For Express, the source quorum may predate an already
+                        // decided release. Check current ownership before disarming
+                        // staging. Remote targets independently do this on receipt.
+                        let _repair_permit =
+                            if bucket == crate::disk::RUSTFS_META_BUCKET && crate::disk::local::express::valid_key(object) {
+                                let store = self.ctx.live_store().ok_or(DiskError::DiskOngoingReq)?;
+                                Some(crate::api::storage::DirectoryPublication::authorize_repair(&store, object).await?)
+                            } else {
+                                None
+                            };
+
                         // From here the staged data is renamed into place. The guard
                         // must not remove the prefix under a rename that outlives a
                         // dropped future.
@@ -3250,7 +3261,7 @@ impl SetDisks {
             if !info.is_canonical_delete_marker() || info.delete_marker_incarnation().is_none() {
                 return Err(DiskError::retired_marker_deferred("marker has no trustworthy bucket incarnation"));
             }
-            let marker = rustfs_filemeta::MetaDeleteMarker::from(info.clone());
+            let marker = super::object::observed_marker_for_purge(info);
             if candidate.as_ref().is_some_and(|previous| previous != &marker) {
                 return Err(DiskError::retired_marker_deferred("surviving marker identities conflict"));
             }
@@ -3282,7 +3293,7 @@ impl SetDisks {
             if !info.is_canonical_delete_marker() || info.delete_marker_incarnation() != Some(current) {
                 return Err(defer("marker is not a canonical current-generation marker"));
             }
-            let marker = rustfs_filemeta::MetaDeleteMarker::from(info.clone());
+            let marker = super::object::observed_marker_for_purge(info);
             if candidate.as_ref().is_some_and(|previous| previous != &marker) {
                 return Err(defer("surviving marker identities conflict"));
             }
@@ -5409,6 +5420,36 @@ mod heal_result_report_tests {
     use tokio::sync::RwLock;
     use tracing_subscriber::fmt::MakeWriter;
     use uuid::Uuid;
+
+    #[test]
+    fn marker_heal_never_conflates_distinct_incarnation_alias_sets() {
+        use rustfs_filemeta::MetaDeleteMarker;
+        use rustfs_utils::http::metadata_compat::MINIO_INTERNAL_PREFIX;
+
+        let incarnation = Uuid::new_v4();
+        let mut dual = FileInfo {
+            deleted: true,
+            version_id: Some(Uuid::new_v4()),
+            mod_time: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        };
+        dual.set_delete_marker_incarnation(incarnation);
+        let mut single = MetaDeleteMarker::from(dual.clone());
+        single.meta_sys.retain(|key, _| key.starts_with(MINIO_INTERNAL_PREFIX));
+        assert_eq!(single.meta_sys.len(), 1);
+        let read = single.into_fileinfo("bucket", "key", false).unwrap();
+        let errors = [None, Some(DiskError::FileVersionNotFound)];
+        let surviving = [read.clone(), FileInfo::default()];
+        assert_eq!(
+            SetDisks::same_incarnation_marker_candidate(&surviving, &errors, Some(incarnation)).unwrap(),
+            single
+        );
+        assert_eq!(SetDisks::retired_marker_candidate(&surviving, &errors).unwrap(), single);
+        let mixed = [read, dual, FileInfo::default()];
+        let errors = [None, None, Some(DiskError::FileVersionNotFound)];
+        assert!(SetDisks::same_incarnation_marker_candidate(&mixed, &errors, Some(incarnation)).is_err());
+        assert!(SetDisks::retired_marker_candidate(&mixed, &errors).is_err());
+    }
 
     #[tokio::test]
     #[serial_test::serial]

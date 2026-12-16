@@ -91,8 +91,12 @@ impl Served for dto::DeleteBucketEncryption {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            let bucket = request.input().bucket.as_str();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), bucket).await? {
+                return super::s3_express::execute_delete_bucket_encryption(context.as_deref(), &target).await;
+            }
             DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket_encryption(envelope, request.input().bucket.as_str())
+                .execute_delete_bucket_encryption(envelope, bucket)
                 .await?;
             Ok(Resp::new(dto::DeleteBucketEncryptionOutput::default()))
         })
@@ -116,6 +120,14 @@ impl Served for dto::PutBucketEncryption {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+                return super::s3_express::execute_put_bucket_encryption(
+                    context.as_deref(),
+                    &target,
+                    input.server_side_encryption_configuration,
+                )
+                .await;
+            }
             let prepared = serialize_bucket_encryption_dto(&input.server_side_encryption_configuration)
                 .map_err(|err| s3_error!(MalformedXML, "{err}"))
                 .and_then(|bytes| parse_bucket_encryption(&bytes).map_err(|err| s3_error!(MalformedXML, "{err}")));
@@ -143,8 +155,12 @@ impl Served for dto::GetBucketEncryption {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            let bucket = request.input().bucket.as_str();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), bucket).await? {
+                return super::s3_express::execute_get_bucket_encryption(context.as_deref(), &target).await;
+            }
             let stored = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_encryption(request.input().bucket.as_str())
+                .execute_get_bucket_encryption(bucket)
                 .await?;
             let config = dto_values::stored_config(&stored, parse_bucket_encryption_dto)?;
             Ok(Resp::new(dto::GetBucketEncryptionOutput {

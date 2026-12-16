@@ -575,7 +575,7 @@ impl DefaultObjectUsecase {
 
                 prepare_odm_read_generation(&store, &mut req, &bucket).await;
 
-                let lookup = store.get_object_info_for_delete(&bucket, &key, &opts).await;
+                let lookup = store.get_object_info_for_head(&bucket, &key, &opts).await;
                 // Single classification point for the on-demand migration gate
                 // (rustfs/backlog#2155): a not-found error or a latest delete marker.
                 let odm_miss = odm_local_miss(lookup.as_ref());

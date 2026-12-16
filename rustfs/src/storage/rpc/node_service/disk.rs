@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::{LocalMutationTarget, NodeService};
+use crate::storage::directory_publication::DirectoryPublicationSource as _;
 use crate::storage::storage_api::ecstore_disk::{
     DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES, DELETE_RECOVERY_MAX_INSPECTION_ENTRIES, MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION,
     MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartSourceOperation, MultipartSourceRequest, MultipartSourceV2Operation,
@@ -126,6 +127,17 @@ impl LocalMutationTarget {
         scanner_token: Option<Uuid>,
         bucket_incarnation: Option<Uuid>,
     ) -> Result<RenameDataResp, DiskError> {
+        let _permit = if destination.0 == RUSTFS_META_BUCKET && destination.1.starts_with("__rustfs_dir_internal__/") {
+            let Self::Ready(store) = self else { return Err(DiskError::DiskNotFound) };
+            Some(
+                store
+                    .remote_segment_permit(destination.1, fi.is_healing())
+                    .await
+                    .ok_or_else(|| DiskError::other("Directory publication has no live reservation"))?,
+            )
+        } else {
+            None
+        };
         match self {
             Self::Ready(store) => {
                 if let Some(expected) = bucket_incarnation {
@@ -312,6 +324,19 @@ fn encode_msgpack<T: serde::Serialize>(value: &T, value_name: &str) -> std::resu
 
 fn encode_file_info_msgpack(value: &FileInfo) -> std::result::Result<Vec<u8>, DiskError> {
     encode_msgpack_with_capacity(value, "FileInfo", FILE_INFO_MSGPACK_ENCODE_CAPACITY_HINT)
+}
+
+fn encode_read_version_file_info(request: &ReadVersionRequest, value: &FileInfo) -> std::result::Result<Vec<u8>, DiskError> {
+    if request.volume == RUSTFS_META_BUCKET
+        && request.path == "s3express/state.json"
+        && let Some(shard) = &value.data
+    {
+        // The local disk has already materialized these bytes. Never size
+        // a response from the logical object length or request metadata.
+        let capacity = FILE_INFO_MSGPACK_ENCODE_CAPACITY_HINT.saturating_add(shard.len());
+        return encode_msgpack_with_capacity(value, "FileInfo", capacity);
+    }
+    encode_file_info_msgpack(value)
 }
 
 fn encode_delete_versions_errors(disk_errors: Vec<Option<DiskError>>) -> (Vec<String>, Vec<Error>) {
@@ -527,6 +552,14 @@ fn decode_multipart_rename_request_file_info(binary: &[u8]) -> Result<DecodedRpc
             Err(error)
         }
     }
+}
+
+fn directory_batch_can_share(source: &str, volume: &str, path: &str, items: &[(u32, String, FileInfo)]) -> bool {
+    volume == RUSTFS_META_BUCKET
+        && source == RUSTFS_META_TMP_BUCKET
+        && path.starts_with("__rustfs_dir_internal__/")
+        && (2..=16).contains(&items.len())
+        && items.iter().all(|(_, _, info)| !info.is_healing() && !info.deleted)
 }
 
 fn decode_batch_rename_file_info(binary: &[u8]) -> Result<FileInfo, DiskError> {
@@ -1371,7 +1404,7 @@ impl NodeService {
                     let file_info_json = compat_response_json(&file_info, request_had_msgpack_payload);
                     record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RESPONSE_JSON_ENCODE, json_encode_started);
                     let msgpack_encode_started = internode_stage_timer(read_version_attribution_enabled);
-                    let file_info_bin = encode_file_info_msgpack(&file_info);
+                    let file_info_bin = encode_read_version_file_info(&request, &file_info);
                     record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RESPONSE_MSGPACK_ENCODE, msgpack_encode_started);
                     match (file_info_json, file_info_bin) {
                         (Ok(file_info), Ok(file_info_bin)) => {
@@ -2307,8 +2340,19 @@ impl NodeService {
             let dispatch_started_at = rustfs_io_metrics::put_stage_metrics_enabled().then(Instant::now);
             let mut first_item_at = None;
             let mut completed_items = 0usize;
+            // Register every local destination before polling any authority
+            // read. Healing and mixed batches retain independent lookups.
+            let mut registrations = match &target {
+                LocalMutationTarget::Ready(store)
+                    if directory_batch_can_share(&src_volume, &dst_volume, &dst_path, &prepared) =>
+                {
+                    Some(store.register_segment_batch(&dst_path, prepared_items))
+                }
+                _ => None,
+            };
             let mut pending = FuturesUnordered::new();
             for (item_index, disk, file_info) in prepared {
+                let registration = registrations.as_mut().and_then(Iterator::next);
                 let target = target.clone();
                 let src_volume = Arc::clone(&src_volume);
                 let src_path = Arc::clone(&src_path);
@@ -2316,9 +2360,15 @@ impl NodeService {
                 let dst_path = Arc::clone(&dst_path);
                 pending.push(async move {
                     let result = std::panic::AssertUnwindSafe(async {
-                        let result = target
-                            .rename_local_data(&disk, (&src_volume, &src_path), &file_info, (&dst_volume, &dst_path), None, None)
-                            .await;
+                        let src = (src_volume.as_ref(), src_path.as_ref());
+                        let dst = (dst_volume.as_ref(), dst_path.as_ref());
+                        let result = match (&target, registration) {
+                            (LocalMutationTarget::Ready(store), Some(item)) => match store.confirm_segment(item, dst.1).await {
+                                Some(_permit) => store.rename_local_data(&disk, src, &file_info, dst, None).await,
+                                None => Err(DiskError::other("Directory publication has no live reservation")),
+                            },
+                            _ => target.rename_local_data(&disk, src, &file_info, dst, None, None).await,
+                        };
                         match result.and_then(|value| encode_msgpack_named(&value, "RenameDataResp")) {
                             Ok(payload) => RenameDataBatchResult {
                                 item_index,
@@ -3904,6 +3954,60 @@ mod tests {
                 assert!(error.to_string().contains("decode FileInfo msgpack failed"), "unexpected error: {error}");
             },
         );
+    }
+
+    #[test]
+    fn directory_segment_batch_only_shares_ordinary_multi_disk_staging() {
+        let tmp = super::RUSTFS_META_TMP_BUCKET;
+        let sys = super::RUSTFS_META_BUCKET;
+        let key = "__rustfs_dir_internal__/example";
+        let mut items = vec![
+            (0, "disk0".to_owned(), FileInfo::default()),
+            (3, "disk1".to_owned(), FileInfo::default()),
+        ];
+        assert!(super::directory_batch_can_share(tmp, sys, key, &items));
+        assert!(!super::directory_batch_can_share(tmp, sys, key, &items[..1]));
+        assert!(!super::directory_batch_can_share(tmp, "bucket", key, &items));
+        assert!(!super::directory_batch_can_share(tmp, sys, "s3express/state.json", &items));
+        assert!(!super::directory_batch_can_share("source", sys, key, &items));
+        items[1].2.deleted = true;
+        assert!(!super::directory_batch_can_share(tmp, sys, key, &items));
+        items[1].2.deleted = false;
+        items[0].2.set_healing();
+        assert!(!super::directory_batch_can_share(tmp, sys, key, &items));
+    }
+
+    #[test]
+    fn directory_checkpoint_read_version_reserves_the_inline_shard_without_changing_wire_bytes() {
+        let mut request = ReadVersionRequest {
+            volume: super::RUSTFS_META_BUCKET.into(),
+            path: "s3express/state.json".into(),
+            ..Default::default()
+        };
+        let mut info = FileInfo {
+            size: i64::MAX,
+            ..Default::default()
+        };
+        for len in [0, 2048, 32 * 1024, 128 * 1024] {
+            info.data = (len != 0).then(|| vec![0xfe; len].into());
+            let original = encode_file_info_msgpack(&info).expect("original encoder");
+            let encoded = super::encode_read_version_file_info(&request, &info).expect("checkpoint encoder");
+            assert_eq!(encoded, original);
+            let reserved = super::FILE_INFO_MSGPACK_ENCODE_CAPACITY_HINT + len;
+            assert_eq!(encoded.capacity(), Vec::<u8>::with_capacity(reserved).capacity());
+        }
+        let original = encode_file_info_msgpack(&info).expect("original encoder");
+        for (volume, path) in [
+            ("ordinary-bucket", "s3express/state.json"),
+            (super::RUSTFS_META_BUCKET, "s3express/state.json.old"),
+            (super::RUSTFS_META_BUCKET, "pool.bin"),
+        ] {
+            request.volume = volume.into();
+            request.path = path.into();
+            let encoded = super::encode_read_version_file_info(&request, &info).expect("unchanged response");
+            assert_eq!(encoded, original);
+            assert_eq!(encoded.capacity(), original.capacity());
+        }
     }
 
     #[test]

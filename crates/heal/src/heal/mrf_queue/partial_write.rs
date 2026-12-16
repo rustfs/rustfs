@@ -248,6 +248,7 @@ struct Responsibility {
     // Process-local pacing does not alter the durable proof obligation.
     attempt_in_flight: bool,
     consecutive_unverified_attempts: u32,
+    delete_retry_deferred: bool,
     last_identity_probe_result: Option<&'static str>,
     last_identity_probe_at_ms: Option<u64>,
     first_unresolved_at_ms: Option<u64>,
@@ -283,6 +284,41 @@ impl Responsibility {
         let phase = (seed ^ (seed >> 16)) & u32::from(u16::MAX);
         let ratio = f64::from(phase) / f64::from(u16::MAX);
         self.next_attempt = now + floor + (ceiling - floor).mul_f64(ratio);
+    }
+
+    /// A due retry can race a delete waiting for the same missing member.
+    /// Yield one admission interval per lease. A ready set may wake it sooner.
+    fn defer_delete_retry(
+        &mut self,
+        anchor: &MrfDurableRepairAnchor,
+        now: HealInstant,
+        backoff: Duration,
+        waiting_for_member: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.delete_retry_deferred
+            || self.attempt_in_flight
+            || self.consecutive_unverified_attempts == 0
+            || anchor.kind != MrfKind::PartialWrite
+            || anchor.version_id.is_some()
+            || anchor.scope.is_none()
+            || self.source_bucket_incarnation_id != Some(anchor.bucket_incarnation_id)
+            || self.anchor.as_ref() != Some(anchor)
+            || !waiting_for_member()
+        {
+            return false;
+        }
+        self.delete_retry_deferred = true;
+        self.next_attempt = now + backoff;
+        metrics::counter!("rustfs_heal_mrf_delete_retry_deferred_total").increment(1);
+        tracing::debug!(
+            target: "rustfs::heal::mrf",
+            event = "mrf_delete_retry_deferred",
+            responsibility_id = %self.responsibility_id,
+            scope = ?anchor.scope,
+            reason = "delete_waiting_for_member",
+            "Deferred one partial-write retry while delete recovery waits for a member"
+        );
+        true
     }
 }
 
@@ -532,6 +568,7 @@ impl PartialWrites {
                     },
                 attempt_in_flight: false,
                 consecutive_unverified_attempts: 0,
+                delete_retry_deferred: false,
                 last_identity_probe_result: None,
                 last_identity_probe_at_ms: None,
                 first_unresolved_at_ms: None,
@@ -1059,7 +1096,16 @@ impl PartialWrites {
         recovered_scopes: &HashSet<(u32, u32)>,
         in_flight: Option<&HashSet<MrfDurableRepairAnchor>>,
     ) -> bool {
-        if recovered_scopes.is_empty() {
+        self.wake_ready_scopes(recovered_scopes, !recovered_scopes.is_empty(), in_flight)
+    }
+
+    pub(super) fn wake_ready_scopes(
+        &mut self,
+        recovered_scopes: &HashSet<(u32, u32)>,
+        include_unscoped: bool,
+        in_flight: Option<&HashSet<MrfDurableRepairAnchor>>,
+    ) -> bool {
+        if recovered_scopes.is_empty() && !include_unscoped {
             return false;
         }
         let now = self.runtime.now_instant();
@@ -1068,7 +1114,7 @@ impl PartialWrites {
             let scope_matches = entry
                 .intent
                 .scope
-                .is_none_or(|scope| recovered_scopes.contains(&(scope.pool_index, scope.set_index)));
+                .map_or(include_unscoped, |scope| recovered_scopes.contains(&(scope.pool_index, scope.set_index)));
             if scope_matches && Self::wake_entry(key, entry, now, in_flight, &mut self.retry_index, &mut self.retry_order) {
                 woke = true;
             }
@@ -1388,6 +1434,11 @@ impl PartialWrites {
                     self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
                     entry.retry_queued = false;
                     lifecycle_changed = true;
+                    continue;
+                }
+                if entry.defer_delete_retry(&anchor, self.runtime.now_instant(), config.admission_backoff, || {
+                    manager.mrf_delete_waiting_for_member(&anchor)
+                }) {
                     continue;
                 }
                 entry.anchor = Some(anchor.clone());
@@ -3416,6 +3467,150 @@ mod tests {
             "only the replacement's matched proof releases it"
         );
         assert_eq!(writes.bytes(), 0);
+    }
+
+    #[test]
+    fn mrf_delete_retry_yields_once_per_lease_without_discharge_or_starvation() {
+        let source = Uuid::new_v4();
+        let mut writes = PartialWrites::default();
+        let first = intent("delete-waiting");
+        let other = intent("ordinary-partial");
+        let key = PartialWriteKey::new(&first, Some(source));
+        let other_key = PartialWriteKey::new(&other, Some(source));
+        let anchor = MrfDurableRepairAnchor::from_intent(&first, source).expect("anchor");
+        for item in [first, other] {
+            writes
+                .admit_with_source_incarnation(item, Some(source), 2, 8192)
+                .expect("admit");
+        }
+        writes.mark_persisted();
+        let checkpoint = writes.checkpoint_records(|_| Some([1; 32]));
+        let now = Instant::now();
+        let backoff = Duration::from_secs(5);
+        let entry = writes.entries.get_mut(&key).expect("pending");
+        entry.anchor = Some(anchor.clone());
+        assert!(
+            !entry.defer_delete_retry(&anchor, now, backoff, || true),
+            "first attempt is never delayed"
+        );
+        entry.defer_unverified_attempt(now, backoff);
+        let due = entry.next_attempt;
+        assert!(!entry.defer_delete_retry(&anchor, due, backoff, || false), "no deletion evidence");
+        entry.attempt_in_flight = true;
+        assert!(
+            !entry.defer_delete_retry(&anchor, due, backoff, || true),
+            "scheduler still owns this work"
+        );
+        entry.attempt_in_flight = false;
+        assert!(entry.defer_delete_retry(&anchor, due, backoff, || true));
+        assert_eq!(entry.next_attempt, due + backoff);
+        assert_eq!(writes.ready_keys(due, 8), vec![other_key], "unrelated keys stay eligible");
+        assert!(writes.ready_keys(due + backoff, 8).contains(&key));
+        let entry = writes.entries.get_mut(&key).expect("pending");
+        assert!(
+            !entry.defer_delete_retry(&anchor, due + backoff, backoff, || true),
+            "persistent faults must surface"
+        );
+        assert_eq!(entry.anchor.as_ref(), Some(&anchor));
+        assert_eq!(writes.checkpoint_records(|_| Some([1; 32])), checkpoint);
+
+        let replacement = intent("delete-waiting");
+        let replacement_anchor = MrfDurableRepairAnchor::from_intent(&replacement, source).expect("new lease");
+        writes
+            .admit_with_source_incarnation(replacement, Some(source), 2, 8192)
+            .expect("replace");
+        writes.mark_persisted();
+        let entry = writes.entries.get_mut(&key).expect("replacement");
+        entry.anchor = Some(replacement_anchor.clone());
+        entry.defer_unverified_attempt(now, backoff);
+        assert!(
+            !entry.defer_delete_retry(&anchor, due, backoff, || true),
+            "old lease cannot delay a new write"
+        );
+        assert!(entry.defer_delete_retry(&replacement_anchor, due, backoff, || true));
+        assert!(writes.wake_ready_scopes(&HashSet::from([(0, 0)]), false, None));
+        assert!(writes.ready_keys(Instant::now(), 8).contains(&key), "member recovery expedites the retry");
+    }
+
+    #[test]
+    fn mrf_recovery_wakes_only_ready_sets_and_preserves_normal_retry_deadlines() {
+        use crate::heal::mrf_queue::MrfRecoveryMonitor;
+        use crate::heal::storage::MrfSetReadiness;
+
+        let mut monitor = MrfRecoveryMonitor::default();
+        let mut writes = PartialWrites::default();
+        let incarnation = Uuid::new_v4();
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        let mut add = |object: &str, pool: Option<u32>| {
+            let mut item = intent(object);
+            item.scope = pool.map(|pool_index| MrfScope {
+                pool_index,
+                set_index: 0,
+            });
+            let key = PartialWriteKey::new(&item, Some(incarnation));
+            writes
+                .admit_with_source_incarnation(item, Some(incarnation), 8, 64 * 1024)
+                .expect("admit");
+            let entry = writes.entries.get_mut(&key).expect("admitted");
+            entry.next_attempt = deadline;
+            entry.anchor = MrfDurableRepairAnchor::from_intent(&entry.intent, incarnation);
+            key
+        };
+        let waiting = add("returning-peer", Some(0));
+        let healthy = add("other-pool", Some(1));
+        let unknown = add("unknown-set", Some(2));
+        let unscoped = add("unscoped", None);
+        let parked = add("parked", Some(0));
+        let active = add("in-flight", Some(0));
+        writes.mark_persisted();
+        let parked_anchor = writes.entries[&parked].anchor.clone().expect("parked anchor");
+        assert!(writes.park_delete_legacy_ambiguous(&parked_anchor));
+        let active_anchor = writes.entries[&active].anchor.clone().expect("active anchor");
+        writes.entries.get_mut(&active).expect("active").attempt_in_flight = true;
+        let in_flight = || Some(HashSet::from([active_anchor.clone()]));
+
+        let snapshot = |count| MrfSetReadiness::from_counts([((0, 0), 9), ((1, 0), 4)], vec![((0, 0), count), ((1, 0), 4)]);
+        assert!(!monitor.observe(snapshot(6), true, &mut writes, in_flight));
+        assert_eq!(writes.ready_keys(Instant::now(), 8), vec![healthy]);
+        assert!(!monitor.observe(snapshot(7), false, &mut writes, in_flight));
+        assert_eq!(writes.entries[&waiting].next_attempt, deadline);
+        assert_eq!(writes.entries[&unscoped].next_attempt, deadline);
+        assert!(
+            writes.ready_keys(deadline, 8).contains(&waiting),
+            "due work remains eligible on a degraded set"
+        );
+
+        assert!(monitor.observe(snapshot(9), false, &mut writes, in_flight));
+        assert!(writes.entries[&waiting].next_attempt < deadline);
+        assert!(writes.entries[&unscoped].next_attempt < deadline);
+        assert_eq!(writes.entries[&unknown].next_attempt, deadline);
+        assert!(writes.entries[&active].attempt_in_flight);
+        assert!(writes.entries[&parked].is_parked());
+        writes.entries.get_mut(&waiting).expect("returning peer").next_attempt = deadline;
+        assert!(!monitor.observe(snapshot(9), false, &mut writes, in_flight));
+        assert_eq!(writes.entries[&waiting].next_attempt, deadline, "steady state must preserve backoff");
+        assert!(monitor.observe(snapshot(9), true, &mut writes, in_flight));
+        assert!(writes.entries[&waiting].next_attempt < deadline);
+    }
+
+    #[test]
+    fn mrf_recovery_rejects_empty_duplicate_unknown_and_incomplete_topology() {
+        use crate::heal::storage::MrfSetReadiness;
+
+        let configured = [((0, 0), 9), ((1, 0), 4)];
+        for snapshot in [
+            MrfSetReadiness::from_counts([], vec![]),
+            MrfSetReadiness::from_counts(configured, vec![]),
+            MrfSetReadiness::from_counts(configured, vec![((0, 0), 9), ((0, 0), 9)]),
+            MrfSetReadiness::from_counts(configured, vec![((2, 0), 9)]),
+            MrfSetReadiness::from_counts([((0, 0), 0)], vec![((0, 0), 0)]),
+        ] {
+            assert!(snapshot.ready.is_empty());
+            assert!(!snapshot.all_ready);
+        }
+        let partial = MrfSetReadiness::from_counts(configured, vec![((0, 0), 9)]);
+        assert_eq!(partial.ready, HashSet::from([(0, 0)]));
+        assert!(!partial.all_ready);
     }
 
     #[test]

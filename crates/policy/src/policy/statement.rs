@@ -14,9 +14,9 @@
 
 use super::{
     ActionSet, Args, BucketPolicyArgs, Effect, Error as IamError, Functions, ID, Principal, ResourceSet, Validator,
-    action::{Action, KmsAction, S3Action, S3VectorsAction},
+    action::{Action, KmsAction, S3Action, S3ExpressAction, S3VectorsAction},
     function::key_name::{AwsKeyName, KeyName, S3KeyName, S3VectorsKeyName},
-    resource::{Resource, s3vectors_request_resource},
+    resource::{Resource, s3express_request_resource, s3vectors_request_resource},
     variables::{PolicyVariableResolver, VariableContext, VariableResolver},
 };
 use crate::error::{Error, Result};
@@ -92,6 +92,7 @@ fn build_resource(action: &Action, bucket: &str, object: &str, bucket_resource_o
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ActionFamily {
     S3,
+    S3Express,
     S3Vectors,
     Admin,
     Sts,
@@ -229,6 +230,65 @@ fn validate_vector_statement(
     Ok(())
 }
 
+// Keep the reviewed expression stable for the source-based mutation check.
+#[rustfmt::skip]
+async fn express_scope_matches(
+    resources: &ResourceSet,
+    not_resources: &ResourceSet,
+    requested: &str,
+    conditions: &HashMap<String, Vec<String>>,
+    resolver: Option<&dyn PolicyVariableResolver>,
+    deny: bool,
+) -> bool {
+    if resources.is_empty() && not_resources.is_empty() {
+        return false;
+    }
+    if !resources.is_empty() {
+        let mut matched = false;
+        for resource in resources.iter() {
+            if matches!(resource, Resource::S3Express(_) | Resource::All)
+                && resource
+                    .is_match_with_unresolved(requested, conditions, resolver, deny)
+                    .await
+            {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    for resource in not_resources.iter() {
+        if matches!(resource, Resource::S3Express(_) | Resource::All)
+            && resource
+                .is_match_with_unresolved(requested, conditions, resolver, !deny)
+                .await
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn requested_express_resource(
+    action: S3ExpressAction,
+    bucket: &str,
+    conditions: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    if matches!(
+        action,
+        S3ExpressAction::ListAllMyDirectoryBucketsAction | S3ExpressAction::ListAccessPointsForDirectoryBucketsAction
+    ) && (bucket.is_empty() || bucket == "*")
+    {
+        return Some("*".to_owned());
+    }
+    if bucket.is_empty() {
+        return None;
+    }
+    s3express_request_resource(bucket, conditions)
+}
+
 async fn vector_scope_matches(
     resources: &ResourceSet,
     not_resources: &ResourceSet,
@@ -357,6 +417,7 @@ impl Statement {
         }
 
         let mut saw_s3 = false;
+        let mut saw_express = false;
         let mut saw_vectors = false;
         let mut saw_admin = false;
         let mut saw_sts = false;
@@ -365,6 +426,7 @@ impl Statement {
         for action in self.actions.iter() {
             match action {
                 Action::All | Action::S3Action(_) => saw_s3 = true,
+                Action::S3ExpressAction(_) => saw_express = true,
                 Action::S3VectorsAction(_) => saw_vectors = true,
                 Action::AdminAction(_) => saw_admin = true,
                 Action::StsAction(_) => saw_sts = true,
@@ -373,7 +435,12 @@ impl Statement {
             }
         }
 
-        let family_count = u8::from(saw_s3) + u8::from(saw_vectors) + u8::from(saw_admin) + u8::from(saw_sts) + u8::from(saw_kms);
+        let family_count = u8::from(saw_s3)
+            + u8::from(saw_express)
+            + u8::from(saw_vectors)
+            + u8::from(saw_admin)
+            + u8::from(saw_sts)
+            + u8::from(saw_kms);
 
         if family_count != 1 {
             return Some(ActionFamily::Mixed);
@@ -381,6 +448,9 @@ impl Statement {
 
         if saw_s3 {
             return Some(ActionFamily::S3);
+        }
+        if saw_express {
+            return Some(ActionFamily::S3Express);
         }
         if saw_vectors {
             return Some(ActionFamily::S3Vectors);
@@ -477,7 +547,7 @@ impl Statement {
                             && kms_resources.iter().any(|resource| match resource {
                                 Resource::All => true,
                                 Resource::Kms(pattern) => pattern == "*",
-                                Resource::S3(_) | Resource::S3Vectors(_) => false,
+                                Resource::S3(_) | Resource::S3Vectors(_) | Resource::S3Express(_) => false,
                             })
                     }
                 };
@@ -544,6 +614,15 @@ impl Statement {
             }
             let dyn_resolver = resolver.map(|r| r as &dyn super::variables::PolicyVariableResolver);
             return vector_scope_matches(&self.resources, &self.not_resources, &resource, args.conditions, dyn_resolver).await;
+        }
+
+        if let Action::S3ExpressAction(action) = args.action {
+            let Some(resource) = requested_express_resource(action, args.bucket, args.conditions) else {
+                return false;
+            };
+            let dyn_resolver = resolver.map(|r| r as &dyn super::variables::PolicyVariableResolver);
+            return express_scope_matches(&self.resources, &self.not_resources, &resource, args.conditions, dyn_resolver, deny)
+                .await;
         }
 
         if self.is_kms() {
@@ -782,6 +861,13 @@ impl BPStatement {
                 return false;
             }
             return vector_scope_matches(&self.resources, &self.not_resources, &resource, args.conditions, None).await;
+        }
+
+        if let Action::S3ExpressAction(action) = args.action {
+            let Some(resource) = requested_express_resource(action, args.bucket, args.conditions) else {
+                return false;
+            };
+            return express_scope_matches(&self.resources, &self.not_resources, &resource, args.conditions, None, deny).await;
         }
 
         let resource = build_resource(
@@ -1422,5 +1508,32 @@ mod s3vectors_tests {
         }))
         .expect("valid NotAction policy must parse");
         valid.is_valid().expect("valid NotAction policy must validate");
+    }
+
+    #[tokio::test]
+    async fn s3express_action_rejects_s3_wildcard_resource_escape() {
+        let s3_only_policy = policy(json!([{
+            "Effect": "Allow",
+            "Action": ["s3express:*"],
+            "Resource": ["arn:aws:s3:::*"]
+        }]));
+        let mut cond = HashMap::new();
+        cond.insert("aws:RequestedRegion".to_owned(), vec!["us-east-1".to_owned()]);
+        cond.insert("aws:PrincipalAccount".to_owned(), vec!["123456789012".to_owned()]);
+        let args = Args {
+            account: "alice",
+            groups: &None,
+            action: Action::S3ExpressAction(crate::policy::action::S3ExpressAction::CreateSessionAction),
+            bucket: "app--use1-az4--x-s3",
+            conditions: &cond,
+            is_owner: false,
+            object: "",
+            claims: &HashMap::new(),
+            deny_only: false,
+        };
+        assert!(
+            !s3_only_policy.is_allowed(&args).await,
+            "Resource::S3(\"*\") must never satisfy an s3express:* action"
+        );
     }
 }

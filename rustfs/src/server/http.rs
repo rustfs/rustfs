@@ -1859,8 +1859,11 @@ type S3Gateway = GatewayEdgeService;
 /// The S3 service mounted under the middleware: the gateway stack with its claimed-route hosts
 /// (`server/stack.rs`).
 type GatewayS3Service = S3StackService<S3Gateway, NativeConsoleEdgeService, NativeWebsiteEdgeService>;
-type S3EdgeService =
-    TopologyCutoverWriteFenceService<super::s3tables::TablesDispatch<super::vector::VectorDispatch<GatewayS3Service>>>;
+type S3EdgeService = TopologyCutoverWriteFenceService<
+    super::s3express_control::ExpressControlDispatch<
+        super::s3tables::TablesDispatch<super::vector::VectorDispatch<GatewayS3Service>>,
+    >,
+>;
 
 /// The gateway stack under the middleware, answering in the middleware's body and error types.
 #[derive(Clone)]
@@ -2718,6 +2721,7 @@ async fn start_http_server_inner(
         body_read_timeout: http_request_body_read_timeout,
     });
     let s3_service = super::s3tables::TablesDispatch::new(s3_service, tables_service);
+    let s3_service = super::s3express_control::ExpressControlDispatch::new(s3_service, Arc::clone(&server_ctx));
     let s3_service = TopologyCutoverWriteFenceService::new(s3_service, Arc::clone(&server_ctx));
     #[cfg(feature = "http3")]
     let http3_server = if let Some(server_config) = http3_server_config {

@@ -62,6 +62,9 @@ impl Served for dto::DeleteObject {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+                return super::s3_express::execute_delete_object(context.as_deref(), &target, request.into_input()).await;
+            }
             if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
                 return bucket_engine::delete_object(&bound, request.into_input()).await;
             }
@@ -188,6 +191,9 @@ impl Served for dto::DeleteObjects {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+                return super::s3_express::execute_delete_objects(context.as_deref(), &target, request).await;
+            }
             let input = delete_batch_input(&request)?;
             let output = DefaultObjectUsecase::with_context(context)
                 .execute_delete_objects(envelope, input)
@@ -289,10 +295,16 @@ mod tests {
         Credentials, Handler, HandlerResult, RegionSet, ServiceBuilder, SigV4Authenticator, StaticCredentials, allow_when,
     };
 
-    struct BatchProbe;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BatchProbe {
+        calls: AtomicUsize,
+        expected_size: i64,
+    }
 
     impl Handler<dto::DeleteObjects> for BatchProbe {
         async fn call(&self, request: Req<dto::DeleteObjects>) -> HandlerResult<dto::DeleteObjects> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             let mut envelope = RequestEnvelope::from_parts(
                 RequestHead {
                     method: Method::POST,
@@ -330,7 +342,7 @@ mod tests {
                     weak: true,
                 }),
                 _last_modified_time: Some((946_684_800, 0)),
-                _size: Some(-19),
+                _size: Some(self.expected_size),
             };
             let second = DeleteBatchEntry {
                 key: "second".to_owned(),
@@ -341,13 +353,49 @@ mod tests {
                 _size: Some(0),
                 ..Default::default()
             };
-            assert_eq!(input.objects, [first.clone(), second, first]);
+            assert_eq!(input.objects, [first.clone(), second, first.clone()]);
+
+            // A typed entry is copied exactly even for a synthetic signed value
+            // that cannot pass the Gateway's non-negative wire constraint.
+            let mut typed = request
+                .resources()
+                .resolve_objects(request.read_proof())
+                .unwrap()
+                .next()
+                .unwrap()
+                .clone();
+            typed.size = Some(-19);
+            assert_eq!(
+                DeleteBatchEntry::from(&typed),
+                DeleteBatchEntry {
+                    _size: Some(-19),
+                    ..first
+                }
+            );
             Ok(Resp::new(dto::DeleteObjectsOutput::default()))
         }
     }
 
     #[tokio::test]
     async fn delete_objects_sets_the_batch_target_and_carries_frozen_entries() {
+        for size in [19, i64::MAX] {
+            check_batch_size(&size.to_string(), Ok(size)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_objects_rejects_invalid_size_before_dispatching_any_entry() {
+        // A signed long is read before the non-negative Size bound is
+        // checked. Overflow fails the XML scalar decode itself.
+        check_batch_size("-19", Err("InvalidArgument")).await;
+        check_batch_size("9223372036854775808", Err("MalformedXML")).await;
+    }
+
+    async fn check_batch_size(size: &str, expected: Result<i64, &str>) {
+        let probe = Arc::new(BatchProbe {
+            calls: AtomicUsize::new(0),
+            expected_size: expected.unwrap_or_default(),
+        });
         let access = "batch-fixture";
         let secret = "fixture-delete-batch-secret";
         let credentials = StaticCredentials::new().with(Credentials::new(access, secret.as_bytes()).unwrap());
@@ -356,13 +404,16 @@ mod tests {
             .rustfs_profile()
             .authenticator(SigV4Authenticator::new(Arc::new(credentials), regions).rustfs_profile())
             .authorizer(allow_when(|_| true))
-            .register::<dto::DeleteObjects, _>(Arc::new(BatchProbe))
+            .register::<dto::DeleteObjects, _>(probe.clone())
             .build()
             .unwrap();
 
-        let first = concat!(
-            "<Object><Key>first</Key><VersionId>null</VersionId><ETag>W/&quot;weak-tag&quot;</ETag>",
-            "<LastModifiedTime>Sat, 01 Jan 2000 00:00:00 GMT</LastModifiedTime><Size>-19</Size></Object>"
+        let first = format!(
+            concat!(
+                "<Object><Key>first</Key><VersionId>null</VersionId><ETag>W/&quot;weak-tag&quot;</ETag>",
+                "<LastModifiedTime>Sat, 01 Jan 2000 00:00:00 GMT</LastModifiedTime><Size>{}</Size></Object>"
+            ),
+            size
         );
         let second = "<Object><Key>second</Key><ETag>*</ETag><Size>0</Size></Object>";
         let body = format!("<Delete>{first}{second}{first}<Quiet>true</Quiet></Delete>");
@@ -371,6 +422,20 @@ mod tests {
         let response = service.call(request).await;
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let body = String::from_utf8_lossy(&body);
+        match expected {
+            Ok(_) => {
+                assert_eq!(status, StatusCode::OK, "size={size}: {body}");
+                assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+            }
+            Err(code) => {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "size={size}: {body}");
+                assert!(body.contains(&format!("<Code>{code}</Code>")), "size={size}: {body}");
+                if code == "InvalidArgument" {
+                    assert!(body.contains("<Resource>Size</Resource>"), "{body}");
+                }
+                assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+            }
+        }
     }
 }

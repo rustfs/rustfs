@@ -3584,6 +3584,28 @@ impl NamespaceMutationLockHandle {
     }
 }
 
+/// Advisory only. A prepared local delete can retain the metadata gate through
+/// its staged receipt. Never create a gate, wait on it or infer absence here.
+pub(crate) fn metadata_mutation_retained(object: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let key = canonical_unix_path_key(object);
+        let hash = xxhash_rust::xxh3::xxh3_64(key.as_ref());
+        let index = ((hash >> 32) as usize) & (PATH_LOCK_SHARDS - 1);
+        let shard = DISK_METADATA_MUTATION_LOCKS.shards[index].lock();
+        shard.entries.get(key.as_ref()).is_some_and(|entry| entry.strong_count() > 0)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        object.hash(&mut hasher);
+        let index = ((hasher.finish() >> 32) as usize) & (PATH_LOCK_SHARDS - 1);
+        let shard = DISK_METADATA_MUTATION_LOCKS.shards[index].lock();
+        shard.entries.get(object).is_some_and(|entry| entry.strong_count() > 0)
+    }
+}
+
 pub(crate) fn lookup_metadata_mutation_lock(object: &Path) -> MetadataMutationLockHandle {
     MetadataMutationLockHandle(DISK_METADATA_MUTATION_LOCKS.get_or_create(object, || MetadataMutationLock {
         gate: Arc::new(AsyncMutex::new(())),
@@ -5496,6 +5518,24 @@ pub(crate) fn create_prepared_rename_source_with_commit_guard(
 pub(crate) struct ReadDestinationFile {
     pub(crate) bytes: bytes::Bytes,
     pub(crate) file: std::fs::File,
+}
+
+// A conditional directory checkpoint must bound the read *before*
+// allocation and keep this exact descriptor for rollback hard links.
+#[cfg(target_os = "linux")]
+pub(in crate::disk) fn open_checkpoint_destination(
+    file_path: &Path,
+    commit_guard: &RenameCommitGuard,
+) -> io::Result<Option<std::fs::File>> {
+    use rustix::fs::{Mode, OFlags};
+    let directories = &commit_guard.directories;
+    let name = directories.file_name(file_path, false)?;
+    let Some(parent) = directories.destination.get() else { return Ok(None) };
+    match open_linux_relative(&parent.file, Path::new(name), OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(target_os = "linux")]

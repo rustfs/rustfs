@@ -468,6 +468,7 @@ fn prepare_rename_commit_and_destination_metadata_std(
 enum FusedCommitAttempt {
     Committed(Box<RenameDataResp>),
     PreflightAccessErr(std::io::Error),
+    CheckpointRejected(DiskError),
     CommitErr(DiskError),
     RestoreDataSource(os::RenameCommitGuard, DiskError),
     Fallback(os::RenameCommitGuard, Option<Bytes>, Box<FileInfo>),
@@ -723,6 +724,19 @@ impl LocalDisk {
         };
         let metadata_lease = os::acquire_metadata_mutation_lease(&root_destination_object_path, metadata_owner).await?;
         drop(metadata_wait);
+        if dst_volume == super::RUSTFS_META_BUCKET && dst_path.starts_with("__rustfs_dir_internal__/") {
+            // Removal revokes outstanding registrations under this same lease.
+            if !fi_healing || super::express::valid_key(dst_path) {
+                let ep = self.current_endpoint();
+                let pool = usize::try_from(ep.pool_idx).map_err(|_| DiskError::InconsistentDisk)?;
+                let set = usize::try_from(ep.set_idx).map_err(|_| DiskError::InconsistentDisk)?;
+                if fi_healing {
+                    super::express::permit::require_repair(dst_path, (pool, set))?;
+                } else {
+                    super::express::permit::require(dst_path, (pool, set))?;
+                }
+            }
+        }
         #[cfg(unix)]
         let parent_receipt = if native_timing {
             self.pool_meta_durable_head.lock().take().filter(|receipt| {
@@ -756,7 +770,28 @@ impl LocalDisk {
                 return Err(err);
             }
         }
-        if dst_volume == crate::disk::RUSTFS_META_BUCKET {
+        let checkpoint = super::express_checkpoint::is_checkpoint(dst_volume, dst_path);
+        #[cfg(target_os = "linux")]
+        let inline_parent =
+            if checkpoint && flat_inline_tmp && !defer_dst_preflight && fi.data.is_some() && fi.size > 0 && !fi.deleted {
+                super::express_checkpoint::InlineParent::take(&mut fi).inspect_err(|_| {
+                    state.preflight_rejection = Some(LocalRenamePreflightRejection(()));
+                })?
+            } else {
+                None
+            };
+        #[cfg(target_os = "linux")]
+        let deferred_checkpoint = inline_parent.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let deferred_checkpoint = false;
+        if checkpoint
+            && !deferred_checkpoint
+            && let Err(err) = self.check_directory_checkpoint(&destination_object_path, &mut fi, None).await
+        {
+            state.preflight_rejection = Some(LocalRenamePreflightRejection(()));
+            return Err(err);
+        }
+        if dst_volume == crate::disk::RUSTFS_META_BUCKET && !deferred_checkpoint {
             crate::bucket::metadata_sys::maybe_bump_local_meta_mutation_gen_for_path(dst_volume, dst_path);
         }
         if fi.is_legacy_indexed_delete_marker() {
@@ -905,6 +940,13 @@ impl LocalDisk {
         #[cfg(not(target_os = "linux"))]
         let can_fuse_commit = false;
 
+        // A deferred condition may never reach an unchecked fallback,
+        // even if future commit routing changes the flat-inline predicate.
+        if deferred_checkpoint && !can_fuse_commit {
+            state.preflight_rejection = Some(LocalRenamePreflightRejection(()));
+            return Err(DiskError::ConditionalDeleteConflict);
+        }
+
         if multipart_publication.is_none()
             && !can_fuse_commit
             && let Some((source_directory, target_directory)) = has_data_dir_path.as_ref()
@@ -979,19 +1021,36 @@ impl LocalDisk {
                 } else {
                     SourcePreparationMode::ExistingParent { defer_dst_preflight }
                 };
-                let (guard, old_destination_file) = match prepare_rename_commit_and_destination_metadata_std(
-                    source_mode,
-                    &src_parent_owned,
-                    &dst_parent_owned,
-                    &dst_file_path_owned,
-                    &dst_volume_dir_owned,
-                    &publication_root_owned,
-                ) {
-                    Ok(res) => res,
-                    Err(PrepareCommitAndDestinationError::PreflightAccess(err)) => {
-                        return Ok(FusedCommitAttempt::PreflightAccessErr(err));
+                // Validate the CAS before any write, including cancellation
+                // fallback. The rollback path receives exactly the checked FD.
+                let (guard, old_destination_file) = if let Some(parent) = inline_parent {
+                    let checked = match parent.prepare(
+                        &src_parent_owned,
+                        &dst_parent_owned,
+                        &dst_file_path_owned,
+                        &dst_volume_dir_owned,
+                        &publication_root_owned,
+                    ) {
+                        Ok(value) => value,
+                        Err(err) => return Ok(FusedCommitAttempt::CheckpointRejected(err)),
+                    };
+                    crate::bucket::metadata_sys::maybe_bump_local_meta_mutation_gen_for_path(&dst_volume_str, &dst_path_str);
+                    checked
+                } else {
+                    match prepare_rename_commit_and_destination_metadata_std(
+                        source_mode,
+                        &src_parent_owned,
+                        &dst_parent_owned,
+                        &dst_file_path_owned,
+                        &dst_volume_dir_owned,
+                        &publication_root_owned,
+                    ) {
+                        Ok(res) => res,
+                        Err(PrepareCommitAndDestinationError::PreflightAccess(err)) => {
+                            return Ok(FusedCommitAttempt::PreflightAccessErr(err));
+                        }
+                        Err(PrepareCommitAndDestinationError::Io(err)) => return Err(err),
                     }
-                    Err(PrepareCommitAndDestinationError::Io(err)) => return Err(err),
                 };
                 // An existing xl.meta that replaces an existing version slot
                 // requires a rollback directory; appending a new version keeps
@@ -1417,6 +1476,10 @@ impl LocalDisk {
                         receipt_mutation.complete();
                     }
                     return Ok(*resp);
+                }
+                Ok(FusedCommitAttempt::CheckpointRejected(err)) => {
+                    state.preflight_rejection = Some(LocalRenamePreflightRejection(()));
+                    return Err(err);
                 }
                 Ok(FusedCommitAttempt::PreflightAccessErr(e)) => {
                     info!(

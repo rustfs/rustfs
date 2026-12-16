@@ -26942,3 +26942,136 @@ async fn std_backend_mount_lease_and_deferred_delete_path_validation_reject_syml
         .expect("read v2");
     assert_eq!(read_v2.data.as_deref(), Some(v2_payload.as_ref()));
 }
+
+#[tokio::test]
+async fn fresh_null_undo_is_bound_to_the_published_generation() {
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let bucket = "fresh-undo";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+
+    for case in [
+        "original",
+        "newer",
+        "metadata",
+        "parts",
+        "payload",
+        "history",
+        "guard",
+        "guard-newer",
+        "legacy",
+        "metadata-hint",
+        "standard",
+    ] {
+        let mut original = test_file_info(case, Uuid::nil(), None, Some(Bytes::from_static(b"same payload")));
+        original.set_inline_data();
+        if case == "parts" {
+            original = test_file_info(case, Uuid::nil(), Some(Uuid::new_v4()), None);
+        }
+        if case == "standard" {
+            original.metadata.insert("x-amz-storage-class".into(), "STANDARD".into());
+        }
+        let mut newer = original.clone();
+        if case == "metadata-hint" {
+            newer.metadata.insert("x-amz-storage-class".into(), "STANDARD".into());
+        } else if case == "history" {
+            // A suspended bucket can contain a newer explicit version when
+            // rolling back a write to the null slot for the first time.
+            newer.version_id = Some(Uuid::new_v4());
+            newer.mod_time = Some(original.mod_time.expect("mtime") + time::Duration::seconds(1));
+        } else if case == "payload" {
+            newer.data = Some(Bytes::from_static(b"diff payload"));
+        } else if case == "metadata" {
+            newer.metadata.insert("x-amz-meta-generation".into(), "next".into());
+        } else if case == "parts" {
+            newer.data_dir = Some(Uuid::new_v4());
+        } else {
+            newer.mod_time = Some(original.mod_time.expect("mtime") + time::Duration::seconds(1));
+        }
+        let target = dir.path().join(bucket).join(case);
+        let live = target.join(STORAGE_FORMAT_FILE);
+        for (index, fi) in [&original, &newer].into_iter().enumerate() {
+            if index == 1 && matches!(case, "original" | "guard" | "legacy" | "standard") {
+                break;
+            }
+            let tmp = format!("stage-{case}-{index}");
+            let staging = dir.path().join(RUSTFS_META_TMP_BUCKET).join(&tmp);
+            fs::create_dir_all(&staging).await.expect("staging");
+            if let Some(data_dir) = fi.data_dir {
+                let parts = staging.join(data_dir.to_string());
+                fs::create_dir_all(&parts).await.expect("parts");
+                fs::write(parts.join("part.1"), b"x").await.expect("part");
+            }
+            let published = disk
+                .rename_data(RUSTFS_META_TMP_BUCKET, &tmp, fi.clone(), bucket, case)
+                .await
+                .expect("publish");
+            if index == 0 {
+                assert!(published.rollback_data_dir.is_none());
+            }
+        }
+
+        if case == "legacy" {
+            let mut meta = FileMeta::load(&fs::read(&live).await.expect("metadata")).expect("decode");
+            let payload = meta.data.find("null").expect("lookup").expect("payload");
+            assert!(meta.data.remove_key("null").expect("remove"));
+            meta.data.replace(&Uuid::nil().to_string(), payload).expect("legacy key");
+            fs::write(&live, meta.marshal_msg().expect("encode"))
+                .await
+                .expect("legacy metadata");
+        }
+        if case == "guard" {
+            let wrong_mode = DeleteOptions {
+                undo_write: true,
+                original_overwrite: Some(crate::disk::OriginalOverwriteUndo::RecordAbort),
+                ..Default::default()
+            };
+            assert_eq!(
+                disk.undo_write_with_namespace_owner(bucket, case, original.clone(), wrong_mode, None)
+                    .await,
+                Err(DiskError::FileCorrupt)
+            );
+        }
+
+        // Release the first publish's undo only after the second publish.
+        let before = fs::read(&live).await.expect("live metadata");
+        let result = disk
+            .undo_write_with_namespace_owner(
+                bucket,
+                case,
+                original,
+                DeleteOptions {
+                    undo_write: true,
+                    original_overwrite: case
+                        .starts_with("guard")
+                        .then_some(crate::disk::OriginalOverwriteUndo::CheckGeneration),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        if matches!(case, "original" | "guard" | "legacy" | "standard") {
+            assert_eq!(result, Ok(()));
+            assert!(!live.exists());
+        } else if case == "history" {
+            assert_eq!(result, Ok(()));
+            let remaining = fs::read(&live).await.expect("explicit version");
+            let meta = FileMeta::load(&remaining).expect("remaining history");
+            assert_eq!(meta.versions.len(), 1);
+            assert_eq!(meta.versions[0].header.version_id, newer.version_id);
+        } else {
+            assert_eq!(result, Err(DiskError::DiskOngoingReq), "{case}, live={}", live.exists());
+            assert_eq!(fs::read(&live).await.expect("retained metadata"), before);
+            if let Some(data_dir) = newer.data_dir {
+                assert_eq!(
+                    fs::read(target.join(data_dir.to_string()).join("part.1"))
+                        .await
+                        .expect("part"),
+                    b"x"
+                );
+            }
+        }
+    }
+}

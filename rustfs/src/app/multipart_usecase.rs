@@ -269,6 +269,12 @@ fn multipart_etag_algorithm(metadata: &HashMap<String, String>) -> EtagAlgorithm
     }
 }
 
+/// Directory buckets share the S3 page limit. Their opaque markers are
+/// validated independently and cannot be compared to the prefix here.
+pub(crate) fn directory_upload_page_size(max_uploads: Option<i32>) -> S3Result<usize> {
+    parse_list_multipart_uploads_params(None, None, max_uploads).map(|params| params.max_uploads)
+}
+
 fn multipart_max_total_object_size(metadata: &HashMap<String, String>) -> S3Result<Option<u64>> {
     if !contains_key_str(metadata, SUFFIX_MAX_TOTAL_OBJECT_SIZE) {
         return Ok(None);

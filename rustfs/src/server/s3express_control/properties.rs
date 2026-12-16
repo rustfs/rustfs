@@ -1,0 +1,119 @@
+// Copyright 2026 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::{
+    S3ControlRoute, collapse_header_whitespace, parse_access_point_policy_xml, parse_access_point_scope_xml,
+    parse_create_access_point_xml, parse_s3_control_route, parse_sigv4_header, parse_tag_resource_xml,
+    render_get_access_point_scope_xml, render_list_tags_xml, rfc3986_encode,
+};
+use http::Method;
+use proptest::prelude::*;
+use rustfs_s3express::state::AccessPointScope;
+use std::collections::BTreeMap;
+
+proptest! {
+    #[test]
+    fn list_routes_preserve_directory_parameters(
+        stem in "[a-z][a-z0-9]{2,18}",
+        cursor in "[a-zA-Z0-9_-]{1,32}",
+        limit in 1usize..=1000,
+    ) {
+        let name = format!("{stem}--use1-az1--x-s3");
+        let query = format!("nextToken={cursor}&maxResults={limit}&directoryBucket={name}");
+        let route = parse_s3_control_route(&Method::GET, "/v20180820/accesspointfordirectory", Some(&query)).expect("list route");
+        let S3ControlRoute::ListAccessPointsForDirectoryBuckets { directory_bucket, next_token, max_results } = route else {
+            return Err(TestCaseError::fail("unexpected control route"));
+        };
+        prop_assert_eq!(directory_bucket.as_deref(), Some(name.as_str()));
+        prop_assert_eq!(next_token.as_deref(), Some(cursor.as_str()));
+        prop_assert_eq!(max_results, limit);
+    }
+
+    #[test]
+    fn create_and_scope_agree_on_permissions_and_prefixes(
+        stem in "[a-z][a-z0-9]{2,18}",
+        dir in "[a-z0-9]{1,22}",
+        write in any::<bool>(),
+    ) {
+        let name = format!("{stem}--use1-az1--x-s3");
+        let action = if write { "PutObject" } else { "GetObject" };
+        let prefix = format!("daily/{dir}/");
+        let scope = AccessPointScope {
+            permissions: vec![action.to_owned()],
+            prefixes: vec![prefix.clone()],
+        };
+        let rendered = render_get_access_point_scope_xml(&scope);
+        let decoded = parse_access_point_scope_xml(rendered.as_bytes()).expect("scope");
+        let xml = format!(
+            "<CreateAccessPointRequest xmlns=\"http://awss3control.amazonaws.com/doc/2018-08-20/\"><Bucket>{name}</Bucket>\
+             <Scope><Permissions><Permission>{action}</Permission></Permissions><Prefixes><Prefix>{prefix}</Prefix></Prefixes></Scope>\
+             </CreateAccessPointRequest>"
+        );
+        let create = parse_create_access_point_xml(xml.as_bytes()).expect("create access point");
+        prop_assert_eq!(create.bucket, name);
+        let nested = create.scope.expect("requested scope");
+        prop_assert_eq!(&decoded.permissions, &scope.permissions);
+        prop_assert_eq!(&decoded.prefixes, &scope.prefixes);
+        prop_assert_eq!(nested.permissions, scope.permissions);
+        prop_assert_eq!(nested.prefixes, scope.prefixes);
+    }
+
+    #[test]
+    fn resource_tags_preserve_distinct_pairs(
+        tags in prop::collection::btree_map("[a-z]{1,8}", "[a-zA-Z0-9./-]{1,16}", 1..8),
+    ) {
+        let xml = render_list_tags_xml(&tags);
+        let restored: BTreeMap<_, _> = parse_tag_resource_xml(xml.as_bytes()).expect("tags");
+        prop_assert_eq!(restored, tags);
+    }
+
+    #[test]
+    fn policy_xml_preserves_json_document(id in "[a-zA-Z0-9]{1,16}") {
+        let policy = serde_json::json!({"Version":"2012-10-17", "Id":id, "Statement":[]}).to_string();
+        let xml = format!("<PutAccessPointPolicyRequest><Policy>{policy}</Policy></PutAccessPointPolicyRequest>");
+        prop_assert_eq!(parse_access_point_policy_xml(xml.as_bytes()).expect("policy"), policy);
+    }
+
+    #[test]
+    fn canonical_fields_preserve_their_semantics(
+        words in prop::collection::vec("[a-zA-Z0-9._~-]{1,14}", 1..8),
+        whitespace in "[ \\t]{1,6}",
+    ) {
+        let field = format!(" {0}\t", words.join(&whitespace));
+        let normalized = collapse_header_whitespace(&field);
+        prop_assert_eq!(&normalized, &words.join(" "));
+        prop_assert_eq!(collapse_header_whitespace(&normalized), normalized);
+        let encoded = rfc3986_encode(&words.join("/"));
+        prop_assert_eq!(&encoded, &words.join("%2F"));
+        prop_assert_eq!(rfc3986_encode(&encoded), encoded);
+    }
+
+    #[test]
+    fn sigv4_parses_the_declared_scope_and_header_order(
+        region in prop::sample::select(vec!["us-east-1", "eu-west-1", "ap-southeast-2"]),
+        day in 1u32..=28,
+    ) {
+        // Synthetic grammar fixture only. No key lookup, signing or network I/O.
+        let date = format!("202612{day:02}");
+        let text = format!(
+            "AWS4-HMAC-SHA256 Credential=EXAMPLE/{date}/{region}/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature={}",
+            "0".repeat(64)
+        );
+        let fields = parse_sigv4_header(&text).expect("scope");
+        prop_assert_eq!(fields.date_stamp, date);
+        prop_assert_eq!(fields.region, region);
+        prop_assert_eq!(fields.service, "s3");
+        prop_assert_eq!(fields.signed_headers, vec!["host", "x-amz-date"]);
+    }
+}

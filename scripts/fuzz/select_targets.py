@@ -46,6 +46,11 @@ ALL_TARGETS = (
     "archive_extract",
     "bucket_resync_status",
     "bucket_validation",
+    "express_append_meta",
+    "express_binding",
+    "express_listing",
+    "express_rename_journal",
+    "express_session",
     "fuzz_bitrot_framing",
     "fuzz_compression_stream",
     "fuzz_delete_legacy_ambiguous",
@@ -93,6 +98,11 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "archive_extract": ("crates/utils/**",),
     "bucket_resync_status": ("crates/replication/src/resync.rs", "crates/ecstore/src/bucket/replication/**"),
     "bucket_validation": ("crates/ecstore/**", "crates/utils/**", "rustfs/src/vector/**"),
+    "express_append_meta": ("crates/s3express/**", "rustfs/src/app/express_usecase.rs", "rustfs/src/server/gateway_handlers/s3_express.rs"),
+    "express_binding": ("crates/s3express/**", "rustfs/src/app/express_usecase.rs", "rustfs/src/server/s3express_control.rs"),
+    "express_listing": ("crates/s3express/**", "rustfs/src/app/express_usecase.rs", "rustfs/src/server/gateway_handlers/s3_express.rs"),
+    "express_rename_journal": ("crates/s3express/**", "rustfs/src/app/express_usecase.rs", "rustfs/src/server/gateway_handlers/s3_express.rs"),
+    "express_session": ("crates/s3express/**", "crates/policy/**", "rustfs/src/auth.rs", "rustfs/src/server/gateway_authorizer.rs", "rustfs/src/server/gateway_handlers/s3_express.rs"),
     "fuzz_bitrot_framing": ("crates/ecstore/**", "crates/utils/**"),
     "fuzz_compression_stream": ("crates/rio/**", "crates/utils/**"),
     "fuzz_delete_legacy_ambiguous": ("crates/ecstore/**", "crates/filemeta/**", "crates/heal/**"),
@@ -135,6 +145,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
 
 MUTANT_TRIGGER_PATTERNS = (
     "rustfs/src/auth.rs",
+    "crates/s3express/**",
     "crates/signer/**",
     "crates/notify/**",
     "fuzz/**",
@@ -415,7 +426,7 @@ class SelectTargetsTests(unittest.TestCase):
         for path, expected_targets in (
             ("crates/signer/src/request_signature_v4.rs", ["fuzz_s3_sigv4_and_xml", "sigv4_request"]),
             ("crates/notify/src/rules/xml_config.rs", ["fuzz_s3_sigv4_and_xml", "notify_xml"]),
-            ("rustfs/src/auth.rs", ["fuzz_s3_sigv4_and_xml", "sigv4_request"]),
+            ("rustfs/src/auth.rs", ["express_session", "fuzz_s3_sigv4_and_xml", "sigv4_request"]),
         ):
             with self.subTest(path=path):
                 result = select_from_changed_files(

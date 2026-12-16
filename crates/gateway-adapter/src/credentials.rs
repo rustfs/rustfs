@@ -31,11 +31,15 @@
 
 use std::sync::Arc;
 
-use rustfs_gateway::{BoxFuture, CredentialLookup, CredentialProvider, Credentials, ProviderError, SessionBinding};
+use rustfs_gateway::{
+    BoxFuture, CredentialLookup, CredentialLookupContext, CredentialProvider, Credentials, ProviderError, SessionBinding,
+    SessionSurface,
+};
 use rustfs_iam::error::Error as IamError;
 use rustfs_iam::store::Store;
 use rustfs_iam::sys::IamSys;
 use rustfs_policy::auth::{ACCOUNT_OFF, UserIdentity};
+use rustfs_s3express::ExpressError;
 
 use crate::keystone::KEYSTONE_PRINCIPAL_PREFIX;
 use crate::root::{RootSource, is_usable_secret};
@@ -43,6 +47,9 @@ use crate::root::{RootSource, is_usable_secret};
 /// The opaque issuer recorded in the [`rustfs_gateway::SessionBinding`] of every RustFS STS
 /// credential.
 pub const STS_SESSION_ISSUER: &str = "rustfs-sts";
+/// The opaque issuer recorded in the [`rustfs_gateway::SessionBinding`] of every RustFS S3 Express
+/// One Zone sealed session credential.
+pub const S3_EXPRESS_SESSION_ISSUER: &str = "rustfs-s3express";
 
 /// The narrow slice of IAM that a credential lookup needs.
 ///
@@ -170,9 +177,73 @@ fn to_gateway_credentials(access_key: &str, identity: &UserIdentity, valid: bool
     Ok(credentials)
 }
 
+/// A cold node, newly created bucket or expired local lease may need one authoritative
+/// refresh. A read failure must remain an availability error and must not be cached.
+async fn verify_with_express_refresh<T>(
+    verify: impl Fn() -> Result<T, ExpressError>,
+    refresh: impl Future<Output = Result<(), ExpressError>>,
+) -> Result<T, ExpressError> {
+    match verify() {
+        Err(ExpressError::NoSuchBucket(_) | ExpressError::InvalidToken(_) | ExpressError::ServiceUnavailable(_)) => {
+            refresh
+                .await
+                .map_err(|_| ExpressError::ServiceUnavailable("Express state refresh failed".into()))?;
+            verify()
+        }
+        result => result,
+    }
+}
+
 impl CredentialProvider for IamCredentials {
     fn lookup<'a>(&'a self, access_key_id: &'a str) -> BoxFuture<'a, Result<CredentialLookup, ProviderError>> {
         Box::pin(self.resolve(access_key_id))
+    }
+
+    fn lookup_with_context<'a>(
+        &'a self,
+        ctx: &'a CredentialLookupContext<'a>,
+    ) -> BoxFuture<'a, Result<CredentialLookup, ProviderError>> {
+        Box::pin(async move {
+            if ctx.session_surface == Some(SessionSurface::S3Express) {
+                // Never fall back to IAM user lookup for an S3 Express session token!
+                let Some(token) = ctx.session_token else {
+                    return Ok(CredentialLookup::NotFound);
+                };
+                let Some(bucket) = ctx.bucket else {
+                    return Ok(CredentialLookup::NotFound);
+                };
+                let verified = verify_with_express_refresh(
+                    || {
+                        let engine = rustfs_s3express::global_express_engine()
+                            .ok_or_else(|| ExpressError::ServiceUnavailable("Express engine not initialized".into()))?;
+                        engine.verify_session_for_gateway(token, Some(ctx.access_key_id), bucket, None)
+                    },
+                    rustfs_s3express::sync_global_express_state(),
+                )
+                .await;
+                match verified {
+                    Ok(payload) => {
+                        if !is_usable_secret(payload.temp_secret_access_key.as_bytes()) {
+                            return Ok(CredentialLookup::NotFound);
+                        }
+                        let binding = SessionBinding::new(S3_EXPRESS_SESSION_ISSUER, payload.expires_at_unix)
+                            .map_err(|_| ProviderError::Backend)?;
+                        let creds = Credentials::new(ctx.access_key_id, payload.temp_secret_access_key.as_bytes())
+                            .map_err(|_| ProviderError::Backend)?
+                            .with_s3_express_session(token, binding)
+                            .map_err(|_| ProviderError::Backend)?;
+                        return Ok(CredentialLookup::Found(creds));
+                    }
+                    Err(ExpressError::ServiceUnavailable(_)) => {
+                        return Err(ProviderError::Unavailable);
+                    }
+                    Err(_) => {
+                        return Ok(CredentialLookup::NotFound);
+                    }
+                }
+            }
+            self.resolve(ctx.access_key_id).await
+        })
     }
 }
 
@@ -185,6 +256,43 @@ mod tests {
     use rustfs_gateway::RequestNow;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use time::OffsetDateTime;
+
+    #[tokio::test]
+    async fn express_refresh_runs_once_on_expiry_and_never_on_a_hit() {
+        let calls = AtomicUsize::new(0);
+        let refreshes = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let result = verify_with_express_refresh(
+                || match calls.fetch_add(1, Ordering::Relaxed) {
+                    0 => Err(ExpressError::ServiceUnavailable("lease expired".into())),
+                    _ => Ok(()),
+                },
+                async {
+                    refreshes.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(result.is_ok());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn express_refresh_failure_cannot_turn_into_a_cacheable_lookup() {
+        let calls = AtomicUsize::new(0);
+        let result = verify_with_express_refresh(
+            || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Err::<(), _>(ExpressError::NoSuchBucket("new bucket".into()))
+            },
+            async { Err(ExpressError::InternalError("metadata read interrupted".into())) },
+        )
+        .await;
+        assert!(matches!(result, Err(ExpressError::ServiceUnavailable(_))));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
 
     const ACCESS_KEY: &str = "AKIDUSER0001";
     const SECRET: &str = "user-secret-key-0001";

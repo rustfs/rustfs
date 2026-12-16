@@ -4642,6 +4642,23 @@ fn decode_msgpack_or_json<T: DeserializeOwned>(binary: &[u8], json: &str, value_
     }
 }
 
+fn decode_read_version_file_info(volume: &str, path: &str, binary: &[u8], json: &str) -> Result<FileInfo> {
+    // A checkpoint reply often contains an entire inline shard. Decode the
+    // immutable frame directly to avoid the stream reader's scratch copy.
+    // Keep the original decoder for legacy replies and exact wire errors.
+    let info = if !binary.is_empty()
+        && crate::disk::local::express_checkpoint::is_checkpoint(volume, path)
+        && let Ok(info) = FileInfo::unmarshal(binary)
+    {
+        crate::cluster::rpc::runtime_sources::record_response_msgpack_decode("FileInfo");
+        info
+    } else {
+        decode_msgpack_or_json::<FileInfo>(binary, json, "FileInfo")?
+    };
+    validate_decoded_file_info(&info)?;
+    Ok(info)
+}
+
 fn decode_msgpack_strict<T: DeserializeOwned>(binary: &[u8]) -> Result<T> {
     if binary.is_empty() {
         return Err(DiskError::FileCorrupt);
@@ -6511,11 +6528,7 @@ impl DiskAPI for RemoteDisk {
                     response.file_info.len().saturating_add(response.file_info_bin.len()),
                 );
                 let decode_started = read_version_stage_timer(read_version_attribution_enabled);
-                let file_info = match decode_msgpack_or_json::<FileInfo>(&response.file_info_bin, &response.file_info, "FileInfo")
-                    .and_then(|file_info| {
-                        validate_decoded_file_info(&file_info)?;
-                        Ok(file_info)
-                    }) {
+                let file_info = match decode_read_version_file_info(volume, path, &response.file_info_bin, &response.file_info) {
                     Ok(file_info) => {
                         record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RESPONSE_DECODE, decode_started);
                         file_info
@@ -10809,6 +10822,67 @@ mod tests {
 
         // An empty response has zero payload.
         assert_eq!(read_multiple_response_payload_len(&ReadMultipleResponse::default()), 0);
+    }
+
+    fn checkpoint_read_fixture() -> FileInfo {
+        let mut info = sample_rename_data_file_info();
+        info.volume = crate::disk::RUSTFS_META_BUCKET.into();
+        info.name = "s3express/state.json".into();
+        info.version_id = None;
+        info.add_object_part(1, "etag-value".into(), 64 * 1024, info.mod_time, info.size, None, None);
+        validate_decoded_file_info(&info).expect("valid checkpoint layout");
+        info
+    }
+
+    #[test]
+    fn directory_checkpoint_read_version_decodes_each_reply_without_reusing_shards() {
+        let volume = crate::disk::RUSTFS_META_BUCKET;
+        let path = "s3express/state.json";
+        let mut info = checkpoint_read_fixture();
+        let mut replies = Vec::new();
+        for (index, inline) in [(1, Some(vec![0xf1_u8; 32 * 1024])), (2, Some(vec![0x00_u8; 2048])), (3, None)] {
+            info.erasure.index = index;
+            info.data = inline.map(Bytes::from);
+            let binary = encode_file_info_msgpack(&info).expect("encode shard");
+            let json = serde_json::to_string(&info).expect("encode legacy shard");
+            for (bytes, text) in [
+                (binary.as_slice(), ""),
+                (binary.as_slice(), "invalid"),
+                (&[][..], json.as_str()),
+            ] {
+                let got = decode_read_version_file_info(volume, path, bytes, text).expect("valid shard");
+                assert_eq!(got, info);
+            }
+            replies.push(decode_read_version_file_info(volume, path, &binary, "").expect("owned response"));
+        }
+        assert_eq!(replies[0].data.as_deref(), Some(&[0xf1_u8; 32 * 1024][..]));
+        assert_eq!(replies[1].erasure.index, 2);
+        assert!(replies[2].data.is_none());
+    }
+
+    #[test]
+    fn directory_checkpoint_read_version_preserves_binary_errors_and_layout_checks() {
+        let mut info = checkpoint_read_fixture();
+        let json = serde_json::to_string(&info).expect("valid fallback");
+        let binary = encode_file_info_msgpack(&info).expect("valid shard");
+        for invalid in [&binary[..1], &binary[..binary.len() - 1], &[0xc1][..]] {
+            let original = decode_msgpack_or_json::<FileInfo>(invalid, &json, "FileInfo").expect_err("bad binary");
+            for (volume, path) in [
+                (crate::disk::RUSTFS_META_BUCKET, "s3express/state.json"),
+                ("ordinary-bucket", "s3express/state.json"),
+                (crate::disk::RUSTFS_META_BUCKET, "s3express/state.json.old"),
+            ] {
+                let err = decode_read_version_file_info(volume, path, invalid, &json).expect_err("no fallback to valid JSON");
+                assert_eq!(err.peer_wire_code(), original.peer_wire_code());
+                assert_eq!(err.to_string(), original.to_string());
+            }
+        }
+        info.erasure.index = 0;
+        let invalid = encode_file_info_msgpack(&info).expect("encode invalid layout");
+        let expected = validate_decoded_file_info(&info).expect_err("invalid index");
+        let error = decode_read_version_file_info(crate::disk::RUSTFS_META_BUCKET, "s3express/state.json", &invalid, &json)
+            .expect_err("reject invalid layout even with valid fallback");
+        assert_eq!(error, expected);
     }
 
     #[test]

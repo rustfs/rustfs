@@ -73,6 +73,17 @@ impl PostObjectHandler for GatewayBackend {
         let ssec_form_fields = has_ssec_form_fields(&input.fields);
         Box::pin(async move {
             let mut envelope = admission.await.map_err(handler_error)?;
+            let app_ctx = self.server_ctx.app_context();
+            if super::resolve_directory_target(app_ctx.as_deref(), &bucket)
+                .await
+                .map_err(handler_error)?
+                .is_some()
+            {
+                return Err(handler_error(s3_error!(
+                    NotImplemented,
+                    "PostObject is not supported on S3 Express One Zone directory buckets"
+                )));
+            }
             if ssec_form_fields {
                 report_post_object_plaintext_ssec(&envelope);
             }

@@ -4536,15 +4536,21 @@ async fn rollback_failed_rename(
                 SetDisks::rename_fanout_barrier(object, disk_index, rename_fanout_barrier_phase::ROLLBACK).await;
                 #[cfg(test)]
                 rollback_fault_injection::before_undo(object, disk_index)?;
-                let original_overwrite = (rollback_dir.is_some()
-                    && !crate::bucket::utils::is_meta_bucketname(bucket)
+                // Require the guarded RPC even for a first publication.
+                // An older peer rejects CheckGeneration without a backup.
+                let original_overwrite = (!crate::bucket::utils::is_meta_bucketname(bucket)
                     && fi.version_id.is_none_or(|id| id.is_nil())
                     && !fi.deleted)
-                    .then_some(if definitively_failed {
+                    .then_some(if rollback_dir.is_some() && definitively_failed {
                         disk::OriginalOverwriteUndo::RecordAbort
                     } else {
                         disk::OriginalOverwriteUndo::CheckGeneration
                     });
+                let mut fi = fi;
+                if original_overwrite.is_some() && rollback_dir.is_none() && fi.erasure.index == 0 {
+                    // Match prepare_rename_slot's per-drive projection.
+                    fi.erasure.index = disk_index + 1;
+                }
                 disk.undo_write_with_namespace_owner(
                     bucket,
                     object,
@@ -8828,7 +8834,30 @@ impl SetDisks {
                 Ok(info)
             })
         } else {
-            let lookup = self.get_object_info(bucket, object, &lookup_opts);
+            let lookup = if http_preconditions.if_none_match_value() == Some("*")
+                && http_preconditions.if_match_value().is_none()
+                && !opts.versioned
+                && !opts.version_suspended
+                && opts.version_id.is_none()
+                && !opts.data_movement
+                && !opts.replication_request
+                && !opts.restore_copyback
+                && !opts.skip_decommissioned
+                && !opts.skip_rebalancing
+                && !crate::bucket::utils::is_meta_bucketname(bucket)
+                && opts
+                    .decommission_capacity_admission
+                    .as_ref()
+                    .is_none_or(|store| store.single_pool())
+            {
+                // Use the same decision for advisory reads and the locked commit.
+                // Never take a second lock or trust an earlier metadata snapshot.
+                lookup_opts.metadata_cache_safe = false;
+                lookup_opts.metadata_cache_fence_proof = None;
+                self.get_object_info_for_create_only(bucket, object, &lookup_opts).boxed()
+            } else {
+                self.get_object_info(bucket, object, &lookup_opts)
+            };
             #[cfg(feature = "diagnostic-read-version-caller")]
             let lookup = crate::cluster::rpc::runtime_sources::with_read_version_entry(
                 rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::WritePreconditionRead,

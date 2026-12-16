@@ -469,4 +469,8 @@ mod otel_histogram_buckets_test;
 #[cfg(test)]
 mod ephyra_s3_stateful_model_test;
 
+// AWS S3 Express One Zone (Directory Buckets) & S3 Control E2E suite.
+#[cfg(test)]
+mod s3_express_test;
+
 pub mod tls_gen;
