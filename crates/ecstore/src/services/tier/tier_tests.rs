@@ -12275,6 +12275,7 @@ async fn tier_config_update_waits_for_config_namespace_lock_before_loading() {
             .as_slice(),
         &[
             (RUSTFS_META_BUCKET.to_string(), config_file.clone()),
+            (RUSTFS_META_BUCKET.to_string(), "config/tier-mutation-owner".to_string()),
             (RUSTFS_META_BUCKET.to_string(), config_file),
         ]
     );
