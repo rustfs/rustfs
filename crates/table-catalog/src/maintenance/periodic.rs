@@ -1013,6 +1013,8 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 });
                 #[cfg(any(test, feature = "test-support"))]
                 let task_observation = observation.clone();
+                let shutdown = cancellation.clone();
+                let admission_deadline = control.admission_deadline;
                 let execution = async move {
                     let VectorMaintenanceQueueSlot { target, _memory, .. } = slot;
                     let result = async {
@@ -1088,7 +1090,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     }
                     // The descriptor allocation also remains owned while dispatch uses its strings.
                     drop(_memory);
-                    result
+                    result.or_else(|error| interrupted_on_shutdown(error, &shutdown, admission_deadline))
                 };
                 #[cfg(any(test, feature = "test-support"))]
                 let execution = fault_observation::scope(task_observation, execution);
@@ -1183,6 +1185,19 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             }
         }
     }
+}
+
+fn interrupted_on_shutdown(
+    error: VectorMaintenanceExecutionError,
+    shutdown: &CancellationToken,
+    admission_deadline: Instant,
+) -> Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> {
+    // The worker has drained. Discovery will resume an unfinished checkpoint or
+    // reconcile a claimed job whose durable state still requires recovery.
+    if shutdown.is_cancelled() && Instant::now() < admission_deadline && error.is_admission_stop() {
+        return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::RecoveryRequired));
+    }
+    Err(error)
 }
 
 fn record_vector_completion(
@@ -1399,6 +1414,35 @@ mod vector_queue_tests {
         };
         assert_eq!(source.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(5));
         assert!(scheduler.take_failure().is_none());
+    }
+
+    #[test]
+    fn vector_scheduler_only_defers_shutdown_interruptions() {
+        let shutdown = CancellationToken::new();
+        let deadline = Instant::now() + StdDuration::from_secs(30);
+        let stopped = || VectorMaintenanceExecutionError::Budget(VectorMaintenanceBudgetError::Stopped);
+        assert!(interrupted_on_shutdown(stopped(), &shutdown, deadline).is_err());
+        shutdown.cancel();
+        assert!(interrupted_on_shutdown(stopped(), &shutdown, Instant::now()).is_err());
+        for error in [
+            VectorMaintenanceExecutionError::FailedJob,
+            VectorMaintenanceExecutionError::Budget(VectorMaintenanceBudgetError::Unavailable),
+            VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Unavailable("lost batch lock".into())),
+            VectorMaintenanceExecutionError::Executor {
+                category: VectorMaintenanceFailureCode::Interrupted,
+                source: Box::new(std::io::Error::other("executor stopped")),
+            },
+            VectorMaintenanceExecutionError::Executor {
+                category: VectorMaintenanceFailureCode::UnknownOutcome,
+                source: Box::new(std::io::Error::other("storage error")),
+            },
+        ] {
+            assert!(interrupted_on_shutdown(error, &shutdown, deadline).is_err());
+        }
+        let mut report = VectorMaintenancePassReport::default();
+        let result = interrupted_on_shutdown(stopped(), &shutdown, deadline);
+        assert!(record_vector_completion(&mut report, result).is_none());
+        assert_eq!((report.retry_pending, report.failed, report.completed), (1, 0, 0));
     }
 
     #[tokio::test]
