@@ -2,8 +2,8 @@
 
 ## First use
 
-1. Use the supplied named RAM user or role profile. If `aliyun` is missing, use [Alibaba CLI installation](https://help.aliyun.com/zh/cli/install-update-alibaba-cloud-cli) for the controller OS and architecture (`brew install aliyun-cli` on macOS). Verify `aliyun version`.
-2. If no profile exists, the operator runs `umask 077` then [`aliyun configure --profile rustfs-dev`](https://help.aliyun.com/zh/cli/configure-credentials) locally for an existing dedicated RAM key, or `aliyun configure --mode OAuth --profile rustfs-dev` when the administrator has set up OAuth. Protect `~/.aliyun/config.json` (600). Never use the root account or ask for key values.
+1. Use the supplied named profile. Prefer a dedicated RAM user or role with only the permissions needed for the task. An Alibaba Cloud account profile also works. If `aliyun` is missing, use [Alibaba CLI installation](https://help.aliyun.com/zh/cli/install-update-alibaba-cloud-cli) for the controller OS and architecture (`brew install aliyun-cli` on macOS). Verify `aliyun version`.
+2. If no profile exists, the operator runs `umask 077` then [`aliyun configure --profile rustfs-dev`](https://help.aliyun.com/zh/cli/configure-credentials) locally with existing credentials, or `aliyun configure --mode OAuth --profile rustfs-dev` when the administrator has set up OAuth. Protect `~/.aliyun/config.json` (600). Never ask for key values.
 3. Select an allowed region from `aliyun ecs DescribeRegions --profile "$profile"` and run the [live check](../SKILL.md). A successful identity check cannot prove create, transfer or release permissions.
 
 ## Native workers

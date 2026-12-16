@@ -76,6 +76,31 @@ esac""")
         self.stub("aliyun", "echo PRIVATE_DETAIL >&2; echo PRIVATE_DETAIL; exit 1")
         self.assertNotIn("PRIVATE_DETAIL", self.cloud(*args, status=1))
 
+    def test_aliyun_account_profile_keeps_advice_off_stdout(self):
+        self.stub("aliyun", """case "$2" in
+  GetCallerIdentity) echo '{"IdentityType":"Account","AccountId":"123"}' ;;
+  DescribeZones) echo '{"Zones":{"Zone":[{"ZoneId":"cn-test-a"}]}}' ;;
+  *) exit 1 ;;
+esac""")
+        args = [sys.executable, TOOLS / "cloud.py", "aliyun", "--live", "--region", "cn-test", "--account", "123"]
+        result = subprocess.run(args, cwd=ROOT, env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["zones_seen"], 1)
+        self.assertIn("dedicated RAM user or role", result.stderr)
+
+    def test_aliyun_rejects_invalid_or_mismatched_identity_before_resource_reads(self):
+        self.stub("aliyun", 'echo "$CALLER"')
+        for caller, error in (
+            ({"IdentityType": "Account", "AccountId": "321"}, "mismatch"),
+            ({"IdentityType": "Account", "AccountId": "invalid"}, "No valid account ID"),
+            ({"IdentityType": "Unknown", "AccountId": "123"}, "Invalid identity type"),
+            ({"AccountId": "123"}, "Invalid identity type"),
+        ):
+            with self.subTest(caller=caller):
+                self.env["CALLER"] = json.dumps(caller)
+                self.assertIn(error, self.cloud("--live", "--region", "cn-test", "--account", "123", status=1))
+        self.assertNotIn("DescribeZones", self.trace.read_text())
+
     def test_aliyun_inventory_reads_every_page_and_detects_partial_results(self):
         args = ("--live", "--region", "cn-test", "--run-id", "cc-test", "--account", "123")
         self.stub("aliyun", """case "$2" in

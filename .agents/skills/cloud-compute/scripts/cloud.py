@@ -38,8 +38,11 @@ def identity(args):
     if args.account and account != args.account:
         sys.exit("Account mismatch. Stop before querying resources.")
     if args.provider == "aliyun":
-        if data.get("IdentityType") not in ("RAMUser", "AssumedRoleUser"):
-            sys.exit("Use a dedicated RAM user or role.")
+        identity_type = data.get("IdentityType")
+        if identity_type == "Account":
+            print("For least privilege, consider a dedicated RAM user or role.", file=sys.stderr)
+        elif identity_type not in ("RAMUser", "AssumedRoleUser"):
+            sys.exit("Invalid identity type in STS response.")
     elif data.get("Type") not in ("CAMUser", "CAMRole") or not data.get("UserId") or data["UserId"] == account:
         sys.exit("Use a dedicated CAM sub-account or role.")
     return account
