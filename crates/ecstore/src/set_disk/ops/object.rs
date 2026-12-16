@@ -25031,6 +25031,8 @@ mod transition_upload_integrity_tests {
                 &ObjectOptions {
                     user_defined: restore_metadata(operation_id, true),
                     restore_copyback: true,
+                    // The cleanup test inspects every data directory before taking another namespace lock.
+                    write_completion: WriteCompletion::TailDrained,
                     ..Default::default()
                 },
             )
