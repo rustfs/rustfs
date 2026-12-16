@@ -195,6 +195,20 @@ class CompareTests(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn("an attempted rerun produced no JUnit report", err)
 
+    def test_target_infrastructure_exit_is_rejected_with_junit_present(self):
+        for stage, rerun in (("first_run", None), ("rerun", {"test_a": "fail"})):
+            with self.subTest(stage=stage):
+                lane = Lane(self)
+                states = {**BASE, "test_a": "fail"}
+                lane.target("reference", states)
+                candidate = lane.target("candidate-legacy", states, rerun=rerun)
+                (candidate / "target.txt").write_text(f"{stage}_exit=2\n")
+
+                code, _, err, summary = lane.compare()
+                self.assertEqual(code, 2)
+                self.assertIn(f"target run reported {stage}_exit=2", err)
+                self.assertIsNone(summary)
+
     def test_target_failure_cannot_render_pass_for_matching_reports(self):
         lane = Lane(self)
         states = {**BASE, "test_a": "fail"}
