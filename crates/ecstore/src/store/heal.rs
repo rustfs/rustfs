@@ -28,6 +28,20 @@ use tracing::{Instrument as _, trace};
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_HEAL: &str = "heal";
 
+/// Refuse bucket-volume removal inside an incarnation-bound heal.
+///
+/// That heal holds only the shared bucket lifecycle lock, which object writes and
+/// heals also hold, and the shared lock cannot be upgraded to the writer without
+/// deadlocking against them. Removal needs the writer, so it runs only from a
+/// bucket heal outside the incarnation scope.
+fn reject_bucket_removal_under_lifecycle_reader(bucket: &str, remove: bool, dry_run: bool) -> Result<()> {
+    if remove && !dry_run {
+        return Err(Error::other(format!(
+            "incarnation-bound heal of bucket {bucket} cannot remove bucket volumes: it holds only the bucket lifecycle reader"
+        )));
+    }
+    Ok(())
+}
 /// Whether the lifecycle writer a bucket heal took for remove mode has lost
 /// its quorum.
 fn bucket_heal_lifecycle_writer_lost(bucket: &str, guard: &NamespaceLockGuard) -> bool {
@@ -769,6 +783,7 @@ impl ECStore {
     ) -> futures::future::BoxFuture<'a, Result<HealResultItem>> {
         Box::pin(async move {
             self.run_bucket_heal_at_incarnation(bucket, expected, opts, |store, bucket, opts| async move {
+                reject_bucket_removal_under_lifecycle_reader(&bucket, opts.remove, opts.dry_run)?;
                 let peer =
                     crate::cluster::rpc::peer_s3_client::LocalPeerS3Client::new_with_instance_ctx(None, pools, store.ctx.clone());
                 crate::cluster::rpc::peer_s3_client::PeerS3Client::heal_bucket_with_fence(&peer, &bucket, &opts, &fenced_pools)
@@ -1749,7 +1764,15 @@ impl ECStore {
                     .await
                     .ensure_write_safe("bucket heal cannot run while pool metadata requires recovery")?;
                 ensure_heal_pool_target(&*self.pool_meta.read().await, opts)?;
-                let (lifecycle_guard, probe) = if self.bucket_heal_may_remove_volumes(bucket, opts) {
+                // An incarnation-bound heal of this bucket on this store holds only the
+                // lifecycle reader: probe here and refuse any resolved removal.
+                let under_lifecycle_reader =
+                    bucket_heal_scope(bucket).is_some_and(|scope| std::ptr::eq(scope.store.as_ref(), self));
+                let (lifecycle_guard, probe) = if under_lifecycle_reader {
+                    let probe = self.peer_sys.probe_heal_bucket(bucket, opts).await?;
+                    reject_bucket_removal_under_lifecycle_reader(bucket, probe.removes_volumes(), opts.dry_run)?;
+                    (None, Some(probe))
+                } else if self.bucket_heal_may_remove_volumes(bucket, opts) {
                     let probe = self.peer_sys.probe_heal_bucket(bucket, opts).await?;
                     if probe.removes_volumes() {
                         drop(_movement_guard);
@@ -1818,7 +1841,6 @@ impl ECStore {
             && !opts.no_lock
             && !self.ctx.lock_manager().is_disabled()
             && !super::utils::is_reserved_or_invalid_bucket(bucket, false)
-            && bucket_heal_scope(bucket).is_none_or(|scope| !std::ptr::eq(scope.store.as_ref(), self))
     }
 
     pub(super) fn handle_heal_object<'a>(
@@ -3683,6 +3705,63 @@ mod tests {
         shutdown.cancel();
     }
 
+    /// A created bucket left with one volume: every pool reports it missing, so a
+    /// bucket heal without `recreate` resolves to remove mode.
+    async fn bucket_with_one_leftover_volume(store: &Arc<ECStore>, prefix: &str) -> (String, Uuid, Vec<crate::disk::DiskStore>) {
+        let bucket = format!("{prefix}-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let incarnation = store.bucket_incarnation_id_from_disk(&bucket).await.expect("bucket identity");
+        let disks = heal_fixture_disks(store).await;
+        for disk in &disks[1..] {
+            disk.delete_volume(&bucket, false).await.expect("drop bucket volume");
+        }
+        (bucket, incarnation, disks)
+    }
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn incarnation_bound_bucket_heal_refuses_removal_under_the_lifecycle_reader() {
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let (bucket, incarnation, disks) = bucket_with_one_leftover_volume(&store, "heal-incarnation-remove").await;
+        let opts = HealOpts {
+            remove: true,
+            ..Default::default()
+        };
+        let result = store.heal_bucket_at_incarnation(&bucket, incarnation, &opts).await;
+        assert!(
+            result.is_err(),
+            "an incarnation-bound heal holds only the lifecycle reader and must not remove bucket volumes, got {result:?}"
+        );
+        disks[0]
+            .stat_volume(&bucket)
+            .await
+            .expect("the leftover volume must survive a refused removal");
+        shutdown.cancel();
+    }
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn incarnation_bound_local_bucket_heal_refuses_removal_under_the_lifecycle_reader() {
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let (bucket, incarnation, disks) = bucket_with_one_leftover_volume(&store, "heal-local-incarnation-remove").await;
+        let opts = HealOpts {
+            remove: true,
+            ..Default::default()
+        };
+        let result = store
+            .heal_local_bucket_at_incarnation(&bucket, incarnation, &opts, Vec::new(), None)
+            .await;
+        assert!(
+            result.is_err(),
+            "a peer-side incarnation-bound heal must not remove bucket volumes, got {result:?}"
+        );
+        disks[0]
+            .stat_volume(&bucket)
+            .await
+            .expect("the leftover volume must survive a refused removal");
+        shutdown.cancel();
+    }
     struct BucketHealWriterLoss;
 
     impl BucketHealWriterLoss {
