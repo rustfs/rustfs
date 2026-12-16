@@ -329,6 +329,19 @@ class CompareTests(unittest.TestCase):
                                  [ISSUE] if accepted else [])
                 self.assertEqual(len(data["stale_tolerated"]), 0 if accepted else 1)
 
+    def test_skipped_reference_rerun_cannot_confirm_a_version_scoped_failure(self):
+        lane = Lane(self)
+        reference = lane.target("reference", {**BASE, "test_a": "fail"}, rerun={"test_a": "skip"})
+        (reference / "target.txt").write_text("version=rustfs 1.0.5 build time: example\n")
+        lane.target("candidate-legacy", BASE)
+        lane.tolerated.write_text(f"candidate-legacy | {PREFIX}test_a | {ISSUE} | fixed behavior | 1.0.5\n")
+
+        code, _, err, data = lane.compare()
+        self.assertEqual(code, 1, err)
+        self.assertEqual(data["differences"][0]["reference"], "skip")
+        self.assertIsNone(data["differences"][0]["tolerated"])
+        self.assertEqual(data["stale_tolerated"][0]["nodeid"], PREFIX + "test_a")
+
     def test_version_scoped_tolerance_requires_valid_reference_metadata(self):
         lane = Lane(self)
         report = lane.target("reference", {**BASE, "test_a": "fail"})

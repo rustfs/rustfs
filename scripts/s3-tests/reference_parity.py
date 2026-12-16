@@ -161,7 +161,7 @@ def target_states(directory):
                 raise InputError(f"{rerun_path}: {case} was rerun without failing first")
             if state == PASS:
                 flaky.append(nodeid)
-            states[nodeid] = PASS if state == PASS else FAIL
+            states[nodeid] = state
         missing = sorted(case for case, state in first.items() if state == FAIL and case not in rerun)
         if missing:
             raise InputError(f"{rerun_path}: missing rerun results: {', '.join(missing[:5])}")
