@@ -17,6 +17,7 @@
 use super::*;
 use crate::app::RequestEnvelope;
 use crate::app::gating_test_env::{run_large_stack_test, shared_gating_ambient, shared_gating_ecstore};
+use crate::app::multipart_usecase::get_part::map_active_part_error;
 use crate::app::multipart_usecase::test_support::{Method, owned_envelope};
 use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -76,11 +77,29 @@ async fn get_part_with_headers(
         .await
 }
 
+async fn get_part_with_checksum_mode(
+    usecase: &DefaultMultipartUsecase,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    range: Option<&str>,
+) -> S3Result<crate::app::Answered<gateway_dto::GetPartOutput>> {
+    let mut input = get_part_input(bucket, key, upload_id, 1, range);
+    input.checksum_mode = Some(gateway_dto::ChecksumMode::ENABLED);
+    usecase.execute_get_part(path_envelope(Method::GET, bucket, key), input).await
+}
+
 fn path_envelope(method: Method, bucket: &str, key: &str) -> RequestEnvelope {
     path_envelope_with_headers(method, bucket, key, HeaderMap::new())
 }
 
 fn path_envelope_with_headers(method: Method, bucket: &str, key: &str, headers: HeaderMap) -> RequestEnvelope {
+    let mut extensions = http::Extensions::new();
+    extensions.insert(crate::storage::req_info::ReqInfo {
+        cred: Some(rustfs_credentials::Credentials::default()),
+        is_owner: true,
+        ..Default::default()
+    });
     RequestEnvelope::from_parts(
         crate::app::RequestHead {
             method,
@@ -90,7 +109,7 @@ fn path_envelope_with_headers(method: Method, bucket: &str, key: &str, headers: 
             region: None,
             service: None,
         },
-        http::Extensions::new(),
+        extensions,
     )
 }
 
@@ -730,5 +749,265 @@ fn get_part_reads_compressed_parts_active_and_completed() {
             body_bytes(completed_range.output.body.expect("compressed completed range")).await,
             vec![b'a'; 10]
         );
+    });
+}
+
+#[test]
+fn active_part_missing_or_corrupt_maps_to_internal_error() {
+    let corrupt = map_active_part_error(StorageError::PartMissingOrCorrupt);
+    assert_eq!(corrupt.code(), &S3ErrorCode::InternalError);
+    assert_eq!(corrupt.status_code(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+    let missing = map_active_part_error(StorageError::FileNotFound);
+    assert_eq!(missing.code().as_str(), "NoSuchPart");
+    assert_eq!(missing.status_code(), Some(StatusCode::NOT_FOUND));
+}
+
+#[test]
+#[serial_test::serial]
+fn get_part_completed_version_rejects_current_version_tag_allow_and_version_deny() {
+    use crate::storage::access_owned::listing_multipart::authorize_get_part;
+    use crate::storage::authorization::tests::fixture::{request, server_context};
+    use crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG;
+    use rustfs_utils::http::AMZ_OBJECT_TAGGING;
+
+    run_large_stack_test("get-part-reauth-version", || async {
+        let store = shared_gating_ecstore().await;
+        let usecase = DefaultMultipartUsecase::with_context(Some(shared_gating_ambient().await));
+        let bucket = format!("get-part-reauth-{}", Uuid::new_v4().simple());
+        let key = "historical-part";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create versioned test bucket");
+        crate::app::bucket_usecase::DefaultBucketUsecase::from_global()
+            .execute_put_bucket_versioning(
+                owned_envelope(Method::PUT),
+                &bucket,
+                Ok(rustfs_gateway_types::persistence::PersistedVersioningConfiguration {
+                    status: Some("Enabled".to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("enable versioning");
+        let create = CreateMultipartUploadFields {
+            bucket: bucket.clone(),
+            key: key.to_owned(),
+            metadata: None,
+            tagging: Some("state=private".to_owned()),
+            storage_class: None,
+            server_side_encryption: None,
+            sse_customer_algorithm: None,
+            sse_customer_key: None,
+            sse_customer_key_md5: None,
+            ssekms_key_id: None,
+            bucket_key_enabled: None,
+            object_lock_legal_hold_status: None,
+            object_lock_mode: None,
+            object_lock_retain_until_date: None,
+        };
+        let created = usecase
+            .execute_create_multipart_upload(owned_envelope(Method::POST), create, None)
+            .await
+            .expect("create versioned upload");
+        let upload_id = created.upload_id;
+        let version_id = created.version_id.expect("versioned create returns a version id");
+        let part_etag = put_part(&store, &bucket, key, &upload_id, 1, b"historical").await;
+        store
+            .clone()
+            .complete_multipart_upload(
+                &bucket,
+                key,
+                &upload_id,
+                vec![CompletePart {
+                    part_num: 1,
+                    etag: Some(part_etag),
+                    ..Default::default()
+                }],
+                &ObjectOptions {
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("complete versioned upload");
+
+        let mut overwrite = PutObjReader::from_vec(b"new current version".to_vec());
+        store
+            .put_object(
+                &bucket,
+                key,
+                &mut overwrite,
+                &ObjectOptions {
+                    versioned: true,
+                    user_defined: HashMap::from([(AMZ_OBJECT_TAGGING.to_string(), "state=public".to_string())]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write tagged newer version");
+
+        let actions = ["s3:GetObject", "s3:GetIncompleteUpload", "s3:GetObjectVersion"];
+        let policy = serde_json::json!({"Version":"2012-10-17","Statement":[{
+            "Effect":"Allow","Principal":{"AWS":"*"},
+            "Action":actions,
+            "Resource":format!("arn:aws:s3:::{bucket}/{key}"),
+            "Condition":{"StringEquals":{"s3:ExistingObjectTag/state":"public"}}
+        }]});
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                BUCKET_POLICY_CONFIG,
+                serde_json::to_vec(&policy).expect("serialize tag policy"),
+            )
+            .await
+            .expect("publish tag policy");
+
+        let slot = server_context(store.clone());
+        let uri = format!("/{bucket}/{key}?uploadId={upload_id}&partNumber=1");
+        let envelope = || request(Method::GET).uri(&uri).server_context(&slot).req_info().build();
+        let mut first = envelope();
+        authorize_get_part(&slot, &mut first, &bucket, key)
+            .await
+            .expect("early authorization evaluates the current public version tag");
+        let denied = usecase
+            .execute_get_part(first, get_part_input(&bucket, key, &upload_id, 1, None))
+            .await
+            .expect_err("historical version tag must be re-evaluated before serving the part");
+        assert_eq!(denied.code(), &S3ErrorCode::AccessDenied);
+
+        let version_policy = serde_json::json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Principal":{"AWS":"*"},"Action":actions,"Resource":format!("arn:aws:s3:::{bucket}/{key}")},
+            {"Effect":"Deny","Principal":{"AWS":"*"},"Action":actions,"Resource":format!("arn:aws:s3:::{bucket}/{key}"),
+             "Condition":{"StringEquals":{"s3:versionid":version_id}}}
+        ]});
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                BUCKET_POLICY_CONFIG,
+                serde_json::to_vec(&version_policy).expect("serialize version policy"),
+            )
+            .await
+            .expect("publish version policy");
+        let mut second = envelope();
+        authorize_get_part(&slot, &mut second, &bucket, key)
+            .await
+            .expect("early authorization does not know the completed version yet");
+        let denied = usecase
+            .execute_get_part(second, get_part_input(&bucket, key, &upload_id, 1, None))
+            .await
+            .expect_err("s3:versionid deny on the completed version must apply");
+        assert_eq!(denied.code(), &S3ErrorCode::AccessDenied);
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn get_part_checksum_headers_require_checksum_mode() {
+    use rustfs_gateway_stream::Body;
+
+    run_large_stack_test("get-part-checksum-mode", || async {
+        let store = shared_gating_ecstore().await;
+        let usecase = DefaultMultipartUsecase::with_context(Some(shared_gating_ambient().await));
+        let bucket = format!("get-part-checksum-{}", Uuid::new_v4().simple());
+        let key = "checksum-part";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create test bucket");
+        let upload = store
+            .new_multipart_upload(
+                &bucket,
+                key,
+                &ObjectOptions {
+                    want_checksum: Some(rustfs_rio::Checksum {
+                        checksum_type: rustfs_rio::ChecksumType::SHA256,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create active checksummed upload");
+        let upload_id = upload.upload_id;
+        let checksum = "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-checksum-sha256", HeaderValue::from_static(checksum));
+        let uploaded = usecase
+            .execute_upload_part_with_audit(
+                path_envelope_with_headers(Method::PUT, &bucket, key, headers),
+                UploadPartWriteInput {
+                    target: UploadPartTarget::Legacy {
+                        bucket: bucket.clone(),
+                        key: key.to_owned(),
+                        upload_id: upload_id.clone(),
+                    },
+                    part_number: 1,
+                    content_length: Some(3),
+                    body: Some(Body::from(Bytes::from_static(b"abc"))),
+                    trailing_headers: None,
+                    frame_trailers: None,
+                    content_md5: None,
+                    checksum_algorithm: Some("SHA256".to_owned()),
+                    checksum_crc32: None,
+                    checksum_crc32c: None,
+                    checksum_crc64nvme: None,
+                    checksum_sha1: None,
+                    checksum_sha256: Some(checksum.to_owned()),
+                    sse_customer_algorithm: None,
+                    sse_customer_key: None,
+                    sse_customer_key_md5: None,
+                },
+            )
+            .await
+            .expect("upload checksummed part");
+
+        let plain = get_part(&usecase, &bucket, key, &upload_id, 1, None)
+            .await
+            .expect("active part without checksum mode");
+        assert_eq!(plain.output.checksum_sha256, None);
+        assert_eq!(body_bytes(plain.output.body.expect("plain active body")).await, b"abc");
+        let enabled = get_part_with_checksum_mode(&usecase, &bucket, key, &upload_id, None)
+            .await
+            .expect("active checksum-mode part");
+        assert_eq!(enabled.output.checksum_sha256.as_deref(), Some(checksum));
+        assert_eq!(body_bytes(enabled.output.body.expect("enabled active body")).await, b"abc");
+        let ranged = get_part_with_checksum_mode(&usecase, &bucket, key, &upload_id, Some("bytes=1-2"))
+            .await
+            .expect("active ranged checksum-mode part");
+        assert_eq!(ranged.output.checksum_sha256, None);
+        assert_eq!(body_bytes(ranged.output.body.expect("ranged active body")).await, b"bc");
+
+        store
+            .clone()
+            .complete_multipart_upload(
+                &bucket,
+                key,
+                &upload_id,
+                vec![CompletePart {
+                    part_num: 1,
+                    etag: uploaded.e_tag.clone(),
+                    checksum_sha256: Some(checksum.to_owned()),
+                    ..Default::default()
+                }],
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("complete checksummed upload");
+        let completed_plain = get_part(&usecase, &bucket, key, &upload_id, 1, None)
+            .await
+            .expect("completed part without checksum mode");
+        assert_eq!(completed_plain.output.checksum_sha256, None);
+        assert_eq!(body_bytes(completed_plain.output.body.expect("plain completed body")).await, b"abc");
+        let completed_enabled = get_part_with_checksum_mode(&usecase, &bucket, key, &upload_id, None)
+            .await
+            .expect("completed checksum-mode part");
+        assert_eq!(completed_enabled.output.checksum_sha256.as_deref(), Some(checksum));
+        assert_eq!(body_bytes(completed_enabled.output.body.expect("enabled completed body")).await, b"abc");
+        let completed_ranged = get_part_with_checksum_mode(&usecase, &bucket, key, &upload_id, Some("bytes=1-2"))
+            .await
+            .expect("completed ranged checksum-mode part");
+        assert_eq!(completed_ranged.output.checksum_sha256, None);
+        assert_eq!(body_bytes(completed_ranged.output.body.expect("ranged completed body")).await, b"bc");
     });
 }

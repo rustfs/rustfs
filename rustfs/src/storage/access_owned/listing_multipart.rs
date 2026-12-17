@@ -151,21 +151,44 @@ fn authorize_get_part_erased<'a>(
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         let bucket_generation = load_bucket_generation(server_ctx, req, bucket).await;
-        let req_info = req_info_mut(req)?;
-        req_info.bucket = Some(bucket.to_owned());
-        req_info.object = Some(key.to_owned());
-        req_info.version_id = None;
-
-        for action in [
-            S3Action::GetObjectAction,
-            S3Action::GetIncompleteUploadAction,
-            S3Action::GetObjectVersionAction,
-        ] {
-            authorize_request(req, Action::S3Action(action)).await?;
-        }
+        authorize_get_part_target(req, bucket, key, None).await?;
         req.install_bucket_generation(bucket_generation?);
         Ok(())
     })
+}
+
+/// Re-checks the three GetPart actions against the object version a completed
+/// upload actually published, so version and existing-object-tag conditions do
+/// not keep evaluating against the current version selected before `uploadId`
+/// was resolved.
+pub(crate) fn authorize_get_part_version<'a, R: AuthorizationRequest + ?Sized>(
+    req: &'a mut R,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move { authorize_get_part_target(req.as_dyn_mut(), bucket, key, version_id).await })
+}
+
+async fn authorize_get_part_target<R: AuthorizationRequest + ?Sized>(
+    req: &mut R,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+) -> S3Result<()> {
+    let req_info = req_info_mut(req)?;
+    req_info.bucket = Some(bucket.to_owned());
+    req_info.object = Some(key.to_owned());
+    req_info.version_id = version_id.map(str::to_owned);
+
+    for action in [
+        S3Action::GetObjectAction,
+        S3Action::GetIncompleteUploadAction,
+        S3Action::GetObjectVersionAction,
+    ] {
+        authorize_request(req, Action::S3Action(action)).await?;
+    }
+    Ok(())
 }
 
 /// Authorizes Abort on the object and installs the bucket generation captured before the decision.

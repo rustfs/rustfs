@@ -26,6 +26,7 @@ use crate::app::storage_api::multipart_usecase::{
     ActiveMultipartPart, CompletedMultipartObject, GetObjectReader, validate_bucket_exists, validate_object_key,
     validate_sse_headers_for_read, validate_ssec_for_read,
 };
+use crate::storage::access_owned::listing_multipart::authorize_get_part_version;
 use bytes::Bytes;
 use futures::{FutureExt as _, future::BoxFuture};
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -58,6 +59,14 @@ fn invalid_range() -> S3Error {
 
 fn internal_part_error() -> S3Error {
     S3Error::with_message(S3ErrorCode::InternalError, "Stored multipart part metadata is inconsistent")
+}
+
+pub(super) fn map_active_part_error(error: StorageError) -> S3Error {
+    match error {
+        StorageError::PartMissingOrCorrupt => ApiError::from(error).into(),
+        StorageError::FileNotFound | StorageError::ObjectNotFound(_, _) => no_such_part(),
+        error => map_get_object_reader_error(error).into(),
+    }
 }
 
 fn invalid_part_number() -> S3Error {
@@ -252,6 +261,7 @@ struct PartAnswerParts {
     status: gateway_dto::MultipartUploadStatus,
     content_length: i64,
     content_range: Option<String>,
+    checksum_requested: bool,
     body: ByteStream,
 }
 
@@ -271,6 +281,7 @@ async fn build_part_answer(
         status,
         content_length,
         content_range,
+        checksum_requested,
         body,
     } = parts;
 
@@ -312,9 +323,9 @@ async fn build_part_answer(
         storage_class: Some(gateway_dto::StorageClass::custom(storage_class)),
         ..Default::default()
     };
-    // A partial-part response has no full-part checksum header (live S3 omits
-    // it whenever the answer carries Content-Range).
-    if content_range.is_none() {
+    // Full-part responses carry checksums only when the caller opted in with
+    // `x-amz-checksum-mode: ENABLED`; partial responses never do.
+    if checksum_requested && content_range.is_none() {
         apply_part_checksums(&mut output, checksums.as_ref());
     }
 
@@ -390,11 +401,20 @@ fn select_completed_part(info: &StorageObjectInfo, part_number: usize) -> S3Resu
         let size = part_logical_size(info, part)?;
         part_start = part_start.checked_add(size).ok_or_else(internal_part_error)?;
     }
+    let checksums = match selected.checksums.clone() {
+        Some(checksums) => Some(checksums),
+        None => {
+            let (checksums, _) = info
+                .decrypt_checksums(part_number, &HeaderMap::new())
+                .map_err(ApiError::from)?;
+            (!checksums.is_empty()).then_some(checksums)
+        }
+    };
     Ok(CompletedPartSelection {
         part_size,
         part_start,
         etag: selected.etag.clone(),
-        checksums: selected.checksums.clone(),
+        checksums,
     })
 }
 
@@ -403,7 +423,7 @@ impl DefaultMultipartUsecase {
     /// that a completed upload published (`COMPLETED`).
     pub(crate) fn execute_get_part<'a>(
         &'a self,
-        envelope: RequestEnvelope,
+        mut envelope: RequestEnvelope,
         input: gateway_dto::GetPartInput,
     ) -> BoxFuture<'a, S3Result<Answered<gateway_dto::GetPartOutput>>> {
         async move {
@@ -416,6 +436,7 @@ impl DefaultMultipartUsecase {
                 return Err(invalid_part_number());
             };
             let request_range = request_range_spec(input.range.as_ref())?;
+            let checksum_requested = input.checksum_mode.as_ref().is_some_and(|mode| mode.as_str() == "ENABLED");
 
             let Some(store) = self.object_store() else {
                 return Err(s3_error!(InternalError, "Not init"));
@@ -449,7 +470,7 @@ impl DefaultMultipartUsecase {
                 GetPartUploadRecord::Completed { object, .. } => {
                     return self
                         .answer_completed_get_part(
-                            &envelope,
+                            &mut envelope,
                             &store,
                             bucket,
                             key,
@@ -457,6 +478,7 @@ impl DefaultMultipartUsecase {
                             request_range.as_ref(),
                             principal.as_ref(),
                             store_headers,
+                            checksum_requested,
                             *object,
                         )
                         .await;
@@ -486,7 +508,16 @@ impl DefaultMultipartUsecase {
                 .await;
             match active_result {
                 Ok(Some(part)) => {
-                    answer_active_part(&envelope, bucket, key, part, request_range.as_ref(), principal.as_ref()).await
+                    answer_active_part(
+                        &envelope,
+                        bucket,
+                        key,
+                        part,
+                        request_range.as_ref(),
+                        principal.as_ref(),
+                        checksum_requested,
+                    )
+                    .await
                 }
                 Ok(None) => Err(no_such_part()),
                 Err(StorageError::InvalidUploadID(..)) => {
@@ -498,7 +529,7 @@ impl DefaultMultipartUsecase {
                         return Err(no_such_upload());
                     };
                     self.answer_completed_get_part(
-                        &envelope,
+                        &mut envelope,
                         &store,
                         bucket,
                         key,
@@ -506,14 +537,12 @@ impl DefaultMultipartUsecase {
                         request_range.as_ref(),
                         principal.as_ref(),
                         store_headers,
+                        checksum_requested,
                         object,
                     )
                     .await
                 }
-                Err(StorageError::PartMissingOrCorrupt | StorageError::FileNotFound | StorageError::ObjectNotFound(_, _)) => {
-                    Err(no_such_part())
-                }
-                Err(error) => Err(map_get_object_reader_error(error).into()),
+                Err(error) => Err(map_active_part_error(error)),
             }
         }
         .boxed()
@@ -522,7 +551,7 @@ impl DefaultMultipartUsecase {
     #[allow(clippy::too_many_arguments)]
     async fn answer_completed_get_part(
         &self,
-        envelope: &RequestEnvelope,
+        envelope: &mut RequestEnvelope,
         store: &Arc<ECStore>,
         bucket: &str,
         key: &str,
@@ -530,9 +559,12 @@ impl DefaultMultipartUsecase {
         request_range: Option<&HTTPRangeSpec>,
         principal: Option<&SseKmsPrincipal>,
         store_headers: HeaderMap,
+        checksum_requested: bool,
         completed: CompletedMultipartObject,
     ) -> S3Result<Answered<gateway_dto::GetPartOutput>> {
         let info = completed.info;
+        let completed_version = s3_response_version_id(info.version_id);
+        authorize_get_part_version(envelope, bucket, key, completed_version.as_deref()).await?;
         let selection = select_completed_part(&info, part_number)?;
         let (content_length, content_range, range_offset, range_length) = resolve_part_range(request_range, selection.part_size)?;
         validate_sse_headers_for_read(info.user_defined.as_ref(), envelope.headers())?;
@@ -626,6 +658,7 @@ impl DefaultMultipartUsecase {
                 status: gateway_dto::MultipartUploadStatus::COMPLETED,
                 content_length,
                 content_range,
+                checksum_requested,
                 body,
             },
         )
@@ -663,6 +696,7 @@ async fn answer_active_part(
     part: ActiveMultipartPart,
     request_range: Option<&HTTPRangeSpec>,
     principal: Option<&SseKmsPrincipal>,
+    checksum_requested: bool,
 ) -> S3Result<Answered<gateway_dto::GetPartOutput>> {
     let active: ActiveMultipartPart = part;
     let part_size = active.part.actual_size;
@@ -685,6 +719,7 @@ async fn answer_active_part(
             status: gateway_dto::MultipartUploadStatus::IN_PROGRESS,
             content_length,
             content_range,
+            checksum_requested,
             body,
         },
     )
