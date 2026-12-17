@@ -3414,9 +3414,22 @@ impl LocalDisk {
                         || purge.object != object
                         || purge.bucket_incarnation != Some(incarnation)
                         || journal.predecessors.contains(&purge.transaction)
-                        || !crate::disk::purges_marker(purge, &marker)
                     {
                         return Err(DiskError::OutdatedXLMeta);
+                    }
+                    let removed =
+                        crate::disk::purged_marker_generation(purge, transaction, &marker).ok_or(DiskError::OutdatedXLMeta)?;
+                    if removed != &marker {
+                        // Never accept a modified remote proof against a
+                        // different generation recorded by this drive.
+                        let local = self
+                            .delete_recovery_inspect_owned(volume, object, purge.transaction, owner.clone())
+                            .await?;
+                        if local.state != DeleteRecoveryState::Absent
+                            && local.journal.as_ref().is_none_or(|j| !crate::disk::purges_marker(j, removed))
+                        {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
                     }
                 } else if observed.current_digest == journal.original_digest {
                     if journal.target_digest.is_some() {

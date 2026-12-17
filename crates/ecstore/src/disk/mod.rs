@@ -3646,6 +3646,22 @@ pub(crate) fn marker_identity(authority: &DeleteRecoveryJournal, incarnation: Uu
     Some(expected)
 }
 
+// A metadata update may change the digest without changing a versioned
+// marker's ID. The reused null slot also needs a timestamp or a causal edge.
+pub(crate) fn purged_marker_generation<'a>(
+    purge: &'a DeleteRecoveryJournal,
+    creation: Uuid,
+    marker: &DeleteRecoveryVersionIdentity,
+) -> Option<&'a DeleteRecoveryVersionIdentity> {
+    let id = marker.version_id.unwrap_or_default();
+    purge.original_versions.iter().find(|v| {
+        v.deleted
+            && v.version_id.unwrap_or_default() == id
+            && (!id.is_nil() || v.mod_time == marker.mod_time || purge.predecessors.contains(&creation))
+            && purges_marker(purge, v)
+    })
+}
+
 // A certified purge of this exact marker supersedes creation. Leave the
 // purge's own adoption, batch validation and finishing to normal settlement.
 pub(crate) fn purges_marker(journal: &DeleteRecoveryJournal, marker: &DeleteRecoveryVersionIdentity) -> bool {
