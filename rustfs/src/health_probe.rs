@@ -46,7 +46,7 @@ pub async fn execute_health_probe(opts: &HealthProbeOpts) -> Result<()> {
     };
 
     let (host, port) = resolve_local_listen_address(&opts.address)?;
-    let use_tls = snapshot.as_ref().is_some_and(|snap| snap.server.is_some())
+    let use_tls = snapshot.as_ref().is_some_and(snapshot_has_tls_material)
         || opts.client_cert.is_some()
         || opts.client_key.is_some()
         || opts.insecure;
@@ -123,6 +123,13 @@ pub async fn execute_health_probe(opts: &HealthProbeOpts) -> Result<()> {
     } else {
         Err(Error::other(format!("probe {url} returned HTTP {}: {snippet}", status.as_u16())))
     }
+}
+
+fn snapshot_has_tls_material(snap: &TlsMaterialSnapshot) -> bool {
+    snap.server.is_some()
+        || !snap.outbound.root_ca_pem.is_empty()
+        || snap.outbound.mtls_identity.is_some()
+        || snap.server_client_ca_pem.is_some()
 }
 
 async fn load_client_identity(
@@ -402,5 +409,36 @@ mod tests {
         execute_health_probe(&opts)
             .await
             .expect("insecure loopback mTLS probe must succeed");
+    }
+
+    #[tokio::test]
+    async fn strict_mtls_probe_uses_https_for_client_only_tls_path() {
+        let pki = build_mtls_test_pki(vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(RUSTFS_CA_CERT), &pki.ca_pem).unwrap();
+        std::fs::write(dir.path().join(RUSTFS_CLIENT_CERT_FILENAME), &pki.client_cert_pem).unwrap();
+        std::fs::write(dir.path().join(RUSTFS_CLIENT_KEY_FILENAME), &pki.client_key_pem).unwrap();
+
+        let addr = spawn_strict_mtls_server(&pki, "/health/ready").await;
+        let mut opts = default_opts();
+        opts.ready = true;
+        opts.address = format!(":{}", addr.port());
+        opts.tls_path = Some(dir.path().display().to_string());
+        execute_health_probe(&opts)
+            .await
+            .expect("client-only --tls-path without server cert/key must still use HTTPS mTLS");
+    }
+
+    #[tokio::test]
+    async fn empty_tls_path_does_not_force_https() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr = spawn_http_server("/health/ready", "200 OK", r#"{"ready":true}"#).await;
+        let mut opts = default_opts();
+        opts.ready = true;
+        opts.address = format!(":{}", addr.port());
+        opts.tls_path = Some(dir.path().display().to_string());
+        execute_health_probe(&opts)
+            .await
+            .expect("empty --tls-path directory must stay on plain HTTP");
     }
 }
