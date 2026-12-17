@@ -12102,62 +12102,73 @@ mod tests {
         const PARITY: usize = 2;
         let bucket = "absence-cutoff-bucket";
         let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
-        for allow_early_stop in [true, false] {
-            let object = format!("missing/absence-cutoff-{allow_early_stop}");
-            // The first drive the bounded fan-out dispatches hangs on every path.
-            let hung_disk = bounded_metadata_fanout_order(bucket, &object, DISKS, PARITY)[0];
-            let hung = rename_fanout_barrier::arm(&object, hung_disk, rename_fanout_barrier::PHASE_READ_VERSION);
-            let tracker = rename_fanout_barrier::observe_tasks(&object);
-            let calls = disk_call_counters::observe(&object);
-            let result = tokio::time::timeout(
-                BARRIER_PAUSE_GUARD,
-                SetDisks::read_metadata_for_object_lookup(
-                    &disks,
-                    bucket,
-                    &object,
-                    "",
-                    true,
-                    false,
-                    allow_early_stop,
-                    PARITY,
-                    false,
-                    true,
-                ),
-            )
-            .await
-            .expect("a decided absence must not wait for the hung drive")
-            .expect("metadata fan-out should resolve");
-            assert!(hung.is_paused(), "the hung drive must have been dispatched");
-            assert_eq!(calls.for_disk(disk_call_counters::KIND_READ_VERSION, hung_disk), 1);
-            assert!(
-                result.slots[hung_disk].result.is_none(),
-                "the hung drive is left pending, not timed out (early_stop={allow_early_stop})"
-            );
-            assert!(
-                result
-                    .slots
-                    .iter()
-                    .all(|slot| matches!(slot.result, None | Some(Err(DiskError::FileNotFound)))),
-                "only absences and pending drives: {:?}",
-                result.slots
-            );
-            let absent = result
-                .slots
-                .iter()
-                .filter(|slot| matches!(slot.result, Some(Err(DiskError::FileNotFound))))
-                .count();
-            assert!(absent >= decided_absence_quorum(DISKS, PARITY));
-            if allow_early_stop {
-                assert_eq!(tracker.running(), 0, "the early-stop fan-out drains its cancelled reads");
-            }
-            let (parts, errs, _) = result.into_legacy();
-            assert_eq!(errs[hung_disk], Some(DiskError::Timeout), "an unanswered drive is unavailable");
-            assert!(matches!(
-                SetDisks::evaluate_object_quorum(&parts, &errs, PARITY),
-                Err(MetadataQuorumFailure::DiskReplies(DiskError::FileNotFound))
-            ));
-            drop(hung);
-        }
+        // Pin the early-stop flags so `allow_early_stop = true` really takes
+        // the bounded early-stop fan-out.
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE, Some("true")),
+                (ENV_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT, Some("true")),
+            ],
+            async {
+                for allow_early_stop in [true, false] {
+                    let object = format!("missing/absence-cutoff-{allow_early_stop}");
+                    // The first drive the bounded fan-out dispatches hangs on every path.
+                    let hung_disk = bounded_metadata_fanout_order(bucket, &object, DISKS, PARITY)[0];
+                    let hung = rename_fanout_barrier::arm(&object, hung_disk, rename_fanout_barrier::PHASE_READ_VERSION);
+                    let tracker = rename_fanout_barrier::observe_tasks(&object);
+                    let calls = disk_call_counters::observe(&object);
+                    let result = tokio::time::timeout(
+                        BARRIER_PAUSE_GUARD,
+                        SetDisks::read_metadata_for_object_lookup(
+                            &disks,
+                            bucket,
+                            &object,
+                            "",
+                            true,
+                            false,
+                            allow_early_stop,
+                            PARITY,
+                            false,
+                            true,
+                        ),
+                    )
+                    .await
+                    .expect("a decided absence must not wait for the hung drive")
+                    .expect("metadata fan-out should resolve");
+                    assert!(hung.is_paused(), "the hung drive must have been dispatched");
+                    assert_eq!(calls.for_disk(disk_call_counters::KIND_READ_VERSION, hung_disk), 1);
+                    assert!(
+                        result.slots[hung_disk].result.is_none(),
+                        "the hung drive is left pending, not timed out (early_stop={allow_early_stop})"
+                    );
+                    assert!(
+                        result
+                            .slots
+                            .iter()
+                            .all(|slot| matches!(slot.result, None | Some(Err(DiskError::FileNotFound)))),
+                        "only absences and pending drives: {:?}",
+                        result.slots
+                    );
+                    let absent = result
+                        .slots
+                        .iter()
+                        .filter(|slot| matches!(slot.result, Some(Err(DiskError::FileNotFound))))
+                        .count();
+                    assert!(absent >= decided_absence_quorum(DISKS, PARITY));
+                    if allow_early_stop {
+                        assert_eq!(tracker.running(), 0, "the early-stop fan-out drains its cancelled reads");
+                    }
+                    let (parts, errs, _) = result.into_legacy();
+                    assert_eq!(errs[hung_disk], Some(DiskError::Timeout), "an unanswered drive is unavailable");
+                    assert!(matches!(
+                        SetDisks::evaluate_object_quorum(&parts, &errs, PARITY),
+                        Err(MetadataQuorumFailure::DiskReplies(DiskError::FileNotFound))
+                    ));
+                    drop(hung);
+                }
+            },
+        )
+        .await;
         drop(dirs);
     }
 
@@ -12210,27 +12221,103 @@ mod tests {
         assert!(result.is_complete());
         assert!(matches!(result.slots[0].result, Some(Err(DiskError::FileNotFound))));
 
-        let object = "missing/absence-cutoff-off-early-stop".to_string();
-        let hung_disk = bounded_metadata_fanout_order(bucket, &object, DISKS, PARITY)[0];
-        let hung = rename_fanout_barrier::arm(&object, hung_disk, rename_fanout_barrier::PHASE_READ_VERSION);
-        let started = std::time::Instant::now();
-        let result = tokio::time::timeout(
-            BARRIER_PAUSE_GUARD,
-            SetDisks::read_metadata_for_object_lookup(&disks, bucket, &object, "", true, false, true, PARITY, false, false),
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE, Some("true")),
+                (ENV_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT, Some("true")),
+            ],
+            async {
+                let object = "missing/absence-cutoff-off-early-stop".to_string();
+                let hung_disk = bounded_metadata_fanout_order(bucket, &object, DISKS, PARITY)[0];
+                let hung = rename_fanout_barrier::arm(&object, hung_disk, rename_fanout_barrier::PHASE_READ_VERSION);
+                let started = std::time::Instant::now();
+                let result = tokio::time::timeout(
+                    BARRIER_PAUSE_GUARD,
+                    SetDisks::read_metadata_for_object_lookup(
+                        &disks, bucket, &object, "", true, false, true, PARITY, false, false,
+                    ),
+                )
+                .await
+                .expect("the straggler grace bounds the wait")
+                .expect("metadata fan-out should resolve");
+                // The absence cutoff would return without sleeping; only the
+                // straggler grace can release this read.
+                assert!(
+                    started.elapsed() >= crate::set_disk::core::metadata_read::METADATA_POST_QUORUM_STRAGGLER_GRACE,
+                    "without the cutoff the hung drive is cut off by the straggler grace, after {:?}",
+                    started.elapsed()
+                );
+                assert!(result.slots[hung_disk].result.is_none());
+                drop(hung);
+            },
         )
-        .await
-        .expect("the straggler grace bounds the wait")
-        .expect("metadata fan-out should resolve");
-        // The absence cutoff would return without sleeping; only the 250 ms
-        // straggler grace can release this read.
-        assert!(
-            started.elapsed() >= std::time::Duration::from_millis(250),
-            "without the cutoff the hung drive is cut off by the straggler grace, after {:?}",
-            started.elapsed()
-        );
-        assert!(result.slots[hung_disk].result.is_none());
-        drop(hung);
+        .await;
         drop(dirs);
+    }
+
+    /// The full-wait fan-out (unlocked pool lookups) counts an absence cutoff
+    /// as a `not_found` early stop, with the drives it stopped waiting for as
+    /// saved responses, like the early-stop fan-out.
+    #[test]
+    #[serial_test::serial]
+    fn full_wait_absence_cutoff_records_a_not_found_early_stop() {
+        use crate::test_metrics::CapturingRecorder;
+        const DISKS: usize = 12;
+        const PARITY: usize = 2;
+        let bucket = "absence-cutoff-metrics-bucket";
+        let object = "missing/absence-cutoff-metrics";
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("absence cutoff metrics runtime");
+        let recorder = CapturingRecorder::default();
+        let previous = rustfs_io_metrics::get_stage_metrics_enabled();
+        rustfs_io_metrics::set_get_stage_metrics_enabled(true);
+        let cancelled = metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
+                let hung = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_READ_VERSION);
+                let result = tokio::time::timeout(
+                    BARRIER_PAUSE_GUARD,
+                    SetDisks::read_metadata_for_object_lookup(
+                        &disks, bucket, object, "", true, false, false, PARITY, false, true,
+                    ),
+                )
+                .await
+                .expect("a decided absence must not wait for the hung drive")
+                .expect("metadata fan-out should resolve");
+                drop(hung);
+                drop(dirs);
+                result.slots.iter().filter(|slot| slot.result.is_none()).count()
+            })
+        });
+        rustfs_io_metrics::set_get_stage_metrics_enabled(previous);
+        assert!(cancelled >= 1, "the hung drive is left unanswered");
+        assert_eq!(
+            recorder.counter_value(
+                "rustfs_io_get_object_metadata_early_stop_total",
+                &[
+                    ("path", GET_OBJECT_PATH_LEGACY_DUPLEX),
+                    ("decision", "hit"),
+                    ("reason", crate::diagnostics::get::GET_METADATA_EARLY_STOP_REASON_NOT_FOUND),
+                ],
+            ),
+            1
+        );
+        assert_eq!(
+            recorder.histogram_values(
+                "rustfs_io_get_object_metadata_early_stop_saved_responses",
+                &[("path", GET_OBJECT_PATH_LEGACY_DUPLEX)],
+            ),
+            vec![cancelled as f64]
+        );
+        assert_eq!(
+            recorder.histogram_values(
+                "rustfs_io_get_object_metadata_fanout_cancelled",
+                &[("path", GET_OBJECT_PATH_LEGACY_DUPLEX)],
+            ),
+            vec![cancelled as f64]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

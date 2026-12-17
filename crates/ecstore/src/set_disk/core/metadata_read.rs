@@ -885,7 +885,7 @@ const BOUNDED_FANOUT_MULTI_PENDING_HEDGE_DELAY: Duration = Duration::from_millis
 /// Post-quorum straggler grace once all disks have been queried and a valid,
 /// conflict-free read quorum has already been observed. Prevents hung drives
 /// from pinning GET latency to the full 5s drive metadata timeout.
-const METADATA_POST_QUORUM_STRAGGLER_GRACE: Duration = Duration::from_millis(250);
+pub(in crate::set_disk) const METADATA_POST_QUORUM_STRAGGLER_GRACE: Duration = Duration::from_millis(250);
 /// Post-quorum straggler grace for non-healing full-wait metadata reads
 /// once a verified, conflict-free write/read quorum has already replied.
 const FULL_WAIT_POST_QUORUM_STRAGGLER_GRACE: Duration = Duration::from_millis(350);
@@ -1374,8 +1374,9 @@ impl SetDisks {
                     && absence.is_decided(disks.len(), default_parity_count, !version_id.is_empty())
                 {
                     // The slower drives cannot change the not-found answer.
-                    // Leave their slots pending, as a valid-quorum early stop
-                    // does: they did not time out.
+                    // Their slots stay unanswered: legacy readers see them as
+                    // unavailable (Timeout), but they are not recorded as
+                    // stalled stragglers below.
                     absence_decided = true;
                     break;
                 }
@@ -1435,6 +1436,16 @@ impl SetDisks {
         });
         let cancelled = slots.iter().filter(|slot| slot.result.is_none()).count();
         if observe {
+            if absence_decided {
+                // Count the cutoff like the early-stop fan-out's, so unlocked
+                // pool lookups show up beside locked reads.
+                let metrics_path = metadata_metrics_path(bucket);
+                rustfs_io_metrics::record_get_object_metadata_early_stop_hit(
+                    metrics_path,
+                    GET_METADATA_EARLY_STOP_REASON_NOT_FOUND,
+                );
+                rustfs_io_metrics::record_get_object_metadata_early_stop_saved_responses(metrics_path, cancelled);
+            }
             rustfs_io_metrics::record_get_object_metadata_fanout_lifecycle(
                 metadata_metrics_path(bucket),
                 scheduled_count,
