@@ -18,11 +18,15 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::types::{CorsConfiguration, CorsRule};
 use bytes::Bytes;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Barrier;
 use tracing::{info, warn};
 
 const BUCKET: &str = "conditional-put-race-bucket";
 const BUCKET_METADATA_RELOAD_BUCKET: &str = "bucket-metadata-reload-barrier";
+const IF_MATCH_WRITERS: usize = 8;
+const IF_MATCH_INCREMENTS: usize = 10;
+const IF_MATCH_MAX_ATTEMPTS: usize = 500;
 
 async fn cleanup_object(client: &Client, key: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     client.delete_object().bucket(BUCKET).key(key).send().await?;
@@ -36,6 +40,34 @@ async fn assert_bucket_cors_missing(client: &Client) {
             assert_eq!(error.err().meta().code(), Some("NoSuchCORSConfiguration"));
         }
         result => panic!("expected the peer to report a missing CORS configuration: {result:?}"),
+    }
+}
+
+async fn conditional_if_match_put(
+    client: &Client,
+    key: &str,
+    data: &[u8],
+    etag: &str,
+) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+    let result = client
+        .put_object()
+        .bucket(BUCKET)
+        .key(key)
+        .body(Bytes::copy_from_slice(data).into())
+        .if_match(etag)
+        .send()
+        .await;
+
+    match result {
+        Ok(response) => {
+            let etag = response
+                .e_tag()
+                .map(str::to_owned)
+                .ok_or_else(|| std::io::Error::other("If-Match PUT response did not include an ETag"))?;
+            Ok(Some(etag))
+        }
+        Err(SdkError::ServiceError(error)) if error.err().meta().code() == Some("PreconditionFailed") => Ok(None),
+        Err(error) => Err(format!("If-Match PUT failed unexpectedly: {error:?}").into()),
     }
 }
 
@@ -350,5 +382,224 @@ async fn test_bucket_cors_write_is_visible_on_peer_before_response() -> Result<(
         .await?;
     assert_bucket_cors_missing(&reader).await;
     writer.delete_bucket().bucket(BUCKET_METADATA_RELOAD_BUCKET).send().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_if_match_put_race_cluster_exactly_one_winner() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    crate::common::init_logging();
+    info!("Starting cluster If-Match conditional PUT race test");
+
+    let mut cluster = RustFSTestClusterEnvironment::new(4).await?;
+    cluster.start().await?;
+    cluster.create_test_bucket(BUCKET).await?;
+    let clients = cluster.create_all_clients()?;
+
+    const ROUNDS: usize = 5;
+    for round in 1..=ROUNDS {
+        let key = format!("if-match-race-{}-{round}", std::process::id());
+        let initial = clients[0]
+            .put_object()
+            .bucket(BUCKET)
+            .key(&key)
+            .body(Bytes::from_static(b"initial").into())
+            .send()
+            .await
+            .map_err(|error| format!("round {round} initial PUT failed: {error:?}"))?;
+        let initial_etag = initial
+            .e_tag()
+            .map(str::to_owned)
+            .ok_or_else(|| std::io::Error::other("initial PUT response did not include an ETag"))?;
+
+        let barrier = Arc::new(Barrier::new(clients.len()));
+        let mut handles = Vec::with_capacity(clients.len());
+        for (client_id, client) in clients.iter().enumerate() {
+            let client = client.clone();
+            let barrier = Arc::clone(&barrier);
+            let key = key.clone();
+            let etag = initial_etag.clone();
+            let body = format!("winner-{client_id}-round-{round}").into_bytes();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let result = conditional_if_match_put(&client, &key, &body, &etag).await;
+                (client_id, body, result)
+            }));
+        }
+
+        let mut winners = Vec::new();
+        for handle in handles {
+            let (client_id, body, result) = handle
+                .await
+                .map_err(|error| format!("round {round} If-Match PUT task failed: {error}"))?;
+            if let Some(response_etag) = result? {
+                winners.push((client_id, body, response_etag));
+            }
+        }
+        assert_eq!(
+            winners.len(),
+            1,
+            "round {round}: expected exactly one If-Match winner across nodes, got clients {:?}",
+            winners.iter().map(|(client_id, _, _)| *client_id).collect::<Vec<_>>()
+        );
+        let (winner_client, winner_body, winner_etag) = winners.remove(0);
+        info!("Round {round}: client {winner_client} won with ETag {winner_etag}");
+
+        for (node, client) in clients.iter().enumerate() {
+            let response = client
+                .get_object()
+                .bucket(BUCKET)
+                .key(&key)
+                .send()
+                .await
+                .map_err(|error| format!("round {round} node {node} GET failed: {error:?}"))?;
+            let served_etag = response.e_tag().unwrap_or_default().to_owned();
+            let served_body = response
+                .body
+                .collect()
+                .await
+                .map_err(|error| format!("round {round} node {node} GET body failed: {error:?}"))?
+                .into_bytes();
+            assert_eq!(
+                served_body.as_ref(),
+                winner_body.as_slice(),
+                "round {round} node {node} served a stale body after client {winner_client} committed"
+            );
+            assert_eq!(
+                served_etag, winner_etag,
+                "round {round} node {node} served a stale ETag after client {winner_client} committed"
+            );
+        }
+
+        cleanup_object(&clients[0], &key).await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_if_match_put_no_lost_updates_cluster() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    crate::common::init_logging();
+    info!("Starting cluster If-Match read-modify-write counter test");
+
+    let mut cluster = RustFSTestClusterEnvironment::new(4).await?;
+    cluster.start().await?;
+    cluster.create_test_bucket(BUCKET).await?;
+    let clients = cluster.create_all_clients()?;
+
+    let key = format!("if-match-counter-{}", std::process::id());
+    clients[0]
+        .put_object()
+        .bucket(BUCKET)
+        .key(&key)
+        .body(Bytes::from_static(b"0").into())
+        .send()
+        .await
+        .map_err(|error| format!("initial counter PUT failed: {error:?}"))?;
+
+    let acknowledged = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(IF_MATCH_WRITERS));
+    let mut handles = Vec::with_capacity(IF_MATCH_WRITERS);
+    for writer in 0..IF_MATCH_WRITERS {
+        let client = clients[writer % clients.len()].clone();
+        let barrier = Arc::clone(&barrier);
+        let acknowledged = Arc::clone(&acknowledged);
+        let key = key.clone();
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            for increment in 1..=IF_MATCH_INCREMENTS {
+                let mut attempt = 0usize;
+                loop {
+                    let response = client
+                        .get_object()
+                        .bucket(BUCKET)
+                        .key(&key)
+                        .send()
+                        .await
+                        .map_err(|error| format!("writer {writer} GET failed: {error:?}"))?;
+                    let etag = response
+                        .e_tag()
+                        .map(str::to_owned)
+                        .ok_or_else(|| std::io::Error::other("counter GET response did not include an ETag"))?;
+                    let body = response
+                        .body
+                        .collect()
+                        .await
+                        .map_err(|error| format!("writer {writer} GET body failed: {error:?}"))?
+                        .into_bytes();
+                    let current = std::str::from_utf8(&body)
+                        .map_err(|error| format!("writer {writer} counter is not UTF-8: {error}"))?
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|error| format!("writer {writer} counter is not an integer: {error}"))?;
+                    let next = current
+                        .checked_add(1)
+                        .ok_or_else(|| std::io::Error::other("counter overflow"))?;
+                    let payload = next.to_string().into_bytes();
+                    if conditional_if_match_put(&client, &key, &payload, &etag).await?.is_some() {
+                        acknowledged.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+
+                    attempt += 1;
+                    if attempt >= IF_MATCH_MAX_ATTEMPTS {
+                        return Err(format!(
+                            "writer {writer} exhausted {IF_MATCH_MAX_ATTEMPTS} retries on increment {increment}"
+                        )
+                        .into());
+                    }
+                    // Deterministic jitter keeps writers from retrying in lockstep without
+                    // depending on a random source in the test.
+                    let jitter = (writer % 17 + (attempt % 17) * 7 + (current % 17) * 13) % 17;
+                    let backoff_ms = u64::try_from(attempt.min(5) * 4 + jitter).unwrap_or(36);
+                    tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)).await;
+                }
+            }
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        }));
+    }
+    for handle in handles {
+        let result = handle.await.map_err(|error| format!("counter writer task failed: {error}"))?;
+        result?;
+    }
+
+    let acknowledged_count = acknowledged.load(Ordering::SeqCst);
+    assert_eq!(
+        acknowledged_count,
+        IF_MATCH_WRITERS * IF_MATCH_INCREMENTS,
+        "every counter increment should have acknowledged one swap"
+    );
+    let expected = acknowledged_count.to_string();
+    let mut final_etag: Option<String> = None;
+    for (node, client) in clients.iter().enumerate() {
+        let response = client
+            .get_object()
+            .bucket(BUCKET)
+            .key(&key)
+            .send()
+            .await
+            .map_err(|error| format!("node {node} final counter GET failed: {error:?}"))?;
+        let served_etag = response.e_tag().map(str::to_owned);
+        let served_body = response
+            .body
+            .collect()
+            .await
+            .map_err(|error| format!("node {node} final counter GET body failed: {error:?}"))?
+            .into_bytes();
+        assert_eq!(
+            std::str::from_utf8(&served_body).map_err(|error| format!("node {node} final counter is not UTF-8: {error}"))?,
+            expected,
+            "node {node} lost an acknowledged counter swap"
+        );
+        match &final_etag {
+            Some(expected_etag) => assert_eq!(
+                served_etag.as_deref(),
+                Some(expected_etag.as_str()),
+                "node {node} served a stale final counter ETag"
+            ),
+            None => final_etag = served_etag,
+        }
+    }
+
+    cleanup_object(&clients[0], &key).await?;
     Ok(())
 }
