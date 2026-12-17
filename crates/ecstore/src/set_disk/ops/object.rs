@@ -20812,8 +20812,8 @@ mod get_object_downstream_close_accounting_tests {
             legacy_completed,
             internal_cancelled,
             legacy_cancelled,
-            internal_not_found_miss,
-            legacy_not_found_miss,
+            internal_not_found_hit,
+            legacy_not_found_hit,
             internal_saved,
             legacy_saved,
         ) = metrics::with_local_recorder(&recorder, || {
@@ -20888,7 +20888,7 @@ mod get_object_downstream_close_accounting_tests {
                         "rustfs_io_get_object_metadata_early_stop_total",
                         &[
                             ("path", GET_OBJECT_PATH_INTERNAL_META),
-                            ("decision", "miss"),
+                            ("decision", "hit"),
                             ("reason", GET_METADATA_EARLY_STOP_REASON_NOT_FOUND),
                         ],
                     ),
@@ -20896,7 +20896,7 @@ mod get_object_downstream_close_accounting_tests {
                         "rustfs_io_get_object_metadata_early_stop_total",
                         &[
                             ("path", GET_OBJECT_PATH_LEGACY_DUPLEX),
-                            ("decision", "miss"),
+                            ("decision", "hit"),
                             ("reason", GET_METADATA_EARLY_STOP_REASON_NOT_FOUND),
                         ],
                     ),
@@ -20918,7 +20918,9 @@ mod get_object_downstream_close_accounting_tests {
             legacy_unknown, 0,
             "internal metadata miss must not be attributed to legacy_duplex/unknown"
         );
-        assert_eq!(internal_fanout, vec![4.0], "internal metadata fanout must retain its path label");
+        // Three of the four drives decide the absence; the fan-out stops waiting
+        // for the fourth (see MetadataAbsenceTally).
+        assert_eq!(internal_fanout, vec![3.0], "internal metadata fanout must retain its path label");
         assert!(legacy_fanout.is_empty(), "internal metadata fanout must not leak into legacy_duplex");
         assert_eq!(
             internal_scheduled,
@@ -20929,9 +20931,11 @@ mod get_object_downstream_close_accounting_tests {
             legacy_scheduled.is_empty(),
             "internal metadata lifecycle scheduled count must not leak into legacy_duplex"
         );
+        // The fourth local read may finish before the abort reaches it, so it
+        // is counted either as completed or as cancelled, never both.
         assert_eq!(
-            internal_completed,
-            vec![4.0],
+            internal_completed.len(),
+            1,
             "internal metadata lifecycle completed count must retain its path label"
         );
         assert!(
@@ -20939,30 +20943,39 @@ mod get_object_downstream_close_accounting_tests {
             "internal metadata lifecycle completed count must not leak into legacy_duplex"
         );
         assert_eq!(
-            internal_cancelled,
-            vec![0.0],
-            "internal metadata full-wait lifecycle must record zero cancellations"
+            internal_cancelled.len(),
+            1,
+            "internal metadata lifecycle cancelled count must retain its path label"
+        );
+        assert!(
+            internal_cancelled[0] <= 1.0,
+            "at most the one unanswered drive is cancelled: {internal_cancelled:?}"
+        );
+        assert_eq!(
+            internal_completed[0] + internal_cancelled[0],
+            4.0,
+            "every scheduled read is either completed or cancelled"
         );
         assert!(
             legacy_cancelled.is_empty(),
             "internal metadata lifecycle cancelled count must not leak into legacy_duplex"
         );
         assert_eq!(
-            internal_not_found_miss, 1,
-            "internal metadata not-found early-stop miss must retain its path label"
+            internal_not_found_hit, 1,
+            "internal metadata not-found early stop must retain its path label"
         );
         assert_eq!(
-            legacy_not_found_miss, 0,
-            "internal metadata not-found early-stop miss must not leak into legacy_duplex"
+            legacy_not_found_hit, 0,
+            "internal metadata not-found early stop must not leak into legacy_duplex"
         );
         assert_eq!(
             internal_saved,
-            vec![0.0],
-            "internal metadata not-found miss must record zero saved responses on internal_meta"
+            vec![1.0],
+            "internal metadata not-found early stop must record the saved response on internal_meta"
         );
         assert!(
             legacy_saved.is_empty(),
-            "internal metadata not-found miss saved responses must not leak into legacy_duplex"
+            "internal metadata not-found saved responses must not leak into legacy_duplex"
         );
     }
 }
