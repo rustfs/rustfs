@@ -100,7 +100,8 @@ def package_args(configuration):
             not isinstance(name, str) or not name or name.startswith("-") or name == "e2e_test" for name in packages
         ):
             raise ValueError("CI_PACKAGES must be a nonempty workspace package list")
-        return [part for name in sorted(set(packages)) for part in ("-p", package_spec(name))]
+        locked = locked_packages()
+        return [part for name in sorted(set(packages)) for part in ("-p", package_spec(name, locked))]
     return CONFIGURATIONS[configuration]
 
 
@@ -108,13 +109,13 @@ def locked_packages():
     return tomllib.loads((ROOT / "Cargo.lock").read_text()).get("package", [])
 
 
-def package_spec(name):
+def package_spec(name, locked):
     """Qualify a workspace package whose name also resolves to a dependency.
 
     `crates/zstd-compat` is named `zstd` to patch crates.io, so a bare `-p zstd`
     is ambiguous whenever another `zstd` version is locked.
     """
-    entries = [entry for entry in locked_packages() if entry.get("name") == name]
+    entries = [entry for entry in locked if entry.get("name") == name]
     if len(entries) <= 1:
         return name
     local = [entry for entry in entries if "source" not in entry]
