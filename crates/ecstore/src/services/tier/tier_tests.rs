@@ -9268,6 +9268,7 @@ async fn edit_and_save_rotates_credentials_while_an_active_lifecycle_rule_refere
     store.add_lifecycle_config(
         "photos",
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -9930,6 +9931,7 @@ async fn assert_lifecycle_only_reference_obeys_force(clear: bool, force: bool) {
         .await
         .expect("reference proof fixture should persist");
     let config = PersistedLifecycleConfiguration {
+        transition_default_minimum_object_size: None,
         expiry_updated_at: None,
         rules: vec![PersistedLifecycleRule {
             status: "Enabled".to_owned(),
@@ -10375,6 +10377,7 @@ async fn tier_deletion_check_reports_current_and_noncurrent_lifecycle_references
         store.add_lifecycle_config(
             "private-bucket",
             rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
+                transition_default_minimum_object_size: None,
                 expiry_updated_at: None,
                 rules: vec![rustfs_gateway_types::persistence::PersistedLifecycleRule {
                     status: "Enabled".to_string(),
@@ -10794,6 +10797,7 @@ async fn zero_reference_proof_blocks_lifecycle_transition_references() {
         new_backend_identity: None,
     };
     let config = PersistedLifecycleConfiguration {
+        transition_default_minimum_object_size: None,
         expiry_updated_at: None,
         rules: vec![PersistedLifecycleRule {
             status: "Enabled".to_owned(),
@@ -10839,6 +10843,7 @@ async fn zero_reference_proof_blocks_lifecycle_noncurrent_transition_references(
         new_backend_identity: None,
     };
     let config = PersistedLifecycleConfiguration {
+        transition_default_minimum_object_size: None,
         expiry_updated_at: None,
         rules: vec![PersistedLifecycleRule {
             status: "Enabled".to_owned(),
@@ -10888,6 +10893,7 @@ async fn zero_reference_proof_force_true_skips_lifecycle_reference_check() {
         new_backend_identity: None,
     };
     let config = PersistedLifecycleConfiguration {
+        transition_default_minimum_object_size: None,
         expiry_updated_at: None,
         rules: vec![PersistedLifecycleRule {
             status: "Enabled".to_owned(),
