@@ -51,6 +51,8 @@ pub struct OidcProviderConfig {
     pub role_policy: String,
     pub display_name: String,
     pub groups_claim: String,
+    pub allowed_groups: Vec<String>,
+    pub allowed_groups_claim: String,
     pub roles_claim: String,
     pub email_claim: String,
     pub username_claim: String,
@@ -74,6 +76,8 @@ pub struct OidcProviderConfigInput {
     pub claim_prefix: String,
     pub role_policy: String,
     pub groups_claim: String,
+    pub allowed_groups: Vec<String>,
+    pub allowed_groups_claim: String,
     pub roles_claim: String,
     pub email_claim: String,
     pub username_claim: String,
@@ -97,6 +101,8 @@ impl Default for OidcProviderConfigInput {
             claim_prefix: String::new(),
             role_policy: String::new(),
             groups_claim: OIDC_DEFAULT_GROUPS_CLAIM.to_string(),
+            allowed_groups: Vec::new(),
+            allowed_groups_claim: String::new(),
             roles_claim: OIDC_DEFAULT_ROLES_CLAIM.to_string(),
             email_claim: OIDC_DEFAULT_EMAIL_CLAIM.to_string(),
             username_claim: OIDC_DEFAULT_USERNAME_CLAIM.to_string(),
@@ -123,6 +129,8 @@ pub struct OidcProviderValidationInput {
     pub claim_prefix: String,
     pub role_policy: String,
     pub groups_claim: String,
+    pub allowed_groups: Vec<String>,
+    pub allowed_groups_claim: String,
     pub roles_claim: String,
     pub email_claim: String,
     pub username_claim: String,
@@ -148,6 +156,8 @@ impl Default for OidcProviderValidationInput {
             claim_prefix: input.claim_prefix,
             role_policy: input.role_policy,
             groups_claim: input.groups_claim,
+            allowed_groups: input.allowed_groups,
+            allowed_groups_claim: input.allowed_groups_claim,
             roles_claim: input.roles_claim,
             email_claim: input.email_claim,
             username_claim: input.username_claim,
@@ -178,6 +188,8 @@ impl From<OidcProviderValidationInput> for (String, OidcProviderConfigInput) {
             claim_prefix: input.claim_prefix,
             role_policy: input.role_policy,
             groups_claim: input.groups_claim,
+            allowed_groups: input.allowed_groups,
+            allowed_groups_claim: input.allowed_groups_claim,
             roles_claim: input.roles_claim,
             email_claim: input.email_claim,
             username_claim: input.username_claim,
@@ -235,6 +247,8 @@ impl fmt::Debug for OidcProviderConfig {
             .field("role_policy", &self.role_policy)
             .field("display_name", &self.display_name)
             .field("groups_claim", &self.groups_claim)
+            .field("allowed_groups", &self.allowed_groups)
+            .field("allowed_groups_claim", &self.allowed_groups_claim)
             .field("roles_claim", &self.roles_claim)
             .field("email_claim", &self.email_claim)
             .field("username_claim", &self.username_claim)
@@ -443,6 +457,13 @@ fn normalize_provider_config(mut config: OidcProviderConfig) -> OidcProviderConf
     config.role_policy = config.role_policy.trim().to_string();
     config.display_name = or_default(&config.display_name, &config.id);
     config.groups_claim = or_default(&config.groups_claim, OIDC_DEFAULT_GROUPS_CLAIM);
+    config.allowed_groups = config
+        .allowed_groups
+        .iter()
+        .map(|group| group.trim().to_string())
+        .filter(|group| !group.is_empty())
+        .collect();
+    config.allowed_groups_claim = config.allowed_groups_claim.trim().to_string();
     config.roles_claim = or_default(&config.roles_claim, OIDC_DEFAULT_ROLES_CLAIM);
     config.email_claim = or_default(&config.email_claim, OIDC_DEFAULT_EMAIL_CLAIM);
     config.username_claim = or_default(&config.username_claim, OIDC_DEFAULT_USERNAME_CLAIM);
@@ -500,6 +521,8 @@ fn build_provider_config(
         role_policy: input.role_policy,
         display_name: input.display_name,
         groups_claim: input.groups_claim,
+        allowed_groups: input.allowed_groups,
+        allowed_groups_claim: input.allowed_groups_claim,
         roles_claim: input.roles_claim,
         email_claim: input.email_claim,
         username_claim: input.username_claim,
@@ -573,6 +596,8 @@ pub fn upsert_persisted_provider_config(config: &mut ServerConfig, provider: &Oi
     set_kvs_value(&mut kvs, OIDC_ROLE_POLICY, provider.role_policy.clone());
     set_kvs_value(&mut kvs, OIDC_DISPLAY_NAME, provider.display_name.clone());
     set_kvs_value(&mut kvs, OIDC_GROUPS_CLAIM, provider.groups_claim.clone());
+    set_kvs_value(&mut kvs, OIDC_ALLOWED_GROUPS, provider.allowed_groups.join(","));
+    set_kvs_value(&mut kvs, OIDC_ALLOWED_GROUPS_CLAIM, provider.allowed_groups_claim.clone());
     set_kvs_value(&mut kvs, OIDC_ROLES_CLAIM, provider.roles_claim.clone());
     set_kvs_value(&mut kvs, OIDC_EMAIL_CLAIM, provider.email_claim.clone());
     set_kvs_value(&mut kvs, OIDC_USERNAME_CLAIM, provider.username_claim.clone());
@@ -732,6 +757,14 @@ pub(super) fn parse_single_provider(env_suffix: &str, id: &str) -> Option<OidcPr
         }
     };
     let roles_claim = get_env(ENV_IDENTITY_OPENID_ROLES_CLAIM);
+    let allowed_groups_str = get_env(ENV_IDENTITY_OPENID_ALLOWED_GROUPS);
+    let allowed_groups = allowed_groups_str
+        .split(',')
+        .map(str::trim)
+        .filter(|group| !group.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let allowed_groups_claim = get_env(ENV_IDENTITY_OPENID_ALLOWED_GROUPS_CLAIM).trim().to_string();
     let email_claim = {
         let v = get_env(ENV_IDENTITY_OPENID_EMAIL_CLAIM);
         if v.is_empty() {
@@ -778,6 +811,8 @@ pub(super) fn parse_single_provider(env_suffix: &str, id: &str) -> Option<OidcPr
         role_policy: get_env(ENV_IDENTITY_OPENID_ROLE_POLICY),
         display_name,
         groups_claim,
+        allowed_groups,
+        allowed_groups_claim,
         roles_claim,
         email_claim,
         username_claim,
@@ -816,6 +851,14 @@ pub(super) fn parse_single_persisted_provider(kvs: &KVS, id: &str) -> Option<Oid
     let groups_claim = kvs
         .lookup(OIDC_GROUPS_CLAIM)
         .unwrap_or_else(|| OIDC_DEFAULT_GROUPS_CLAIM.to_string());
+    let allowed_groups_str = kvs.lookup(OIDC_ALLOWED_GROUPS).unwrap_or_default();
+    let allowed_groups = allowed_groups_str
+        .split(',')
+        .map(str::trim)
+        .filter(|group| !group.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let allowed_groups_claim = kvs.lookup(OIDC_ALLOWED_GROUPS_CLAIM).unwrap_or_default().trim().to_string();
     let roles_claim = kvs
         .lookup(OIDC_ROLES_CLAIM)
         .unwrap_or_else(|| OIDC_DEFAULT_ROLES_CLAIM.to_string());
@@ -846,6 +889,8 @@ pub(super) fn parse_single_persisted_provider(kvs: &KVS, id: &str) -> Option<Oid
         role_policy: kvs.get(OIDC_ROLE_POLICY),
         display_name,
         groups_claim,
+        allowed_groups,
+        allowed_groups_claim,
         roles_claim,
         email_claim,
         username_claim,

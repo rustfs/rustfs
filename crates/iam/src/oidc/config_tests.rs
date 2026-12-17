@@ -90,6 +90,8 @@ fn test_parse_persisted_provider_config() {
     kvs.insert(ENABLE_KEY.to_string(), EnableState::On.to_string());
     kvs.insert(OIDC_ISSUER.to_string(), "https://issuer.example".to_string());
     kvs.insert(OIDC_ROLES_CLAIM.to_string(), "app_roles".to_string());
+    kvs.insert(OIDC_ALLOWED_GROUPS.to_string(), " company/devops , company/sre ".to_string());
+    kvs.insert(OIDC_ALLOWED_GROUPS_CLAIM.to_string(), " groups_direct ".to_string());
 
     cfg.0
         .entry(IDENTITY_OPENID_SUB_SYS.to_string())
@@ -103,6 +105,80 @@ fn test_parse_persisted_provider_config() {
     assert_eq!(parsed[0].issuer.as_deref(), Some("https://issuer.example"));
     assert!(parsed[0].enabled);
     assert_eq!(parsed[0].roles_claim, "app_roles");
+    assert_eq!(parsed[0].allowed_groups, ["company/devops", "company/sre"]);
+    assert_eq!(parsed[0].allowed_groups_claim, "groups_direct");
+}
+
+#[test]
+#[serial_test::serial]
+fn test_parse_allowed_groups_from_environment() {
+    temp_env::with_vars(
+        [
+            (
+                ENV_IDENTITY_OPENID_CONFIG_URL,
+                Some("https://example.com/.well-known/openid-configuration"),
+            ),
+            (ENV_IDENTITY_OPENID_CLIENT_ID, Some("console")),
+            (ENV_IDENTITY_OPENID_ALLOWED_GROUPS, Some(" company/devops , company/sre , , ")),
+            (ENV_IDENTITY_OPENID_ALLOWED_GROUPS_CLAIM, Some(" groups_direct ")),
+        ],
+        || {
+            let config = parse_single_provider("", "default").expect("provider config should parse");
+
+            assert_eq!(config.allowed_groups, ["company/devops", "company/sre"]);
+            assert_eq!(config.allowed_groups_claim, "groups_direct");
+        },
+    );
+}
+
+#[test]
+fn config_input_normalizes_allowed_groups() {
+    let config = build_upsert_provider_config(
+        "default",
+        OidcProviderConfigInput {
+            config_url: "https://example.com/.well-known/openid-configuration".to_string(),
+            client_id: "client".to_string(),
+            allowed_groups: vec![" company/devops ".to_string(), " ".to_string(), "company/sre".to_string()],
+            allowed_groups_claim: " groups_direct ".to_string(),
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("allowed group config should build");
+
+    assert_eq!(config.allowed_groups, ["company/devops", "company/sre"]);
+    assert_eq!(config.allowed_groups_claim, "groups_direct");
+}
+
+#[test]
+fn persisted_config_codec_roundtrips_allowed_groups() {
+    let mut config = ServerConfig::new();
+    let provider = build_upsert_provider_config(
+        "default",
+        OidcProviderConfigInput {
+            config_url: "https://example.com/.well-known/openid-configuration".to_string(),
+            client_id: "client".to_string(),
+            allowed_groups: vec!["company/devops".to_string(), "company/sre".to_string()],
+            allowed_groups_claim: "groups_direct".to_string(),
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("provider should be valid");
+    upsert_persisted_provider_config(&mut config, &provider);
+
+    let kvs = config
+        .0
+        .get(IDENTITY_OPENID_SUB_SYS)
+        .and_then(|providers| providers.get(DEFAULT_DELIMITER))
+        .expect("provider KVS should exist");
+    assert_eq!(kvs.get(OIDC_ALLOWED_GROUPS), "company/devops,company/sre");
+    assert_eq!(kvs.get(OIDC_ALLOWED_GROUPS_CLAIM), "groups_direct");
+
+    let parsed = parse_persisted_configs(&config);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].allowed_groups, ["company/devops", "company/sre"]);
+    assert_eq!(parsed[0].allowed_groups_claim, "groups_direct");
 }
 #[test]
 fn test_parse_persisted_provider_config_omitted_roles_claim_is_empty() {
@@ -316,6 +392,8 @@ fn test_oidc_provider_config_defaults() {
         role_policy: "readwrite".to_string(),
         display_name: "Test Provider".to_string(),
         groups_claim: "groups".to_string(),
+        allowed_groups: Vec::new(),
+        allowed_groups_claim: String::new(),
         roles_claim: String::new(),
         email_claim: "email".to_string(),
         username_claim: "preferred_username".to_string(),
