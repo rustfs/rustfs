@@ -516,8 +516,9 @@ async fn table_data_plane_resource_for_authorization<R: AuthorizationRequest + ?
 /// The NUL byte keeps it apart from every catalog lock path.
 pub(crate) const ORDINARY_BUCKET_WRITE_GATE_KEY: &str = "\0ordinary-bucket-write-gate";
 
-/// Prune dead gate entries once the map holds this many buckets.
-const ORDINARY_BUCKET_WRITE_GATE_PRUNE_LEN: usize = 1024;
+/// The gate map prunes dead entries once it holds this many buckets, and after a prune once it
+/// doubles past the entries still live, so pruning stays amortized constant per admission.
+const ORDINARY_BUCKET_WRITE_GATE_MIN_PRUNE_LEN: usize = 1024;
 
 /// Node-local gates that content mutations admitted into an ordinary bucket hold until they publish.
 ///
@@ -526,21 +527,40 @@ const ORDINARY_BUCKET_WRITE_GATE_PRUNE_LEN: usize = 1024;
 /// [`drain_ordinary_bucket_writers`] on every node. Admission reads the cached marker while
 /// holding a read guard on this gate, so once a node's drain returns, every write that node
 /// admitted as ordinary has published and every later admission sees the marker.
-static ORDINARY_BUCKET_WRITE_GATES: std::sync::LazyLock<
-    parking_lot::Mutex<HashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>>,
-> = std::sync::LazyLock::new(Default::default);
+static ORDINARY_BUCKET_WRITE_GATES: std::sync::LazyLock<parking_lot::Mutex<OrdinaryBucketWriteGates>> =
+    std::sync::LazyLock::new(|| {
+        parking_lot::Mutex::new(OrdinaryBucketWriteGates {
+            gates: HashMap::new(),
+            prune_at_len: ORDINARY_BUCKET_WRITE_GATE_MIN_PRUNE_LEN,
+        })
+    });
+
+struct OrdinaryBucketWriteGates {
+    gates: HashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>,
+    prune_at_len: usize,
+}
 
 fn ordinary_bucket_write_gate(bucket: &str) -> Arc<tokio::sync::RwLock<()>> {
-    let mut gates = ORDINARY_BUCKET_WRITE_GATES.lock();
-    if let Some(gate) = gates.get(bucket).and_then(std::sync::Weak::upgrade) {
+    let mut map = ORDINARY_BUCKET_WRITE_GATES.lock();
+    if let Some(gate) = map.gates.get(bucket).and_then(std::sync::Weak::upgrade) {
         return gate;
     }
-    if gates.len() >= ORDINARY_BUCKET_WRITE_GATE_PRUNE_LEN {
-        gates.retain(|_, gate| gate.strong_count() > 0);
+    if map.gates.len() >= map.prune_at_len {
+        map.gates.retain(|_, gate| gate.strong_count() > 0);
+        map.prune_at_len = (map.gates.len() * 2).max(ORDINARY_BUCKET_WRITE_GATE_MIN_PRUNE_LEN);
     }
     let gate = Arc::new(tokio::sync::RwLock::new(()));
-    gates.insert(bucket.to_owned(), Arc::downgrade(&gate));
+    map.gates.insert(bucket.to_owned(), Arc::downgrade(&gate));
     gate
+}
+
+/// The gate of `bucket` while some admission into it holds or is taking the gate.
+fn live_ordinary_bucket_write_gate(bucket: &str) -> Option<Arc<tokio::sync::RwLock<()>>> {
+    ORDINARY_BUCKET_WRITE_GATES
+        .lock()
+        .gates
+        .get(bucket)
+        .and_then(std::sync::Weak::upgrade)
 }
 
 /// Waits until every content mutation this node admitted into `bucket` as an ordinary-bucket
@@ -559,13 +579,17 @@ pub(crate) async fn drain_ordinary_bucket_writers(bucket: &str) -> S3Result<()> 
 }
 
 pub(crate) async fn drain_ordinary_bucket_writers_within(bucket: &str, timeout: std::time::Duration) -> S3Result<()> {
-    let Some(gate) = ORDINARY_BUCKET_WRITE_GATES
-        .lock()
-        .get(bucket)
-        .and_then(std::sync::Weak::upgrade)
-    else {
+    let Some(gate) = live_ordinary_bucket_write_gate(bucket) else {
         return Ok(());
     };
+    drain_ordinary_bucket_write_gate(bucket, &gate, timeout).await
+}
+
+async fn drain_ordinary_bucket_write_gate(
+    bucket: &str,
+    gate: &tokio::sync::RwLock<()>,
+    timeout: std::time::Duration,
+) -> S3Result<()> {
     match tokio::time::timeout(timeout, gate.write()).await {
         Ok(drained) => {
             drop(drained);
@@ -574,6 +598,41 @@ pub(crate) async fn drain_ordinary_bucket_writers_within(bucket: &str, timeout: 
         Err(_) => Err(S3Error::with_message(
             S3ErrorCode::ServiceUnavailable,
             format!("ordinary-bucket writes into {bucket} did not finish within {timeout:?}"),
+        )),
+    }
+}
+
+/// Whether a drain of `bucket`'s gate is queued behind an admission: the gate is fair, so a
+/// queued drain makes every new read attempt fail.
+#[cfg(test)]
+pub(crate) fn ordinary_bucket_writer_drain_is_queued(bucket: &str) -> bool {
+    live_ordinary_bucket_write_gate(bucket).is_some_and(|gate| gate.try_read().is_err())
+}
+
+/// Finishes a peer's part of table-bucket enablement after it reloaded `bucket`'s metadata:
+/// when the reloaded metadata shows a table bucket, waits for the ordinary-bucket writes this
+/// node admitted before the reload.
+///
+/// It reads the marker only while an admission holds or is taking the gate. An admission that
+/// creates the gate after this check reads the marker after the reload, so it already sees the
+/// table bucket; without a live gate there is nothing to drain, and the reload broadcast keeps
+/// its cost for every other bucket.
+///
+/// # Errors
+///
+/// Returns `ServiceUnavailable` when the marker cannot be read or the drain times out.
+pub(crate) async fn drain_ordinary_bucket_writers_after_reload(store: &ECStore, bucket: &str) -> S3Result<()> {
+    let Some(gate) = live_ordinary_bucket_write_gate(bucket) else {
+        return Ok(());
+    };
+    match store.table_bucket_enabled(bucket).await {
+        Ok(true) => {
+            drain_ordinary_bucket_write_gate(bucket, &gate, crate::storage::storage_api::get_lock_acquire_timeout()).await
+        }
+        Ok(false) => Ok(()),
+        Err(err) => Err(S3Error::with_message(
+            S3ErrorCode::ServiceUnavailable,
+            format!("failed to read the table marker of {bucket} after a metadata reload: {err}"),
         )),
     }
 }

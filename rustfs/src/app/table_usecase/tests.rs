@@ -1254,7 +1254,12 @@ fn table_catalog_admin_operation_result_labels_are_stable() {
 #[test]
 fn enable_table_bucket_response_fences_before_marker_and_catalog_entry() {
     let src = table_usecase_source();
-    let block = function_block(&src, "fn enable_table_bucket_response");
+    assert!(
+        function_block(&src, "fn enable_table_bucket_response")
+            .contains("enable_table_bucket_entry(store, publication, object_store, bucket, true)"),
+        "enable should drain ordinary-bucket writes"
+    );
+    let block = function_block(&src, "fn enable_table_bucket_entry");
     let publication_fence = block
         .find("TableCommitPublication::begin_table_bucket(publication, bucket)")
         .expect("enable should acquire the table-bucket publication fence");

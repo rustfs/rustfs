@@ -32,9 +32,10 @@ use crate::storage::authorization::tests::fixture::{request, server_context};
 use crate::storage::authorization::{
     AuthorizationRequest, ORDINARY_BUCKET_WRITE_GATE_KEY, TABLE_DATA_PLANE_LIST_CURSOR_MAX_ENCODED_LEN, TableDataPlaneListAccess,
     TableDataPlaneListCursorPosition, TableDataPlaneListResource, TableDataPlanePublicationGuards, drain_ordinary_bucket_writers,
-    drain_ordinary_bucket_writers_within, require_owned_reserved_table_object, retain_table_bucket_publication_guard,
-    table_catalog_backend_for_data_plane, table_data_plane_admin_action, table_data_plane_content_mutation,
-    table_data_plane_resource_for_request, table_publication_guard_error,
+    drain_ordinary_bucket_writers_after_reload, drain_ordinary_bucket_writers_within, ordinary_bucket_writer_drain_is_queued,
+    require_owned_reserved_table_object, retain_table_bucket_publication_guard, table_catalog_backend_for_data_plane,
+    table_data_plane_admin_action, table_data_plane_content_mutation, table_data_plane_resource_for_request,
+    table_publication_guard_error,
 };
 use crate::storage::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
 use http::Method;
@@ -391,6 +392,18 @@ async fn mark_table_bucket(bucket: &str) {
 
 /// Which publication fences a request retains for `bucket`: the node-local ordinary-bucket
 /// write gate and the cluster-wide table-bucket publication fence.
+/// Waits until a drain of `bucket`'s ordinary-bucket write gate is queued behind the writes it
+/// must outlast.
+async fn wait_for_queued_drain(bucket: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !ordinary_bucket_writer_drain_is_queued(bucket) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the drain should queue behind the in-flight write");
+}
+
 fn retained_bucket_fences(guards: Option<&TableDataPlanePublicationGuards>, bucket: &str) -> (bool, bool) {
     let Some(guards) = guards else {
         return (false, false);
@@ -520,14 +533,9 @@ async fn table_bucket_enablement_waits_for_ordinary_writes_admitted_before_the_m
     })
     .await
     .expect("enablement should write the table marker");
+    wait_for_queued_drain(&bucket).await;
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(200), async {
-            while !enable.is_finished() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .is_err(),
+        !enable.is_finished(),
         "enablement must not release its fence while an ordinary-bucket write is in flight"
     );
 
@@ -584,6 +592,80 @@ async fn ordinary_bucket_writer_drain_times_out_as_service_unavailable() {
     drain_ordinary_bucket_writers(&bucket)
         .await
         .expect("the drain should succeed once the write publishes");
+}
+
+#[tokio::test]
+async fn failed_delete_restore_does_not_wait_for_ordinary_bucket_writes() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let server_ctx = server_context(Arc::clone(&store));
+    let bucket = anonymous_writable_bucket(&store, "restore-skips-drain").await;
+    let mut inflight = request(Method::POST).req_info().server_context(&server_ctx).build();
+    authorize_complete_multipart_upload(&mut inflight, &server_ctx, &bucket, "object", false)
+        .await
+        .expect("the in-flight write should be admitted into the ordinary bucket");
+
+    // A failed delete's restore runs while the marker never left, so it has no ordinary-bucket
+    // write to wait for and must not need every peer either.
+    let backend = crate::table_catalog::EcStoreTableCatalogObjectBackend::new(Arc::clone(&store));
+    let catalog = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let publication = crate::app::table_usecase::publication::TableCommitObjectBackend::preauthorized(backend);
+    let restored = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::app::table_usecase::bucket_config::restore_table_bucket_after_failed_delete(
+            &catalog,
+            &publication,
+            store.as_ref(),
+            &bucket,
+        ),
+    )
+    .await
+    .expect("the restore must not wait for ordinary-bucket writes")
+    .expect("the restore should succeed");
+    assert!(restored.enabled);
+    assert_eq!(retained_bucket_fences(inflight.table_publication_guards(), &bucket), (true, false));
+}
+
+#[tokio::test]
+async fn peer_reload_drains_ordinary_bucket_writes_only_for_a_table_bucket() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let server_ctx = server_context(Arc::clone(&store));
+    let bucket = anonymous_writable_bucket(&store, "reload-drains-writes").await;
+
+    // An ordinary bucket's reload leaves its admitted writes alone.
+    let mut inflight = request(Method::POST).req_info().server_context(&server_ctx).build();
+    authorize_complete_multipart_upload(&mut inflight, &server_ctx, &bucket, "object", false)
+        .await
+        .expect("the in-flight write should be admitted into the ordinary bucket");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        drain_ordinary_bucket_writers_after_reload(&store, &bucket),
+    )
+    .await
+    .expect("an ordinary bucket's reload must not wait for its writes")
+    .expect("an ordinary bucket's reload should succeed");
+
+    // Once the reload shows a table bucket, it waits for the write admitted before it.
+    mark_table_bucket(&bucket).await;
+    let reload_store = Arc::clone(&store);
+    let reload_bucket = bucket.clone();
+    let reload = tokio::spawn(async move { drain_ordinary_bucket_writers_after_reload(&reload_store, &reload_bucket).await });
+    wait_for_queued_drain(&bucket).await;
+    assert!(!reload.is_finished(), "the reload must wait for the ordinary-bucket write");
+    drop(inflight);
+    tokio::time::timeout(std::time::Duration::from_secs(5), reload)
+        .await
+        .expect("the reload should finish once the write publishes")
+        .expect("reload task should join")
+        .expect("the reload drain should succeed");
+
+    // With no admitted write left, the reload has nothing to wait for.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        drain_ordinary_bucket_writers_after_reload(&store, &bucket),
+    )
+    .await
+    .expect("a reload without admitted writes must not wait")
+    .expect("a reload without admitted writes should succeed");
 }
 
 #[tokio::test]

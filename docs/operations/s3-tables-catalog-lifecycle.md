@@ -1,6 +1,6 @@
 # S3 Tables Catalog Lifecycle
 
-**Use this when:** disabling an object-backed table catalog, cleaning up metadata left by deleted empty tables, diagnosing catalog registration reads, or recovering an interrupted table rename.
+**Use this when:** enabling or disabling an object-backed table catalog, cleaning up metadata left by deleted empty tables, diagnosing catalog registration reads, or recovering an interrupted table rename.
 **Source of truth:** `rustfs/src/admin/handlers/table_catalog/config.rs`, `crates/table-catalog/src/store/cleanup.rs`, and `crates/table-catalog/src/store/registration_cache.rs`.
 
 ## Disable A Table Catalog
@@ -10,6 +10,10 @@ Use `GET /iceberg/v1/buckets/{warehouse}` to inspect the table-bucket configurat
 Delete tables and namespaces through the catalog APIs before disabling. Active namespaces, retained catalog resources, active renames, and unfinished recovery operations block disablement. Do not manually delete internal metadata to bypass these checks. Review the bucket lifecycle configuration: disabling table protection allows existing object expiration rules to apply again.
 
 The server persists an inactive catalog entry before clearing the bucket marker. If marker publication fails, retry the same DELETE; object protection remains until publication succeeds. A subsequent PUT explicitly enables the bucket again, while stale requests cannot reactivate an inactive entry. Re-enable disabled catalogs before rolling back to a version that does not recognize inactive entries.
+
+## Enable A Table Catalog
+
+A signed `PUT /iceberg/v1/buckets/{warehouse}`, or creating a table bucket, turns a bucket into a table bucket. Writes into ordinary buckets do not take the table-bucket publication fence; each server instead waits for the ordinary writes it admitted before it saw the table marker. Enablement therefore needs every server to acknowledge a bucket metadata reload: while any server is unreachable, or an ordinary write into the bucket runs past the object lock acquire timeout, it fails with `503 ServiceUnavailable` and can be retried once the cluster is whole. Do not enable table buckets during a rolling upgrade from a release that fences every write: an older server enabling a bucket does not wait for writes admitted by upgraded servers.
 
 ## Clean Up Deleted Empty Tables
 

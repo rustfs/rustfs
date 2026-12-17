@@ -296,7 +296,7 @@ async fn delete_table_bucket_locked(
             // Restore the retired entry under the same fence. Dropping it first
             // would leave the entry Deleted while the marker is still active and
             // let an enable or a namespace creation interleave.
-            let rollback = enable_table_bucket_response(&store, &publication, object_store.as_ref(), &name).await;
+            let rollback = restore_table_bucket_after_failed_delete(&store, &publication, object_store.as_ref(), &name).await;
             drop(fence);
             if let Err(rollback) = rollback {
                 return Err(TableBucketError::Internal(format!(

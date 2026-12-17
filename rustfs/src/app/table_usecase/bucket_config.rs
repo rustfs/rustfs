@@ -182,6 +182,37 @@ pub(crate) fn enable_table_bucket_response<'a, S>(
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
+    enable_table_bucket_entry(store, publication, object_store, bucket, true)
+}
+
+/// Reactivates the catalog entry of a table bucket whose delete failed after retiring it.
+///
+/// The delete held the publication fence from its enabled check onwards and kept the marker,
+/// so every write admitted meanwhile was a table-bucket write: there is no ordinary-bucket
+/// write to drain, and waiting for every peer would only let an unreachable peer, often the
+/// reason the delete failed, leave the entry retired while the marker stays on.
+pub(crate) fn restore_table_bucket_after_failed_delete<'a, S>(
+    store: &'a S,
+    publication: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    object_store: &'a ECStore,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<TableBucketResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    enable_table_bucket_entry(store, publication, object_store, bucket, false)
+}
+
+fn enable_table_bucket_entry<'a, S>(
+    store: &'a S,
+    publication: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    object_store: &'a ECStore,
+    bucket: &'a str,
+    drain_ordinary_writers: bool,
+) -> BoxFuture<'a, S3Result<TableBucketResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
     Box::pin(async move {
         crate::table_catalog::TableCommitPublication::begin_table_bucket(publication, bucket)
             .await
@@ -194,8 +225,10 @@ where
         // Ordinary-bucket writes do not take this fence; they hold a node-local gate that
         // every node drains once it shows the marker. Finish that before the fence releases,
         // so no write authorized as ordinary is still in flight when table publication starts.
-        crate::storage::authorization::drain_ordinary_bucket_writers(bucket).await?;
-        crate::app::bucket_usecase::reload_enabled_table_bucket_on_peers(bucket).await?;
+        if drain_ordinary_writers {
+            crate::storage::authorization::drain_ordinary_bucket_writers(bucket).await?;
+            crate::app::bucket_usecase::reload_enabled_table_bucket_on_peers(bucket).await?;
+        }
         if let Some(mut entry) = store.get_table_bucket(bucket).await.map_err(catalog_store_error)?
             && entry.state == crate::table_catalog::TableCatalogEntryState::Deleted
         {
