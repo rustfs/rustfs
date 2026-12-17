@@ -344,31 +344,49 @@ struct HealBucketRpcEnvelope {
     options: HealOpts,
     #[serde(rename = "fencedPools", default)]
     fenced_pools: Vec<usize>,
+    /// The coordinator holds the distributed bucket lifecycle writer for this
+    /// incarnation-bound heal. A peer that does not know the field refuses the
+    /// envelope instead of queueing for the lifecycle lock behind that writer.
+    #[serde(rename = "lifecycleWriter", default, skip_serializing_if = "std::ops::Not::not")]
+    lifecycle_writer: bool,
 }
 
-pub fn encode_heal_bucket_rpc_options(opts: HealOpts, fenced_pools: &[usize]) -> Result<String> {
-    if fenced_pools.is_empty() {
+pub fn encode_heal_bucket_rpc_options(opts: HealOpts, fenced_pools: &[usize], lifecycle_writer: bool) -> Result<String> {
+    if fenced_pools.is_empty() && !lifecycle_writer {
         return serde_json::to_string(&opts).map_err(Into::into);
     }
 
     serde_json::to_string(&HealBucketRpcEnvelope {
         options: opts,
         fenced_pools: fenced_pools.to_vec(),
+        lifecycle_writer,
     })
     .map_err(Into::into)
 }
 
-pub fn decode_heal_bucket_rpc_options(payload: &str) -> Result<(HealOpts, Vec<usize>)> {
+/// Decode the options, fenced pools and lifecycle-writer flag of a bucket heal RPC.
+pub fn decode_heal_bucket_rpc_options(payload: &str) -> Result<(HealOpts, Vec<usize>, bool)> {
     match serde_json::from_str::<HealBucketRpcEnvelope>(payload) {
-        Ok(envelope) => Ok((envelope.options, envelope.fenced_pools)),
+        Ok(envelope) => Ok((envelope.options, envelope.fenced_pools, envelope.lifecycle_writer)),
         Err(envelope_err) => serde_json::from_str::<HealOpts>(payload)
-            .map(|options| (options, Vec::new()))
+            .map(|options| (options, Vec::new(), false))
             .map_err(|legacy_err| {
                 Error::other(format!(
                     "decode heal bucket RPC options failed: envelope={envelope_err}; legacy={legacy_err}"
                 ))
             }),
     }
+}
+
+/// The incarnation and lifecycle-writer flag a bucket heal RPC carries from the
+/// caller's bucket heal scope: empty and `false` outside one.
+pub(crate) fn heal_bucket_rpc_scope(bucket: &str) -> (bytes::Bytes, bool) {
+    crate::store::bucket_heal_scope(bucket).map_or((bytes::Bytes::new(), false), |scope| {
+        (
+            bytes::Bytes::copy_from_slice(scope.incarnation.as_bytes()),
+            scope.holds_lifecycle_writer(),
+        )
+    })
 }
 
 #[async_trait]
@@ -1483,12 +1501,11 @@ impl PeerS3Client for RemotePeerS3Client {
     async fn heal_bucket_with_fence(&self, bucket: &str, opts: &HealOpts, fenced_pools: &[usize]) -> Result<HealResultItem> {
         self.execute_with_timeout(
             || async {
-                let options = encode_heal_bucket_rpc_options(*opts, fenced_pools)?;
+                let (bucket_incarnation_id, lifecycle_writer) = heal_bucket_rpc_scope(bucket);
+                let options = encode_heal_bucket_rpc_options(*opts, fenced_pools, lifecycle_writer)?;
                 let mut client = self.get_client().await?;
                 let mut request = Request::new(HealBucketRequest {
-                    bucket_incarnation_id: crate::store::bucket_heal_scope(bucket)
-                        .map(|scope| scope.incarnation.as_bytes().to_vec().into())
-                        .unwrap_or_default(),
+                    bucket_incarnation_id,
                     bucket: bucket.to_string(),
                     options,
                 });
@@ -3165,27 +3182,57 @@ mod tests {
             pool: Some(2),
             ..Default::default()
         };
-        let encoded = encode_heal_bucket_rpc_options(opts, &[1, 2]).expect("encode bucket-heal RPC envelope");
+        let encoded = encode_heal_bucket_rpc_options(opts, &[1, 2], false).expect("encode bucket-heal RPC envelope");
 
         assert!(
             serde_json::from_str::<HealOpts>(&encoded).is_err(),
             "an old peer must reject the nested request instead of ignoring its dispatch fence"
         );
-        let (decoded, fenced_pools) =
+        let (decoded, fenced_pools, lifecycle_writer) =
             decode_heal_bucket_rpc_options(&encoded).expect("new peer should decode bucket-heal RPC envelope");
+        assert!(!lifecycle_writer);
         assert!(decoded.recreate);
         assert_eq!(decoded.pool, Some(2));
         assert_eq!(fenced_pools, vec![1, 2]);
 
-        let legacy = encode_heal_bucket_rpc_options(opts, &[]).expect("encode legacy HealOpts for an unfenced heal");
+        let legacy = encode_heal_bucket_rpc_options(opts, &[], false).expect("encode legacy HealOpts for an unfenced heal");
         let old_peer_opts = serde_json::from_str::<HealOpts>(&legacy).expect("old peer should decode an unfenced heal request");
         assert!(old_peer_opts.recreate);
         assert_eq!(old_peer_opts.pool, Some(2));
 
-        let (decoded, fenced_pools) = decode_heal_bucket_rpc_options(&legacy).expect("new peer should accept a legacy request");
+        let (decoded, fenced_pools, lifecycle_writer) =
+            decode_heal_bucket_rpc_options(&legacy).expect("new peer should accept a legacy request");
         assert!(decoded.recreate);
         assert_eq!(decoded.pool, Some(2));
         assert!(fenced_pools.is_empty());
+        assert!(!lifecycle_writer);
+    }
+
+    #[test]
+    fn heal_bucket_rpc_lifecycle_writer_fails_closed_on_peers_without_the_field() {
+        // The envelope as peers before the lifecycle-writer field decode it.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct PreviousEnvelope {
+            options: HealOpts,
+            #[serde(rename = "fencedPools", default)]
+            fenced_pools: Vec<usize>,
+        }
+        let opts = HealOpts {
+            remove: true,
+            ..Default::default()
+        };
+        let encoded = encode_heal_bucket_rpc_options(opts, &[], true).expect("encode a lifecycle-writer bucket heal");
+        assert!(
+            serde_json::from_str::<PreviousEnvelope>(&encoded).is_err() && serde_json::from_str::<HealOpts>(&encoded).is_err(),
+            "a peer that cannot honour the coordinator's lifecycle writer must refuse the request: {encoded}"
+        );
+        let (decoded, fenced_pools, lifecycle_writer) =
+            decode_heal_bucket_rpc_options(&encoded).expect("new peer should decode the lifecycle-writer flag");
+        assert!(decoded.remove);
+        assert!(fenced_pools.is_empty());
+        assert!(lifecycle_writer);
     }
 
     #[tokio::test]

@@ -28,12 +28,13 @@ use tracing::{Instrument as _, trace};
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_HEAL: &str = "heal";
 
-/// Refuse bucket-volume removal inside an incarnation-bound heal.
+/// Refuse bucket-volume removal in a bucket heal scope that holds only the
+/// lifecycle reader.
 ///
-/// That heal holds only the shared bucket lifecycle lock, which object writes and
-/// heals also hold, and the shared lock cannot be upgraded to the writer without
-/// deadlocking against them. Removal needs the writer, so it runs only from a
-/// bucket heal outside the incarnation scope.
+/// Object writes and heals hold the same shared lock, and it cannot be upgraded
+/// to the writer without deadlocking against them. Removal runs only under the
+/// writer: `heal_bucket_at_incarnation` takes it instead of the reader, and an
+/// unbound bucket heal takes it before it dispatches a removal.
 fn reject_bucket_removal_under_lifecycle_reader(bucket: &str, remove: bool, dry_run: bool) -> Result<()> {
     if remove && !dry_run {
         return Err(StorageError::InvalidArgument(
@@ -44,10 +45,22 @@ fn reject_bucket_removal_under_lifecycle_reader(bucket: &str, remove: bool, dry_
     }
     Ok(())
 }
+
 /// Whether the lifecycle writer a bucket heal took for remove mode has lost
 /// its quorum.
 fn bucket_heal_lifecycle_writer_lost(bucket: &str, guard: &NamespaceLockGuard) -> bool {
     bucket_heal_writer_loss_injected(bucket) || guard.is_lock_lost()
+}
+
+/// The retryable refusal of a bucket heal whose lifecycle writer lost its quorum.
+fn bucket_heal_lifecycle_writer_lost_error(bucket: &str) -> Error {
+    StorageError::NamespaceLockQuorumUnavailable {
+        mode: "bucket_heal_lifecycle_write",
+        bucket: bucket.to_string(),
+        object: BUCKET_LIFECYCLE_LOCK_OBJECT.to_string(),
+        required: 1,
+        achieved: 0,
+    }
 }
 
 #[cfg(not(test))]
@@ -74,20 +87,62 @@ const EVENT_HEAL_FORMAT_COMPLETED: &str = "heal_format_completed";
 const EVENT_HEAL_OBJECT_STARTED: &str = "heal_object_started";
 const EVENT_HEAL_DELETE_RECOVERY_BLOCKED: &str = "heal_delete_recovery_blocked";
 
+/// How an incarnation-bound bucket heal holds the bucket lifecycle lock.
+pub(crate) enum BucketHealLifecycle {
+    /// The shared lock, validated through `BucketFenceRegistry`. Object writes and
+    /// heals hold it too, so this heal never removes bucket volumes.
+    Read(super::BucketIncarnationFenceGuard),
+    /// The exclusive lock, under which a bucket heal may remove bucket volumes.
+    /// `None` on a peer: its coordinator holds the distributed writer, and the
+    /// peer must not ask for the lifecycle lock again.
+    Write(Option<NamespaceLockGuard>),
+}
+
+/// Which lifecycle lock an incarnation-bound bucket heal admits itself under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BucketHealLockMode {
+    Read,
+    Write,
+    /// The requesting coordinator holds the distributed writer.
+    CoordinatorWrite,
+}
+
 /// An explicit bucket-heal admission owns one lifecycle generation through its write tail.
 pub(crate) struct BucketHealScope {
     pub(crate) bucket: String,
     pub(crate) incarnation: uuid::Uuid,
     pub(crate) store: Arc<ECStore>,
-    fence: super::BucketIncarnationFenceGuard,
+    lifecycle: BucketHealLifecycle,
 }
 
 impl BucketHealScope {
     pub(crate) fn check(&self) -> disk::error::Result<()> {
-        if self.fence.is_lock_lost() {
+        if self.is_lock_lost() {
             return Err(DiskError::other("bucket heal incarnation fence was lost"));
         }
         Ok(())
+    }
+
+    fn is_lock_lost(&self) -> bool {
+        match &self.lifecycle {
+            BucketHealLifecycle::Read(fence) => fence.is_lock_lost(),
+            BucketHealLifecycle::Write(guard) => guard
+                .as_ref()
+                .is_some_and(|guard| bucket_heal_lifecycle_writer_lost(&self.bucket, guard)),
+        }
+    }
+
+    /// Whether this heal, or the coordinator that requested it, holds the lifecycle writer.
+    pub(crate) fn holds_lifecycle_writer(&self) -> bool {
+        matches!(self.lifecycle, BucketHealLifecycle::Write(_))
+    }
+
+    /// The lifecycle guard this node holds, if any.
+    fn lifecycle_guard(&self) -> Option<&NamespaceLockGuard> {
+        match &self.lifecycle {
+            BucketHealLifecycle::Read(fence) => fence.namespace_lock_guard(),
+            BucketHealLifecycle::Write(guard) => guard.as_ref(),
+        }
     }
 }
 
@@ -432,6 +487,8 @@ impl ECStore {
         })
     }
 
+    /// Run `operation` in a bucket heal scope under the lifecycle reader. Object,
+    /// MRF and delete-recovery heals share it; none of them may take the writer.
     pub(super) async fn run_bucket_heal_at_incarnation<T, F, Fut>(
         self: &Arc<Self>,
         bucket: &str,
@@ -444,6 +501,23 @@ impl ECStore {
         F: FnOnce(Arc<Self>, String, HealOpts) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<T>> + Send + 'static,
     {
+        self.run_bucket_heal_at_incarnation_in(bucket, expected, opts, BucketHealLockMode::Read, operation)
+            .await
+    }
+
+    async fn run_bucket_heal_at_incarnation_in<T, F, Fut>(
+        self: &Arc<Self>,
+        bucket: &str,
+        expected: uuid::Uuid,
+        opts: &HealOpts,
+        mode: BucketHealLockMode,
+        operation: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Self>, String, HealOpts) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
         if expected.is_nil() || self.ctx.lock_manager().is_disabled() {
             return Err(Error::other(
                 "incarnation-bound bucket heal requires a valid identity and namespace locking",
@@ -452,8 +526,8 @@ impl ECStore {
         // Lock order: bucket lifecycle, then bucket/object and capacity locks used by healing.
         // DeleteBucket publishes a durable retirement record before removing `.bucket-incarnation`,
         // so a retired expected generation classifies as BucketNotFound rather than corrupt metadata.
-        let fence = match self.acquire_bucket_incarnation_fence(bucket, expected).await {
-            Ok(fence) => fence,
+        let lifecycle = match self.acquire_bucket_heal_lifecycle(bucket, expected, mode).await {
+            Ok(lifecycle) => lifecycle,
             Err(err @ StorageError::BucketNotFound(_)) => return Err(err),
             Err(err) => {
                 if matches!(self.is_bucket_incarnation_retired(bucket, expected).await, Ok(true)) {
@@ -476,7 +550,7 @@ impl ECStore {
             bucket: bucket.to_owned(),
             incarnation: expected,
             store: self.clone(),
-            fence,
+            lifecycle,
         });
         let store = self.clone();
         let bucket = bucket.to_owned();
@@ -494,6 +568,37 @@ impl ECStore {
         ))
         .await
         .map_err(|error| Error::other_with_context("bucket heal owner task failed", error))?
+    }
+
+    /// Take the lifecycle lock `mode` names and validate `expected` under it.
+    ///
+    /// The reader validates through `BucketFenceRegistry`. A writer excludes every
+    /// registered reader, so no memo there can vouch for the generation: under it,
+    /// and on a peer whose coordinator holds it, `expected` is checked against
+    /// the identity read from disk.
+    async fn acquire_bucket_heal_lifecycle(
+        &self,
+        bucket: &str,
+        expected: uuid::Uuid,
+        mode: BucketHealLockMode,
+    ) -> Result<BucketHealLifecycle> {
+        let guard = match mode {
+            BucketHealLockMode::Read => {
+                return Ok(BucketHealLifecycle::Read(self.acquire_bucket_incarnation_fence(bucket, expected).await?));
+            }
+            BucketHealLockMode::Write => Some(self.acquire_bucket_lifecycle_write_lock(bucket).await?),
+            BucketHealLockMode::CoordinatorWrite => None,
+        };
+        if self.bucket_incarnation_id_from_disk(bucket).await? != expected {
+            return Err(StorageError::BucketNotFound(bucket.to_owned()));
+        }
+        if guard
+            .as_ref()
+            .is_some_and(|guard| bucket_heal_lifecycle_writer_lost(bucket, guard))
+        {
+            return Err(bucket_heal_lifecycle_writer_lost_error(bucket));
+        }
+        Ok(BucketHealLifecycle::Write(guard))
     }
 
     /// Preflight or finish selected historical delete-marker transactions for one object.
@@ -751,6 +856,10 @@ impl ECStore {
         .await
     }
 
+    /// Heal a bucket on the generation `expected`. A heal that may remove bucket
+    /// volumes (`remove` without `dry_run`, with or without `recreate`) admits
+    /// itself under the lifecycle writer instead of the reader; every other heal,
+    /// like object and delete-recovery heals, keeps the reader.
     pub fn heal_bucket_at_incarnation<'a>(
         self: &'a Arc<Self>,
         bucket: &'a str,
@@ -758,7 +867,12 @@ impl ECStore {
         opts: &'a HealOpts,
     ) -> futures::future::BoxFuture<'a, Result<HealResultItem>> {
         Box::pin(async move {
-            self.run_bucket_heal_at_incarnation(bucket, expected, opts, move |store, bucket, mut opts| async move {
+            let mode = if opts.remove && !opts.dry_run {
+                BucketHealLockMode::Write
+            } else {
+                BucketHealLockMode::Read
+            };
+            self.run_bucket_heal_at_incarnation_in(bucket, expected, opts, mode, move |store, bucket, mut opts| async move {
                 if !opts.recreate && !opts.remove {
                     let mut missing = false;
                     for (pool, set) in store.heal_erasure_set_scopes(&opts).await? {
@@ -775,6 +889,11 @@ impl ECStore {
         })
     }
 
+    /// Heal this node's share of a bucket for a coordinator's incarnation-bound
+    /// heal. With `coordinator_holds_writer`, the coordinator holds the distributed
+    /// lifecycle writer: asking for the lifecycle lock here would wait behind it,
+    /// so only `expected` is validated, and removal is allowed. Otherwise the
+    /// heal takes the reader and refuses removal.
     pub fn heal_local_bucket_at_incarnation<'a>(
         self: &'a Arc<Self>,
         bucket: &'a str,
@@ -782,10 +901,17 @@ impl ECStore {
         opts: &'a HealOpts,
         fenced_pools: Vec<usize>,
         pools: Option<Vec<usize>>,
+        coordinator_holds_writer: bool,
     ) -> futures::future::BoxFuture<'a, Result<HealResultItem>> {
         Box::pin(async move {
-            self.run_bucket_heal_at_incarnation(bucket, expected, opts, |store, bucket, opts| async move {
-                reject_bucket_removal_under_lifecycle_reader(&bucket, opts.remove, opts.dry_run)?;
+            let mode = if coordinator_holds_writer {
+                BucketHealLockMode::CoordinatorWrite
+            } else {
+                BucketHealLockMode::Read
+            };
+            self.run_bucket_heal_at_incarnation_in(bucket, expected, opts, mode, |store, bucket, opts| async move {
+                let under_writer = bucket_heal_scope(&bucket).is_some_and(|scope| scope.holds_lifecycle_writer());
+                reject_bucket_removal_under_lifecycle_reader(&bucket, opts.remove && !under_writer, opts.dry_run)?;
                 let peer =
                     crate::cluster::rpc::peer_s3_client::LocalPeerS3Client::new_with_instance_ctx(None, pools, store.ctx.clone());
                 crate::cluster::rpc::peer_s3_client::PeerS3Client::heal_bucket_with_fence(&peer, &bucket, &opts, &fenced_pools)
@@ -1747,15 +1873,17 @@ impl ECStore {
         let span = tracing::info_span!("handle_heal_bucket", bucket, ?opts);
         Box::pin(
             async move {
-                // Without `recreate`, a bucket missing in every pool switches the heal to
-                // remove mode, which deletes the leftover bucket volumes. Probe without the
-                // lifecycle lock first: a bucket present in some pool heals with `recreate`
-                // and never removes anything, so it needs no writer. Only an absent bucket
-                // takes the lifecycle writer, as bucket creation and deletion do, and is
-                // probed again under it, so the absence probe and the deletion cannot
-                // interleave with either of them. An incarnation-bound heal already owns
-                // the lifecycle reader; it keeps it. The lifecycle lock comes before the
-                // movement snapshot, so the snapshot is released while the writer is taken.
+                // A bucket heal that removes bucket volumes needs the lifecycle writer, so
+                // the removal cannot interleave with bucket creation or deletion, or with
+                // an object commit, which hold the lifecycle lock. Without `recreate`, a
+                // bucket missing in every pool switches the heal to remove mode; with
+                // `remove`, the heal removes empty volumes even under `recreate`. Probe
+                // without the lifecycle lock first: a heal that resolves to recreate only
+                // needs no writer. Otherwise take the writer, as bucket creation and
+                // deletion do, and probe again under it. An incarnation-bound heal owns the
+                // lifecycle lock already: under the writer it may remove, under the reader
+                // it refuses. The lifecycle lock comes before the movement snapshot, so the
+                // snapshot is released while the writer is taken.
                 let movement_gate = self.ctx.data_movement_operation_gate();
                 let mut _movement_guard = movement_gate.read().await;
                 // Pool metadata that needs recovery and a fenced target pool block every
@@ -1766,13 +1894,12 @@ impl ECStore {
                     .await
                     .ensure_write_safe("bucket heal cannot run while pool metadata requires recovery")?;
                 ensure_heal_pool_target(&*self.pool_meta.read().await, opts)?;
-                // An incarnation-bound heal of this bucket on this store holds only the
-                // lifecycle reader: probe here and refuse any resolved removal.
-                let under_lifecycle_reader =
-                    bucket_heal_scope(bucket).is_some_and(|scope| std::ptr::eq(scope.store.as_ref(), self));
-                let (lifecycle_guard, probe) = if under_lifecycle_reader {
+                let scope = bucket_heal_scope(bucket).filter(|scope| std::ptr::eq(scope.store.as_ref(), self));
+                let (lifecycle_guard, probe) = if let Some(scope) = &scope {
                     let probe = self.peer_sys.probe_heal_bucket(bucket, opts).await?;
-                    reject_bucket_removal_under_lifecycle_reader(bucket, probe.removes_volumes(), opts.dry_run)?;
+                    if !scope.holds_lifecycle_writer() {
+                        reject_bucket_removal_under_lifecycle_reader(bucket, probe.removes_volumes(), opts.dry_run)?;
+                    }
                     (None, Some(probe))
                 } else if self.bucket_heal_may_remove_volumes(bucket, opts) {
                     let probe = self.peer_sys.probe_heal_bucket(bucket, opts).await?;
@@ -1791,14 +1918,11 @@ impl ECStore {
                     if lifecycle_guard
                         .as_ref()
                         .is_some_and(|guard| bucket_heal_lifecycle_writer_lost(bucket, guard))
+                        || scope
+                            .as_ref()
+                            .is_some_and(|scope| scope.holds_lifecycle_writer() && scope.is_lock_lost())
                     {
-                        Err(StorageError::NamespaceLockQuorumUnavailable {
-                            mode: "bucket_heal_lifecycle_write",
-                            bucket: bucket.to_string(),
-                            object: BUCKET_LIFECYCLE_LOCK_OBJECT.to_string(),
-                            required: 1,
-                            achieved: 0,
-                        })
+                        Err(bucket_heal_lifecycle_writer_lost_error(bucket))
                     } else {
                         Ok(())
                     }
@@ -1835,10 +1959,11 @@ impl ECStore {
         )
     }
 
-    /// Whether a bucket heal can resolve to remove mode and then needs its own
-    /// lifecycle writer.
+    /// Whether a bucket heal can remove volumes and then needs its own lifecycle
+    /// writer: with `remove`, even under `recreate`, or without `recreate`, when the
+    /// bucket may resolve to remove mode.
     fn bucket_heal_may_remove_volumes(&self, bucket: &str, opts: &HealOpts) -> bool {
-        !opts.recreate
+        (opts.remove || !opts.recreate)
             && !opts.dry_run
             && !opts.no_lock
             && !self.ctx.lock_manager().is_disabled()
@@ -1945,12 +2070,12 @@ impl ECStore {
             Some(self.acquire_bucket_lifecycle_read_lock(bucket).await?)
         };
         let fence_is_lost = || {
-            scope.as_ref().is_some_and(|scope| scope.fence.is_lock_lost())
+            scope.as_ref().is_some_and(|scope| scope.is_lock_lost())
                 || guard.as_ref().is_some_and(NamespaceLockGuard::is_lock_lost)
         };
         let lifecycle_guard = scope
             .as_ref()
-            .and_then(|scope| scope.fence.namespace_lock_guard())
+            .and_then(|scope| scope.lifecycle_guard())
             .or(guard.as_ref())
             .ok_or_else(|| Error::other("bucket heal requires a held lifecycle guard"))?;
         let retirement = crate::bucket::retirement::MarkerRetirementContext {
@@ -3722,26 +3847,102 @@ mod tests {
         }
         (bucket, incarnation, disks)
     }
+
+    /// An object commit holds the lifecycle reader for its whole commit. A heal
+    /// that waits for the lifecycle writer stays pending while it is held, until
+    /// the lock acquisition times out after `get_lock_acquire_timeout` (5 s).
+    async fn hold_object_commit_reader(store: &ECStore, bucket: &str) -> rustfs_lock::NamespaceLockGuard {
+        store
+            .acquire_bucket_lifecycle_read_lock(bucket)
+            .await
+            .expect("lifecycle reader of an object commit")
+    }
+
+    const WAITS_FOR_WRITER: std::time::Duration = std::time::Duration::from_secs(2);
+    const NO_DEADLOCK: std::time::Duration = std::time::Duration::from_secs(30);
+
     #[tokio::test]
     #[serial_test::serial]
-    async fn incarnation_bound_bucket_heal_refuses_removal_under_the_lifecycle_reader() {
+    async fn incarnation_bound_bucket_removal_takes_the_lifecycle_writer() {
         let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
         let (bucket, incarnation, disks) = bucket_with_one_leftover_volume(&store, "heal-incarnation-remove").await;
         let opts = HealOpts {
             remove: true,
             ..Default::default()
         };
-        let result = store.heal_bucket_at_incarnation(&bucket, incarnation, &opts).await;
+
+        let reader = hold_object_commit_reader(&store, &bucket).await;
+        let blocked = tokio::time::timeout(WAITS_FOR_WRITER, store.heal_bucket_at_incarnation(&bucket, incarnation, &opts)).await;
         assert!(
-            matches!(result, Err(StorageError::InvalidArgument(..))),
-            "an incarnation-bound heal holds only the lifecycle reader and must refuse bucket volume removal, got {result:?}"
+            blocked.is_err(),
+            "a removing heal must wait for the lifecycle writer while an object commit holds the reader, got {blocked:?}"
         );
         disks[0]
             .stat_volume(&bucket)
             .await
-            .expect("the leftover volume must survive a refused removal");
+            .expect("no volume may be removed while an object commit holds the lifecycle reader");
+        drop(reader);
+
+        tokio::time::timeout(NO_DEADLOCK, store.heal_bucket_at_incarnation(&bucket, incarnation, &opts))
+            .await
+            .expect("a removing heal must finish once the reader is released")
+            .expect("an incarnation-bound heal removes bucket volumes under the lifecycle writer");
+        assert!(
+            matches!(disks[0].stat_volume(&bucket).await, Err(DiskError::VolumeNotFound)),
+            "the leftover volume must be removed under the lifecycle writer"
+        );
         shutdown.cancel();
     }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn incarnation_bound_object_heal_with_remove_keeps_the_lifecycle_reader() {
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("heal-object-remove-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let incarnation = store.bucket_incarnation_id_from_disk(&bucket).await.expect("bucket identity");
+        let object = "object-heal-remove";
+        store.pools[0]
+            .get_disks(0)
+            .put_object(
+                &bucket,
+                object,
+                &mut PutObjReader::from_vec(vec![23; 64 * 1024]),
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("object");
+
+        // Object, MRF and delete-recovery heals pass `remove` too. They share the
+        // incarnation admission with bucket heals but must keep the reader, or
+        // they would stall behind every object commit of the bucket.
+        let reader = hold_object_commit_reader(&store, &bucket).await;
+        let result = tokio::time::timeout(
+            WAITS_FOR_WRITER,
+            store.heal_object_at_incarnation(
+                &bucket,
+                object,
+                "",
+                incarnation,
+                &HealOpts {
+                    remove: true,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("an object heal with remove must not wait for the lifecycle writer");
+        drop(reader);
+        result.expect("object heal with remove");
+        shutdown.cancel();
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn incarnation_bound_local_bucket_heal_refuses_removal_under_the_lifecycle_reader() {
@@ -3752,11 +3953,11 @@ mod tests {
             ..Default::default()
         };
         let result = store
-            .heal_local_bucket_at_incarnation(&bucket, incarnation, &opts, Vec::new(), None)
+            .heal_local_bucket_at_incarnation(&bucket, incarnation, &opts, Vec::new(), None, false)
             .await;
         assert!(
             matches!(result, Err(StorageError::InvalidArgument(..))),
-            "a peer-side incarnation-bound heal must refuse bucket volume removal, got {result:?}"
+            "a peer-side incarnation-bound heal without the coordinator's writer must refuse bucket volume removal, got {result:?}"
         );
         disks[0]
             .stat_volume(&bucket)
@@ -3764,6 +3965,229 @@ mod tests {
             .expect("the leftover volume must survive a refused removal");
         shutdown.cancel();
     }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn recreating_bucket_heal_with_remove_takes_the_lifecycle_writer() {
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("heal-recreate-remove-{}", Uuid::new_v4().simple());
+        let disks = heal_fixture_disks(&store).await;
+        for disk in &disks {
+            disk.make_volume(&bucket).await.expect("empty bucket volume");
+        }
+        // An admin bucket heal with `remove_corrupted` and the default `recreate_missing`.
+        let opts = HealOpts {
+            remove: true,
+            recreate: true,
+            ..Default::default()
+        };
+
+        let reader = hold_object_commit_reader(&store, &bucket).await;
+        let blocked = tokio::time::timeout(WAITS_FOR_WRITER, store.heal_bucket(&bucket, &opts)).await;
+        assert!(
+            blocked.is_err(),
+            "`recreate` must not let a removing heal skip the lifecycle writer, got {blocked:?}"
+        );
+        for (index, disk) in disks.iter().enumerate() {
+            disk.stat_volume(&bucket).await.unwrap_or_else(|error| {
+                panic!("bucket volume on disk {index} must survive while an object commit holds the reader: {error:?}")
+            });
+        }
+        drop(reader);
+
+        tokio::time::timeout(NO_DEADLOCK, store.heal_bucket(&bucket, &opts))
+            .await
+            .expect("a removing heal must finish once the reader is released")
+            .expect("recreating heal with remove");
+        for (index, disk) in disks.iter().enumerate() {
+            assert!(
+                matches!(disk.stat_volume(&bucket).await, Err(DiskError::VolumeNotFound)),
+                "empty bucket volume on disk {index} must be removed under the lifecycle writer"
+            );
+        }
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn incarnation_bound_bucket_removal_validates_the_generation_under_the_writer() {
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let (bucket, _incarnation, disks) = bucket_with_one_leftover_volume(&store, "heal-remove-stale").await;
+        let stale = Uuid::new_v4();
+        let result = store
+            .heal_bucket_at_incarnation(
+                &bucket,
+                stale,
+                &HealOpts {
+                    remove: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(StorageError::BucketNotFound(name)) if *name == bucket),
+            "a removing heal admitted for another generation must not run, got {result:?}"
+        );
+        disks[0]
+            .stat_volume(&bucket)
+            .await
+            .expect("a heal of another generation must not remove the leftover volume");
+        shutdown.cancel();
+    }
+
+    /// A peer standing in for a remote node: it sends the bucket heal through the
+    /// RPC encoding, and runs it on a task outside the coordinator's bucket heal
+    /// scope, the way `node_service::handle_heal_bucket` does.
+    #[derive(Debug)]
+    struct RemoteNodePeer {
+        store: Arc<ECStore>,
+        local: crate::cluster::rpc::LocalPeerS3Client,
+        lifecycle_writer_requests: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl RemoteNodePeer {
+        async fn heal_bucket_rpc(&self, bucket: &str, opts: &HealOpts, fenced_pools: &[usize]) -> DiskResult<HealResultItem> {
+            let (incarnation, lifecycle_writer) = crate::cluster::rpc::peer_s3_client::heal_bucket_rpc_scope(bucket);
+            let options = crate::cluster::rpc::encode_heal_bucket_rpc_options(*opts, fenced_pools, lifecycle_writer)?;
+            let store = self.store.clone();
+            let bucket = bucket.to_owned();
+            let writer_requests = self.lifecycle_writer_requests.clone();
+            tokio::spawn(async move {
+                let (opts, fenced_pools, lifecycle_writer) = crate::cluster::rpc::decode_heal_bucket_rpc_options(&options)?;
+                if lifecycle_writer {
+                    writer_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let expected = Uuid::from_slice(&incarnation).expect("incarnation-bound bucket heal RPC");
+                store
+                    .heal_local_bucket_at_incarnation(&bucket, expected, &opts, fenced_pools, Some(vec![0]), lifecycle_writer)
+                    .await
+                    .map_err(|error| DiskError::other(error.to_string()))
+            })
+            .await
+            .expect("remote node task")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PeerS3Client for RemoteNodePeer {
+        async fn heal_bucket(&self, bucket: &str, opts: &HealOpts) -> DiskResult<HealResultItem> {
+            self.heal_bucket_rpc(bucket, opts, &[]).await
+        }
+
+        async fn heal_bucket_with_fence(
+            &self,
+            bucket: &str,
+            opts: &HealOpts,
+            fenced_pools: &[usize],
+        ) -> DiskResult<HealResultItem> {
+            self.heal_bucket_rpc(bucket, opts, fenced_pools).await
+        }
+
+        async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> DiskResult<()> {
+            self.local.make_bucket(bucket, opts).await
+        }
+
+        async fn list_bucket(&self, opts: &crate::storage_api_contracts::bucket::BucketOptions) -> DiskResult<Vec<BucketInfo>> {
+            self.local.list_bucket(opts).await
+        }
+
+        async fn delete_bucket(&self, bucket: &str, opts: &DeleteBucketOptions) -> DiskResult<()> {
+            self.local.delete_bucket(bucket, opts).await
+        }
+
+        async fn get_bucket_info(
+            &self,
+            bucket: &str,
+            opts: &crate::storage_api_contracts::bucket::BucketOptions,
+        ) -> DiskResult<BucketInfo> {
+            self.local.get_bucket_info(bucket, opts).await
+        }
+
+        fn get_pools(&self) -> Option<Vec<usize>> {
+            Some(vec![0])
+        }
+    }
+
+    /// A second node over the same disks and lock manager as `peer`: the lock
+    /// manager stands in for the distributed lifecycle lock both nodes share.
+    /// Its peers are itself and `peer`, reached through [`RemoteNodePeer`].
+    async fn coordinator_node_with_remote_peer(
+        peer: &Arc<ECStore>,
+        writer_requests: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Arc<ECStore> {
+        let local = || crate::cluster::rpc::LocalPeerS3Client::new_with_instance_ctx(None, Some(vec![0]), peer.ctx.clone());
+        let remote: Box<dyn PeerS3Client> = Box::new(RemoteNodePeer {
+            store: peer.clone(),
+            local: local(),
+            lifecycle_writer_requests: writer_requests,
+        });
+        let own: Box<dyn PeerS3Client> = Box::new(local());
+        Arc::new(ECStore {
+            id: Uuid::new_v4(),
+            disk_map: peer.disk_map.clone(),
+            pools: peer.pools.clone(),
+            peer_sys: S3PeerSys {
+                clients: vec![Arc::new(own), Arc::new(remote)],
+                pools_count: 1,
+            },
+            pool_meta: RwLock::new(peer.pool_meta.read().await.clone()),
+            rebalance_meta: RwLock::new(None),
+            decommission_cancelers: RwLock::new(Vec::new()),
+            start_gate: Mutex::new(()),
+            pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
+            ctx: peer.ctx.clone(),
+            bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn multi_peer_incarnation_bound_bucket_removal_runs_under_the_coordinators_writer() {
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("heal-multi-peer-remove-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let incarnation = store.bucket_incarnation_id_from_disk(&bucket).await.expect("bucket identity");
+        let disks = heal_fixture_disks(&store).await;
+        let lifecycle_writer_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let coordinator = coordinator_node_with_remote_peer(&store, lifecycle_writer_requests.clone()).await;
+
+        // The remote node shares the lifecycle lock with the coordinator. Asking for
+        // it again behind the coordinator's writer waits until the acquisition times
+        // out and fails the remote node's share of the heal.
+        let result = tokio::time::timeout(
+            NO_DEADLOCK,
+            coordinator.heal_bucket_at_incarnation(
+                &bucket,
+                incarnation,
+                &HealOpts {
+                    remove: true,
+                    recreate: true,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("a multi-peer removal must not deadlock on the coordinator's lifecycle writer");
+        result.expect("multi-peer incarnation-bound bucket removal");
+        assert_eq!(
+            lifecycle_writer_requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the remote node must be told that the coordinator holds the lifecycle writer"
+        );
+        for (index, disk) in disks.iter().enumerate() {
+            assert!(
+                matches!(disk.stat_volume(&bucket).await, Err(DiskError::VolumeNotFound)),
+                "empty bucket volume on disk {index} must be removed"
+            );
+        }
+        drop(coordinator);
+        shutdown.cancel();
+    }
+
     struct BucketHealWriterLoss;
 
     impl BucketHealWriterLoss {
@@ -3813,6 +4237,48 @@ mod tests {
             .stat_volume(&bucket)
             .await
             .expect("a heal that lost its lifecycle writer must not remove the leftover volume");
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn incarnation_bound_bucket_removal_refuses_retryably_when_the_lifecycle_writer_is_lost() {
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("heal-incarnation-writer-lost-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let incarnation = store.bucket_incarnation_id_from_disk(&bucket).await.expect("bucket identity");
+        let disks = heal_fixture_disks(&store).await;
+
+        let loss = BucketHealWriterLoss::install(&bucket);
+        let err = store
+            .heal_bucket_at_incarnation(
+                &bucket,
+                incarnation,
+                &HealOpts {
+                    remove: true,
+                    recreate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("a removing heal whose lifecycle writer is lost must not run");
+        drop(loss);
+        assert!(
+            matches!(
+                &err,
+                StorageError::NamespaceLockQuorumUnavailable { mode: "bucket_heal_lifecycle_write", bucket: lost, .. }
+                    if *lost == bucket
+            ),
+            "a lost lifecycle writer must surface as a retryable lock quorum loss, got {err:?}"
+        );
+        for (index, disk) in disks.iter().enumerate() {
+            disk.stat_volume(&bucket).await.unwrap_or_else(|error| {
+                panic!("bucket volume on disk {index} must survive a heal that lost its writer: {error:?}")
+            });
+        }
         shutdown.cancel();
     }
 
