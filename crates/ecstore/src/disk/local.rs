@@ -6337,12 +6337,16 @@ impl StdBackend {
         // Fall back to open-per-read when the limit is too small.
         #[cfg(target_os = "linux")]
         let fd_cache = if build_fd_cache && is_local_fd_cache_enabled() {
-            if rlimit_allows_fd_cache() {
+            let nofile = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+            if rlimit_allows_fd_cache(nofile.current) {
                 Some(FdCache::new())
             } else {
                 warn!(
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                    soft = %nofile_limit_label(nofile.current),
+                    hard = %nofile_limit_label(nofile.maximum),
+                    min_soft = FD_CACHE_MIN_SOFT_NOFILE,
                     "std fd cache disabled: RLIMIT_NOFILE soft limit too low for 512 fds/disk; using open-per-read"
                 );
                 None
@@ -7385,6 +7389,10 @@ fn is_local_fd_cache_enabled() -> bool {
     rustfs_utils::get_env_bool(ENV_RUSTFS_LOCAL_FD_CACHE, DEFAULT_RUSTFS_LOCAL_FD_CACHE)
 }
 
+/// Soft `RLIMIT_NOFILE` headroom needed before enabling the per-disk fd cache.
+#[cfg(target_os = "linux")]
+const FD_CACHE_MIN_SOFT_NOFILE: u64 = 16 << 10;
+
 /// Whether the soft `RLIMIT_NOFILE` has enough headroom to run the fd cache
 /// safely (rustfs/backlog#1178). The cache holds up to `FD_CACHE_CAPACITY` (512)
 /// descriptors PER DISK and `try_new` cannot know the disk count, so a low limit
@@ -7393,12 +7401,13 @@ fn is_local_fd_cache_enabled() -> bool {
 /// otherwise fall back to open-per-read. The packaged systemd unit sets
 /// 1,048,576, so tuned deployments are unaffected.
 #[cfg(target_os = "linux")]
-fn rlimit_allows_fd_cache() -> bool {
-    const MIN_SOFT_NOFILE: u64 = 16 << 10;
-    match rustix::process::getrlimit(rustix::process::Resource::Nofile).current {
-        Some(soft) => soft >= MIN_SOFT_NOFILE,
-        None => true, // no soft limit (unlimited)
-    }
+fn rlimit_allows_fd_cache(soft: Option<u64>) -> bool {
+    soft.is_none_or(|soft| soft >= FD_CACHE_MIN_SOFT_NOFILE)
+}
+
+#[cfg(target_os = "linux")]
+fn nofile_limit_label(limit: Option<u64>) -> String {
+    limit.map_or_else(|| "unlimited".to_owned(), |value| value.to_string())
 }
 
 /// Drop `offset..offset+length` from the page cache after an io_uring read,
@@ -8498,13 +8507,17 @@ impl UringBackend {
                 // 512 fds/disk with a low soft limit and several disks would hit
                 // EMFILE. Fall back to open-per-read when the limit is too small.
                 let fd_cache = if is_io_uring_fd_cache_enabled() {
-                    if rlimit_allows_fd_cache() {
+                    let nofile = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+                    if rlimit_allows_fd_cache(nofile.current) {
                         Some(FdCache::new())
                     } else {
                         warn!(
                             component = LOG_COMPONENT_ECSTORE,
                             subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
                             root = %root.display(),
+                            soft = %nofile_limit_label(nofile.current),
+                            hard = %nofile_limit_label(nofile.maximum),
+                            min_soft = FD_CACHE_MIN_SOFT_NOFILE,
                             "io_uring fd cache disabled: RLIMIT_NOFILE soft limit too low for 512 fds/disk; using open-per-read"
                         );
                         None

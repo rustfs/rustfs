@@ -22,6 +22,16 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tracing_subscriber::fmt::MakeWriter;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn fd_cache_requires_sixteen_k_soft_nofile() {
+    assert!(rlimit_allows_fd_cache(None));
+    assert!(!rlimit_allows_fd_cache(Some(FD_CACHE_MIN_SOFT_NOFILE - 1)));
+    assert!(rlimit_allows_fd_cache(Some(FD_CACHE_MIN_SOFT_NOFILE)));
+    assert_eq!(nofile_limit_label(Some(1024)), "1024");
+    assert_eq!(nofile_limit_label(None), "unlimited");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn owned_direct_child_open_attempt_consumes_native_history() {
