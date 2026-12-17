@@ -68,6 +68,18 @@ pub(super) fn map_active_part_error(error: StorageError) -> S3Error {
     }
 }
 
+/// Normalizes a version id from upload metadata to the selector the policy
+/// tag lookup parses: the S3 `"null"` spelling selects the stored nil UUID.
+fn storage_version_selector(version_id: Option<&str>) -> Option<String> {
+    version_id.map(|version_id| {
+        if version_id.eq_ignore_ascii_case("null") {
+            Uuid::nil().to_string()
+        } else {
+            version_id.to_owned()
+        }
+    })
+}
+
 fn invalid_part_number() -> S3Error {
     S3Error::with_message(
         S3ErrorCode::InvalidArgument,
@@ -483,6 +495,8 @@ impl DefaultMultipartUsecase {
                         .await;
                 }
             };
+            let active_version = storage_version_selector(info.version_id.as_deref());
+            authorize_get_part_version(&mut envelope, bucket, key, active_version.as_deref()).await?;
             validate_sse_headers_for_read(&info.user_defined, envelope.headers())?;
             let (_, sse_customer_key, sse_customer_key_md5) = extract_ssec_params_from_headers(envelope.headers())?;
             validate_ssec_for_read(&info.user_defined, sse_customer_key.as_ref(), sse_customer_key_md5.as_ref())?;

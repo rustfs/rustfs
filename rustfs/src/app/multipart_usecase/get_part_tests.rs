@@ -557,13 +557,13 @@ fn get_part_reads_sse_managed_and_ssec_parts_active_and_completed() {
                     object_lock_mode: None,
                     object_lock_retain_until_date: None,
                 };
-                let upload_input = |key: &str, upload_id: &str, payload: &'static [u8]| UploadPartWriteInput {
+                let upload_input = |key: &str, upload_id: &str, part_number: i32, payload: &'static [u8]| UploadPartWriteInput {
                     target: UploadPartTarget::Legacy {
                         bucket: bucket.clone(),
                         key: key.to_owned(),
                         upload_id: upload_id.to_owned(),
                     },
-                    part_number: 1,
+                    part_number,
                     content_length: Some(payload.len() as i64),
                     body: Some(Body::from(Bytes::from_static(payload))),
                     trailing_headers: None,
@@ -590,7 +590,7 @@ fn get_part_reads_sse_managed_and_ssec_parts_active_and_completed() {
                 let uploaded = usecase
                     .execute_upload_part_with_audit(
                         owned_envelope(Method::PUT),
-                        upload_input(managed_key, &managed_upload_id, managed_payload),
+                        upload_input(managed_key, &managed_upload_id, 1, managed_payload),
                     )
                     .await
                     .expect("upload managed SSE part");
@@ -626,6 +626,39 @@ fn get_part_reads_sse_managed_and_ssec_parts_active_and_completed() {
                 assert_eq!(completed.output.server_side_encryption, Some(gateway_dto::ServerSideEncryption::AES256));
                 assert_eq!(body_bytes(completed.output.body.expect("managed completed body")).await, managed_payload);
 
+                let managed_multi_key = "managed-sse-multipart-key";
+                let managed_multi_payload = b"managed-sse-part-two-payload";
+                let created = usecase
+                    .execute_create_multipart_upload(owned_envelope(Method::POST), create_fields(managed_multi_key, true), None)
+                    .await
+                    .expect("create managed SSE multi-part upload");
+                let managed_multi_id = created.upload_id;
+                usecase
+                    .execute_upload_part_with_audit(
+                        owned_envelope(Method::PUT),
+                        upload_input(managed_multi_key, &managed_multi_id, 1, b"managed-sse-part-one"),
+                    )
+                    .await
+                    .expect("upload managed SSE part 1");
+                usecase
+                    .execute_upload_part_with_audit(
+                        owned_envelope(Method::PUT),
+                        upload_input(managed_multi_key, &managed_multi_id, 2, managed_multi_payload),
+                    )
+                    .await
+                    .expect("upload managed SSE part 2");
+                let active_part2 = get_part(&usecase, &bucket, managed_multi_key, &managed_multi_id, 2, None)
+                    .await
+                    .expect("read active managed SSE part 2");
+                assert_eq!(
+                    active_part2.output.server_side_encryption,
+                    Some(gateway_dto::ServerSideEncryption::AES256)
+                );
+                assert_eq!(
+                    body_bytes(active_part2.output.body.expect("managed active part 2 body")).await,
+                    managed_multi_payload
+                );
+
                 let customer_key = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=";
                 let customer_md5 = "SaaDheEjzuynJH8eW6AEpQ==";
                 let ssec_key = "ssec-key";
@@ -638,7 +671,7 @@ fn get_part_reads_sse_managed_and_ssec_parts_active_and_completed() {
                     .await
                     .expect("create SSE-C upload");
                 let ssec_upload_id = created.upload_id;
-                let mut upload = upload_input(ssec_key, &ssec_upload_id, ssec_payload);
+                let mut upload = upload_input(ssec_key, &ssec_upload_id, 1, ssec_payload);
                 upload.sse_customer_algorithm = Some("AES256".to_owned());
                 upload.sse_customer_key = Some(customer_key.to_owned());
                 upload.sse_customer_key_md5 = Some(customer_md5.to_owned());
@@ -669,6 +702,54 @@ fn get_part_reads_sse_managed_and_ssec_parts_active_and_completed() {
                     Some(customer_md5)
                 );
                 assert_eq!(body_bytes(active.output.body.expect("SSE-C active body")).await, ssec_payload);
+
+                let ssec_multi_key = "ssec-multipart-key";
+                let ssec_multi_payload = b"ssec-part-two-payload";
+                let mut create = create_fields(ssec_multi_key, false);
+                create.sse_customer_key = Some(customer_key.to_owned());
+                create.sse_customer_key_md5 = Some(customer_md5.to_owned());
+                let created = usecase
+                    .execute_create_multipart_upload(owned_envelope(Method::POST), create, None)
+                    .await
+                    .expect("create SSE-C multi-part upload");
+                let ssec_multi_id = created.upload_id;
+                for (part_number, payload) in [(1_i32, b"ssec-part-one".as_slice()), (2_i32, ssec_multi_payload.as_slice())] {
+                    let mut upload = upload_input(ssec_multi_key, &ssec_multi_id, part_number, payload);
+                    upload.sse_customer_algorithm = Some("AES256".to_owned());
+                    upload.sse_customer_key = Some(customer_key.to_owned());
+                    upload.sse_customer_key_md5 = Some(customer_md5.to_owned());
+                    usecase
+                        .execute_upload_part_with_audit(owned_envelope(Method::PUT), upload)
+                        .await
+                        .expect("upload SSE-C multi-part part");
+                }
+                let missing_key = get_part(&usecase, &bucket, ssec_multi_key, &ssec_multi_id, 2, None)
+                    .await
+                    .expect_err("SSE-C part 2 requires the customer key");
+                assert_eq!(missing_key.code(), &S3ErrorCode::InvalidRequest);
+                let active_part2 =
+                    get_part_with_headers(&usecase, &bucket, ssec_multi_key, &ssec_multi_id, 2, None, ssec_headers.clone())
+                        .await
+                        .expect("read active SSE-C part 2");
+                assert_eq!(
+                    active_part2
+                        .headers
+                        .get(SSEC_ALGORITHM_HEADER)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("AES256")
+                );
+                assert_eq!(
+                    active_part2
+                        .headers
+                        .get(SSEC_KEY_MD5_HEADER)
+                        .and_then(|value| value.to_str().ok()),
+                    Some(customer_md5)
+                );
+                assert_eq!(
+                    body_bytes(active_part2.output.body.expect("SSE-C active part 2 body")).await,
+                    ssec_multi_payload
+                );
+
                 let mut complete =
                     completion_input(&bucket, ssec_key, &ssec_upload_id, vec![completion_part(1, uploaded.e_tag.as_deref())]);
                 complete.sse_customer_algorithm = Some("AES256".to_owned());
@@ -953,6 +1034,127 @@ fn get_part_completed_version_rejects_current_version_tag_allow_and_version_deny
             .execute_get_part(second, get_part_input(&bucket, key, &upload_id, 1, None))
             .await
             .expect_err("s3:versionid deny on the completed version must apply");
+        assert_eq!(denied.code(), &S3ErrorCode::AccessDenied);
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn get_part_active_version_reauthorizes_version_conditions() {
+    use crate::app::storage_api::multipart_usecase::authorize_get_part;
+    use crate::storage::authorization::tests::fixture::{request, server_context};
+    use crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG;
+    use rustfs_utils::http::AMZ_OBJECT_TAGGING;
+
+    run_large_stack_test("get-part-active-reauth-version", || async {
+        let store = shared_gating_ecstore().await;
+        let usecase = DefaultMultipartUsecase::with_context(Some(shared_gating_ambient().await));
+        let bucket = format!("get-part-active-reauth-{}", Uuid::new_v4().simple());
+        let key = "active-version-part";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create versioned test bucket");
+        crate::app::bucket_usecase::DefaultBucketUsecase::from_global()
+            .execute_put_bucket_versioning(
+                owned_envelope(Method::PUT),
+                &bucket,
+                Ok(rustfs_gateway_types::persistence::PersistedVersioningConfiguration {
+                    status: Some("Enabled".to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("enable versioning");
+        let create = CreateMultipartUploadFields {
+            bucket: bucket.clone(),
+            key: key.to_owned(),
+            metadata: None,
+            tagging: None,
+            storage_class: None,
+            server_side_encryption: None,
+            sse_customer_algorithm: None,
+            sse_customer_key: None,
+            sse_customer_key_md5: None,
+            ssekms_key_id: None,
+            bucket_key_enabled: None,
+            object_lock_legal_hold_status: None,
+            object_lock_mode: None,
+            object_lock_retain_until_date: None,
+        };
+        let created = usecase
+            .execute_create_multipart_upload(owned_envelope(Method::POST), create, None)
+            .await
+            .expect("create versioned upload");
+        let upload_id = created.upload_id;
+        let version_id = created.version_id.expect("versioned create returns a version id");
+        let _ = put_part(&store, &bucket, key, &upload_id, 1, b"active-version-payload").await;
+
+        let mut overwrite = PutObjReader::from_vec(b"new current version".to_vec());
+        store
+            .put_object(
+                &bucket,
+                key,
+                &mut overwrite,
+                &ObjectOptions {
+                    versioned: true,
+                    user_defined: HashMap::from([(AMZ_OBJECT_TAGGING.to_string(), "state=public".to_string())]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write tagged current version");
+
+        let actions = ["s3:GetObject", "s3:GetIncompleteUpload", "s3:GetObjectVersion"];
+        let tag_policy = serde_json::json!({"Version":"2012-10-17","Statement":[{
+            "Effect":"Allow","Principal":{"AWS":"*"},
+            "Action":actions,
+            "Resource":format!("arn:aws:s3:::{bucket}/{key}"),
+            "Condition":{"StringEquals":{"s3:ExistingObjectTag/state":"public"}}
+        }]});
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                BUCKET_POLICY_CONFIG,
+                serde_json::to_vec(&tag_policy).expect("serialize tag policy"),
+            )
+            .await
+            .expect("publish tag policy");
+
+        let slot = server_context(store.clone());
+        let uri = format!("/{bucket}/{key}?uploadId={upload_id}&partNumber=1");
+        let envelope = || request(Method::GET).uri(&uri).server_context(&slot).req_info().build();
+        let mut first = envelope();
+        authorize_get_part(&slot, &mut first, &bucket, key)
+            .await
+            .expect("early authorization evaluates the current public version tag");
+        let denied = usecase
+            .execute_get_part(first, get_part_input(&bucket, key, &upload_id, 1, None))
+            .await
+            .expect_err("active upload version has no published tags; current version tags must not apply");
+        assert_eq!(denied.code(), &S3ErrorCode::AccessDenied);
+
+        let version_policy = serde_json::json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Principal":{"AWS":"*"},"Action":actions,"Resource":format!("arn:aws:s3:::{bucket}/{key}")},
+            {"Effect":"Deny","Principal":{"AWS":"*"},"Action":actions,"Resource":format!("arn:aws:s3:::{bucket}/{key}"),
+             "Condition":{"StringEquals":{"s3:versionid":version_id}}}
+        ]});
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                BUCKET_POLICY_CONFIG,
+                serde_json::to_vec(&version_policy).expect("serialize version policy"),
+            )
+            .await
+            .expect("publish version policy");
+        let mut second = envelope();
+        authorize_get_part(&slot, &mut second, &bucket, key)
+            .await
+            .expect("early authorization does not know the active upload version id");
+        let denied = usecase
+            .execute_get_part(second, get_part_input(&bucket, key, &upload_id, 1, None))
+            .await
+            .expect_err("s3:versionid deny on the active upload version must apply");
         assert_eq!(denied.code(), &S3ErrorCode::AccessDenied);
     });
 }

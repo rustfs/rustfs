@@ -2200,7 +2200,6 @@ impl SetDisks {
             &mut user_defined,
             crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX,
         );
-        let checksums = part_meta.checksums.clone();
         Ok(Some(crate::store::ActiveMultipartPart {
             reader,
             part: PartInfo {
@@ -2209,7 +2208,7 @@ impl SetDisks {
                 size: part_meta.size,
                 etag: Some(part_meta.etag),
                 actual_size: logical_size_i64,
-                checksums,
+                checksums: part_meta.checksums,
             },
             version_id,
             user_defined,
