@@ -3589,6 +3589,15 @@ pub struct DeleteRecoveryInspection {
 }
 
 pub(crate) fn certified_marker(authority: &DeleteRecoveryJournal, incarnation: Uuid) -> Option<DeleteRecoveryVersionIdentity> {
+    if !authority.data_dirs.is_empty() || !authority.deleted_versions.is_empty() {
+        return None;
+    }
+    marker_identity(authority, incarnation)
+}
+
+// Recognizing an applied replacement does not authorize skipping the old
+// object's data cleanup. Only certified_marker permits metadata-only replay.
+pub(crate) fn marker_identity(authority: &DeleteRecoveryJournal, incarnation: Uuid) -> Option<DeleteRecoveryVersionIdentity> {
     let [request] = authority.requests.as_slice() else {
         return None;
     };
@@ -3598,14 +3607,27 @@ pub(crate) fn certified_marker(authority: &DeleteRecoveryJournal, incarnation: U
         || !request.mark_deleted
         || request.tier_free_version()
         || request.mod_time.is_none()
-        || !authority.data_dirs.is_empty()
-        || !authority.deleted_versions.is_empty()
         || authority
             .original_versions
             .iter()
             .any(|version| !marker_id.is_nil() && version.version_id == Some(marker_id))
     {
         return None;
+    }
+    if !authority.data_dirs.is_empty() || !authority.deleted_versions.is_empty() {
+        let mut sources = authority
+            .original_versions
+            .iter()
+            .filter(|v| v.version_id.unwrap_or_default().is_nil());
+        let source = sources.next()?;
+        if !marker_id.is_nil()
+            || source.deleted
+            || sources.next().is_some()
+            || authority.deleted_versions != [Uuid::nil()]
+            || authority.data_dirs.iter().any(|dir| Some(*dir) != source.data_dir)
+        {
+            return None;
+        }
     }
     let mut marker_meta = rustfs_filemeta::FileMeta::new();
     if !matches!(marker_meta.delete_version(request), Ok(None)) {
