@@ -63,6 +63,23 @@ fn bucket_heal_lifecycle_writer_lost_error(bucket: &str) -> Error {
     }
 }
 
+/// Convert a peer's bucket heal error. A lost lifecycle writer crosses the
+/// disk layer as the source of an I/O error; return it as the typed lock
+/// quorum loss.
+fn bucket_heal_peer_error(error: DiskError) -> Error {
+    match error {
+        DiskError::Io(error)
+            if matches!(
+                error.get_ref().and_then(|source| source.downcast_ref::<Error>()),
+                Some(Error::NamespaceLockQuorumUnavailable { .. })
+            ) =>
+        {
+            Error::from(error)
+        }
+        error => Error::from(error),
+    }
+}
+
 #[cfg(not(test))]
 fn bucket_heal_writer_loss_injected(_bucket: &str) -> bool {
     false
@@ -116,11 +133,25 @@ pub(crate) struct BucketHealScope {
 }
 
 impl BucketHealScope {
+    /// Fail when this node lost its lifecycle lock. A lost writer reaches
+    /// disk-layer callers as the typed source of an I/O error.
     pub(crate) fn check(&self) -> disk::error::Result<()> {
-        if self.is_lock_lost() {
-            return Err(DiskError::other("bucket heal incarnation fence was lost"));
+        self.ensure_held().map_err(|error| match error {
+            Error::Io(error) => DiskError::Io(error),
+            error => DiskError::other(error),
+        })
+    }
+
+    /// [`Self::check`] for store-level callers: a lost writer is the retryable
+    /// `NamespaceLockQuorumUnavailable`.
+    pub(crate) fn ensure_held(&self) -> Result<()> {
+        if !self.is_lock_lost() {
+            return Ok(());
         }
-        Ok(())
+        Err(match self.lifecycle {
+            BucketHealLifecycle::Read(_) => Error::other("bucket heal incarnation fence was lost"),
+            BucketHealLifecycle::Write(_) => bucket_heal_lifecycle_writer_lost_error(&self.bucket),
+        })
     }
 
     fn is_lock_lost(&self) -> bool {
@@ -560,10 +591,11 @@ impl ECStore {
         tokio::spawn(with_optional_resource_unit(
             current_resource_unit(),
             BUCKET_HEAL_SCOPE.scope(scope.clone(), async move {
-                scope.check().map_err(Error::from)?;
-                let result = operation(store, bucket, opts).await;
-                scope.check().map_err(Error::from)?;
-                result
+                scope.ensure_held()?;
+                // An error the operation returned stands; a lock lost after it must not replace it.
+                let result = operation(store, bucket, opts).await?;
+                scope.ensure_held()?;
+                Ok(result)
             }),
         ))
         .await
@@ -916,7 +948,7 @@ impl ECStore {
                     crate::cluster::rpc::peer_s3_client::LocalPeerS3Client::new_with_instance_ctx(None, pools, store.ctx.clone());
                 crate::cluster::rpc::peer_s3_client::PeerS3Client::heal_bucket_with_fence(&peer, &bucket, &opts, &fenced_pools)
                     .await
-                    .map_err(Error::from)
+                    .map_err(bucket_heal_peer_error)
             })
             .await
         })
@@ -1942,7 +1974,8 @@ impl ECStore {
                 let mut res = self
                     .peer_sys
                     .heal_bucket_with_fence_from_movement_guarded_coordinator(bucket, opts, &dispatch_fenced_pools, probe)
-                    .await?;
+                    .await
+                    .map_err(bucket_heal_peer_error)?;
                 ensure_lifecycle_held()?;
                 {
                     let pool_meta = self.pool_meta.read().await;
@@ -2064,7 +2097,7 @@ impl ECStore {
         // lifecycle writer would deadlock with the read lock we already hold.
         let scope = bucket_heal_scope(bucket).filter(|scope| std::ptr::eq(scope.store.as_ref(), self));
         let guard = if let Some(scope) = &scope {
-            scope.check().map_err(Error::from)?;
+            scope.ensure_held()?;
             None
         } else {
             Some(self.acquire_bucket_lifecycle_read_lock(bucket).await?)
@@ -4279,6 +4312,94 @@ mod tests {
                 panic!("bucket volume on disk {index} must survive a heal that lost its writer: {error:?}")
             });
         }
+        shutdown.cancel();
+    }
+
+    /// Run an incarnation-bound removal and lose its lifecycle writer after
+    /// admission, when the local peer is about to remove the bucket volumes.
+    async fn heal_removal_losing_the_writer_mid_heal(store: &Arc<ECStore>, bucket: &str) -> Result<HealResultItem> {
+        let incarnation = store.bucket_incarnation_id_from_disk(bucket).await.expect("bucket identity");
+        let barrier = crate::cluster::rpc::peer_s3_client::install_heal_bucket_pre_mutation_barrier();
+        let heal = tokio::spawn({
+            let store = store.clone();
+            let bucket = bucket.to_owned();
+            async move {
+                let opts = HealOpts {
+                    remove: true,
+                    recreate: true,
+                    ..Default::default()
+                };
+                store.heal_bucket_at_incarnation(&bucket, incarnation, &opts).await
+            }
+        });
+        tokio::time::timeout(NO_DEADLOCK, barrier.wait_until_paused())
+            .await
+            .expect("the admitted removal must reach the bucket volume mutation");
+        let loss = BucketHealWriterLoss::install(bucket);
+        barrier.release();
+        let result = tokio::time::timeout(NO_DEADLOCK, heal)
+            .await
+            .expect("a removal that lost its writer must finish")
+            .expect("bucket heal task");
+        drop(loss);
+        result
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn incarnation_bound_bucket_removal_reports_a_writer_lost_mid_heal_as_retryable() {
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("heal-writer-lost-mid-heal-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let disks = heal_fixture_disks(&store).await;
+
+        let err = heal_removal_losing_the_writer_mid_heal(&store, &bucket)
+            .await
+            .expect_err("a removal whose lifecycle writer is lost must not report success");
+        assert!(
+            matches!(
+                &err,
+                StorageError::NamespaceLockQuorumUnavailable { mode: "bucket_heal_lifecycle_write", bucket: lost, .. }
+                    if *lost == bucket
+            ),
+            "a writer lost mid-heal must surface as a lock quorum loss, got {err:?}"
+        );
+        // rustfs-heal retries quorum errors (HealErrorClass::Transient).
+        assert!(err.is_quorum_error());
+        for (index, disk) in disks.iter().enumerate() {
+            disk.stat_volume(&bucket).await.unwrap_or_else(|error| {
+                panic!("bucket volume on disk {index} must survive a heal that lost its writer: {error:?}")
+            });
+        }
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn incarnation_bound_bucket_heal_keeps_its_own_error_when_the_writer_is_lost_after_it() {
+        use crate::cluster::rpc::peer_s3_client::{HealBucketOperation, HealBucketOperationFailure};
+
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("heal-writer-lost-after-error-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        // Disk 0 fails its volume removal on its own; the heal reports that
+        // failure, and the writer is lost before the heal returns.
+        let _failure =
+            HealBucketOperationFailure::install(&bucket, 0, HealBucketOperation::Delete, DiskError::VolumeAccessDenied);
+
+        let err = heal_removal_losing_the_writer_mid_heal(&store, &bucket)
+            .await
+            .expect_err("a removal with a failed disk must not report success");
+        assert!(
+            matches!(err, StorageError::VolumeAccessDenied),
+            "the error the heal returned must not be replaced by the later writer loss, got {err:?}"
+        );
         shutdown.cancel();
     }
 

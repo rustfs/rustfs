@@ -112,13 +112,13 @@ static DELETE_BUCKET_EMPTY_SCAN_BARRIER: StdMutex<Option<Arc<DeleteBucketEmptySc
 static HEAL_BUCKET_PRE_MUTATION_BARRIER: StdMutex<Option<Arc<DeleteBucketEmptyScanBarrier>>> = StdMutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum HealBucketOperation {
+pub(crate) enum HealBucketOperation {
     Make,
     Delete,
 }
 
 #[cfg(test)]
-struct HealBucketOperationFailure {
+pub(crate) struct HealBucketOperationFailure {
     bucket: String,
     disk_index: usize,
     operation: HealBucketOperation,
@@ -135,7 +135,7 @@ fn heal_bucket_operation_failures() -> &'static StdMutex<HashMap<HealBucketOpera
 
 #[cfg(test)]
 impl HealBucketOperationFailure {
-    fn install(bucket: &str, disk_index: usize, operation: HealBucketOperation, error: Error) -> Self {
+    pub(crate) fn install(bucket: &str, disk_index: usize, operation: HealBucketOperation, error: Error) -> Self {
         let key = (bucket.to_string(), disk_index, operation);
         let previous = heal_bucket_operation_failures()
             .lock()
@@ -184,7 +184,7 @@ pub(crate) fn install_delete_bucket_empty_scan_barrier() -> Arc<DeleteBucketEmpt
 }
 
 #[cfg(test)]
-fn install_heal_bucket_pre_mutation_barrier() -> Arc<DeleteBucketEmptyScanBarrier> {
+pub(crate) fn install_heal_bucket_pre_mutation_barrier() -> Arc<DeleteBucketEmptyScanBarrier> {
     let barrier = Arc::new(DeleteBucketEmptyScanBarrier::default());
     *HEAL_BUCKET_PRE_MUTATION_BARRIER
         .lock()

@@ -427,15 +427,17 @@ pub(crate) fn classify_error_display(message: &str) -> Option<HealErrorClass> {
         "quorum not reached",
     ];
     // tonic transport failure, LockError::Network and io ConnectionRefused
-    // rendering, StorageError::OperationCanceled rendered through task
-    // messages, and set_disk/ops/heal.rs HEAL_RENAME_INCOMPLETE, the one
-    // needle with no typed variant yet.
-    const TRANSIENT: [&str; 5] = [
+    // rendering, and StorageError::OperationCanceled rendered through task
+    // messages. Two needles have no typed variant yet: set_disk/ops/heal.rs
+    // HEAL_RENAME_INCOMPLETE, and the lost lifecycle reader of ecstore
+    // store/heal.rs BucketHealScope and store/peer.rs, which peers return as text.
+    const TRANSIENT: [&str; 6] = [
         "transport error",
         "network error",
         "connection refused",
         "operation canceled",
         "heal rename incomplete",
+        "bucket heal incarnation fence was lost",
     ];
     // Canonical `Display` of DiskError/StorageError::NoHealRequired and the
     // legacy heal-format wording.
@@ -558,6 +560,38 @@ mod tests {
             reason: message.to_owned(),
         });
         assert!(!Error::Storage(EcstoreError::from(std::io::Error::from(denied))).is_recoverable_object_heal());
+    }
+
+    #[test]
+    fn lost_bucket_heal_lifecycle_lock_is_retryable() {
+        use super::classify_heal_error;
+        let writer_lost = EcstoreError::NamespaceLockQuorumUnavailable {
+            mode: "bucket_heal_lifecycle_write",
+            bucket: "bucket".to_owned(),
+            object: ".lifecycle".to_owned(),
+            required: 1,
+            achieved: 0,
+        };
+        // A peer reports the lost writer as the source of a disk error, and
+        // quorum aggregation clones the error it reports.
+        let peer = DiskError::from(std::io::Error::from(writer_lost.clone()));
+        let reader_lost = DiskError::other("bucket heal incarnation fence was lost");
+        for error in [
+            Error::Storage(writer_lost),
+            Error::Disk(peer.clone()),
+            Error::Storage(EcstoreError::from(peer)),
+            Error::Disk(reader_lost.clone()),
+            Error::TaskExecutionFailed {
+                message: format!("Other error: {reader_lost}"),
+            },
+            Error::Storage(EcstoreError::from(reader_lost)),
+        ] {
+            assert!(
+                classify_heal_error(&error).is_retryable(),
+                "a lost bucket heal lifecycle lock must be retryable, got {:?} for {error:?}",
+                classify_heal_error(&error)
+            );
+        }
     }
 
     #[test]
