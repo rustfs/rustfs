@@ -1434,9 +1434,11 @@ impl ErasureSetHealer {
     /// configuration live in the system bucket, and some objects are read only
     /// at startup (`config/iam/format.json`), so read repair never restores them
     /// on a replaced drive. Once a second drive of the set is replaced, such an
-    /// object falls below read quorum and every IAM write fails. The disk walk
-    /// lists what any drive of this set holds, so each object is healed by the
-    /// set that owns it.
+    /// object falls below read quorum and every IAM write fails. The source
+    /// walk lists what the set's other drives hold, so each object is healed by
+    /// the set that owns it. A listing those drives cannot prove complete is
+    /// a skip: the replacement stays incomplete and retries rather than
+    /// verifying without its configuration.
     async fn heal_replacement_system_config(
         &self,
         set_disk_id: &str,
@@ -1464,16 +1466,25 @@ impl ErasureSetHealer {
             if self.cancel_token.is_cancelled() {
                 return Err(Error::TaskCancelled);
             }
-            let (items, next, truncated) = self
+            let page = self
                 .storage
-                .list_versions_for_heal_page_disk_walk(
+                .list_versions_for_replacement_heal_page(
                     set_disk_id,
                     RUSTFS_META_BUCKET,
                     SYSTEM_CONFIG_PREFIX,
                     token.as_deref(),
-                    false,
+                    target_endpoints,
                 )
-                .await?;
+                .await;
+            let (items, next, truncated) = match page {
+                Ok(page) => page,
+                Err(err @ (Error::TaskCancelled | Error::TaskTimeout)) => return Err(err),
+                Err(err) => {
+                    return self
+                        .skip_incomplete_system_config_listing(set_disk_id, &err, counters, resume_manager)
+                        .await;
+                }
+            };
             for item in items {
                 if self.cancel_token.is_cancelled() {
                     return Err(Error::TaskCancelled);
@@ -1494,6 +1505,59 @@ impl ErasureSetHealer {
                 return Ok(());
             }
         }
+    }
+
+    /// Count a system configuration listing the source drives could not prove
+    /// complete as one skipped item, so the pass ends incomplete and the
+    /// replacement retries instead of verifying.
+    async fn skip_incomplete_system_config_listing(
+        &self,
+        set_disk_id: &str,
+        err: &Error,
+        counters: &mut ErasureSetPassCounters<'_>,
+        resume_manager: &ResumeManager,
+    ) -> Result<()> {
+        warn!(
+            target: "rustfs::heal::erasure_healer",
+            event = EVENT_HEAL_ERASURE_BUCKET_STATE,
+            component = LOG_COMPONENT_HEAL,
+            subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
+            set_disk_id,
+            bucket = RUSTFS_META_BUCKET,
+            prefix = SYSTEM_CONFIG_PREFIX,
+            state = "transient_skip",
+            error = %err,
+            "Replacement system configuration listing incomplete"
+        );
+        let telemetry_unknown = !increment_counter(counters.skipped_objects);
+        let bytes_processed = {
+            let mut progress = self.progress.write().await;
+            let bytes_processed = progress.bytes_processed;
+            progress.update_object_progress(
+                *counters.processed_objects,
+                *counters.successful_objects,
+                *counters.failed_objects,
+                *counters.skipped_objects,
+                bytes_processed,
+            );
+            if telemetry_unknown {
+                progress.mark_unknown();
+            }
+            bytes_processed
+        };
+        resume_manager
+            .update_progress_with_bytes(
+                *counters.processed_objects,
+                *counters.successful_objects,
+                *counters.failed_objects,
+                *counters.skipped_objects,
+                bytes_processed,
+            )
+            .await?;
+        if telemetry_unknown {
+            resume_manager.mark_counter_unknown().await?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3028,6 +3092,10 @@ mod resume_loop_tests {
         bucket_discovery_error: Mutex<Option<EcstoreError>>,
         bucket_discovery_scopes: Mutex<Vec<Option<crate::heal::storage_api::storage::DiskSetSelector>>>,
         bucket_pages: Mutex<HashMap<String, Page>>,
+        /// Fail every source listing, as when too few source drives answer.
+        fail_replacement_listing: AtomicBool,
+        /// Replacement targets passed to each source listing.
+        replacement_listing_targets: Mutex<Vec<Vec<String>>>,
         incarnations: Mutex<HashMap<String, uuid::Uuid>>,
         receipts: Mutex<HashMap<String, Option<crate::heal::outcome::HealObjectDisposition>>>,
         receipt_mismatch: Mutex<Option<&'static str>>,
@@ -3370,6 +3438,24 @@ mod resume_loop_tests {
             include: bool,
         ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
             self.list_objects_for_heal_page(bucket, prefix, token, include).await
+        }
+        async fn list_versions_for_replacement_heal_page(
+            &self,
+            set_disk_id: &str,
+            bucket: &str,
+            prefix: &str,
+            token: Option<&str>,
+            replacement_targets: &[String],
+        ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
+            self.replacement_listing_targets
+                .lock()
+                .expect("replacement listing targets")
+                .push(replacement_targets.to_vec());
+            if self.fail_replacement_listing.load(Ordering::SeqCst) {
+                return Err(Error::other("injected source listing below read quorum"));
+            }
+            self.list_versions_for_heal_page_disk_walk(set_disk_id, bucket, prefix, token, false)
+                .await
         }
         async fn get_disk_for_resume(&self, _id: &str) -> Result<DiskStore> {
             self.admin_disk
@@ -4372,6 +4458,54 @@ mod resume_loop_tests {
             .await;
         assert!(!state.completed);
         assert_ne!(state.replacement_phase, crate::heal::resume::ReplacementPhase::Verified);
+    }
+
+    #[tokio::test]
+    async fn replacement_system_configuration_incomplete_listing_schedules_retry() {
+        let (env, healer, task_id) = system_config_replacement(&[IAM_FORMAT]).await;
+        env.storage.fail_replacement_listing.store(true, Ordering::SeqCst);
+
+        let error = healer
+            .heal_erasure_set(&["b".to_string()], "pool_0_set_0")
+            .await
+            .expect_err("a configuration listing the sources cannot complete must keep the replacement incomplete");
+
+        assert!(error.to_string().contains("Replacement erasure set heal incomplete"));
+        let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+            .await
+            .expect("replacement retry state must remain")
+            .get_state()
+            .await;
+        assert!(!state.completed);
+        assert_ne!(state.replacement_phase, crate::heal::resume::ReplacementPhase::Verified);
+        assert_eq!(state.retry_count, 1);
+        assert_eq!(env.storage.calls(), vec![(POOL_META_NAME.to_string(), None)]);
+    }
+
+    #[tokio::test]
+    async fn replacement_without_system_configuration_completes() {
+        let (env, healer, task_id) = system_config_replacement(&[]).await;
+
+        healer
+            .heal_erasure_set(&["b".to_string()], "pool_0_set_0")
+            .await
+            .expect("a complete listing with no configuration has nothing to rebuild");
+
+        let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+            .await
+            .expect("verified replacement keeps its marker")
+            .get_state()
+            .await;
+        assert_eq!(state.replacement_phase, crate::heal::resume::ReplacementPhase::Verified);
+        assert_eq!(env.storage.calls(), vec![(POOL_META_NAME.to_string(), None)]);
+        assert_eq!(
+            *env.storage
+                .replacement_listing_targets
+                .lock()
+                .expect("replacement listing targets"),
+            vec![vec!["replacement-a".to_string()]],
+            "the source listing must leave the replacement target out"
+        );
     }
 
     #[tokio::test]

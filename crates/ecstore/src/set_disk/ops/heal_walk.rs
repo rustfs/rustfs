@@ -282,6 +282,15 @@ fn finalize_heal_walk_page(
     }
 }
 
+/// The fewest drives that must complete a source walk. With at most
+/// `read_quorum - 1` of `source_count` sources failing, every version held by
+/// read quorum of sources is on a source that answered. `list_path_raw` counts
+/// the excluded replacement drives as failed readers, so on the whole set it
+/// tolerates the targets plus `read_quorum - 1` sources.
+fn source_walk_min_disks(source_count: usize, read_quorum: usize) -> usize {
+    source_count.saturating_add(1).saturating_sub(read_quorum).max(1)
+}
+
 impl SetDisks {
     /// Walk every disk in this set and return one page of the cross-disk UNION of
     /// versions (see module docs). Returns `(versions, next_forward, truncated)`.
@@ -304,9 +313,94 @@ impl SetDisks {
         version_budget: usize,
         include_lifecycle_object_info: bool,
     ) -> disk::error::Result<(Vec<HealWalkVersion>, Option<String>, bool)> {
-        assert!(batch_objects >= 2, "heal_walk_versions_page requires batch_objects >= 2");
-
         let disks = self.get_disks_internal().await;
+        self.heal_walk_disks_page(
+            disks,
+            1,
+            bucket,
+            prefix,
+            forward_to,
+            batch_objects,
+            version_budget,
+            include_lifecycle_object_info,
+        )
+        .await
+    }
+
+    /// Walk the source drives of a replacement and return one page that lists
+    /// every version those drives can rebuild, with the same paging contract as
+    /// [`Self::heal_walk_versions_page`].
+    ///
+    /// `replacement_targets` name the replacement drives of this set by
+    /// endpoint display name. They take no part in the walk: a blank
+    /// replacement answers with an empty namespace, which would otherwise count
+    /// as a complete answer when every source drive fails to answer. A version
+    /// is rebuilt from read quorum of source drives, so the walk fails when
+    /// read quorum or more of the sources fail to answer; otherwise every
+    /// rebuildable version is on a drive that answered. A prefix that the drives
+    /// which answered do not hold is an empty page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a target is not a drive of this set, and the
+    /// listing error (such as [`DiskError::Timeout`]) when too few source
+    /// drives complete the walk.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn heal_walk_source_versions_page(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        forward_to: Option<&str>,
+        batch_objects: usize,
+        version_budget: usize,
+        include_lifecycle_object_info: bool,
+        replacement_targets: &[String],
+    ) -> disk::error::Result<(Vec<HealWalkVersion>, Option<String>, bool)> {
+        let mut disks = self.get_disks_internal().await;
+        let mut target_slots = HashSet::new();
+        for target in replacement_targets {
+            let Some(index) = self
+                .set_endpoints
+                .iter()
+                .position(|endpoint| endpoint.display_name() == target.as_str())
+            else {
+                return Err(DiskError::other(format!(
+                    "heal disk-walk: replacement target {target} is not a drive of this erasure set"
+                )));
+            };
+            if let Some(slot) = disks.get_mut(index) {
+                *slot = None;
+            }
+            target_slots.insert(index);
+        }
+        let source_count = disks.len().saturating_sub(target_slots.len());
+        let min_disks = source_walk_min_disks(source_count, self.default_read_quorum());
+        self.heal_walk_disks_page(
+            disks,
+            min_disks,
+            bucket,
+            prefix,
+            forward_to,
+            batch_objects,
+            version_budget,
+            include_lifecycle_object_info,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn heal_walk_disks_page(
+        &self,
+        disks: Vec<Option<crate::disk::DiskStore>>,
+        min_disks: usize,
+        bucket: &str,
+        prefix: &str,
+        forward_to: Option<&str>,
+        batch_objects: usize,
+        version_budget: usize,
+        include_lifecycle_object_info: bool,
+    ) -> disk::error::Result<(Vec<HealWalkVersion>, Option<String>, bool)> {
+        assert!(batch_objects >= 2, "heal_walk_versions_page requires batch_objects >= 2");
 
         let collector = Arc::new(HealWalkCollector {
             bucket: bucket.to_string(),
@@ -349,7 +443,7 @@ impl SetDisks {
             incl_deleted: true,
             filter_prefix,
             forward_to: forward_to.map(str::to_string),
-            min_disks: 1,
+            min_disks,
             report_not_found: false,
             per_disk_limit: 0,
             skip_walkdir_total_timeout: true,
@@ -800,5 +894,168 @@ mod tests {
             .expect_err("semantic metadata corruption must fail the heal disk walk");
 
         assert_eq!(error, DiskError::FileCorrupt);
+    }
+
+    #[test]
+    fn source_walk_tolerates_one_source_less_than_read_quorum() {
+        // Three sources at read quorum 2: one may fail, a second may not.
+        assert_eq!(source_walk_min_disks(3, 2), 2);
+        // Sixteen drives, four parity, one replaced: 15 sources, read quorum 12.
+        assert_eq!(source_walk_min_disks(15, 12), 4);
+        // Too few sources to rebuild anything still needs one answer.
+        assert_eq!(source_walk_min_disks(1, 2), 1);
+        assert_eq!(source_walk_min_disks(2, 2), 1);
+    }
+
+    const CONFIG_OBJECT: &str = "config/iam/format.json";
+
+    /// Write one version of `object` in the system bucket of each drive in
+    /// `holders`, as a committed system configuration object.
+    async fn write_system_config(temp_dirs: &[tempfile::TempDir], holders: &[usize], object: &str, disk_count: usize) {
+        use rustfs_filemeta::FileInfo;
+
+        let parity = disk_count / 2;
+        let mut info = FileInfo::new(object, disk_count - parity, parity);
+        info.volume = crate::disk::RUSTFS_META_BUCKET.to_string();
+        info.name = object.to_string();
+        info.version_id = None;
+        info.size = 0;
+        info.mod_time = Some(OffsetDateTime::from_unix_timestamp(1).expect("fixture timestamp"));
+        let mut metadata = FileMeta::new();
+        metadata
+            .add_version(info)
+            .expect("fixture metadata should accept the version");
+        let bytes = metadata.marshal_msg().expect("fixture metadata should serialize");
+        for &index in holders {
+            let object_dir = temp_dirs[index]
+                .path()
+                .join(crate::disk::RUSTFS_META_BUCKET)
+                .join(rustfs_utils::path::encode_dir_object(object));
+            tokio::fs::create_dir_all(&object_dir)
+                .await
+                .expect("object directory should be created");
+            tokio::fs::write(object_dir.join(crate::disk::STORAGE_FORMAT_FILE), &bytes)
+                .await
+                .expect("fixture metadata should be written");
+        }
+    }
+
+    fn target_name(set_disks: &SetDisks, index: usize) -> Vec<String> {
+        vec![set_disks.set_endpoints[index].display_name().into_owned()]
+    }
+
+    async fn take_offline(set_disks: &SetDisks, indexes: &[usize]) {
+        let mut disks = set_disks.disks.write().await;
+        for &index in indexes {
+            disks[index] = None;
+        }
+    }
+
+    fn names(page: &(Vec<HealWalkVersion>, Option<String>, bool)) -> Vec<&str> {
+        page.0.iter().map(|version| version.name.as_str()).collect()
+    }
+
+    /// The review case: both source drives fail to answer and the blank
+    /// replacement holds no configuration. The union walk reports an empty,
+    /// complete page; the source walk must not.
+    #[tokio::test]
+    async fn source_walk_fails_when_no_source_answers() {
+        let (temp_dirs, _disks, set_disks) = hermetic_set_disks_isolated(3).await;
+        write_system_config(&temp_dirs, &[0, 1], CONFIG_OBJECT, 3).await;
+        take_offline(&set_disks, &[0, 1]).await;
+
+        let union = set_disks
+            .heal_walk_versions_page(crate::disk::RUSTFS_META_BUCKET, "config/", None, 1000, 10_000, false)
+            .await
+            .expect("the union walk accepts the blank replacement's answer");
+        assert!(union.0.is_empty(), "the union walk sees no configuration");
+
+        set_disks
+            .heal_walk_source_versions_page(
+                crate::disk::RUSTFS_META_BUCKET,
+                "config/",
+                None,
+                1000,
+                10_000,
+                false,
+                &target_name(&set_disks, 2),
+            )
+            .await
+            .expect_err("a source walk with no answering source must fail");
+    }
+
+    #[tokio::test]
+    async fn source_walk_lists_configuration_with_one_source_down() {
+        // Four drives, two parity: read quorum 2 of the three sources.
+        let (temp_dirs, _disks, set_disks) = hermetic_set_disks_isolated(4).await;
+        write_system_config(&temp_dirs, &[0, 1, 2], CONFIG_OBJECT, 4).await;
+        take_offline(&set_disks, &[0]).await;
+
+        let page = set_disks
+            .heal_walk_source_versions_page(
+                crate::disk::RUSTFS_META_BUCKET,
+                "config/",
+                None,
+                1000,
+                10_000,
+                false,
+                &target_name(&set_disks, 3),
+            )
+            .await
+            .expect("two of three sources prove the listing complete");
+        assert_eq!(names(&page), vec![CONFIG_OBJECT]);
+
+        take_offline(&set_disks, &[1]).await;
+        set_disks
+            .heal_walk_source_versions_page(
+                crate::disk::RUSTFS_META_BUCKET,
+                "config/",
+                None,
+                1000,
+                10_000,
+                false,
+                &target_name(&set_disks, 3),
+            )
+            .await
+            .expect_err("read quorum of failed sources may hide a rebuildable object");
+    }
+
+    #[tokio::test]
+    async fn source_walk_returns_empty_page_for_absent_configuration() {
+        // Every drive holds the system bucket, none a configuration prefix.
+        let (_temp_dirs, _disks, set_disks) = hermetic_set_disks_isolated(3).await;
+
+        let page = set_disks
+            .heal_walk_source_versions_page(
+                crate::disk::RUSTFS_META_BUCKET,
+                "config/",
+                None,
+                1000,
+                10_000,
+                false,
+                &target_name(&set_disks, 2),
+            )
+            .await
+            .expect("sources without a configuration prefix hold no configuration");
+        assert!(page.0.is_empty());
+        assert!(!page.2, "an empty prefix is a complete page");
+    }
+
+    #[tokio::test]
+    async fn source_walk_rejects_a_target_outside_the_set() {
+        let (_temp_dirs, _disks, set_disks) = hermetic_set_disks_isolated(3).await;
+
+        set_disks
+            .heal_walk_source_versions_page(
+                crate::disk::RUSTFS_META_BUCKET,
+                "config/",
+                None,
+                1000,
+                10_000,
+                false,
+                &["http://elsewhere:9000/data".to_string()],
+            )
+            .await
+            .expect_err("a target that is not a drive of the set must be refused");
     }
 }
