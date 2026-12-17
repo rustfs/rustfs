@@ -233,6 +233,15 @@ def freeze(version, source_sha, workflow_sha, toolchain, release, run_id, run_nu
     return validate_inputs(value)
 
 
+def release_profile(inputs):
+    """Use the public version. Even a stable release has a candidate ID ending in -preview.N."""
+    return "prerelease" if "-" in inputs["version"] else "stable"
+
+
+def release_targets(inputs):
+    return TARGETS if release_profile(inputs) == "stable" else LINUX
+
+
 def targets(selection):
     if selection == "linux":
         return LINUX
@@ -284,11 +293,13 @@ def verify_records(inputs, records, directory, required):
     return sorted(records, key=lambda record: record["target"])
 
 
-def certification_candidate(inputs, records, directory, required=TARGETS):
+def certification_candidate(inputs, records, directory, required=None):
     """Candidate identity survives adding desktop files; test receipts bind bytes."""
+    if required is None:
+        required = release_targets(inputs)
     records = verify_records(inputs, records, directory, required)
     return {"schema_version": 1, "product_commit": inputs["source_sha"], "version": inputs["version"],
-            "release_profile": "prerelease" if "-" in inputs["version"] else "stable", "features": ["pyroscope"],
+            "release_profile": release_profile(inputs), "features": ["pyroscope"],
             "plan_sha256": inputs["plan_sha256"], "workflow_sha": inputs["workflow_sha"],
             "validation_batch": {"run_id": inputs["candidate_id"], "run_attempt": 1},
             "deliverables": [{"kind": "zip", "name": r["name"], "sha256": r["sha256"], "size": r["size"],
@@ -438,7 +449,8 @@ def main(argv=None):
         inputs = validate_inputs(read_json(args.inputs))
         directory = Path(args.directory)
         records = [read_json(path) for path in sorted(directory.glob("record-*.json"))]
-        write_json(args.output, certification_candidate(inputs, records, directory, targets(args.platforms)))
+        required = LINUX if args.platforms == "linux" else release_targets(inputs)
+        write_json(args.output, certification_candidate(inputs, records, directory, required))
     elif args.command == "download":
         run = validate_run(github(f"repos/{REPOSITORY}/actions/runs/{args.run_id}"), args.workflow)
         download_artifact(run, args.name, args.destination)

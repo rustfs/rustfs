@@ -186,8 +186,11 @@ def verify_evidence(inputs, directory, runs):
 
 
 def certify(inputs, directory, runs, scope):
-    records = [c.read_json(directory / f"record-{target}.json") for target in c.targets("linux" if scope == "linux" else "all")]
-    candidate = c.certification_candidate(inputs, records, directory, c.targets("linux" if scope == "linux" else "all"))
+    required = c.LINUX if scope == "linux" else c.release_targets(inputs)
+    records = [c.read_json(directory / f"record-{target}.json") for target in required]
+    candidate = c.certification_candidate(inputs, records, directory, required)
+    archives = {path.name for path in directory.glob("*.zip")} - {"release-evidence.zip"}
+    c.require(archives == {record["name"] for record in records}, "unexpected release archive set")
     plan = c.read_json(c.ROOT / ".config/release-validation-plan.json")
     c.require(c.digest(plan) == inputs["plan_sha256"], "validation plan changed")
     verify_evidence(inputs, directory, runs)
@@ -222,7 +225,7 @@ def verify_seal_files(seal, directory):
 
 
 def aliases(inputs):
-    return {f"rustfs-{target}-latest.zip": f"rustfs-{target}-v{inputs['version']}.zip" for target in c.TARGETS}
+    return {f"rustfs-{target}-latest.zip": f"rustfs-{target}-v{inputs['version']}.zip" for target in c.release_targets(inputs)}
 
 
 def linux_seal(directory):
@@ -328,6 +331,7 @@ def complete_prepare(
             receipt_path=cert_receipt,
         )
     output_inputs(inputs)
+    c.emit_output("desktop_required", "true" if c.release_profile(inputs) == "stable" else "false")
 
 
 def complete_seal(run_id, expected, report, directory):
@@ -347,8 +351,9 @@ def complete_seal(run_id, expected, report, directory):
     inputs, origin = load_linux(run_id, expected, directory)
     check_acceptance(report)
     (directory / "linux-manifest.json").unlink()
-    for target in c.DESKTOP:
-        c.download_artifact(current, f"candidate-{inputs['candidate_id']}-{target}", directory)
+    if c.release_profile(inputs) == "stable":
+        for target in c.DESKTOP:
+            c.download_artifact(current, f"candidate-{inputs['candidate_id']}-{target}", directory)
     for target in c.LINUX:
         c.download_artifact(current, f"packages-{target}", directory)
     for variant in ("musl", "gnu"):
