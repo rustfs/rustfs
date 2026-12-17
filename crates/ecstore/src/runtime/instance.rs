@@ -118,6 +118,12 @@ impl PoolSpaceDiskInfoCache {
         }
         guard.insert((generation, pool_idx, set_idx), (now, infos));
     }
+
+    /// Drop every cached set of `pool_idx`, so the next placement reads its
+    /// drives again instead of reusing a reading the pool just disproved.
+    pub(crate) fn invalidate_pool(&self, pool_idx: usize) {
+        self.entries.write().retain(|&(_, entry_pool, _), _| entry_pool != pool_idx);
+    }
 }
 
 /// Observational leases hold data-movement fencing but may coexist with
@@ -413,8 +419,8 @@ pub struct InstanceContext {
     bucket_topology_gate: Arc<RwLock<()>>,
     pub(crate) bucket_validation_caches: BucketValidationCaches,
     /// Short-lived per-generation cache of set-level [`crate::disk::DiskInfo`] snapshots
-    /// used by multi-pool write placement (`get_server_pools_available_space`) on wide
-    /// clusters (>16 total sets) to avoid firing 48+ remote `DiskInfo` RPCs per `PutObject`.
+    /// used by multi-pool write placement (`get_server_pools_available_space`), so a
+    /// new key does not send a `DiskInfo` call to every drive of one set in every pool.
     pub(crate) pool_space_cache: PoolSpaceDiskInfoCache,
     /// Set while an operator decommission start runs on this instance. A
     /// start runs detached from its caller, so this keeps abandoned requests
@@ -2925,5 +2931,20 @@ mod multipart_instance_authority_tests {
             cache.get_with_ttl(1, 0, 3, std::time::Duration::ZERO).is_none(),
             "zero TTL must treat cached snapshot as expired"
         );
+    }
+
+    #[test]
+    fn pool_space_disk_info_cache_invalidates_only_the_named_pool() {
+        let cache = PoolSpaceDiskInfoCache::default();
+        let sample = vec![Some(crate::disk::DiskInfo::default())];
+        cache.insert(1, 0, 0, sample.clone());
+        cache.insert(1, 0, 1, sample.clone());
+        cache.insert(1, 1, 0, sample);
+
+        cache.invalidate_pool(0);
+
+        assert!(cache.get(1, 0, 0).is_none(), "every set of the failed pool must be read again");
+        assert!(cache.get(1, 0, 1).is_none(), "every set of the failed pool must be read again");
+        assert!(cache.get(1, 1, 0).is_some(), "other pools keep their readings");
     }
 }
