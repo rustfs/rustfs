@@ -101,6 +101,9 @@ async fn assert_durable_quota_reporting_preserves_admission() {
     for protocol in [1, 2] {
         for source in ["missing", "legacy", "incomplete", "observed", "complete"] {
             let (_dirs, store, sys) = isolated_durable_quota_store().await;
+            if protocol == 2 {
+                crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+            }
             let checker = QuotaChecker::new(sys);
             let bucket = format!("quota-report-{protocol}-{}", Uuid::new_v4().simple());
             let quota = if protocol == 1 {

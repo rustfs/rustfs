@@ -13,6 +13,7 @@ pub(crate) mod metadata_lock {
         ObjectOperations,
     };
     pub(crate) use super::{Error, ObjectOptions, PutObjReader};
+    pub(crate) use rustfs_ecstore::api::bucket::metadata::load_bucket_metadata;
     pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::{
         init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks,
     };
