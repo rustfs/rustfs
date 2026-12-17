@@ -3076,8 +3076,10 @@ impl TargetClient {
     /// [`FIND_VERSION_BY_ETAG_MAX_PAGES`] pages and
     /// [`FIND_VERSION_BY_ETAG_MAX_MATCHES`] candidates per kind so a key with
     /// a very deep history cannot turn one convergence check into an
-    /// unbounded scan; a replica beyond that window reads as missing, which
-    /// only costs a re-PUT (today's behaviour), never a lost object.
+    /// unbounded scan; a replica beyond that window reads as missing and is
+    /// re-PUT. That never loses an object, but on a target that orders
+    /// versions by its own upload time the re-PUT becomes the key's current
+    /// version, so an older generation can end up current there.
     ///
     /// Content identity is not version identity: two source generations with
     /// the same bytes have the same ETag, and two with the same size have the
@@ -3736,6 +3738,9 @@ impl TargetClient {
                 Ok(res) => Ok(res.version_id().map(ToOwned::to_owned)),
                 Err(e) => match e {
                     SdkError::ServiceError(service_err) => {
+                        // Kept so a caller can tell a refused version id (400)
+                        // from other failures that carry the same code.
+                        let status = StatusCode::from_u16(service_err.raw().status().as_u16()).ok();
                         let err = service_err.into_err();
                         let meta = err.meta();
                         let error = match (meta.code(), meta.message()) {
@@ -3746,7 +3751,7 @@ impl TargetClient {
                         };
                         Err(S3ClientError::with_metadata(
                             error,
-                            None,
+                            status,
                             meta.code().map(ToOwned::to_owned),
                             meta.message().map(ToOwned::to_owned),
                         ))
