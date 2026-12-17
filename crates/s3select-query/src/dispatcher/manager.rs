@@ -1481,7 +1481,7 @@ mod tests {
         request.request.expression = "SELECT CAST(v AS VARCHAR) FROM S3Object WHERE length(v) > 0 LIMIT 2".to_owned();
         let env = snapshot_test_env().await;
         env.make_bucket(&input.bucket, false).await;
-        let bytes = crate::dispatcher::parquet_table::dictionary_parquet_for_test(1024 * 1024, 8192);
+        let bytes = crate::dispatcher::parquet_table::large_dictionary_parquet_for_test();
         assert!(bytes.len() < 2 * 1024 * 1024);
         env.put_object_bytes(&input.bucket, &input.key, bytes).await;
         let snapshot = env.prepare_select_object_snapshot(&input.bucket, &input.key).await;
