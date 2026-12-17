@@ -23,10 +23,9 @@ use crate::app::storage_api::multipart_usecase::contract::multipart::{MultipartI
 use crate::app::storage_api::multipart_usecase::sse::{classify_sse_read_response, managed_read_encryption_resolver};
 use crate::app::storage_api::multipart_usecase::storage_class::effective_class;
 use crate::app::storage_api::multipart_usecase::{
-    ActiveMultipartPart, CompletedMultipartObject, GetObjectReader, validate_bucket_exists, validate_object_key,
-    validate_sse_headers_for_read, validate_ssec_for_read,
+    ActiveMultipartPart, CompletedMultipartObject, GetObjectReader, authorize_get_part_version, validate_bucket_exists,
+    validate_object_key, validate_sse_headers_for_read, validate_ssec_for_read,
 };
-use crate::storage::access_owned::listing_multipart::authorize_get_part_version;
 use bytes::Bytes;
 use futures::{FutureExt as _, future::BoxFuture};
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -563,15 +562,15 @@ impl DefaultMultipartUsecase {
         completed: CompletedMultipartObject,
     ) -> S3Result<Answered<gateway_dto::GetPartOutput>> {
         let info = completed.info;
-        let completed_version = s3_response_version_id(info.version_id);
-        authorize_get_part_version(envelope, bucket, key, completed_version.as_deref()).await?;
-        let selection = select_completed_part(&info, part_number)?;
-        let (content_length, content_range, range_offset, range_length) = resolve_part_range(request_range, selection.part_size)?;
+        let version_selector = info.version_id.map(|version_id| version_id.to_string());
+        authorize_get_part_version(envelope, bucket, key, version_selector.as_deref()).await?;
         validate_sse_headers_for_read(info.user_defined.as_ref(), envelope.headers())?;
         let (_, sse_customer_key, sse_customer_key_md5) = extract_ssec_params_from_headers(envelope.headers())?;
         validate_ssec_for_read(info.user_defined.as_ref(), sse_customer_key.as_ref(), sse_customer_key_md5.as_ref())?;
+        authorize_sse_kms_object_read(principal, info.user_defined.as_ref()).await?;
+        let selection = select_completed_part(&info, part_number)?;
+        let (content_length, content_range, range_offset, range_length) = resolve_part_range(request_range, selection.part_size)?;
 
-        let version_selector = info.version_id.map(|version_id| version_id.to_string());
         let mut read_opts = get_opts(bucket, key, version_selector, None, envelope.headers())
             .await
             .map_err(ApiError::from)?;
@@ -606,7 +605,13 @@ impl DefaultMultipartUsecase {
             let prepared = store
                 .prepare_get_object_reader(bucket, key, object_range, HeaderMap::new(), &read_opts)
                 .await
-                .map_err(map_get_object_reader_error)?;
+                .map_err(|error| {
+                    if is_err_object_not_found(&error) || is_err_version_not_found(&error) {
+                        no_such_upload()
+                    } else {
+                        map_get_object_reader_error(error).into()
+                    }
+                })?;
             let prepared_info = prepared.object_info();
             // The upload-id metadata is internal and stripped from ObjectInfo, so
             // the prepared snapshot must still name the version completion found.

@@ -152,6 +152,9 @@ pub(crate) use super::sse::{
 pub(crate) mod access_consumer {
     pub(crate) use super::super::access_owned;
     pub(crate) use super::super::access_owned::bucket_core::requested_bucket_force_delete;
+    #[cfg(test)]
+    pub(crate) use super::super::access_owned::listing_multipart::authorize_get_part;
+    pub(crate) use super::super::access_owned::listing_multipart::authorize_get_part_version;
     pub(crate) use super::super::access_owned::object_commit::CopySourceObject;
     pub(crate) use super::super::access_owned::object_commit::authorize_copy_object_tags;
     pub(crate) use super::super::access_owned::object_read::authorize_get_object;
