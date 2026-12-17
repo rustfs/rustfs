@@ -662,3 +662,77 @@ async fn test_multipart_sse_conditions_fetch_stored_upload_encryption() {
     assert!(missing_conditions.is_empty());
     let _ = bucket;
 }
+
+#[tokio::test]
+#[serial]
+async fn test_completed_multipart_sse_conditions_use_completed_object_metadata() {
+    use crate::storage::storage_api::contract::object::ObjectIO as _;
+    use crate::storage::{ObjectOptions, PutObjReader};
+
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let slot = server_context(store.clone());
+    let bucket = format!("mpu-sse-completed-{}", uuid::Uuid::new_v4());
+    store
+        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create completed upload bucket");
+    let upload_id = "Y29tcGxldGVkLXVwbG9hZC0x";
+    let mut metadata = HashMap::from([("x-amz-server-side-encryption".to_owned(), "AES256".to_owned())]);
+    rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID, upload_id.to_owned());
+    let mut reader = PutObjReader::from_vec(b"completed multipart object".to_vec());
+    store
+        .put_object(
+            &bucket,
+            "key",
+            &mut reader,
+            &ObjectOptions {
+                user_defined: metadata,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("store completed multipart object");
+
+    let mut retry = request(Method::POST)
+        .uri(&format!("/{bucket}/key?uploadId={upload_id}"))
+        .server_context(&slot)
+        .build();
+    let mut retry_conditions = HashMap::new();
+    maybe_merge_multipart_sse_conditions(
+        &mut retry,
+        Action::S3Action(S3Action::PutObjectAction),
+        &bucket,
+        "key",
+        &mut retry_conditions,
+        true,
+    )
+    .await
+    .expect("completed upload retry should merge stored object encryption");
+    assert_eq!(retry_conditions.get("x-amz-server-side-encryption"), Some(&vec!["AES256".to_owned()]));
+    assert!(
+        retry
+            .multipart_sse_conditions()
+            .is_some_and(|cached| cached.matches(&bucket, "key", upload_id)),
+        "completed object values should be cached on the retry request"
+    );
+
+    let mut unrelated = request(Method::POST)
+        .uri(&format!("/{bucket}/key?uploadId=b3RoZXItdXBsb2Fk"))
+        .server_context(&slot)
+        .build();
+    let mut unrelated_conditions = HashMap::new();
+    maybe_merge_multipart_sse_conditions(
+        &mut unrelated,
+        Action::S3Action(S3Action::PutObjectAction),
+        &bucket,
+        "key",
+        &mut unrelated_conditions,
+        true,
+    )
+    .await
+    .expect("unrelated upload id should not fail authorization condition lookup");
+    assert!(
+        unrelated_conditions.is_empty(),
+        "another object's stored encryption must not authorize a different upload id"
+    );
+}

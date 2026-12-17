@@ -106,7 +106,7 @@ fn bucket_policy_with_conditional_put(principal: Option<&str>, bucket: &str, pre
     let mut put_statement = serde_json::json!({
         "Effect": "Allow",
         "Action": ["s3:PutObject"],
-        "Resource": [resource.clone()],
+        "Resource": [resource],
         "Condition": { "StringEquals": { "s3:x-amz-server-side-encryption": "AES256" } }
     });
     let mut get_statement = serde_json::json!({
@@ -271,13 +271,31 @@ async fn run_encrypted_multipart_flow(
         .bucket(bucket)
         .key(&multipart_key)
         .upload_id(&upload_id)
-        .multipart_upload(completed)
+        .multipart_upload(completed.clone())
         .send()
         .await?;
     assert_eq!(
         completion.server_side_encryption().map(|value| value.as_str()),
         Some("AES256"),
         "completed multipart object should report SSE-S3"
+    );
+    let retried = client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key(&multipart_key)
+        .upload_id(&upload_id)
+        .multipart_upload(completed)
+        .send()
+        .await?;
+    assert_eq!(
+        retried.server_side_encryption().map(|value| value.as_str()),
+        Some("AES256"),
+        "idempotent completion retry should stay authorized and report SSE-S3"
+    );
+    assert_eq!(
+        retried.e_tag(),
+        completion.e_tag(),
+        "idempotent completion retry should return the same ETag"
     );
 
     let head = client.head_object().bucket(bucket).key(&multipart_key).send().await?;
