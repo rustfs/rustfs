@@ -23,7 +23,6 @@
 use crate::core::pools::DecommissionCapacityAdmission;
 use crate::object_api::write_commit_context::WriteCommitContext;
 use crate::set_disk::core::io_primitives::is_confirmed_missing_part_error;
-use crate::storage_api_contracts::object::ObjectIO as _;
 use crate::storage_api_contracts::range::HTTPRangeSpec;
 
 #[cfg(test)]
@@ -2175,6 +2174,7 @@ impl SetDisks {
         read_opts.version_suspended = false;
         read_opts.part_number = None;
         read_opts.get_object_sink = None;
+        use crate::storage_api_contracts::object::ObjectIO as _;
         let mut reader = super::super::with_prepared_get_object_metadata(
             prepared,
             self.get_object_reader(RUSTFS_META_MULTIPART_BUCKET, &upload_id_path, range, headers.clone(), &read_opts),
