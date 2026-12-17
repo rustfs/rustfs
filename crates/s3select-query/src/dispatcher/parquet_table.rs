@@ -588,8 +588,17 @@ fn parquet_store_error(err: ObjectStoreError) -> ParquetError {
 }
 
 #[cfg(test)]
-pub(super) fn dictionary_parquet_for_test(value_bytes: usize, rows: usize) -> Vec<u8> {
-    tests::dictionary_file(value_bytes, rows, false)
+pub(super) fn large_dictionary_parquet_for_test() -> Vec<u8> {
+    use std::io::Read;
+
+    // Zlib wraps the output of dictionary_file(1024 * 1024, 8192, false).
+    // Regenerating it hashes the same 1 MiB value 8192 times per reader test.
+    let fixture = include_bytes!("fixtures/dictionary-8192.parquet.zlib");
+    let mut bytes = Vec::new();
+    flate2::read::ZlibDecoder::new(fixture.as_slice())
+        .read_to_end(&mut bytes)
+        .expect("inflate dictionary fixture");
+    bytes
 }
 
 #[cfg(test)]
@@ -735,7 +744,7 @@ mod tests {
         assert_eq!(error.select_error(), SelectError::ParquetParsingError);
     }
 
-    pub(super) fn dictionary_file(value_bytes: usize, rows: usize, compressed: bool) -> Vec<u8> {
+    fn dictionary_file(value_bytes: usize, rows: usize, compressed: bool) -> Vec<u8> {
         use datafusion::arrow::array::{DictionaryArray, StringArray};
         use datafusion::arrow::datatypes::Int32Type;
         use datafusion::parquet::{
@@ -780,8 +789,12 @@ mod tests {
     async fn dictionary_byte_array_uses_shared_views_and_single_row_casts_after_filter() {
         let store = Arc::new(InMemory::new());
         let context = parquet_session(store.clone());
-        let bytes = dictionary_file(1024 * 1024, 8192, false);
+        let bytes = large_dictionary_parquet_for_test();
         assert!(bytes.len() < 2 * 1024 * 1024, "legal small dictionary file");
+        let fixture = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&bytes)).expect("dictionary metadata");
+        let row_group = fixture.metadata().row_group(0);
+        assert_eq!(row_group.num_rows(), 8192);
+        assert!(row_group.column(0).dictionary_page_offset().is_some());
         register_parquet_fixture(&context, &store, bytes).await;
         let mut rows = context
             .sql("SELECT v FROM source LIMIT 2")
