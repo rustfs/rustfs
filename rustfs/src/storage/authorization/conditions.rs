@@ -213,6 +213,7 @@ fn merge_object_tag_conditions(conditions: &mut HashMap<String, Vec<String>>, ta
 fn action_tag_metric_label(action: &Action) -> &'static str {
     match action {
         Action::S3Action(S3Action::GetObjectAction) => "get_object",
+        Action::S3Action(S3Action::GetIncompleteUploadAction) => "get_incomplete_upload",
         Action::S3Action(S3Action::GetObjectAttributesAction) => "get_object_attributes",
         Action::S3Action(S3Action::GetObjectVersionAction) => "get_object_version",
         Action::S3Action(S3Action::GetObjectVersionAttributesAction) => "get_object_version_attributes",

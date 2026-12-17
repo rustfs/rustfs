@@ -952,6 +952,7 @@ fn complete_extract_member_post_commit(
             host: context.host.clone(),
             port: context.port,
             user_agent: context.user_agent.clone(),
+            multipart_upload_event_data: None,
         };
 
         ExtractCommitSuccess {

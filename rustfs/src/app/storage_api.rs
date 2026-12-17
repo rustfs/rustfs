@@ -1936,10 +1936,11 @@ pub(crate) mod multipart_usecase {
         storage_class,
     };
     pub(crate) use crate::storage::storage_api::{
-        DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY,
-        EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, ECStore,
-        EcBlockSizeHintOutcome, StorageObjectInfo, StorageObjectOptions, StoragePutObjReader, resolve_ec_block_size_hint,
-        validate_new_object_key, validate_object_key,
+        ActiveMultipartPart, CompletedMultipartObject, DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX,
+        EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER,
+        EC_BLOCK_SIZE_RESPONSE_HEADER, ECStore, EcBlockSizeHintOutcome, GetObjectReader, StorageObjectInfo, StorageObjectOptions,
+        StoragePutObjReader, resolve_ec_block_size_hint, validate_bucket_exists, validate_new_object_key, validate_object_key,
+        validate_sse_headers_for_read, validate_ssec_for_read,
     };
 }
 

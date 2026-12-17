@@ -510,6 +510,18 @@ fn evaluate<'a>(
             arm(route, action);
             authorize_object_request(route, bucket, key, None, action).await
         }),
+        Eval::GetPart => Box::pin(async move {
+            for s3_action in [
+                S3Action::GetObjectAction,
+                S3Action::GetIncompleteUploadAction,
+                S3Action::GetObjectVersionAction,
+            ] {
+                let action = Action::S3Action(s3_action);
+                arm(route, action);
+                authorize_object_request(route, bucket, key, None, action).await?;
+            }
+            Ok(())
+        }),
     }
 }
 
@@ -865,6 +877,7 @@ enum Eval {
     AbortMultipartUpload,
     UploadPart,
     ListParts,
+    GetPart,
 }
 
 impl Eval {
@@ -885,6 +898,7 @@ impl Eval {
                 | Self::AbortMultipartUpload
                 | Self::UploadPart
                 | Self::ListParts
+                | Self::GetPart
         )
     }
 
@@ -989,6 +1003,7 @@ fn authorization_row(operation: &str) -> Option<Row> {
         dto::AbortMultipartUpload::NAME => Row::Full(Eval::AbortMultipartUpload),
         dto::UploadPart::NAME => Row::Full(Eval::UploadPart),
         dto::ListParts::NAME => Row::Full(Eval::ListParts),
+        dto::GetPart::NAME => Row::Full(Eval::GetPart),
         _ => return None,
     })
 }
