@@ -97,10 +97,10 @@ pub(crate) mod contract {
     }
 
     pub(crate) mod multipart {
-        pub(crate) use super::super::storage_contracts::MultipartCompletionAuthorization;
+        pub(crate) use super::super::storage_contracts::{MultipartCompletionAuthorization, MultipartOperations};
         pub(crate) const MAX_MULTIPART_PART_NUMBER: i32 = 10000;
         #[cfg(test)]
-        pub(crate) use super::super::storage_contracts::{CompletePart, MultipartOperations, PartInfo};
+        pub(crate) use super::super::storage_contracts::{CompletePart, PartInfo};
     }
 
     pub(crate) mod object {
@@ -155,7 +155,6 @@ pub(crate) mod access_consumer {
     pub(crate) use super::super::access_owned::object_commit::CopySourceObject;
     pub(crate) use super::super::access_owned::object_commit::authorize_copy_object_tags;
     pub(crate) use super::super::access_owned::object_read::authorize_get_object;
-    pub(crate) use super::super::authorization::ObjectTagConditions;
     pub(crate) use super::super::authorization::{AccessMarkers, VerifiedSignature, admit_operation, resolve_req_info};
     pub(crate) use super::super::authorization::{
         AuthorizationRequest, has_bypass_governance_header, recursive_force_delete_has_authenticated_caller,
@@ -167,6 +166,7 @@ pub(crate) mod access_consumer {
         bucket_config_mutation_incarnation, load_bucket_generation_from_store, odm_read_generation, prepare_odm_read_generation,
         retained_table_data_plane_publication_guards,
     };
+    pub(crate) use super::super::authorization::{MultipartSseConditions, ObjectTagConditions};
     pub(crate) use super::super::authorization::{
         TABLE_DATA_PLANE_LIST_CURSOR_PREFIX, TableDataPlaneListAccess, TableDataPlaneListCursorPosition,
         TableDataPlanePublicationGuards,
@@ -191,7 +191,7 @@ pub(crate) mod access_consumer {
     pub(crate) use super::super::req_info::ReqInfo;
     pub(crate) use super::super::request_markers::StagedMultipartPartAuthorization;
     pub(crate) use super::super::request_markers::{
-        MultipartStagingOperation, PostObjectPolicyHeaders, PostObjectRequestMarker, RequestedCopySource,
+        MultipartSseOperation, MultipartStagingOperation, PostObjectPolicyHeaders, PostObjectRequestMarker, RequestedCopySource,
         RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
     };
     pub(crate) use super::ecstore_bucket::utils::check_object_args;
@@ -238,6 +238,9 @@ pub(crate) mod deadlock_detector_consumer {
 
 pub(crate) mod ecfs_consumer {
     pub(crate) mod contract {
+        pub(crate) mod multipart {
+            pub(crate) use super::super::super::contract::multipart::MultipartOperations;
+        }
         pub(crate) mod object {
             pub(crate) use super::super::super::contract::object::ObjectOperations;
         }

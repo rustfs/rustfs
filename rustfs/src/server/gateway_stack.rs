@@ -748,6 +748,7 @@ struct EarlyAuthHandoffState {
 #[derive(Default)]
 pub(in crate::server) struct EarlyEnvelopeParts {
     pub(in crate::server) headers: Option<http::HeaderMap>,
+    pub(in crate::server) multipart_sse_conditions: Option<crate::storage_api::server::http::access::MultipartSseConditions>,
     pub(in crate::server) request_context: Option<RequestContext>,
     pub(in crate::server) region: Option<String>,
     pub(in crate::server) service: Option<String>,

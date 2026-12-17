@@ -33,7 +33,7 @@ use crate::auth::{
 use crate::license::license_check;
 use crate::storage::req_info::ReqInfo;
 use crate::storage::request_context::RequestContext;
-use crate::storage::request_markers::MultipartStagingOperation;
+use crate::storage::request_markers::{MultipartSseOperation, MultipartStagingOperation};
 use crate::storage::storage_api::runtime_sources_consumer::{ServerContextSlot, runtime_sources};
 use http::HeaderMap;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
@@ -71,6 +71,7 @@ impl VerifiedSignature {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AccessMarkers {
     staging: Option<MultipartStagingOperation>,
+    multipart_sse_operation: Option<MultipartSseOperation>,
     signature: VerifiedSignature,
 }
 
@@ -79,12 +80,17 @@ impl AccessMarkers {
     pub(crate) fn new(operation: &str, signature: VerifiedSignature) -> Self {
         Self {
             staging: MultipartStagingOperation::for_operation(operation),
+            multipart_sse_operation: MultipartSseOperation::for_operation(operation),
             signature,
         }
     }
 
     pub(crate) fn staging(self) -> Option<MultipartStagingOperation> {
         self.staging
+    }
+
+    pub(crate) fn multipart_sse_operation(self) -> Option<MultipartSseOperation> {
+        self.multipart_sse_operation
     }
 
     pub(crate) fn signature(self) -> VerifiedSignature {
@@ -95,6 +101,9 @@ impl AccessMarkers {
     pub(crate) fn install(self, extensions: &mut http::Extensions) {
         if let Some(staging) = self.staging {
             extensions.insert(staging);
+        }
+        if let Some(operation) = self.multipart_sse_operation {
+            extensions.insert(operation);
         }
         if self.signature.presigned {
             extensions.insert(VerifiedPresignedRequest);
@@ -235,7 +244,8 @@ pub(crate) fn admit_operation(
 #[cfg(test)]
 mod access_phase_tests {
     use super::{
-        AccessMarkers, AuthType, MultipartStagingOperation, VerifiedPresignedRequest, VerifiedSigV4Request, VerifiedSignature,
+        AccessMarkers, AuthType, MultipartSseOperation, MultipartStagingOperation, VerifiedPresignedRequest,
+        VerifiedSigV4Request, VerifiedSignature,
     };
 
     #[test]
@@ -354,12 +364,21 @@ mod access_phase_tests {
             ("UploadPartCopy", true, false),
             ("CompleteMultipartUpload", true, false),
             ("PutObject", true, true),
+            ("CopyObject", true, true),
+            ("AbortMultipartUpload", true, false),
         ] {
             let mut extensions = http::Extensions::new();
             AccessMarkers::new(operation, VerifiedSignature { sigv4, presigned }).install(&mut extensions);
 
             let staging = matches!(operation, "CreateMultipartUpload" | "UploadPart" | "UploadPartCopy");
             assert_eq!(extensions.get::<MultipartStagingOperation>().is_some(), staging, "{operation}");
+            let multipart_sse = match operation {
+                "UploadPart" => Some(MultipartSseOperation::UploadPart),
+                "UploadPartCopy" => Some(MultipartSseOperation::UploadPartCopy),
+                "CompleteMultipartUpload" => Some(MultipartSseOperation::CompleteMultipartUpload),
+                _ => None,
+            };
+            assert_eq!(extensions.get::<MultipartSseOperation>().copied(), multipart_sse, "{operation}");
             assert_eq!(extensions.get::<VerifiedSigV4Request>().is_some(), sigv4, "{operation}");
             assert_eq!(extensions.get::<VerifiedPresignedRequest>().is_some(), presigned, "{operation}");
         }
