@@ -23,6 +23,10 @@ pub(super) struct GcContinuation {
     pub(super) _memory: Arc<VectorMaintenanceMemoryReservation>,
 }
 
+// The job page needs two bucket checks, LIST and GET. The scheduler opens
+// the Catalog again and re-reads the selected job before queueing it.
+const TEXT_RECOVERY_JOB_CALLS: usize = 6;
+
 #[async_trait::async_trait]
 impl VectorMaintenanceSource for MaintenanceSource {
     fn text_build_checkpoint(&self, head: &VectorMaintenanceHeadV1) -> TableCatalogStoreResult<Option<(uuid::Uuid, u64)>> {
@@ -65,6 +69,32 @@ impl VectorMaintenanceSource for MaintenanceSource {
         limit: NonZeroUsize,
         budget: &VectorMaintenanceDiscoveryBudget,
     ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
+        self.scan_targets(previous, limit, budget, false).await
+    }
+
+    async fn next_text_recovery_targets(
+        &self,
+        previous: Option<&VectorMaintenanceDiscoveryCursor>,
+        limit: NonZeroUsize,
+        budget: &VectorMaintenanceDiscoveryBudget,
+    ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
+        // Include the Catalog handle opened for this page. A smaller budget
+        // cannot advance the cursor even when resuming at an existing job.
+        if budget.remaining_calls() <= TEXT_RECOVERY_JOB_CALLS {
+            return Err(TableCatalogStoreError::Unavailable("insufficient text job discovery budget".into()));
+        }
+        self.scan_targets(previous, limit, budget, true).await
+    }
+}
+
+impl MaintenanceSource {
+    async fn scan_targets(
+        &self,
+        previous: Option<&VectorMaintenanceDiscoveryCursor>,
+        limit: NonZeroUsize,
+        budget: &VectorMaintenanceDiscoveryBudget,
+        text_recovery: bool,
+    ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
         let mut cursor = previous.cloned().unwrap_or_default();
         // The scheduler replaces this reservation after measuring the returned cursor.
         cursor.memory_owner = None;
@@ -72,7 +102,8 @@ impl VectorMaintenanceSource for MaintenanceSource {
         let mut targets = Vec::new();
         let mut failures = Vec::new();
         let mut emitted_resources = Vec::new();
-        if !budget.text_build_only()
+        if !text_recovery
+            && !budget.text_build_only()
             && let Some(scan) = self.gc_scan.lock().clone()
         {
             emitted_resources.push(scan.resource.identity()?);
@@ -139,7 +170,7 @@ impl VectorMaintenanceSource for MaintenanceSource {
                     continue;
                 }
             };
-            let result = self.advance_resource(&catalog, active, budget).await;
+            let result = self.advance_resource(&catalog, active, budget, text_recovery).await;
             match result {
                 Ok(Advance::Target(target)) => {
                     let target = *target;
@@ -156,6 +187,7 @@ impl VectorMaintenanceSource for MaintenanceSource {
                     targets.push(target);
                 }
                 Ok(Advance::Continue) => {}
+                Ok(Advance::PageComplete) => break,
                 Ok(Advance::BucketComplete) => {
                     cursor.active_buckets.remove(index);
                 }
@@ -176,6 +208,10 @@ impl VectorMaintenanceSource for MaintenanceSource {
             } else {
                 (index + 1) % cursor.active_buckets.len()
             };
+            if text_recovery && !targets.is_empty() {
+                // Leave the scheduler enough calls to re-read and admit the job.
+                break;
+            }
         }
         let next_cursor = (!cursor.active_buckets.is_empty() || !buckets_exhausted).then_some(cursor);
         Ok(VectorMaintenanceTargetPage {
@@ -189,6 +225,7 @@ impl VectorMaintenanceSource for MaintenanceSource {
 enum Advance {
     Target(Box<VectorMaintenanceTarget>),
     Continue,
+    PageComplete,
     BucketComplete,
 }
 
@@ -341,6 +378,7 @@ impl MaintenanceSource {
         catalog: &'a Catalog,
         active: &'a mut VectorMaintenanceActiveBucketCursor,
         budget: &'a VectorMaintenanceDiscoveryBudget,
+        text_recovery: bool,
     ) -> BoxFuture<'a, TableCatalogStoreResult<Advance>> {
         async move {
             let one = NonZeroU16::new(1).ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery size".into()))?;
@@ -383,6 +421,23 @@ impl MaintenanceSource {
                 let resource = VectorMaintenanceResourceV1::try_new(observed.resource(), observed.namespace(), observed.name())?;
                 return Ok(Advance::Target(Box::new(VectorMaintenanceTarget::TextBuild { resource, checkpoint })));
             }
+            if text_recovery {
+                if active.resource_stage != VectorMaintenanceResourceStage::ExistingJobs
+                    || !active.current_resource.as_ref().is_some_and(|current| {
+                        matches!(
+                            current.state(),
+                            VectorMaintenanceResourceState::Active | VectorMaintenanceResourceState::Deleted
+                        )
+                    })
+                {
+                    active.current_resource = None;
+                    active.resource_stage = VectorMaintenanceResourceStage::OrphanGc;
+                    return Ok(Advance::Continue);
+                }
+                if budget.remaining_calls() < TEXT_RECOVERY_JOB_CALLS {
+                    return Ok(Advance::PageComplete);
+                }
+            }
             if active.resource_stage == VectorMaintenanceResourceStage::Recovery
                 && let Some(previous) = active.current_resource.as_ref()
                 && previous.state() == VectorMaintenanceResourceState::Deleted
@@ -416,6 +471,7 @@ impl MaintenanceSource {
                         active.resource_stage = Stage::Preparation;
                     }
                     match jobs.into_iter().next() {
+                        Some(job) if text_recovery && *job.job().kind() != VectorMaintenanceKind::TextBuild => None,
                         Some(job) => {
                             let expired = if let Some(lease) = job.job().lease() {
                                 let expires = OffsetDateTime::parse(lease.expires_at(), &Rfc3339)

@@ -116,6 +116,7 @@ where
         let text_build_requests = scheduler.text_build_requests();
         let mut scan_text = text_build_requests.is_some();
         let mut degraded = false;
+        let mut recover_text = !scheduler.periodic_enabled() && scan_text;
         loop {
             if scheduler.has_fatal_failure() {
                 cancellation.cancel();
@@ -141,7 +142,19 @@ where
                         let result = finish_owned_catalog_pass(scheduler.run_pass(&cancellation, deadline), &cancellation, deadline, EVENT_VECTOR_SCHEDULER).await;
                         observe_vector_pass(result.map_err(|_| ()), &mut degraded);
                     }
+                    recover_text = !scheduler.periodic_enabled() && scan_text;
                     next_discovery = Instant::now() + tick_delay(interval);
+                }
+                // Only startup and the periodic tick start a recovery sweep.
+                // Each bounded page yields to active workers and checkpoint discovery.
+                _ = tokio::task::yield_now(), if recover_text && !scan_text => {
+                    recover_text = false;
+                    if server.has_installed_app_context() {
+                        let deadline = Instant::now() + pass_budget;
+                        let result = finish_owned_catalog_pass(scheduler.run_discovery(&cancellation, deadline, false), &cancellation, deadline, EVENT_VECTOR_SCHEDULER).await;
+                        recover_text = result.as_ref().is_ok_and(|report| report.more_text_pages);
+                        observe_vector_pass(result.map_err(|_| ()), &mut degraded);
+                    }
                 }
                 _ = tokio::time::sleep_until(retry_deadline), if retry_delay.is_some() => {
                     if scheduler.start_ready(&cancellation).await.is_err() {
@@ -265,6 +278,7 @@ mod vector_runtime_tests {
     struct Source {
         calls: AtomicUsize,
         admission_failures: AtomicUsize,
+        text_recovery_scanned: tokio::sync::Notify,
         text_checked: tokio::sync::Notify,
         pages: Mutex<VecDeque<VectorMaintenanceTargetPage>>,
         entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -275,6 +289,7 @@ mod vector_runtime_tests {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
                 admission_failures: AtomicUsize::new(0),
+                text_recovery_scanned: tokio::sync::Notify::new(),
                 text_checked: tokio::sync::Notify::new(),
                 pages: Mutex::new(pages.into()),
                 entered: Mutex::new(None),
@@ -304,6 +319,15 @@ mod vector_runtime_tests {
             _: &VectorMaintenanceResourceV1,
         ) -> TableCatalogStoreResult<()> {
             Ok(())
+        }
+        async fn next_text_recovery_targets(
+            &self,
+            _: Option<&VectorMaintenanceDiscoveryCursor>,
+            _: std::num::NonZeroUsize,
+            _: &VectorMaintenanceDiscoveryBudget,
+        ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
+            self.text_recovery_scanned.notify_one();
+            Ok(page(false))
         }
         async fn next_targets(
             &self,
@@ -462,8 +486,12 @@ mod vector_runtime_tests {
             Duration::from_secs(30),
             token.clone(),
         );
-        // Finish startup discovery, then reject the only notification and its first retry.
-        assert!(futures::poll!(runtime.as_mut()).is_pending());
+        // Both startup scans check admission before the notification and its first retry.
+        tokio::select! {
+            _ = source.text_recovery_scanned.notified() => {}
+            result = runtime.as_mut() => panic!("scheduler stopped during startup: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("startup did not scan for interrupted text builds"),
+        }
         source.admission_failures.store(2, Ordering::SeqCst);
         let start = Instant::now();
         requests.submit(&entry, (Uuid::from_u128(1), 0));
