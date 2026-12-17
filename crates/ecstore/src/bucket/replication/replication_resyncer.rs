@@ -12563,7 +12563,17 @@ mod tests {
             if handed_over != Some(roi.dsc.to_string()) {
                 failures.push(format!("{}: the state carries {handed_over:?}, not the decision", case.name));
             }
-            let queued = matches!(replication_heal_queue_action(&mut roi), ReplicationHealQueueAction::QueueDelete(_));
+            let queued = match replication_heal_queue_action(&mut roi) {
+                ReplicationHealQueueAction::QueueDelete(delete) => {
+                    // The worker limits an attempt to the work item's targets.
+                    let worked = delete.admitted_target_arns();
+                    if worked != driven {
+                        failures.push(format!("{}: the worker is handed {worked:?}, expected {driven:?}", case.name));
+                    }
+                    true
+                }
+                _ => false,
+            };
             if queued != case.queued {
                 failures.push(format!("{}: queued={queued}, expected {}", case.name, case.queued));
             }
