@@ -133,22 +133,11 @@ fn target_path_style(path: &str) -> PathStyle {
 
 impl From<&BucketTarget> for RemoteS3EndpointSpec {
     fn from(target: &BucketTarget) -> Self {
-        let trimmed = target.endpoint.trim();
-        let (endpoint, secure) = if let Some(rest) = trimmed
-            .get(..8)
-            .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
-            .and_then(|_| trimmed.get(8..))
-        {
-            (rest.to_string(), true)
-        } else if let Some(rest) = trimmed
-            .get(..7)
-            .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
-            .and_then(|_| trimmed.get(7..))
-        {
-            (rest.to_string(), target.secure)
-        } else {
-            (trimmed.to_string(), target.secure)
-        };
+        // Same scheme rule as `BucketTarget::url()`: an explicit prefix on a
+        // legacy stored endpoint wins over `secure`.
+        let (explicit_secure, host_port) = target::split_endpoint_scheme(&target.endpoint);
+        let endpoint = host_port.to_string();
+        let secure = explicit_secure.unwrap_or(target.secure);
         RemoteS3EndpointSpec {
             endpoint,
             secure,
@@ -1514,7 +1503,7 @@ impl BucketTargetSys {
                 arn: target.arn.clone(),
                 reset_id: target.reset_id.clone(),
                 site_peer_deployment_id: target.deployment_id.trim().to_string(),
-                secure: target.secure,
+                secure: spec.secure,
                 health_check_duration: target.health_check_duration,
                 replicate_sync: target.replication_sync,
                 client: Arc::new(client),
@@ -5390,6 +5379,34 @@ mod tests {
         ] {
             let target: BucketTarget = serde_json::from_str(json).expect("valid bucket target");
             assert_eq!(RemoteS3EndpointSpec::from(&target).region, expected, "{json}");
+        }
+    }
+
+    // A target persisted before endpoints were normalized may carry a scheme
+    // that disagrees with `secure`; the client must dial the scheme that
+    // `BucketTarget::url()` and the site-replication derivation report.
+    #[test]
+    fn endpoint_spec_takes_the_scheme_from_an_explicit_endpoint_prefix() {
+        for (endpoint, secure, expected) in [
+            ("http://remote.example.com:9000", true, "http://remote.example.com:9000"),
+            ("HTTP://remote.example.com:9000", true, "http://remote.example.com:9000"),
+            ("https://remote.example.com:9000", false, "https://remote.example.com:9000"),
+            ("remote.example.com:9000", true, "https://remote.example.com:9000"),
+            ("remote.example.com:9000", false, "http://remote.example.com:9000"),
+        ] {
+            let target = BucketTarget {
+                endpoint: endpoint.to_string(),
+                secure,
+                ..Default::default()
+            };
+            let spec = RemoteS3EndpointSpec::from(&target);
+            assert_eq!(spec.endpoint_url(), expected, "{endpoint} secure={secure}");
+            assert_eq!(spec.secure, expected.starts_with("https://"), "{endpoint} secure={secure}");
+            assert_eq!(
+                target.url().expect("an origin endpoint should parse").scheme(),
+                if spec.secure { "https" } else { "http" },
+                "{endpoint} secure={secure}"
+            );
         }
     }
 

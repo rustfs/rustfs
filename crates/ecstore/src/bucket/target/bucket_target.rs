@@ -331,7 +331,7 @@ impl BucketTarget {
 /// Splits an endpoint into its explicit scheme (`Some(true)` for `https://`,
 /// `Some(false)` for `http://`, any letter case) and the rest, after trimming
 /// surrounding whitespace.
-fn split_endpoint_scheme(endpoint: &str) -> (Option<bool>, &str) {
+pub(crate) fn split_endpoint_scheme(endpoint: &str) -> (Option<bool>, &str) {
     let trimmed = endpoint.trim();
     if trimmed.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://")) {
         (Some(true), &trimmed[8..])
