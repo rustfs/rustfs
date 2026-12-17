@@ -3407,6 +3407,7 @@ impl LocalDisk {
                 if observed.state == DeleteRecoveryState::CommitFinished {
                     return Ok(observed);
                 }
+                let mut replacement_target = None;
                 if let DeleteRecoveryAction::FinishSupersededMarker { purge } = &action {
                     // Never replay TARGET over a later purge even when the
                     // live metadata happens to equal the original again.
@@ -3442,19 +3443,56 @@ impl LocalDisk {
                             return Err(DiskError::OutdatedXLMeta);
                         }
                     }
-                    if !journal.data_dirs.is_empty() && observed.current_digest == journal.original_digest {
-                        return Err(DiskError::OutdatedXLMeta);
+                    if journal.deleted_versions == [Uuid::nil()]
+                        && observed.current_digest.is_some()
+                        && observed.current_digest == journal.original_digest
+                    {
+                        // Adoption recorded the replacement but never published
+                        // it. Apply both decisions in memory before reclaiming
+                        // the old object's data. Never expose the purged marker.
+                        if !journal.matches_adoption_source(&observed.current_versions) {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        let target = self.read_all(volume, &format!("{object}/{transaction}/{TARGET}")).await?;
+                        if Some(digest(&target)) != journal.target_digest {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        let mut final_meta = FileMeta::load(&target)?;
+                        let mut versions = final_meta
+                            .versions
+                            .iter()
+                            .filter(|v| v.header.version_id.unwrap_or_default().is_nil());
+                        let local = versions.next().ok_or(DiskError::OutdatedXLMeta)?;
+                        if versions.next().is_some() || generation(local.into_fileinfo(volume, object, true)?)? != marker {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        final_meta.delete_versions(&[FileInfo {
+                            name: object.to_owned(),
+                            ..Default::default()
+                        }])?;
+                        replacement_target = Some(if final_meta.versions.is_empty() {
+                            None
+                        } else {
+                            Some(Bytes::from(final_meta.marshal_msg()?))
+                        });
                     }
                 }
                 for dir in journal.data_dirs.iter().filter(|_| has_data_dir_work) {
                     self.reserve_version_delete_with_namespace_owner(volume, object, *dir, transaction, owner.clone())
                         .await?;
                 }
-                if !matches!(action, DeleteRecoveryAction::FinishSupersededMarker { .. })
-                    && observed.current_digest == journal.original_digest
+                if replacement_target.is_some()
+                    || (matches!(action, DeleteRecoveryAction::FinishCommit)
+                        && observed.current_digest == journal.original_digest)
                 {
-                    if journal.target_digest.is_some() {
-                        let target = self.read_all(volume, &format!("{object}/{transaction}/{TARGET}")).await?;
+                    let target = match replacement_target {
+                        Some(combined) => combined,
+                        None if journal.target_digest.is_some() => {
+                            Some(self.read_all(volume, &format!("{object}/{transaction}/{TARGET}")).await?)
+                        }
+                        None => None,
+                    };
+                    if let Some(target) = target {
                         self.write_all_meta_with_namespace_owner(
                             volume,
                             &format!("{object}/{STORAGE_FORMAT_FILE}"),
