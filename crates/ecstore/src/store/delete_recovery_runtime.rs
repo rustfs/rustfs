@@ -1879,19 +1879,20 @@ mod tests {
         let mut pass = RecoveryPass::default();
         pass.run(&store, &CancellationToken::new()).await;
         assert_eq!(pass.scans.len(), 4, "one pass cannot consume all bucket pages");
-        let remaining: Vec<_> = pass
-            .scans
-            .iter()
-            .map(|scan| scan.buckets.as_ref().expect("initialized disk").len())
-            .collect();
-        assert!(
-            remaining.iter().all(|count| *count == 8),
-            "each disk receives one page fairly after volume discovery"
-        );
+        assert!(pass.deferred.is_empty());
+        for scan in &pass.scans {
+            let buckets = scan.buckets.as_ref().expect("initialized disk");
+            // A slow page stays at the front until a later pass polls it again.
+            let active = usize::from(scan.front_bucket().is_some_and(BucketScan::has_progress));
+            let mut untouched = buckets.iter().skip(active);
+            assert_eq!(untouched.len(), 8, "each disk starts exactly one bucket after volume discovery");
+            assert!(untouched.all(|bucket| !bucket.has_progress()));
+        }
         for _ in 0..8 {
             pass.run(&store, &CancellationToken::new()).await;
         }
         assert!(pass.scans.is_empty());
+        assert!(pass.deferred.is_empty());
         assert!(store.ctx.delete_recovery_hints().rescan().is_none());
     }
     #[tokio::test]
