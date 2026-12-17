@@ -12,6 +12,8 @@ The storage collectors have two distinct scopes:
 | `collection_scope="local"` | `rustfs_system_drive_*`, `rustfs_node_disk_*` | Detailed metrics for drives owned by the reporting node; includes configured offline slots. Drive counts are local counts. |
 | `collection_scope="cluster"` | Cluster capacity, health, objects/buckets, erasure sets, and `rustfs_cluster_drive_*` | One reporting node's observation of the whole cluster. |
 
+On clusters with fewer than 256 drives, every node publishes the `collection_scope="cluster"` series as an observer, so losing one node leaves the remaining nodes reporting. On clusters with 256 drives or more, only the node that sorts first among the configured endpoints publishes those series; while that node is down, no node exports cluster-scope storage series. Local-scope series are published by each drive's owner at every cluster size.
+
 `observer` identifies the reporting node. `server` identifies the drive owner;
 `drive` alone is not a unique disk key. Keep `rustfs_cluster_id`, `server`, and
 `drive` when grouping drives, and retain pool/set/drive indices for topology.
@@ -85,7 +87,7 @@ live. Bucket/object counts retain the existing scanner update delay.
 
 The bundled dashboard requires the storage recording rules. Select one **Storage
 cluster** and one fresh **Cluster observer**. Global panels use that observer's
-complete view. If it expires, the panel shows no data; select another observer.
+complete view. If it expires, the panel shows no data; on clusters with fewer than 256 drives every node is an observer, so select another one (wider clusters publish cluster-scope series only from the first node).
 Do not sum replicated global totals or independently take maxima/minima of fields
 from different observers: they may describe different moments or partitions.
 
