@@ -71,17 +71,24 @@ impl QuotaChecker {
         }
         let outcome = self.migrate_reservation_protocol(bucket).await;
         record_reservation_protocol_migration(bucket, "write_ingress", &outcome);
-        if self.reload_after_migration_outcome(bucket, &outcome).await? {
-            return self.read_quota_config(bucket).await.map(Some);
-        }
-        match outcome {
-            Ok(QuotaProtocolMigration::Migrated { .. } | QuotaProtocolMigration::AlreadyDurable { .. }) => {
+        let current = match self.reload_after_migration_outcome(bucket, &outcome).await {
+            Ok(refreshed)
+                if refreshed
+                    || matches!(
+                        outcome,
+                        Ok(QuotaProtocolMigration::Migrated { .. } | QuotaProtocolMigration::AlreadyDurable { .. })
+                    ) =>
+            {
                 self.read_quota_config(bucket).await.map(Some)
             }
-            Err(err @ QuotaError::InvalidConfig { .. }) => Err(err),
-            // Activation is opportunistic. Storage still validates the
-            // current quota under its commit guard.
-            _ => Ok(None),
+            Ok(_) => outcome.map(|_| None),
+            Err(error) => Err(error),
+        };
+        match current {
+            // Preparation is opportunistic. Keep the caller's admission
+            // decision and validate the persisted policy at storage commit.
+            Err(QuotaError::StorageError(_)) => Ok(None),
+            result => result,
         }
     }
 
@@ -1237,6 +1244,51 @@ mod tests {
                 .await,
             Err(QuotaError::UsageUnavailable { .. })
         ));
+        crate::data_usage::invalidate_data_usage_snapshot_cache().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_ingress_keeps_legacy_admission_when_peer_reload_times_out() {
+        let (_dirs, store, sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let checker = QuotaChecker::new(Arc::clone(&sys));
+        let bucket = format!("quota-reload-timeout-{}", Uuid::new_v4().simple());
+        create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+        let (stale, _) = sys.read().await.get_config(&bucket).await.expect("cached legacy quota");
+        let peer_quota = BucketQuota::new_sharded(8192).marshal_msg().expect("encode peer quota");
+        store
+            .update_bucket_metadata_config(&bucket, QUOTA_CONFIG_FILE, peer_quota)
+            .await
+            .expect("commit the peer migration");
+        sys.read().await.set(bucket.clone(), stale).await;
+
+        sys.read().await.inject_quota_migration_reload_timeout(&bucket).await;
+        assert!(matches!(
+            checker
+                .check_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 512)
+                .await,
+            Err(QuotaError::UsageUnavailable { .. })
+        ));
+
+        save_legacy_usage(&store, &bucket, 1024).await;
+        sys.read().await.inject_quota_migration_reload_timeout(&bucket).await;
+        let admitted = checker
+            .check_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 512)
+            .await
+            .expect("the timed-out refresh must preserve the legacy admission");
+        assert!(admitted.allowed);
+        assert!(!admitted.uses_durable_reservations);
+        assert_eq!(admitted.current_usage, Some(1024));
+        assert_eq!(admitted.quota_limit, Some(4096));
+
+        let next = checker
+            .check_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 512)
+            .await
+            .expect("a successful refresh sees the peer migration");
+        assert!(next.allowed);
+        assert!(next.uses_durable_reservations);
+        assert_eq!(next.quota_limit, Some(8192));
         crate::data_usage::invalidate_data_usage_snapshot_cache().await;
     }
 

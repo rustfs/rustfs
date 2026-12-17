@@ -3094,6 +3094,8 @@ pub struct BucketMetadataSys {
     legacy_migration_lock_probe: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     object_lock_disk_read_errors: Arc<RwLock<HashSet<String>>>,
+    #[cfg(test)]
+    quota_migration_reload_timeouts: Arc<RwLock<HashSet<String>>>,
     /// Existing buckets confirmed to have no persisted metadata. These entries
     /// are non-authoritative and never enter `metadata_map`; config publish,
     /// peer reload, refresh, and bucket deletion fence their invalidation.
@@ -3134,6 +3136,8 @@ impl BucketMetadataSys {
             legacy_migration_lock_probe: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             object_lock_disk_read_errors: Arc::new(RwLock::new(HashSet::new())),
+            #[cfg(test)]
+            quota_migration_reload_timeouts: Arc::new(RwLock::new(HashSet::new())),
             fabricated_metadata: Arc::new(RwLock::new(HashSet::new())),
             missing_buckets: moka::future::Cache::builder()
                 .max_capacity(MISSING_BUCKET_MAX_ENTRIES)
@@ -3882,8 +3886,17 @@ impl BucketMetadataSys {
 
     /// Converge a stale quota cache after a guarded migration saw a peer edit.
     /// A confirmed absence clears the stale entry under the same namespace fence.
-    pub(crate) fn reload_after_quota_migration<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<()>> {
-        self.reload_under_bucket_read_lock(bucket, true)
+    pub(crate) async fn reload_after_quota_migration(&self, bucket: &str) -> Result<()> {
+        #[cfg(test)]
+        if self.quota_migration_reload_timeouts.write().await.remove(bucket) {
+            return Err(Error::Timeout);
+        }
+        self.reload_under_bucket_read_lock(bucket, true).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn inject_quota_migration_reload_timeout(&self, bucket: &str) {
+        self.quota_migration_reload_timeouts.write().await.insert(bucket.to_owned());
     }
 
     fn reload_under_bucket_read_lock<'a>(&'a self, bucket: &'a str, allow_missing_bucket: bool) -> BoxFuture<'a, Result<()>> {

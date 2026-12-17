@@ -46,7 +46,7 @@ releasing credit for an object that may already be durable.
 Repeated commit/abort operations are keyed by the operation ID and expected
 reservation fields; mismatches fail closed.
 
-When reclaiming a whole grant, the allocator first clears any bootstrap usage metadata for the affected durable donor shards. The donor records are then saved with less credit and enough remaining credit to cover their full accounted usage. The allocator publishes the returned and newly assigned credit together. Before that publication, restarting readers can re-adopt the donor's old grants. After publication, they adopt only the retained grants. The initial allocator record can describe a populated shard before that shard is materialized. An empty requester receives regular credit only after its shard record is durable. The refill itself does not create a requester ledger on denial. A subsequent recount can materialize a shard with nonzero bootstrap usage.
+When reclaiming a whole grant, the allocator first clears any bootstrap usage metadata for the affected durable donor shards. The donor records are then saved with less credit and enough remaining credit to cover their full accounted usage. The allocator publishes the returned and newly assigned credit together. Before that publication, restarting readers can re-adopt the donor's old grants. After publication, they adopt only the retained grants. Bootstrap splits recorded usage into grants that can be returned whole after a shrink, even if later writes spend all unissued credit. The initial allocator record can describe a populated shard before that shard is materialized. An empty requester receives regular credit only after its shard record is durable. The refill itself does not create a requester ledger on denial. A subsequent recount can materialize a shard with nonzero bootstrap usage.
 
 ## Mixed-version rollout
 
@@ -121,7 +121,7 @@ limit and type with `reservation_protocol: 2`; `created_at` is preserved.
 Each migration trigger uses the same guarded save:
 
 - Lazily, when a quota query through the instance's registered bucket metadata system finds a legacy quota. The query returns the configuration it found and schedules the re-save in the background. If a peer changed the quota, a successful metadata reload lets the next request use it immediately. An attempt that fails to migrate or refresh the cache can be retried after five minutes.
-- At object write ingress after the fleet capability is confirmed. An admitted legacy write keeps its admission if activation encounters a transient error. A denied write keeps its refusal and can queue a background migration for the next request. If migration discovers a concurrent quota change, the ingress reloads the persisted metadata before using the current quota. The storage commit checks the persisted configuration under its metadata guard.
+- At object write ingress after the fleet capability is confirmed. The request retains its established legacy quota decision if activation or the subsequent metadata lookup fails with a storage error. A denied write keeps its refusal and can queue a background migration for the next request. If migration discovers a concurrent quota change, the ingress reloads the persisted metadata before using the current quota. The storage commit checks the persisted configuration under its metadata guard.
 - In bulk, with `POST /rustfs/admin/v3/quota-migration`
   (`admin:SetBucketQuota`). The sweep visits every bucket and answers with a
   per-bucket report:

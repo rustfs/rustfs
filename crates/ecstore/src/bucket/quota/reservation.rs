@@ -2420,16 +2420,14 @@ fn bootstrap_sharded_allocator<'a>(
             });
         }
         let mut allocator = QuotaAllocatorLedger::new(data.bucket_incarnation, data.quota_revision, quota_limit);
-        let headroom = (quota_limit - usage).saturating_sub(data.reservation.growth());
         for (shard_index, initial_usage) in shard_usages.into_iter().enumerate() {
             if initial_usage == 0 {
                 continue;
             }
             let shard_index = u16::try_from(shard_index).map_err(|_| StorageError::PartMissingOrCorrupt)?;
-            // Split observed usage into grants that can still be returned after
-            // the impending refill spends headroom. The first write acquires
-            // growth through the regular refill after its shard is materialized.
-            for amount in allocator.grant_amounts(initial_usage, initial_usage, initial_usage + headroom) {
+            // Bootstrap grants can survive until all unissued credit is spent.
+            // Shape them so a later shrink can return whole grants even then.
+            for amount in split_issued_grant_amounts(initial_usage, initial_usage, initial_usage) {
                 allocator.grants.insert(
                     Uuid::new_v4(),
                     AllocatorGrant {
@@ -3736,10 +3734,14 @@ mod tests {
     }
 
     async fn reconciliation_fixture(limit: u64) -> (Vec<tempfile::TempDir>, ReconcileJob) {
-        reconciliation_fixture_with_fillers(limit, 0).await
+        reconciliation_fixture_with_usage(limit, 10, 0).await
     }
 
-    async fn reconciliation_fixture_with_fillers(limit: u64, fillers: usize) -> (Vec<tempfile::TempDir>, ReconcileJob) {
+    async fn reconciliation_fixture_with_usage(
+        limit: u64,
+        seed_size: usize,
+        fillers: usize,
+    ) -> (Vec<tempfile::TempDir>, ReconcileJob) {
         use crate::object_api::PutObjReader;
         use crate::storage_api_contracts::object::ObjectIO;
         let (directories, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
@@ -3750,7 +3752,7 @@ mod tests {
             .make_bucket(&bucket, &MakeBucketOptions::default())
             .await
             .expect("bucket");
-        let mut seed = PutObjReader::from_vec(vec![1; 10]);
+        let mut seed = PutObjReader::from_vec(vec![1; seed_size]);
         store
             .put_object(&bucket, "seed", &mut seed, &ObjectOptions::default())
             .await
@@ -4529,7 +4531,7 @@ mod tests {
         };
         // 999 keys list before "k", so a 1,000-entry version page ends after the
         // newest version of "k" and before its null version.
-        let (_directories, job) = reconciliation_fixture_with_fillers(1_000_000, 999).await;
+        let (_directories, job) = reconciliation_fixture_with_usage(1_000_000, 10, 999).await;
         job.run().await.expect("bootstrap");
         let plain = ObjectOptions::default();
         put_test_object(&job, "k", 20, &plain).await.expect("null version");
@@ -5173,6 +5175,11 @@ mod tests {
 
     async fn sharded_reconciliation_fixture(limit: u64) -> (Vec<tempfile::TempDir>, ReconcileJob) {
         let (directories, mut job) = reconciliation_fixture(limit).await;
+        enable_sharded_quota(&mut job, limit).await;
+        (directories, job)
+    }
+
+    async fn enable_sharded_quota(job: &mut ReconcileJob, limit: u64) {
         let quota = super::super::BucketQuota::new_sharded(limit);
         job.store
             .update_bucket_metadata_config(&job.bucket, "quota.json", serde_json::to_vec(&quota).expect("serialize v2 quota"))
@@ -5188,7 +5195,6 @@ mod tests {
             metadata_guard: std::sync::Weak::new(),
             refunded: tokio::sync::watch::channel(()).0,
         });
-        (directories, job)
     }
 
     #[tokio::test]
@@ -5257,6 +5263,42 @@ mod tests {
                 put_test_object(&job, "extra", 1, &opts).await,
                 Err(StorageError::QuotaExceeded { current, limit: cap }) if current == limit && cap == limit
             ));
+            drain_reconciliation_scheduler(&job).await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_bootstrap_reclaims_small_grants_after_other_shards_spend_headroom() {
+        let mut shards = HashSet::from([shard_index("seed")]);
+        let mut keys = (0..100)
+            .map(|index| format!("bootstrap-destination-{index}"))
+            .filter(|key| shards.insert(shard_index(key)));
+        let filler = keys.next().expect("filler on a second shard");
+        let destination = keys.next().expect("destination on a third shard");
+        let opts = ObjectOptions::default();
+        for headroom in [32, 0] {
+            let (_dirs, mut job) = reconciliation_fixture_with_usage(4096, 256, 0).await;
+            enable_sharded_quota(&mut job, 4096).await;
+            put_test_object(&job, "seed", 256, &opts)
+                .await
+                .expect("bootstrap while ample headroom remains");
+            put_test_object(&job, &filler, 4096 - 256 - headroom, &opts)
+                .await
+                .expect("spend the headroom on another shard");
+            let path = allocator_object(&ledger_object(&job.bucket), job.bucket_incarnation, job.quota_revision);
+            let allocator = load_allocator_locked(Arc::clone(&job.store), &path)
+                .await
+                .expect("read allocator");
+            assert_eq!(allocator.issued_bytes().expect("issued credit"), (4096 - headroom) as u64);
+
+            put_test_object(&job, "seed", 100, &opts)
+                .await
+                .expect("release 156 bootstrap bytes");
+            put_test_object(&job, &destination, 156 + headroom, &opts)
+                .await
+                .expect("reclaim every released bootstrap byte on a different shard");
+            assert_eq!(exact_bucket_usage(&job.store, &job.bucket, None).await.expect("live usage"), 4096);
             drain_reconciliation_scheduler(&job).await;
         }
     }
