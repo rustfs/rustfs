@@ -43,6 +43,8 @@ MAX_WIRE_BYTES = 8 * 1024 * 1024
 HEADERS = {
     "accept-ranges", "cache-control", "content-disposition", "content-encoding", "content-language",
     "content-range", "content-type", "etag", "expires", "location", "x-amz-copy-source-version-id", "x-amz-delete-marker",
+    "x-amz-checksum-type", "x-amz-checksum-crc32", "x-amz-checksum-crc32c", "x-amz-checksum-crc64nvme",
+    "x-amz-checksum-sha1", "x-amz-checksum-sha256",
     "x-amz-expiration", "x-amz-mp-parts-count", "x-amz-object-lock-legal-hold", "x-amz-object-lock-mode",
     "x-amz-object-lock-retain-until-date", "x-amz-replication-status", "x-amz-request-charged", "x-amz-version-id",
     "x-amz-website-redirect-location",
@@ -119,6 +121,35 @@ def header_differences(reference, candidate):
         else:
             changes[direction].update(prefix + "*" for prefix in HEADER_PREFIXES if name.startswith(prefix))
     return {direction: sorted(names) for direction, names in sorted(changes.items())}
+
+
+def listing_metadata_additions(reference, candidate):
+    """Name added listing metadata only if it explains the entire projected XML change."""
+    if not isinstance(reference, tuple) or not isinstance(candidate, tuple):
+        return []
+    root, attrs, text, entries = reference
+    namespace = "{http://s3.amazonaws.com/doc/2006-03-01/}" if root.startswith("{") else ""
+    if root != namespace + "ListBucketResult" or candidate[:3] != (root, attrs, text) or len(entries) != len(candidate[3]):
+        return []
+    names = {namespace + name: name for name in ("ChecksumAlgorithm", "ChecksumType", "Owner")}
+    added = set()
+    for (left, tail), (right, other_tail) in zip(entries, candidate[3]):
+        if tail != other_tail:
+            return []
+        if left == right:
+            continue
+        if left[0] != namespace + "Contents" or left[:3] != right[:3]:
+            return []
+        remaining = []
+        for child, child_tail in right[3]:
+            tag, attributes, _, children = child
+            if tag in names and not (attributes or child_tail) and (not children or tag == namespace + "Owner"):
+                added.add(names[tag])
+            else:
+                remaining.append((child, child_tail))
+        if remaining != left[3]:
+            return []
+    return sorted(added)
 
 
 def _is_ip_literal(host):
@@ -332,6 +363,10 @@ class WireReplay:
                           "fields": diff_fields}
             if "headers" in diff_fields:
                 diagnostic["header_differences"] = header_differences(left["headers"], right["headers"])
+            if "body" in diff_fields and self.operation in ("ListObjects", "ListObjectsV2"):
+                added = listing_metadata_additions(left["body"], right["body"])
+                if added:
+                    diagnostic["body_differences"] = {"candidate_added": added}
             ruling = accepted_difference(
                 self.operation, method, request_target, request_host, left, right,
                 virtual_host_domains=self.virtual_host_domains,
