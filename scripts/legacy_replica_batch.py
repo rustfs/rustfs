@@ -7,6 +7,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
+from http.client import HTTPException
 import ipaddress
 import json
 import math
@@ -220,17 +221,24 @@ class Client:
             raise BatchError("no AWS credentials for the source endpoint")
         request = AWSRequest(method=method, url=url, data=evidence, headers=headers)
         S3SigV4Auth(credentials.get_frozen_credentials(), "s3", self.scope["region"]).add_auth(request)
+        return self._read_report(Request(url, data=evidence, headers=dict(request.headers.items()), method=method), version)
+
+    def _read_report(self, request, version):
         try:
-            with self.opener.open(Request(url, data=evidence, headers=dict(request.headers.items()), method=method),
-                                  timeout=self.timeout) as response:
+            with self.opener.open(request, timeout=self.timeout) as response:
                 data = response.read(MAX_RECEIPT + 1)
+                length = response.headers.get("Content-Length")
+            if len(data) > MAX_RECEIPT or (length is not None and len(data) != int(length)):
+                raise ValueError("unexpected response length")
             result = json.loads(data)
-            if len(data) > MAX_RECEIPT or not isinstance(result, dict) or result.get("source_version_id") != version:
+            if not isinstance(result, dict) or result.get("source_version_id") != version:
                 raise ValueError("unexpected response")
         except HTTPError as exc:
             with exc:
+                if exc.code in (401, 403):
+                    raise BatchError(f"source authorization failed (HTTP {exc.code})") from exc
                 raise RequestError(f"http_{exc.code}", exc.code in {408, 429} or exc.code >= 500) from exc
-        except (URLError, OSError, ValueError) as exc:
+        except (HTTPException, URLError, OSError, ValueError) as exc:
             raise RequestError("invalid_response_or_transport_error", True) from exc
         return result
 
@@ -323,6 +331,13 @@ def apply_batch(db, client, limit):
                 status, detail = "manual", outcome or "audited_repair_unavailable"
         except RequestError as exc:
             status, detail = ("retry" if exc.retryable else "manual"), str(exc)
+        except BatchError:
+            # Missing or rejected credentials did not authorize this attempt.
+            # An older in-progress action may still need replay.
+            with db:
+                db.execute("UPDATE actions SET status=?, detail=? WHERE id=?",
+                           (action["status"], action["detail"], action["id"]))
+            raise
         retry_needed |= status == "retry"
         with db:
             db.execute("UPDATE actions SET status=?, detail=? WHERE id=?", (status, detail, action["id"]))

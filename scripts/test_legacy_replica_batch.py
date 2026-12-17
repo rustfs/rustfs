@@ -1,11 +1,15 @@
 # Copyright 2024 RustFS Team
 # SPDX-License-Identifier: Apache-2.0
 
+from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
+from io import BytesIO
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
+from urllib.error import HTTPError
+from urllib.request import Request
 from uuid import UUID
 
 from scripts import legacy_replica_batch as batch
@@ -27,6 +31,19 @@ def report(**fields):
             "tags": "target_version_assigned", **fields}
 
 
+def http_response(value, length=None):
+    data = json.dumps(value).encode()
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = data
+    response.headers = {"Content-Length": str(len(data) if length is None else length)}
+    return response
+
+
+def http_denied(code):
+    return HTTPError(SCOPE["endpoint"], code, "authorization failed", {}, BytesIO())
+
+
 class BatchTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -41,6 +58,14 @@ class BatchTest(unittest.TestCase):
         self.manifest.write_text("".join(json.dumps(item) + "\n" for item in receipts))
         with batch.open_state(self.state, create=True) as db:
             batch.initialize(db, SCOPE, self.manifest)
+
+    def use_http_transport(self):
+        transport = batch.Client.__new__(batch.Client)
+        transport.opener = Mock()
+        transport.timeout = 1
+        request = Request(SCOPE["endpoint"])
+        self.client.inspect.side_effect = lambda key, version, evidence=None: transport._read_report(request, version)
+        return transport.opener.open
 
     def test_resume_inventory_at_exact_pair_and_preserve_markers(self):
         self.import_receipts(receipt("first"), receipt("second"))
@@ -104,6 +129,81 @@ class BatchTest(unittest.TestCase):
             self.manifest.write_text(json.dumps(receipt("different")) + "\n")
             with self.assertRaisesRegex(batch.BatchError, "receipt file differs"):
                 batch.initialize(db, SCOPE, self.manifest)
+
+    def test_denied_inspection_rolls_back_the_page_and_keeps_the_cursor(self):
+        self.import_receipts(receipt("first"), receipt("second"), receipt("third"))
+        first_page = {
+            "IsTruncated": True, "NextKeyMarker": "first", "NextVersionIdMarker": SOURCE,
+            "Versions": [{"Key": "first", "VersionId": SOURCE}],
+        }
+        last_page = {"IsTruncated": False, "Versions": [
+            {"Key": key, "VersionId": SOURCE} for key in ("second", "third")
+        ]}
+        self.client.list_page.return_value = first_page
+        opening = self.use_http_transport()
+        opening.return_value = http_response(report())
+        with batch.open_state(self.state) as db:
+            self.assertTrue(batch.scan_page(db, self.client, 2))
+            self.client.list_page.return_value = last_page
+            for code in (401, 403):
+                with self.subTest(code=code):
+                    opening.side_effect = [http_response(report()), http_denied(code)]
+                    with self.assertRaisesRegex(batch.BatchError, f"HTTP {code}") as aborted:
+                        batch.scan_page(db, self.client, 2)
+                    self.assertNotIsInstance(aborted.exception, batch.RequestError)
+                    self.assertEqual(tuple(db.execute("SELECT key_marker,version_marker,scan_complete FROM job").fetchone()),
+                                     ("first", SOURCE, 0))
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM versions").fetchone()[0], 1)
+                    statuses = [row[0] for row in db.execute("SELECT status FROM actions ORDER BY id")]
+                    self.assertEqual(statuses, ["ready", "not_in_inventory", "not_in_inventory"])
+            opening.side_effect = None
+            self.assertFalse(batch.scan_page(db, self.client, 2))
+            self.assertEqual(batch.summarize_actions(db)["ready"]["count"], 3)
+
+    def test_denied_apply_preserves_the_action_and_stops_the_batch(self):
+        self.import_receipts(receipt("first"), receipt("second"), receipt("third"))
+        self.client.list_page.return_value = {"IsTruncated": False, "Versions": [
+            {"Key": key, "VersionId": SOURCE} for key in ("first", "second", "third")
+        ]}
+        with batch.open_state(self.state) as db:
+            batch.scan_page(db, self.client, 3)
+            with db:
+                db.execute("UPDATE actions SET status='retry', detail='http_503' WHERE object_key='second'")
+            opening = self.use_http_transport()
+            repaired = report(audited_repair="repaired")
+            opening.side_effect = [http_response(repaired), http_denied(401)]
+            with self.assertRaisesRegex(batch.BatchError, "HTTP 401"):
+                batch.apply_batch(db, self.client, 3)
+            self.assertEqual(opening.call_count, 2)
+            opening.side_effect = [http_denied(403)]
+            with self.assertRaisesRegex(batch.BatchError, "HTTP 403"):
+                batch.apply_batch(db, self.client, 3)
+            self.assertEqual(opening.call_count, 3)
+            states = [tuple(row) for row in db.execute("SELECT status,detail FROM actions ORDER BY id")]
+            self.assertEqual(states, [("verified", "server_verified_exact_version"), ("retry", "http_503"),
+                                      ("ready", "target_version_assigned")])
+            opening.side_effect = [http_response(repaired), http_response(repaired)]
+            self.assertFalse(batch.apply_batch(db, self.client, 3))
+            self.assertEqual(batch.summarize_actions(db)["verified"]["count"], 3)
+
+    def test_incomplete_or_invalid_http_replies_remain_retryable(self):
+        self.import_receipts(receipt("first"))
+        self.client.list_page.return_value = {"IsTruncated": False, "Versions": [{"Key": "first", "VersionId": SOURCE}]}
+        with batch.open_state(self.state) as db:
+            batch.scan_page(db, self.client, 2)
+            opening = self.use_http_transport()
+            for error in (RemoteDisconnected(), IncompleteRead(b'{"partial":', 5), BadStatusLine("invalid")):
+                with self.subTest(error=type(error).__name__):
+                    opening.side_effect = error
+                    self.assertTrue(batch.apply_batch(db, self.client, 1))
+                    state, detail = db.execute("SELECT status,detail FROM actions").fetchone()
+                    self.assertEqual((state, detail), ("retry", "invalid_response_or_transport_error"))
+            opening.side_effect = None
+            opening.return_value = http_response(report(audited_repair="repaired"), length=1000)
+            self.assertTrue(batch.apply_batch(db, self.client, 1))
+            opening.return_value = http_response(report(audited_repair="repaired"))
+            self.assertFalse(batch.apply_batch(db, self.client, 1))
+            self.assertEqual(batch.summarize_actions(db)["verified"]["count"], 1)
 
     def test_transient_preview_rolls_back_page_and_transport_failure_can_retry(self):
         self.import_receipts(receipt("first"))
