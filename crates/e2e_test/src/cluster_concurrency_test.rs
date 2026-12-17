@@ -389,19 +389,24 @@ async fn test_conditional_put_if_match_counter_has_no_lost_updates() -> Result<(
             let (barrier, key) = (barrier.clone(), key.clone());
             tokio::spawn(async move {
                 barrier.wait().await;
-                let (mut won, mut lost) = (0u64, 0usize);
-                for attempt in 1..=IF_MATCH_MAX_ATTEMPTS_PER_WRITER {
+                let (mut won, mut lost, mut consecutive_losses) = (0u64, 0usize, 0u64);
+                for _ in 0..IF_MATCH_MAX_ATTEMPTS_PER_WRITER {
                     if won == IF_MATCH_COUNTER_INCREMENTS_PER_WRITER {
                         break;
                     }
                     let (body, etag) = get_body_and_etag(&client, &key).await?;
                     let value: u64 = std::str::from_utf8(&body)?.parse()?;
                     match if_match_put(&client, &key, Bytes::from((value + 1).to_string()), &etag).await? {
-                        Some(_) => won += 1,
+                        Some(_) => {
+                            won += 1;
+                            consecutive_losses = 0;
+                        }
                         None => {
                             lost += 1;
-                            // Jittered backoff keeps the losers from re-colliding in lockstep.
-                            let window_ms = 5 * u64::try_from(attempt.min(10)).expect("attempt is at most 10");
+                            consecutive_losses += 1;
+                            // Jittered backoff that widens with consecutive 412s keeps the
+                            // losers from re-colliding in lockstep; a win resets it.
+                            let window_ms = 5 * consecutive_losses.min(10);
                             let delay_ms = rand::random_range(0..=window_ms);
                             tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
                         }
