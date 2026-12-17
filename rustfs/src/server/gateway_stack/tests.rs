@@ -1671,6 +1671,58 @@ async fn sigv4a_requests_verify_and_enforce_signed_extension_headers() {
     assert_eq!(probe.0.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn invalid_versioning_values_return_malformed_xml_without_changing_the_bucket() {
+    use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+    use md5::Digest as _;
+
+    let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let context = Arc::new(crate::runtime_sources::AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
+    let slot = ServerContextSlot::new();
+    assert!(slot.install(Arc::clone(&context)));
+    let gateway = TestGateway::over(&context, slot);
+    let bucket = format!("versioning-{}", uuid::Uuid::new_v4());
+    store
+        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create bucket");
+    let target = format!("/{bucket}?versioning");
+    let put = async |members: &str| {
+        let xml = format!("<VersioningConfiguration>{members}</VersioningConfiguration>");
+        let digest = base64_simd::STANDARD.encode_to_string(md5::Md5::digest(xml.as_bytes()));
+        let response = gateway
+            .signed(Method::PUT, &target, vec![("content-md5", digest)], Bytes::from(xml))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    };
+    let read = async || {
+        let response = gateway.signed(Method::GET, &target, vec![], Bytes::new()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().collect().await.unwrap().to_bytes()
+    };
+
+    assert_eq!(put("<Status>Enabled</Status>").await.0, StatusCode::OK);
+    let enabled = read().await;
+    assert!(String::from_utf8_lossy(&enabled).contains("<Status>Enabled</Status>"));
+    for members in [
+        "<Status>Paused</Status>",
+        "<Status>Disabled</Status>",
+        "<Status>Suspended</Status><MfaDelete>Suspended</MfaDelete>",
+    ] {
+        let (status, body) = put(members).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{members}: {body}");
+        assert!(body.contains("<Code>MalformedXML</Code>"), "{members}: {body}");
+        assert_eq!(read().await, enabled, "{members}");
+    }
+    assert_eq!(put("<Status>Suspended</Status>").await.0, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&read().await).contains("<Status>Suspended</Status>"));
+}
+
 /// Real `GatewayStack::assemble` (real `EarlyAuthorizer` + real `GatewayBackend` handlers) serves
 /// header SigV4a `ListBuckets`, allows a clean presigned SigV4a `UploadPart` to reach storage
 /// (`404 NoSuchUpload`), and denies a presigned SigV4a `UploadPart` carrying a signed
