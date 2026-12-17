@@ -425,7 +425,8 @@ mod tests {
             if let Ok(evidence) = decode_repair_evidence(&input) {
                 prop_assert!(evidence.is_usable());
                 prop_assert!(!evidence.source.version_id.is_nil());
-                prop_assert_eq!(evidence.source.version_id, evidence.target.version_id);
+                prop_assert!(!evidence.target.version_id.is_nil());
+                prop_assert_eq!(&evidence.target_receipt_id, &evidence.source_target_receipt_id);
                 prop_assert_eq!(evidence.target_receipt_id, evidence.target_last_category_write_id);
             }
         }
