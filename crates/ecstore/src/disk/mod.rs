@@ -3357,7 +3357,13 @@ impl DeleteRecoveryJournal {
         }
         self.requests.iter().all(|request| {
             if request.deleted && request.mark_deleted {
-                return current.first() == self.original_versions.first();
+                // A matching head does not prove ownership of a buried null slot.
+                return current.first() == self.original_versions.first()
+                    && (request.version_id.is_some_and(|id| !id.is_nil())
+                        || current.iter().filter(|v| v.version_id.unwrap_or_default().is_nil()).eq(self
+                            .original_versions
+                            .iter()
+                            .filter(|v| v.version_id.unwrap_or_default().is_nil())));
             }
             let id = request.version_id.unwrap_or_default();
             let Some(original) = originals.get(&id) else {
