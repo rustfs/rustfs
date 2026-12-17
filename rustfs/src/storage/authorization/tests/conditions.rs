@@ -30,12 +30,14 @@ use crate::shared_types::RemoteAddr;
 use crate::storage::StorageError;
 use crate::storage::authorization::tests::fixture::{request, server_context};
 use crate::storage::authorization::{
-    BucketPolicyExistingObjectTagHint, BucketPolicyRawLoadErrorKind, ObjectTagConditions, authorization_conditions,
-    authorization_conditions_with_internal, classify_bucket_policy_raw_load_error, load_bucket_policy_existing_object_tag_hint,
-    maybe_merge_object_tag_conditions, merge_request_object_tag_conditions, owner_can_bypass_policy_deny,
-    remaining_retention_days, request_authz_facts, set_requested_object_lock_retain_until,
+    BucketPolicyExistingObjectTagHint, BucketPolicyRawLoadErrorKind, MultipartSseConditions, ObjectTagConditions,
+    authorization_conditions, authorization_conditions_with_internal, classify_bucket_policy_raw_load_error,
+    load_bucket_policy_existing_object_tag_hint, maybe_merge_multipart_sse_conditions, maybe_merge_object_tag_conditions,
+    merge_request_object_tag_conditions, owner_can_bypass_policy_deny, remaining_retention_days, request_authz_facts,
+    set_requested_object_lock_retain_until,
 };
 use crate::storage::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+use crate::storage::storage_api::contract::multipart::MultipartOperations as _;
 use http::{HeaderMap, HeaderValue, Method};
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_policy::policy::{BucketPolicy, bucket_policy_uses_existing_object_tag_conditions};
@@ -492,4 +494,171 @@ fn test_owner_can_bypass_policy_deny_only_for_policy_apis() {
         false,
         &Action::S3Action(S3Action::DeleteBucketPolicyAction)
     ));
+}
+
+#[tokio::test]
+async fn test_multipart_sse_conditions_use_cached_upload_values_over_request_headers() {
+    let cached = MultipartSseConditions::new(
+        "bucket",
+        "key",
+        "upload-1",
+        HashMap::from([
+            ("x-amz-server-side-encryption".to_owned(), vec!["AES256".to_owned()]),
+            ("x-amz-server-side-encryption-aws-kms-key-id".to_owned(), vec!["key-1".to_owned()]),
+        ]),
+    );
+    let mut req = request(Method::PUT)
+        .uri("/bucket/key?partNumber=1&uploadId=upload-1")
+        .header("x-amz-server-side-encryption", "aws:kms")
+        .extension(cached)
+        .build();
+    let mut conditions = HashMap::from([("x-amz-server-side-encryption".to_owned(), vec!["aws:kms".to_owned()])]);
+
+    maybe_merge_multipart_sse_conditions(
+        &mut req,
+        Action::S3Action(S3Action::PutObjectAction),
+        "bucket",
+        "key",
+        &mut conditions,
+        true,
+    )
+    .await
+    .expect("cached multipart SSE conditions should merge without storage access");
+
+    assert_eq!(
+        conditions.get("x-amz-server-side-encryption"),
+        Some(&vec!["AES256".to_owned()]),
+        "stored upload encryption must replace a request-supplied managed SSE header"
+    );
+    assert_eq!(
+        conditions.get("x-amz-server-side-encryption-aws-kms-key-id"),
+        Some(&vec!["key-1".to_owned()])
+    );
+
+    let mut complete = request(Method::POST)
+        .uri("/bucket/key?uploadId=upload-1")
+        .extension(MultipartSseConditions::new(
+            "bucket",
+            "key",
+            "upload-1",
+            HashMap::from([("x-amz-server-side-encryption".to_owned(), vec!["AES256".to_owned()])]),
+        ))
+        .build();
+    let mut complete_conditions = HashMap::new();
+    maybe_merge_multipart_sse_conditions(
+        &mut complete,
+        Action::S3Action(S3Action::PutObjectAction),
+        "bucket",
+        "key",
+        &mut complete_conditions,
+        true,
+    )
+    .await
+    .expect("completion should merge the cached upload encryption");
+    assert_eq!(complete_conditions.get("x-amz-server-side-encryption"), Some(&vec!["AES256".to_owned()]));
+}
+
+#[tokio::test]
+async fn test_multipart_sse_conditions_skip_non_put_and_missing_upload_id() {
+    let mut req = request(Method::POST).uri("/bucket/key?uploads").build();
+    let mut conditions = HashMap::new();
+    maybe_merge_multipart_sse_conditions(
+        &mut req,
+        Action::S3Action(S3Action::PutObjectAction),
+        "bucket",
+        "key",
+        &mut conditions,
+        true,
+    )
+    .await
+    .expect("a request without uploadId must not fetch upload metadata");
+    assert!(conditions.is_empty());
+
+    let mut req = request(Method::PUT).uri("/bucket/key?uploadId=upload-1").build();
+    maybe_merge_multipart_sse_conditions(
+        &mut req,
+        Action::S3Action(S3Action::PutObjectAction),
+        "bucket",
+        "key",
+        &mut conditions,
+        true,
+    )
+    .await
+    .expect("a PutObject request without partNumber must not fetch upload metadata");
+    assert!(conditions.is_empty());
+
+    let mut req = request(Method::PUT).uri("/bucket/key?partNumber=1&uploadId=upload-1").build();
+    maybe_merge_multipart_sse_conditions(
+        &mut req,
+        Action::S3Action(S3Action::GetObjectAction),
+        "bucket",
+        "key",
+        &mut conditions,
+        true,
+    )
+    .await
+    .expect("a non-PutObject action must not fetch upload metadata");
+    assert!(conditions.is_empty());
+}
+
+#[tokio::test]
+#[serial]
+async fn test_multipart_sse_conditions_fetch_stored_upload_encryption() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let slot = server_context(store.clone());
+    let bucket = format!("mpu-sse-cond-{}", uuid::Uuid::new_v4());
+    store
+        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create upload bucket");
+    let opts = crate::storage::storage_api::StorageObjectOptions {
+        user_defined: HashMap::from([("x-amz-server-side-encryption".to_owned(), "AES256".to_owned())]),
+        ..Default::default()
+    };
+    let upload = store
+        .new_multipart_upload(&bucket, "key", &opts)
+        .await
+        .expect("create stored multipart upload");
+    let mut req = request(Method::PUT)
+        .uri(&format!("/{bucket}/key?partNumber=1&uploadId={}", upload.upload_id))
+        .server_context(&slot)
+        .build();
+    let mut conditions = HashMap::new();
+
+    maybe_merge_multipart_sse_conditions(
+        &mut req,
+        Action::S3Action(S3Action::PutObjectAction),
+        &bucket,
+        "key",
+        &mut conditions,
+        true,
+    )
+    .await
+    .expect("stored upload encryption should merge into conditions");
+
+    assert_eq!(conditions.get("x-amz-server-side-encryption"), Some(&vec!["AES256".to_owned()]));
+    assert!(
+        req.multipart_sse_conditions()
+            .is_some_and(|cached| cached.matches(&bucket, "key", &upload.upload_id)),
+        "the fetched values must be cached on the request"
+    );
+
+    // A second request naming a missing upload adds nothing and does not fail.
+    let mut missing = request(Method::PUT)
+        .uri(&format!("/{bucket}/key?partNumber=1&uploadId=missing-upload"))
+        .server_context(&slot)
+        .build();
+    let mut missing_conditions = HashMap::new();
+    maybe_merge_multipart_sse_conditions(
+        &mut missing,
+        Action::S3Action(S3Action::PutObjectAction),
+        &bucket,
+        "key",
+        &mut missing_conditions,
+        true,
+    )
+    .await
+    .expect("a missing upload must leave request conditions unchanged");
+    assert!(missing_conditions.is_empty());
+    let _ = bucket;
 }

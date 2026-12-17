@@ -47,13 +47,13 @@ use crate::storage_api::server::http::access::access_owned::object_read::{
 };
 use crate::storage_api::server::http::access::{
     AccessMarkers, AuthorizationRequest, BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard,
-    DenialAuditor, ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders,
-    ReqInfo, RequestedCopySource, RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention,
-    RequestedObjectTags, TableDataPlaneListAccess, TableDataPlanePublicationGuards, VerifiedSignature, authorize_bucket_request,
-    authorize_object_request, authorize_replication_only_put_headers, authorize_request, authorize_staged_multipart_part,
-    authorize_write_etag_condition, destination_version_id, has_write_offset_bytes_header, load_bucket_generation,
-    missing_req_info_error, resolve_req_info, set_requested_object_lock_retain_until, table_data_plane_content_mutation,
-    versioned_read_action, versioned_tagging_action,
+    DenialAuditor, MultipartSseConditions, ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard,
+    PostObjectPolicyHeaders, ReqInfo, RequestedCopySource, RequestedObjectLegalHold, RequestedObjectLockRetainUntil,
+    RequestedObjectLockRetention, RequestedObjectTags, TableDataPlaneListAccess, TableDataPlanePublicationGuards,
+    VerifiedSignature, authorize_bucket_request, authorize_object_request, authorize_replication_only_put_headers,
+    authorize_request, authorize_staged_multipart_part, authorize_write_etag_condition, destination_version_id,
+    has_write_offset_bytes_header, load_bucket_generation, missing_req_info_error, resolve_req_info,
+    set_requested_object_lock_retain_until, table_data_plane_content_mutation, versioned_read_action, versioned_tagging_action,
 };
 use crate::storage_api::server::http::request_context::RequestContext;
 #[cfg(test)]
@@ -231,6 +231,7 @@ fn handoff_early_auth(
     };
     let EarlyHandoffEnvelopeParts {
         req_info: Some(mut req_info),
+        multipart_sse_conditions,
         headers: raw_headers,
         request_context,
         region,
@@ -248,6 +249,7 @@ fn handoff_early_auth(
     // handoff avoids cloning the entire HeaderMap a second time in `RequestEnvelope::from_gateway`.
     let envelope_parts = EarlyEnvelopeParts {
         headers: unmodified_headers.then_some(raw_headers),
+        multipart_sse_conditions,
         request_context,
         region,
         service,
@@ -684,6 +686,9 @@ impl AuthorizationRequest for RouteRequest<'_> {
     fn uri(&self) -> &http::Uri {
         AuthorizationRequest::uri(self.inner)
     }
+    fn method(&self) -> &http::Method {
+        self.inner.method()
+    }
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         AuthorizationRequest::remote_addr(self.inner)
     }
@@ -801,6 +806,12 @@ impl AuthorizationRequest for RouteRequest<'_> {
     }
     fn install_object_tag_conditions(&mut self, conditions: ObjectTagConditions) {
         AuthorizationRequest::install_object_tag_conditions(self.inner, conditions);
+    }
+    fn multipart_sse_conditions(&self) -> Option<&MultipartSseConditions> {
+        AuthorizationRequest::multipart_sse_conditions(self.inner)
+    }
+    fn install_multipart_sse_conditions(&mut self, conditions: MultipartSseConditions) {
+        AuthorizationRequest::install_multipart_sse_conditions(self.inner, conditions);
     }
     fn publication_guards(&self) -> Option<&TableDataPlanePublicationGuards> {
         AuthorizationRequest::publication_guards(self.inner)

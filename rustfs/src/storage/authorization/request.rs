@@ -23,11 +23,11 @@
 //! Upstream: both edges' access phases. Downstream: every module of `storage::authorization`,
 //! `storage::access_owned`, and the use cases that read authorization state.
 
-use super::ObjectTagConditions;
 use super::{
     BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard, OdmReadGenerationGuard,
     PendingDeleteBucketGenerationGuard,
 };
+use super::{MultipartSseConditions, ObjectTagConditions};
 use super::{TableDataPlaneListAccess, TableDataPlanePublicationGuards};
 use crate::storage::denial_audit::DenialAuditor;
 use crate::storage::req_info::ReqInfo;
@@ -110,6 +110,7 @@ pub(crate) trait AuthorizationRequest: Send + Sync {
     fn headers(&self) -> &HeaderMap;
     fn headers_mut(&mut self) -> &mut HeaderMap;
     fn uri(&self) -> &http::Uri;
+    fn method(&self) -> &http::Method;
     fn remote_addr(&self) -> Option<std::net::SocketAddr>;
     fn client_info(&self) -> Option<&ClientInfo>;
     fn server_context(&self) -> Option<&Arc<ServerContextSlot>>;
@@ -157,6 +158,8 @@ pub(crate) trait AuthorizationRequest: Send + Sync {
     fn object_tag_conditions(&self) -> Option<&ObjectTagConditions>;
     fn take_object_tag_conditions(&mut self) -> Option<ObjectTagConditions>;
     fn install_object_tag_conditions(&mut self, conditions: ObjectTagConditions);
+    fn multipart_sse_conditions(&self) -> Option<&MultipartSseConditions>;
+    fn install_multipart_sse_conditions(&mut self, conditions: MultipartSseConditions);
     fn publication_guards(&self) -> Option<&TableDataPlanePublicationGuards>;
     fn install_publication_guards(&mut self, guards: TableDataPlanePublicationGuards);
     fn install_table_list_access(&mut self, access: TableDataPlaneListAccess);

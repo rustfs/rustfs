@@ -28,7 +28,8 @@
 
 use super::conditions::{
     LoadedBucketPolicy, authorization_conditions_with_internal, bucket_policy_needs_existing_object_tag_from_hint,
-    load_bucket_policy_and_tag_hint, maybe_merge_object_tag_conditions, request_authz_facts, request_principal, root_access_key,
+    load_bucket_policy_and_tag_hint, loaded_bucket_policy_needs_multipart_sse, maybe_merge_multipart_sse_conditions,
+    maybe_merge_object_tag_conditions, request_authz_facts, request_principal, root_access_key,
 };
 use super::guards::load_bucket_config_mutation_snapshot;
 use super::table_data_plane::{
@@ -669,6 +670,37 @@ fn authorize_request_with_facts<'a>(
                 needs_tag,
             )
             .await?;
+            let needs_sse_from_iam = {
+                let sse_args = build_args(&principal, facts, &conditions);
+                prepared.needs_multipart_sse_conditions_for_args(&sse_args).await
+            };
+            let mut needs_sse_from_bucket = false;
+            if cached_bucket_policy.is_some() {
+                for &account in &deny_accounts {
+                    let bucket_args = BucketPolicyArgs {
+                        bucket: bucket.as_str(),
+                        action,
+                        is_owner,
+                        account,
+                        groups: &cred.groups,
+                        conditions: &conditions,
+                        object: object.as_str(),
+                    };
+                    if loaded_bucket_policy_needs_multipart_sse(&cached_bucket_policy, &bucket_args).await {
+                        needs_sse_from_bucket = true;
+                        break;
+                    }
+                }
+            }
+            maybe_merge_multipart_sse_conditions(
+                req,
+                action,
+                bucket.as_str(),
+                object.as_str(),
+                &mut conditions,
+                needs_sse_from_iam || needs_sse_from_bucket,
+            )
+            .await?;
             let bucket_name = bucket.as_str();
 
             let check_explicit_iam_deny = prepared.combined_policy_for_view().is_some();
@@ -956,6 +988,29 @@ fn authorize_request_with_facts<'a>(
                 version_id.as_deref(),
                 &mut conditions,
                 needs_tag_from_bucket,
+            )
+            .await?;
+            let needs_sse_from_bucket = if cached_bucket_policy.is_some() {
+                let bucket_args = BucketPolicyArgs {
+                    bucket: bucket.as_str(),
+                    action,
+                    is_owner: false,
+                    account: "",
+                    groups: &no_groups,
+                    conditions: &conditions,
+                    object: object.as_str(),
+                };
+                loaded_bucket_policy_needs_multipart_sse(&cached_bucket_policy, &bucket_args).await
+            } else {
+                false
+            };
+            maybe_merge_multipart_sse_conditions(
+                req,
+                action,
+                bucket.as_str(),
+                object.as_str(),
+                &mut conditions,
+                needs_sse_from_bucket,
             )
             .await?;
             let bucket_name = bucket.as_str();
