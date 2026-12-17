@@ -35,6 +35,7 @@ impl FakeBackend {
             require_checksum,
             ignore_source_etags,
             drop_replica_marker,
+            stamp_own_time,
             limits,
             versioned,
             locked_by_default,
@@ -46,6 +47,7 @@ impl FakeBackend {
                 state.require_checksum_for_object_lock,
                 state.ignore_source_etags,
                 state.drop_replica_source_version_marker,
+                state.stamp_own_upload_times,
                 state.limits,
                 bucket_versioned(&state, input.bucket.as_str()),
                 bucket_default_retention(&state, input.bucket.as_str()),
@@ -113,7 +115,11 @@ impl FakeBackend {
             version_id: version_id.clone(),
             body,
             e_tag: e_tag.clone(),
-            last_modified: source_mtime(&headers),
+            last_modified: if stamp_own_time {
+                now_timestamp()
+            } else {
+                source_mtime(&headers)
+            },
             delete_marker: false,
             content_type: input.content_type,
             metadata,
@@ -471,6 +477,16 @@ impl FakeBackend {
             ));
         }
         if let Some(version_id) = input.version_id {
+            // AWS S3 and B2 refuse a version id they never assigned with 400.
+            if state.reject_foreign_version_ids
+                && !state
+                    .buckets
+                    .get(input.bucket.as_str())
+                    .and_then(|bucket| bucket.objects.get(input.key.as_str()))
+                    .is_some_and(|versions| versions.iter().any(|version| version.version_id == version_id))
+            {
+                return Err(s3_error!(InvalidArgument, "invalid version id specified"));
+            }
             let reject_unknown = state.reject_unknown_version_deletes;
             let (removed_bytes, removed_versions, delete_marker, remove_key) = {
                 let Some(versions) = state
