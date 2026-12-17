@@ -132,9 +132,10 @@ class ArtifactIdentityTests(unittest.TestCase):
         locked = [{"name": "zstd", "version": "0.13.3"},
                   {"name": "zstd", "version": "0.14.3", "source": "registry+https://github.com/rust-lang/crates.io-index"},
                   {"name": "rustfs", "version": "0.1.0"}]
-        with patch.object(artifact, "locked_packages", return_value=locked), \
+        with patch.object(artifact, "locked_packages", return_value=locked) as load_packages, \
                 patch.dict(os.environ, {"CI_PACKAGES": '["zstd", "rustfs"]'}):
             self.assertEqual(artifact.package_args("workspace"), ["-p", "rustfs", "-p", "zstd@0.13.3"])
+            load_packages.assert_called_once_with()
             for clash in ([*locked[:2], {"name": "zstd", "version": "0.14.3"}], [locked[1], {**locked[1], "version": "0.15.0"}]):
                 with self.subTest(clash=clash), patch.object(artifact, "locked_packages", return_value=clash), \
                         self.assertRaisesRegex(ValueError, "unambiguously"):
