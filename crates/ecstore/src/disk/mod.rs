@@ -3727,6 +3727,10 @@ pub enum DeleteRecoveryAction {
     FinishSupersededMarker {
         purge: Box<DeleteRecoveryJournal>,
     },
+    /// A later quorum PUT superseded a null marker before local publication.
+    FinishReplacedMarker {
+        successor: DeleteRecoveryVersionIdentity,
+    },
 }
 
 /// A complete inventory or a work-limit refusal. No public discovery cursor is allocated.

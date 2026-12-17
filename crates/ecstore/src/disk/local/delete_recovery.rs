@@ -3398,7 +3398,9 @@ impl LocalDisk {
                     return Ok(inspected);
                 }
             }
-            DeleteRecoveryAction::FinishCommit | DeleteRecoveryAction::FinishSupersededMarker { .. } => {
+            DeleteRecoveryAction::FinishCommit
+            | DeleteRecoveryAction::FinishReplacedMarker { .. }
+            | DeleteRecoveryAction::FinishSupersededMarker { .. } => {
                 if !matches!(observed.state, DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::CommitFinished)
                     || !observed.commit_data_safe
                 {
@@ -3408,7 +3410,7 @@ impl LocalDisk {
                     return Ok(observed);
                 }
                 let mut replacement_target = None;
-                if let DeleteRecoveryAction::FinishSupersededMarker { purge } = &action {
+                if !matches!(action, DeleteRecoveryAction::FinishCommit) {
                     // Never replay TARGET over a later purge even when the
                     // live metadata happens to equal the original again.
                     let incarnation = journal
@@ -3416,31 +3418,41 @@ impl LocalDisk {
                         .filter(|id| !id.is_nil())
                         .ok_or(DiskError::OutdatedXLMeta)?;
                     let marker = crate::disk::marker_identity(journal, incarnation).ok_or(DiskError::OutdatedXLMeta)?;
-                    if purge.protocol_version != journal.protocol_version
-                        || purge.transaction.is_nil()
-                        || purge.transaction == transaction
-                        || purge.volume != volume
-                        || purge.object != object
-                        || purge.bucket_incarnation != Some(incarnation)
-                        || journal.predecessors.contains(&purge.transaction)
-                    {
-                        return Err(DiskError::OutdatedXLMeta);
-                    }
-                    let removed =
-                        crate::disk::purged_marker_generation(purge, transaction, &marker).ok_or(DiskError::OutdatedXLMeta)?;
-                    if removed != &marker {
-                        // Never accept a modified remote proof against a
-                        // different generation recorded by this drive.
-                        let local = self
-                            .delete_recovery_inspect_owned(volume, object, purge.transaction, owner.clone())
-                            .await?;
-                        if local.state != DeleteRecoveryState::Absent
-                            && local
-                                .journal
-                                .as_ref()
-                                .is_none_or(|j| !crate::disk::purges_generation(j, removed))
+                    if let DeleteRecoveryAction::FinishReplacedMarker { successor } = &action {
+                        if !marker.version_id.unwrap_or_default().is_nil()
+                            || successor.deleted
+                            || !successor.version_id.unwrap_or_default().is_nil()
+                            || !matches!((successor.mod_time, marker.mod_time), (Some(next), Some(old)) if next > old)
                         {
                             return Err(DiskError::OutdatedXLMeta);
+                        }
+                    } else if let DeleteRecoveryAction::FinishSupersededMarker { purge } = &action {
+                        if purge.protocol_version != journal.protocol_version
+                            || purge.transaction.is_nil()
+                            || purge.transaction == transaction
+                            || purge.volume != volume
+                            || purge.object != object
+                            || purge.bucket_incarnation != Some(incarnation)
+                            || journal.predecessors.contains(&purge.transaction)
+                        {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                        let removed = crate::disk::purged_marker_generation(purge, transaction, &marker)
+                            .ok_or(DiskError::OutdatedXLMeta)?;
+                        if removed != &marker {
+                            // Never accept a modified remote proof against a
+                            // different generation recorded by this drive.
+                            let local = self
+                                .delete_recovery_inspect_owned(volume, object, purge.transaction, owner.clone())
+                                .await?;
+                            if local.state != DeleteRecoveryState::Absent
+                                && local
+                                    .journal
+                                    .as_ref()
+                                    .is_none_or(|j| !crate::disk::purges_generation(j, removed))
+                            {
+                                return Err(DiskError::OutdatedXLMeta);
+                            }
                         }
                     }
                     if journal.deleted_versions == [Uuid::nil()]

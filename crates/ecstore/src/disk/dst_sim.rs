@@ -1239,6 +1239,7 @@ impl DiskAPI for DstSimDisk {
             }
             DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
             | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+            | DeleteRecoveryAction::FinishReplacedMarker { .. }
             | DeleteRecoveryAction::FinishSupersededMarker { .. } => {
                 return Err(DiskError::UnsupportedDisk);
             }
