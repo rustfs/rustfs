@@ -130,9 +130,9 @@ pub const ENV_LOCKLESS_CACHE_BUCKETS: &str = "RUSTFS_LOCKLESS_CACHE_BUCKETS";
 /// instead of inline on the request's task. The ETag and Content-MD5
 /// checks are unchanged; `0` keeps every MD5 inline.
 ///
-/// Each offloaded upload holds one blocking-pool thread until its body ends,
-/// and that pool also serves disk I/O, so size the threshold against the
-/// expected number of concurrent large uploads before enabling it.
+/// Offloaded uploads release the blocking thread while waiting for input.
+/// Hashing still shares the pool with disk I/O, so size the threshold
+/// against the expected number of concurrent large uploads.
 pub const ENV_OBJECT_ETAG_MD5_OFFLOAD_MIN_BYTES: &str = "RUSTFS_OBJECT_ETAG_MD5_OFFLOAD_MIN_BYTES";
 
 /// Default: disabled; every ETag MD5 is computed inline. Set

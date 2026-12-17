@@ -86,6 +86,7 @@ use time::{
 };
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::error;
 use tracing::warn;
 use url::Url;
@@ -96,6 +97,13 @@ pub type PutObjectRetentionSdkError = Box<SdkError<PutObjectRetentionError>>;
 pub type PutObjectLegalHoldSdkError = Box<SdkError<PutObjectLegalHoldError>>;
 
 const MAX_CONCURRENT_TARGET_HEALTH_CHECKS: usize = 16;
+const ENV_REPLICATION_MAX_UPLOADS_PER_ENDPOINT: &str = "RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT";
+
+/// `RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT`; 0 (no cap) when unset or
+/// not a non-negative integer.
+fn replication_upload_slot_limit() -> usize {
+    rustfs_utils::get_env_usize(ENV_REPLICATION_MAX_UPLOADS_PER_ENDPOINT, 0)
+}
 const REDACTED_CREDENTIAL: &str = "<redacted>";
 
 fn remote_credentials(credentials: &Credentials, account_id: &str) -> RemoteCredentials {
@@ -125,22 +133,11 @@ fn target_path_style(path: &str) -> PathStyle {
 
 impl From<&BucketTarget> for RemoteS3EndpointSpec {
     fn from(target: &BucketTarget) -> Self {
-        let trimmed = target.endpoint.trim();
-        let (endpoint, secure) = if let Some(rest) = trimmed
-            .get(..8)
-            .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
-            .and_then(|_| trimmed.get(8..))
-        {
-            (rest.to_string(), true)
-        } else if let Some(rest) = trimmed
-            .get(..7)
-            .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
-            .and_then(|_| trimmed.get(7..))
-        {
-            (rest.to_string(), target.secure)
-        } else {
-            (trimmed.to_string(), target.secure)
-        };
+        // Same scheme rule as `BucketTarget::url()`: an explicit prefix on a
+        // legacy stored endpoint wins over `secure`.
+        let (explicit_secure, host_port) = target::split_endpoint_scheme(&target.endpoint);
+        let endpoint = host_port.to_string();
+        let secure = explicit_secure.unwrap_or(target.secure);
         RemoteS3EndpointSpec {
             endpoint,
             secure,
@@ -197,6 +194,32 @@ impl Intercept for HeadObjectTaggingCapture {
         // response that was actually deserialized.
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             context.response().headers().get(AMZ_OBJECT_TAGGING_LOWER).map(str::to_string);
+        Ok(())
+    }
+}
+
+/// Captures the native versioning capability omitted from the SDK's typed response.
+#[derive(Clone, Debug, Default)]
+struct NativeReplicaVersionCapture(Arc<std::sync::atomic::AtomicBool>);
+
+impl Intercept for NativeReplicaVersionCapture {
+    fn name(&self) -> &'static str {
+        "NativeReplicaVersionCapture"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), aws_sdk_s3::error::BoxError> {
+        let response = context.response();
+        self.0.store(
+            response.status().as_u16() == 200
+                && response.headers().get(rustfs_utils::http::REPLICA_VERSION_ADOPTION_HEADER)
+                    == Some(rustfs_utils::http::REPLICA_VERSION_ADOPTION_VALUE),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Ok(())
     }
 }
@@ -571,11 +594,43 @@ struct SsecPassthroughRecord {
 /// The outer key is the bucket owning the configuration, never a field from the target payload.
 type BucketArnMap<V> = HashMap<String, HashMap<String, V>>;
 
+/// How long a target bucket's default-retention probe answer is reused. A
+/// default retention can be added or removed at any time, so both answers
+/// expire; a newly added one costs failed writes for at most this window.
+const TARGET_DEFAULT_RETENTION_PROBE_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Whether the target bucket applied a default retention as last probed;
+/// `None` when the probe could not be answered.
+#[derive(Debug, Clone, Copy)]
+struct TargetDefaultRetentionRecord {
+    default_retention: Option<bool>,
+    recorded_at: Instant,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct TargetCapabilities {
     versions: Arc<VersionCapabilities>,
     pub(crate) destination_fingerprint: OnceLock<[u8; 32]>,
     ssec_passthrough: std::sync::RwLock<Option<SsecPassthroughRecord>>,
+    default_retention: std::sync::RwLock<Option<TargetDefaultRetentionRecord>>,
+    /// Set once the target refused a write for lacking an integrity header.
+    /// No later probe answer clears it: such a target enforces the rule even
+    /// when the probe cannot see why (for example a probe denied by policy).
+    integrity_rejected: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl TargetCapabilities {
+    /// A target already known to apply no default retention, so tests that
+    /// are not about the probe see no GetObjectLockConfiguration request.
+    pub(crate) fn without_default_retention() -> Self {
+        let capabilities = Self::default();
+        *capabilities.default_retention.write().unwrap_or_else(|err| err.into_inner()) = Some(TargetDefaultRetentionRecord {
+            default_retention: Some(false),
+            recorded_at: Instant::now(),
+        });
+        capabilities
+    }
 }
 
 #[derive(Debug, Default)]
@@ -598,6 +653,9 @@ pub struct BucketTargetSys {
     pub hc_client: Arc<HttpClient>,
     arn_errs_map: Arc<RwLock<BucketArnMap<ArnErrs>>>,
     target_update_mutexes: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
+    /// Upload slots per remote endpoint URL, shared by every client of that
+    /// endpoint so rebuilt clients and other buckets draw from the same cap.
+    endpoint_upload_slots: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
     #[cfg(test)]
     target_client_build_probe: Arc<Mutex<Option<TargetClientBuildProbe>>>,
     heartbeat_started: OnceLock<()>,
@@ -640,6 +698,7 @@ impl BucketTargetSys {
             hc_client: Arc::new(build_health_check_client()),
             arn_errs_map: Arc::new(RwLock::new(HashMap::new())),
             target_update_mutexes: Arc::new(Mutex::new(HashMap::new())),
+            endpoint_upload_slots: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             target_client_build_probe: Arc::new(Mutex::new(None)),
             heartbeat_started: OnceLock::new(),
@@ -666,6 +725,26 @@ impl BucketTargetSys {
             let mutex = Arc::new(Mutex::new(()));
             mutexes.insert(bucket.to_string(), Arc::downgrade(&mutex));
             mutex
+        })
+    }
+
+    /// The upload cap shared by every client of `endpoint` on this node, or
+    /// `None` when `limit` is 0. Endpoints that differ only in host case, a
+    /// default port, or a path share one cap, as they share one health entry.
+    fn endpoint_upload_slots<'a>(&'a self, endpoint: &'a Url, limit: usize) -> BoxFuture<'a, Option<Arc<Semaphore>>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return None;
+            }
+            let key = format!("{}://{}", endpoint.scheme(), endpoint_health_key(endpoint));
+            let mut slots = self.endpoint_upload_slots.lock().await;
+            slots.retain(|_, slot| slot.strong_count() > 0);
+            if let Some(slot) = slots.get(&key).and_then(Weak::upgrade) {
+                return Some(slot);
+            }
+            let slot = Arc::new(Semaphore::new(limit.min(Semaphore::MAX_PERMITS)));
+            slots.insert(key, Arc::downgrade(&slot));
+            Some(slot)
         })
     }
 
@@ -776,6 +855,22 @@ impl BucketTargetSys {
                 .entry(target.arn.clone())
                 .or_insert_with(|| target_health(target));
             update_endpoint_health(health, false, Duration::from_secs(0), OffsetDateTime::now_utc());
+        })
+    }
+
+    /// Mark `target` offline only if a health probe confirms it is unreachable.
+    ///
+    /// A failed replication request alone does not prove the target is down: over
+    /// a saturated link an upload can outlive its deadline, or the SDK can abandon
+    /// a body the connection stopped draining (`ThroughputBelowMinimum`), while the
+    /// target still answers. Marking it offline on that evidence skips every queued
+    /// version until the next heartbeat. The probe is the heartbeat's own check, so
+    /// a request failure only brings an offline verdict forward.
+    pub(crate) fn mark_target_offline_if_unreachable<'a>(&'a self, target: &'a Arc<TargetClient>) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if !Self::check_endpoint_health(target).await {
+                self.mark_target_offline(target).await;
+            }
         })
     }
 
@@ -1171,7 +1266,8 @@ impl BucketTargetSys {
             if update && existing.arn == target.arn {
                 replace_index.get_or_insert(index);
             } else if existing.arn == target.arn
-                || (existing.endpoint == target.endpoint && existing.target_bucket == target.target_bucket)
+                || (target::endpoint_identity(&existing.endpoint) == target::endpoint_identity(&target.endpoint)
+                    && existing.target_bucket == target.target_bucket)
             {
                 return Err(BucketTargetError::BucketRemoteAlreadyExists {
                     bucket: existing.target_bucket.clone(),
@@ -1388,11 +1484,18 @@ impl BucketTargetSys {
                     access_key: credentials.access_key.clone(),
                     error: err.to_string(),
                 })?;
+            let endpoint = spec.endpoint_url();
+            // The client build above already rejected an endpoint that does not parse.
+            let upload_slots = match Url::parse(&endpoint) {
+                Ok(url) => self.endpoint_upload_slots(&url, replication_upload_slot_limit()).await,
+                Err(_) => None,
+            };
 
             Ok(TargetClient {
                 source_bucket: String::new(),
                 capabilities: Default::default(),
-                endpoint: spec.endpoint_url(),
+                upload_slots,
+                endpoint,
                 credentials: target.credentials.clone(),
                 bucket: target.target_bucket.clone(),
                 storage_class: target.storage_class.clone(),
@@ -1400,7 +1503,7 @@ impl BucketTargetSys {
                 arn: target.arn.clone(),
                 reset_id: target.reset_id.clone(),
                 site_peer_deployment_id: target.deployment_id.trim().to_string(),
-                secure: target.secure,
+                secure: spec.secure,
                 health_check_duration: target.health_check_duration,
                 replicate_sync: target.replication_sync,
                 client: Arc::new(client),
@@ -1602,7 +1705,7 @@ impl BucketTargetSys {
         for tgt in targets {
             if tgt.target_type == target.target_type
                 && tgt.target_bucket == target.target_bucket
-                && target.endpoint == tgt.endpoint
+                && target::endpoint_identity(&target.endpoint) == target::endpoint_identity(&tgt.endpoint)
                 && tgt
                     .credentials
                     .as_ref()
@@ -1735,6 +1838,12 @@ fn resolve_put_api_version_id(source_version_id: &str, arn_rejected_query: bool)
     }
 }
 
+/// AWS S3 answers a locked upload without an integrity header with
+/// `InvalidRequest: Content-MD5 OR x-amz-checksum- HTTP header is required ...`.
+fn is_object_lock_integrity_rejection(code: Option<&str>, message: Option<&str>) -> bool {
+    code == Some("InvalidRequest") && message.is_some_and(|m| m.contains("Content-MD5 OR x-amz-checksum-"))
+}
+
 /// True when a PUT / CreateMultipartUpload service error is the standard S3
 /// rejection of a `versionId` query on those operations (AWS S3 and other
 /// strict S3-compatible targets; MinIO/RustFS peers accept the query).
@@ -1834,20 +1943,30 @@ impl Default for AdvancedPutOptions {
     }
 }
 
-/// Decide how a replication PUT satisfies the Object Lock integrity rule from
-/// the headers it is about to send (the pure decision lives in the replication crate, re-exported through the replication boundary).
-fn object_lock_put_integrity_for(headers: &HeaderMap, opts: &PutObjectOptions) -> ObjectLockIntegrity {
-    let lock_params = opts.mode.is_some() || opts.retain_until_date.unix_timestamp() != 0 || opts.legalhold.is_some();
-    let has_integrity_header = headers.keys().any(|name| {
+/// Whether the PUT itself carries Object Lock parameters.
+fn put_carries_object_lock_params(opts: &PutObjectOptions) -> bool {
+    opts.mode.is_some() || opts.retain_until_date.unix_timestamp() != 0 || opts.legalhold.is_some()
+}
+
+fn has_integrity_header(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
         let name = name.as_str();
         name.starts_with("x-amz-checksum-") || name == "x-amz-sdk-checksum-algorithm" || name == "content-md5"
-    });
+    })
+}
+
+/// Decide how a replication PUT satisfies the Object Lock integrity rule from
+/// the headers it is about to send (the pure decision lives in the replication crate, re-exported through the replication boundary).
+/// `target_locked` reports that the target bucket applies a default
+/// retention, so the rule holds even when the PUT names no retention.
+fn object_lock_put_integrity_for(headers: &HeaderMap, opts: &PutObjectOptions, target_locked: bool) -> ObjectLockIntegrity {
+    let lock_params = target_locked || put_carries_object_lock_params(opts);
     let plaintext_end_to_end = !headers.contains_key("x-amz-server-side-encryption")
         && !headers.contains_key("x-amz-server-side-encryption-customer-algorithm")
         && !rustfs_utils::http::has_ssec_transport_headers(headers);
     object_lock_put_integrity(
         lock_params,
-        has_integrity_header,
+        has_integrity_header(headers),
         plaintext_end_to_end,
         Some(opts.internal.source_etag.as_str()),
     )
@@ -2121,6 +2240,10 @@ pub struct PutObjectPartOptions {
     pub custom_header: HeaderMap,
     pub trailer: HeaderMap,
     pub disable_content_sha256: bool,
+    /// Have the SDK compute a CRC32 of the part and send it as a trailer.
+    /// Set exactly when the upload was created announcing CRC32, so the
+    /// target expects that checksum on every part.
+    pub sdk_crc32: bool,
 }
 
 #[derive(Debug)]
@@ -2263,6 +2386,9 @@ impl TargetRequestTimeouts {
 pub struct TargetClient {
     pub(crate) source_bucket: String,
     pub(crate) capabilities: TargetCapabilities,
+    /// Caps concurrent object uploads to this client's endpoint; `None` leaves
+    /// them bounded only by the replication worker pools.
+    pub(crate) upload_slots: Option<Arc<Semaphore>>,
     pub endpoint: String,
     pub credentials: Option<Credentials>,
     pub bucket: String,
@@ -2281,6 +2407,15 @@ pub struct TargetClient {
 }
 
 impl TargetClient {
+    /// Wait for a slot to upload one object version (all of its parts) to this
+    /// client's endpoint. Hold it until the upload is finished; take it before
+    /// any request is sent, so time spent queued is not charged to a request's
+    /// operation deadline.
+    pub(crate) async fn acquire_upload_slot(&self) -> Option<OwnedSemaphorePermit> {
+        // Acquiring fails only on a closed semaphore, and these are never closed.
+        Arc::clone(self.upload_slots.as_ref()?).acquire_owned().await.ok()
+    }
+
     pub(crate) async fn head_replica_checksum(
         &self,
         object: &str,
@@ -2419,6 +2554,85 @@ impl TargetClient {
         });
     }
 
+    /// Whether `bucket` applies a default retention, which locks every
+    /// upload into it: AWS S3 then refuses a PutObject or UploadPart without
+    /// `Content-MD5` or an `x-amz-checksum-*` header even when the request
+    /// names no retention of its own. `None` when the target did not answer
+    /// the probe (credentials scoped to replication may not read the
+    /// configuration, and not every S3 service serves it).
+    pub(crate) async fn target_default_retention(&self, bucket: &str) -> Option<bool> {
+        if self
+            .capabilities
+            .integrity_rejected
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Some(true);
+        }
+        let cached = *self
+            .capabilities
+            .default_retention
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(record) = cached
+            && record.recorded_at.elapsed() < TARGET_DEFAULT_RETENTION_PROBE_TTL
+        {
+            return record.default_retention;
+        }
+        let default_retention = match self.object_lock_default_retention(bucket).await {
+            Ok(default_retention) => Some(default_retention),
+            Err(err) => {
+                // Warn when the state changes, not on every re-probe of a target
+                // that never serves the configuration. The remote message can
+                // echo request details; log only its code.
+                if cached.is_none_or(|record| record.default_retention.is_some()) {
+                    warn!(
+                        event = "replication_target_object_lock_unknown",
+                        result = "content_md5_only",
+                        target_bucket = %bucket,
+                        endpoint = %self.endpoint,
+                        remote_code = err.code.as_deref().unwrap_or("none"),
+                        "target bucket default retention could not be read; replication writes carry Content-MD5 when it is known"
+                    );
+                }
+                None
+            }
+        };
+        self.record_target_default_retention(default_retention);
+        default_retention
+    }
+
+    /// Whether every UploadPart of a multipart upload created with `opts`
+    /// into `bucket` must carry `Content-MD5` or an `x-amz-checksum-*`
+    /// header: the upload names its own Object Lock parameters, or the bucket
+    /// applies a default retention. An unanswered probe counts as no, as for
+    /// PutObject: announcing a checksum reframes every part as aws-chunked,
+    /// which some targets refuse. A refused part settles the question for the
+    /// retry through [`Self::record_object_lock_integrity_rejection`].
+    pub(crate) async fn multipart_parts_need_integrity(&self, bucket: &str, opts: &PutObjectOptions) -> bool {
+        put_carries_object_lock_params(opts) || self.target_default_retention(bucket).await == Some(true)
+    }
+
+    /// The target refused a write for lacking an integrity header, so it
+    /// locks uploads whatever the probe said; the next attempt carries one.
+    fn record_object_lock_integrity_rejection(&self, code: Option<&str>, message: Option<&str>) {
+        if is_object_lock_integrity_rejection(code, message) {
+            self.capabilities
+                .integrity_rejected
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_target_default_retention(&self, default_retention: Option<bool>) {
+        *self
+            .capabilities
+            .default_retention
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = Some(TargetDefaultRetentionRecord {
+            default_retention,
+            recorded_at: Instant::now(),
+        });
+    }
+
     /// Whether the target is a site-replication peer. Peers share bucket
     /// configuration and IAM, and are required to hold KMS keys under the
     /// same names; an operator-configured target promises neither.
@@ -2485,6 +2699,29 @@ impl TargetClient {
         })
     }
 
+    /// Before a target's first named write, discover native version adoption through
+    /// its authorized versioning response. A refusal or an older response keeps the
+    /// existing marker path. Successful PUTs remain the durable identity evidence.
+    pub(super) async fn confirms_native_replica_versions(&self, version: Option<Uuid>) -> bool {
+        if self.is_site_replication_peer()
+            || self.version_identity_capability() != VersionIdentityCapability::Unknown
+            || version.is_none_or(|id| id.is_nil())
+        {
+            return false;
+        }
+        let capture = NativeReplicaVersionCapture::default();
+        let result = self
+            .client
+            .get_bucket_versioning()
+            .bucket(&self.bucket)
+            .customize()
+            .interceptor(capture.clone())
+            .send()
+            .await;
+        result.is_ok_and(|versioning| replication_target_versioning_enabled(versioning.status.as_ref()))
+            && capture.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Whether the target bucket has Object Lock enabled.
     ///
     /// # Errors
@@ -2493,21 +2730,41 @@ impl TargetClient {
     /// answer, which leaves the state unknown.
     pub fn object_lock_enabled<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<bool, S3ClientError>> {
         Box::pin(async move {
-            match self.client.get_object_lock_configuration().bucket(bucket).send().await {
-                Ok(res) => Ok(res
-                    .object_lock_configuration()
-                    .and_then(|config| config.object_lock_enabled())
-                    .is_some_and(|state| *state == ObjectLockEnabled::Enabled)),
-                Err(e) => {
-                    let err = S3ClientError::from(e);
-                    if object_lock_configuration_absent(&err) {
-                        Ok(false)
-                    } else {
-                        Err(err)
-                    }
+            Ok(self
+                .object_lock_configuration(bucket)
+                .await?
+                .is_some_and(|config| config.object_lock_enabled() == Some(&ObjectLockEnabled::Enabled)))
+        })
+    }
+
+    /// Whether `bucket` has Object Lock enabled with a default retention,
+    /// which locks every upload into it. Errors as [`Self::object_lock_enabled`].
+    fn object_lock_default_retention<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<bool, S3ClientError>> {
+        Box::pin(async move {
+            Ok(self.object_lock_configuration(bucket).await?.is_some_and(|config| {
+                config.object_lock_enabled() == Some(&ObjectLockEnabled::Enabled)
+                    && config.rule().and_then(|rule| rule.default_retention()).is_some()
+            }))
+        })
+    }
+
+    /// The bucket's Object Lock configuration; `None` when the target answers
+    /// that it has none.
+    async fn object_lock_configuration(
+        &self,
+        bucket: &str,
+    ) -> Result<Option<aws_sdk_s3::types::ObjectLockConfiguration>, S3ClientError> {
+        match self.client.get_object_lock_configuration().bucket(bucket).send().await {
+            Ok(res) => Ok(res.object_lock_configuration),
+            Err(e) => {
+                let err = S3ClientError::from(e);
+                if object_lock_configuration_absent(&err) {
+                    Ok(None)
+                } else {
+                    Err(err)
                 }
             }
-        })
+        }
     }
 
     pub fn head_object<'a>(
@@ -2809,8 +3066,10 @@ impl TargetClient {
     /// [`FIND_VERSION_BY_ETAG_MAX_PAGES`] pages and
     /// [`FIND_VERSION_BY_ETAG_MAX_MATCHES`] candidates per kind so a key with
     /// a very deep history cannot turn one convergence check into an
-    /// unbounded scan; a replica beyond that window reads as missing, which
-    /// only costs a re-PUT (today's behaviour), never a lost object.
+    /// unbounded scan; a replica beyond that window reads as missing and is
+    /// re-PUT. That never loses an object, but on a target that orders
+    /// versions by its own upload time the re-PUT becomes the key's current
+    /// version, so an older generation can end up current there.
     ///
     /// Content identity is not version identity: two source generations with
     /// the same bytes have the same ETag, and two with the same size have the
@@ -3100,12 +3359,32 @@ impl TargetClient {
             let api_version_id =
                 resolve_put_api_version_id(&version_id, self.put_version_id_query_rejected()).map(ToOwned::to_owned);
 
-            // A PUT carrying Object Lock parameters must also carry Content-MD5 or
-            // an x-amz-checksum-* header on AWS-compatible targets (rustfs#7082).
+            // A PUT carrying Object Lock parameters, or landing in a bucket whose
+            // default retention locks it (rustfs#10477), must also carry Content-MD5 or an
+            // x-amz-checksum-* header on AWS-compatible targets (rustfs#7082).
             // The plain-payload default (rustfs#6853) sends neither, so supply one
             // here: the source ETag when it is the MD5 of the wire bytes, else an
-            // SDK-computed checksum.
-            match object_lock_put_integrity_for(&headers, opts) {
+            // SDK-computed checksum. The bucket is probed only when the request
+            // itself does not already settle the question. When the probe went
+            // unanswered only the free Content-MD5 is added: an SDK checksum
+            // reframes the body as aws-chunked, which some targets refuse.
+            let integrity = if put_carries_object_lock_params(opts) || has_integrity_header(&headers) {
+                object_lock_put_integrity_for(&headers, opts, false)
+            } else {
+                match self.target_default_retention(bucket).await {
+                    Some(true) => object_lock_put_integrity_for(&headers, opts, true),
+                    Some(false) => ObjectLockIntegrity::NotRequired,
+                    // A plaintext source ETag that is not the MD5 of its bytes (an
+                    // on-demand-migrated object keeping a foreign ETag) would get a
+                    // BadDigest here; such objects already fail ETag verification
+                    // on targets that compute their own ETags.
+                    None => match object_lock_put_integrity_for(&headers, opts, true) {
+                        ObjectLockIntegrity::ContentMd5Hex(md5_hex) => ObjectLockIntegrity::ContentMd5Hex(md5_hex),
+                        _ => ObjectLockIntegrity::NotRequired,
+                    },
+                }
+            };
+            match integrity {
                 ObjectLockIntegrity::NotRequired => {}
                 ObjectLockIntegrity::ContentMd5Hex(md5_hex) => {
                     let digest = hex_simd::decode_to_vec(md5_hex.as_bytes())
@@ -3184,6 +3463,7 @@ impl TargetClient {
                         if is_put_version_id_query_rejected(meta.code(), meta.message()) {
                             self.record_put_version_id_query_rejected();
                         }
+                        self.record_object_lock_integrity_rejection(meta.code(), meta.message());
                         let error = match (meta.code(), meta.message()) {
                             (Some(code), Some(message)) => format!("put_object failed: {code}: {message}"),
                             (Some(code), None) => format!("put_object failed: {code}"),
@@ -3280,7 +3560,20 @@ impl TargetClient {
         opts: &'a PutObjectPartOptions,
     ) -> BoxFuture<'a, Result<UploadPartOutput, S3ClientError>> {
         Box::pin(async move {
-            let headers = opts.custom_header.clone();
+            let mut headers = opts.custom_header.clone();
+            // A part of a locked upload (lock parameters on CreateMultipartUpload,
+            // or a bucket default retention) must carry Content-MD5 or a checksum.
+            // The caller supplies the part's MD5 only when the stored part ETag is
+            // the MD5 of the bytes sent, so it never changes the payload and is
+            // sent whenever known, without probing the bucket. Without it the part
+            // goes out as before and a target that enforces the rule refuses it.
+            if !opts.md5_base64.is_empty() && !has_integrity_header(&headers) {
+                headers.insert(
+                    http::header::HeaderName::from_static("content-md5"),
+                    HeaderValue::from_str(&opts.md5_base64)
+                        .map_err(|err| S3ClientError::new(format!("invalid part Content-MD5: {err}")))?,
+                );
+            }
             // A forwarded part checksum is this part's integrity header; as in
             // `put_object`, the SDK must not add its own beside it. The target
             // was told the upload's algorithm and refuses a part that arrives
@@ -3290,10 +3583,14 @@ impl TargetClient {
             if forwards_source_checksum {
                 config = config.request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired);
             }
+            // The upload announced CRC32 and the source has no value to send,
+            // so the SDK computes one while streaming the part.
+            let checksum_algorithm = (opts.sdk_crc32 && !forwards_source_checksum).then_some(ChecksumAlgorithm::Crc32);
 
             match self
                 .client
                 .upload_part()
+                .set_checksum_algorithm(checksum_algorithm)
                 .bucket(bucket)
                 .key(object)
                 .upload_id(upload_id)
@@ -3315,7 +3612,13 @@ impl TargetClient {
                 .await
             {
                 Ok(res) => Ok(res),
-                Err(e) => Err(e.into()),
+                Err(e) => {
+                    if let SdkError::ServiceError(service_err) = &e {
+                        let meta = service_err.err().meta();
+                        self.record_object_lock_integrity_rejection(meta.code(), meta.message());
+                    }
+                    Err(e.into())
+                }
             }
         })
     }
@@ -3425,6 +3728,9 @@ impl TargetClient {
                 Ok(res) => Ok(res.version_id().map(ToOwned::to_owned)),
                 Err(e) => match e {
                     SdkError::ServiceError(service_err) => {
+                        // Kept so a caller can tell a refused version id (400)
+                        // from other failures that carry the same code.
+                        let status = StatusCode::from_u16(service_err.raw().status().as_u16()).ok();
                         let err = service_err.into_err();
                         let meta = err.meta();
                         let error = match (meta.code(), meta.message()) {
@@ -3435,7 +3741,7 @@ impl TargetClient {
                         };
                         Err(S3ClientError::with_metadata(
                             error,
-                            None,
+                            status,
                             meta.code().map(ToOwned::to_owned),
                             meta.message().map(ToOwned::to_owned),
                         ))
@@ -3826,7 +4132,8 @@ mod tests {
         (
             TargetClient {
                 source_bucket: "bucket".to_owned(),
-                capabilities: Default::default(),
+                capabilities: TargetCapabilities::without_default_retention(),
+                upload_slots: None,
                 endpoint: "https://localhost:443".to_string(),
                 credentials: None,
                 bucket: "target-bucket".to_string(),
@@ -4318,7 +4625,8 @@ mod tests {
         assert_eq!(recorded_header(headers, "x-amz-trailer"), None);
     }
 
-    /// Without Object Lock parameters the plain-payload default is untouched.
+    /// Without Object Lock parameters, into a bucket without a default
+    /// retention, the plain-payload default is untouched.
     #[tokio::test]
     async fn unlocked_put_object_adds_no_integrity_header() {
         let (client, recorded) = header_recording_target_client(Vec::new());
@@ -4338,6 +4646,311 @@ mod tests {
         assert_eq!(recorded_header(headers, "content-md5"), None);
         assert_eq!(recorded_header(headers, "x-amz-trailer"), None);
         assert_eq!(recorded_header(headers, "x-amz-sdk-checksum-algorithm"), None);
+    }
+
+    fn unlocked_put_options(source_etag: &str) -> PutObjectOptions {
+        PutObjectOptions {
+            internal: AdvancedPutOptions {
+                source_etag: source_etag.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// rustfs#10477: a bucket default retention locks every upload, so a PUT
+    /// naming no retention of its own still needs an integrity header.
+    #[tokio::test]
+    async fn put_object_under_a_default_retention_carries_content_md5_without_lock_params() {
+        let (client, recorded) = header_recording_target_client(Vec::new());
+        client.record_target_default_retention(Some(true));
+        client
+            .put_object(
+                "target-bucket",
+                "object",
+                4,
+                streaming_test_body(b"data"),
+                &unlocked_put_options("8d777f385d3dfec8815d20f7496026dc"),
+            )
+            .await
+            .expect("recorded put_object should succeed");
+        let recorded = recorded.lock().expect("recorded header lock should not be poisoned");
+        assert_eq!(recorded.len(), 1, "a cached lock answer sends no probe");
+        let headers = &recorded[0];
+        assert_eq!(recorded_header(headers, "content-md5"), Some("jXd/OF09/siBXSD3SWAm3A=="));
+        assert_eq!(recorded_header(headers, "x-amz-object-lock-mode"), None);
+        assert_eq!(recorded_header(headers, "x-amz-trailer"), None);
+    }
+
+    /// The same rule when the source ETag is not the wire MD5: the SDK
+    /// computes the checksum.
+    #[tokio::test]
+    async fn put_object_under_a_default_retention_without_a_usable_etag_uses_an_sdk_checksum() {
+        let (client, recorded) = header_recording_target_client(Vec::new());
+        client.record_target_default_retention(Some(true));
+        client
+            .put_object(
+                "target-bucket",
+                "object",
+                4,
+                streaming_test_body(b"data"),
+                &unlocked_put_options("8d777f385d3dfec8815d20f7496026dc-3"),
+            )
+            .await
+            .expect("recorded put_object should succeed");
+        let recorded = recorded.lock().expect("recorded header lock should not be poisoned");
+        let headers = &recorded[0];
+        assert_eq!(recorded_header(headers, "content-md5"), None);
+        assert!(
+            recorded_header(headers, "x-amz-sdk-checksum-algorithm").is_some_and(|v| v.eq_ignore_ascii_case("CRC32"))
+                || recorded_header(headers, "x-amz-checksum-crc32").is_some(),
+            "the SDK must announce a CRC32 checksum; headers: {headers:?}"
+        );
+    }
+
+    /// A target answering the default-retention probe with `lock_answer` and
+    /// each PutObject with the next of `put_answers` (then 200). The log
+    /// names each request with the integrity headers it carried.
+    fn object_lock_probe_client(
+        lock_answer: (u16, &'static str),
+        put_answers: Vec<(u16, &'static str)>,
+    ) -> (TargetClient, Arc<std::sync::Mutex<Vec<String>>>) {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let put_answers = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(put_answers)));
+        let client = scripted_target_client(move |request| {
+            let uri = request.uri().to_string();
+            let is_probe = request.method() == "GET" && uri.contains("object-lock");
+            let headers = request.headers();
+            let content_md5 = headers.get("content-md5").unwrap_or("none").to_string();
+            let sdk_checksum = headers.get("x-amz-sdk-checksum-algorithm").is_some()
+                || headers.get("x-amz-trailer").is_some()
+                || headers.iter().any(|(name, _)| name.starts_with("x-amz-checksum-"));
+            seen.lock()
+                .expect("request log lock should not be poisoned")
+                .push(if is_probe {
+                    "probe".to_string()
+                } else {
+                    format!("put content-md5={content_md5} sdk-checksum={sdk_checksum}")
+                });
+            if is_probe {
+                return s3_http_response(lock_answer.0, &[], lock_answer.1);
+            }
+            match put_answers
+                .lock()
+                .expect("put answers lock should not be poisoned")
+                .pop_front()
+            {
+                Some((status, body)) => s3_http_response(status, &[], body),
+                None => s3_http_response(200, &[("etag", "\"8d777f385d3dfec8815d20f7496026dc\"")], ""),
+            }
+        });
+        let client = TargetClient {
+            capabilities: TargetCapabilities::default(),
+            ..client
+        };
+        (client, requests)
+    }
+
+    const DEFAULT_RETENTION_CONFIGURATION: &str = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention></Rule></ObjectLockConfiguration>";
+    const PROBE_REFUSED: (u16, &str) = (403, "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>");
+
+    /// Age the cached probe answer past its TTL so the next write re-probes.
+    fn expire_default_retention_probe(client: &TargetClient) {
+        let mut record = client
+            .capabilities
+            .default_retention
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(record) = record.as_mut() {
+            record.recorded_at = Instant::now()
+                .checked_sub(TARGET_DEFAULT_RETENTION_PROBE_TTL + Duration::from_secs(1))
+                .expect("the monotonic clock is past one probe TTL");
+        }
+    }
+
+    /// The probe answer expires, so a default retention added or removed
+    /// later is seen within one TTL.
+    #[tokio::test]
+    async fn put_object_reprobes_after_the_answer_expires() {
+        let (client, requests) = object_lock_probe_client((200, DEFAULT_RETENTION_CONFIGURATION), Vec::new());
+        let opts = unlocked_put_options("8d777f385d3dfec8815d20f7496026dc");
+        client
+            .put_object("target-bucket", "object", 4, ByteStream::from_static(b"data"), &opts)
+            .await
+            .expect("scripted put_object should succeed");
+        expire_default_retention_probe(&client);
+        client
+            .put_object("target-bucket", "object", 4, ByteStream::from_static(b"data"), &opts)
+            .await
+            .expect("scripted put_object should succeed");
+        let log = request_log(&requests);
+        assert_eq!(log.iter().filter(|entry| *entry == "probe").count(), 2, "{log:?}");
+    }
+
+    fn request_log(requests: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        requests.lock().expect("request log lock should not be poisoned").clone()
+    }
+
+    /// The target bucket is probed once and the answer reused.
+    #[tokio::test]
+    async fn put_object_probes_the_target_default_retention_once() {
+        let (client, requests) = object_lock_probe_client((200, DEFAULT_RETENTION_CONFIGURATION), Vec::new());
+        let opts = unlocked_put_options("8d777f385d3dfec8815d20f7496026dc");
+        for _ in 0..2 {
+            client
+                .put_object("target-bucket", "object", 4, ByteStream::from_static(b"data"), &opts)
+                .await
+                .expect("scripted put_object should succeed");
+        }
+        assert_eq!(
+            request_log(&requests),
+            vec![
+                "probe".to_string(),
+                "put content-md5=jXd/OF09/siBXSD3SWAm3A== sdk-checksum=false".to_string(),
+                "put content-md5=jXd/OF09/siBXSD3SWAm3A== sdk-checksum=false".to_string(),
+            ]
+        );
+    }
+
+    /// A target without a default retention keeps the plain payload, Object
+    /// Lock enabled or not. One that cannot answer gets only the free
+    /// Content-MD5: an SDK checksum would reframe the body as aws-chunked,
+    /// which some targets refuse.
+    #[tokio::test]
+    async fn put_object_integrity_follows_the_probe_answer() {
+        let plain_md5 = "8d777f385d3dfec8815d20f7496026dc";
+        let multipart_etag = "8d777f385d3dfec8815d20f7496026dc-3";
+        for (label, answer, source_etag, expected) in [
+            (
+                "lock without default retention",
+                (
+                    200,
+                    "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>",
+                ),
+                plain_md5,
+                "put content-md5=none sdk-checksum=false",
+            ),
+            (
+                "no lock configuration",
+                (
+                    404,
+                    "<Error><Code>ObjectLockConfigurationNotFoundError</Code><Message>none</Message></Error>",
+                ),
+                plain_md5,
+                "put content-md5=none sdk-checksum=false",
+            ),
+            (
+                "probe refused, wire MD5 known",
+                PROBE_REFUSED,
+                plain_md5,
+                "put content-md5=jXd/OF09/siBXSD3SWAm3A== sdk-checksum=false",
+            ),
+            (
+                "probe refused, wire MD5 unknown",
+                PROBE_REFUSED,
+                multipart_etag,
+                "put content-md5=none sdk-checksum=false",
+            ),
+        ] {
+            let (client, requests) = object_lock_probe_client(answer, Vec::new());
+            client
+                .put_object(
+                    "target-bucket",
+                    "object",
+                    4,
+                    ByteStream::from_static(b"data"),
+                    &unlocked_put_options(source_etag),
+                )
+                .await
+                .expect("scripted put_object should succeed");
+            assert_eq!(request_log(&requests), vec!["probe".to_string(), expected.to_string()], "{label}");
+        }
+    }
+
+    /// A target that refuses a write for lacking an integrity header locks
+    /// uploads whatever the probe said: the next attempt carries one, without
+    /// waiting for the probe answer to expire.
+    #[tokio::test]
+    async fn put_object_learns_the_integrity_rule_from_a_rejection() {
+        let (client, requests) = object_lock_probe_client(
+            PROBE_REFUSED,
+            vec![(
+                400,
+                "<Error><Code>InvalidRequest</Code><Message>Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters</Message></Error>",
+            )],
+        );
+        let opts = unlocked_put_options("8d777f385d3dfec8815d20f7496026dc-3");
+        let err = client
+            .put_object("target-bucket", "object", 4, ByteStream::from_static(b"data"), &opts)
+            .await
+            .expect_err("the scripted target refuses the first PUT");
+        assert_eq!(err.code.as_deref(), Some("InvalidRequest"));
+        client
+            .put_object("target-bucket", "object", 4, ByteStream::from_static(b"data"), &opts)
+            .await
+            .expect("the retried PUT carries an integrity header");
+        // A later probe that still goes unanswered must not unlearn it.
+        expire_default_retention_probe(&client);
+        client
+            .put_object("target-bucket", "object", 4, ByteStream::from_static(b"data"), &opts)
+            .await
+            .expect("a PUT after the probe expired still carries an integrity header");
+        assert_eq!(
+            request_log(&requests),
+            vec![
+                "probe".to_string(),
+                "put content-md5=none sdk-checksum=false".to_string(),
+                "put content-md5=none sdk-checksum=true".to_string(),
+                "put content-md5=none sdk-checksum=true".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn object_lock_integrity_rejection_matches_only_the_integrity_rule() {
+        assert!(is_object_lock_integrity_rejection(
+            Some("InvalidRequest"),
+            Some("Content-MD5 OR x-amz-checksum- HTTP header is required for Put Part requests with Object Lock parameters")
+        ));
+        assert!(!is_object_lock_integrity_rejection(
+            Some("InvalidRequest"),
+            Some("bucket is not versioned")
+        ));
+        assert!(!is_object_lock_integrity_rejection(
+            Some("AccessDenied"),
+            Some("Content-MD5 OR x-amz-checksum-")
+        ));
+        assert!(!is_object_lock_integrity_rejection(None, None));
+    }
+
+    /// rustfs#10477: a part carries its Content-MD5 whenever the caller knows
+    /// it, whatever the bucket's lock state and without probing it; a
+    /// forwarded part checksum already satisfies the rule.
+    #[tokio::test]
+    async fn put_object_part_carries_a_known_content_md5() {
+        let with_md5 = PutObjectPartOptions {
+            md5_base64: "jXd/OF09/siBXSD3SWAm3A==".to_string(),
+            ..Default::default()
+        };
+        let mut with_forwarded = with_md5.clone();
+        with_forwarded
+            .custom_header
+            .insert("x-amz-checksum-crc32", HeaderValue::from_static("rfPzYw=="));
+        for (label, opts, expected) in [
+            ("md5 known", &with_md5, Some("jXd/OF09/siBXSD3SWAm3A==")),
+            ("forwarded checksum", &with_forwarded, None),
+            ("md5 unknown", &PutObjectPartOptions::default(), None),
+        ] {
+            let (client, recorded) = header_recording_target_client(Vec::new());
+            client
+                .put_object_part("target-bucket", "object", "upload", 1, 4, streaming_test_body(b"data"), opts)
+                .await
+                .expect("recorded put_object_part should succeed");
+            let recorded = recorded.lock().expect("recorded header lock should not be poisoned");
+            assert_eq!(recorded.len(), 1, "{label}: a part never probes the bucket");
+            assert_eq!(recorded_header(&recorded[0], "content-md5"), expected, "{label}");
+        }
     }
 
     #[tokio::test]
@@ -4409,7 +5022,8 @@ mod tests {
         (
             TargetClient {
                 source_bucket: "bucket".to_owned(),
-                capabilities: Default::default(),
+                capabilities: TargetCapabilities::without_default_retention(),
+                upload_slots: None,
                 endpoint: "https://localhost:443".to_string(),
                 credentials: None,
                 bucket: "target-bucket".to_string(),
@@ -4727,7 +5341,8 @@ mod tests {
     fn target_client_for_test(arn: &str, endpoint: String, client: S3Client) -> Arc<TargetClient> {
         Arc::new(TargetClient {
             source_bucket: "bucket".to_owned(),
-            capabilities: Default::default(),
+            capabilities: TargetCapabilities::without_default_retention(),
+            upload_slots: None,
             endpoint,
             credentials: None,
             bucket: "target-bucket".to_string(),
@@ -4764,6 +5379,34 @@ mod tests {
         ] {
             let target: BucketTarget = serde_json::from_str(json).expect("valid bucket target");
             assert_eq!(RemoteS3EndpointSpec::from(&target).region, expected, "{json}");
+        }
+    }
+
+    // A target persisted before endpoints were normalized may carry a scheme
+    // that disagrees with `secure`; the client must dial the scheme that
+    // `BucketTarget::url()` and the site-replication derivation report.
+    #[test]
+    fn endpoint_spec_takes_the_scheme_from_an_explicit_endpoint_prefix() {
+        for (endpoint, secure, expected) in [
+            ("http://remote.example.com:9000", true, "http://remote.example.com:9000"),
+            ("HTTP://remote.example.com:9000", true, "http://remote.example.com:9000"),
+            ("https://remote.example.com:9000", false, "https://remote.example.com:9000"),
+            ("remote.example.com:9000", true, "https://remote.example.com:9000"),
+            ("remote.example.com:9000", false, "http://remote.example.com:9000"),
+        ] {
+            let target = BucketTarget {
+                endpoint: endpoint.to_string(),
+                secure,
+                ..Default::default()
+            };
+            let spec = RemoteS3EndpointSpec::from(&target);
+            assert_eq!(spec.endpoint_url(), expected, "{endpoint} secure={secure}");
+            assert_eq!(spec.secure, expected.starts_with("https://"), "{endpoint} secure={secure}");
+            assert_eq!(
+                target.url().expect("an origin endpoint should parse").scheme(),
+                if spec.secure { "https" } else { "http" },
+                "{endpoint} secure={secure}"
+            );
         }
     }
 
@@ -5755,6 +6398,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_slots_are_shared_by_every_client_of_one_endpoint() {
+        let target = |endpoint: &str, bucket: &str| BucketTarget {
+            endpoint: endpoint.to_string(),
+            secure: true,
+            skip_tls_verify: true,
+            target_bucket: bucket.to_string(),
+            region: "us-east-1".to_string(),
+            credentials: Some(Credentials {
+                access_key: "access".to_string(),
+                secret_key: "secret".to_string(),
+                session_token: None,
+                expiration: None,
+            }),
+            ..Default::default()
+        };
+        let sys = BucketTargetSys::default();
+        temp_env::async_with_vars([(ENV_REPLICATION_MAX_UPLOADS_PER_ENDPOINT, Some("2"))], async {
+            let first = sys
+                .get_remote_target_client_internal(&target("192.168.1.10:9000", "a"))
+                .await
+                .expect("first client");
+            let second = sys
+                .get_remote_target_client_internal(&target("192.168.1.10:9000", "b"))
+                .await
+                .expect("second client");
+            let elsewhere = sys
+                .get_remote_target_client_internal(&target("192.168.1.11:9000", "a"))
+                .await
+                .expect("client of another endpoint");
+            let slots = Arc::clone(first.upload_slots.as_ref().expect("uploads are capped"));
+            assert_eq!(slots.available_permits(), 2);
+            assert!(Arc::ptr_eq(&slots, second.upload_slots.as_ref().expect("capped")));
+            assert!(!Arc::ptr_eq(&slots, elsewhere.upload_slots.as_ref().expect("capped")));
+
+            drop(first);
+            let rebuilt = sys
+                .get_remote_target_client_internal(&target("192.168.1.10:9000", "a"))
+                .await
+                .expect("rebuilt client");
+            assert!(
+                Arc::ptr_eq(&slots, rebuilt.upload_slots.as_ref().expect("capped")),
+                "a rebuilt client keeps drawing from its endpoint's cap"
+            );
+        })
+        .await;
+
+        for value in [None, Some("0"), Some("abc"), Some("-1")] {
+            temp_env::async_with_vars([(ENV_REPLICATION_MAX_UPLOADS_PER_ENDPOINT, value)], async {
+                let client = sys
+                    .get_remote_target_client_internal(&target("192.168.1.10:9000", "a"))
+                    .await
+                    .expect("client");
+                assert!(client.upload_slots.is_none(), "{value:?} leaves uploads uncapped");
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_slot_key_ignores_host_case_default_port_and_path() {
+        let sys = BucketTargetSys::default();
+        let url = |endpoint: &str| Url::parse(endpoint).expect("test endpoint parses");
+        let base = sys
+            .endpoint_upload_slots(&url("https://s3.example.com"), 2)
+            .await
+            .expect("uploads are capped");
+        let same = sys
+            .endpoint_upload_slots(&url("https://S3.example.com:443/"), 2)
+            .await
+            .expect("uploads are capped");
+        let other_port = sys
+            .endpoint_upload_slots(&url("https://s3.example.com:9000"), 2)
+            .await
+            .expect("uploads are capped");
+        let other_scheme = sys
+            .endpoint_upload_slots(&url("http://s3.example.com"), 2)
+            .await
+            .expect("uploads are capped");
+        assert!(Arc::ptr_eq(&base, &same));
+        assert!(!Arc::ptr_eq(&base, &other_port));
+        assert!(!Arc::ptr_eq(&base, &other_scheme));
+        assert!(sys.endpoint_upload_slots(&url("https://s3.example.com"), 0).await.is_none());
+    }
+
+    #[tokio::test]
     async fn get_remote_target_client_internal_rejects_loopback_endpoint() {
         let sys = BucketTargetSys::default();
         let err = sys
@@ -6484,6 +7212,32 @@ mod tests {
         assert!(matches!(err, BucketTargetError::BucketRemoteAlreadyExists { .. }));
     }
 
+    // Targets stored before endpoints were normalized may carry a scheme; a
+    // normalized request for the same destination must still match them.
+    #[test]
+    fn target_identity_matches_a_stored_scheme_prefixed_endpoint() {
+        let bucket = "legacy-scheme";
+        let mut stored = repair_target(bucket, "stored");
+        stored.endpoint = "https://remote.example.com:9000/".to_string();
+        stored.credentials = Some(Credentials {
+            access_key: "access".to_string(),
+            ..Default::default()
+        });
+        let mut incoming = repair_target(bucket, "incoming");
+        incoming.endpoint = "remote.example.com:9000".to_string();
+        incoming.secure = true;
+        incoming.credentials = stored.credentials.clone();
+
+        let (arn, exists) = BucketTargetSys::remote_arn_for_targets(std::slice::from_ref(&stored), &incoming, "");
+        assert!(exists, "the stored target should be reused");
+        assert_eq!(arn, stored.arn);
+
+        let mut targets = vec![stored];
+        let err = BucketTargetSys::upsert_target_entry(&mut targets, &incoming, false)
+            .expect_err("the same destination should be a duplicate");
+        assert!(matches!(err, BucketTargetError::BucketRemoteAlreadyExists { .. }));
+    }
+
     #[tokio::test]
     #[serial_test::serial(scanner_recovery_wake_hook)]
     async fn heartbeat_wakes_scanner_recovery_only_on_offline_to_online_transition() {
@@ -6604,7 +7358,8 @@ mod tests {
         let client = s3_client_for_endpoint_test("https://localhost:443".to_string(), Some(http_client));
         TargetClient {
             source_bucket: "bucket".to_owned(),
-            capabilities: Default::default(),
+            capabilities: TargetCapabilities::without_default_retention(),
+            upload_slots: None,
             endpoint: "https://localhost:443".to_string(),
             credentials: None,
             bucket: "target-bucket".to_string(),

@@ -195,20 +195,17 @@ fn test_version_name_nested_paths() {
     assert!(version.ends_with("/photos/2024/cat.jpg"));
 }
 
-/// Test repeated version names for the same object have unique, ordered timestamps
+/// Consecutive writes to the same object get distinct, newest-first names.
 #[test]
-fn test_version_name_repeated_inputs_have_unique_ordered_timestamps() {
+fn test_consecutive_version_names_sort_newest_first() {
     let version1 = generate_version_name("container", "object");
     let version2 = generate_version_name("container", "object");
 
-    // Newer versions use smaller inverted timestamps and sort first.
-    let ts1 = version1.split('/').next().unwrap();
-    let ts2 = version2.split('/').next().unwrap();
-
-    assert!(version2 < version1, "newer version should sort first: {version2} >= {version1}");
-    assert_ne!(ts1, ts2, "each generated version must have a unique timestamp");
-    assert!(version1.ends_with("/container/object"));
-    assert!(version2.ends_with("/container/object"));
+    let (ts1, path1) = version1.split_once('/').unwrap();
+    let (ts2, path2) = version2.split_once('/').unwrap();
+    assert_eq!(path1, "container/object");
+    assert_eq!(path1, path2);
+    assert!(ts2 < ts1, "the newer version must sort before the older version");
 }
 
 /// Test version sorting with realistic timestamps

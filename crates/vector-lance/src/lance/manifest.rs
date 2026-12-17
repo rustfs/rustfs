@@ -401,8 +401,16 @@ impl ValidatedLanceManifest {
                 content_sha256: *reference.content_sha256().as_bytes(),
             };
             let metadata = manifest_metadata(resource, index)?;
-            let mut validated =
-                Self::read_and_validate(bytes, &identity, index.dimension, version, &metadata, max_manifest_bytes).await?;
+            let mut validated = Self::read_and_validate(
+                bytes,
+                &identity,
+                index.dimension,
+                Some(&index.search),
+                version,
+                &metadata,
+                max_manifest_bytes,
+            )
+            .await?;
             if let Some(max) = validated.manifest.max_fragment_id
                 && validated
                     .manifest
@@ -517,6 +525,7 @@ impl ValidatedLanceManifest {
         bytes: Bytes,
         expected_content: &'a ManifestContentIdentity,
         dimension: NonZeroU32,
+        bound_search: Option<&'a super::SearchConfiguration>,
         expected_version: u64,
         expected_metadata: &'a HashMap<String, String>,
         max_manifest_bytes: u64,
@@ -565,7 +574,7 @@ impl ValidatedLanceManifest {
                     reason: "data storage format must be lance 2.2",
                 });
             }
-            schema::validate_schema(&manifest.schema, dimension)?;
+            schema::validate_schema(&manifest.schema, dimension, bound_search)?;
             if &manifest.table_metadata != expected_metadata {
                 return Err(LanceManifestError::ResourceMismatch {
                     reason: "table metadata differs from the expected resource and index configuration",

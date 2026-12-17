@@ -67,6 +67,116 @@ pub(super) async fn fixture() -> (Fixture, MaintenanceExecutor, Arc<Catalog>, Ve
     (fixture, executor, catalog, entry, control)
 }
 
+async fn update_text_field(fixture: &Fixture, bucket: &str, operation: &str, field: &str) {
+    fixture
+        .execute(Request::UpdateMetadataConfiguration(
+            serde_json::from_value(json!({
+                "vectorBucketName":bucket, "indexName":"maintenance.index",
+                (operation):{"textSearchConfigurations":[{"metadataKey":field}]}
+            }))
+            .expect("parse metadata update"),
+        ))
+        .await
+        .expect("submit metadata update");
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_text_build_dispatches_without_discovery_and_recovers_queue_overflow() {
+    use tokio::time::{Duration, timeout};
+
+    run_large_stack_test("vector-targeted-text-maintenance", || async {
+        let (fixture, executor, catalog, initial, _) = fixture().await;
+        let source = executor.source.clone();
+        let config = VectorMaintenanceRuntimeConfig {
+            enabled: false,
+            execution_account: source.identity.account().to_owned(),
+            // One compute slot and one control slot.
+            queue_capacity: std::num::NonZeroUsize::new(2).unwrap(),
+            text_build_requests: Some(fixture.service.server.text_build_requests.clone()),
+            ..Default::default()
+        };
+        let mut scheduler = VectorMaintenanceScheduler::new(
+            config,
+            source.backend.clone(),
+            source.clone(),
+            Arc::new(executor),
+            source.identity.clone(),
+            None,
+        )
+        .unwrap();
+        let token = CancellationToken::new();
+        let bucket = initial.head().resource_identity().vector_bucket().unwrap();
+        let name = bucket.public_name().as_str();
+        update_text_field(&fixture, name, "add", "title").await;
+        assert_eq!(scheduler.start_ready(&token).await.unwrap(), 0, "empty index");
+        fixture
+            .execute(Request::PutVectors(
+                serde_json::from_value(json!({
+                    "vectorBucketName":name, "indexName":"maintenance.index",
+                    "vectors":[{"key":"existing","data":{"float32":[0.0,1.0]},"metadata":{"body":"amber"}}]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        update_text_field(&fixture, name, "delete", "title").await;
+        assert_eq!(scheduler.start_ready(&token).await.unwrap(), 0, "deletion only");
+        update_text_field(&fixture, name, "add", "body").await;
+
+        let checkpoint = async || {
+            let (_, entry) = catalog
+                .begin_vector_operation(bucket, initial.head().namespace(), initial.head().name())
+                .await
+                .unwrap();
+            source
+                .text_build_checkpoint(&VectorMaintenanceHeadV1::from_entry(&entry).unwrap())
+                .unwrap()
+        };
+
+        // Drive only the queue from the initial publication through activation.
+        for completed_batches in [0, 1] {
+            assert_eq!(checkpoint().await.unwrap().1, completed_batches);
+            assert_eq!(scheduler.start_ready(&token).await.unwrap(), 1);
+            let report = scheduler.join_next().await.unwrap();
+            assert_eq!(report.completed, 1, "{report:?}");
+        }
+        assert_eq!(scheduler.start_ready(&token).await.unwrap(), 0, "active index");
+        assert!(checkpoint().await.is_none());
+
+        // A stale notification occupies the only compute slot. The new build
+        // remains committed and discoverable even though admission was full.
+        fixture
+            .service
+            .server
+            .text_build_requests
+            .submit(&initial, (uuid::Uuid::new_v4(), 0));
+        update_text_field(&fixture, name, "add", "title").await;
+        let pending = checkpoint().await.unwrap();
+        assert_eq!(scheduler.start_ready(&token).await.unwrap(), 1);
+        assert_eq!(scheduler.join_next().await.unwrap().skipped, 1);
+        assert_eq!(scheduler.start_ready(&token).await.unwrap(), 0);
+        assert_eq!(checkpoint().await, Some(pending));
+
+        let runtime = tokio::spawn(run_vector(
+            scheduler,
+            fixture.service.server.clone(),
+            Duration::from_secs(300),
+            Duration::from_secs(30),
+            token.clone(),
+        ));
+        timeout(Duration::from_secs(60), async {
+            while checkpoint().await.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("startup scan recovers a full queue");
+        token.cancel();
+        runtime.await.unwrap().unwrap();
+    });
+}
+
 #[test]
 #[serial_test::serial]
 fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_disabled() {
@@ -81,7 +191,7 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
         ],
         || {
             run_large_stack_test("vector-required-text-maintenance", || async {
-                let (fixture, _, catalog, initial, _) = fixture().await;
+                let (mut fixture, _, catalog, initial, _) = fixture().await;
                 let resource = initial.head().resource_identity();
                 let bucket = resource.vector_bucket().expect("Vector bucket");
                 let public_name = bucket.public_name().as_str();
@@ -104,20 +214,8 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
                         .await
                         .expect("put vector");
                 };
-                let add = async |field: &str| {
-                    fixture
-                        .execute(Request::UpdateMetadataConfiguration(
-                            serde_json::from_value(json!({
-                                "vectorBucketName":public_name, "indexName":"maintenance.index",
-                                "add":{"textSearchConfigurations":[{"metadataKey":field}]}
-                            }))
-                            .expect("parse metadata update"),
-                        ))
-                        .await
-                        .expect("submit metadata update");
-                };
                 put("before").await;
-                add("body").await;
+                update_text_field(&fixture, public_name, "add", "body").await;
                 let discovered = read().await;
                 let interrupted = interrupt_text_build(&fixture, &catalog, &discovered).await;
                 put("after-discovery").await;
@@ -156,7 +254,8 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
                 // A fresh server slot has no pending notification from the accepted API call.
                 let reopened = crate::runtime_sources::ServerContextSlot::new();
                 assert!(reopened.install(fixture.app.clone()));
-                let runtime = spawn(reopened.clone(), None, &shutdown);
+                fixture.service.server = reopened.clone();
+                let runtime = spawn(reopened, None, &shutdown);
                 let wait_active = async || {
                     timeout(Duration::from_secs(60), async {
                         loop {
@@ -184,8 +283,7 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
                     .expect("restart resolves the superseded job and reaches ACTIVE");
                 };
                 wait_active().await;
-                add("title").await;
-                reopened.notify_text_build();
+                update_text_field(&fixture, public_name, "add", "title").await;
                 wait_active().await;
                 crate::startup_shutdown::stop_catalog_background_task(Some(runtime))
                     .await

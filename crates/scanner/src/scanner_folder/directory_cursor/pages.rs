@@ -115,6 +115,10 @@ pub(super) struct NamePages {
     ready: bool,
     pending: Option<String>,
     through: Option<String>,
+    // Resume under a new writer generation after this child. Count the
+    // unverified prefix only after the remaining children have finished.
+    pub(super) pivot: Option<String>,
+    wrapped: bool,
 }
 
 impl NamePages {
@@ -187,6 +191,13 @@ impl NamePages {
         names
     }
 
+    pub(super) fn resume_circular(&mut self, pivot: &str, through: Option<&str>) {
+        self.seek_after(through.or(Some(pivot)));
+        self.through = through.map(str::to_owned);
+        self.pivot = Some(pivot.to_owned());
+        self.wrapped = through.is_some_and(|last| last <= pivot);
+    }
+
     pub(super) fn seek_after(&mut self, through: Option<&str>) {
         self.pending = None;
         self.through = through.map(str::to_owned);
@@ -201,13 +212,29 @@ impl NamePages {
 
     pub(super) fn rewind(&mut self) {
         self.seek_after(None);
+        self.pivot = None;
+        self.wrapped = false;
     }
 
-    pub(super) async fn next(&mut self) -> io::Result<Option<String>> {
+    pub(super) fn next(&mut self) -> Option<String> {
         if self.pending.is_some() {
-            return Ok(self.pending.clone());
+            return self.pending.clone();
         }
-        while let Some(Reverse((name, page, index))) = self.heads.pop() {
+        loop {
+            let Some(Reverse((name, page, index))) = self.heads.pop() else {
+                if self.pivot.is_none() || self.wrapped {
+                    return None;
+                }
+                let completed = self.through.take();
+                self.seek_after(None);
+                self.through = completed;
+                self.wrapped = true;
+                continue;
+            };
+            if self.wrapped && self.pivot.as_ref().is_some_and(|pivot| &name > pivot) {
+                self.heads.clear();
+                return None;
+            }
             if let Some(next) = self.pages[page].get(index + 1) {
                 self.heads.push(Reverse((next.to_owned(), page, index + 1)));
             }
@@ -215,9 +242,8 @@ impl NamePages {
                 continue;
             }
             self.pending = Some(name.clone());
-            return Ok(Some(name));
+            return Some(name);
         }
-        Ok(None)
     }
 
     pub(super) fn acknowledge(&mut self) -> bool {
@@ -231,6 +257,39 @@ impl NamePages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn circular_walk_resumes_on_either_side_of_each_pivot() {
+        let mut names = NamePages::default();
+        for run in [["b", "d", "e"], ["a", "b", "c"]] {
+            for name in run {
+                names.add(name.to_owned());
+            }
+            names.flush();
+        }
+        names.finish();
+        let pages = names.snapshot();
+        for pivot in ["a", "b", "c", "d", "e"] {
+            let keys = ["a", "b", "c", "d", "e"];
+            let order: Vec<_> = keys
+                .iter()
+                .copied()
+                .filter(|key| *key > pivot)
+                .chain(keys.iter().copied().filter(|key| *key <= pivot))
+                .collect();
+            for saved in 0..=order.len() {
+                let mut resumed = NamePages::restore(&pages, true, None);
+                resumed.resume_circular(pivot, saved.checked_sub(1).map(|i| order[i]));
+                for expected in &order[saved..] {
+                    assert_eq!(resumed.next().as_deref(), Some(*expected));
+                    assert_eq!(resumed.next().as_deref(), Some(*expected), "unacknowledged child must replay");
+                    assert!(resumed.acknowledge());
+                }
+                assert!(resumed.next().is_none());
+                assert!(resumed.next().is_none());
+            }
+        }
+    }
 
     #[test]
     fn packed_membership_shares_names_and_rejects_corrupt_payloads() {
@@ -279,12 +338,12 @@ mod tests {
         pages.add("item-0000-02".to_owned());
         pages.finish();
         for name in &expected {
-            assert_eq!(pages.next().await.expect("scheduled child").as_ref(), Some(name));
-            assert_eq!(pages.next().await.expect("retry after cancellation").as_ref(), Some(name));
+            assert_eq!(pages.next().as_ref(), Some(name));
+            assert_eq!(pages.next().as_ref(), Some(name));
             assert!(pages.acknowledge());
         }
-        assert_eq!(pages.next().await.expect("sealed EOF"), None);
+        assert_eq!(pages.next(), None);
         pages.rewind();
-        assert_eq!(pages.next().await.expect("fresh coverage").as_ref(), expected.first());
+        assert_eq!(pages.next().as_ref(), expected.first());
     }
 }

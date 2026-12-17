@@ -27,7 +27,7 @@ fn consume_verified_mrf_repair_events_from_queue(
             .map(|anchor| (anchor.proof_identity(), anchor))
             .collect();
         match_recorded_verified_mrf_repairs(events, &pending)
-            .into_iter()
+            .into_keys()
             .cloned()
             .collect()
     };

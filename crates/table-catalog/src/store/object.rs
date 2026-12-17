@@ -7294,6 +7294,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .is_some_and(|mutation| mutation.kind() == VectorResourceMutationKind::Delete)
                     {
                         format!("delete-{}", prepared.commit_id().as_str())
+                    } else if self.paths.scope == CatalogScope::Vector {
+                        // The immutable receipt path can be reconstructed from the current
+                        // token and from every predecessor token without a global list.
+                        format!("vector-{}", table_catalog_path_hash(prepared.commit_id().as_str()))
                     } else {
                         format!("token-{}", Uuid::new_v4())
                     },
@@ -8627,13 +8631,16 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     ) -> BoxFuture<'a, TableCatalogStoreResult<CommitLogEntry>> {
         Box::pin(async move {
             intent.validate()?;
-            let logs = self
-                .read_table_commit_logs(&intent.deleted_entry)
-                .await?
-                .into_iter()
-                .map(|(_, log)| log)
-                .collect::<Vec<_>>();
-            verify_vector_deleted_history_with_logs(intent, authoritative, &logs)
+            let mut receipt = None;
+            self.walk_vector_history(&intent.deleted_entry, |log, _| {
+                if log.commit_id == intent.delete_id {
+                    verify_vector_delete_receipt(intent, authoritative, log)?;
+                    receipt = Some(log.clone());
+                }
+                Ok(())
+            })
+            .await?;
+            receipt.ok_or_else(|| TableCatalogStoreError::Invalid("Vector deletion has no exact commit receipt".into()))
         })
     }
 
@@ -9297,21 +9304,12 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     }
 }
 
-pub(super) fn verify_vector_deleted_history_with_logs(
+pub(super) fn verify_vector_delete_receipt(
     intent: &VectorIndexDeleteIntent,
     authoritative: Option<&TableEntry>,
-    logs: &[CommitLogEntry],
-) -> TableCatalogStoreResult<CommitLogEntry> {
+    log: &CommitLogEntry,
+) -> TableCatalogStoreResult<()> {
     intent.validate()?;
-    let matching = logs
-        .iter()
-        .filter(|log| log.commit_id == intent.delete_id)
-        .collect::<Vec<_>>();
-    let [log] = matching.as_slice() else {
-        return Err(TableCatalogStoreError::Invalid(
-            "Vector deletion has no unique exact commit receipt".into(),
-        ));
-    };
     let mutation = VectorResourceMutationBindingV1 {
         version: 1,
         kind: VectorResourceMutationKind::Delete,
@@ -9353,8 +9351,5 @@ pub(super) fn verify_vector_deleted_history_with_logs(
             "Vector deletion has no authoritative terminal evidence".into(),
         ));
     }
-    // A PREPARED intent cannot prove its own publication. The current head
-    // or a previously finalized retained deletion supplies that evidence.
-    vector_committed_history_versions(&intent.deleted_entry, logs)?;
-    Ok((**log).clone())
+    Ok(())
 }

@@ -275,6 +275,17 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route_sample(Method::GET, "/v3/tier/{tier}", "/v3/tier/HOT"),
         admin_route_sample(Method::GET, "/v3/tier/{tier}/deletion-check", "/v3/tier/HOT/deletion-check"),
         admin_route_sample(Method::POST, "/v3/tier/{tier}/cleanup-retry", "/v3/tier/HOT/cleanup-retry"),
+        admin_route_sample(Method::GET, "/v3/tier/{tier}/mutation", "/v3/tier/HOT/mutation"),
+        admin_route_sample(
+            Method::GET,
+            "/v3/tier/{tier}/mutations/{mutation_id}",
+            "/v3/tier/HOT/mutations/00000000-0000-4000-8000-000000000001",
+        ),
+        admin_route_sample(
+            Method::DELETE,
+            "/v3/tier/{tier}/mutations/{mutation_id}",
+            "/v3/tier/HOT/mutations/00000000-0000-4000-8000-000000000001",
+        ),
         admin_route_sample(Method::DELETE, "/v3/tier/{tiername}", "/v3/tier/HOT"),
         admin_route(Method::PUT, "/v3/tier"),
         admin_route_sample(Method::POST, "/v3/tier/{tiername}", "/v3/tier/HOT"),

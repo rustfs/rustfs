@@ -268,45 +268,36 @@ async fn fair_prefix_quantum_name_bytes_bound_each_round_and_its_checkpoint_grow
     const NAME_BYTES_PER_ROUND: u64 = 88;
     const INDEX_BYTES_PER_NAME_BYTE: usize = 16;
     let temp = tempfile::tempdir().expect("fixture directory");
-    let disk_root = temp.path().join("disk");
-    let mut cache = seed_flat_bucket(&disk_root, OBJECTS).await;
-    let config = ScannerCycleBudgetConfig {
-        max_entry_name_bytes: Some(NAME_BYTES_PER_ROUND),
-        ..Default::default()
-    };
-    let endpoint = disk_root.to_string_lossy();
-    let checkpoint_bytes = |cache: &DataUsageCache| {
-        let bytes = cache.marshal_msg().expect("encode cache");
-        // Fixed provenance fields store the fixture's absolute disk path. Its length depends on TMPDIR.
-        let copies = bytes
-            .windows(endpoint.len())
-            .filter(|part| *part == endpoint.as_bytes())
-            .count();
-        assert!(copies <= 3, "checkpoint stored the disk endpoint {copies} times");
-        bytes.len() - copies * endpoint.len()
-    };
-    let mut indexed = 0;
-    let mut encoded_before = checkpoint_bytes(&cache);
-    for _ in 0..8 {
-        let result = scan_one_restart_round(&disk_root, cache, config).await;
-        assert!(!result.finished);
-        assert_eq!(result.observed_entries, 8, "each entry name in this fixture is 11 bytes");
-        cache = result.outcome;
-        let committed = cache
-            .validated_raw_enumeration_page_index()
-            .expect("durable index")
-            .committed_entries()
-            .expect("committed entries")
-            .len();
-        assert_eq!(committed, indexed + 8, "every charged entry must become durable");
-        indexed = committed;
-        let encoded = checkpoint_bytes(&cache);
-        let growth = encoded.saturating_sub(encoded_before);
-        assert!(
-            growth <= usize::try_from(NAME_BYTES_PER_ROUND).expect("fixture size") * INDEX_BYTES_PER_NAME_BYTE,
-            "checkpoint grew {growth} bytes in one round"
-        );
-        encoded_before = encoded;
+    for name in ["disk".to_owned(), "volume-prefix".repeat(16)] {
+        let disk_root = temp.path().join(name);
+        let mut cache = seed_flat_bucket(&disk_root, OBJECTS).await;
+        let config = ScannerCycleBudgetConfig {
+            max_entry_name_bytes: Some(NAME_BYTES_PER_ROUND),
+            ..Default::default()
+        };
+        let mut indexed = 0;
+        let mut encoded_before = cache.marshal_msg().expect("encode initial cache").len();
+        for _ in 0..8 {
+            let result = scan_one_restart_round(&disk_root, cache, config).await;
+            assert!(!result.finished);
+            assert_eq!(result.observed_entries, 8, "each entry name in this fixture is 11 bytes");
+            cache = result.outcome;
+            let committed = cache
+                .validated_raw_enumeration_page_index()
+                .expect("durable index")
+                .committed_entries()
+                .expect("committed entries")
+                .len();
+            assert_eq!(committed, indexed + 8, "every charged entry must become durable");
+            indexed = committed;
+            let encoded = cache.marshal_msg().expect("encode cache").len();
+            let growth = encoded.saturating_sub(encoded_before);
+            assert!(
+                growth <= usize::try_from(NAME_BYTES_PER_ROUND).expect("fixture size") * INDEX_BYTES_PER_NAME_BYTE,
+                "checkpoint grew {growth} bytes in one round"
+            );
+            encoded_before = encoded;
+        }
     }
 }
 
@@ -380,6 +371,199 @@ async fn cold_compacted_directory_totals_progress_after_every_executor_restart()
                 partial_counts.push(total.objects);
             }
             panic!("cold compacted scan did not finish in 16 rounds; objects per partial: {partial_counts:?}");
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn interrupted_metadata_admission_retains_the_compacted_checkpoint() {
+    use crate::storage_api::owner::{EcstoreLocalPublicationPause, EcstoreLocalPublicationStage};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("disk");
+    let initial = seed_flat_bucket(&root, 40).await;
+    let disk = open_fixture_disk(&root).await;
+    let config = ScannerCycleBudgetConfig {
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    super::super::TEST_FORCE_COMPACTION_WIDTH
+        .scope(16, async {
+            let first = scan_one_restart_round(&root, initial, config).await;
+            assert!(!first.finished);
+            let saved = first.outcome;
+            let committed = "bucket/object-0000";
+            assert!(
+                saved
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .any(|d| d.covers_bound_path(&saved.info, committed))
+            );
+            let mut held_read = EcstoreLocalPublicationPause::install(
+                disk.as_ref(),
+                "bucket",
+                "object-0000/xl.meta",
+                EcstoreLocalPublicationStage::MetadataReadAfterOpen,
+            )
+            .expect("hold the background disk permit for an in-flight read");
+            let probe_disk = disk.clone();
+            let admitted = tokio::spawn(crate::storage_api::ecstore_with_background_disk_io(
+                CancellationToken::new(),
+                async move {
+                    crate::storage_api::EcstoreDiskAPI::read_metadata(probe_disk.as_ref(), "bucket", "object-0000/xl.meta").await
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(3), held_read.entered())
+                .await
+                .expect("the first read must hold the permit")
+                .expect("the physical read reached the fixture");
+            let admission = CancellationToken::new();
+            admission.cancel();
+            let budget = ScannerCycleBudget::new_with_progress_tracking(&CancellationToken::new(), config);
+            let interrupted = crate::storage_api::ecstore_with_background_disk_io(
+                admission,
+                scan_data_folder(
+                    budget.token(),
+                    budget,
+                    vec![disk.clone()],
+                    disk,
+                    saved,
+                    None,
+                    HealScanMode::Normal,
+                    SCANNER_SLEEPER.clone(),
+                ),
+            )
+            .await;
+            drop(held_read);
+            admitted.await.expect("join the held read").expect("complete the held read");
+            let Err(ScannerError::PartialCache(paused)) = interrupted else {
+                panic!("cancelled disk admission must preserve a partial checkpoint");
+            };
+            assert!(paused.info.scan_resource_deferred);
+            assert!(paused.info.failed_objects.is_empty());
+            assert!(
+                paused
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .any(|d| d.covers_bound_path(&paused.info, committed))
+            );
+            let completed = run_until_finished(&root, *paused, config, 12).await;
+            assert_eq!(completed.checked_flatten("bucket").unwrap().objects, 40);
+        })
+        .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn crash_revalidation_recounts_overwrites_and_bounds_retries() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("disk");
+    let mut initial = seed_flat_bucket(&root, 40).await;
+    let tier = runtime_tier_registry_for_cycle(initial.info.next_cycle, initial.info.leader_epoch).await;
+    initial.info.scan_identity.as_mut().unwrap().tier_registry_generation = tier.generation;
+    initial.info.tier_registry_generation = Some(tier.generation);
+    let budget = ScannerCycleBudgetConfig {
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    super::super::TEST_FORCE_COMPACTION_WIDTH
+        .scope(16, async {
+            let mut cache = scan_one_restart_round(&root, initial, budget).await.outcome;
+            let prefix = "bucket/object-0000";
+            assert!(
+                cache
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .any(|d| d.covers_bound_path(&cache.info, prefix))
+            );
+            let mut updated = FileInfo::new("object-0000", 4, 2);
+            updated.volume = "bucket".into();
+            updated.version_id = Some(Uuid::from_u128(1));
+            updated.versioned = true;
+            updated.mod_time = Some(OffsetDateTime::now_utc());
+            updated.size = 4096;
+            let mut metadata = FileMeta::new();
+            metadata.add_version(updated).unwrap();
+            write_test_object_metadata_bytes(&root, "bucket", "object-0000", &metadata.marshal_msg().unwrap()).await;
+            let new_plan = crate::DataUsageScanPlanDigest([99; 32]);
+            let identity = cache.info.scan_identity.unwrap();
+            let source = cache.info.source.unwrap();
+            assert_eq!(
+                cache.prepare_bucket_checkpoint("bucket", 2, 1, source, new_plan, identity),
+                crate::data_usage_define::DataUsageCachePrepareOutcome::Reused
+            );
+            crate::scanner_io::bind_usage_watch_to_checkpoint(&mut cache, None, new_plan);
+            assert!(cache.info.scan_directory_work.iter().any(DirectoryCheckpoint::is_circular));
+            let tail = scan_one_restart_round(&root, cache, budget).await;
+            assert!(!tail.finished);
+            let info = &tail.outcome.info;
+            assert!(tail.outcome.validated_scan_frontier().is_none());
+            assert!(
+                info.scan_directory_work.iter().all(|d| !d.covers_bound_path(info, prefix)),
+                "the earlier object has not been revalidated yet"
+            );
+            assert!(
+                info.scan_directory_work
+                    .iter()
+                    .any(|d| d.covers_bound_path(info, "bucket/object-0008"))
+            );
+            // The returning producer's last pending write closes after the
+            // first revalidation has acknowledged part of the suffix.
+            let mut second = tail.outcome;
+            let mut updated = FileInfo::new("object-0008", 4, 2);
+            updated.volume = "bucket".into();
+            updated.version_id = Some(Uuid::from_u128(9));
+            updated.versioned = true;
+            updated.mod_time = Some(OffsetDateTime::now_utc());
+            updated.size = 2048;
+            let mut metadata = FileMeta::new();
+            metadata.add_version(updated).unwrap();
+            write_test_object_metadata_bytes(&root, "bucket", "object-0008", &metadata.marshal_msg().unwrap()).await;
+            let stable_plan = crate::DataUsageScanPlanDigest([100; 32]);
+            let cycle = second.info.next_cycle + 1;
+            assert_eq!(
+                second.prepare_bucket_checkpoint("bucket", cycle, 1, source, stable_plan, identity),
+                crate::data_usage_define::DataUsageCachePrepareOutcome::Reused
+            );
+            crate::scanner_io::bind_usage_watch_to_checkpoint(&mut second, None, stable_plan);
+            assert_eq!(second.info.scan_progress.unwrap().started_plan, stable_plan);
+            assert!(
+                second
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .all(|d| !d.covers_bound_path(&second.info, "bucket/object-0008"))
+            );
+            let stable = scan_one_restart_round(&root, second, budget).await.outcome;
+            assert!(
+                stable
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .any(DirectoryCheckpoint::revalidation_retry_used)
+            );
+
+            let mut unstable = stable.clone();
+            let another_plan = crate::DataUsageScanPlanDigest([101; 32]);
+            let cycle = unstable.info.next_cycle + 1;
+            assert_eq!(
+                unstable.prepare_bucket_checkpoint("bucket", cycle, 1, source, another_plan, identity),
+                crate::data_usage_define::DataUsageCachePrepareOutcome::Reused
+            );
+            crate::scanner_io::bind_usage_watch_to_checkpoint(&mut unstable, None, another_plan);
+            let coverage = unstable.info.scan_progress.unwrap();
+            assert_eq!(coverage.started_plan, stable_plan);
+            assert_eq!(coverage.requested_plan, another_plan);
+
+            let complete = run_until_finished(&root, stable, budget, 12).await;
+            let totals = complete.checked_flatten("bucket").unwrap();
+            assert_eq!((totals.objects, totals.versions, totals.size), (40, 40, 4096 + 2048 + 38));
+            assert_eq!(complete.info.scan_plan_digest, Some(stable_plan));
         })
         .await;
 }
@@ -719,13 +903,7 @@ async fn cold_linked_prefixes_resume_their_own_replica_coverage() {
         cache = result.outcome;
         if round == 1 {
             let previous_source = previous_source.expect("A's physical source");
-            let endpoints = [
-                previous_source.as_str(),
-                cache.info.scan_directory_source.as_deref().expect("B's physical source"),
-            ]
-            .map(|source| source.split_once('|').expect("disk generation and endpoint").1.to_owned())
-            .into_iter()
-            .collect();
+            let endpoints = [a.display().to_string(), b.display().to_string()].into_iter().collect();
             let mut only_switched = cache.clone();
             only_switched.activate_directory_source(previous_source, &endpoints);
             assert!(only_switched.validated_scan_frontier().is_some(), "A's linked coverage is retained");
@@ -1042,7 +1220,7 @@ async fn raw_directory_replay_reports_discovery_without_recharging_known_entries
     );
     let disk = open_fixture_disk(&disk_root).await;
     cache.info.scan_directory_source = Some(
-        super::super::directory_cursor::physical_source(&disk)
+        super::super::directory_cursor::physical_source(&disk, &cache.info)
             .await
             .expect("bind the retained logical index to its physical source"),
     );
@@ -1140,6 +1318,7 @@ async fn ordinary_owner_cancellation_persists_directory_position_for_cold_resume
             ..Default::default()
         },
     );
+    let used_before = global_metrics().report().await.scan_checkpoint_used;
     let result = scan_data_folder(
         budget.token(),
         budget,
@@ -1154,6 +1333,7 @@ async fn ordinary_owner_cancellation_persists_directory_position_for_cold_resume
     let Err(ScannerError::PartialCache(partial)) = result else {
         panic!("one newly charged entry must stop the cold continuation");
     };
+    assert!(global_metrics().report().await.scan_checkpoint_used > used_before);
     let resumed = serde_json::to_value(&partial.info.scan_directory_work[0]).expect("resumed directory receipt");
     assert_eq!(
         resumed["entries_read"], 17,

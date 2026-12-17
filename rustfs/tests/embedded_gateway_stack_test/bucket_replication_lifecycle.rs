@@ -223,6 +223,18 @@ async fn create_user_scoped_to(buckets: [&str; 2]) {
         .expect("attach scoped policy");
 }
 
+async fn assert_missing_lifecycle(client: &Client, bucket: &str) {
+    let error = client
+        .get_bucket_lifecycle_configuration()
+        .bucket(bucket)
+        .send()
+        .await
+        .expect_err("no lifecycle configuration is stored");
+    assert_eq!(error.raw_response().map(|response| response.status().as_u16()), Some(404));
+    assert_eq!(error.code(), Some("NoSuchLifecycleConfiguration"));
+    assert_eq!(error.message(), Some("The lifecycle configuration does not exist"));
+}
+
 /// The three reads answer what is stored, refuse a missing bucket and a missing configuration
 /// with their own codes, and refuse a caller allowed on other buckets only, for an ordinary and a
 /// reserved-shaped name alike.
@@ -255,6 +267,7 @@ async fn the_configuration_reads_answer_what_is_stored(server: RustFSServer) {
         assert_answers_what_is_stored(&root, bucket).await;
     }
 
+    assert_missing_lifecycle(&root, EMPTY_BUCKETS[0]).await;
     assert_stored_configuration_wire(&server).await;
 
     server.shutdown().await;
@@ -620,6 +633,45 @@ async fn lifecycle_xml_on_disk(bucket: &str) -> Vec<u8> {
         .lifecycle_config_xml
 }
 
+#[test]
+fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() {
+    const NO_SCOPE: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>missing</ID><Status>Enabled</Status>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const MIXED: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>first</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter>",
+        "<Expiration><Date>2099-01-01T00:00:00+08:00</Date></Expiration></Rule>",
+        "<Rule><ID>second</ID><Status>Disabled</Status>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const CONFLICT: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
+        "<Expiration><Days>30</Days><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker>",
+        "</Expiration></Rule></LifecycleConfiguration>"
+    );
+    const EXPLICIT_ALL: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>current</ID><Status>Enabled</Status><Filter/>",
+        "<Expiration><Days>7</Days></Expiration></Rule><Rule><ID>legacy</ID><Status>Disabled</Status><Prefix/>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+
+    with_stack(GATEWAY, |server| async move {
+        create_bucket_in_the_store(WRITER_BUCKET).await;
+        let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        assert_eq!(put_lifecycle(&client, WRITER_BUCKET, VALID_DAY).await, Ok(()));
+        let previous = lifecycle_xml_on_disk(WRITER_BUCKET).await;
+        assert!(!previous.is_empty());
+        for document in [NO_SCOPE, MIXED, CONFLICT] {
+            let result = put_lifecycle(&client, WRITER_BUCKET, document).await;
+            assert_eq!(answer(result), refused("MalformedXML", 400));
+            assert_eq!(lifecycle_xml_on_disk(WRITER_BUCKET).await, previous);
+        }
+        assert_eq!(put_lifecycle(&client, WRITER_BUCKET, EXPLICIT_ALL).await, Ok(()));
+        server.shutdown().await;
+    });
+}
+
 async fn lifecycle_delete_preserves_responses_and_storage(server: RustFSServer) {
     let configured = "a3-delete-configured";
     let unconfigured = "a3-delete-empty";
@@ -679,6 +731,7 @@ async fn lifecycle_delete_preserves_responses_and_storage(server: RustFSServer) 
         assert_eq!(lifecycle_xml_on_disk(bucket).await, LIFECYCLE, "{label} preserves bytes");
     }
 
+    assert_missing_lifecycle(&root, configured).await;
     let missing = root.delete_bucket_lifecycle().bucket("a3-delete-missing").send().await;
     let error = missing.expect_err("missing bucket is refused");
     assert_eq!(
@@ -722,13 +775,35 @@ fn gateway_lifecycle_put_keeps_transition_fields() {
                 })
         };
         for value in ["varies_by_storage_class", "all_storage_classes_128K"] {
-            assert_eq!(outcome(with_minimum(value, EVERY_MEMBER).send().await), Ok(()), "{value}");
+            let put = with_minimum(value, EVERY_MEMBER)
+                .send()
+                .await
+                .expect("write the transition default");
+            assert_eq!(put.transition_default_minimum_object_size().map(|v| v.as_str()), Some(value));
+            let stored = EVERY_MEMBER_STORED.replacen(
+                "<LifecycleConfiguration>",
+                &format!(
+                    "<LifecycleConfiguration><TransitionDefaultMinimumObjectSize>{value}</TransitionDefaultMinimumObjectSize>"
+                ),
+                1,
+            );
+            assert_eq!(stored_lifecycle(WRITER_BUCKET).await, stored);
+            let get = root
+                .get_bucket_lifecycle_configuration()
+                .bucket(WRITER_BUCKET)
+                .send()
+                .await
+                .expect("read the transition default");
+            assert_eq!(get.transition_default_minimum_object_size().map(|v| v.as_str()), Some(value));
         }
+        let before = stored_lifecycle(WRITER_BUCKET).await;
         for value in ["all_storage_classes_128k", "varies_by_storage_class_extra", "unknown"] {
             let put = with_minimum(value, VALID_DAY);
             assert_eq!(answer(outcome(put.send().await)), refused("InvalidArgument", 400), "{value}");
-            assert_eq!(stored_lifecycle(WRITER_BUCKET).await, EVERY_MEMBER_STORED, "{value}");
+            assert_eq!(stored_lifecycle(WRITER_BUCKET).await, before, "{value}");
         }
+        assert_eq!(put_lifecycle(&root, WRITER_BUCKET, EVERY_MEMBER).await, Ok(()));
+        assert_eq!(stored_lifecycle(WRITER_BUCKET).await, EVERY_MEMBER_STORED);
         server.shutdown().await;
     });
 }

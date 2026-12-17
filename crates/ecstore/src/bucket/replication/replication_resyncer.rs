@@ -60,17 +60,18 @@ use super::replication_storage_boundary::{
 use super::replication_storage_boundary::{NamespaceLockFence, NamespaceLockSignalTestFence, ReplicationDeletedObject};
 use super::replication_tagging_boundary::ReplicationTagFilter;
 use super::replication_target_boundary::{
-    ERR_REPLICATION_SSEC_PASSTHROUGH_UNSUPPORTED, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions,
-    PutObjectPartOptions, REPLICA_ORIGIN_INDETERMINATE, RemotePutObjectResponse, ReplicaCandidates, ReplicaEvidence,
-    ReplicaIdentity, ReplicaLocation, ReplicaOriginIndeterminate, ReplicationTargetStore, S3ClientError,
+    ERR_REPLICATION_SSEC_PASSTHROUGH_UNSUPPORTED, EncryptedReplicaShape, HeadObjectSdkError, ListObjectVersionsSdkError,
+    PutObjectOptions, PutObjectPartOptions, REPLICA_ORIGIN_INDETERMINATE, RemotePutObjectResponse, ReplicaCandidates,
+    ReplicaEvidence, ReplicaIdentity, ReplicaLocation, ReplicaOriginIndeterminate, ReplicationTargetStore, S3ClientError,
     SsecPassthroughCapability, SsecPassthroughGate, TargetClient, VersionIdentityCapability, delete_retry_target_matches,
     is_replication_target_offline_error, replication_action_for_target_head, replication_complete_multipart_options,
     replication_delete_marker_purge_remove_options, replication_delete_remove_options, replication_destination_fingerprint,
-    replication_force_delete_remove_options, replication_multipart_checksums, replication_object_is_ssec_encrypted,
-    replication_put_object_header_size, replication_put_object_options_for_target, replication_source_etag_is_comparable,
-    replication_target_head_is_newer_null_version, resolve_read_api_version_id, ssec_passthrough_evidence_present,
-    ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
+    replication_destination_matches, replication_force_delete_remove_options, replication_multipart_checksums,
+    replication_object_is_ssec_encrypted, replication_put_object_header_size, replication_put_object_options_for_target,
+    replication_source_etag_is_comparable, replication_target_head_is_newer_null_version, resolve_read_api_version_id,
+    ssec_passthrough_evidence_present, ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
 };
+use super::replication_target_config_bridge::ReplicationTargetConfigBridge;
 use super::replication_versioning_boundary::ReplicationVersioningStore;
 use super::runtime_boundary as runtime_sources;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
@@ -91,8 +92,8 @@ use rmp_serde;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use rustfs_s3_types::EventName;
 use rustfs_utils::http::{
-    AMZ_CHECKSUM_ALGO, AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE,
-    AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER, SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX,
+    AMZ_CHECKSUM_ALGO, AMZ_CHECKSUM_TYPE, AMZ_CHECKSUM_TYPE_COMPOSITE, AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE,
+    AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER, SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX,
     SUFFIX_REPLICATION_RESET_ARN_PREFIX, SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX,
     contains_key_str, get_consistent_str, insert_str, replication_target_versions, strip_internal_prefix_preserving_case,
 };
@@ -562,7 +563,7 @@ fn mark_replication_target_offline_if_needed<'a>(
 ) -> BoxFuture<'a, ()> {
     Box::pin(async move {
         if is_replication_target_offline_error(err) {
-            ReplicationTargetStore::mark_target_offline(target_client).await;
+            ReplicationTargetStore::mark_target_offline_if_unreachable(target_client).await;
         }
     })
 }
@@ -604,6 +605,10 @@ enum LocatedBy {
     SourceVersion { source_size: Option<i64> },
     /// The one candidate content identity left (`ListObjectVersions`).
     ContentIdentity,
+    /// Several unclaimed versions carry the source ETag: the bytes are on the
+    /// target, but which generation belongs to this source version is
+    /// unknown, so the replica carries no version id to record or mutate.
+    AmbiguousContent,
     /// Whatever version is current under the key (AWS-style fallback):
     /// nothing ties it to this source version but an ETag match.
     CurrentVersion,
@@ -665,6 +670,16 @@ fn located_replica_matches(identity: Option<&ReplicaIdentity<'_>>, located: &Loc
         Some(ReplicaEvidence::Shape) => located.by != LocatedBy::CurrentVersion,
         None => false,
     }
+}
+
+/// A definite permission denial of `ListObjectVersions`, as opposed to a
+/// failure that says nothing about the replica (throttling, 5xx, transport).
+fn listing_denied(err: &ListObjectVersionsSdkError) -> bool {
+    err.raw_response().is_some_and(|response| response.status().as_u16() == 403)
+        || err
+            .as_service_error()
+            .and_then(|se| se.code())
+            .is_some_and(|code| code == "AccessDenied")
 }
 
 pub(super) fn head_object_not_found(err: &HeadObjectSdkError) -> bool {
@@ -743,33 +758,6 @@ fn ledger_target_version_id(user_defined: &HashMap<String, String>, arn: &str) -
     ledger.get(arn).cloned()
 }
 
-/// Second look at a replica whose version-addressed HEAD failed, for the two
-/// target shapes where that failure is not a verdict on the replica:
-///
-/// - AWS-style 400/403 (the RustFS uuid is rejected as malformed) and
-/// - 404 on a target that mints its own version ids (the Wasabi shape,
-///   rustfs/backlog#2340): the source id never existed there.
-///
-/// Both HEAD the id the source ledger recorded for this target first. Without
-/// one, the AWS shape HEADs the current version without a version id
-/// (callers compare ETags); the Wasabi shape, once the target is known to
-/// mint ids, locates the replica by exact key and content identity through
-/// ListObjectVersions and HEADs the id the target assigned. An encrypted
-/// source takes that listing on the AWS shape too: its ETag never matches a
-/// target-computed one (docs/operations/encrypted-etags.md), so only a unique
-/// shape match can stand in for it. Without this, every heal, MRF retry and
-/// existing-object resync re-drive PUTs the object again and mints one more
-/// target version.
-///
-/// `content_identity` is the sibling-ledger view used to disown candidates
-/// other source versions already claim; `None` disables content identity
-/// altogether — a fresh write (`ReplicationType::Object`) has no replica to
-/// find, and a same-bytes older generation would be mistaken for one.
-///
-/// `None` when the error stands as-is: a real miss on an adopting target, or
-/// a target whose identity contract is still unknown. A failed lookup is
-/// returned as a HEAD-shaped error so callers keep their "target operation
-/// failed" handling (retry later) instead of re-driving the PUT.
 /// The source side of a replica lookup: which version is being matched and
 /// what the source already recorded about it on this target.
 struct ReplicaSource<'a> {
@@ -782,6 +770,9 @@ struct ReplicaSource<'a> {
 }
 
 const REPLICA_WRITE_DEFERRED: &str = "unattempted";
+
+const AMBIGUOUS_REPLICA_ERROR: &str =
+    "replica identity is ambiguous on the target: several versions carry the source content and no target version is recorded";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReplicaWrite {
@@ -810,6 +801,42 @@ fn replica_lookup_error(error: &HeadObjectSdkError) -> String {
     error.to_string()
 }
 
+/// Second look at a replica whose version-addressed HEAD failed, for the two
+/// target shapes where that failure is not a verdict on the replica:
+///
+/// - AWS-style 400/403 (the RustFS uuid is rejected as malformed) and
+/// - 404 on a target that mints its own version ids (the Wasabi shape,
+///   rustfs/backlog#2340): the source id never existed there.
+///
+/// Both HEAD the id the source ledger recorded for this target first. Without
+/// one, both locate the replica by exact key and content identity through
+/// ListObjectVersions and HEAD the id the target assigned — the Wasabi shape
+/// once the target is known to mint ids, the AWS shape always, since a target
+/// that rejects the source id mints its own. An encrypted source's ETag never
+/// matches a target-computed one (docs/operations/encrypted-etags.md), so
+/// only a unique shape match can stand in for it. Without this, every heal,
+/// MRF retry and existing-object resync re-drive PUTs the object again and
+/// mints one more target version; re-driving the noncurrent versions of a key
+/// that way also leaves an older generation current on the target. The AWS
+/// shape still HEADs the current version without a version id (callers
+/// compare ETags) when content identity is disabled, there is no source
+/// identity, or the target denies the listing or the located version's HEAD
+/// (403); any other listing failure is returned as an error (retry later).
+///
+/// Several same-ETag candidates prove the bytes are on the target but not
+/// which generation is this version's: the replica is returned as
+/// [`LocatedBy::AmbiguousContent`] without a version id, so no caller records
+/// it in the ledger or writes metadata onto a sibling's replica.
+///
+/// `content_identity` is the sibling-ledger view used to disown candidates
+/// other source versions already claim; `None` disables content identity
+/// altogether — a fresh write (`ReplicationType::Object`) has no replica to
+/// find, and a same-bytes older generation would be mistaken for one.
+///
+/// `None` when the error stands as-is: a real miss on an adopting target, or
+/// a target whose identity contract is still unknown. A failed lookup is
+/// returned as a HEAD-shaped error so callers keep their "target operation
+/// failed" handling (retry later) instead of re-driving the PUT.
 fn replica_head_fallback<'a>(
     tgt_client: &'a TargetClient,
     source: ReplicaSource<'a>,
@@ -828,6 +855,12 @@ fn replica_head_fallback<'a>(
         let format_mismatch = is_version_id_format_mismatch(err);
         if !format_mismatch && !head_object_not_found(err) {
             return None;
+        }
+        // A target that rejects the source id cannot address it: it mints its
+        // own ids. Learn it here too, so a later purge on this client
+        // addresses the replica it locates instead of the source id.
+        if rejects_source_version_id(err) {
+            tgt_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
         }
         if let Some(ledger_version_id) = ledger_version_id {
             // A ledger entry is direct evidence of the identity contract; it
@@ -908,9 +941,13 @@ fn replica_head_fallback<'a>(
                 });
             }
         }
-        let encrypted = matches!(identity, Some(ReplicaIdentity::Encrypted { .. }));
         if format_mismatch {
-            if !(encrypted && content_identity.is_some()) {
+            // The current version is one generation of the key, not this
+            // one's replica: matching against it reads every noncurrent
+            // version as missing, and each re-PUT becomes the target's
+            // current version. Only a lookup without content identity, or
+            // without anything to identify, settles for it.
+            if content_identity.is_none() || identity.is_none() {
                 return Some(head_object_fallback(tgt_client, object).await);
             }
         } else if !tgt_client.version_identity_capability().version_addressing_unreliable() {
@@ -921,9 +958,14 @@ fn replica_head_fallback<'a>(
         let candidates = match tgt_client.replica_candidates(&tgt_client.bucket, object, &identity).await {
             Ok(candidates) => Ok(candidates),
             // A target that refused the version-addressed HEAD (a bodiless 403
-            // can be a permission denial) may refuse the listing too: keep the
+            // can be a permission denial) may deny the listing too: keep the
             // current-version fallback, which re-PUTs, instead of stalling.
-            Err(_) if format_mismatch => return Some(head_object_fallback(tgt_client, object).await),
+            // Any other failure (throttling, 5xx, timeout) says nothing about
+            // the replica and is retried later: a re-PUT here would make an
+            // older generation current on a target that orders by upload time.
+            Err(list_err) if format_mismatch && listing_denied(&list_err) => {
+                return Some(head_object_fallback(tgt_client, object).await);
+            }
             Err(list_err) => Err(list_err),
         };
         Some(match candidates {
@@ -938,6 +980,13 @@ fn replica_head_fallback<'a>(
                     (ReplicaLocation::Ambiguous { .. }, ReplicaEvidence::Shape) => None,
                     _ => location.any_version_id(),
                 };
+                let ambiguous = matches!(location, ReplicaLocation::Ambiguous { .. });
+                if let Some(assigned_version_id) = assigned_version_id
+                    && source_version_id.is_none_or(|source| source.to_string() != assigned_version_id)
+                {
+                    // The replica carries an id the target assigned.
+                    tgt_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+                }
                 match assigned_version_id {
                     Some(assigned_version_id) => {
                         debug!(
@@ -948,7 +997,7 @@ fn replica_head_fallback<'a>(
                             object = %object,
                             arn = %tgt_client.arn,
                             assigned_version_id = %assigned_version_id,
-                            ambiguous = matches!(location, ReplicaLocation::Ambiguous { .. }),
+                            ambiguous,
                             evidence = ?evidence,
                             "Located replica by content identity on a target that mints its own version ids"
                         );
@@ -960,6 +1009,11 @@ fn replica_head_fallback<'a>(
                         )
                         .await
                         {
+                            Ok(head) if ambiguous => Ok(Some(LocatedReplica {
+                                head,
+                                version_id: None,
+                                by: LocatedBy::AmbiguousContent,
+                            })),
                             Ok(head) => Ok(Some(LocatedReplica {
                                 head,
                                 version_id: Some(assigned_version_id.to_string()),
@@ -967,6 +1021,11 @@ fn replica_head_fallback<'a>(
                             })),
                             // The located version disappeared between LIST and HEAD.
                             Err(e) if head_object_not_found(&e) => Ok(None),
+                            // Listing allowed but GetObjectVersion denied: same
+                            // denial rule as a denied listing above.
+                            Err(e) if format_mismatch && has_raw_status(&e, 403) => {
+                                return Some(head_object_fallback(tgt_client, object).await);
+                            }
                             Err(e) => Err(e),
                         }
                     }
@@ -1046,6 +1105,14 @@ fn user_defined_value<'a>(user_defined: &'a HashMap<String, String>, name: &str)
 #[error("{0}")]
 struct ExpiredRetentionRejection(String);
 
+/// The target accepted a part of an upload created with CRC32 but did not
+/// return its checksum, so CompleteMultipartUpload cannot list it.
+#[derive(Debug, thiserror::Error)]
+#[error("target returned no CRC32 for part {part_number} of an upload created with CRC32")]
+struct MissingPartChecksum {
+    part_number: i32,
+}
+
 fn upload_target_error(error: S3ClientError, retain_until: OffsetDateTime) -> std::io::Error {
     if expired_retention_rejection(
         retain_until,
@@ -1107,7 +1174,7 @@ fn recorded_retention_rejection(source: &ObjectInfo, arn: &str, status: &Replica
 
 fn target_retention_retry_blocked(source: &ObjectInfo, target: &TargetClient, status: &ReplicationStatusType) -> bool {
     recorded_retention_rejection(source, &target.arn, status)
-        .is_some_and(|fingerprint| fingerprint == replication_destination_fingerprint(target))
+        .is_some_and(|fingerprint| replication_destination_matches(&fingerprint, target))
 }
 
 pub(super) async fn filter_expired_retention_retries(
@@ -1145,7 +1212,7 @@ pub(super) async fn filter_expired_retention_retries(
         let Some(fingerprint) = fingerprint else { continue };
         if !ReplicationTargetStore::remote_target_client(&source.bucket, arn)
             .await
-            .is_some_and(|client| replication_destination_fingerprint(&client) == fingerprint)
+            .is_some_and(|client| replication_destination_matches(&fingerprint, &client))
         {
             continue;
         }
@@ -3428,6 +3495,18 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             }
 
             let is_version_purge = is_version_delete_replication(&dobj.delete_object);
+            let previous_state = dobj.delete_object.replication_state.clone().unwrap_or_default();
+            // Version purge statuses are left to the delete worker, which
+            // abandons a purge for a removed target on its own evidence.
+            let gone_targets = if is_version_purge {
+                HashSet::new()
+            } else {
+                deleted_target_arns(&bucket, &previous_state, &rinfos).await
+            };
+            let dropped_results = drop_deleted_target_results(&mut rinfos, &gone_targets);
+            let expected_targets = expected_targets - dropped_results;
+            // Every target this attempt was for is gone: nothing more is owed.
+            let every_target_gone = dropped_results > 0 && expected_targets == 0;
 
             // The watcher exists to purge a replicated marker once the SOURCE marker
             // vanishes. A version purge is that purge already (its failures reach the
@@ -3470,11 +3549,13 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             let delete_version_id = dobj.delete_object.version_id.map(|v| v.to_string());
             note_replication_terminal_failure(&bucket, &dobj.delete_object.object_name, delete_version_id.as_deref(), &rinfos);
 
-            let mut drs = get_replication_state(
-                &rinfos,
-                &dobj.delete_object.replication_state.clone().unwrap_or_default(),
-                delete_version_id,
-            );
+            let mut drs = get_replication_state(&rinfos, &previous_state, delete_version_id);
+            drop_deleted_target_statuses(&mut drs, &gone_targets);
+            if every_target_gone && drs.targets.is_empty() {
+                // No status to record (an MRF replay reconstructs the state
+                // blank), and writing back none would remove the marker.
+                return DeleteReplicationAttempt::Completed;
+            }
             // Only this attempt can acknowledge delivery. The merged state may
             // also contain IDs and successful statuses from an earlier run.
             if let Some(delivery) = resync_marker {
@@ -3594,6 +3675,9 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 // The targets were driven, but the result never reached the source
                 // metadata, so a scanner pass would still see the pre-attempt state.
                 return DeleteReplicationAttempt::SourceDeferred;
+            }
+            if every_target_gone {
+                return DeleteReplicationAttempt::Completed;
             }
             DeleteReplicationAttempt::from_finished(replicate_delete_outcome(
                 expected_targets,
@@ -4291,14 +4375,97 @@ fn unavailable_delete_target_info(dobj: &DeletedObjectReplicationInfo, arn: &str
     rinfo
 }
 
-/// The target ARNs the bucket's replication configuration still names, or
-/// `None` when that cannot be decided right now (unreadable/invalid
-/// configuration): a purge is only abandoned on positive evidence. No
-/// configuration at all names no target.
+/// The targets that are gone from the bucket — replicated to by no enabled
+/// rule and no longer defined as a bucket target — among those in the
+/// version's state and this attempt's results. Such a target never reports
+/// again, so its last status (often FAILED) would pin the composite status
+/// forever: HEAD would keep reporting it and the scanner would requeue the
+/// version on every cycle. A target whose rule was dropped but which is still
+/// defined is not gone: a rule may name it again, and the versions it never
+/// received must then still read as unreplicated. Only enabled rules count,
+/// matching what target removal checks: a target named only by a disabled
+/// rule may be removed.
+///
+/// Targets this attempt reached are never gone, even if the configuration
+/// read is older than the decision that chose them; a target that had no
+/// client (deleted after the work was queued) can be. Nothing is gone when
+/// the configuration or the persisted target definitions cannot be read.
+async fn deleted_target_arns(bucket: &str, previous: &ReplicationState, rinfos: &ReplicatedInfos) -> HashSet<String> {
+    let known: HashSet<&str> = previous
+        .targets
+        .keys()
+        .map(String::as_str)
+        .chain(rinfos.targets.iter().map(|target| target.arn.as_str()))
+        .filter(|arn| !arn.is_empty())
+        .collect();
+    let reached: HashSet<&str> = rinfos
+        .targets
+        .iter()
+        .filter(|target| target.error.as_deref() != Some(TARGET_CLIENT_UNAVAILABLE_ERROR))
+        .map(|target| target.arn.as_str())
+        .collect();
+    if known.is_subset(&reached) {
+        return HashSet::new();
+    }
+    let mut retained = match get_replication_config(bucket).await {
+        Ok(Some(config)) => ReplicationTargetConfigBridge::rule_target_arns(&config),
+        Ok(None) => HashSet::new(),
+        Err(_) => return HashSet::new(),
+    };
+    // The persisted definitions, not the target client cache: the cache can
+    // be empty for a bucket whose targets are still loading.
+    match ReplicationMetadataStore::persisted_bucket_target_arns(bucket).await {
+        Ok(defined) => retained.extend(defined),
+        Err(_) => return HashSet::new(),
+    }
+    gone_target_arns(&known, &reached, &retained)
+}
+
+/// The decision behind [`deleted_target_arns`]: every known target that this
+/// attempt did not reach and that is neither configured nor defined.
+fn gone_target_arns(known: &HashSet<&str>, reached: &HashSet<&str>, retained: &HashSet<String>) -> HashSet<String> {
+    known
+        .iter()
+        .filter(|arn| !reached.contains(**arn) && !retained.contains(**arn))
+        .map(|arn| (*arn).to_owned())
+        .collect()
+}
+
+/// Drop the statuses of gone targets from a version's state, unless that
+/// would leave it with none: a version written back with no replication
+/// status keeps its stale status on disk, and a delete marker written back
+/// without one is removed from the source. Returns whether anything was
+/// dropped.
+fn drop_deleted_target_statuses(state: &mut ReplicationState, gone: &HashSet<String>) -> bool {
+    if gone.is_empty() || state.targets.keys().all(|arn| gone.contains(arn)) {
+        return false;
+    }
+    let before = state.targets.len();
+    state.retain_replication_targets(|arn| !gone.contains(arn));
+    state.targets.len() != before
+}
+
+/// Remove the results of targets that are gone (see [`deleted_target_arns`])
+/// so that neither the outcome of this attempt nor the persisted state waits
+/// on them. Returns how many results were removed.
+fn drop_deleted_target_results(rinfos: &mut ReplicatedInfos, gone: &HashSet<String>) -> usize {
+    let before = rinfos.targets.len();
+    rinfos.targets.retain(|target| !gone.contains(&target.arn));
+    before - rinfos.targets.len()
+}
+
+/// The targets a pending version purge is still owed to (see
+/// [`ReplicationTargetConfigBridge::purge_owed_target_arns`]), or `None` when
+/// that cannot be decided right now (unreadable/invalid configuration or
+/// target definitions): a purge is only abandoned on positive evidence. No
+/// configuration at all owes no target.
 fn configured_replication_arns(bucket: &str) -> BoxFuture<'_, Option<HashSet<String>>> {
     Box::pin(async move {
         match get_replication_config(bucket).await {
-            Ok(Some(config)) => Some(config.configured_target_arns()),
+            Ok(Some(config)) => {
+                let defined = ReplicationMetadataStore::persisted_bucket_target_arns(bucket).await.ok()?;
+                Some(ReplicationTargetConfigBridge::purge_owed_target_arns(&config, &defined))
+            }
             Ok(None) => Some(HashSet::new()),
             Err(_) => None,
         }
@@ -4567,6 +4734,15 @@ fn resolve_purge_replica<'a>(
 
 fn purge_target_already_clean(error: &S3ClientError) -> bool {
     matches!(error.code.as_deref(), Some("NoSuchKey" | "NoSuchVersion"))
+}
+
+/// A versioned DELETE refused because the target cannot address the id at
+/// all (AWS S3 and Backblaze B2 answer a foreign version id with 400
+/// InvalidArgument): the target mints its own ids, and the replica, if any,
+/// has one of those.
+fn delete_rejects_source_version_id(error: &S3ClientError) -> bool {
+    error.status_code.map(|status| status.as_u16()) == Some(400)
+        && matches!(error.code.as_deref(), None | Some("InvalidArgument"))
 }
 
 async fn target_has_exact_source_version(target: &TargetClient, object: &str, version: Uuid) -> bool {
@@ -4873,13 +5049,21 @@ fn replicate_delete_to_target_inner<'a>(
         .await;
     // NoSuchVersion for the SOURCE id on a target whose identity contract is
     // not known: "already gone" and "never had that id" look the same, so
-    // resolve by content identity once before concluding either.
+    // resolve by content identity once before concluding either. A target
+    // that rejects the source id outright mints its own ids: the replica can
+    // only be found the same way, and retrying the source id never helps.
+    let source_id_rejected = removed.as_ref().is_err_and(delete_rejects_source_version_id);
     if is_version_purge
         && addressed_source_version
-        && removed.as_ref().is_err_and(purge_target_already_clean)
+        && removed
+            .as_ref()
+            .is_err_and(|error| purge_target_already_clean(error) || delete_rejects_source_version_id(error))
         && let Some(source) = purge_source.as_deref()
     {
         let object = &dobj.delete_object.object_name;
+        if source_id_rejected {
+            tgt_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        }
         match resolve_purge_replica(&tgt_client, object, source, VersionIdentityCapability::MintsOwn).await {
             PurgeReplicaResolution::Resolved(assigned) => {
                 tgt_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
@@ -4907,6 +5091,13 @@ fn replicate_delete_to_target_inner<'a>(
                     "replica identity is ambiguous on the target: several versions carry the source content and no target version is recorded"
                         .to_string(),
                 );
+                return rinfo;
+            }
+            // The target cannot address the source id and holds no replica
+            // with the source content: the purge goal is met there.
+            PurgeReplicaResolution::Absent if source_id_rejected => {
+                counter!(METRIC_VERSION_PURGE_REPLICA_TOTAL, "resolution" => "absent").increment(1);
+                rinfo.version_purge_status = VersionPurgeStatusType::Complete;
                 return rinfo;
             }
             // Missing, a lookup failure, a corrupt ledger or no content
@@ -5527,8 +5718,14 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                 }
             }
 
+            let previous_state = roi.replication_state.clone().unwrap_or_default();
+            let gone_targets = deleted_target_arns(&bucket, &previous_state, &rinfos).await;
+            let target_count = target_count - drop_deleted_target_results(&mut rinfos, &gone_targets);
             let missing_target_outcome = rinfos.targets.len() != target_count;
-            if rinfos.targets.iter().all(ReplicatedTargetInfo::is_empty) {
+            // An attempt whose only targets are gone has no result to record,
+            // but the version may still carry their statuses beside others.
+            let prunes_previous_state = drop_deleted_target_statuses(&mut previous_state.clone(), &gone_targets);
+            if rinfos.targets.iter().all(ReplicatedTargetInfo::is_empty) && !prunes_previous_state {
                 let disposition = if missing_target_outcome {
                     ReplicationAttemptDisposition::Retry
                 } else {
@@ -5538,8 +5735,8 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
             }
             let version_id = roi.version_id.map(|v| v.to_string());
 
-            let previous_state = roi.replication_state.clone().unwrap_or_default();
             let mut merged_state = get_replication_state(&rinfos, &previous_state, version_id.clone());
+            drop_deleted_target_statuses(&mut merged_state, &gone_targets);
             let replication_status = merged_state.composite_replication_status();
             let new_replication_internal = merged_state.replication_status_internal.clone();
             let mut object_info = roi.to_object_info();
@@ -5858,10 +6055,8 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 ..Default::default()
             };
 
-            let gr = match storage
-                .get_object_reader(&bucket, &object, None, HeaderMap::new(), &obj_opts)
-                .await
-            {
+            let (_upload_slot, gr) = open_upload_source(storage.as_ref(), &tgt_client, &bucket, &object, &obj_opts).await;
+            let gr = match gr {
                 Ok(gr) => gr,
                 Err(e) => {
                     if !(is_err_object_not_found(&e) || is_err_version_not_found(&e)) {
@@ -6086,7 +6281,9 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             rinfo.size = size;
             rinfo.replication_action = replication_action;
 
-            let (put_opts, is_multipart) = match replication_put_object_options_for_target(&tgt_client, &object_info) {
+            let adopt_version = tgt_client.confirms_native_replica_versions(object_info.version_id).await;
+            let options = replication_put_object_options_for_target(&tgt_client, &object_info, adopt_version);
+            let (put_opts, is_multipart) = match options {
                 Ok((put_opts, is_mp)) => (put_opts, is_mp),
                 Err(e) => {
                     // Unsupported source metadata (e.g. managed SSE) is a fail-closed
@@ -6252,10 +6449,8 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
 
         let obj_opts = replicate_all_read_options(self, versioned, version_suspended);
 
-        let gr = match storage
-            .get_object_reader(&bucket, &object, None, HeaderMap::new(), &obj_opts)
-            .await
-        {
+        let (_upload_slot, gr) = open_upload_source(storage.as_ref(), &tgt_client, &bucket, &object, &obj_opts).await;
+        let gr = match gr {
             Ok(gr) => gr,
             Err(e) => {
                 note_replicate_all_reader_unavailable(self, &bucket, &tgt_client, &e);
@@ -6336,7 +6531,9 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         // The target client has no metadata-only operation. Reuse the existing
         // object transport so metadata changes carry tags and object-lock state
         // atomically with the source version.
-        let (put_opts, is_multipart) = match replication_put_object_options_for_target(&tgt_client, &object_info) {
+        let adopt_version = tgt_client.confirms_native_replica_versions(object_info.version_id).await;
+        let options = replication_put_object_options_for_target(&tgt_client, &object_info, adopt_version);
+        let (put_opts, is_multipart) = match options {
             Ok((put_opts, is_mp)) => (put_opts, is_mp),
             Err(e) => {
                 fail_replicate_all_put_options(
@@ -6739,6 +6936,14 @@ fn resolve_replicate_all_action<'a>(
                         Ok(Some(located)) => {
                             let oi = &located.head;
                             let replica_matches = located_replica_matches(identity.as_ref(), &located);
+                            // A metadata update must land on this version's own
+                            // replica; with several same-bytes candidates and no
+                            // ledger entry, any choice may be a sibling's.
+                            if roi.op_type == ReplicationType::Metadata && located.by == LocatedBy::AmbiguousContent {
+                                rinfo.error = Some(AMBIGUOUS_REPLICA_ERROR.to_string());
+                                rinfo.duration = (OffsetDateTime::now_utc() - start_time).unsigned_abs();
+                                return None;
+                            }
                             if require_existing_target && !replica_matches {
                                 rinfo.error = Some("replica metadata target does not contain matching object data".to_string());
                                 rinfo.duration = (OffsetDateTime::now_utc() - start_time).unsigned_abs();
@@ -6934,6 +7139,26 @@ fn assigned_target_version_id(assigned_version_id: Option<String>, source_versio
 /// Ship the object payload to the replication target over the multipart or
 /// single-put transport. Returns the version id the target assigned (when it
 /// reported one), or the transport error when the upload fails.
+/// Take an upload slot for `tgt_client`, then open the source version.
+///
+/// The reader holds the object's namespace read lock until it is drained or
+/// dropped, so opening it first would block writes to the key for as long as
+/// the upload waits behind others to a saturated endpoint. The caller keeps the
+/// slot until every request of the upload, including all multipart parts, has
+/// finished: parts run one after another, and a compressed multipart source
+/// keeps this reader open across them.
+async fn open_upload_source<S: ReplicationObjectIO>(
+    storage: &S,
+    tgt_client: &TargetClient,
+    bucket: &str,
+    object: &str,
+    opts: &ObjectOptions,
+) -> (Option<OwnedSemaphorePermit>, Result<GetObjectReader>) {
+    let slot = tgt_client.acquire_upload_slot().await;
+    let reader = storage.get_object_reader(bucket, object, None, HeaderMap::new(), opts).await;
+    (slot, reader)
+}
+
 fn replicate_payload_to_target<'a, S: ReplicationObjectIO>(
     ctx: ReplicationPayloadContext<'a, S>,
     stream: Box<dyn AsyncRead + Unpin + Send + Sync>,
@@ -7035,6 +7260,20 @@ fn replicate_object_with_multipart<'a, S: ReplicationObjectIO>(
         if ctx.obj_opts.raw_data_movement_read || !ctx.object_info.is_compressed() {
             ctx.full_stream = None;
         }
+        // A part of a locked upload needs an integrity header. When the parts
+        // have none of their own (a managed-SSE or compressed source, whose
+        // stored part ETags are not the MD5 of the plaintext sent), announce
+        // CRC32 so the SDK computes one per part (rustfs#10477).
+        let sdk_part_checksums = sdk_part_checksums_available(ctx.object_info, ctx.obj_opts, &ctx.put_opts)
+            && ctx.cli.multipart_parts_need_integrity(ctx.dst_bucket, &ctx.put_opts).await;
+        if sdk_part_checksums {
+            ctx.put_opts
+                .user_metadata
+                .insert(AMZ_CHECKSUM_ALGO.to_string(), rustfs_rio::ChecksumType::CRC32.to_string());
+            ctx.put_opts
+                .user_metadata
+                .insert(AMZ_CHECKSUM_TYPE.to_string(), AMZ_CHECKSUM_TYPE_COMPOSITE.to_string());
+        }
         let mut attempts = 1;
         let upload_id = loop {
             match ctx
@@ -7064,7 +7303,7 @@ fn replicate_object_with_multipart<'a, S: ReplicationObjectIO>(
         let object = ctx.object;
         let arn = ctx.arn;
 
-        let result = replicate_multipart_parts_and_complete(ctx, &upload_id).await;
+        let result = replicate_multipart_parts_and_complete(ctx, &upload_id, sdk_part_checksums).await;
         abort_multipart_on_failure(
             result,
             dst_bucket,
@@ -7285,9 +7524,44 @@ fn multipart_replication_read_plan(
     })
 }
 
+/// Base64 `Content-MD5` of a part whose stored ETag is a plain hex MD5.
+fn part_etag_content_md5(etag: &str) -> Option<String> {
+    let etag = etag.trim_matches('"');
+    if etag.len() != 32 {
+        return None;
+    }
+    let digest = hex_simd::decode_to_vec(etag.as_bytes()).ok()?;
+    Some(base64_simd::STANDARD.encode_to_string(digest))
+}
+
+/// A stored part ETag is the MD5 of the bytes sent only when they are the
+/// stored plaintext read part by part; the target can then require it as the
+/// part's Content-MD5 (an Object Lock bucket does).
+fn part_etags_are_wire_md5(object_info: &ObjectInfo, obj_opts: &ObjectOptions) -> bool {
+    !obj_opts.raw_data_movement_read && !object_info.is_encrypted() && !object_info.is_compressed()
+}
+
+/// Whether the parts of a multipart replica could carry an SDK-computed CRC32
+/// in place of an integrity header of their own. Only for parts that have
+/// none: the source announced no checksum to forward, and some stored part
+/// ETag is not the MD5 of the part sent. Never for a raw data-movement read:
+/// its bytes are the stored ones (SSE-C ciphertext), and a checksum of them
+/// would be recorded as the checksum of the replica's plaintext.
+fn sdk_part_checksums_available(object_info: &ObjectInfo, obj_opts: &ObjectOptions, put_opts: &PutObjectOptions) -> bool {
+    if obj_opts.raw_data_movement_read || put_opts.user_metadata.contains_key(AMZ_CHECKSUM_ALGO) {
+        return false;
+    }
+    !(part_etags_are_wire_md5(object_info, obj_opts)
+        && object_info
+            .parts
+            .iter()
+            .all(|part| part_etag_content_md5(&part.etag).is_some()))
+}
+
 fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
     ctx: MultipartReplicationContext<'a, S>,
     upload_id: &'a str,
+    sdk_part_checksums: bool,
 ) -> BoxFuture<'a, std::io::Result<Option<String>>> {
     Box::pin(async move {
         let MultipartReplicationContext {
@@ -7303,13 +7577,13 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
             full_stream,
         } = ctx;
 
+        let part_etags_are_wire_md5 = part_etags_are_wire_md5(object_info, obj_opts);
         let full_stream = full_stream.map(|reader| SharedReplicationReader(Arc::new(StdMutex::new(reader))));
         let mut uploaded_parts: Vec<CompletedPart> = Vec::new();
         // Parts carry a checksum exactly when CreateMultipartUpload announced
-        // the algorithm: the target then requires one for every part.
-        let part_checksums = put_opts
-            .user_metadata
-            .contains_key(AMZ_CHECKSUM_ALGO)
+        // the algorithm: the target then requires one for every part. It is
+        // the source's own, or one the SDK computes per part.
+        let part_checksums = (!sdk_part_checksums && put_opts.user_metadata.contains_key(AMZ_CHECKSUM_ALGO))
             .then(|| replication_multipart_checksums(object_info))
             .flatten();
 
@@ -7350,7 +7624,19 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
 
             // Passthrough parts are the stored bytes; the replica learns each
             // part's plaintext length from this header (backlog#2363).
-            let mut part_options = PutObjectPartOptions::default();
+            let mut part_options = PutObjectPartOptions {
+                sdk_crc32: sdk_part_checksums,
+                ..Default::default()
+            };
+            // An upload announced with CRC32 gets one integrity header per
+            // part, the SDK's CRC32; a part whose ETag happens to be its MD5
+            // must not add a Content-MD5 beside it.
+            if !sdk_part_checksums
+                && part_etags_are_wire_md5
+                && let Some(md5_base64) = part_etag_content_md5(&part_info.etag)
+            {
+                part_options.md5_base64 = md5_base64;
+            }
             if obj_opts.raw_data_movement_read && part_info.actual_size > 0 {
                 rustfs_utils::http::insert_header(
                     &mut part_options.custom_header,
@@ -7384,10 +7670,26 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
                 .await
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-            let etag = object_part.e_tag.unwrap_or_default();
-
             // S3 wants the checksum of every part listed again when the upload
-            // was created with a checksum algorithm.
+            // was created with a checksum algorithm. An SDK-computed one is
+            // known only from the target's answer.
+            let sdk_part_checksum = if sdk_part_checksums {
+                let checksum = object_part.checksum_crc32.clone().filter(|value| !value.is_empty());
+                Some(checksum.ok_or_else(|| {
+                    std::io::Error::other(MissingPartChecksum {
+                        part_number: part_plan.part_number,
+                    })
+                })?)
+            } else {
+                None
+            };
+            let part_checksum = part_checksum.or_else(|| {
+                sdk_part_checksum
+                    .as_deref()
+                    .map(|value| (rustfs_rio::ChecksumType::CRC32, value))
+            });
+
+            let etag = object_part.e_tag.unwrap_or_default();
             let completed_part = CompletedPart::builder().part_number(part_plan.part_number).e_tag(etag);
             let completed_part = match part_checksum {
                 Some((rustfs_rio::ChecksumType::CRC32, value)) => completed_part.checksum_crc32(value),
@@ -7452,6 +7754,96 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
 mod tests {
     use super::super::replication_filemeta_boundary::ReplicateTargetDecision;
     use super::super::replication_object_decision_boundary::ReplicationMultipartPlanError;
+
+    fn arn_set<'a>(arns: &[&'a str]) -> HashSet<&'a str> {
+        arns.iter().copied().collect()
+    }
+
+    fn owned_arn_set(arns: &[&str]) -> HashSet<String> {
+        arns.iter().map(|arn| (*arn).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_target_neither_configured_nor_defined_nor_reached_is_gone() {
+        let gone = gone_target_arns(&arn_set(&["old", "new"]), &arn_set(&["new"]), &owned_arn_set(&["new"]));
+        assert_eq!(gone, owned_arn_set(&["old"]));
+    }
+
+    #[test]
+    fn a_reached_or_still_defined_target_is_not_gone() {
+        // "reached" is no longer configured, but this attempt delivered to it;
+        // "defined" lost its rule but is still a bucket target.
+        let gone = gone_target_arns(
+            &arn_set(&["old", "reached", "defined"]),
+            &arn_set(&["reached"]),
+            &owned_arn_set(&["defined"]),
+        );
+        assert_eq!(gone, owned_arn_set(&["old"]));
+    }
+
+    #[test]
+    fn every_unreached_unconfigured_target_is_gone() {
+        // An MRF replay reconstructs the version's state blank, so its only
+        // known target is the one it was for.
+        assert_eq!(
+            gone_target_arns(&arn_set(&["old"]), &arn_set(&[]), &owned_arn_set(&[])),
+            owned_arn_set(&["old"])
+        );
+    }
+
+    fn state_with(statuses: &[(&str, ReplicationStatusType)]) -> ReplicationState {
+        let mut state = ReplicationState::default();
+        for (arn, status) in statuses {
+            state.targets.insert((*arn).to_owned(), status.clone());
+        }
+        state.replication_status_internal = Some(
+            statuses
+                .iter()
+                .map(|(arn, status)| format!("{arn}={};", status.as_str()))
+                .collect(),
+        );
+        state
+    }
+
+    #[test]
+    fn dropping_gone_statuses_keeps_the_rest() {
+        let mut state = state_with(&[
+            ("old", ReplicationStatusType::Failed),
+            ("new", ReplicationStatusType::Completed),
+        ]);
+        assert!(drop_deleted_target_statuses(&mut state, &owned_arn_set(&["old"])));
+        assert_eq!(state.composite_replication_status(), ReplicationStatusType::Completed);
+        assert!(!state.targets.contains_key("old"));
+    }
+
+    #[test]
+    fn dropping_gone_statuses_never_leaves_none() {
+        // A version written back with no replication status keeps its stale
+        // status on disk, and a delete marker without one is removed.
+        let mut state = state_with(&[("old", ReplicationStatusType::Failed)]);
+        assert!(!drop_deleted_target_statuses(&mut state, &owned_arn_set(&["old"])));
+        assert_eq!(state.composite_replication_status(), ReplicationStatusType::Failed);
+        let mut blank = ReplicationState::default();
+        assert!(!drop_deleted_target_statuses(&mut blank, &owned_arn_set(&["old"])));
+    }
+
+    #[test]
+    fn dropping_gone_target_results_counts_what_it_removed() {
+        let result = |arn: &str| ReplicatedTargetInfo {
+            arn: arn.to_owned(),
+            replication_status: ReplicationStatusType::Failed,
+            error: Some(TARGET_CLIENT_UNAVAILABLE_ERROR.to_owned()),
+            ..Default::default()
+        };
+        let mut rinfos = ReplicatedInfos {
+            replication_timestamp: None,
+            targets: vec![result("old"), result("new")],
+        };
+        assert_eq!(drop_deleted_target_results(&mut rinfos, &owned_arn_set(&["old"])), 1);
+        assert_eq!(rinfos.targets.len(), 1);
+        assert_eq!(rinfos.targets[0].arn, "new");
+        assert_eq!(rinfos.replication_status(), ReplicationStatusType::Failed);
+    }
 
     #[test]
     fn guarded_data_purge_preserves_ledger_for_hidden_payload_versions() {
@@ -8224,7 +8616,9 @@ mod tests {
         assert_eq!(persisted.targets_map["arn:same"].resync_status, ResyncStatusType::ResyncCompleted);
     }
 
-    use super::super::replication_target_boundary::{BucketTarget, BucketTargets, replication_put_object_options};
+    use super::super::replication_target_boundary::{
+        BucketTarget, BucketTargets, TargetCapabilities, replication_put_object_options,
+    };
     use super::*;
     use rustfs_gateway_types::dto::Status;
     use rustfs_gateway_types::persistence::PersistedVersioningConfiguration as VersioningConfiguration;
@@ -8252,7 +8646,7 @@ mod tests {
 
         let mut operator_target = test_target_client("http://127.0.0.1:1".to_string());
         let (options, _) =
-            replication_put_object_options_for_target(&operator_target, &object_info).expect("put options must build");
+            replication_put_object_options_for_target(&operator_target, &object_info, false).expect("put options must build");
         assert_eq!(options.user_metadata.get(AMZ_SERVER_SIDE_ENCRYPTION), Some(&"aws:kms".to_string()));
         assert!(!options.user_metadata.contains_key(AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID));
 
@@ -8260,7 +8654,8 @@ mod tests {
             .expect("test target is uniquely owned")
             .site_peer_deployment_id = "peer-deployment".to_string();
         let site_peer = operator_target;
-        let (options, _) = replication_put_object_options_for_target(&site_peer, &object_info).expect("put options must build");
+        let (options, _) =
+            replication_put_object_options_for_target(&site_peer, &object_info, false).expect("put options must build");
         assert_eq!(options.user_metadata.get(AMZ_SERVER_SIDE_ENCRYPTION), Some(&"aws:kms".to_string()));
         assert_eq!(
             options.user_metadata.get(AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID),
@@ -8280,7 +8675,8 @@ mod tests {
 
         Arc::new(TargetClient {
             source_bucket: "source".to_owned(),
-            capabilities: Default::default(),
+            capabilities: TargetCapabilities::without_default_retention(),
+            upload_slots: None,
             endpoint,
             credentials: None,
             bucket: "target-bucket".to_string(),
@@ -8644,6 +9040,33 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn native_version_adoption_requires_a_successful_enabled_versioning_response() {
+        let version = Some(Uuid::new_v4());
+        for (status, advertised, expected) in [("Enabled", true, true), ("Enabled", false, false), ("Suspended", true, false)] {
+            let (endpoint, server) = spawn_scripted_target_server(1, move |line| {
+                assert!(line.starts_with("GET ") && line.contains("versioning"), "{line}");
+                let body = format!("<VersioningConfiguration><Status>{status}</Status></VersioningConfiguration>");
+                let mut response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len(),
+                );
+                if advertised {
+                    response.push_str(&format!(
+                        "{}: {}\r\n",
+                        rustfs_utils::http::REPLICA_VERSION_ADOPTION_HEADER,
+                        rustfs_utils::http::REPLICA_VERSION_ADOPTION_VALUE,
+                    ));
+                }
+                response + "\r\n" + &body
+            });
+            let target = test_target_client(endpoint);
+            assert_eq!(target.confirms_native_replica_versions(version).await, expected);
+            assert_eq!(target.version_identity_capability(), VersionIdentityCapability::Unknown);
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+    }
+
     fn computed_etag_head_response(version_id: &str, size: i64) -> String {
         format!(
             "HTTP/1.1 200 OK\r\nETag: \"{COMPUTED_REPLICA_ETAG}\"\r\nContent-Length: {size}\r\nx-amz-version-id: {version_id}\r\nLast-Modified: {REPLICA_WRITTEN_HTTP}\r\nConnection: close\r\n\r\n"
@@ -8779,6 +9202,239 @@ mod tests {
 
         assert!(matches!(action, Some((ReplicationAction::All, _))), "{action:?}");
         server.join().expect("test HTTP server should finish");
+    }
+
+    #[tokio::test]
+    async fn existing_object_redrive_locates_noncurrent_plaintext_replica_on_a_target_that_rejects_source_ids() {
+        // A target that rejects the RustFS uuid (400) mints its own ids. This
+        // version's replica is noncurrent there; the current version is a
+        // newer generation. Comparing against the current version would
+        // re-PUT this version and make it the target's current one.
+        const CURRENT_ID: &str = "4_z0000000000000000000000_current";
+        const CURRENT_ETAG: &str = "00112233445566778899aabbccddeeff";
+        let (endpoint, server) = spawn_scripted_target_server(3, |line| {
+            if line.starts_with("GET ") && line.contains("versions") {
+                return xml_response(
+                    "200 OK",
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>target-bucket</Name><Prefix>object</Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Version><Key>object</Key><VersionId>{CURRENT_ID}</VersionId><IsLatest>true</IsLatest><LastModified>2026-09-06T10:00:01.000Z</LastModified><ETag>&quot;{CURRENT_ETAG}&quot;</ETag><Size>4</Size><StorageClass>STANDARD</StorageClass></Version><Version><Key>object</Key><VersionId>{DRIFTED_ASSIGNED_VERSION_ID}</VersionId><IsLatest>false</IsLatest><LastModified>2026-09-06T10:00:00.000Z</LastModified><ETag>&quot;{DRIFTED_ETAG}&quot;</ETag><Size>4</Size><StorageClass>STANDARD</StorageClass></Version></ListVersionsResult>"
+                    ),
+                );
+            }
+            if line.starts_with("HEAD ") && line.contains(&format!("versionId={DRIFTED_ASSIGNED_VERSION_ID}")) {
+                return format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"{DRIFTED_ETAG}\"\r\nContent-Length: 4\r\nx-amz-version-id: {DRIFTED_ASSIGNED_VERSION_ID}\r\nLast-Modified: Sun, 06 Sep 2026 10:00:00 GMT\r\nConnection: close\r\n\r\n"
+                );
+            }
+            if line.starts_with("HEAD ") && line.contains("versionId=") {
+                return empty_response("400 Bad Request");
+            }
+            if line.starts_with("HEAD ") {
+                return format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"{CURRENT_ETAG}\"\r\nContent-Length: 4\r\nx-amz-version-id: {CURRENT_ID}\r\nLast-Modified: Sun, 06 Sep 2026 10:00:01 GMT\r\nConnection: close\r\n\r\n"
+                );
+            }
+            empty_response("500 Unexpected")
+        });
+        let target = test_target_client(endpoint);
+        let (mut roi, object_info) = drifted_roi_and_object();
+        roi.op_type = ReplicationType::ExistingObject;
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        assert!(
+            matches!(action, Some((ReplicationAction::None, _))),
+            "a noncurrent replica the target lists must not be uploaded again: {action:?}"
+        );
+        assert!(rinfo.error.is_none(), "{:?}", rinfo.error);
+        assert_eq!(rinfo.target_version_id.as_deref(), Some(DRIFTED_ASSIGNED_VERSION_ID));
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 3, "HEAD by source id, ListObjectVersions, HEAD by assigned id: {seen:?}");
+        assert!(seen[1].starts_with("GET ") && seen[1].contains("versions"), "{}", seen[1]);
+        assert!(seen[2].contains(DRIFTED_ASSIGNED_VERSION_ID), "{}", seen[2]);
+        assert_eq!(
+            target.version_identity_capability(),
+            VersionIdentityCapability::MintsOwn,
+            "a target that rejects the source id mints its own ids"
+        );
+    }
+
+    const SAME_BYTES_NEWEST_ID: &str = "4_z_same_bytes_newest";
+    const OTHER_BYTES_ID: &str = "4_z_other_bytes";
+    const SAME_BYTES_OLDEST_ID: &str = "4_z_same_bytes_oldest";
+    const OTHER_ETAG: &str = "00112233445566778899aabbccddeeff";
+
+    /// ListObjectVersions under `object`, newest first: `(version id, ETag)`.
+    fn etag_versions_response(versions: &[(&str, &str)]) -> String {
+        let versions = versions
+            .iter()
+            .enumerate()
+            .map(|(index, (version_id, etag))| {
+                format!(
+                    "<Version><Key>object</Key><VersionId>{version_id}</VersionId><IsLatest>{}</IsLatest><LastModified>2026-09-06T10:00:0{}.000Z</LastModified><ETag>&quot;{etag}&quot;</ETag><Size>4</Size><StorageClass>STANDARD</StorageClass></Version>",
+                    index == 0,
+                    9 - index
+                )
+            })
+            .collect::<String>();
+        xml_response(
+            "200 OK",
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>target-bucket</Name><Prefix>object</Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{versions}</ListVersionsResult>"
+            ),
+        )
+    }
+
+    fn etag_head_response(version_id: &str, etag: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Length: 4\r\nx-amz-version-id: {version_id}\r\nLast-Modified: Sun, 06 Sep 2026 10:00:09 GMT\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    /// A target that rejects source ids (400) and holds A, B, A for the key
+    /// (newest first: A, B, A), with the source version under test being A.
+    fn spawn_same_bytes_generations_target(requests: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        spawn_scripted_target_server(requests, |line| {
+            if line.starts_with("GET ") && line.contains("versions") {
+                return etag_versions_response(&[
+                    (SAME_BYTES_NEWEST_ID, DRIFTED_ETAG),
+                    (OTHER_BYTES_ID, OTHER_ETAG),
+                    (SAME_BYTES_OLDEST_ID, DRIFTED_ETAG),
+                ]);
+            }
+            for (version_id, etag) in [
+                (SAME_BYTES_NEWEST_ID, DRIFTED_ETAG),
+                (OTHER_BYTES_ID, OTHER_ETAG),
+                (SAME_BYTES_OLDEST_ID, DRIFTED_ETAG),
+            ] {
+                if line.starts_with("HEAD ") && line.contains(&format!("versionId={version_id}")) {
+                    return etag_head_response(version_id, etag);
+                }
+            }
+            if line.starts_with("HEAD ") && line.contains("versionId=") {
+                return empty_response("400 Bad Request");
+            }
+            if line.starts_with("HEAD ") {
+                return etag_head_response(SAME_BYTES_NEWEST_ID, DRIFTED_ETAG);
+            }
+            empty_response("500 Unexpected")
+        })
+    }
+
+    #[tokio::test]
+    async fn same_bytes_generations_confirm_presence_without_claiming_a_replica() {
+        // Source A, B, A replicated to A, B, A; the target was re-added, so
+        // no ledger. The oldest A must not claim the newest A (or vice
+        // versa): a later purge through that ledger entry would remove the
+        // target's current version.
+        let (endpoint, server) = spawn_same_bytes_generations_target(3);
+        let target = test_target_client(endpoint);
+        let (mut roi, object_info) = drifted_roi_and_object();
+        roi.op_type = ReplicationType::ExistingObject;
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        assert!(
+            matches!(action, Some((ReplicationAction::None, _))),
+            "the bytes are on the target, so nothing is uploaded: {action:?}"
+        );
+        assert!(rinfo.error.is_none(), "{:?}", rinfo.error);
+        assert!(
+            rinfo.target_version_id.is_none(),
+            "an ambiguous replica must not be recorded in the ledger: {:?}",
+            rinfo.target_version_id
+        );
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 3, "HEAD by source id, ListObjectVersions, HEAD of one candidate: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn same_bytes_generations_refuse_a_metadata_update() {
+        let (endpoint, server) = spawn_same_bytes_generations_target(3);
+        let target = test_target_client(endpoint);
+        let (mut roi, object_info) = drifted_roi_and_object();
+        roi.op_type = ReplicationType::Metadata;
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        assert!(action.is_none(), "{action:?}");
+        assert_eq!(rinfo.error.as_deref(), Some(AMBIGUOUS_REPLICA_ERROR));
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 3, "no metadata write may follow the lookup: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn transient_listing_failure_is_retried_instead_of_re_sending() {
+        // 503 says nothing about the replica. Falling back to the current
+        // version would re-send this noncurrent version, and on a target that
+        // orders by upload time the re-send would become current.
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |line| {
+            if line.starts_with("GET ") && line.contains("versions") {
+                return empty_response("503 Service Unavailable");
+            }
+            if line.starts_with("HEAD ") && line.contains("versionId=") {
+                return empty_response("400 Bad Request");
+            }
+            if line.starts_with("HEAD ") {
+                return etag_head_response(SAME_BYTES_NEWEST_ID, OTHER_ETAG);
+            }
+            empty_response("500 Unexpected")
+        });
+        let target = test_target_client(endpoint.clone());
+        let (mut roi, object_info) = drifted_roi_and_object();
+        roi.op_type = ReplicationType::ExistingObject;
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(action.is_none(), "a failed listing must not re-send the version: {action:?} {seen:?}");
+        assert!(rinfo.error.is_some(), "{rinfo:?}");
+        assert!(
+            !seen
+                .iter()
+                .any(|line| line.starts_with("HEAD ") && !line.contains("versionId=")),
+            "no current-version fallback on a transient listing failure: {seen:?}"
+        );
+        assert!(seen.iter().any(|line| line.contains("versions")), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn denied_head_of_a_located_replica_falls_back_to_the_current_version() {
+        // ListBucketVersions allowed, GetObjectVersion denied: the located id
+        // cannot be read, and retrying would never complete. Same rule as a
+        // denied listing: compare against the current version instead.
+        let (endpoint, server) = spawn_scripted_target_server(4, |line| {
+            if line.starts_with("GET ") && line.contains("versions") {
+                return etag_versions_response(&[(OTHER_BYTES_ID, OTHER_ETAG), (SAME_BYTES_OLDEST_ID, DRIFTED_ETAG)]);
+            }
+            if line.starts_with("HEAD ") && line.contains(&format!("versionId={SAME_BYTES_OLDEST_ID}")) {
+                return empty_response("403 Forbidden");
+            }
+            if line.starts_with("HEAD ") && line.contains("versionId=") {
+                return empty_response("400 Bad Request");
+            }
+            if line.starts_with("HEAD ") {
+                return etag_head_response(OTHER_BYTES_ID, OTHER_ETAG);
+            }
+            empty_response("500 Unexpected")
+        });
+        let target = test_target_client(endpoint);
+        let (mut roi, object_info) = drifted_roi_and_object();
+        roi.op_type = ReplicationType::ExistingObject;
+        let mut rinfo = replicate_all_target_info(&roi, &target);
+
+        let action = resolve_heal_action(&target, &roi, object_info, &mut rinfo).await;
+
+        assert!(matches!(action, Some((ReplicationAction::All, _))), "{action:?}");
+        assert!(rinfo.error.is_none(), "{:?}", rinfo.error);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 4, "HEAD by source id, listing, denied HEAD, current-version HEAD: {seen:?}");
+        assert!(seen[3].starts_with("HEAD ") && !seen[3].contains("versionId="), "{}", seen[3]);
     }
 
     #[tokio::test]
@@ -9621,6 +10277,9 @@ mod tests {
                     raw.extend_from_slice(&chunk[..bytes_read]);
                 }
                 let request_line = head.lines().next().unwrap_or_default().to_string();
+                if request_line.starts_with(&format!("GET {SCRIPTED_SERVER_STOP_PATH} ")) {
+                    break;
+                }
                 // Bucket heartbeats can interleave with the scripted object requests.
                 if let Some(path) = request_line.strip_prefix("HEAD ")
                     && matches!(path.split([' ', '?']).next(), Some("/target-bucket" | "/target-bucket/"))
@@ -9638,6 +10297,20 @@ mod tests {
             seen
         });
         (endpoint, handle)
+    }
+
+    const SCRIPTED_SERVER_STOP_PATH: &str = "/__stop-scripted-server";
+
+    /// Ends a [`spawn_scripted_target_server`] started with `usize::MAX`
+    /// requests, for tests where the request count depends on SDK retries.
+    fn stop_scripted_target_server(endpoint: &str) {
+        use std::io::Write;
+
+        let mut stream = std::net::TcpStream::connect(endpoint.trim_start_matches("http://"))
+            .expect("test HTTP server should accept the stop request");
+        stream
+            .write_all(format!("GET {SCRIPTED_SERVER_STOP_PATH} HTTP/1.1\r\nHost: stop\r\n\r\n").as_bytes())
+            .expect("stop request should be written");
     }
 
     fn empty_response(status: &str) -> String {
@@ -9909,7 +10582,7 @@ mod tests {
             let mut rinfo = replicate_all_target_info(&roi, &target);
             let action = resolve_heal_action(&target, &roi, info.clone(), &mut rinfo).await;
             assert!(matches!(action, Some((ReplicationAction::All, _))));
-            let (opts, _) = replication_put_object_options_for_target(&target, &info).unwrap();
+            let (opts, _) = replication_put_object_options_for_target(&target, &info, false).unwrap();
             let marker = opts.custom_header["x-amz-meta-rustfs-replication-source-version"]
                 .to_str()
                 .unwrap();
@@ -10531,6 +11204,99 @@ mod tests {
         );
     }
 
+    fn invalid_version_id_response() -> String {
+        xml_response(
+            "400 Bad Request",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidArgument</Code><Message>Invalid version id specified</Message></Error>".to_string(),
+        )
+    }
+
+    /// Identity contract unknown (fresh process, re-added target), no
+    /// ledger: AWS S3 and B2 refuse the source id with 400 InvalidArgument.
+    /// The purge must look the replica up instead of retrying the source id.
+    #[tokio::test]
+    async fn version_purge_re_resolves_when_the_target_rejects_the_source_id() {
+        let (endpoint, server) = spawn_scripted_target_server(3, |line| {
+            if line.starts_with("DELETE ") && line.contains(&format!("versionId={DRIFTED_ASSIGNED_VERSION_ID}")) {
+                empty_response("204 No Content")
+            } else if line.starts_with("DELETE ") {
+                invalid_version_id_response()
+            } else if line.starts_with("GET ") && line.contains("versions") {
+                list_versions_response(&[DRIFTED_ASSIGNED_VERSION_ID])
+            } else {
+                empty_response("500 Unexpected")
+            }
+        });
+        let target = test_target_client(endpoint);
+        register_test_target(&target).await;
+        let dobj = version_purge_dobj(&target.arn);
+
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[]))).await;
+
+        assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", rinfo.error);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(
+            seen.len(),
+            3,
+            "DELETE by source id, ListObjectVersions, DELETE by the located id: {seen:?}"
+        );
+        assert!(seen[2].contains(DRIFTED_ASSIGNED_VERSION_ID), "{}", seen[2]);
+        assert_eq!(target.version_identity_capability(), VersionIdentityCapability::MintsOwn);
+    }
+
+    /// The same refusal with two same-bytes replicas and no ledger: the purge
+    /// must refuse (and back off) rather than retry the source id forever.
+    #[tokio::test]
+    async fn version_purge_refuses_an_ambiguous_replica_after_the_target_rejects_the_source_id() {
+        let (endpoint, server) = spawn_scripted_target_server(2, |line| {
+            if line.starts_with("DELETE ") {
+                invalid_version_id_response()
+            } else if line.starts_with("GET ") && line.contains("versions") {
+                list_versions_response(&[DRIFTED_ASSIGNED_VERSION_ID, "001788697733811332140-older-generation"])
+            } else {
+                empty_response("500 Unexpected")
+            }
+        });
+        let target = test_target_client(endpoint);
+        register_test_target(&target).await;
+        let dobj = version_purge_dobj(&target.arn);
+
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[]))).await;
+
+        assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Failed);
+        assert!(
+            rinfo.error.as_deref().is_some_and(|error| error.contains("ambiguous")),
+            "{:?}",
+            rinfo.error
+        );
+        assert!(purge_backoff_active(&dobj), "an unresolvable purge must not be requeued every heal cycle");
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 2, "one DELETE by source id, then the lookup, and no guess: {seen:?}");
+    }
+
+    /// The refusal with no replica holding the source content: the purge goal
+    /// is already met on the target.
+    #[tokio::test]
+    async fn version_purge_completes_when_the_target_rejects_the_source_id_and_holds_no_replica() {
+        let (endpoint, server) = spawn_scripted_target_server(2, |line| {
+            if line.starts_with("DELETE ") {
+                invalid_version_id_response()
+            } else if line.starts_with("GET ") && line.contains("versions") {
+                list_versions_response(&[])
+            } else {
+                empty_response("500 Unexpected")
+            }
+        });
+        let target = test_target_client(endpoint);
+        register_test_target(&target).await;
+        let dobj = version_purge_dobj(&target.arn);
+
+        let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(purge_source(&[]))).await;
+
+        assert_eq!(rinfo.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", rinfo.error);
+        assert_eq!(server.join().expect("test HTTP server should finish").len(), 2);
+    }
+
     /// Two same-bytes generations, the older one's replica already claimed
     /// by its ledger: a purge of the newer (pre-ledger) version must not
     /// touch it — with the sibling's claim removed the target holds no
@@ -10796,7 +11562,10 @@ mod tests {
 
     #[tokio::test]
     async fn replication_target_network_failure_marks_target_offline() {
-        let endpoint = format!("http://network-failure-{}.example:9000", Uuid::new_v4());
+        // A port nothing listens on: the confirming health probe is refused too.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("test listener should bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("test listener should have an address"));
+        drop(listener);
         let target_client = test_target_client(endpoint);
         register_test_target(&target_client).await;
 
@@ -10806,6 +11575,29 @@ mod tests {
         mark_replication_target_offline_if_needed(&target_client, &err).await;
 
         assert!(ReplicationTargetStore::target_is_offline(&target_client).await);
+    }
+
+    /// rustfs#10478: over a saturated link an upload times out (or the SDK
+    /// abandons a starved body) while the target still answers. One such failure
+    /// used to mark the target offline and skip every queued version.
+    #[tokio::test]
+    async fn replication_upload_timeout_keeps_reachable_target_online() {
+        let (endpoint, server) = spawn_head_status_server(200);
+        let target_client = test_target_client(endpoint);
+        register_test_target(&target_client).await;
+
+        assert!(!ReplicationTargetStore::target_is_offline(&target_client).await);
+
+        let err = "put_object dispatch failure for bucket:target-bucket object:big: DispatchFailure { source: \
+                   ConnectorError { kind: Timeout, source: ThroughputBelowMinimum { expected: 1 B/s, actual: 0 B/s } } }";
+        assert!(is_replication_target_offline_error(err), "the error is network-class");
+        mark_replication_target_offline_if_needed(&target_client, &err).await;
+
+        assert!(
+            !ReplicationTargetStore::target_is_offline(&target_client).await,
+            "a target that answers the health probe must stay online"
+        );
+        server.join().expect("health probe should reach the target");
     }
 
     #[tokio::test]
@@ -12511,12 +13303,76 @@ mod tests {
             }
         }
 
+        /// The source reader holds the object's read lock, so an upload queued
+        /// behind a saturated endpoint must not have opened it yet.
+        #[tokio::test(start_paused = true)]
+        async fn upload_source_is_opened_only_after_an_upload_slot_is_free() {
+            let source = Source {
+                body: Bytes::from_static(b"body"),
+                info: ObjectInfo::default(),
+                ranges: StdMutex::new(Vec::new()),
+                full_reads: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let slots = Arc::new(Semaphore::new(1));
+            let mut target = test_target_client("http://127.0.0.1:1".to_string());
+            Arc::get_mut(&mut target).expect("test target is uniquely owned").upload_slots = Some(Arc::clone(&slots));
+            let held = Arc::clone(&slots).acquire_owned().await.expect("test takes the only slot");
+
+            let opts = ObjectOptions::default();
+            let open = open_upload_source(&source, &target, "source", "object", &opts);
+            tokio::pin!(open);
+            assert!(
+                tokio::time::timeout(TokioDuration::from_secs(60), &mut open).await.is_err(),
+                "the upload waits while the endpoint's slot is taken"
+            );
+            assert_eq!(
+                source.full_reads.load(Ordering::Relaxed),
+                0,
+                "no source reader, and so no read lock, while queued"
+            );
+
+            drop(held);
+            let (slot, reader) = open.await;
+            reader.expect("source opens once a slot is free");
+            assert!(slot.is_some(), "the upload holds its slot");
+            assert_eq!(source.full_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(slots.available_permits(), 0, "the slot stays taken while the upload runs");
+        }
+
         #[derive(Debug)]
         struct RequestRecord {
             method: http::Method,
             query: HashMap<String, String>,
             headers: HeaderMap,
+            /// The payload, with any aws-chunked framing removed.
             body: Bytes,
+            /// Trailing headers of an aws-chunked body.
+            trailers: HashMap<String, String>,
+        }
+
+        /// Split an aws-chunked body into its payload and trailing headers.
+        fn decode_aws_chunked(framed: &[u8]) -> (Bytes, HashMap<String, String>) {
+            let mut payload = Vec::new();
+            let mut rest = framed;
+            loop {
+                let line_end = rest.windows(2).position(|w| w == b"\r\n").expect("chunk size line");
+                let size_field = std::str::from_utf8(&rest[..line_end]).expect("chunk size text");
+                let size_hex = size_field.split(';').next().expect("chunk size");
+                let size = usize::from_str_radix(size_hex.trim(), 16).expect("hex chunk size");
+                rest = &rest[line_end + 2..];
+                if size == 0 {
+                    break;
+                }
+                payload.extend_from_slice(&rest[..size]);
+                rest = &rest[size + 2..];
+            }
+            let trailers = std::str::from_utf8(rest)
+                .expect("trailer text")
+                .split("\r\n")
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+                .collect();
+            (Bytes::from(payload), trailers)
         }
 
         #[tokio::test]
@@ -12687,6 +13543,232 @@ mod tests {
                     "part {number} checksum missing from {complete_xml}"
                 );
             }
+        }
+
+        /// Replicate a two-part SSE-S3 source (read decrypted, so its stored
+        /// part ETags are not the MD5 of the parts sent) into a target whose
+        /// default-retention probe answered `default_retention`.
+        async fn run_encrypted_multipart_transport(
+            default_retention: bool,
+            echo_part_checksums: bool,
+        ) -> (std::io::Result<Option<String>>, Vec<RequestRecord>, [Vec<u8>; 2]) {
+            run_multipart_transport(false, default_retention, echo_part_checksums).await
+        }
+
+        /// Replicate a two-part object over the transport. The source is
+        /// SSE-S3 encrypted (no part ETag is the wire MD5), or with
+        /// `mixed_plaintext_etags` plaintext whose first part ETag is that
+        /// part's MD5 and whose second is not MD5-shaped.
+        async fn run_multipart_transport(
+            mixed_plaintext_etags: bool,
+            default_retention: bool,
+            echo_part_checksums: bool,
+        ) -> (std::io::Result<Option<String>>, Vec<RequestRecord>, [Vec<u8>; 2]) {
+            let part_bodies = [vec![0x35_u8; 3072], vec![0xa7_u8; 1024]];
+            let body = Bytes::from(part_bodies.concat());
+            let stored_overhead = if mixed_plaintext_etags { 0 } else { 16 };
+            let part_etag = |index: usize, part: &[u8]| {
+                if !mixed_plaintext_etags {
+                    // An MD5-shaped ETag that is not the MD5 of the plaintext.
+                    "fedcba9876543210fedcba9876543210".to_string()
+                } else if index == 0 {
+                    faster_hex::hex_string(rustfs_utils::hash::HashAlgorithm::Md5.hash_encode(part).as_ref())
+                } else {
+                    "not-an-md5-etag".to_string()
+                }
+            };
+            let user_defined = if mixed_plaintext_etags {
+                HashMap::new()
+            } else {
+                HashMap::from([("x-amz-server-side-encryption".to_string(), "AES256".to_string())])
+            };
+            let source = Arc::new(Source {
+                info: ObjectInfo {
+                    size: i64::try_from(body.len() + 2 * stored_overhead).expect("stored size"),
+                    actual_size: i64::try_from(body.len()).expect("plaintext size"),
+                    etag: Some("0123456789abcdef0123456789abcdef-2".to_string()),
+                    version_id: Some(Uuid::new_v4()),
+                    user_defined: Arc::new(user_defined),
+                    parts: Arc::new(
+                        part_bodies
+                            .iter()
+                            .enumerate()
+                            .map(|(index, part)| ObjectPartInfo {
+                                number: index + 1,
+                                size: part.len() + stored_overhead,
+                                actual_size: i64::try_from(part.len()).expect("part size"),
+                                etag: part_etag(index, part),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    ),
+                    ..Default::default()
+                },
+                body: body.clone(),
+                ranges: StdMutex::new(Vec::new()),
+                full_reads: std::sync::atomic::AtomicUsize::new(0),
+            });
+            assert_eq!(source.info.is_encrypted(), !mixed_plaintext_etags);
+            let (target, journal, server) = start_transport_target_with(echo_part_checksums).await;
+            target.record_target_default_retention(Some(default_retention));
+            let (put_opts, is_multipart) = replication_put_object_options("STANDARD", &source.info).expect("replication options");
+            assert!(is_multipart, "the fixture replicates over multipart");
+            let opts = ObjectOptions {
+                version_id: source.info.version_id.map(|id| id.to_string()),
+                ..Default::default()
+            };
+            let reader = source
+                .get_object_reader("source", "object", None, HeaderMap::new(), &opts)
+                .await
+                .expect("open replication source");
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                replicate_payload_to_target(
+                    ReplicationPayloadContext {
+                        storage: &source,
+                        tgt_client: &target,
+                        bucket: "source",
+                        object: "object",
+                        object_info: &source.info,
+                        obj_opts: &opts,
+                        arn: &target.arn,
+                        transfer_size: i64::try_from(body.len()).expect("plaintext size"),
+                        is_multipart,
+                        put_opts,
+                    },
+                    reader.stream,
+                ),
+            )
+            .await
+            .expect("replication must finish");
+            server.abort();
+            assert!(server.await.expect_err("fixture server is stopped").is_cancelled());
+            let requests = std::mem::take(&mut *journal.lock().expect("request journal lock"));
+            (result, requests, part_bodies)
+        }
+
+        fn recorded_header(request: &RequestRecord, name: &str) -> Option<String> {
+            request
+                .headers
+                .get(name)
+                .map(|value| value.to_str().expect("header text").to_string())
+        }
+
+        /// rustfs#10477: AWS S3 refuses an UploadPart of a locked upload
+        /// without Content-MD5 or a checksum. A managed-SSE source has no MD5
+        /// of the plaintext parts it sends, so into a bucket whose default
+        /// retention locks every upload, CreateMultipartUpload announces CRC32,
+        /// the SDK computes it per part and CompleteMultipartUpload lists the
+        /// value the target answered each part with.
+        #[tokio::test]
+        async fn multipart_transport_announces_crc32_for_encrypted_parts_under_a_default_retention() {
+            let (result, requests, part_bodies) = run_encrypted_multipart_transport(true, true).await;
+            result.expect("an encrypted multipart object must replicate into a default-retention bucket");
+            assert_eq!(requests.len(), 4, "initiate, two parts and complete without retries");
+            let create = requests
+                .iter()
+                .find(|request| request.method == http::Method::POST && request.query.contains_key("uploads"))
+                .expect("CreateMultipartUpload");
+            assert_eq!(recorded_header(create, "x-amz-checksum-algorithm").as_deref(), Some("CRC32"));
+            assert_eq!(recorded_header(create, "x-amz-checksum-type").as_deref(), Some("COMPOSITE"));
+            let complete = requests
+                .iter()
+                .find(|request| request.method == http::Method::POST && request.query.contains_key("uploadId"))
+                .expect("CompleteMultipartUpload");
+            let complete_xml = std::str::from_utf8(&complete.body).expect("complete XML");
+            for (index, part_body) in part_bodies.iter().enumerate() {
+                let number = index + 1;
+                let part = requests
+                    .iter()
+                    .find(|request| request.query.get("partNumber") == Some(&number.to_string()))
+                    .expect("uploaded source part");
+                assert_eq!(&part.body[..], &part_body[..], "part {number} carries the decrypted plaintext");
+                let expected = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, part_body)
+                    .expect("part checksum")
+                    .encoded;
+                assert_eq!(
+                    part.trailers.get("x-amz-checksum-crc32"),
+                    Some(&expected),
+                    "part {number} carries the CRC32 of its plaintext"
+                );
+                assert_eq!(recorded_header(part, "content-md5"), None, "the stored part ETag is not the wire MD5");
+                assert!(
+                    complete_xml.contains(&format!("<ChecksumCRC32>{expected}</ChecksumCRC32>")),
+                    "part {number} checksum missing from {complete_xml}"
+                );
+            }
+        }
+
+        /// A plaintext upload whose part ETags are not all MD5s announces
+        /// CRC32 into a default-retention bucket; every part then carries the
+        /// SDK's CRC32 alone, including the part whose ETag is its MD5.
+        #[tokio::test]
+        async fn multipart_transport_sends_crc32_alone_when_only_some_part_etags_are_md5() {
+            let (result, requests, part_bodies) = run_multipart_transport(true, true, true).await;
+            result.expect("a mixed-ETag multipart object must replicate into a default-retention bucket");
+            assert_eq!(requests.len(), 4, "initiate, two parts and complete without retries");
+            let create = requests
+                .iter()
+                .find(|request| request.method == http::Method::POST && request.query.contains_key("uploads"))
+                .expect("CreateMultipartUpload");
+            assert_eq!(recorded_header(create, "x-amz-checksum-algorithm").as_deref(), Some("CRC32"));
+            for (index, part_body) in part_bodies.iter().enumerate() {
+                let number = index + 1;
+                let part = requests
+                    .iter()
+                    .find(|request| request.query.get("partNumber") == Some(&number.to_string()))
+                    .expect("uploaded source part");
+                let expected = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, part_body)
+                    .expect("part checksum")
+                    .encoded;
+                assert_eq!(part.trailers.get("x-amz-checksum-crc32"), Some(&expected), "part {number} CRC32");
+                assert_eq!(recorded_header(part, "content-md5"), None, "part {number} carries one integrity header");
+            }
+        }
+
+        /// Without a default retention the parts keep the plain payload: no
+        /// checksum is announced and nothing is reframed as aws-chunked.
+        #[tokio::test]
+        async fn multipart_transport_keeps_plain_encrypted_parts_without_a_default_retention() {
+            let (result, requests, _) = run_encrypted_multipart_transport(false, true).await;
+            result.expect("an encrypted multipart object must replicate");
+            assert_eq!(requests.len(), 4, "initiate, two parts and complete without retries");
+            for request in &requests {
+                assert_eq!(recorded_header(request, "x-amz-checksum-algorithm"), None);
+                assert_eq!(recorded_header(request, "x-amz-trailer"), None);
+                assert!(request.trailers.is_empty());
+            }
+            let complete = requests
+                .iter()
+                .find(|request| request.method == http::Method::POST && request.query.contains_key("uploadId"))
+                .expect("CompleteMultipartUpload");
+            assert!(
+                !std::str::from_utf8(&complete.body)
+                    .expect("complete XML")
+                    .contains("ChecksumCRC32")
+            );
+        }
+
+        /// The CRC32 a part was stored with is known only from the target's
+        /// answer; a target that withholds it cannot be completed, so the
+        /// upload is aborted rather than completed without its checksums.
+        #[tokio::test]
+        async fn multipart_transport_aborts_when_the_target_withholds_a_part_checksum() {
+            let (result, requests, _) = run_encrypted_multipart_transport(true, false).await;
+            let err = result.expect_err("a part without its CRC32 cannot be listed in CompleteMultipartUpload");
+            assert!(err.to_string().contains("no CRC32 for part 1"), "{err}");
+            assert!(
+                !requests
+                    .iter()
+                    .any(|request| request.method == http::Method::POST && request.query.contains_key("uploadId")),
+                "no CompleteMultipartUpload without the part checksums"
+            );
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.method == http::Method::DELETE && request.query.contains_key("uploadId")),
+                "the upload is aborted"
+            );
         }
 
         #[derive(Clone, Copy)]
@@ -12860,6 +13942,14 @@ mod tests {
         }
 
         async fn start_transport_target() -> (Arc<TargetClient>, Arc<StdMutex<Vec<RequestRecord>>>, tokio::task::JoinHandle<()>) {
+            start_transport_target_with(true).await
+        }
+
+        /// `echo_part_checksums`: answer an UploadPart that sent a trailer
+        /// checksum with that checksum, as S3 does.
+        async fn start_transport_target_with(
+            echo_part_checksums: bool,
+        ) -> (Arc<TargetClient>, Arc<StdMutex<Vec<RequestRecord>>>, tokio::task::JoinHandle<()>) {
             let journal = Arc::new(StdMutex::new(Vec::<RequestRecord>::new()));
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
@@ -12897,17 +13987,35 @@ mod tests {
  } else {
                                         panic!("unexpected multipart request: {} {}", request.method, request.uri)
                                     };
+                                    let (body, trailers) = if request.headers.contains_key("x-amz-trailer") {
+                                        decode_aws_chunked(&body)
+                                    } else {
+                                        (body, HashMap::new())
+                                    };
+                                    let echoed_checksums: Vec<(String, String)> = if echo_part_checksums {
+                                        trailers
+                                            .iter()
+                                            .filter(|(name, _)| name.starts_with("x-amz-checksum-"))
+                                            .map(|(name, value)| (name.clone(), value.clone()))
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
                                     let response_etag = if request.method == http::Method::PUT && !query.contains_key("partNumber") {
                                         format!("\"{}\"", faster_hex::hex_string(rustfs_utils::hash::HashAlgorithm::Md5.hash_encode(&body).as_ref()))
                                     } else {
                                         "\"uploaded-part\"".to_string()
                                     };
                                     journal.lock().expect("request journal lock").push(RequestRecord {
-                                        method: request.method, query, headers: request.headers, body,
+                                        method: request.method, query, headers: request.headers, body, trailers,
                                     });
-                                    Ok::<_, Infallible>(hyper::Response::builder()
+                                    let mut response_builder = hyper::Response::builder()
                                         .header("content-type", "application/xml")
-                                        .header("etag", response_etag)
+                                        .header("etag", response_etag);
+                                    for (name, value) in echoed_checksums {
+                                        response_builder = response_builder.header(name, value);
+                                    }
+                                    Ok::<_, Infallible>(response_builder
                                         .body(Full::new(Bytes::from_static(response.as_bytes())))
                                         .expect("multipart response"))
                                 }
@@ -13206,5 +14314,72 @@ mod tests {
         assert_eq!(classify_delete_marker_head_error(&raw_405), DeleteMarkerHeadOutcome::Exists);
         assert!(is_head_405_error(&code_405));
         assert!(!is_head_405_error(&raw_503));
+    }
+
+    #[test]
+    fn part_etag_content_md5_accepts_only_a_plain_hex_md5() {
+        assert_eq!(
+            part_etag_content_md5("\"8d777f385d3dfec8815d20f7496026dc\"").as_deref(),
+            Some("jXd/OF09/siBXSD3SWAm3A==")
+        );
+        assert_eq!(part_etag_content_md5("8d777f385d3dfec8815d20f7496026dc-2"), None);
+        assert_eq!(part_etag_content_md5(""), None);
+        assert_eq!(part_etag_content_md5("zz777f385d3dfec8815d20f7496026dc"), None);
+    }
+
+    /// An SDK part checksum stands in only for parts with no integrity
+    /// header of their own, and never covers stored (raw) bytes.
+    #[test]
+    fn sdk_part_checksums_cover_only_parts_without_their_own_integrity() {
+        use super::super::replication_filemeta_boundary::ObjectPartInfo;
+        let md5_part = |number| ObjectPartInfo {
+            number,
+            etag: "8d777f385d3dfec8815d20f7496026dc".to_string(),
+            ..Default::default()
+        };
+        let plaintext = ObjectInfo {
+            parts: Arc::new(vec![md5_part(1), md5_part(2)]),
+            ..Default::default()
+        };
+        let encrypted = ObjectInfo {
+            user_defined: Arc::new(HashMap::from([("x-amz-server-side-encryption".to_string(), "AES256".to_string())])),
+            ..plaintext.clone()
+        };
+        let foreign_etag = ObjectInfo {
+            parts: Arc::new(vec![
+                md5_part(1),
+                ObjectPartInfo {
+                    number: 2,
+                    etag: "8d777f385d3dfec8815d20f7496026dc-3".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let plain_read = ObjectOptions::default();
+        let raw_read = ObjectOptions {
+            raw_data_movement_read: true,
+            ..Default::default()
+        };
+        let no_checksum = PutObjectOptions::default();
+        let forwarded = PutObjectOptions {
+            user_metadata: HashMap::from([(AMZ_CHECKSUM_ALGO.to_string(), "SHA256".to_string())]),
+            ..Default::default()
+        };
+
+        assert!(
+            !sdk_part_checksums_available(&plaintext, &plain_read, &no_checksum),
+            "every part sends Content-MD5"
+        );
+        assert!(sdk_part_checksums_available(&encrypted, &plain_read, &no_checksum));
+        assert!(sdk_part_checksums_available(&foreign_etag, &plain_read, &no_checksum));
+        assert!(
+            !sdk_part_checksums_available(&encrypted, &plain_read, &forwarded),
+            "the source's own checksums are forwarded"
+        );
+        assert!(
+            !sdk_part_checksums_available(&encrypted, &raw_read, &no_checksum),
+            "raw bytes are not the plaintext"
+        );
     }
 }

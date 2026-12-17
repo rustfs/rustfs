@@ -542,6 +542,7 @@ maintenance_record! { VectorRetirementEvidenceV1 {
     resource: VectorMaintenanceResourceV1,
     base_head: VectorMaintenanceHeadV1,
     delete_intent_ref: Option<CatalogMetadataRefRecordV1>,
+    pages: Vec<CatalogMetadataRefRecordV1>,
     history_refs: Vec<CatalogMetadataRefRecordV1> => history_refs,
     protected_refs: Vec<CatalogMetadataRefRecordV1>,
     unresolved_refs: Vec<CatalogMetadataRefRecordV1> => unresolved_refs,
@@ -1403,6 +1404,26 @@ fn targets(resource: &VectorMaintenanceResourceV1, values: &[VectorRetirementTar
 }
 impl VectorMaintenanceRecord for VectorRetirementEvidenceV1 {
     fn validate(&self) -> TableCatalogStoreResult<()> {
+        Self::validate_reference_counts(self.history_refs.len(), self.protected_refs.len(), self.unresolved_refs.len())?;
+        ensure(self.pages.len() <= VECTOR_RETIREMENT_MAX_REFERENCES, "too many retirement evidence pages")?;
+        ensure(
+            self.pages.is_empty() || self.reference_count() == 0,
+            "mixed inline and paged retirement evidence",
+        )?;
+        references(&self.pages)?;
+        self.validate_logical()
+    }
+}
+
+impl VectorRetirementEvidenceV1 {
+    pub(crate) fn reference_count(&self) -> usize {
+        self.history_refs
+            .len()
+            .saturating_add(self.protected_refs.len())
+            .saturating_add(self.unresolved_refs.len())
+    }
+
+    pub(crate) fn validate_logical(&self) -> TableCatalogStoreResult<()> {
         ensure(self.version == 1, "unsupported retirement evidence version")?;
         self.resource.validate()?;
         self.base_head.validate()?;
@@ -1413,7 +1434,6 @@ impl VectorMaintenanceRecord for VectorRetirementEvidenceV1 {
         if let Some(value) = &self.delete_intent_ref {
             reference(value)?;
         }
-        Self::validate_reference_counts(self.history_refs.len(), self.protected_refs.len(), self.unresolved_refs.len())?;
         for values in [&self.history_refs, &self.protected_refs, &self.unresolved_refs] {
             references(values)?;
         }
@@ -1432,6 +1452,12 @@ impl VectorMaintenanceRecord for VectorRetirementPlanV1 {
         ensure(self.version == 1, "unsupported retirement plan version")?;
         self.resource.validate()?;
         reference(&self.evidence_ref)?;
+        ensure(
+            self.evidence_ref
+                .object_key
+                .ends_with(&format!("/evidence/{}.json", self.evidence_ref.content_sha256)),
+            "retirement plan requires an evidence root",
+        )?;
         targets(&self.resource, &self.targets)
     }
 }
@@ -1820,12 +1846,13 @@ impl VectorRetirementEvidenceV1 {
             resource,
             base_head,
             delete_intent_ref,
+            pages: Vec::new(),
             history_refs,
             protected_refs,
             unresolved_refs,
             retention,
         };
-        value.validate()?;
+        value.validate_logical()?;
         Ok(value)
     }
 }

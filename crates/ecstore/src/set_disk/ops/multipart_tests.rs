@@ -11127,6 +11127,22 @@ mod crash_consistency {
         make_bucket_on_all(&disks, bucket).await;
         let (upload, parts) = stage_upload(&set, bucket, object, &payload(0x67)).await;
         complete(&set, bucket, object, &upload, parts).await.expect("real completion");
+        // Completion detaches staging files into trash. Let the disk workers remove them
+        // before injecting corruption so the lookup still has to preserve every path.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for dir in &dirs {
+                let trash = dir.path().join(crate::disk::RUSTFS_META_TMP_DELETED_BUCKET);
+                loop {
+                    let mut entries = std::fs::read_dir(&trash).expect("fixture trash directory");
+                    if entries.next().transpose().expect("fixture trash entry").is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await
+        .expect("multipart fixture trash cleanup");
         let raw = disks[0]
             .read_all(bucket, &format!("{object}/xl.meta"))
             .await

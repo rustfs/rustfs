@@ -33,7 +33,11 @@ from collections import Counter
 import pathlib
 import re
 import sys
+import traceback
 import xml.etree.ElementTree as ET
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from junit_diff import timed_out_in_pytest  # noqa: E402
 
 LIST_FILES = {
     "implemented": "implemented_tests.txt",
@@ -85,16 +89,16 @@ def parse_junit(path: pathlib.Path) -> tuple[dict[str, str], list[str], list[tup
     results: dict[str, str] = {}
     timed_out: list[str] = []
     failures: list[tuple[str, str, str, str]] = []
-    severity = {"skipped": 0, "passed": 1, "failed": 2, "error": 2}
+    severity = {"skipped": 0, "passed": 1, "failed": 2, "error": 3}
     root = ET.parse(path).getroot()
     for case in root.iter("testcase"):
         name = case.get("name", "")
         if not name:
             continue
-        if case.find("failure") is not None:
-            status = "failed"
-        elif case.find("error") is not None:
+        if case.find("error") is not None:
             status = "error"
+        elif case.find("failure") is not None:
+            status = "failed"
         elif case.find("skipped") is not None:
             status = "skipped"
         else:
@@ -104,11 +108,10 @@ def parse_junit(path: pathlib.Path) -> tuple[dict[str, str], list[str], list[tup
             results[name] = status
         node = case.find("failure") if status == "failed" else case.find("error")
         if node is not None:
-            details = " ".join(filter(None, [node.get("message", ""), node.text or ""]))
             message = node.get("message") or next(iter((node.text or "").strip().splitlines()), "")
             failures.append((case.get("classname", ""), name, case.get("time", "0"), message))
-            if re.search(r"\bTimeout\s*(?:>|\()", details, re.IGNORECASE):
-                timed_out.append(name)
+        if timed_out_in_pytest(case):
+            timed_out.append(name)
     return results, timed_out, failures
 
 
@@ -332,16 +335,21 @@ def main() -> int:
         if len(failures) > 20:
             print(f"[ERROR] - ... {len(failures) - 20} additional failed testcases omitted")
 
+    implemented_errors = any(status == "error" and base_name(name) in lists["implemented"]
+                             for name, status in exact_results.items())
+    if timed_out or missing_results or implemented_errors:
+        return 2
     if args.fail_on_regression and regressions:
         return 1
     if args.fail_on_unclassified and (unclassified_passed or unclassified_failed):
-        return 1
-    if args.collected_nodeids and missing_results:
-        return 1
-    if timed_out:
         return 1
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        # Exit 1 is reserved for reported test and classification failures.
+        traceback.print_exc()
+        sys.exit(2)

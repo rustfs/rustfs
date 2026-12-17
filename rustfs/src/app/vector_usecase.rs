@@ -499,12 +499,7 @@ impl DefaultVectorUsecase {
                             );
                         }
                         match execution.map_err(|error| service_error_for_operation(operation, error))? {
-                            VectorExecution::Complete(response) => {
-                                if matches!(response, Response::UpdateMetadataConfiguration(_)) {
-                                    self.server.notify_text_build();
-                                }
-                                Ok(response)
-                            }
+                            VectorExecution::Complete(response) => Ok(response),
                             VectorExecution::QueryVectors(prepared) => Ok(Response::QueryVectors(
                                 prepared
                                     .into_output()
@@ -816,6 +811,9 @@ fn service_error(operation: Operation, error: VectorServiceError) -> ProtocolErr
         }
         VectorServiceError::Dataset(crate::vector::lance::DatasetError::DuplicateInputKey { position }) => {
             ProtocolError::validation(format!("vectors[{position}].key"), "duplicate vector key in request batch")
+        }
+        VectorServiceError::Dataset(crate::vector::lance::DatasetError::TextSearchRequiresNewIndex) => {
+            ProtocolError::validation("add.textSearchConfigurations", "Full-text search requires recreating this legacy index")
         }
         VectorServiceError::Dataset(crate::vector::lance::DatasetError::InvalidQueryLimit) => {
             ProtocolError::validation("topK", "query topK exceeds supported bounds")

@@ -2053,6 +2053,30 @@ fn test_legacy_pending_retry_json_remains_readable() {
 }
 
 #[test]
+fn test_site_replication_bucket_target_omits_scheme_default_port() {
+    let state = SiteReplicationState {
+        service_account_access_key: "svc".to_string(),
+        ..Default::default()
+    };
+    for (url, expected) in [
+        ("https://remote.example.com", "remote.example.com"),
+        ("https://remote.example.com:443", "remote.example.com"),
+        ("http://remote.example.com:80", "remote.example.com"),
+        ("https://remote.example.com:9443", "remote.example.com:9443"),
+        ("http://remote.example.com:9000", "remote.example.com:9000"),
+    ] {
+        let remote = PeerInfo {
+            deployment_id: "remote".to_string(),
+            ..peer("remote", url)
+        };
+        let target = site_replication_bucket_target_for_peer(&TEST_HOST, "photos", &state, &remote, "secret", None)
+            .expect("build target")
+            .expect("target exists");
+        assert_eq!(target.endpoint, expected, "{url}");
+    }
+}
+
+#[test]
 fn test_site_replication_bucket_target_replaces_tls_and_preserves_operational_fields() {
     let local = PeerInfo {
         deployment_id: "local".to_string(),
@@ -3409,6 +3433,7 @@ fn lc_rule(id: &str, expiry_days: Option<i32>, transition_days: Option<i32>) -> 
 fn lc_config(rules: Vec<PersistedLifecycleRule>) -> PersistedLifecycleConfiguration {
     PersistedLifecycleConfiguration {
         rules,
+        transition_default_minimum_object_size: None,
         expiry_updated_at: None,
     }
 }
@@ -3422,11 +3447,14 @@ fn rule_ids(config: &PersistedLifecycleConfiguration) -> Vec<&str> {
 /// this site's transition rules there.
 #[test]
 fn test_lifecycle_expiry_subset_xml_strips_transitions() {
-    let full = serialize(&lc_config(vec![lc_rule("mixed", Some(1), Some(30)), lc_rule("t-only", None, Some(7))]))
-        .expect("serialize full config");
+    let mut config = lc_config(vec![lc_rule("mixed", Some(1), Some(30)), lc_rule("t-only", None, Some(7))]);
+    config.transition_default_minimum_object_size =
+        Some(rustfs_gateway_types::persistence::PersistedTransitionMinimum::AllStorageClasses128K);
+    let full = serialize(&config).expect("serialize full config");
 
     let subset = lifecycle_expiry_subset_xml(&full).expect("expiry subset should remain");
     let parsed: PersistedLifecycleConfiguration = deserialize(&subset).expect("subset should parse");
+    assert!(parsed.transition_default_minimum_object_size.is_none());
     assert_eq!(rule_ids(&parsed), vec!["mixed"]);
     assert!(parsed.rules[0].transitions.is_none(), "transition side must not travel");
 

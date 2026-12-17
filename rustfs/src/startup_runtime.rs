@@ -20,8 +20,18 @@ use crate::{
 use rustfs_config::{DEFAULT_API_OBJECT_MAX_VERSIONS, ENV_API_OBJECT_MAX_VERSIONS};
 use rustfs_utils::EnvParseOutcome;
 use std::io::{Error, Result};
+#[cfg(unix)]
+use tracing::{debug, info, warn};
+
+#[cfg(unix)]
+const LOG_COMPONENT_MAIN: &str = "main";
+#[cfg(unix)]
+const LOG_SUBSYSTEM_STARTUP: &str = "startup";
+#[cfg(unix)]
+const EVENT_NOFILE_LIMIT: &str = "nofile_limit";
 
 pub(crate) async fn init_startup_runtime_foundation(config: &Config) -> Result<()> {
+    raise_nofile_soft_limit();
     log_startup_runtime_diagnostics();
     init_profiling_runtime().await;
     rustfs_trusted_proxies::init();
@@ -57,6 +67,86 @@ fn object_max_versions_config_error() -> Error {
         "{ENV_API_OBJECT_MAX_VERSIONS} must be a positive integer no greater than {DEFAULT_API_OBJECT_MAX_VERSIONS}"
     ))
 }
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NofileRaiseTarget {
+    AlreadyAtLimit,
+    RaiseTo(Option<u64>),
+}
+
+/// Raising the soft `RLIMIT_NOFILE` up to the hard limit needs no privilege;
+/// never lower it if the current soft limit already exceeds the hard one.
+#[cfg(unix)]
+fn nofile_raise_target(current: Option<u64>, maximum: Option<u64>) -> NofileRaiseTarget {
+    match (current, maximum) {
+        (Some(soft), Some(hard)) if soft < hard => NofileRaiseTarget::RaiseTo(Some(hard)),
+        (Some(_), None) => NofileRaiseTarget::RaiseTo(None),
+        _ => NofileRaiseTarget::AlreadyAtLimit,
+    }
+}
+
+#[cfg(unix)]
+fn format_nofile_limit(limit: Option<u64>) -> String {
+    limit.map_or_else(|| "unlimited".to_owned(), |value| value.to_string())
+}
+
+/// Raise the soft `RLIMIT_NOFILE` to the inherited hard limit, matching the
+/// runtime behavior operators expect from Go-based MinIO deployments. A low
+/// hard limit keeps the fd cache disabled and is reported by the storage layer.
+#[cfg(unix)]
+fn raise_nofile_soft_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let limit = getrlimit(Resource::Nofile);
+    let NofileRaiseTarget::RaiseTo(soft) = nofile_raise_target(limit.current, limit.maximum) else {
+        debug!(
+            target: "rustfs::main",
+            event = EVENT_NOFILE_LIMIT,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            result = "already_at_limit",
+            soft = %format_nofile_limit(limit.current),
+            hard = %format_nofile_limit(limit.maximum),
+            "RLIMIT_NOFILE soft limit already at the hard limit"
+        );
+        return;
+    };
+
+    match setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: soft,
+            maximum: limit.maximum,
+        },
+    ) {
+        Ok(()) => info!(
+            target: "rustfs::main",
+            event = EVENT_NOFILE_LIMIT,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            result = "raised",
+            soft_before = %format_nofile_limit(limit.current),
+            soft_after = %format_nofile_limit(soft),
+            hard = %format_nofile_limit(limit.maximum),
+            "Raised RLIMIT_NOFILE soft limit to the hard limit"
+        ),
+        Err(error) => warn!(
+            target: "rustfs::main",
+            event = EVENT_NOFILE_LIMIT,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            result = "raise_failed",
+            soft = %format_nofile_limit(limit.current),
+            hard = %format_nofile_limit(limit.maximum),
+            error = %error,
+            "Failed to raise RLIMIT_NOFILE soft limit"
+        ),
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_nofile_soft_limit() {}
 
 #[cfg(test)]
 mod tests {
@@ -117,5 +207,32 @@ mod tests {
             let err = init_object_max_versions_config().expect_err("malformed object max versions must fail startup config");
             assert!(err.to_string().contains(rustfs_config::ENV_API_OBJECT_MAX_VERSIONS));
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofile_raise_target_raises_soft_limit_to_finite_hard_limit() {
+        assert_eq!(nofile_raise_target(Some(1024), Some(524_288)), NofileRaiseTarget::RaiseTo(Some(524_288)));
+        assert_eq!(nofile_raise_target(Some(16_383), Some(16_384)), NofileRaiseTarget::RaiseTo(Some(16_384)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofile_raise_target_raises_soft_limit_to_unlimited_hard_limit() {
+        assert_eq!(nofile_raise_target(Some(1024), None), NofileRaiseTarget::RaiseTo(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofile_raise_target_skips_when_already_at_hard_limit() {
+        assert_eq!(nofile_raise_target(Some(524_288), Some(524_288)), NofileRaiseTarget::AlreadyAtLimit);
+        assert_eq!(nofile_raise_target(None, None), NofileRaiseTarget::AlreadyAtLimit);
+        assert_eq!(nofile_raise_target(None, Some(524_288)), NofileRaiseTarget::AlreadyAtLimit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofile_raise_target_never_lowers_soft_limit() {
+        assert_eq!(nofile_raise_target(Some(2048), Some(1024)), NofileRaiseTarget::AlreadyAtLimit);
     }
 }

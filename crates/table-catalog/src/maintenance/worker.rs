@@ -444,6 +444,25 @@ pub enum VectorMaintenanceExecutionError {
 }
 
 impl VectorMaintenanceExecutionError {
+    pub(super) fn is_admission_stop(&self) -> bool {
+        matches!(self, Self::Budget(VectorMaintenanceBudgetError::Stopped))
+    }
+
+    fn executor_diagnostic(self, heartbeat: Option<Self>) -> Self {
+        // A failed heartbeat revokes admission. Keep the cause if the executor
+        // only observed the resulting stop, even during a concurrent shutdown.
+        if self.is_admission_stop()
+            && let Some(error) = heartbeat
+        {
+            #[cfg(any(test, feature = "test-support"))]
+            fault_observation::capture(ObservedPhase::Executor, &self);
+            return error;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        fault_observation::diagnostic(ObservedPhase::Executor, &self);
+        self
+    }
+
     /// A normally returned task error keeps its resource's durable recovery path available.
     /// Join failure cannot establish normal owner completion and stops this runtime.
     pub fn requires_runtime_stop(&self) -> bool {
@@ -605,7 +624,7 @@ pub struct VectorMaintenanceExecutionContext<B: TableCatalogObjectBackend> {
 #[cfg(any(test, feature = "test-support"))]
 use super::fault_observation::{self, VectorMaintenanceObservedPhase as ObservedPhase};
 
-/// Execute one bounded metadata build batch. The checkpoint comes from discovery.
+/// Execute one bounded metadata build batch at a queued checkpoint.
 /// A concurrent write may advance the head without changing that checkpoint. The
 /// worker rereads the head under the batch lock before deriving the durable job ID.
 /// A duplicate after publication skips the completed checkpoint.
@@ -629,7 +648,8 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
         let namespace = Namespace::parse(resource.namespace()).map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
         let name = CatalogName::parse(resource.name()).map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
         let batch = store.begin_vector_text_batch(&identity).await?;
-        control.text_batch_fence = Some(TableCatalogObjectMutationFence::from_signals([batch.lock_lost_signal()]));
+        let fence = TableCatalogObjectMutationFence::from_signals([batch.lock_lost_signal()]);
+        fence.ensure_held()?;
         control.check_admission()?;
         let observed = store.read_vector_maintenance_resource(&identity, &namespace, &name).await?;
         let Some(head) = observed.head().filter(|head| *head.state() == TableCatalogEntryState::Active) else {
@@ -647,6 +667,7 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
             None,
             policy,
         )?;
+        fence.ensure_held()?;
         control.check_admission()?;
         let job = store
             .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(semantic)?)
@@ -663,7 +684,12 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
         {
             return Ok(retry(due, None));
         }
+        control.text_batch_fence = Some(fence.clone());
         let result = execute_vector_maintenance_job(store.clone(), resource.clone(), job_id, worker, context, control).await;
+        if result.as_ref().is_err_and(VectorMaintenanceExecutionError::is_admission_stop) {
+            // A lost batch lock also stops admission. Report it before releasing ownership.
+            fence.ensure_held()?;
+        }
         // A failed response may follow a durable update. Only an observed
         // deadline on this job may rearm the checkpoint's timer.
         if !matches!(&result, Ok(VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)))
@@ -841,16 +867,12 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
             });
             match result.output {
                 Ok(outcome) => (outcome, diagnostic),
-                Err(error) => {
-                    #[cfg(any(test, feature = "test-support"))]
-                    fault_observation::diagnostic(ObservedPhase::Executor, &error);
-                    (
-                        VectorMaintenanceExecutionOutcome::Unknown {
-                            reason: error.category(),
-                        },
-                        Some(error),
-                    )
-                }
+                Err(error) => (
+                    VectorMaintenanceExecutionOutcome::Unknown {
+                        reason: error.category(),
+                    },
+                    Some(error.executor_diagnostic(diagnostic)),
+                ),
             }
         };
         #[cfg(any(test, feature = "test-support"))]
@@ -1054,6 +1076,20 @@ mod vector_worker_tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn vector_worker_retains_the_cause_of_an_admission_stop() {
+        use VectorMaintenanceExecutionError as Error;
+
+        let heartbeat = || Error::Catalog(TableCatalogStoreError::Conflict("heartbeat".into()));
+        let stopped = || Error::Budget(VectorMaintenanceBudgetError::Stopped);
+        assert!(stopped().executor_diagnostic(None).is_admission_stop());
+        assert!(matches!(
+            stopped().executor_diagnostic(Some(heartbeat())),
+            Error::Catalog(TableCatalogStoreError::Conflict(_))
+        ));
+        assert!(matches!(Error::FailedJob.executor_diagnostic(Some(heartbeat())), Error::FailedJob));
     }
 
     #[tokio::test(start_paused = true)]

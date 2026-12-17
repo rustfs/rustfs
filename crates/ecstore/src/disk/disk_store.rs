@@ -4676,13 +4676,29 @@ impl DiskAPI for LocalDiskWrapper {
         expected: Option<Bytes>,
         replacement: Option<Bytes>,
     ) -> Result<crate::disk::ConditionalFileUpdate> {
-        self.track_disk_health_mutation(
-            "compare_and_update_file",
-            DiskMetricMutation::Write,
-            || async { self.disk.compare_and_update_file(volume, path, expected, replacement).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        let mut operation_started = false;
+        let result = self
+            .track_disk_health_mutation(
+                "compare_and_update_file",
+                DiskMetricMutation::Write,
+                || {
+                    operation_started = true;
+                    self.disk.compare_and_update_file(volume, path, expected, replacement)
+                },
+                get_max_timeout_duration(),
+            )
+            .await;
+
+        result.map_err(|error| {
+            // Rejections from resource admission, disk health and the stale
+            // ID check precede this closure. Once it runs, only the native CAS
+            // can prove that an error happened before publication.
+            if !operation_started && super::local::SCOPED_CONDITIONAL_FILE_UPDATE.try_with(|_| ()).is_ok() {
+                DiskError::Io(DiskError::conditional_file_not_committed(error.into()))
+            } else {
+                error
+            }
+        })
     }
 
     async fn read_all(&self, volume: &str, path: &str) -> Result<Bytes> {
@@ -6294,6 +6310,21 @@ mod tests {
                     .await;
                 assert!(matches!(result, Err(DiskError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock));
                 assert!(!polled.get(), "unavailable ownership cannot start native work");
+                let rejected = crate::disk::local::SCOPED_CONDITIONAL_FILE_UPDATE
+                    .scope(
+                        (),
+                        wrapper.compare_and_update_file(
+                            RUSTFS_META_BUCKET,
+                            ".heal-mrf-commit.1.bin",
+                            None,
+                            Some(Bytes::from_static(b"successor")),
+                        ),
+                    )
+                    .await
+                    .expect_err("resource rejection before conditional file publication");
+                assert!(matches!(rejected, DiskError::Io(ref error) if error.kind() == io::ErrorKind::WouldBlock));
+                assert!(rejected.is_conditional_file_not_committed());
+
                 let group = FileInfoVersions::default();
                 let plain = wrapper
                     .delete_versions("bucket", vec![group.clone(); 2], DeleteOptions::default())
@@ -6816,6 +6847,45 @@ mod tests {
                 "rejected mutation creates no recovery record"
             );
             assert_eq!(wrapper.metrics_snapshot().total_errors_availability, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_local_file_cas_marks_health_and_identity_rejections() {
+        const PATH: &str = ".heal-mrf-commit.1.bin";
+        for stale in [false, true] {
+            let dir = tempfile::tempdir().expect("local CAS fixture");
+            let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 fixture path")).expect("endpoint");
+            let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk"));
+            let wrapper = LocalDiskWrapper::new(Arc::clone(&disk), false);
+            let expected = if stale {
+                {
+                    let mut format_info = disk.format_info.write().await;
+                    format_info.id = Some(Uuid::new_v4());
+                    format_info.file_info = Some(tokio::fs::metadata(dir.path()).await.expect("fixture metadata"));
+                    format_info.last_check = Some(::time::OffsetDateTime::now_utc());
+                }
+                wrapper.set_disk_id_state(Some(Uuid::new_v4())).await;
+                DiskError::DiskNotFound
+            } else {
+                wrapper.health.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+                DiskError::FaultyDisk
+            };
+            let replacement = Bytes::from_static(b"successor");
+            let original = wrapper
+                .compare_and_update_file(RUSTFS_META_BUCKET, PATH, None, Some(replacement.clone()))
+                .await
+                .expect_err("ordinary CAS rejects the same unavailable disk");
+            assert_eq!(original, expected);
+            assert!(!original.is_conditional_file_not_committed());
+
+            let disk = crate::disk::Disk::Local(Box::new(wrapper));
+            let error = disk
+                .compare_and_update_local_file_while_waiting(RUSTFS_META_BUCKET, PATH, None, Some(replacement))
+                .await
+                .expect_err("checkpoint CAS is rejected before the operation starts");
+            assert!(error.is_conditional_file_not_committed(), "{error:?}");
+            assert!(!dir.path().join(RUSTFS_META_BUCKET).join(PATH).exists());
         }
     }
 

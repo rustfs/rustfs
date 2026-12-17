@@ -6733,6 +6733,30 @@ mod tests {
             .expect("bucket must delete cleanly without BucketNotEmpty");
     }
 
+    async fn overwrite_and_snapshot_inline_metadata(
+        store: &Arc<ECStore>,
+        bucket: &str,
+        object: &str,
+        disk: &std::path::Path,
+    ) -> Vec<u8> {
+        // Both generations must reach the disk we inspect and then take offline.
+        let opts = ObjectOptions {
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        store
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"gen0-inline".to_vec()), &opts)
+            .await
+            .expect("put gen0");
+        let gen0_xl = std::fs::read(disk.join(bucket).join(object).join(STORAGE_FORMAT_FILE)).expect("read gen0 xl.meta");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        store
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"gen1-inline".to_vec()), &opts)
+            .await
+            .expect("put gen1");
+        gen0_xl
+    }
+
     #[tokio::test]
     async fn committed_absence_delete_discards_stranded_write_backup_and_finalizes() {
         let bucket = "bug18b-stranded-backup";
@@ -6745,27 +6769,7 @@ mod tests {
             .expect("bucket incarnation");
 
         // 1. Write gen0 (T1), snapshot its xl.meta bytes, then overwrite with gen1 (T2 > T1).
-        store
-            .put_object(
-                bucket,
-                object,
-                &mut PutObjReader::from_vec(b"gen0-inline".to_vec()),
-                &ObjectOptions::default(),
-            )
-            .await
-            .expect("put gen0");
-        let gen0_xl =
-            std::fs::read(dirs[3].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE)).expect("read gen0 xl.meta");
-        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        store
-            .put_object(
-                bucket,
-                object,
-                &mut PutObjReader::from_vec(b"gen1-inline".to_vec()),
-                &ObjectOptions::default(),
-            )
-            .await
-            .expect("put gen1");
+        let gen0_xl = overwrite_and_snapshot_inline_metadata(&store, bucket, object, dirs[3].path()).await;
 
         // 2. Plant a stranded pure write rollback backup (no delete evidence) on disk 3, as left
         //    when a partition drops backup_reclaims right after rename_data.
@@ -6822,27 +6826,7 @@ mod tests {
             .await
             .expect("bucket incarnation");
 
-        store
-            .put_object(
-                bucket,
-                object,
-                &mut PutObjReader::from_vec(b"gen0-inline".to_vec()),
-                &ObjectOptions::default(),
-            )
-            .await
-            .expect("put gen0");
-        let gen0_xl =
-            std::fs::read(dirs[3].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE)).expect("read gen0 xl.meta");
-        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        store
-            .put_object(
-                bucket,
-                object,
-                &mut PutObjReader::from_vec(b"gen1-inline".to_vec()),
-                &ObjectOptions::default(),
-            )
-            .await
-            .expect("put gen1");
+        let gen0_xl = overwrite_and_snapshot_inline_metadata(&store, bucket, object, dirs[3].path()).await;
 
         // Plant a legacy delete residue WITH a legacy quorum-commit receipt (NOT a pure write rollback backup).
         let legacy_tx = Uuid::new_v4();

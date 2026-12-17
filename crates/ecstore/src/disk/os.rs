@@ -18,7 +18,7 @@ use crate::disk::error::DiskError;
 use crate::disk::error::Result;
 use crate::disk::error_conv::to_file_error;
 use futures::TryStreamExt;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rustfs_utils::path::SLASH_SEPARATOR;
 use slab::Slab;
 use std::{
@@ -2844,6 +2844,11 @@ pub(crate) const MAX_FSYNC_WORKERS_PER_DISK: usize = 8;
 pub(crate) const MAX_METADATA_READ_WORKERS_PER_DISK: usize = 8;
 // Return busy workers to the shared pool so other disks can acquire a slot.
 const MAX_BLOCKING_JOBS_PER_WORKER: usize = 64;
+const MAX_METADATA_READ_JOBS_PER_WORKER: usize = 512;
+#[cfg(not(test))]
+const METADATA_READ_IDLE_WAIT: Duration = Duration::from_millis(2);
+#[cfg(test)]
+const METADATA_READ_IDLE_WAIT: Duration = Duration::from_micros(200);
 const WORKER_IDLE_SPIN_ITERS: usize = 256;
 const FSYNC_IDLE_YIELD_ITERS: usize = 2;
 const DEFAULT_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 256;
@@ -2953,6 +2958,7 @@ struct DiskBlockingQueueState {
     submitted_jobs: usize,
     active_workers: usize,
     idle_workers: usize,
+    waiting_workers: usize,
     #[cfg(any(test, feature = "test-util"))]
     paused_workers: usize,
 }
@@ -2960,6 +2966,7 @@ struct DiskBlockingQueueState {
 #[derive(Default)]
 struct DiskBlockingQueueLane {
     state: Mutex<DiskBlockingQueueState>,
+    notify: Condvar,
     // Advisory only: jobs and worker retirement are always checked under state.
     ready: std::sync::atomic::AtomicBool,
 }
@@ -3079,7 +3086,7 @@ impl DiskBlockingQueue {
     }
 
     fn enqueue_on_lane(self: &Arc<Self>, lane: DiskBlockingLane, job: Box<dyn FnOnce() + Send>) {
-        let should_spawn = {
+        let (should_spawn, should_notify) = {
             let mut state = self.lane(lane).state.lock();
             state.jobs.push_back(job);
             #[cfg(test)]
@@ -3087,14 +3094,20 @@ impl DiskBlockingQueue {
                 state.submitted_jobs += 1;
             }
             self.lane(lane).ready.store(true, std::sync::atomic::Ordering::Relaxed);
-            if state.jobs.len() > state.idle_workers && state.active_workers < self.effective_max_workers(lane, &state) {
-                state.active_workers += 1;
-                state.idle_workers += 1;
-                true
-            } else {
-                false
-            }
+            let should_notify = state.waiting_workers > 0;
+            let should_spawn =
+                if state.jobs.len() > state.idle_workers && state.active_workers < self.effective_max_workers(lane, &state) {
+                    state.active_workers += 1;
+                    state.idle_workers += 1;
+                    true
+                } else {
+                    false
+                };
+            (should_spawn, should_notify)
         };
+        if should_notify {
+            self.lane(lane).notify.notify_one();
+        }
         if should_spawn {
             Self::spawn_worker(Arc::clone(self), lane);
         }
@@ -3103,6 +3116,11 @@ impl DiskBlockingQueue {
     #[cfg(test)]
     pub(crate) fn submitted_jobs_for_test(&self) -> usize {
         self.lanes.iter().map(|lane| lane.state.lock().submitted_jobs).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fsync_workers_for_test(&self) -> usize {
+        self.lane_max_workers(DiskBlockingLane::Fsync)
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -3154,7 +3172,11 @@ impl DiskBlockingQueue {
             CURRENT_DISK_BLOCKING_QUEUE.with(|slot| {
                 *slot.borrow_mut() = Some((Arc::clone(&queue), lane));
             });
-            let mut remaining_jobs = MAX_BLOCKING_JOBS_PER_WORKER;
+            let mut remaining_jobs = if lane == DiskBlockingLane::MetadataRead {
+                MAX_METADATA_READ_JOBS_PER_WORKER
+            } else {
+                MAX_BLOCKING_JOBS_PER_WORKER
+            };
             let mut idle_polled = false;
             let mut counted_idle = true;
             loop {
@@ -3165,13 +3187,38 @@ impl DiskBlockingQueue {
                         counted_idle = false;
                     }
                     guard.state = DiskBlockingWorkerState::Running;
-                    if state.active_workers > queue.effective_max_workers(lane, &state) || (idle_polled && state.jobs.is_empty())
+                    if state.active_workers > queue.effective_max_workers(lane, &state)
+                        || (lane != DiskBlockingLane::MetadataRead && idle_polled && state.jobs.is_empty())
                     {
                         state.active_workers = state.active_workers.saturating_sub(1);
                         guard.state = DiskBlockingWorkerState::Retired;
                         return;
                     }
-                    let job = state.jobs.pop_front();
+                    let mut job = state.jobs.pop_front();
+                    if job.is_none() && lane == DiskBlockingLane::MetadataRead && (idle_polled || state.idle_workers > 0) {
+                        let deadline = Instant::now() + METADATA_READ_IDLE_WAIT;
+                        loop {
+                            state.idle_workers += 1;
+                            state.waiting_workers += 1;
+                            let wait_result = queue.lane(lane).notify.wait_until(&mut state, deadline);
+                            state.waiting_workers = state.waiting_workers.saturating_sub(1);
+                            state.idle_workers = state.idle_workers.saturating_sub(1);
+                            if state.active_workers > queue.effective_max_workers(lane, &state) {
+                                state.active_workers = state.active_workers.saturating_sub(1);
+                                guard.state = DiskBlockingWorkerState::Retired;
+                                return;
+                            }
+                            if let Some(next_job) = state.jobs.pop_front() {
+                                job = Some(next_job);
+                                break;
+                            }
+                            if wait_result.timed_out() {
+                                state.active_workers = state.active_workers.saturating_sub(1);
+                                guard.state = DiskBlockingWorkerState::Retired;
+                                return;
+                            }
+                        }
+                    }
                     queue
                         .lane(lane)
                         .ready
@@ -8230,6 +8277,17 @@ fn read_windows_relative_file(file_path: &Path, parent_guard: &ExistingBaseDirec
     Ok(Some(data))
 }
 
+#[cfg(any(unix, windows))]
+pub(crate) fn lock_conditional_file(lock: &std::fs::File) -> io::Result<()> {
+    lock.try_lock().map_err(|error| {
+        let error = match error {
+            std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+            std::fs::TryLockError::Error(error) => error,
+        };
+        DiskError::conditional_file_not_committed(error)
+    })
+}
+
 #[cfg(windows)]
 pub(crate) fn compare_and_update_control_file(
     file_path: &Path,
@@ -8248,12 +8306,13 @@ pub(crate) fn compare_and_update_control_file(
         },
     };
 
+    let not_committed = DiskError::conditional_file_not_committed;
     let parent = file_path
         .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "conditional file has no parent"))?;
-    let parent_guard = lock_windows_directory_tree(parent, publication_root)?;
+        .ok_or_else(|| not_committed(io::Error::new(io::ErrorKind::InvalidInput, "conditional file has no parent")))?;
+    let parent_guard = lock_windows_directory_tree(parent, publication_root).map_err(not_committed)?;
     let lock = open_windows_relative(
-        parent_guard.last_handle()?,
+        parent_guard.last_handle().map_err(not_committed)?,
         std::ffi::OsStr::new(".rustfs-cas.lock"),
         SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -8261,13 +8320,10 @@ pub(crate) fn compare_and_update_control_file(
         FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
         FILE_ATTRIBUTE_NORMAL,
         true,
-    )?;
-    validate_windows_owned_file(&lock)?;
-    match lock.as_file().try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Err(io::Error::from(io::ErrorKind::WouldBlock)),
-        Err(std::fs::TryLockError::Error(err)) => return Err(err),
-    }
+    )
+    .map_err(not_committed)?;
+    validate_windows_owned_file(&lock).map_err(not_committed)?;
+    lock_conditional_file(lock.as_file())?;
 
     let current = read_windows_relative_file(file_path, &parent_guard)?;
     let matches = match (&current, expected) {
@@ -15764,6 +15820,22 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
+fn fresh_native_test_root(parent: &Path) -> PathBuf {
+    // History outlives a TempDir. Keep reused inodes allocated under the
+    // fixture parent so the next directory gets a different identity.
+    let mut index = 0;
+    loop {
+        let root = parent.join(format!("root-{index}"));
+        std::fs::create_dir(&root).expect("create native test root");
+        let identity = native_root_identity(&root).expect("native root identity");
+        if !NATIVE_PUBLICATION_HISTORY.lock().roots.contains_key(&identity) {
+            return root;
+        }
+        index += 1;
+    }
+}
+
+#[cfg(all(test, unix))]
 mod native_creation_history_tests {
     use super::*;
 
@@ -15777,8 +15849,8 @@ mod native_creation_history_tests {
 
     impl NativeFixture {
         fn new() -> Self {
-            let temp = tempfile::tempdir().expect("native root");
-            let root = std::fs::canonicalize(temp.path()).expect("canonical root");
+            let temp = tempfile::tempdir().expect("native parent");
+            let root = fresh_native_test_root(&std::fs::canonicalize(temp.path()).expect("canonical parent"));
             let registration = register_native_publication_root(&root, &root).expect("native registration");
             let backend = Arc::new(super::super::local::StdBackend::new(root.clone()));
             Self {
@@ -16064,8 +16136,7 @@ mod native_creation_history_tests {
     #[test]
     fn physical_alias_reuse_is_unknown_and_backend_identity_is_real() {
         let temp = tempfile::tempdir().expect("alias parent");
-        let root = temp.path().join("root");
-        std::fs::create_dir(&root).expect("first physical root");
+        let root = fresh_native_test_root(temp.path());
         let old = register_native_publication_root(&root, &root).expect("first registration");
         let backend: Arc<dyn super::super::local::LocalIoBackend> = Arc::new(super::super::local::StdBackend::new(root.clone()));
         let id = uuid::Uuid::new_v4();
@@ -16095,12 +16166,12 @@ mod fd_relative_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let temp = tempfile::tempdir().expect("temporary disk");
-        let root = PublicationRoot::new(temp.path()).expect("pinned root");
+        let path = fresh_native_test_root(temp.path());
+        let root = PublicationRoot::new(&path).expect("pinned root");
         let io_path = root.io_path().to_path_buf();
         let proc_alias: PathBuf = io_path.components().collect();
-        let reg = register_native_publication_root(temp.path(), &io_path).expect("register root");
-        let backend: Arc<dyn super::super::local::LocalIoBackend> =
-            Arc::new(super::super::local::StdBackend::new(temp.path().to_path_buf()));
+        let reg = register_native_publication_root(&path, &io_path).expect("register root");
+        let backend: Arc<dyn super::super::local::LocalIoBackend> = Arc::new(super::super::local::StdBackend::new(path));
         let disk_id = uuid::Uuid::new_v4();
 
         let bucket_a = format!("proc-fast-a-{}", uuid::Uuid::new_v4());
@@ -16159,9 +16230,10 @@ mod fd_relative_tests {
         drop(stat_guard);
         assert!(!validate_native_creation_witnesses(std::slice::from_ref(&witness_b)));
 
-        // Dropping the last strong owner of the root directory fd retires the live proc entry and falls back to stat.
+        // Retire the last strong reference but keep the fd reserved. Otherwise
+        // a concurrent root can claim the same proc alias before the assertion.
         assert!(NATIVE_PUBLICATION_HISTORY.lock().live_proc_roots.contains_key(&proc_alias));
-        drop(root);
+        let _directory = Arc::try_unwrap(root.directory).expect("sole directory owner");
         let stat_hits_hook = Arc::clone(&stat_hits);
         let _stat_guard = prepared_publication_test_hooks::install_at(
             prepared_publication_test_hooks::Stage::NativeRootIdentity,
@@ -16272,6 +16344,7 @@ mod fd_relative_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(dst_dir_fsync_group_commit)]
     async fn guarded_publication_reuses_parents_and_syncs_without_changing_bytes() {
         for grouped in [false, true] {
             let _grouping = set_dst_dir_fsync_group_commit_for_test(grouped);

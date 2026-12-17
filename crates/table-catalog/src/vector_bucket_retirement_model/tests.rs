@@ -156,6 +156,41 @@ fn catalog_retirement_pending_and_unknown_cannot_claim_acknowledgment() {
 }
 
 #[test]
+fn catalog_plan_byte_budget_matches_compact_json_at_each_boundary() {
+    let mut page = plan();
+    page.targets.clear();
+    let mut target: VectorCatalogRetirementTargetV1 = serde_json::from_value(golden()["cases"][1]["targets"][2].clone()).unwrap();
+    target.etag = "escaped \"quote\" and \\ slash".into();
+    let proof = VectorCatalogRetiredResourceProofV1 {
+        resource: target.resource.clone().unwrap(),
+        proof_id: Uuid::from_u128(7),
+        proof_root: CatalogMetadataRefRecordV1 {
+            object_key: target.object_key.clone(),
+            content_length: target.content_length,
+            content_sha256: target.content_sha256.clone(),
+            body_revision: target.body_revision,
+            etag: Some(target.etag.clone()),
+        },
+        proof_page_count: 1,
+        fact_count: 1,
+        proof_sha256: target.content_sha256.clone(),
+    };
+    for next in [None, Some(proof.proof_root.clone())] {
+        page.next_page = next;
+        page.targets.clear();
+        page.resources.clear();
+        let mut bytes = page.encoded_len().unwrap();
+        for resource in [None, Some(&proof), Some(&proof), None] {
+            let before = bytes;
+            bytes = page.appended_len(before, &target, resource).unwrap();
+            page.targets.push(target.clone());
+            page.resources.extend(resource.cloned());
+            assert_eq!(bytes, serde_json::to_vec(&page).unwrap().len());
+        }
+    }
+}
+
+#[test]
 fn catalog_retirement_target_decoder_preserves_reference_strictness() {
     let value = serde_json::to_value(&plan().targets[0]).unwrap();
     let bytes = serde_json::to_vec(&value).unwrap();

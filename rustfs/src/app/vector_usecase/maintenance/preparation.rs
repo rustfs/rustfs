@@ -261,9 +261,9 @@ impl MaintenanceExecutor {
                             protected_map.insert(key.to_owned(), reference.clone());
                         }
                     }
-                } else if let Some(version) = history.first() {
+                } else if !history.is_empty() {
                     let references = adapter
-                        .collect_references(version.metadata(), version.format_descriptor())
+                        .collect_history_references(history)
                         .await
                         .map_err(maintenance_execution_error)?;
                     let destination = if snapshot.state() == VectorMaintenanceResourceState::Active {
@@ -286,10 +286,6 @@ impl MaintenanceExecutor {
                     }
                 }
             }
-            VectorRetirementEvidenceV1::validate_reference_counts(history_refs.len(), protected_map.len(), unresolved_refs.len())
-                .map_err(|_| {
-                    TableCatalogStoreError::Unavailable("CapacityExceeded: retirement proof exceeds reference limit".into())
-                })?;
             let protected_refs = if snapshot.state() == VectorMaintenanceResourceState::Active {
                 protected_map.values().map(CatalogMetadataRefRecordV1::from).collect()
             } else {

@@ -5299,6 +5299,9 @@ fn merge_incoming_lifecycle_config(
     // document is byte-stable, so bucket metadata is written once, not on
     // every broadcast.
     let local_expiry_updated_at = local.as_ref().and_then(|config| config.expiry_updated_at.clone());
+    let transition_default_minimum_object_size = local
+        .as_ref()
+        .and_then(|config| config.transition_default_minimum_object_size);
     let mut rules: Vec<rustfs_gateway_types::persistence::PersistedLifecycleRule> = Vec::new();
     for mut rule in local.into_iter().flat_map(|config| config.rules) {
         let id = rule.id.clone().unwrap_or_default();
@@ -5340,6 +5343,7 @@ fn merge_incoming_lifecycle_config(
     }
 
     Ok(Some(rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
+        transition_default_minimum_object_size,
         rules,
         // Record the expiry axis the staleness guard compares on. (The PUT
         // path stamps `expiry_updated_at` only when the expiry subset

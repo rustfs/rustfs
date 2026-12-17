@@ -367,6 +367,10 @@ pub(crate) fn tier_mutation_intent_record_object_name(mutation_id: Uuid) -> Resu
     tier_mutation_intent_record_object_name_with_prefix(TIER_MUTATION_INTENT_RECORD_PREFIX, mutation_id)
 }
 
+pub(super) fn tier_coordinator_mutation_intent_record_object_name(mutation_id: Uuid) -> Result<String> {
+    tier_mutation_intent_record_object_name_with_prefix(TIER_COORDINATOR_MUTATION_INTENT_RECORD_PREFIX, mutation_id)
+}
+
 fn tier_mutation_intent_record_object_name_with_prefix(prefix: &str, mutation_id: Uuid) -> Result<String> {
     if mutation_id.is_nil() {
         return Err(TierMutationIntentError::Corrupt("mutation_id is nil"));

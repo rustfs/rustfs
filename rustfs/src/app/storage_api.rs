@@ -1749,7 +1749,7 @@ pub(crate) mod admin_usecase {
     }
 
     pub(crate) use super::{admin, capacity, data_usage};
-    pub(crate) use crate::storage::storage_api::{ECStore, EndpointServerPools};
+    pub(crate) use crate::storage::storage_api::{ECStore, EndpointServerPools, StorageError};
 }
 
 pub(crate) mod managed {

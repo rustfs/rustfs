@@ -1185,7 +1185,15 @@ pub fn build_sr_info<'a>(
     })
 }
 
+/// The canonical origin of a bucket target. An explicit `http://`/`https://`
+/// prefix on `endpoint` (a target stored before endpoints were normalized to
+/// `host[:port]`) decides the scheme, as it does for the target's client;
+/// otherwise `secure` does.
 pub fn bucket_target_endpoint_parts(secure: bool, endpoint: &str) -> String {
+    let endpoint = endpoint.trim();
+    if crate::identity::has_http_scheme(endpoint) {
+        return canonical_endpoint(endpoint);
+    }
     let scheme = if secure { "https" } else { "http" };
     canonical_endpoint(&format!("{scheme}://{endpoint}"))
 }
@@ -1254,9 +1262,12 @@ pub fn site_replication_bucket_target_for_peer(
     let host_str = parsed.host_str().ok_or_else(|| {
         S3Error::with_message(S3ErrorCode::InvalidRequest, format!("peer endpoint missing host: {}", peer.endpoint))
     })?;
-    let port = parsed.port_or_known_default().ok_or_else(|| {
-        S3Error::with_message(S3ErrorCode::InvalidRequest, format!("peer endpoint missing port: {}", peer.endpoint))
-    })?;
+    // `Url::port` is `None` for a scheme-default port; keep it implicit so the signed host
+    // matches the Host/:authority the client sends.
+    let endpoint = match parsed.port() {
+        Some(port) => format!("{host_str}:{port}"),
+        None => host_str.to_string(),
+    };
     let region = host
         .current_region()
         .filter(|region| !region.is_empty())
@@ -1273,7 +1284,7 @@ pub fn site_replication_bucket_target_for_peer(
 
     Ok(Some(SiteBucketTarget {
         source_bucket: bucket.to_string(),
-        endpoint: format!("{host_str}:{port}"),
+        endpoint,
         credentials: Some(SiteTargetCredentials {
             access_key: state.service_account_access_key.clone(),
             secret_key: service_account_secret_key.to_string(),
@@ -1458,6 +1469,7 @@ pub fn lifecycle_expiry_subset_xml(raw: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let subset = PersistedLifecycleConfiguration {
+        transition_default_minimum_object_size: None,
         rules,
         expiry_updated_at,
     };

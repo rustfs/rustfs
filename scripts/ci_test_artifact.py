@@ -100,7 +100,8 @@ def package_args(configuration):
             not isinstance(name, str) or not name or name.startswith("-") or name == "e2e_test" for name in packages
         ):
             raise ValueError("CI_PACKAGES must be a nonempty workspace package list")
-        return [part for name in sorted(set(packages)) for part in ("-p", package_spec(name))]
+        locked = locked_packages()
+        return [part for name in sorted(set(packages)) for part in ("-p", package_spec(name, locked))]
     return CONFIGURATIONS[configuration]
 
 
@@ -108,13 +109,13 @@ def locked_packages():
     return tomllib.loads((ROOT / "Cargo.lock").read_text()).get("package", [])
 
 
-def package_spec(name):
+def package_spec(name, locked):
     """Qualify a workspace package whose name also resolves to a dependency.
 
     `crates/zstd-compat` is named `zstd` to patch crates.io, so a bare `-p zstd`
     is ambiguous whenever another `zstd` version is locked.
     """
-    entries = [entry for entry in locked_packages() if entry.get("name") == name]
+    entries = [entry for entry in locked if entry.get("name") == name]
     if len(entries) <= 1:
         return name
     local = [entry for entry in entries if "source" not in entry]
@@ -199,7 +200,7 @@ def verify_execution(listing, junit, core=False):
         for case in cases:
             key = (name, case.get("name"))
             # Ignored tests may be emitted as skipped; selected tests may not.
-            if key in known - expected and case.find("skipped") is not None:
+            if key not in expected and key in known and case.find("skipped") is not None:
                 continue
             if key in seen or case.get("classname") != key[0]:
                 raise ValueError("duplicate or misplaced test execution")

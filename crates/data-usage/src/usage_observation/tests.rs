@@ -57,6 +57,7 @@ fn snapshot() -> DataUsageInfo {
     let mut observed = usage(25);
     observed.mark_observed();
     let observation = DataUsageBucketObservation {
+        local_walk_started_at: None,
         version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
         usage: observed,
         snapshot_identity: snapshot.snapshot_identity(),
@@ -160,6 +161,7 @@ fn complete_companion_projects_only_the_admin_copy_and_keeps_measurement_times()
     assert_eq!(response.objects_total_size, 25);
     assert_eq!(response.bucket_sizes["bucket"], 25);
     assert_eq!(response.last_update, canonical.last_update);
+    assert_eq!(response.usage_snapshot_authoritative_baseline, Some(canonical.snapshot_identity()));
     assert_eq!(response.usage_snapshot_bucket_observations["bucket"].completed_at, time(40));
     assert!(response.usage_snapshot_admin_projection);
     assert!(response.usage_snapshot_partial);
@@ -183,7 +185,7 @@ fn complete_companion_projects_only_the_admin_copy_and_keeps_measurement_times()
 
 #[test]
 fn invalid_companions_preserve_the_canonical_bucket() {
-    for invalid in 0..11 {
+    for invalid in 0..13 {
         let mut candidate = snapshot();
         let observation = candidate
             .usage_snapshot_bucket_observations
@@ -213,6 +215,8 @@ fn invalid_companions_preserve_the_canonical_bucket() {
                     .expect("canonical")
                     .bucket_incarnation = Some("recreated".to_string())
             }
+            11 => observation.local_walk_started_at = Some(time(41)),
+            12 => observation.local_walk_started_at = Some(time(1)),
             _ => unreachable!("bounded fixture variants"),
         }
         let before = candidate.clone();
@@ -260,6 +264,19 @@ fn companion_only_partial_keeps_legacy_maps_empty_until_admin_projection() {
     assert_eq!(candidate.objects_total_size, 25);
     assert!(candidate.usage_snapshot_partial);
     assert!(!candidate.usage_snapshot_complete);
+    assert_eq!(candidate.usage_snapshot_authoritative_baseline, None);
+}
+
+#[test]
+fn projection_preserves_the_root_of_an_already_anchored_observation() {
+    let mut candidate = snapshot();
+    let baseline = crate::DataUsageSnapshotIdentity {
+        scanner_cycle: Some(7),
+        ..candidate.snapshot_identity()
+    };
+    candidate.usage_snapshot_authoritative_baseline = Some(baseline);
+    assert_eq!(candidate.project_bucket_observations_for_admin(&incarnations()), 1);
+    assert_eq!(candidate.usage_snapshot_authoritative_baseline, Some(baseline));
 }
 
 #[test]

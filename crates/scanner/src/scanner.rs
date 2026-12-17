@@ -258,6 +258,9 @@ const CLEAN_IDLE_BACKOFF_FACTOR: u32 = 2;
 /// drive a tight retry loop.
 const SCANNER_RETRY_BASE_INTERVAL: Duration = Duration::from_secs(5);
 const SCANNER_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(30 * 60);
+// Bound elections independently of the configured scan cadence.
+const SCANNER_LEADERSHIP_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+const SCANNER_CHECKPOINT_ONLY_MAX_DURATION: Duration = Duration::from_secs(120);
 /// Probe cadence while data movement pauses the scanner. Recovery retries use
 /// the bounded backoff in `cycle_state` instead of a flat pause.
 const SCANNER_CYCLE_RECOVERY_PAUSED_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -706,12 +709,30 @@ fn record_scanner_leader_lock_state(state: &'static str) {
     .increment(1);
 }
 
-async fn finish_scanner_leader_iteration(lock_lost: bool, state: &'static str, error: String) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScannerIterationOutcome {
+    Stopped,
+    LeadershipUnavailable,
+    CheckpointOnly,
+}
+
+impl ScannerIterationOutcome {
+    fn from_lock_loss(lock_lost: bool) -> Self {
+        if lock_lost {
+            Self::LeadershipUnavailable
+        } else {
+            Self::Stopped
+        }
+    }
+}
+
+async fn finish_scanner_leader_iteration(lock_lost: bool, state: &'static str, error: String) -> ScannerIterationOutcome {
     reset_scanner_cycle_schedule();
     let liveness_already_recorded = lock_lost && !global_metrics().report().await.leader_lock_held_by_this_process;
     if !liveness_already_recorded {
         global_metrics().record_scanner_leader_liveness(state, false, error).await;
     }
+    ScannerIterationOutcome::from_lock_loss(lock_lost)
 }
 
 #[cfg(test)]
@@ -1035,12 +1056,8 @@ pub(super) fn data_usage_info_is_bootstrap_pending(info: &DataUsageInfo) -> bool
 
 pub(super) fn scanner_usage_bootstrap_marker(last_update: std::time::SystemTime, scanner_epoch: Option<u64>) -> DataUsageInfo {
     DataUsageInfo {
-        last_update: Some(last_update),
-        scanner_epoch,
-        usage_snapshot_converged: Some(false),
-        usage_snapshot_bootstrap_pending: true,
         usage_snapshot_rebuild_generation: Some(uuid::Uuid::new_v4().to_string()),
-        ..Default::default()
+        ..DataUsageInfo::bootstrap_marker(last_update, scanner_epoch)
     }
 }
 
@@ -1765,7 +1782,14 @@ where
                     .unwrap_or(SCANNER_RETRY_BASE_INTERVAL)
             } else {
                 transient_backoff.record_retryable_cycle(false);
-                randomized_cycle_delay()
+                if matches!(
+                    run_result,
+                    Ok(ScannerIterationOutcome::LeadershipUnavailable | ScannerIterationOutcome::CheckpointOnly)
+                ) {
+                    randomized_cycle_delay_for(scanner_cycle_interval().min(SCANNER_LEADERSHIP_RETRY_INTERVAL))
+                } else {
+                    randomized_cycle_delay()
+                }
             };
             if wait_for_scanner_runtime_wake_with_topology(
                 &ctx_clone,
@@ -1827,7 +1851,9 @@ impl ScannerUsageBootstrapRebuild {
 
     fn wait_plan(self, mut plan: ScannerCycleWaitPlan, convergence_retry_interval: Option<Duration>) -> ScannerCycleWaitPlan {
         if self.pending && convergence_retry_interval.is_none() {
-            plan.delay = Duration::ZERO;
+            // Startup already runs the first cycle immediately. A persistent
+            // unreadable bucket must not leave bootstrap spinning indefinitely.
+            plan.delay = plan.delay.min(Duration::from_secs(3));
         }
         plan
     }
@@ -3616,6 +3642,7 @@ where
         &mut None,
     )
     .await
+    .map(|_| ())
 }
 
 async fn current_scanner_pause_backlog_observation<S>(storeapi: &Arc<S>) -> ScannerPauseBacklogObservation
@@ -3645,6 +3672,29 @@ where
     }
 }
 
+async fn wait_for_paused_scanner_movement(
+    ctx: &CancellationToken,
+    guard: &NamespaceLockGuard,
+    movement_changed: &Notify,
+    observed_generation: u64,
+    current_generation: impl FnOnce() -> u64,
+) -> bool {
+    let movement_notification = movement_changed.notified();
+    tokio::pin!(movement_notification);
+    movement_notification.as_mut().enable();
+    // Register before reading the generation so a concurrent broadcast cannot
+    // strand the scanner in the recovery poll after movement has finished.
+    if current_generation() != observed_generation {
+        return true;
+    }
+    tokio::select! {
+        _ = ctx.cancelled() => false,
+        _ = guard.lock_lost_notified() => false,
+        _ = &mut movement_notification => true,
+        _ = tokio::time::sleep(SCANNER_CYCLE_RECOVERY_PAUSED_INTERVAL) => true,
+    }
+}
+
 async fn wait_for_scanner_data_movement_resume<S>(
     ctx: &CancellationToken,
     storeapi: &Arc<S>,
@@ -3663,15 +3713,16 @@ where
             return !ctx.is_cancelled() && !guard.is_lock_lost();
         }
 
-        let movement_changed = storeapi.scanner_data_movement_changed();
-        if storeapi.scanner_data_movement_generation() != observation.movement_generation {
-            continue;
-        }
-        tokio::select! {
-            _ = ctx.cancelled() => return false,
-            _ = guard.lock_lost_notified() => return false,
-            _ = movement_changed.notified() => {},
-            _ = tokio::time::sleep(SCANNER_CYCLE_RECOVERY_PAUSED_INTERVAL) => {},
+        if !wait_for_paused_scanner_movement(
+            ctx,
+            guard,
+            &storeapi.scanner_data_movement_changed(),
+            observation.movement_generation,
+            || storeapi.scanner_data_movement_generation(),
+        )
+        .await
+        {
+            return false;
         }
     }
 }
@@ -3694,6 +3745,103 @@ async fn finish_scanner_pause_backlog_cycle<S>(
     notify_scanner_runtime_observed_for_test(storeapi, observation);
 }
 
+async fn claim_scanner_checkpoint_epoch(
+    ctx: &CancellationToken,
+    store: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    cycle: &mut CurrentCycle,
+    revision: &mut DataUsageCacheRevision,
+    epoch: u64,
+) -> Option<u64> {
+    // Inventory progress needs a durable owner. A missing or quarantined
+    // cycle record cannot establish that owner without the usage floor.
+    if epoch == 0 || !matches!(revision, DataUsageCacheRevision::Etag(_)) {
+        return None;
+    }
+    let epoch = epoch.checked_add(1).filter(|epoch| *epoch < u64::MAX)?;
+    let saved = persist_scanner_cycle_state_for_epoch(ctx, store, cycle, revision, epoch, None).await;
+    (saved == ScannerCycleStatePersistOutcome::Saved).then_some(epoch)
+}
+
+async fn run_scanner_checkpoint_only<S: ScannerStorage>(
+    ctx: &CancellationToken,
+    store: &Arc<S>,
+    guard: &NamespaceLockGuard,
+    cycle: &mut CurrentCycle,
+    revision: &mut DataUsageCacheRevision,
+    epoch: u64,
+    error: String,
+) -> ScannerIterationOutcome {
+    let claim_ctx = ctx.child_token();
+    let claim = claim_scanner_checkpoint_epoch(&claim_ctx, store.clone(), cycle, revision, epoch);
+    let epoch = tokio::select! {
+        biased;
+        _ = guard.lock_lost_notified() => None,
+        _ = ctx.cancelled() => None,
+        result = tokio::time::timeout(SCANNER_CYCLE_EPOCH_FENCE_TIMEOUT, claim) => result.ok().flatten(),
+    };
+    claim_ctx.cancel();
+    if let Some(epoch) = epoch {
+        let _epoch = ActiveScannerLeaderEpoch::publish(epoch);
+        let _activity = ScannerActivityGuard::new();
+        let cycle_ctx = ctx.child_token();
+        let mut config = scanner_cycle_budget_config();
+        config.max_duration = Some(config.max_duration.map_or(SCANNER_CHECKPOINT_ONLY_MAX_DURATION, |limit| {
+            limit.min(SCANNER_CHECKPOINT_ONLY_MAX_DURATION)
+        }));
+        let budget = ScannerCycleBudget::new_with_runtime_progress_tracking(&cycle_ctx, config);
+        cycle.current = cycle.next;
+        cycle.started = Timestamp::now();
+        let mut metrics = ScannerCycleMetricsGuard::new(cycle.clone(), epoch, budget.remote_scan_progress()).await;
+        record_scanner_cycle_attempt(None);
+        global_metrics().record_scanner_usage_deferred("usage_floor_read_quorum");
+        await_observed_scanner_cycle(
+            global_metrics(),
+            epoch,
+            cycle.current,
+            &cycle_ctx,
+            &budget,
+            async {
+                let mut scan_mode = HealScanMode::Normal;
+                if let Some(bitrot_cycle) = scanner_bitrot_cycle() {
+                    let read = read_background_heal_info_with_epoch(store.clone()).await;
+                    let (heal_info, _) = resolve_background_heal_info_for_cycle(&read);
+                    let policy = ScannerBitrotPolicy::new(
+                        Some(bitrot_cycle),
+                        !store.setup_is_erasure_sd().await,
+                        heal_object_select_prob() as u64,
+                    );
+                    scan_mode =
+                        get_cycle_scan_mode(cycle.current, scanner_bitrot_start_for_cycle(&heal_info, cycle.started), policy);
+                }
+                let _scan_mode = ScannerScanModeGuard::new(scan_mode);
+                match crate::scanner_io::nsscanner_checkpoint_only(
+                    store.as_ref(),
+                    cycle_ctx.clone(),
+                    budget.clone(),
+                    cycle.current,
+                    epoch,
+                    scan_mode,
+                )
+                .await
+                {
+                    Ok(result) if result.has_partial_bucket_progress() => ScannerCycleOutcome::Partial,
+                    Ok(_) => ScannerCycleOutcome::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable),
+                    Err(_) => ScannerCycleOutcome::Failed,
+                }
+            },
+            guard.lock_lost_notified(),
+        )
+        .await;
+        mark_scan_cycle_idle(cycle, &mut metrics).await;
+    }
+    if guard.is_lock_lost() {
+        record_scanner_leader_lock_lost("Scanner leader lock lost during checkpoint-only work").await;
+    }
+    global_metrics().set_cycle(None).await;
+    finish_scanner_leader_iteration(guard.is_lock_lost(), "usage_floor_read_quorum", error).await;
+    ScannerIterationOutcome::CheckpointOnly
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -3709,7 +3857,7 @@ async fn run_data_scanner_with_maintenance_state<S>(
     maintenance_generation_seen: Option<u64>,
     startup: ScannerStartupToken,
     continuation: &mut Option<ScannerServiceContinuation>,
-) -> Result<(), ScannerError>
+) -> Result<ScannerIterationOutcome, ScannerError>
 where
     S: ScannerStorage,
 {
@@ -3733,7 +3881,7 @@ async fn run_data_scanner_with_maintenance_state_for_generation<S>(
     startup: ScannerStartupToken,
     continuation: &mut Option<ScannerServiceContinuation>,
     expected_topology_generation: Option<u64>,
-) -> Result<(), ScannerError>
+) -> Result<ScannerIterationOutcome, ScannerError>
 where
     S: ScannerStorage,
 {
@@ -3759,17 +3907,17 @@ async fn run_data_scanner_with_maintenance_state_for_generation_inner<S>(
     startup: ScannerStartupToken,
     continuation: &mut Option<ScannerServiceContinuation>,
     expected_topology_generation: Option<u64>,
-) -> Result<(), ScannerError>
+) -> Result<ScannerIterationOutcome, ScannerError>
 where
     S: ScannerStorage,
 {
     if storeapi.scanner_topology_retired() {
-        return Ok(());
+        return Ok(ScannerIterationOutcome::Stopped);
     }
     let (ctx, _topology_watch_guard) = match (expected_topology_generation, storeapi.scanner_topology_generation_watcher()) {
         (Some(expected_generation), Some(mut watcher)) => {
             if *watcher.borrow() > expected_generation || storeapi.scanner_topology_retired() {
-                return Ok(());
+                return Ok(ScannerIterationOutcome::Stopped);
             }
             let generation_ctx = ctx.child_token();
             let cancel = generation_ctx.clone();
@@ -3797,7 +3945,7 @@ where
     let previous = continuation.take();
     let store_id = storeapi.scanner_store_id();
     if scanner_reset_yield_remaining(store_id).is_some() {
-        return Ok(());
+        return Ok(ScannerIterationOutcome::Stopped);
     }
     reset_scanner_cycle_schedule();
     // Normal scanner entry is an attempt, not evidence of leadership, coverage, or publication.
@@ -3836,6 +3984,7 @@ where
                             state = "contended",
                             "Scanner leader lock contended"
                         );
+                        return Ok(ScannerIterationOutcome::LeadershipUnavailable);
                     }
                     ScannerLeaderLockFailure::Failed(error) => {
                         record_scanner_leader_lock_state("acquire_failed");
@@ -3854,7 +4003,7 @@ where
                         );
                     }
                 }
-                return Ok(());
+                return Ok(ScannerIterationOutcome::Stopped);
             }
         },
         Err(e) => {
@@ -3872,19 +4021,19 @@ where
                 error = %e,
                 "Scanner leader lock creation failed"
             );
-            return Ok(());
+            return Ok(ScannerIterationOutcome::Stopped);
         }
     };
     if ctx.is_cancelled() {
         global_metrics().set_cycle(None).await;
-        return Ok(());
+        return Ok(ScannerIterationOutcome::Stopped);
     }
     let (ctx, _reset_yield_guard) = register_scanner_leader_yield(store_id, &ctx);
     if ctx.is_cancelled() {
         drop(guard);
         global_metrics().set_cycle(None).await;
         finish_scanner_leader_iteration(false, "yielded", String::new()).await;
-        return Ok(());
+        return Ok(ScannerIterationOutcome::Stopped);
     }
     let pause_backlog_now = scanner_pause_backlog_now();
     let mut pause_backlog = match ScannerPauseBacklogController::claim(storeapi.clone(), pause_backlog_now).await {
@@ -3904,7 +4053,7 @@ where
     };
     if !wait_for_scanner_data_movement_resume(&ctx, &storeapi, &guard, &mut pause_backlog).await {
         global_metrics().set_cycle(None).await;
-        return Ok(());
+        return Ok(ScannerIterationOutcome::from_lock_loss(guard.is_lock_lost()));
     }
     #[cfg(test)]
     notify_scanner_startup_observed_for_test().await;
@@ -3925,8 +4074,7 @@ where
     if clean_idle_topology_supported && maintenance_generation_seen.is_none() {
         let Some((features, generation)) = detect_stable_scanner_maintenance_features(&ctx, &storeapi).await else {
             global_metrics().set_cycle(None).await;
-            finish_scanner_leader_iteration(false, "stopped", String::new()).await;
-            return Ok(());
+            return Ok(finish_scanner_leader_iteration(false, "stopped", String::new()).await);
         };
         maintenance_features = features;
         maintenance_generation_seen = Some(generation);
@@ -3960,8 +4108,7 @@ where
             }
             ScannerCycleStateStartup::Blocked => {
                 global_metrics().set_cycle(None).await;
-                finish_scanner_leader_iteration(false, "stopped", String::new()).await;
-                return Ok(());
+                return Ok(finish_scanner_leader_iteration(false, "stopped", String::new()).await);
             }
             ScannerCycleStateStartup::Transient(err) => {
                 global_metrics().set_cycle(None).await;
@@ -3970,6 +4117,20 @@ where
             }
         };
     let mut usage_floor_result = persisted_usage_floor_for_startup(storeapi.clone(), true).await;
+    if let Err(err @ ScannerError::UsageFloorQuorum { .. }) = &usage_floor_result
+        && !rebuild_from_quarantine
+    {
+        return Ok(run_scanner_checkpoint_only(
+            &ctx,
+            &storeapi,
+            &guard,
+            &mut cycle_info,
+            &mut cycle_revision,
+            leader_epoch,
+            err.to_string(),
+        )
+        .await);
+    }
     if usage_floor_result.is_err() {
         match recover_dual_corrupt_scanner_state(storeapi.clone(), &cycle_revision, || {
             !ctx.is_cancelled() && !guard.is_lock_lost()
@@ -4031,8 +4192,7 @@ where
             );
             record_scanner_usage_floor_failure(error.clone());
             global_metrics().set_cycle(None).await;
-            finish_scanner_leader_iteration(false, "usage_floor_load_failed", error).await;
-            return Ok(());
+            return Ok(finish_scanner_leader_iteration(false, "usage_floor_load_failed", error).await);
         }
     };
     let (allow_usage_floor_bootstrap_pending, usage_floor_cycle_reset_policy) = prepare_cycle_for_usage_floor_startup(
@@ -4051,8 +4211,7 @@ where
         PersistedUsageFloorStartup::Missing => {
             if ctx.is_cancelled() || guard.is_lock_lost() {
                 global_metrics().set_cycle(None).await;
-                finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
-                return Ok(());
+                return Ok(finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await);
             }
 
             let bootstrap_ctx = ctx.child_token();
@@ -4076,13 +4235,11 @@ where
                         "Scanner stopped because the usage baseline bootstrap could not be initialized"
                     );
                     global_metrics().set_cycle(None).await;
-                    finish_scanner_leader_iteration(false, "usage_floor_bootstrap_failed", err.to_string()).await;
-                    return Ok(());
+                    return Ok(finish_scanner_leader_iteration(false, "usage_floor_bootstrap_failed", err.to_string()).await);
                 }
                 None => {
                     global_metrics().set_cycle(None).await;
-                    finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
-                    return Ok(());
+                    return Ok(finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await);
                 }
             }
         }
@@ -4090,8 +4247,7 @@ where
 
     if ctx.is_cancelled() || guard.is_lock_lost() {
         global_metrics().set_cycle(None).await;
-        finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
-        return Ok(());
+        return Ok(finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await);
     }
     let previous_revision = cycle_revision.clone();
     let claim_ctx = ctx.child_token();
@@ -4113,13 +4269,11 @@ where
     if guard.is_lock_lost() {
         record_scanner_leader_lock_lost("Scanner leader lock lost while claiming the leadership epoch").await;
         global_metrics().set_cycle(None).await;
-        finish_scanner_leader_iteration(true, "lost", String::new()).await;
-        return Ok(());
+        return Ok(finish_scanner_leader_iteration(true, "lost", String::new()).await);
     }
     if ctx.is_cancelled() {
         global_metrics().set_cycle(None).await;
-        finish_scanner_leader_iteration(false, "stopped", String::new()).await;
-        return Ok(());
+        return Ok(finish_scanner_leader_iteration(false, "stopped", String::new()).await);
     }
     if !leadership_claimed {
         let observation = current_scanner_pause_backlog_observation(&storeapi).await;
@@ -4133,7 +4287,7 @@ where
                 ));
             }
             global_metrics().set_cycle(None).await;
-            return Ok(());
+            return Ok(ScannerIterationOutcome::from_lock_loss(guard.is_lock_lost()));
         }
         error!(
             target: "rustfs::scanner",
@@ -4145,8 +4299,9 @@ where
             "Scanner stopped because the leadership epoch could not be claimed"
         );
         global_metrics().set_cycle(None).await;
-        finish_scanner_leader_iteration(false, "epoch_claim_failed", "leadership epoch claim failed".to_string()).await;
-        return Ok(());
+        return Ok(
+            finish_scanner_leader_iteration(false, "epoch_claim_failed", "leadership epoch claim failed".to_string()).await,
+        );
     }
     let _published_leader_epoch = ActiveScannerLeaderEpoch::publish(leader_epoch);
     let service_cohort = previous
@@ -4173,8 +4328,7 @@ where
             "Scanner usage floor recovery marker cleanup was deferred"
         );
         global_metrics().set_cycle(None).await;
-        finish_scanner_leader_iteration(false, "usage_floor_recovery_pending", error).await;
-        return Ok(());
+        return Ok(finish_scanner_leader_iteration(false, "usage_floor_recovery_pending", error).await);
     }
     if usage_floor_startup == PersistedUsageFloorStartup::RecoveredLegacyIncompleteFence {
         record_scanner_leader_epoch_healthy(leader_epoch);
@@ -4204,8 +4358,7 @@ where
         if guard.is_lock_lost() {
             record_scanner_leader_lock_lost("Scanner leader lock lost before the initial cycle").await;
             global_metrics().set_cycle(None).await;
-            finish_scanner_leader_iteration(true, "lost", String::new()).await;
-            return Ok(());
+            return Ok(finish_scanner_leader_iteration(true, "lost", String::new()).await);
         }
         let cycle_ctx = ctx.child_token();
         let cycle_budget = ScannerCycleBudget::new_with_runtime_progress_tracking(&cycle_ctx, scanner_cycle_budget_config());
@@ -4239,13 +4392,11 @@ where
             ScannerCycleWaitOutcome::LockLost => {
                 record_scanner_leader_lock_lost("Scanner leader lock lost during the initial cycle").await;
                 global_metrics().set_cycle(None).await;
-                finish_scanner_leader_iteration(true, "lost", String::new()).await;
-                return Ok(());
+                return Ok(finish_scanner_leader_iteration(true, "lost", String::new()).await);
             }
             ScannerCycleWaitOutcome::Cancelled => {
                 global_metrics().set_cycle(None).await;
-                finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
-                return Ok(());
+                return Ok(finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await);
             }
             ScannerCycleWaitOutcome::Deadline { worker_stopped } => {
                 *continuation = handle_scanner_cycle_deadline(
@@ -4263,8 +4414,7 @@ where
                     &mut guard,
                 )
                 .await;
-                finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
-                return Ok(());
+                return Ok(finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await);
             }
         };
         finish_scanner_pause_backlog_cycle(&mut pause_backlog, &storeapi, initial_pause_backlog_attempt, initial_outcome).await;
@@ -4306,12 +4456,12 @@ where
                     record_scanner_leader_lock_lost("Scanner leader lock lost while reloading cycle state").await;
                     global_metrics().set_cycle(None).await;
                     finish_scanner_leader_iteration(true, "lost", String::new()).await;
-                    return Ok(());
+                    return Ok(ScannerIterationOutcome::Stopped);
                 }
                 ReloadCycleStateOutcome::Cancelled => {
                     global_metrics().set_cycle(None).await;
                     finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
-                    return Ok(());
+                    return Ok(ScannerIterationOutcome::Stopped);
                 }
             }
         }
@@ -4327,8 +4477,7 @@ where
         if guard.is_lock_lost() {
             record_scanner_leader_lock_lost("Scanner leader lock lost during the initial cycle").await;
             global_metrics().set_cycle(None).await;
-            finish_scanner_leader_iteration(true, "lost", String::new()).await;
-            return Ok(());
+            return Ok(finish_scanner_leader_iteration(true, "lost", String::new()).await);
         }
         let runtime_config = resolve_scanner_runtime_config();
         let scanner_activity_observation = if scanner_activity_probe_required(
@@ -4611,12 +4760,12 @@ where
                     record_scanner_leader_lock_lost("Scanner leader lock lost while reloading cycle state").await;
                     global_metrics().set_cycle(None).await;
                     finish_scanner_leader_iteration(true, "lost", String::new()).await;
-                    return Ok(());
+                    return Ok(ScannerIterationOutcome::Stopped);
                 }
                 ReloadCycleStateOutcome::Cancelled => {
                     global_metrics().set_cycle(None).await;
                     finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
-                    return Ok(());
+                    return Ok(ScannerIterationOutcome::Stopped);
                 }
             }
         }
@@ -4680,13 +4829,11 @@ where
             ScannerCycleWaitOutcome::LockLost => {
                 record_scanner_leader_lock_lost("Scanner leader lock lost during a scanner cycle").await;
                 global_metrics().set_cycle(None).await;
-                finish_scanner_leader_iteration(true, "lost", String::new()).await;
-                return Ok(());
+                return Ok(finish_scanner_leader_iteration(true, "lost", String::new()).await);
             }
             ScannerCycleWaitOutcome::Cancelled => {
                 global_metrics().set_cycle(None).await;
-                finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
-                return Ok(());
+                return Ok(finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await);
             }
             ScannerCycleWaitOutcome::Deadline { worker_stopped } => {
                 *continuation = handle_scanner_cycle_deadline(
@@ -4704,8 +4851,7 @@ where
                     &mut guard,
                 )
                 .await;
-                finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
-                return Ok(());
+                return Ok(finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await);
             }
         };
         finish_scanner_pause_backlog_cycle(&mut pause_backlog, &storeapi, pause_backlog_attempt, outcome).await;
@@ -4747,12 +4893,12 @@ where
                     record_scanner_leader_lock_lost("Scanner leader lock lost while reloading cycle state").await;
                     global_metrics().set_cycle(None).await;
                     finish_scanner_leader_iteration(true, "lost", String::new()).await;
-                    return Ok(());
+                    return Ok(ScannerIterationOutcome::Stopped);
                 }
                 ReloadCycleStateOutcome::Cancelled => {
                     global_metrics().set_cycle(None).await;
                     finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
-                    return Ok(());
+                    return Ok(ScannerIterationOutcome::Stopped);
                 }
             }
         }
@@ -4857,7 +5003,7 @@ where
     }
 
     global_metrics().set_cycle(None).await;
-    finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
+    let outcome = finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
 
     debug!(
         target: "rustfs::scanner",
@@ -4868,7 +5014,7 @@ where
         "Scanner runtime stopped"
     );
 
-    Ok(())
+    Ok(outcome)
 }
 
 const SCANNER_CYCLE_STATE_RELOAD_MAX_ATTEMPTS: usize = 4;
@@ -5527,11 +5673,11 @@ pub(crate) use activity::scanner_node_activity_for_tests;
 pub use activity::scanner_topology_digest;
 pub(crate) use activity::{
     LOCAL_SCANNER_ACTIVITY_NODE, ScannerActivityGuardrailVeto, ScannerActivitySnapshot, ScannerDirtyUsageAcknowledgement,
-    ScannerDirtyUsageAcknowledgementKind, probe_scanner_activity, scanner_activity_allows_usage_publication,
-    scanner_activity_bucket_reuse_digest, scanner_activity_coverage_digest, scanner_activity_dirty_usage_state_for_host,
-    scanner_activity_guardrail_veto, scanner_activity_publication_lease_targets, scanner_activity_snapshot_digest,
-    scanner_activity_structural_digest, scanner_activity_usage_watch_structure_digest, scanner_dirty_usage_acknowledgements,
-    scanner_peer_dirty_usage_moved,
+    ScannerDirtyUsageAcknowledgementKind, probe_scanner_activity, scanner_activity_allows_read_only_handoff,
+    scanner_activity_allows_usage_publication, scanner_activity_bucket_reuse_digest, scanner_activity_coverage_digest,
+    scanner_activity_dirty_usage_state_for_host, scanner_activity_guardrail_veto, scanner_activity_publication_lease_targets,
+    scanner_activity_snapshot_digest, scanner_activity_structural_digest, scanner_activity_usage_watch_structure_digest,
+    scanner_dirty_usage_acknowledgements, scanner_peer_dirty_usage_moved,
 };
 pub(crate) use activity::{ScannerCycleOutcome, scanner_cycle_outcome_with_pending_maintenance};
 pub use backlog::{

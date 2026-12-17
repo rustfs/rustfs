@@ -7683,6 +7683,9 @@ mod tests {
         use rustfs_heal_contracts::heal_channel::HealOpts;
 
         let (_dirs, store) = isolated_store_over_temp_disks().await;
+        // Only the explicit recovery below should own the rename hook and advance the generation.
+        store.background_cancel_token().expect("fixture background token").cancel();
+        tokio::task::yield_now().await;
         init_bucket_metadata_sys(store.clone(), Vec::new()).await;
         let bucket = "recover-owned-timeout";
         store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();

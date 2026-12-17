@@ -506,8 +506,10 @@ impl DefaultMultipartUsecase {
         let mut quota_enabled = false;
         if let Some(metadata_sys) = quota_metadata_sys.as_ref() {
             let quota_checker = QuotaChecker::new(metadata_sys.clone());
-            let check_result =
-                map_quota_check_outcome(&bucket, quota_checker.check_quota(&bucket, QuotaOperation::PutObject, 0).await)?;
+            let check_result = map_quota_check_outcome(
+                &bucket,
+                quota_checker.check_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 0).await,
+            )?;
             quota_enabled = check_result.quota_limit.is_some();
             apply_quota_admission(&mut opts, &check_result)?;
         }

@@ -29,6 +29,7 @@ use super::global::{AppContext, get_global_app_context};
 use crate::app::storage_api::context::{BootstrapLocalTarget, ECStore, InstanceContext};
 use crate::storage_api::cluster::EndpointServerPools;
 use arc_swap::ArcSwapOption;
+use std::borrow::Borrow;
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -76,21 +77,33 @@ impl HealTopologyFingerprintCache {
 }
 
 /// Late-bound, per-server handle to the application context.
-#[derive(Default)]
 pub struct ServerContextSlot {
-    pub(crate) text_build_notify: Arc<tokio::sync::Notify>,
+    pub(crate) text_build_requests: Arc<rustfs_table_catalog::VectorTextBuildRequests>,
+    // Prove Send and Sync for the storage graph once at construction. Otherwise
+    // rustc repeats that work for each handler future carrying a request.
+    bindings: Box<dyn Borrow<ServerBindings> + Send + Sync>,
+    heal_topology_fingerprint: Arc<HealTopologyFingerprintCache>,
+}
+
+#[derive(Default)]
+struct ServerBindings {
     app_context: ArcSwapOption<AppContext>,
     instance_ctx: Option<Arc<InstanceContext>>,
     #[cfg(feature = "internode-transport")]
     peer_control: std::sync::Weak<crate::app::storage_api::context::InstalledControlService>,
-    heal_topology_fingerprint: Arc<HealTopologyFingerprintCache>,
+}
+
+impl Default for ServerContextSlot {
+    fn default() -> Self {
+        Self::with_bindings(ServerBindings::default())
+    }
 }
 
 // Manual Debug: AppContext is not Debug, so summarize installation state.
 impl std::fmt::Debug for ServerContextSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerContextSlot")
-            .field("app_context_installed", &self.app_context.load().is_some())
+            .field("app_context_installed", &self.bindings().app_context.load().is_some())
             .field("heal_topology_fingerprint_initialized", &self.heal_topology_fingerprint.is_initialized())
             .finish()
     }
@@ -107,27 +120,28 @@ impl rustfs_table_catalog::CatalogServerContext for ServerContextSlot {
 }
 
 impl ServerContextSlot {
-    pub(crate) fn notify_text_build(&self) {
-        self.text_build_notify.notify_one();
+    pub fn new() -> Arc<Self> {
+        Arc::default()
     }
 
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            text_build_notify: Arc::default(),
-            app_context: ArcSwapOption::const_empty(),
-            instance_ctx: None,
-            #[cfg(feature = "internode-transport")]
-            peer_control: std::sync::Weak::new(),
+    fn with_bindings(bindings: ServerBindings) -> Self {
+        Self {
+            text_build_requests: Arc::default(),
+            bindings: Box::new(bindings),
             heal_topology_fingerprint: Arc::new(HealTopologyFingerprintCache::new()),
-        })
+        }
+    }
+
+    fn bindings(&self) -> &ServerBindings {
+        self.bindings.as_ref().borrow()
     }
 
     /// Bind the listener to its foundation before it can accept requests.
     pub fn with_instance_context(ctx: Arc<InstanceContext>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::with_bindings(ServerBindings {
             instance_ctx: Some(ctx),
-            ..Self::default()
-        })
+            ..ServerBindings::default()
+        }))
     }
 
     #[cfg(feature = "internode-transport")]
@@ -135,16 +149,16 @@ impl ServerContextSlot {
         ctx: Arc<InstanceContext>,
         control: Option<&Arc<crate::app::storage_api::context::InstalledControlService>>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::with_bindings(ServerBindings {
             instance_ctx: Some(ctx),
             peer_control: control.map(Arc::downgrade).unwrap_or_default(),
-            ..Self::default()
-        })
+            ..ServerBindings::default()
+        }))
     }
 
     #[cfg(feature = "internode-transport")]
     pub(crate) fn peer_control(&self) -> Option<Arc<crate::app::storage_api::context::InstalledControlService>> {
-        self.peer_control.upgrade()
+        self.bindings().peer_control.upgrade()
     }
 
     /// Install this server's application context (once). Returns `false` if
@@ -166,7 +180,10 @@ impl ServerContextSlot {
                 "application context does not belong to this server foundation",
             ));
         }
-        let previous = self.app_context.compare_and_swap(&None::<Arc<AppContext>>, Some(context));
+        let previous = self
+            .bindings()
+            .app_context
+            .compare_and_swap(&None::<Arc<AppContext>>, Some(context));
         if previous.is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -189,10 +206,11 @@ impl ServerContextSlot {
             ));
         }
         loop {
-            let current = self.app_context.load_full().ok_or_else(|| {
+            let current = self.bindings().app_context.load_full().ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "server application context is not installed yet")
             })?;
             let prev = self
+                .bindings()
                 .app_context
                 .compare_and_swap(&Some(Arc::clone(&current)), Some(Arc::clone(&context)));
             if prev.as_ref().is_some_and(|observed| Arc::ptr_eq(observed, &current)) {
@@ -203,21 +221,22 @@ impl ServerContextSlot {
 
     /// Immutable, restricted startup capability; never resolves an ambient store.
     pub fn bootstrap_target(&self) -> Option<BootstrapLocalTarget> {
-        self.instance_ctx.clone().map(BootstrapLocalTarget::new)
+        self.bindings().instance_ctx.clone().map(BootstrapLocalTarget::new)
     }
 
     /// Pin the listener's endpoint topology, including before application startup completes.
     pub(crate) fn transport_endpoint_snapshot(&self) -> Option<Arc<EndpointServerPools>> {
         self.installed_object_store()
             .and_then(|store| store.instance_endpoint_snapshot())
-            .or_else(|| self.instance_ctx.as_ref()?.endpoint_snapshot())
+            .or_else(|| self.bindings().instance_ctx.as_ref()?.endpoint_snapshot())
     }
 
     pub(crate) fn subscribe_transport_topology(&self) -> Option<watch::Receiver<u64>> {
         self.installed_object_store()
             .map(|store| store.subscribe_topology_generation())
             .or_else(|| {
-                self.instance_ctx
+                self.bindings()
+                    .instance_ctx
                     .as_ref()
                     .map(|instance| instance.subscribe_topology_generation())
             })
@@ -228,7 +247,7 @@ impl ServerContextSlot {
     /// Request-scoped resolution must use this accessor so an empty slot never
     /// resolves through another server's ambient context.
     pub fn installed_app_context(&self) -> Option<Arc<AppContext>> {
-        self.app_context.load_full()
+        self.bindings().app_context.load_full()
     }
 
     /// This server's installed object store, if startup has completed.

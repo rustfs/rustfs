@@ -164,6 +164,8 @@ Historical `RUSTFS_STARTUP_TOPOLOGY_RETRY_MAX_DELAY` values of `0` or `0ms`
 are replaced with the safe default retry cap instead of causing a busy loop or
 blocking a direct upgrade.
 
+Credential Secret changes trigger a pod rollout automatically: the chart sets a `checksum/secret` pod annotation derived from the rendered chart-managed Secret, or from the live Secret data returned by Helm lookup when `secret.existingSecret` is set. An explicit `podAnnotations` entry with the same key overrides the generated value.
+
 Upgrade the chart and RustFS image together. An older image that does not
 recognize `RUSTFS_LOCAL_ENDPOINT_HOST` retains its previous DNS-based startup
 behavior.
@@ -188,6 +190,7 @@ behavior.
 | config.rustfs.obs_environment | string | `"development"` |  |
 | config.rustfs.obs_log_directory | string | `"/logs"` | Log directory inside the RustFS container. Set to `""` to disable log PVCs and mounts. |
 | config.rustfs.region | string | `"us-east-1"` |  |
+| config.rustfs.replication.max_uploads_per_endpoint | string | `""` | Object versions each node uploads at once to one remote replication endpoint, set as `RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT`. Empty or `0` leaves uploads bounded only by the replication workers; set it for targets behind a slow link (see `docs/operations/replication-outbound-transport.md`). |
 | config.rustfs.target_store_dir | string | `""` | Absolute root for notify and audit target queues that keep the default `queue_dir`, set as `RUSTFS_TARGET_STORE_DIR`; queues move to `<root>/events` and `<root>/audit`. Empty keeps the image layout, where `/opt/rustfs/events` and `/opt/rustfs/audit` link into `/data/.rustfs`. |
 | config.rustfs.volumes | string | `""` | Explicit distributed volume topology. When empty, the chart generates the topology and normally injects `RUSTFS_LOCAL_ENDPOINT_HOST`; custom topologies must configure local endpoint identity explicitly when needed. |
 | config.rustfs.log_rotation.size | int | `"100"` | Default log rotation size mb for rustfs. |
@@ -299,7 +302,7 @@ uer. `ClusterIssuer` or `Issuer`. |
 | pdb.create | bool | `false` | Enable/disable a Pod Disruption Budget creation |
 | pdb.maxUnavailable | string | `1` |  |
 | pdb.minAvailable | string | `""` |  |
-| podAnnotations | object | `{}` |  |
+| podAnnotations | object | `{}` | Annotations to add to pods. The chart also sets `checksum/secret` so credential Secret changes roll the pods; a `checksum/secret` entry here overrides the generated value. |
 | pools.enabled | bool | `false` | Enable multiple server pools (capacity expansion, distributed mode only). |
 | pools.list | list | `[]` | One entry per pool; entries may set `replicaCount` (>= 2) and `storageclass`, omitted fields inherit top-level values. Append-only. |
 | podLabels | object | `{}` |  |

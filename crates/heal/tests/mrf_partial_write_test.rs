@@ -2032,6 +2032,25 @@ async fn partial_write_sigkill_replay_scenario(protected: bool) {
     manager.start().await.expect("restarted scheduler should start");
     mrf_queue::spawn_mrf_consumer(manager.clone());
     assert!(snapshot_contains("crash.bin").await, "restart must find durable responsibility");
+    let replayed_id = std::cell::Cell::new(None);
+    if protected {
+        assert!(
+            wait_until(|| async {
+                let Ok(page) = mrf_queue::management::list_active_responsibilities(None, 16).await else {
+                    return false;
+                };
+                replayed_id.set(
+                    page.responsibilities
+                        .iter()
+                        .find(|row| row.bucket == "partial-crash" && row.object == "crash.bin")
+                        .map(|row| row.responsibility_id),
+                );
+                replayed_id.get().is_some()
+            })
+            .await,
+            "the replayed owner must be active before the missing disk returns"
+        );
+    }
     *set.disks.write().await = all.iter().cloned().map(Some).collect();
     let healed = wait_until(|| async { replicas(&all, "partial-crash", "crash.bin", None, false).await == 4 }).await;
     assert!(
@@ -2042,15 +2061,23 @@ async fn partial_write_sigkill_replay_scenario(protected: bool) {
     );
     assert_payload(&env, "partial-crash", "crash.bin", None, b"durable partial write across SIGKILL").await;
     if protected {
+        let id = replayed_id.get().expect("replayed responsibility");
         assert!(
             wait_until(|| async {
+                // The empty checkpoint anchors the retained proof until it expires.
                 inspect_local_committed_snapshot(SNAPSHOT_LIMIT)
                     .await
                     .expect("valid checkpoint")
-                    .is_none()
+                    .is_some_and(|snapshot| snapshot.payload().is_empty())
+                    && mrf_queue::management::diagnostics(id)
+                        .await
+                        .is_ok_and(|report| report.terminal.is_some_and(|proof| proof.state == "repair_evidence"))
+                    && mrf_queue::management::responsibility(id)
+                        .await
+                        .is_ok_and(|row| row.responsibility.is_none())
             })
             .await,
-            "replayed responsibility must be released only after verified repair"
+            "replay must discharge the exact owner and retain verified repair evidence"
         );
     } else {
         // A repair can finish before the next legacy check parks its responsibility.

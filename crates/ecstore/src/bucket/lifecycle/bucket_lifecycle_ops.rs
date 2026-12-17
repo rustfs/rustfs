@@ -4257,13 +4257,7 @@ pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo,
 
     let object_opts = object_infos
         .iter()
-        .map(|object| {
-            let mut opts = lifecycle::object_opts_from_object_info(object);
-            if configs.hourly.is_some() {
-                opts.hourly_logical_size = object.get_actual_size().ok();
-            }
-            opts
-        })
+        .map(|object| lifecycle_opts_for_policy(object, &lifecycle, configs.hourly.is_some()))
         .collect::<Vec<ObjectOpts>>();
     let lock_config = configs.object_lock;
     let evaluator_lock_config = lock_config.clone();
@@ -4822,13 +4816,7 @@ async fn enqueue_expiry_for_existing_object_group(context: &mut ExistingObjectEx
 
     let object_opts = object_infos
         .iter()
-        .map(|object| {
-            let mut opts = lifecycle::object_opts_from_object_info(object);
-            if context.hourly.is_some() {
-                opts.hourly_logical_size = object.get_actual_size().ok();
-            }
-            opts
-        })
+        .map(|object| lifecycle_opts_for_policy(object, &context.lc, context.hourly.is_some()))
         .collect::<Vec<ObjectOpts>>();
     let evaluator_lock_config = context.lock_config.clone();
     let events = match Evaluator::new(context.lc.clone())
@@ -5048,7 +5036,7 @@ async fn enqueue_transition_with_lifecycle_report(
         return false;
     }
 
-    let event = lc.eval(&oi.to_lifecycle_opts()).await;
+    let event = lc.eval(&lifecycle_opts_for_policy(oi, lc, false)).await;
     match event.action {
         IlmAction::TransitionAction | IlmAction::TransitionVersionAction => {
             if oi.delete_marker || oi.is_dir {
@@ -5102,7 +5090,7 @@ async fn enqueue_transition_with_lifecycle(
     src: &LcEventSrc,
     notification_bucket_incarnation: Option<Uuid>,
 ) -> bool {
-    let event = lc.eval(&oi.to_lifecycle_opts()).await;
+    let event = lc.eval(&lifecycle_opts_for_policy(oi, lc, false)).await;
     match event.action {
         IlmAction::TransitionAction | IlmAction::TransitionVersionAction => {
             if oi.delete_marker || oi.is_dir {
@@ -5720,6 +5708,14 @@ pub async fn put_restore_opts(
     })
 }
 
+fn lifecycle_opts_for_policy(oi: &ObjectInfo, policy: &PersistedLifecycleConfiguration, hourly: bool) -> ObjectOpts {
+    let mut opts = oi.to_lifecycle_opts();
+    if hourly || policy.transition_default_minimum_object_size.is_some() {
+        opts.hourly_logical_size = oi.get_actual_size().ok().filter(|size| *size >= 0);
+    }
+    opts
+}
+
 pub trait LifecycleOps {
     fn to_lifecycle_opts(&self) -> lifecycle::ObjectOpts;
     fn is_remote(&self) -> bool;
@@ -5824,7 +5820,7 @@ pub async fn eval_action_from_lifecycle(
     lock_config: Option<&ObjectLockConfiguration>,
     oi: &ObjectInfo,
 ) -> lifecycle::Event {
-    let lifecycle_opts = oi.to_lifecycle_opts();
+    let lifecycle_opts = lifecycle_opts_for_policy(oi, lc, false);
     let event = lc.eval(&lifecycle_opts).await;
     debug!(
         event = EVENT_LIFECYCLE_SCAN_SKIPPED,
@@ -10300,6 +10296,7 @@ mod tests {
     #[test]
     fn lifecycle_rule_has_date_expiration_detects_enabled_date_rule() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -10830,6 +10827,7 @@ mod tests {
     fn existing_date_expiry_grace_counts_time_since_policy_update() {
         let now = rustfs_lifecycle::parse_lifecycle_date("2026-01-10T00:00:10Z").expect("fixed clock");
         let config = |stamp: &str| PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: Some(stamp.to_owned()),
             ..Default::default()
         };
@@ -10978,6 +10976,7 @@ mod tests {
 
     fn expired_delete_marker_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -10999,6 +10998,7 @@ mod tests {
 
     fn latest_expiration_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -11020,6 +11020,7 @@ mod tests {
 
     fn current_and_noncurrent_expiration_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -11044,6 +11045,7 @@ mod tests {
 
     fn all_versions_expiration_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -11086,6 +11088,7 @@ mod tests {
 
     fn latest_transition_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -11227,6 +11230,40 @@ mod tests {
         let queued = enqueue_transition_with_lifecycle(&object, &lc, &LcEventSrc::Scanner, None).await;
 
         assert!(!queued);
+    }
+
+    #[tokio::test]
+    async fn manual_transition_minimum_uses_logical_bytes_and_defers_invalid_sizes() {
+        let policy = rustfs_gateway_types::persistence::parse_lifecycle_legacy_dates(
+            b"<LifecycleConfiguration><TransitionDefaultMinimumObjectSize>all_storage_classes_128K</TransitionDefaultMinimumObjectSize>\
+            <Rule><ID>size</ID><Status>Enabled</Status><Transition><Days>1</Days><StorageClass>WARM</StorageClass></Transition>\
+            </Rule></LifecycleConfiguration>"
+        ).expect("stored policy");
+        let options = ManualTransitionRunOptions {
+            dry_run: true,
+            ..Default::default()
+        };
+        for (physical, logical, eligible) in [(1_000_000, 131_071, false), (32_768, 131_072, true), (1_000_000, -2, false)] {
+            let object = ObjectInfo {
+                size: physical,
+                actual_size: logical,
+                ..current_object(ReplicationStatusType::Completed)
+            };
+            let mut report = ManualTransitionRunReport::new(&object.bucket, &options);
+            let handled = enqueue_transition_with_lifecycle_report(
+                None,
+                &object,
+                &policy,
+                &LcEventSrc::Scanner,
+                &options,
+                &mut report,
+                None,
+            )
+            .await;
+            assert_eq!(handled, eligible, "physical={physical}, logical={logical}");
+            assert_eq!(report.dry_run_eligible, if eligible { 1 } else { 0 });
+            assert_eq!(report.enqueued, 0);
+        }
     }
 
     #[tokio::test]
@@ -15012,6 +15049,7 @@ mod tests {
     #[tokio::test]
     async fn restored_copy_expiry_is_not_blocked_by_retention() {
         let lifecycle = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: Vec::new(),
         };
