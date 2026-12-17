@@ -224,7 +224,11 @@ fn is_server_config_decrypt_error(err: &Error) -> bool {
 
 pub const STORAGE_CLASS_SUB_SYS: &str = "storage_class";
 
-pub const COMMA_SEPARATED_LISTS: &[&str] = &[rustfs_config::oidc::OIDC_SCOPES, rustfs_config::oidc::OIDC_OTHER_AUDIENCES];
+pub const COMMA_SEPARATED_LISTS: &[&str] = &[
+    rustfs_config::oidc::OIDC_SCOPES,
+    rustfs_config::oidc::OIDC_OTHER_AUDIENCES,
+    rustfs_config::oidc::OIDC_ALLOWED_GROUPS,
+];
 
 type ServerConfigDecryptFn = crate::bucket::migration::LegacyBlobDecryptFn;
 
