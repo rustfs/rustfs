@@ -3588,15 +3588,8 @@ pub struct DeleteRecoveryInspection {
     pub fingerprint: DeleteRecoveryDigest,
 }
 
-pub(crate) fn certified_marker(authority: &DeleteRecoveryJournal, incarnation: Uuid) -> Option<DeleteRecoveryVersionIdentity> {
-    if !authority.data_dirs.is_empty() || !authority.deleted_versions.is_empty() {
-        return None;
-    }
-    marker_identity(authority, incarnation)
-}
-
-// Recognizing an applied replacement does not authorize skipping the old
-// object's data cleanup. Only certified_marker permits metadata-only replay.
+// A null replacement can own data cleanup. Recognizing the marker
+// must never skip the local journal's directory settlement.
 pub(crate) fn marker_identity(authority: &DeleteRecoveryJournal, incarnation: Uuid) -> Option<DeleteRecoveryVersionIdentity> {
     let [request] = authority.requests.as_slice() else {
         return None;
@@ -3655,16 +3648,48 @@ pub(crate) fn purged_marker_generation<'a>(
 ) -> Option<&'a DeleteRecoveryVersionIdentity> {
     let id = marker.version_id.unwrap_or_default();
     purge.original_versions.iter().find(|v| {
-        v.deleted
-            && v.version_id.unwrap_or_default() == id
-            && (!id.is_nil() || v.mod_time == marker.mod_time || purge.predecessors.contains(&creation))
-            && purges_marker(purge, v)
+        v.version_id.unwrap_or_default() == id
+            && if id.is_nil() {
+                (v.deleted && (v.mod_time == marker.mod_time || purge.predecessors.contains(&creation)))
+                    || matches!((v.mod_time, marker.mod_time), (Some(next), Some(previous)) if next > previous)
+            } else {
+                v.deleted
+            }
+            && purges_generation(purge, v)
     })
 }
 
-// A certified purge of this exact marker supersedes creation. Leave the
-// purge's own adoption, batch validation and finishing to normal settlement.
-pub(crate) fn purges_marker(journal: &DeleteRecoveryJournal, marker: &DeleteRecoveryVersionIdentity) -> bool {
+// A certified marker can be applied to its exact surviving history when
+// a subsequent decision removed its source. Never restore the deleted bytes.
+pub(crate) fn matches_purged_source(
+    creation: &DeleteRecoveryJournal,
+    purge: &DeleteRecoveryJournal,
+    live: &[DeleteRecoveryVersionIdentity],
+) -> bool {
+    let Some(incarnation) = creation.bucket_incarnation.filter(|id| !id.is_nil()) else { return false };
+    let Some((source, survivors)) = creation.original_versions.split_first() else { return false };
+    source.version_id.is_some_and(|id| !id.is_nil())
+        && !source.deleted
+        && !live.is_empty()
+        && live == survivors
+        && creation.protocol_version == purge.protocol_version
+        && creation.volume == purge.volume
+        && creation.object == purge.object
+        && creation.bucket_incarnation == purge.bucket_incarnation
+        && creation.transaction != purge.transaction
+        && !purge.transaction.is_nil()
+        && !creation.predecessors.contains(&purge.transaction)
+        && purges_generation(purge, source)
+        && marker_identity(creation, incarnation).is_some_and(|marker| {
+            marker
+                .version_id
+                .is_some_and(|m| !m.is_nil() && !purge.deleted_versions.contains(&m))
+                && purge.original_versions.contains(&marker)
+        })
+}
+
+// Require an explicit purge of a unique generation, including in a batch.
+pub(crate) fn purges_generation(journal: &DeleteRecoveryJournal, marker: &DeleteRecoveryVersionIdentity) -> bool {
     let id = marker.version_id.unwrap_or_default();
     journal.deleted_versions.contains(&id)
         && journal
@@ -3689,6 +3714,10 @@ pub enum DeleteRecoveryAction {
     DiscardLegacy,
     AdoptCommit {
         authority: Box<DeleteRecoveryJournal>,
+    },
+    AdoptMarkerAfterPurge {
+        authority: Box<DeleteRecoveryJournal>,
+        purge: Box<DeleteRecoveryJournal>,
     },
     AdoptHistoricalMarker {
         authority: Box<DeleteRecoveryJournal>,
@@ -3870,6 +3899,7 @@ impl DeleteRecoveryRpcOperation {
             Self::SettleBounded(BoundedDeleteRecoverySettlement {
                 action:
                     DeleteRecoveryAction::AdoptCommit { .. }
+                    | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
                     | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
                     | DeleteRecoveryAction::FinishSupersededMarker { .. },
                 ..
@@ -3882,6 +3912,7 @@ impl DeleteRecoveryRpcOperation {
             | Self::Settle {
                 action:
                     DeleteRecoveryAction::AdoptCommit { .. }
+                    | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
                     | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
                     | DeleteRecoveryAction::FinishSupersededMarker { .. },
                 ..

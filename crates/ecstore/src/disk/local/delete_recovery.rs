@@ -2902,6 +2902,7 @@ impl LocalDisk {
                 &request.action,
                 DeleteRecoveryAction::PublishCommit
                     | DeleteRecoveryAction::AdoptCommit { .. }
+                    | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
                     | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
             ),
             receipt_published: std::sync::atomic::AtomicBool::new(false),
@@ -3066,11 +3067,20 @@ impl LocalDisk {
             self.delete_recovery_barrier(volume, object, transaction, "DECISION").await?;
             return self.delete_recovery_inspect_owned(volume, object, transaction, owner).await;
         }
-        if let DeleteRecoveryAction::AdoptCommit { authority } = &action {
+        if let DeleteRecoveryAction::AdoptCommit { authority } | DeleteRecoveryAction::AdoptMarkerAfterPurge { authority, .. } =
+            &action
+        {
             if authority.protocol_version != DELETE_RECOVERY_PROTOCOL_VERSION
                 || authority.volume != volume
                 || authority.object != object
                 || authority.transaction != transaction
+            {
+                return Err(DiskError::OutdatedXLMeta);
+            }
+            if let DeleteRecoveryAction::AdoptMarkerAfterPurge { purge, .. } = &action
+                && (observed.state != DeleteRecoveryState::Absent
+                    || observed.current_digest.is_none()
+                    || !crate::disk::matches_purged_source(authority, purge, &observed.current_versions))
             {
                 return Err(DiskError::OutdatedXLMeta);
             }
@@ -3129,7 +3139,9 @@ impl LocalDisk {
                 self.delete_recovery_barrier(volume, object, transaction, "DECISION").await?;
                 return self.delete_recovery_inspect_owned(volume, object, transaction, owner).await;
             }
-            if !authority.matches_adoption_source(&observed.current_versions) {
+            if matches!(action, DeleteRecoveryAction::AdoptCommit { .. })
+                && !authority.matches_adoption_source(&observed.current_versions)
+            {
                 return Err(DiskError::OutdatedXLMeta);
             }
             let root = self.io_get_object_path(volume, object)?;
@@ -3395,10 +3407,6 @@ impl LocalDisk {
                 if observed.state == DeleteRecoveryState::CommitFinished {
                     return Ok(observed);
                 }
-                for dir in journal.data_dirs.iter().filter(|_| has_data_dir_work) {
-                    self.reserve_version_delete_with_namespace_owner(volume, object, *dir, transaction, owner.clone())
-                        .await?;
-                }
                 if let DeleteRecoveryAction::FinishSupersededMarker { purge } = &action {
                     // Never replay TARGET over a later purge even when the
                     // live metadata happens to equal the original again.
@@ -3406,7 +3414,7 @@ impl LocalDisk {
                         .bucket_incarnation
                         .filter(|id| !id.is_nil())
                         .ok_or(DiskError::OutdatedXLMeta)?;
-                    let marker = crate::disk::certified_marker(journal, incarnation).ok_or(DiskError::OutdatedXLMeta)?;
+                    let marker = crate::disk::marker_identity(journal, incarnation).ok_or(DiskError::OutdatedXLMeta)?;
                     if purge.protocol_version != journal.protocol_version
                         || purge.transaction.is_nil()
                         || purge.transaction == transaction
@@ -3426,12 +3434,25 @@ impl LocalDisk {
                             .delete_recovery_inspect_owned(volume, object, purge.transaction, owner.clone())
                             .await?;
                         if local.state != DeleteRecoveryState::Absent
-                            && local.journal.as_ref().is_none_or(|j| !crate::disk::purges_marker(j, removed))
+                            && local
+                                .journal
+                                .as_ref()
+                                .is_none_or(|j| !crate::disk::purges_generation(j, removed))
                         {
                             return Err(DiskError::OutdatedXLMeta);
                         }
                     }
-                } else if observed.current_digest == journal.original_digest {
+                    if !journal.data_dirs.is_empty() && observed.current_digest == journal.original_digest {
+                        return Err(DiskError::OutdatedXLMeta);
+                    }
+                }
+                for dir in journal.data_dirs.iter().filter(|_| has_data_dir_work) {
+                    self.reserve_version_delete_with_namespace_owner(volume, object, *dir, transaction, owner.clone())
+                        .await?;
+                }
+                if !matches!(action, DeleteRecoveryAction::FinishSupersededMarker { .. })
+                    && observed.current_digest == journal.original_digest
+                {
                     if journal.target_digest.is_some() {
                         let target = self.read_all(volume, &format!("{object}/{transaction}/{TARGET}")).await?;
                         self.write_all_meta_with_namespace_owner(
@@ -3749,7 +3770,9 @@ impl LocalDisk {
                     .await?;
                 }
             }
-            DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. } => {
+            DeleteRecoveryAction::AdoptCommit { .. }
+            | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
+            | DeleteRecoveryAction::AdoptHistoricalMarker { .. } => {
                 return Err(DiskError::MethodNotAllowed);
             }
             DeleteRecoveryAction::DiscardLegacy => return Err(DiskError::MethodNotAllowed),

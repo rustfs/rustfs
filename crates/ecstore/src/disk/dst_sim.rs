@@ -1237,7 +1237,9 @@ impl DiskAPI for DstSimDisk {
                     self.save_delete_tx_record(volume, transaction, &rec).await?;
                 }
             }
-            DeleteRecoveryAction::AdoptHistoricalMarker { .. } | DeleteRecoveryAction::FinishSupersededMarker { .. } => {
+            DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
+            | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+            | DeleteRecoveryAction::FinishSupersededMarker { .. } => {
                 return Err(DiskError::UnsupportedDisk);
             }
             DeleteRecoveryAction::AdoptCommit { authority } => {
