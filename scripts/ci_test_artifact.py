@@ -199,7 +199,7 @@ def verify_execution(listing, junit, core=False):
         for case in cases:
             key = (name, case.get("name"))
             # Ignored tests may be emitted as skipped; selected tests may not.
-            if key in known - expected and case.find("skipped") is not None:
+            if key not in expected and key in known and case.find("skipped") is not None:
                 continue
             if key in seen or case.get("classname") != key[0]:
                 raise ValueError("duplicate or misplaced test execution")
