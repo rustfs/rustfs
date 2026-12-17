@@ -1185,7 +1185,15 @@ pub fn build_sr_info<'a>(
     })
 }
 
+/// The canonical origin of a bucket target. An explicit `http://`/`https://`
+/// prefix on `endpoint` (a target stored before endpoints were normalized to
+/// `host[:port]`) decides the scheme, as it does for the target's client;
+/// otherwise `secure` does.
 pub fn bucket_target_endpoint_parts(secure: bool, endpoint: &str) -> String {
+    let endpoint = endpoint.trim();
+    if crate::identity::has_http_scheme(endpoint) {
+        return canonical_endpoint(endpoint);
+    }
     let scheme = if secure { "https" } else { "http" };
     canonical_endpoint(&format!("{scheme}://{endpoint}"))
 }

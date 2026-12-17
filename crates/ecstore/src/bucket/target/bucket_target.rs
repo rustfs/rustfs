@@ -282,15 +282,71 @@ impl BucketTarget {
     pub fn is_empty(self) -> bool {
         self.target_bucket.is_empty() && self.endpoint.is_empty() && self.arn.is_empty()
     }
+    /// The target origin, `scheme://host[:port]`.
+    ///
+    /// An explicit `http://` or `https://` prefix on the endpoint decides the
+    /// scheme, as it does for the client built from this target
+    /// ([`RemoteS3EndpointSpec::endpoint_url`](crate::bucket::remote_s3_client::RemoteS3EndpointSpec::endpoint_url));
+    /// otherwise `secure` does.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the endpoint does not parse or is not an origin; see
+    /// [`validate_endpoint_origin`](crate::bucket::remote_s3_client::validate_endpoint_origin).
     pub fn url(&self) -> Result<Url> {
-        let trimmed = self.endpoint.trim();
-        let host_and_path = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .unwrap_or(trimmed);
-        let scheme = if self.secure { "https" } else { "http" };
-        Url::parse(&format!("{}://{}", scheme, host_and_path)).map_err(Error::other)
+        let (explicit_secure, host_port) = split_endpoint_scheme(&self.endpoint);
+        let scheme = if explicit_secure.unwrap_or(self.secure) {
+            "https"
+        } else {
+            "http"
+        };
+        let url = Url::parse(&format!("{scheme}://{host_port}")).map_err(Error::other)?;
+        crate::bucket::remote_s3_client::validate_endpoint_origin(&url).map_err(Error::other)?;
+        Ok(url)
     }
+
+    /// Validates the endpoint and rewrites it to the stored form: `host[:port]`
+    /// with the scheme carried by `secure` alone.
+    ///
+    /// Site-replication peer matching, target identity (duplicate detection,
+    /// ARN reuse) and the peer endpoint derivation all read `endpoint` as
+    /// `host[:port]` and take the scheme from `secure`, so an endpoint stored
+    /// as `https://host` would be read as `https://https://host` there. An
+    /// explicit scheme sets `secure`, matching the scheme the client already
+    /// connects with.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`BucketTarget::url`] does; the target is unchanged then.
+    pub fn normalize_endpoint(&mut self) -> Result<Url> {
+        let url = self.url()?;
+        let (explicit_secure, host_port) = split_endpoint_scheme(&self.endpoint);
+        let host_port = host_port.trim_end_matches('/').to_string();
+        self.secure = explicit_secure.unwrap_or(self.secure);
+        self.endpoint = host_port;
+        Ok(url)
+    }
+}
+
+/// Splits an endpoint into its explicit scheme (`Some(true)` for `https://`,
+/// `Some(false)` for `http://`, any letter case) and the rest, after trimming
+/// surrounding whitespace.
+pub(crate) fn split_endpoint_scheme(endpoint: &str) -> (Option<bool>, &str) {
+    let trimmed = endpoint.trim();
+    if trimmed.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://")) {
+        (Some(true), &trimmed[8..])
+    } else if trimmed.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://")) {
+        (Some(false), &trimmed[7..])
+    } else {
+        (None, trimmed)
+    }
+}
+
+/// The part of an endpoint that names the destination for target identity:
+/// `host[:port]` without a scheme prefix or a trailing `/`. Targets persisted
+/// before [`BucketTarget::normalize_endpoint`] may still carry a scheme.
+pub fn endpoint_identity(endpoint: &str) -> &str {
+    split_endpoint_scheme(endpoint).1.trim_end_matches('/')
 }
 
 impl fmt::Debug for BucketTarget {
@@ -381,6 +437,72 @@ mod tests {
     use serde_json;
     use std::time::Duration;
     use time::OffsetDateTime;
+
+    fn endpoint_target(endpoint: &str, secure: bool) -> BucketTarget {
+        BucketTarget {
+            endpoint: endpoint.to_string(),
+            secure,
+            ..Default::default()
+        }
+    }
+
+    // Peer matching and target identity read `endpoint` as `host[:port]` and
+    // the scheme from `secure`; a stored `https://host` would read as
+    // `https://https://host` there.
+    #[test]
+    fn normalize_endpoint_stores_host_port_and_takes_the_scheme_from_an_explicit_prefix() {
+        for (endpoint, secure, stored, stored_secure, origin) in [
+            (
+                "https://peer.example.com:9000",
+                false,
+                "peer.example.com:9000",
+                true,
+                "https://peer.example.com:9000/",
+            ),
+            (
+                "http://peer.example.com:9000",
+                true,
+                "peer.example.com:9000",
+                false,
+                "http://peer.example.com:9000/",
+            ),
+            ("HTTPS://Peer.example.com/", false, "Peer.example.com", true, "https://peer.example.com/"),
+            (" peer.example.com:443 ", true, "peer.example.com:443", true, "https://peer.example.com/"),
+            (
+                "peer.example.com:9000",
+                false,
+                "peer.example.com:9000",
+                false,
+                "http://peer.example.com:9000/",
+            ),
+        ] {
+            let mut target = endpoint_target(endpoint, secure);
+            let url = target.normalize_endpoint().expect("an origin endpoint should normalize");
+            assert_eq!(url.as_str(), origin, "{endpoint}");
+            assert_eq!(target.endpoint, stored, "{endpoint}");
+            assert_eq!(target.secure, stored_secure, "{endpoint}");
+            assert_eq!(target.url().expect("a stored endpoint should parse").as_str(), origin, "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn normalize_endpoint_leaves_a_rejected_target_unchanged() {
+        for endpoint in ["https://peer.example.com/prefix", "https://", "ftp://peer.example.com"] {
+            let mut target = endpoint_target(endpoint, true);
+            target
+                .normalize_endpoint()
+                .expect_err("a non-origin endpoint should be rejected");
+            assert_eq!(target.endpoint, endpoint);
+            assert!(target.secure);
+        }
+    }
+
+    #[test]
+    fn endpoint_identity_ignores_a_scheme_prefix_and_trailing_slash() {
+        assert_eq!(endpoint_identity("https://peer.example.com:9000/"), "peer.example.com:9000");
+        assert_eq!(endpoint_identity("HTTP://peer.example.com"), "peer.example.com");
+        assert_eq!(endpoint_identity("peer.example.com:9000"), "peer.example.com:9000");
+    }
 
     #[test]
     fn credential_effective_values_normalize_only_compatibility_sentinels() {

@@ -448,7 +448,44 @@ pub async fn build_remote_s3_config(spec: &RemoteS3EndpointSpec) -> Result<aws_s
 }
 
 fn parse_endpoint_url(spec: &RemoteS3EndpointSpec) -> Result<Url, RemoteS3ClientError> {
-    Url::parse(&spec.endpoint_url()).map_err(|err| RemoteS3ClientError::InvalidEndpoint(err.to_string()))
+    let url = Url::parse(&spec.endpoint_url()).map_err(|err| RemoteS3ClientError::InvalidEndpoint(err.to_string()))?;
+    validate_endpoint_origin(&url)?;
+    Ok(url)
+}
+
+/// Accepts a remote S3 endpoint only when it is an origin:
+/// `scheme://host[:port]`, optionally with a bare trailing `/`.
+///
+/// A remote target is addressed by its origin alone. The SDK appends the
+/// bucket to an endpoint path without a separator (`/prefix` + `bucket`
+/// becomes `/prefixbucket/`), so every request would reach the wrong resource,
+/// and destination identity (site-replication peer matching, the local-target
+/// check) compares origins and would treat `host/prefix` as `host`. Userinfo,
+/// a query, or a fragment would likewise be carried into, or silently dropped
+/// from, the request URI.
+///
+/// # Errors
+///
+/// Returns [`RemoteS3ClientError::InvalidEndpoint`] when `url` is not
+/// `http`/`https`, has no host, or carries userinfo, a path other than `/`, a
+/// query, or a fragment.
+pub fn validate_endpoint_origin(url: &Url) -> Result<(), RemoteS3ClientError> {
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+        return Err(RemoteS3ClientError::InvalidEndpoint(
+            "endpoint must be an http or https origin with a host".to_string(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(RemoteS3ClientError::InvalidEndpoint(
+            "endpoint must not carry userinfo; pass credentials separately".to_string(),
+        ));
+    }
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return Err(RemoteS3ClientError::InvalidEndpoint(
+            "endpoint must be host[:port] without a path, query or fragment".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// The endpoint handed to the SDK: the parsed URL, which has no
@@ -1528,9 +1565,7 @@ mod tests {
             ("remote.example.com:443", false, "remote.example.com:443", Some("/bucket/")),
             ("remote.example.com:80", true, "remote.example.com:80", Some("/bucket/")),
             ("[fd00::1]:443", true, "[fd00::1]", Some("/bucket/")),
-            // The SDK joins an endpoint path to the request path itself; only the
-            // authority is asserted for a path-bearing endpoint.
-            ("remote.example.com:443/prefix", true, "remote.example.com", None),
+            ("remote.example.com:443/", true, "remote.example.com", Some("/bucket/")),
         ] {
             let request_uris = Arc::new(Mutex::new(Vec::new()));
             let connector = SharedHttpConnector::new(RecordingUriConnector {
@@ -1564,6 +1599,64 @@ mod tests {
             "https://remote.example.com:443",
             "the configured form, and the destination identity derived from it, must not change"
         );
+    }
+
+    #[test]
+    fn endpoint_origin_requires_an_http_scheme_and_a_host() {
+        for endpoint in [
+            "foo:",
+            "file:///",
+            "s3://",
+            "s3://bucket",
+            "mailto:ops@example.com",
+            "unix:/run/s3.sock",
+        ] {
+            let url = Url::parse(endpoint).expect("test endpoint should parse as a URL");
+            assert!(
+                matches!(validate_endpoint_origin(&url), Err(RemoteS3ClientError::InvalidEndpoint(_))),
+                "{endpoint} must be rejected"
+            );
+        }
+        for endpoint in [
+            "http://remote.example.com",
+            "https://remote.example.com:9000/",
+            "https://[fd00::1]",
+        ] {
+            let url = Url::parse(endpoint).expect("test endpoint should parse as a URL");
+            validate_endpoint_origin(&url).unwrap_or_else(|err| panic!("{endpoint} must be accepted: {err}"));
+        }
+    }
+
+    // See `validate_endpoint_origin`: given `host/prefix`, the SDK sends
+    // `/prefixbucket/`, a resource the operator never named.
+    #[tokio::test]
+    async fn endpoint_that_is_not_an_origin_never_reaches_the_wire() {
+        for endpoint in [
+            "remote.example.com:443/prefix",
+            "remote.example.com/prefix/",
+            "https://remote.example.com/prefix",
+            "remote.example.com/?x=1",
+            "remote.example.com/#fragment",
+            "user:password@remote.example.com",
+        ] {
+            let builder = match build_remote_s3_config(&spec(endpoint, true)).await {
+                Err(RemoteS3ClientError::InvalidEndpoint(_)) => continue,
+                Err(err) => panic!("endpoint {endpoint} failed for another reason: {err}"),
+                Ok(builder) => builder,
+            };
+            let request_uris = Arc::new(Mutex::new(Vec::new()));
+            let connector = SharedHttpConnector::new(RecordingUriConnector {
+                request_uris: Arc::clone(&request_uris),
+            });
+            let config = builder
+                .http_client(http_client_fn(move |_settings, _components| connector.clone()))
+                .build();
+            let _ = S3Client::from_conf(config).head_bucket().bucket("bucket").send().await;
+            panic!(
+                "endpoint {endpoint} must be rejected, but reached the wire as {:?}",
+                request_uris.lock().expect("recorded URI lock should not be poisoned")
+            );
+        }
     }
 
     #[test]
