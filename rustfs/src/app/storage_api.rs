@@ -1980,10 +1980,10 @@ pub(crate) mod context {
     };
     pub(crate) use crate::storage::storage_api::access_consumer::{
         BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard, MultipartSseConditions,
-        MultipartStagingOperation, ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard,
-        PostObjectPolicyHeaders, PostObjectRequestMarker, ReqInfo, RequestedCopySource, RequestedObjectLegalHold,
-        RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags, StagedMultipartPartAuthorization,
-        TableDataPlaneListAccess, TableDataPlanePublicationGuards,
+        MultipartSseOperation, MultipartStagingOperation, ObjectTagConditions, OdmReadGenerationGuard,
+        PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders, PostObjectRequestMarker, ReqInfo, RequestedCopySource,
+        RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
+        StagedMultipartPartAuthorization, TableDataPlaneListAccess, TableDataPlanePublicationGuards,
     };
     pub(crate) use crate::storage::storage_api::request_context_consumer::RequestContext;
     #[cfg(feature = "internode-transport")]

@@ -84,6 +84,34 @@ impl MultipartStagingOperation {
     }
 }
 
+/// The routed multipart operations whose authorization evaluates managed SSE condition keys
+/// (`x-amz-server-side-encryption`, `x-amz-server-side-encryption-aws-kms-key-id`) from the
+/// upload they name. Every other routed operation, including `PutObject`, `CopyObject` and
+/// `CreateMultipartUpload`, carries no marker even when its query has `uploadId` or `partNumber`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MultipartSseOperation {
+    UploadPart,
+    UploadPartCopy,
+    CompleteMultipartUpload,
+}
+
+impl MultipartSseOperation {
+    pub(crate) fn for_operation(operation: &str) -> Option<Self> {
+        match operation {
+            "UploadPart" => Some(Self::UploadPart),
+            "UploadPartCopy" => Some(Self::UploadPartCopy),
+            "CompleteMultipartUpload" => Some(Self::CompleteMultipartUpload),
+            _ => None,
+        }
+    }
+
+    /// Only an idempotent completion retry may read the completed object's metadata after the
+    /// active upload is gone.
+    pub(crate) const fn uses_completed_object_metadata(self) -> bool {
+        matches!(self, Self::CompleteMultipartUpload)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct StagedMultipartPartAuthorization;
 

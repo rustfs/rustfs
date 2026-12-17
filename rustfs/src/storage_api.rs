@@ -245,7 +245,7 @@ pub(crate) mod server {
             };
             pub(crate) use crate::storage::storage_api::access_consumer::{
                 AuthorizationRequest, BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard,
-                DenialAuditor, MultipartSseConditions, ObjectTagConditions, OdmReadGenerationGuard,
+                DenialAuditor, MultipartSseConditions, MultipartSseOperation, ObjectTagConditions, OdmReadGenerationGuard,
                 PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders, RequestedCopySource, RequestedObjectLegalHold,
                 RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags, TableDataPlaneListAccess,
                 TableDataPlanePublicationGuards, authorize_replication_only_put_headers, authorize_request,

@@ -191,7 +191,7 @@ pub(crate) mod access_consumer {
     pub(crate) use super::super::req_info::ReqInfo;
     pub(crate) use super::super::request_markers::StagedMultipartPartAuthorization;
     pub(crate) use super::super::request_markers::{
-        MultipartStagingOperation, PostObjectPolicyHeaders, PostObjectRequestMarker, RequestedCopySource,
+        MultipartSseOperation, MultipartStagingOperation, PostObjectPolicyHeaders, PostObjectRequestMarker, RequestedCopySource,
         RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
     };
     pub(crate) use super::ecstore_bucket::utils::check_object_args;

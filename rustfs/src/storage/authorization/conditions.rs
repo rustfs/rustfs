@@ -28,8 +28,8 @@ use super::{AuthorizationRequest, request_object_store};
 use crate::auth::facts::{AuthzFacts, AuthzPrincipal, AuthzTarget, base_conditions, build_conditions, forward_secret_headers};
 use crate::auth::{OBJECT_CREATION_OPERATION_CONDITION, OBJECT_LOCK_REMAINING_RETENTION_DAYS_CONDITION};
 use crate::storage::request_markers::{
-    PermissionProbeRequestFact, RequestedCopySource, RequestedObjectLegalHold, RequestedObjectLockRetainUntil,
-    RequestedObjectTags,
+    MultipartSseOperation, PermissionProbeRequestFact, RequestedCopySource, RequestedObjectLegalHold,
+    RequestedObjectLockRetainUntil, RequestedObjectTags,
 };
 use crate::storage::storage_api::ecfs_consumer::StorageObjectOptions;
 use crate::storage::storage_api::ecfs_consumer::contract::multipart::MultipartOperations as _;
@@ -38,7 +38,7 @@ use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
 use crate::storage::{
     ECStore, StorageError, decode_tags_to_map, is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found,
 };
-use http::{HeaderMap, Method};
+use http::HeaderMap;
 use metrics::counter;
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_policy::policy::{
@@ -691,8 +691,8 @@ pub(crate) async fn loaded_bucket_policy_needs_multipart_sse(
     }
 }
 
-/// The single non-empty `uploadId` a `PUT` part upload or `POST` completion names.
-fn multipart_upload_id(method: &Method, query: Option<&str>) -> Option<String> {
+/// The single non-empty `uploadId` a routed multipart operation names.
+fn multipart_sse_upload_id(operation: MultipartSseOperation, query: Option<&str>) -> Option<String> {
     let query = query?;
     let mut upload_id = None;
     let mut has_part_number = false;
@@ -710,10 +710,10 @@ fn multipart_upload_id(method: &Method, query: Option<&str>) -> Option<String> {
         }
     }
     let upload_id = upload_id?;
-    if (method == Method::PUT && has_part_number) || method == Method::POST {
-        Some(upload_id)
-    } else {
-        None
+    match operation {
+        MultipartSseOperation::UploadPart | MultipartSseOperation::UploadPartCopy if has_part_number => Some(upload_id),
+        MultipartSseOperation::CompleteMultipartUpload => Some(upload_id),
+        _ => None,
     }
 }
 
@@ -775,12 +775,13 @@ async fn get_or_fetch_multipart_sse_conditions<R: AuthorizationRequest + ?Sized>
     bucket: &str,
     object: &str,
     upload_id: &str,
+    operation: MultipartSseOperation,
 ) -> S3Result<HashMap<String, Vec<String>>> {
     let opts = StorageObjectOptions::default();
     let values = match store.get_multipart_info(bucket, object, upload_id, &opts).await {
         Ok(info) => multipart_sse_condition_values(&info.user_defined),
         Err(StorageError::InvalidUploadID(..)) => {
-            if req.method() == Method::POST {
+            if operation.uses_completed_object_metadata() {
                 completed_multipart_sse_condition_values(store, bucket, object, upload_id).await?
             } else {
                 HashMap::new()
@@ -827,7 +828,10 @@ pub(crate) async fn maybe_merge_multipart_sse_conditions<R: AuthorizationRequest
     {
         return Ok(());
     }
-    let Some(upload_id) = multipart_upload_id(req.method(), req.uri().query()) else {
+    let Some(operation) = req.multipart_sse_operation() else {
+        return Ok(());
+    };
+    let Some(upload_id) = multipart_sse_upload_id(operation, req.uri().query()) else {
         return Ok(());
     };
     let cached_values = req
@@ -838,7 +842,7 @@ pub(crate) async fn maybe_merge_multipart_sse_conditions<R: AuthorizationRequest
         Some(values) => values,
         None => {
             let store = request_object_store(req)?;
-            get_or_fetch_multipart_sse_conditions(req, store.as_ref(), bucket, object, &upload_id).await?
+            get_or_fetch_multipart_sse_conditions(req, store.as_ref(), bucket, object, &upload_id, operation).await?
         }
     };
     for header in MULTIPART_SSE_CONDITION_HEADERS {
@@ -1125,30 +1129,69 @@ mod tagging_condition_tests {
 
 #[cfg(test)]
 mod multipart_sse_tests {
-    use super::{multipart_sse_condition_values, multipart_upload_id};
-    use http::Method;
+    use super::{multipart_sse_condition_values, multipart_sse_upload_id};
+    use crate::storage::request_markers::MultipartSseOperation;
     use std::collections::HashMap;
 
     #[test]
-    fn multipart_upload_id_requires_multipart_request_shape() {
+    fn multipart_sse_upload_id_requires_routed_multipart_operation_shape() {
         assert_eq!(
-            multipart_upload_id(&Method::PUT, Some("partNumber=1&uploadId=abc")).as_deref(),
+            multipart_sse_upload_id(MultipartSseOperation::UploadPart, Some("partNumber=1&uploadId=abc")).as_deref(),
             Some("abc")
         );
         assert_eq!(
-            multipart_upload_id(&Method::PUT, Some("uploadId=a%20b&partNumber=2")),
+            multipart_sse_upload_id(MultipartSseOperation::UploadPartCopy, Some("uploadId=a%20b&partNumber=2")),
             Some("a b".to_owned())
         );
-        assert_eq!(multipart_upload_id(&Method::POST, Some("uploadId=abc")).as_deref(), Some("abc"));
-        assert_eq!(multipart_upload_id(&Method::PUT, Some("uploadId=abc")), None);
-        assert_eq!(multipart_upload_id(&Method::PUT, Some("partNumber=&uploadId=abc")), None);
-        assert_eq!(multipart_upload_id(&Method::GET, Some("partNumber=1&uploadId=abc")), None);
-        assert_eq!(multipart_upload_id(&Method::DELETE, Some("uploadId=abc")), None);
-        assert_eq!(multipart_upload_id(&Method::PUT, Some("partNumber=1")), None);
-        assert_eq!(multipart_upload_id(&Method::POST, Some("uploadId=")), None);
-        assert_eq!(multipart_upload_id(&Method::POST, Some("uploadId=a&uploadId=b")), None);
-        assert_eq!(multipart_upload_id(&Method::POST, Some("uploads")), None);
-        assert_eq!(multipart_upload_id(&Method::POST, None), None);
+        assert_eq!(
+            multipart_sse_upload_id(MultipartSseOperation::CompleteMultipartUpload, Some("uploadId=abc")).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(multipart_sse_upload_id(MultipartSseOperation::UploadPart, Some("uploadId=abc")), None);
+        assert_eq!(
+            multipart_sse_upload_id(MultipartSseOperation::UploadPartCopy, Some("partNumber=&uploadId=abc")),
+            None
+        );
+        assert_eq!(multipart_sse_upload_id(MultipartSseOperation::UploadPart, Some("partNumber=1")), None);
+        assert_eq!(
+            multipart_sse_upload_id(MultipartSseOperation::CompleteMultipartUpload, Some("uploadId=")),
+            None
+        );
+        assert_eq!(
+            multipart_sse_upload_id(MultipartSseOperation::CompleteMultipartUpload, Some("uploadId=a&uploadId=b")),
+            None
+        );
+        assert_eq!(
+            multipart_sse_upload_id(MultipartSseOperation::CompleteMultipartUpload, Some("uploads")),
+            None
+        );
+        assert_eq!(multipart_sse_upload_id(MultipartSseOperation::CompleteMultipartUpload, None), None);
+    }
+
+    #[test]
+    fn multipart_sse_operation_only_matches_routed_multipart_operations() {
+        assert_eq!(
+            MultipartSseOperation::for_operation("UploadPart"),
+            Some(MultipartSseOperation::UploadPart)
+        );
+        assert_eq!(
+            MultipartSseOperation::for_operation("UploadPartCopy"),
+            Some(MultipartSseOperation::UploadPartCopy)
+        );
+        assert_eq!(
+            MultipartSseOperation::for_operation("CompleteMultipartUpload"),
+            Some(MultipartSseOperation::CompleteMultipartUpload)
+        );
+        for operation in [
+            "PutObject",
+            "CopyObject",
+            "CreateMultipartUpload",
+            "AbortMultipartUpload",
+            "ListParts",
+            "GetObject",
+        ] {
+            assert_eq!(MultipartSseOperation::for_operation(operation), None, "{operation}");
+        }
     }
 
     #[test]

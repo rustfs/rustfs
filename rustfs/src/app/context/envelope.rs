@@ -33,10 +33,10 @@ use crate::app::storage_api::context::{
 };
 use crate::app::storage_api::context::{
     BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard, MultipartSseConditions,
-    MultipartStagingOperation, ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard,
-    PostObjectPolicyHeaders, PostObjectRequestMarker, ReqInfo, RequestContext, RequestedCopySource, RequestedObjectLegalHold,
-    RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags, StagedMultipartPartAuthorization,
-    TableDataPlaneListAccess, TableDataPlanePublicationGuards,
+    MultipartSseOperation, MultipartStagingOperation, ObjectTagConditions, OdmReadGenerationGuard,
+    PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders, PostObjectRequestMarker, ReqInfo, RequestContext,
+    RequestedCopySource, RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention,
+    RequestedObjectTags, StagedMultipartPartAuthorization, TableDataPlaneListAccess, TableDataPlanePublicationGuards,
 };
 use crate::auth::{VerifiedPresignedRequest, VerifiedSigV4Request};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
@@ -211,6 +211,7 @@ pub struct RequestEnvelope {
     table_list_access: Option<TableDataPlaneListAccess>,
     object_tag_conditions: Option<ObjectTagConditions>,
     multipart_sse_conditions: Option<MultipartSseConditions>,
+    multipart_sse_operation: Option<MultipartSseOperation>,
     multipart_staging_operation: Option<MultipartStagingOperation>,
     staged_multipart_part_authorization: Option<StagedMultipartPartAuthorization>,
     requested_object_lock_retention: Option<RequestedObjectLockRetention>,
@@ -296,6 +297,7 @@ impl RequestEnvelope {
             table_list_access: None,
             object_tag_conditions: None,
             multipart_sse_conditions: None,
+            multipart_sse_operation: parts.markers.multipart_sse_operation(),
             multipart_staging_operation: parts.markers.staging(),
             staged_multipart_part_authorization: None,
             requested_object_lock_retention: None,
@@ -349,6 +351,7 @@ impl RequestEnvelope {
             table_list_access: extensions.remove(),
             object_tag_conditions: extensions.remove(),
             multipart_sse_conditions: extensions.remove(),
+            multipart_sse_operation: extensions.remove(),
             multipart_staging_operation: extensions.remove(),
             staged_multipart_part_authorization: extensions.remove(),
             requested_object_lock_retention: extensions.remove(),
@@ -401,6 +404,7 @@ impl RequestEnvelope {
             table_list_access: self.table_list_access.clone(),
             object_tag_conditions: self.object_tag_conditions.clone(),
             multipart_sse_conditions: self.multipart_sse_conditions.clone(),
+            multipart_sse_operation: self.multipart_sse_operation,
             multipart_staging_operation: self.multipart_staging_operation,
             staged_multipart_part_authorization: self.staged_multipart_part_authorization.clone(),
             requested_object_lock_retention: self.requested_object_lock_retention.clone(),
@@ -479,6 +483,7 @@ impl RequestEnvelope {
 
     pub(crate) fn set_permission_probe_operation(&mut self, operation: &str) {
         if self.permission_probe {
+            self.multipart_sse_operation = MultipartSseOperation::for_operation(operation);
             self.multipart_staging_operation = MultipartStagingOperation::for_operation(operation);
         }
     }
@@ -670,6 +675,10 @@ impl RequestEnvelope {
         self.multipart_sse_conditions = Some(conditions);
     }
 
+    pub(crate) fn multipart_sse_operation(&self) -> Option<MultipartSseOperation> {
+        self.multipart_sse_operation
+    }
+
     pub(crate) fn multipart_staging_operation(&self) -> Option<&MultipartStagingOperation> {
         self.multipart_staging_operation.as_ref()
     }
@@ -730,9 +739,6 @@ impl AuthorizationRequest for RequestEnvelope {
     }
     fn uri(&self) -> &http::Uri {
         self.uri()
-    }
-    fn method(&self) -> &http::Method {
-        &self.method
     }
     fn remote_addr(&self) -> Option<std::net::SocketAddr> {
         self.remote_addr()
@@ -857,6 +863,9 @@ impl AuthorizationRequest for RequestEnvelope {
     }
     fn install_multipart_sse_conditions(&mut self, conditions: MultipartSseConditions) {
         self.multipart_sse_conditions = Some(conditions);
+    }
+    fn multipart_sse_operation(&self) -> Option<MultipartSseOperation> {
+        self.multipart_sse_operation()
     }
     fn publication_guards(&self) -> Option<&TableDataPlanePublicationGuards> {
         self.table_publication_guards()

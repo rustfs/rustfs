@@ -33,7 +33,7 @@ use crate::storage::denial_audit::DenialAuditor;
 use crate::storage::req_info::ReqInfo;
 use crate::storage::request_context::RequestContext;
 use crate::storage::request_markers::{
-    PermissionProbeRequestFact, PostObjectPolicyHeaders, RequestedCopySource, RequestedObjectLegalHold,
+    MultipartSseOperation, PermissionProbeRequestFact, PostObjectPolicyHeaders, RequestedCopySource, RequestedObjectLegalHold,
     RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
 };
 use crate::storage::storage_api::runtime_sources_consumer::{ECStore, ServerContextSlot, runtime_sources};
@@ -110,7 +110,6 @@ pub(crate) trait AuthorizationRequest: Send + Sync {
     fn headers(&self) -> &HeaderMap;
     fn headers_mut(&mut self) -> &mut HeaderMap;
     fn uri(&self) -> &http::Uri;
-    fn method(&self) -> &http::Method;
     fn remote_addr(&self) -> Option<std::net::SocketAddr>;
     fn client_info(&self) -> Option<&ClientInfo>;
     fn server_context(&self) -> Option<&Arc<ServerContextSlot>>;
@@ -160,6 +159,9 @@ pub(crate) trait AuthorizationRequest: Send + Sync {
     fn install_object_tag_conditions(&mut self, conditions: ObjectTagConditions);
     fn multipart_sse_conditions(&self) -> Option<&MultipartSseConditions>;
     fn install_multipart_sse_conditions(&mut self, conditions: MultipartSseConditions);
+    /// The routed multipart operation whose managed SSE conditions may be read from the
+    /// upload it names; `None` for every other routed operation.
+    fn multipart_sse_operation(&self) -> Option<MultipartSseOperation>;
     fn publication_guards(&self) -> Option<&TableDataPlanePublicationGuards>;
     fn install_publication_guards(&mut self, guards: TableDataPlanePublicationGuards);
     fn install_table_list_access(&mut self, access: TableDataPlaneListAccess);
