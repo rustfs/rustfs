@@ -4789,6 +4789,21 @@ where
     out.write_obj(obj).await.map_err(metacache_write_error)
 }
 
+async fn write_walk_directory_progress<W>(out: &mut MetacacheWriter<W>, directory: &str) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    // An empty entry name reserves this record for the opt-in stream reader.
+    write_metacache_obj(
+        out,
+        &MetaCacheEntry {
+            metadata: directory.as_bytes().to_vec(),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -9385,12 +9400,16 @@ fn volume_mutation_fence_registry(root: &Path) -> Arc<VolumeMutationFenceRegistr
     registry
 }
 
-struct VolumeMutationCancelOnDrop {
+tokio::task_local! {
+    pub(super) static SCOPED_CONDITIONAL_FILE_UPDATE: ();
+}
+
+struct MutationCancelOnDrop {
     cancelled: Arc<AtomicBool>,
     disarmed: bool,
 }
 
-impl VolumeMutationCancelOnDrop {
+impl MutationCancelOnDrop {
     fn new(cancelled: Arc<AtomicBool>) -> Self {
         Self {
             cancelled,
@@ -9403,7 +9422,7 @@ impl VolumeMutationCancelOnDrop {
     }
 }
 
-impl Drop for VolumeMutationCancelOnDrop {
+impl Drop for MutationCancelOnDrop {
     fn drop(&mut self) {
         if !self.disarmed {
             self.cancelled.store(true, Ordering::Release);
@@ -14713,7 +14732,15 @@ impl LocalDisk {
     where
         W: AsyncWrite + Unpin + Send,
     {
-        type PendingDirectory = (String, bool, Option<HashSet<String>>, bool, bool);
+        struct PendingDirectory {
+            name: String,
+            skip_object: bool,
+            skip_data_dirs: Option<HashSet<String>>,
+            scan_required: bool,
+            verify_prefix: bool,
+            emit_prefix: bool,
+            verified_empty: bool,
+        }
 
         struct ScanFrame {
             current: String,
@@ -14730,33 +14757,24 @@ impl LocalDisk {
         }
 
         // Explicit directory markers and real directories can resolve to the same logical path.
-        let schedule_dir = |dir_stack: &mut Vec<PendingDirectory>,
-                            dir_name: String,
-                            skip_object: bool,
-                            dir_to_skip: Option<HashSet<String>>,
-                            scan_required: bool,
-                            verify_prefix: bool| {
-            if let Some((
-                last_dir_name,
-                existing_skip_object,
-                existing_dir_to_skip,
-                existing_scan_required,
-                existing_verify_prefix,
-            )) = dir_stack.last_mut()
-                && *last_dir_name == dir_name
+        let schedule_dir = |dir_stack: &mut Vec<PendingDirectory>, directory: PendingDirectory| {
+            if let Some(existing) = dir_stack.last_mut()
+                && existing.name == directory.name
             {
-                *existing_skip_object |= skip_object;
-                *existing_scan_required |= scan_required;
-                *existing_verify_prefix |= verify_prefix;
-                if let Some(existing_dir_to_skip) = existing_dir_to_skip {
-                    if let Some(new_dir_to_skip) = &dir_to_skip {
-                        existing_dir_to_skip.extend(new_dir_to_skip.iter().cloned());
+                existing.skip_object |= directory.skip_object;
+                existing.scan_required |= directory.scan_required;
+                existing.verify_prefix |= directory.verify_prefix;
+                existing.emit_prefix |= directory.emit_prefix;
+                existing.verified_empty |= directory.verified_empty;
+                if let Some(existing_dirs) = &mut existing.skip_data_dirs {
+                    if let Some(new_dirs) = directory.skip_data_dirs {
+                        existing_dirs.extend(new_dirs);
                     }
                 } else {
-                    *existing_dir_to_skip = dir_to_skip;
+                    existing.skip_data_dirs = directory.skip_data_dirs;
                 }
             } else {
-                dir_stack.push((dir_name, skip_object, dir_to_skip, scan_required, verify_prefix));
+                dir_stack.push(directory);
             }
         };
 
@@ -14877,6 +14895,13 @@ impl LocalDisk {
                         continue 'walk;
                     }
                 };
+
+                if opts.report_directory_progress {
+                    let relative = current.trim_start_matches('/');
+                    if !relative.is_empty() && relative.ends_with('/') {
+                        write_walk_directory_progress(out, relative).await?;
+                    }
+                }
 
                 if let Some(ticket) = read_ticket
                     && entries.len() >= dir_listing_cache::min_entries()
@@ -15062,11 +15087,25 @@ impl LocalDisk {
                 let entry = entries.get(*entry_idx);
                 let name = entry.map(|entry| path_join_buf(&[current.as_str(), entry.as_str()]));
 
-                while let Some((dir, skip_object, dir_to_skip, scan_required, verify_prefix)) =
-                    dir_stack.pop_if(|(pending, _, _, _, _)| name.as_ref().is_none_or(|name| &*pending < name))
+                while let Some(PendingDirectory {
+                    name: dir,
+                    skip_object,
+                    skip_data_dirs: dir_to_skip,
+                    scan_required,
+                    verify_prefix,
+                    emit_prefix,
+                    verified_empty,
+                }) = dir_stack.pop_if(|pending| name.as_ref().is_none_or(|name| &pending.name < name))
                 {
                     if opts.limit > 0 && *objs_returned >= opts.limit {
                         return Ok(true);
+                    }
+
+                    if verified_empty {
+                        write_walk_directory_progress(out, &dir).await?;
+                    }
+                    if !emit_prefix {
+                        continue;
                     }
 
                     if verify_prefix {
@@ -15126,7 +15165,18 @@ impl LocalDisk {
                     // Identifier directories can be namespaces at any depth,
                     // including components named tables or maintenance. Their
                     // own object metadata is outside this selected leaf scan.
-                    schedule_dir(dir_stack, format!("{name}/"), true, None, true, false);
+                    schedule_dir(
+                        dir_stack,
+                        PendingDirectory {
+                            name: format!("{name}/"),
+                            skip_object: true,
+                            skip_data_dirs: None,
+                            scan_required: true,
+                            verify_prefix: false,
+                            emit_prefix: true,
+                            verified_empty: false,
+                        },
+                    );
                     continue;
                 }
 
@@ -15181,7 +15231,7 @@ impl LocalDisk {
                             let batchable = opts.identifier_tree_leaf.is_none()
                                 && batch_limit > 1
                                 && dir_objes.is_empty()
-                                && dir_stack.iter().all(|(_, _, _, scan_required, _)| !*scan_required);
+                                && dir_stack.iter().all(|directory| !directory.scan_required);
                             if !batchable {
                                 read_ahead.clear();
                                 *prefetched_batch = Some(
@@ -15312,11 +15362,15 @@ impl LocalDisk {
                             }
                             schedule_dir(
                                 dir_stack,
-                                dir_name,
-                                true,
-                                if dir_to_skip.is_empty() { None } else { Some(dir_to_skip) },
-                                has_namespace_child_candidate,
-                                false,
+                                PendingDirectory {
+                                    name: dir_name,
+                                    skip_object: true,
+                                    skip_data_dirs: if dir_to_skip.is_empty() { None } else { Some(dir_to_skip) },
+                                    scan_required: has_namespace_child_candidate,
+                                    verify_prefix: false,
+                                    emit_prefix: true,
+                                    verified_empty: false,
+                                },
                             );
                         } else if !is_dir_obj
                             && has_namespace_child_candidate
@@ -15339,7 +15393,18 @@ impl LocalDisk {
                             // separate real directory entry handled above.
                             let mut dir_name = meta.name.clone();
                             dir_name.push_str(SLASH_SEPARATOR);
-                            schedule_dir(dir_stack, dir_name, true, None, true, bounded_probe);
+                            schedule_dir(
+                                dir_stack,
+                                PendingDirectory {
+                                    name: dir_name,
+                                    skip_object: true,
+                                    skip_data_dirs: None,
+                                    scan_required: true,
+                                    verify_prefix: bounded_probe,
+                                    emit_prefix: true,
+                                    verified_empty: false,
+                                },
+                            );
                         }
                     }
                     Err(err) => {
@@ -15348,27 +15413,57 @@ impl LocalDisk {
                                 continue;
                             }
                             *adaptive_batch_cap = 1;
-                            // NOT an object, append to stack (with slash)
-                            // If dirObject, but no metadata (which is unexpected) we skip it.
-                            if !is_dir_obj && {
+                            // A directory marker without metadata is not a physical prefix.
+                            if is_dir_obj {
+                                continue;
+                            }
+                            let empty = {
                                 let _io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
-                                !with_walk_stall_deadline(stall, is_empty_dir(self.io_get_object_path(&opts.bucket, &meta.name)?))
+                                with_walk_stall_deadline(stall, is_empty_dir(self.io_get_object_path(&opts.bucket, &meta.name)?))
                                     .await?
-                            } {
-                                meta.name.push_str(SLASH_SEPARATOR);
-                                // Conservative listings verify physical prefixes. Never-versioned
-                                // buckets first rule out the data dirs a deleted version leaves behind.
-                                let listable = if opts.recursive || opts.incl_deleted || bounded_probe {
-                                    true
-                                } else if opts.skip_hidden_prefix_check {
-                                    !self.directory_is_delete_residue(&opts.bucket, &meta.name, stall).await?
-                                } else {
-                                    self.directory_has_listing_entry(&opts.bucket, &meta.name, opts.incl_deleted, stall)
-                                        .await?
-                                };
-                                if listable {
-                                    schedule_dir(dir_stack, meta.name, false, None, true, bounded_probe);
+                            };
+                            meta.name.push_str(SLASH_SEPARATOR);
+                            if empty {
+                                if opts.report_directory_progress {
+                                    schedule_dir(
+                                        dir_stack,
+                                        PendingDirectory {
+                                            name: meta.name,
+                                            skip_object: false,
+                                            skip_data_dirs: None,
+                                            scan_required: false,
+                                            verify_prefix: false,
+                                            emit_prefix: false,
+                                            verified_empty: true,
+                                        },
+                                    );
                                 }
+                                continue;
+                            }
+
+                            // Conservative listings verify physical prefixes. Never-versioned
+                            // buckets first rule out the data dirs a deleted version leaves behind.
+                            let listable = if opts.recursive || opts.incl_deleted || bounded_probe {
+                                true
+                            } else if opts.skip_hidden_prefix_check {
+                                !self.directory_is_delete_residue(&opts.bucket, &meta.name, stall).await?
+                            } else {
+                                self.directory_has_listing_entry(&opts.bucket, &meta.name, opts.incl_deleted, stall)
+                                    .await?
+                            };
+                            if listable {
+                                schedule_dir(
+                                    dir_stack,
+                                    PendingDirectory {
+                                        name: meta.name,
+                                        skip_object: false,
+                                        skip_data_dirs: None,
+                                        scan_required: true,
+                                        verify_prefix: bounded_probe,
+                                        emit_prefix: true,
+                                        verified_empty: false,
+                                    },
+                                );
                             }
 
                             continue;
@@ -17507,7 +17602,20 @@ impl DiskAPI for LocalDisk {
         multipart_staging::reject_reserved_anchor(path)?;
         pool_meta_native::reject_raw_path(&self.root, volume, path)?;
         let authority = crate::services::notification_sys::current_mrf_lifecycle_publication();
+        let cancelled = SCOPED_CONDITIONAL_FILE_UPDATE
+            .try_with(|_| Arc::new(AtomicBool::new(false)))
+            .ok();
+        let _cancel_on_drop = cancelled.as_ref().map(|flag| MutationCancelOnDrop::new(Arc::clone(flag)));
         let commit_allowed = move || {
+            // Check at the commit point under the directory CAS lock. A native
+            // worker delayed before the lock must not change a reused slot
+            // even when its expected bytes happen to be current again.
+            if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(DiskError::conditional_file_not_committed(std::io::Error::new(
+                    ErrorKind::Interrupted,
+                    "conditional file write was cancelled before publication",
+                )));
+            }
             if authority
                 .as_ref()
                 .is_some_and(|proof| !crate::services::notification_sys::mrf_lifecycle_writer_fleet_proof_current(proof))
@@ -17521,7 +17629,6 @@ impl DiskAPI for LocalDisk {
         };
         #[cfg(unix)]
         {
-            use rustix::fs::{FlockOperation, flock};
             use std::io::Write as _;
 
             let file_path = self.io_get_object_path(volume, path)?;
@@ -17550,9 +17657,7 @@ impl DiskAPI for LocalDisk {
                     .write(true)
                     .open(&lock_path)
                     .map_err(DiskError::conditional_file_not_committed)?;
-                flock(&lock, FlockOperation::NonBlockingLockExclusive)
-                    .map_err(std::io::Error::from)
-                    .map_err(DiskError::conditional_file_not_committed)?;
+                os::lock_conditional_file(&lock)?;
                 let result = (|| {
                     match std::fs::File::open(&file_path) {
                         Ok(file) => {
@@ -17648,7 +17753,7 @@ impl DiskAPI for LocalDisk {
                     }
                     Ok(ConditionalFileUpdate::Updated)
                 })();
-                let _ = flock(&lock, FlockOperation::Unlock);
+                drop(lock);
                 result
             })
             .await
@@ -19538,7 +19643,7 @@ impl DiskAPI for LocalDisk {
         let fence = self.volume_mutation_fences.fence_for(volume);
         let captured_delete_epoch = fence.lock().delete_epoch;
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut cancel_guard = VolumeMutationCancelOnDrop::new(Arc::clone(&cancelled));
+        let mut cancel_guard = MutationCancelOnDrop::new(Arc::clone(&cancelled));
 
         let io_root_worker = self.io_root().to_path_buf();
         #[cfg(test)]

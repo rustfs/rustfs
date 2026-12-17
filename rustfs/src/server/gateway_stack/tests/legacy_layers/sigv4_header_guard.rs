@@ -33,13 +33,18 @@ fn layer_document(message: &str) -> String {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>{message}</Message></Error>")
 }
 
-fn assert_gateway_refusal(answer: &Observed, message: &str, label: &str) {
-    let host_id = answer
-        .headers
-        .get("x-amz-id-2")
+fn single_id<'a>(answer: &'a Observed, name: &str, label: &str) -> &'a str {
+    let mut values = answer.headers.get_all(name).iter();
+    let value = values
+        .next()
         .and_then(|value| value.to_str().ok())
-        .filter(|id| !id.is_empty())
-        .expect("the gateway returns an extended request id");
+        .expect("an ASCII identifier");
+    assert!(!value.is_empty() && values.next().is_none(), "{label}: expected one non-empty {name}");
+    value
+}
+
+fn assert_gateway_refusal(answer: &Observed, message: &str, label: &str) {
+    let host_id = single_id(answer, "x-amz-id-2", label);
     assert_refusal_document(answer, message, label, &format!("<HostId>{host_id}</HostId>"));
 }
 
@@ -51,12 +56,7 @@ fn assert_extension_refusal(answer: &Observed, label: &str) {
 
 fn assert_refusal_document(answer: &Observed, message: &str, label: &str, host_element: &str) {
     assert_eq!(answer.status, StatusCode::FORBIDDEN, "{label}: {}", answer.body);
-    let request_id = answer
-        .headers
-        .get("x-amz-request-id")
-        .and_then(|id| id.to_str().ok())
-        .filter(|id| !id.is_empty())
-        .expect("a request id header");
+    let request_id = single_id(answer, "x-amz-request-id", label);
     assert_eq!(
         answer.body,
         format!(

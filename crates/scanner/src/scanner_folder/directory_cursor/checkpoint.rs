@@ -13,6 +13,8 @@ use serde::ser::{SerializeMap, SerializeStruct};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+const RETRIED_REVALIDATION_VERSION: u8 = 3;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Scope {
     bucket: String,
@@ -132,11 +134,15 @@ pub struct DirectoryCheckpoint {
     /// Diagnostic time of the last acknowledged aggregate, never a save time.
     #[serde(default)]
     pub(super) measured_at: Option<u64>,
+    /// Versions two and three count (pivot, end] followed by [start, pivot].
+    /// Version three records that a second coverage reanchor was used.
+    #[serde(default)]
+    pub(super) pivot: Option<String>,
 }
 
 impl Serialize for DirectoryCheckpoint {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.measured_at.is_none() {
+        if self.measured_at.is_none() && self.pivot.is_none() {
             // Enumeration-only receipts retain the compact version-one bytes
             // so optional diagnostics do not enlarge each name-budget quantum.
             let mut state = serializer.serialize_struct("DirectoryCheckpoint", 13)?;
@@ -157,7 +163,8 @@ impl Serialize for DirectoryCheckpoint {
         }
         // Version-one readers accept named fields and ignore this additive
         // diagnostic field. Keep the existing coverage checksum unchanged.
-        let mut map = serializer.serialize_map(Some(13 + usize::from(self.measured_at.is_some())))?;
+        let mut map =
+            serializer.serialize_map(Some(13 + usize::from(self.measured_at.is_some()) + usize::from(self.pivot.is_some())))?;
         map.serialize_entry("version", &self.version)?;
         map.serialize_entry("parent", &self.parent)?;
         map.serialize_entry("scope", &self.scope)?;
@@ -173,6 +180,9 @@ impl Serialize for DirectoryCheckpoint {
         map.serialize_entry("digest", &self.digest)?;
         if let Some(measured_at) = self.measured_at {
             map.serialize_entry("measured_at", &measured_at)?;
+        }
+        if let Some(pivot) = &self.pivot {
+            map.serialize_entry("pivot", pivot)?;
         }
         map.end()
     }
@@ -201,24 +211,33 @@ pub(crate) struct DirectoryProgress {
     pub(crate) physical: Physical,
     manifest: [u8; 32],
     through: String,
+    pivot: Option<String>,
 }
 impl DirectoryProgress {
     pub(crate) fn same_source(&self, previous: &Self) -> bool {
-        self.parent == previous.parent && self.physical == previous.physical && self.manifest == previous.manifest
+        self.parent == previous.parent
+            && self.physical == previous.physical
+            && self.manifest == previous.manifest
+            && self.pivot == previous.pivot
     }
     pub(crate) fn extends(&self, previous: &Self) -> bool {
-        self.same_source(previous) && self.through >= previous.through
+        let position = |receipt: &Self| receipt.pivot.as_ref().is_some_and(|pivot| &receipt.through <= pivot);
+        self.same_source(previous) && (position(self), &self.through) >= (position(previous), &previous.through)
     }
     pub(crate) fn covers(&self, path: &str) -> bool {
-        compacted_child_covers(&self.parent, &self.through, path)
+        compacted_child_covers(&self.parent, self.pivot.as_deref(), &self.through, path)
     }
 }
 
-fn compacted_child_covers(parent: &str, through: &str, path: &str) -> bool {
+fn compacted_child_covers(parent: &str, pivot: Option<&str>, through: &str, path: &str) -> bool {
     path.strip_prefix(parent)
         .and_then(|tail| tail.strip_prefix('/'))
         .and_then(|tail| tail.split('/').next())
-        .is_some_and(|child| child <= through)
+        .is_some_and(|child| match pivot {
+            None => child <= through,
+            Some(pivot) if through > pivot => child > pivot && child <= through,
+            Some(pivot) => child > pivot || child <= through,
+        })
 }
 
 impl DirectoryCheckpoint {
@@ -239,6 +258,48 @@ impl DirectoryCheckpoint {
     }
     pub(crate) fn parent(&self) -> &str {
         &self.parent
+    }
+
+    pub(crate) fn is_circular(&self) -> bool {
+        self.pivot.is_some()
+    }
+
+    pub(crate) fn revalidation_retry_used(&self) -> bool {
+        self.version == RETRIED_REVALIDATION_VERSION
+    }
+
+    /// Retain only authenticated directory membership and the scheduling
+    /// position. No object size or count crosses the writer generation.
+    pub(crate) fn restart_at_counted_child(
+        &self,
+        info: &DataUsageCacheInfo,
+        progress: DataUsageScanProgress,
+        watch: Option<[u8; 32]>,
+    ) -> Option<Self> {
+        if self.parent != info.name
+            || self.scope.mode != 0
+            || self.scope.prefixes.is_some()
+            || Some(self.endpoint.as_str()) != info.scan_directory_source.as_deref()
+        {
+            return None;
+        }
+        let pivot = self
+            .aggregate
+            .as_ref()
+            .map(|done| &done.through)
+            .or(self.pivot.as_ref())?
+            .clone();
+        let manifest = self.bound_manifest(info)?;
+        let mut fresh = self.clone();
+        fresh.version = if self.is_circular() { RETRIED_REVALIDATION_VERSION } else { 2 };
+        fresh.scope.progress = progress;
+        fresh.scope.watch = watch;
+        fresh.scope.identity = info.scan_identity?;
+        fresh.pivot = Some(pivot);
+        fresh.aggregate = None;
+        fresh.measured_at = None;
+        fresh.digest = fresh.checksum(manifest)?;
+        Some(fresh)
     }
 
     pub(super) fn manifest(&self) -> [u8; 32] {
@@ -268,14 +329,18 @@ impl DirectoryCheckpoint {
             &self.endpoint,
         ))
         .ok()?;
-        Some(Sha256::digest(header).into())
+        let mut hash = Sha256::new();
+        hash.update(header);
+        if let Some(pivot) = &self.pivot {
+            hash.update(pivot.as_bytes());
+        }
+        Some(hash.finalize().into())
     }
     pub(crate) fn is_bound_to(&self, info: &DataUsageCacheInfo) -> bool {
         self.bound_manifest(info).is_some()
     }
     fn bound_manifest(&self, info: &DataUsageCacheInfo) -> Option<[u8; 32]> {
-        let matches_scope = self.version == 1
-            && self.scope.bucket == info.name
+        let matches_scope = self.scope.bucket == info.name
             && self.scope.identity.is_valid()
             && info
                 .scan_identity
@@ -322,6 +387,7 @@ impl DirectoryCheckpoint {
             physical: physical.clone(),
             manifest,
             through: through.to_owned(),
+            pivot: self.pivot.clone(),
         }
     }
     pub(crate) fn progress(&self, info: &DataUsageCacheInfo) -> Option<DirectoryProgress> {
@@ -331,9 +397,9 @@ impl DirectoryCheckpoint {
         Some(self.compacted_progress(physical, manifest, &done.through))
     }
     pub(crate) fn covers_bound_path(&self, info: &DataUsageCacheInfo, path: &str) -> bool {
-        self.aggregate
-            .as_ref()
-            .is_some_and(|done| compacted_child_covers(&self.parent, &done.through, path) && self.is_bound_to(info))
+        self.aggregate.as_ref().is_some_and(|done| {
+            compacted_child_covers(&self.parent, self.pivot.as_deref(), &done.through, path) && self.is_bound_to(info)
+        })
     }
     /// A display contribution contains only acknowledged compacted children.
     pub(crate) fn display_usage(&self, info: &DataUsageCacheInfo) -> Option<(DirectoryProgress, &DataUsageEntry, Option<u64>)> {
@@ -343,13 +409,24 @@ impl DirectoryCheckpoint {
         &self.endpoint
     }
     fn valid_for(&self, parent: &str, owner: &Scope) -> bool {
-        self.version == 1 && self.parent == parent && self.scope.may_adopt(owner) && self.validated_manifest().is_some()
+        self.parent == parent && self.scope.may_adopt(owner) && self.validated_manifest().is_some()
     }
     fn validated_manifest(&self) -> Option<[u8; 32]> {
         if !(self.physical.as_ref().is_some_and(|source| source.endpoint == self.endpoint)
             && (self.sealed || self.anchor.is_some()))
         {
             return None;
+        }
+        match (self.version, &self.pivot) {
+            (1, None) => {}
+            (2 | RETRIED_REVALIDATION_VERSION, Some(pivot))
+                if self.sealed
+                    && self.parent == self.scope.bucket
+                    && self.scope.mode == 0
+                    && self.scope.prefixes.is_none()
+                    && super::valid_component(pivot)
+                    && self.pages.iter().any(|page| page.contains(pivot)) => {}
+            _ => return None,
         }
         let manifest = self.manifest();
         (self.checksum(manifest) == Some(self.digest)
@@ -385,6 +462,7 @@ pub(super) struct Recorder {
     pub(super) metadata: bool,
     pub(super) valid_names: bool,
     endpoint: String,
+    revalidation_retry_used: bool,
     pub(super) last_update: Instant,
 }
 
@@ -408,6 +486,7 @@ impl Recorder {
             part: previous.and_then(|p| p.part.clone()),
             metadata: previous.is_some_and(|p| p.metadata),
             valid_names: true,
+            revalidation_retry_used: previous.is_some_and(DirectoryCheckpoint::revalidation_retry_used),
             last_update: Instant::now(),
         }
     }
@@ -428,7 +507,12 @@ impl Recorder {
             && (sealed || self.anchor.is_some())
         {
             let mut checkpoint = DirectoryCheckpoint {
-                version: 1,
+                version: match (work.names.pivot.is_some(), self.revalidation_retry_used) {
+                    (false, _) => 1,
+                    (true, false) => 2,
+                    (true, true) => RETRIED_REVALIDATION_VERSION,
+                },
+                pivot: work.names.pivot.clone(),
                 parent: self.parent.clone(),
                 scope: self.scope.clone(),
                 physical: self.physical.clone(),

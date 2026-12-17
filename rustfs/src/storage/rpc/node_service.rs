@@ -1101,6 +1101,7 @@ impl TierMutationControlRpcService {
         phase: rustfs_protos::TierMutationRpcPhase,
         mutation_id: &'a str,
         canonical_payload: &'a Bytes,
+        owner_lock_challenge: Option<Uuid>,
     ) -> BoxFuture<'a, Result<Response<TierMutationControlResponse>, Status>> {
         Box::pin(async move {
             validate_tier_mutation_payload_size(phase, canonical_payload.len())?;
@@ -1114,19 +1115,42 @@ impl TierMutationControlRpcService {
                     "unsupported tier mutation peer protocol version: {version}"
                 )));
             }
-            let outcome = if let Some(store) = self.resolve_object_store() {
-                Some(
-                    tier_mutation_peer::handle_tier_mutation_peer_request(store, version, phase, mutation_id, canonical_payload)
-                        .await,
+            let (outcome, owner_lock_member) = if let Some(store) = self.resolve_object_store() {
+                let outcome = tier_mutation_peer::handle_tier_mutation_peer_request(
+                    Arc::clone(&store),
+                    version,
+                    phase,
+                    mutation_id,
+                    canonical_payload,
                 )
+                .await;
+                let owner_lock_member = if version == rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION
+                    && phase == rustfs_protos::TierMutationRpcPhase::Prepare
+                    && owner_lock_challenge.is_some()
+                    && outcome
+                        .as_ref()
+                        .is_ok_and(|result| result.state == EcTierMutationPeerState::Prepared)
+                    && !rustfs_lock::get_global_lock_manager().is_disabled()
+                {
+                    store
+                        .instance_endpoint_snapshot()
+                        .map(|endpoints| endpoints.peers().1)
+                        .filter(|member| !member.is_empty())
+                } else {
+                    None
+                };
+                (Some(outcome), owner_lock_member)
             } else if phase == rustfs_protos::TierMutationRpcPhase::Commit
                 && let Some(target) = self.server_ctx.as_ref().and_then(|slot| slot.bootstrap_target())
             {
-                target
-                    .replay_tier_commit_at_startup(version, mutation_id, canonical_payload)
-                    .await
+                (
+                    target
+                        .replay_tier_commit_at_startup(version, mutation_id, canonical_payload)
+                        .await,
+                    None,
+                )
             } else {
-                None
+                (None, None)
             };
 
             match outcome {
@@ -1140,6 +1164,7 @@ impl TierMutationControlRpcService {
                     applied: outcome.applied,
                     error_info: None,
                     failure_class: TIER_MUTATION_FAILURE_CLASS_UNSPECIFIED_WIRE,
+                    owner_lock_claim: owner_lock_member.as_deref().zip(owner_lock_challenge),
                 }),
                 Some(Err(err)) => tier_mutation_control_response(TierMutationControlResponseInput {
                     version,
@@ -1150,6 +1175,7 @@ impl TierMutationControlRpcService {
                     state: TIER_MUTATION_PEER_STATE_UNSPECIFIED_WIRE,
                     applied: false,
                     error_info: Some(bounded_tier_mutation_error_info(err.to_string())),
+                    owner_lock_claim: None,
                     failure_class: if version == rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION {
                         TIER_MUTATION_FAILURE_CLASS_AMBIGUOUS_WIRE
                     } else {
@@ -1167,6 +1193,7 @@ impl TierMutationControlRpcService {
                         applied: false,
                         error_info: Some("tier mutation object store is not initialized".to_string()),
                         failure_class: TIER_MUTATION_FAILURE_CLASS_PRE_DISPATCH_REJECTED_WIRE,
+                        owner_lock_claim: None,
                     })
                 }
                 None => Err(Status::failed_precondition("tier mutation object store is not initialized")),
@@ -1189,6 +1216,7 @@ impl tier_mutation_control_service_server::TierMutationControlService for TierMu
             rustfs_protos::TierMutationRpcPhase::Prepare,
             &inner.mutation_id,
             &inner.canonical_payload,
+            Uuid::from_slice(&inner.owner_lock_challenge).ok().filter(|id| !id.is_nil()),
         )
         .await
     }
@@ -1205,6 +1233,7 @@ impl tier_mutation_control_service_server::TierMutationControlService for TierMu
             rustfs_protos::TierMutationRpcPhase::Commit,
             &inner.mutation_id,
             &inner.canonical_payload,
+            None,
         )
         .await
     }
@@ -1221,6 +1250,7 @@ impl tier_mutation_control_service_server::TierMutationControlService for TierMu
             rustfs_protos::TierMutationRpcPhase::Abort,
             &inner.mutation_id,
             &inner.canonical_payload,
+            None,
         )
         .await
     }
@@ -1282,6 +1312,7 @@ struct TierMutationControlResponseInput<'a> {
     applied: bool,
     error_info: Option<String>,
     failure_class: i32,
+    owner_lock_claim: Option<(&'a str, Uuid)>,
 }
 
 fn tier_mutation_control_response(
@@ -1302,6 +1333,17 @@ fn tier_mutation_control_response(
         .map_err(|_| Status::internal("tier mutation response length cannot be represented"))?;
     let response_proof = sign_tonic_rpc_response_proof(&canonical_response)
         .map_err(|_| Status::internal("tier mutation response proof is unavailable"))?;
+    let (owner_lock_epoch, owner_lock_proof) = input
+        .owner_lock_claim
+        .and_then(|(member, challenge)| {
+            let epoch = *NODE_CAPABILITY_SERVER_EPOCH;
+            let body =
+                rustfs_protos::canonical_tier_mutation_owner_lock_capability_body(member, epoch, challenge, &response_proof)
+                    .ok()?;
+            let proof = sign_tonic_rpc_response_proof(&body).ok()?;
+            Some((Bytes::copy_from_slice(epoch.as_bytes()), Bytes::from(proof)))
+        })
+        .unwrap_or_default();
     Ok(Response::new(TierMutationControlResponse {
         success: input.success,
         state: input.state,
@@ -1309,6 +1351,8 @@ fn tier_mutation_control_response(
         error_info: input.error_info,
         response_proof: response_proof.into(),
         failure_class: input.failure_class,
+        owner_lock_epoch,
+        owner_lock_proof,
     }))
 }
 
@@ -3263,7 +3307,7 @@ impl Node for NodeService {
         verify_tonic_canonical_body_digest(&request, &canonical)
             .map_err(|_| Status::permission_denied("MRF body authentication failed"))?;
         let request = request.into_inner();
-        if request.protocol_version != rustfs_protos::MRF_LIFECYCLE_PROTOCOL_VERSION {
+        if !matches!(request.protocol_version, mrf::LEGACY_PROTOCOL_VERSION | mrf::MANAGEMENT_PROTOCOL_VERSION) {
             return Err(Status::unimplemented("unsupported MRF protocol version"));
         }
         let store = self
@@ -3283,13 +3327,16 @@ impl Node for NodeService {
         }
         let operation: mrf::MrfOperation =
             serde_json::from_slice(&request.command).map_err(|_| Status::invalid_argument("invalid MRF command"))?;
+        if operation.protocol_version() != request.protocol_version {
+            return Err(Status::invalid_argument("MRF command does not match the protocol version"));
+        }
         let result = mrf::execute(operation).await;
         let bytes = serde_json::to_vec(&result).map_err(|_| Status::internal("MRF result encoding failed"))?;
         if bytes.len() > rustfs_protos::MRF_LIFECYCLE_MAX_MESSAGE_BYTES / 2 {
             return Err(Status::resource_exhausted("MRF response exceeds budget"));
         }
         let mut response = MrfLifecycleResponse {
-            protocol_version: rustfs_protos::MRF_LIFECYCLE_PROTOCOL_VERSION,
+            protocol_version: request.protocol_version,
             result: bytes.into(),
             response_proof: Bytes::new(),
         };
@@ -5141,7 +5188,7 @@ mod tests {
             let service = make_server_for_context(None);
             let baseline = request_body();
             let mut unsupported = baseline.clone();
-            unsupported.protocol_version += 1;
+            unsupported.protocol_version = mrf::MANAGEMENT_PROTOCOL_VERSION + 1;
             assert_eq!(
                 service
                     .mrf_lifecycle(signed_request(unsupported))
@@ -5233,6 +5280,40 @@ mod tests {
                     tonic::Code::InvalidArgument
                 );
             }
+            let active_command = Bytes::from_static(br#"{"operation":"listActive","limit":1}"#);
+            for (protocol_version, command) in [
+                (mrf::LEGACY_PROTOCOL_VERSION, active_command.clone()),
+                (mrf::MANAGEMENT_PROTOCOL_VERSION, body.command.clone()),
+            ] {
+                let mismatched = MrfLifecycleRequest {
+                    protocol_version,
+                    command,
+                    ..body.clone()
+                };
+                assert_eq!(
+                    service
+                        .mrf_lifecycle(signed_request(mismatched))
+                        .await
+                        .expect_err("a command must use its assigned protocol version")
+                        .code(),
+                    tonic::Code::InvalidArgument
+                );
+            }
+            let active = MrfLifecycleRequest {
+                protocol_version: mrf::MANAGEMENT_PROTOCOL_VERSION,
+                command: active_command,
+                ..body.clone()
+            };
+            let active_response = service
+                .mrf_lifecycle(signed_request(active.clone()))
+                .await
+                .expect("valid enhanced request must reach the MRF controller")
+                .into_inner();
+            assert_eq!(active_response.protocol_version, mrf::MANAGEMENT_PROTOCOL_VERSION);
+            let active_proof_body =
+                canonical_mrf_lifecycle_response_body(&active, &active_response).expect("enhanced MRF response body");
+            crate::storage::storage_api::verify_tonic_rpc_response_proof(&active_proof_body, &active_response.response_proof)
+                .expect("response proof must authenticate the enhanced observation");
             let response = service
                 .mrf_lifecycle(signed_request(body.clone()))
                 .await
@@ -5380,6 +5461,7 @@ mod tests {
             version: rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION,
             mutation_id: mutation_id.to_string(),
             canonical_payload,
+            owner_lock_challenge: Bytes::new(),
         });
         let body = rustfs_protos::canonical_tier_mutation_rpc_body(
             request.get_ref().version,
@@ -7041,6 +7123,7 @@ mod tests {
                 version: rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION,
                 mutation_id: mutation_id.to_string(),
                 canonical_payload: Bytes::from_static(b"intent"),
+                owner_lock_challenge: Bytes::new(),
             }))
             .await
             .expect_err("unsigned request must fail before store lookup");
@@ -7096,6 +7179,7 @@ mod tests {
                 version: rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION,
                 mutation_id,
                 canonical_payload: Bytes::from_static(b"intent"),
+                owner_lock_challenge: Bytes::new(),
             }))
             .await
             .expect_err("uppercase UUID must not pass canonical request binding");
@@ -7112,6 +7196,7 @@ mod tests {
             version: unsupported_version,
             mutation_id: mutation_id.to_string(),
             canonical_payload: payload,
+            owner_lock_challenge: Bytes::new(),
         });
         let body = rustfs_protos::canonical_tier_mutation_rpc_body(
             request.get_ref().version,
@@ -7143,6 +7228,7 @@ mod tests {
             version: rustfs_protos::TIER_MUTATION_RPC_PREVIOUS_PROTOCOL_VERSION,
             mutation_id: mutation_id.to_string(),
             canonical_payload: payload,
+            owner_lock_challenge: Bytes::new(),
         });
         let body = rustfs_protos::canonical_tier_mutation_rpc_body(
             request.get_ref().version,
@@ -7172,6 +7258,7 @@ mod tests {
                 version: rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION,
                 mutation_id: mutation_id.to_string(),
                 canonical_payload: oversized,
+                owner_lock_challenge: Bytes::new(),
             }))
             .await
             .expect_err("oversized prepare must fail before digest construction");
@@ -7243,6 +7330,7 @@ mod tests {
             applied: false,
             error_info: Some("store failed".to_string()),
             failure_class: TierMutationFailureClass::Ambiguous as i32,
+            owner_lock_claim: None,
         })
         .expect("response proof should be signed")
         .into_inner();
@@ -7278,6 +7366,34 @@ mod tests {
         let error = crate::storage::storage_api::verify_tonic_rpc_response_proof(&tampered, &response.response_proof)
             .expect_err("proof must reject a tampered success flag");
         assert_eq!(error.to_string(), "Invalid RPC response proof");
+    }
+
+    #[test]
+    fn tier_mutation_prepare_serializes_an_independently_signed_owner_lock_capability() {
+        let _ = rustfs_credentials::set_global_rpc_secret("tier-mutation-prepare-owner-lock-test-secret".to_string());
+        let member = "node-a:9000";
+        let challenge = uuid::Uuid::new_v4();
+        let response = super::tier_mutation_control_response(super::TierMutationControlResponseInput {
+            version: rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION,
+            phase: rustfs_protos::TierMutationRpcPhase::Prepare,
+            mutation_id: uuid::Uuid::new_v4(),
+            canonical_payload: b"canonical-prepare",
+            success: true,
+            state: TierMutationPeerState::Prepared as i32,
+            applied: true,
+            error_info: None,
+            failure_class: TierMutationFailureClass::Unspecified as i32,
+            owner_lock_claim: Some((member, challenge)),
+        })
+        .expect("the Prepare response and capability should be signed")
+        .into_inner();
+        let epoch = uuid::Uuid::from_slice(&response.owner_lock_epoch).expect("process epoch should be a UUID");
+        assert!(!epoch.is_nil());
+        let canonical =
+            rustfs_protos::canonical_tier_mutation_owner_lock_capability_body(member, epoch, challenge, &response.response_proof)
+                .expect("small capability proof body");
+        crate::storage::storage_api::verify_tonic_rpc_response_proof(&canonical, &response.owner_lock_proof)
+            .expect("capability proof should bind the process epoch to the authenticated response");
     }
 
     #[tokio::test]

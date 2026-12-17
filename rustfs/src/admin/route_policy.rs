@@ -438,6 +438,24 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         SET_TIER,
         RouteRiskLevel::High,
     ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/tier/{tier}/mutation",
+        LIST_TIER,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}",
+        LIST_TIER,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Delete,
+        "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}",
+        SET_TIER,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Delete, "/rustfs/admin/v3/tier/{tiername}", SET_TIER, RouteRiskLevel::High),
     admin(HttpMethod::Put, "/rustfs/admin/v3/tier", SET_TIER, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v3/tier/{tiername}", SET_TIER, RouteRiskLevel::High),
@@ -2703,6 +2721,20 @@ mod tests {
             "/rustfs/admin/v3/scanner/usage-state/recovery-intents/{intent_id}",
             SERVER_INFO,
         );
+    }
+
+    #[test]
+    fn route_policy_uses_tier_actions_for_mutation_status_and_cancel() {
+        for path in [
+            "/rustfs/admin/v3/tier/{tier}/mutation",
+            "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}",
+        ] {
+            assert_action(HttpMethod::Get, path, LIST_TIER);
+            assert_not_action(HttpMethod::Get, path, SET_TIER);
+        }
+        let cancel = "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}";
+        assert_action(HttpMethod::Delete, cancel, SET_TIER);
+        assert_not_action(HttpMethod::Delete, cancel, LIST_TIER);
     }
 
     #[test]

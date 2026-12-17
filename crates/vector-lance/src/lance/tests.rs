@@ -46,7 +46,7 @@ async fn fixture() -> (Manifest, Bytes) {
 
 async fn validate(bytes: Bytes) -> Result<ValidatedLanceManifest, LanceManifestError> {
     let identity = ManifestContentIdentity::from_bytes(&bytes);
-    ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), 1, &HashMap::new(), 1024 * 1024).await
+    ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), None, 1, &HashMap::new(), 1024 * 1024).await
 }
 
 #[tokio::test]
@@ -201,7 +201,8 @@ async fn same_size_candidate_replacement_rejected() {
     assert_eq!(original.len(), replacement.len());
     assert_ne!(original, replacement);
     let result =
-        ValidatedLanceManifest::read_and_validate(replacement, &identity, dimension(), 2, &HashMap::new(), 1024 * 1024).await;
+        ValidatedLanceManifest::read_and_validate(replacement, &identity, dimension(), None, 2, &HashMap::new(), 1024 * 1024)
+            .await;
     assert!(matches!(result, Err(LanceManifestError::DigestMismatch)));
 }
 
@@ -213,13 +214,14 @@ async fn exact_length_and_read_budget_enforced() {
         bytes.slice(..bytes.len() - 1),
         &identity,
         dimension(),
+        None,
         1,
         &HashMap::new(),
         1024 * 1024,
     )
     .await;
     assert!(matches!(result, Err(LanceManifestError::LengthMismatch { .. })));
-    let result = ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), 1, &HashMap::new(), 1).await;
+    let result = ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), None, 1, &HashMap::new(), 1).await;
     assert!(matches!(result, Err(LanceManifestError::ReadLimitExceeded { .. })));
 }
 
@@ -851,6 +853,10 @@ impl CatalogFixture {
 }
 
 async fn catalog_fixture() -> CatalogFixture {
+    catalog_fixture_with_layout(false).await
+}
+
+async fn catalog_fixture_with_layout(legacy: bool) -> CatalogFixture {
     use crate::table_catalog::*;
     let backend = test_support::TestCatalogObjectBackend::default();
     let access = managed_access();
@@ -940,7 +946,16 @@ async fn catalog_fixture() -> CatalogFixture {
         },
         index: index_spec(),
     };
-    let prepared = adapter.prepare_empty_index(&access, request).await.unwrap();
+    let prepared = if legacy {
+        let mut manifest = empty_manifest(dimension(), 1, manifest_metadata(&resource, &request.index).unwrap()).unwrap();
+        assert_eq!(manifest.schema.fields.pop().unwrap().name, schema::TEXT_TERMS_COLUMN);
+        adapter
+            .prepare_candidate_manifest_for_test(&request, &mut manifest, None, None)
+            .await
+            .unwrap()
+    } else {
+        adapter.prepare_empty_index(&access, request).await.unwrap()
+    };
     entry.metadata_location = prepared.candidate_metadata().object_key().as_str().into();
     entry.vector_head_binding =
         Some(VectorHeadBindingV1::try_new(&resource, prepared.candidate_metadata(), prepared.format_descriptor()).unwrap());
@@ -1584,6 +1599,61 @@ fn all_vector_fields() -> super::dataset::VectorProjection {
         data: true,
         metadata: true,
     }
+}
+
+#[tokio::test]
+async fn four_column_index_preserves_layout_across_mutations_and_reopen() {
+    let fixture = catalog_fixture_with_layout(true).await;
+    let access = managed_access();
+    let original = fixture.adapter.open_current(&access, &resource_identity()).await.unwrap();
+    assert_eq!(original.dataset.schema().fields.len(), 4);
+    let records = [
+        dataset_record("keep", [1.0, 0.0, 0.0], None),
+        dataset_record("drop", [0.0, 1.0, 0.0], None),
+    ];
+    fixture
+        .adapter
+        .put_vectors(&access, fixture.request(101).await, &records)
+        .await
+        .unwrap();
+    let metadata = serde_json::json!({"genre":"comedy","private":"payload"});
+    let replacement = dataset_record("keep", [0.0, 0.0, 1.0], Some(metadata.clone()));
+    fixture
+        .adapter
+        .put_vectors(&access, fixture.request(102).await, &[replacement])
+        .await
+        .unwrap();
+    fixture
+        .adapter
+        .delete_vectors(&access, fixture.request(103).await, &["drop".into()])
+        .await
+        .unwrap();
+    let current = fixture.adapter.open_current(&access, &resource_identity()).await.unwrap();
+    assert_eq!(current.info().manifest_version, 4);
+    assert_eq!(current.dataset.schema(), original.dataset.schema());
+    let rows = current
+        .get(&["keep".into(), "drop".into()], all_vector_fields())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, "keep");
+    assert_eq!(rows[0].data, Some(vec![0.0, 0.0, 1.0]));
+    assert_eq!(rows[0].metadata.as_ref(), metadata.as_object());
+
+    let mut request = fixture.request(104).await;
+    request.parts.operation = "update-metadata-configuration".into();
+    let fields = [("genre".to_string(), None)].into();
+    let change = fixture.adapter.update_metadata_configuration(&access, request, fields).await;
+    assert!(matches!(change, Err(super::dataset::DatasetError::TextSearchRequiresNewIndex)));
+    assert_eq!(
+        fixture
+            .adapter
+            .load_current(&access, &resource_identity())
+            .await
+            .unwrap()
+            .manifest_version,
+        4
+    );
 }
 
 #[tokio::test]
@@ -3122,7 +3192,9 @@ async fn text_build_reopens_checkpoints_and_preserves_concurrent_updates_and_his
     let record = |key: &str, text: &str| {
         dataset_record(key, [1., 2., 3.], Some(serde_json::json!({"private": [text, "other"], "body":"running"})))
     };
-    let mut records = (0..32).map(|n| record(&format!("sample-{n}"), "common")).collect::<Vec<_>>();
+    let mut records = (0..super::dataset::TEXT_BUILD_MAX_ROWS)
+        .map(|n| record(&format!("sample-{n}"), "common"))
+        .collect::<Vec<_>>();
     records.extend([record("A", "amber"), record("B", "amber"), record("C", "fern")]);
     let initial = adapter.put_vectors(&access, request, &records).await.unwrap();
     let fields = &[("private", None), ("body", Some("en"))];
@@ -3136,7 +3208,8 @@ async fn text_build_reopens_checkpoints_and_preserves_concurrent_updates_and_his
     let (other, _, competing) = text_request(&fixture, 703).await;
     let base = adapter.maintenance_base(&access, &stale).await.unwrap();
     let duplicate = other.maintenance_base(&access, &competing).await.unwrap();
-    let limit = NonZeroUsize::new(100).unwrap();
+    // Allow one extra hit so the query limit cannot hide surplus rows.
+    let limit = NonZeroUsize::new(records.len() + 1).unwrap();
     assert!(base.text_matches(&[("private", "amber")], limit, None).await.is_err());
     adapter.build_text_batch(base, stale).await.unwrap();
     assert!(other.build_text_batch(duplicate, competing).await.is_err());
@@ -3158,9 +3231,26 @@ async fn text_build_reopens_checkpoints_and_preserves_concurrent_updates_and_his
         .put_vectors(&access, request, &[record("A", "cedar"), record("D", "amber")])
         .await
         .unwrap();
-    execute_text_batch(&fixture, 706).await;
-    let (adapter, access, obsolete) = text_request(&fixture, 707).await;
-    let stale_activation = adapter.maintenance_base(&access, &obsolete).await.unwrap();
+    // The time budget can yield before a full batch on a slow worker.
+    let max_fragment_id = search.build.as_ref().unwrap().max_fragment_id;
+    let mut id = 10_000;
+    let (adapter, obsolete, stale_activation) = loop {
+        let (adapter, access, request) = text_request(&fixture, id).await;
+        let snapshot = adapter.maintenance_base(&access, &request).await.unwrap();
+        if snapshot
+            .dataset
+            .manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.id > max_fragment_id)
+        {
+            break (adapter, request, snapshot);
+        }
+        assert!(id - 10_000 < records.len() as u128, "each batch must make progress");
+        adapter.build_text_batch(snapshot, request).await.unwrap();
+        id += 1;
+    };
+    assert!(id > 10_000, "the build must span multiple publications");
     let (_, _, recovery) = text_request(&fixture, 708).await;
     execute_text_batch(&fixture, 708).await;
     let (latest, access, request) = text_request(&fixture, 709).await;
@@ -3172,7 +3262,17 @@ async fn text_build_reopens_checkpoints_and_preserves_concurrent_updates_and_his
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].key, key);
     }
-    assert_eq!(active.text_matches(&[("body", "run")], limit, None).await.unwrap().len(), 35);
+    let mut expected_keys = records
+        .iter()
+        .map(|record| record.key.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    expected_keys.remove("B");
+    expected_keys.insert("D");
+    let hits = active.text_matches(&[("body", "run")], limit, None).await.unwrap();
+    assert_eq!(hits.len(), expected_keys.len());
+    for hit in hits {
+        assert!(expected_keys.remove(hit.key.as_str()), "unexpected or duplicate key: {}", hit.key);
+    }
     let old = latest
         .open_committed_version(&access, &resource, NonZeroU64::new(initial.info().manifest_version).unwrap())
         .await

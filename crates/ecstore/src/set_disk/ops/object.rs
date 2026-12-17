@@ -11424,6 +11424,7 @@ fn batch_delete_source_inputs(
     let needs_source_read = !admission_error
         && (object_lock_check_required
             || replication_needs_source
+            || (dobj.version_id.is_none() && (versioned || version_suspended))
             || (opts.tier_delete_journal_api.is_some() && !set_disk_delete_creates_delete_marker(&check_opts))
             || dobj.expected_identity.is_some()
             || dobj.version_id.is_some());
@@ -12389,7 +12390,23 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
         fi.metadata = replacement_metadata.clone();
 
-        let mod_time = dst_opts.mod_time.unwrap_or_else(OffsetDateTime::now_utc);
+        let mod_time = match dst_opts.mod_time {
+            Some(time) => time,
+            None if src_info.version_only
+                && (dst_opts.versioned || dst_opts.version_suspended)
+                && dst_opts.version_id.is_none()
+                && !dst_opts.replication_request
+                && !dst_opts.data_movement =>
+            {
+                let previous = match self.versioned_put_head(dst_bucket, dst_object).await {
+                    Ok(head) => head.fi().mod_time,
+                    Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => None,
+                    Err(err) => return Err(err),
+                };
+                Self::next_version_commit_time(previous, OffsetDateTime::now_utc())?
+            }
+            None => OffsetDateTime::now_utc(),
+        };
         fi.mod_time = Some(mod_time);
         fi.version_id = version_id;
         fi.versioned = src_opts.versioned || src_opts.version_suspended;
@@ -13263,7 +13280,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             };
 
             if dobj.version_id.is_none() && (version_suspended || versioned) {
-                vr.mod_time = Some(OffsetDateTime::now_utc());
+                let time = match Self::next_version_commit_time(goi.mod_time, OffsetDateTime::now_utc()) {
+                    Ok(time) => time,
+                    Err(err) => {
+                        del_errs[i] = Some(err);
+                        continue;
+                    }
+                };
+                vr.mod_time = Some(time);
                 vr.deleted = true;
                 vr.mark_deleted = true;
                 if versioned {
@@ -14671,10 +14695,16 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .then_some(delete_marker_purge_candidate)
             .flatten();
 
-        let mod_time = if let Some(mt) = opts.mod_time {
-            mt
-        } else {
-            OffsetDateTime::now_utc()
+        let mod_time = match opts.mod_time {
+            Some(time) => time,
+            None if opts.version_id.is_none()
+                && (opts.versioned || opts.version_suspended)
+                && !opts.replication_request
+                && !opts.data_movement =>
+            {
+                Self::next_version_commit_time(goi.mod_time, OffsetDateTime::now_utc())?
+            }
+            None => OffsetDateTime::now_utc(),
         };
 
         let find_vid = Uuid::new_v4();
@@ -25031,6 +25061,8 @@ mod transition_upload_integrity_tests {
                 &ObjectOptions {
                     user_defined: restore_metadata(operation_id, true),
                     restore_copyback: true,
+                    // The cleanup test inspects every data directory before taking another namespace lock.
+                    write_completion: WriteCompletion::TailDrained,
                     ..Default::default()
                 },
             )
@@ -28654,6 +28686,8 @@ mod put_object_tmp_cleanup_tests {
             }
 
             let rename_tasks = rename_fanout_barrier::observe_tasks(object);
+            // Keep the first tail in its grace period while the second PUT reaches the lock.
+            let grace = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_EARLY_ACK_TAIL_GRACE);
             let rename_barrier = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_RENAME);
             let first_store = Arc::clone(&set_disks);
             let first = tokio::spawn(async move {
@@ -28682,10 +28716,14 @@ mod put_object_tmp_cleanup_tests {
                     .put_object(bucket, object, &mut reader, &ObjectOptions::default())
                     .await
             });
+            second_namespace_barrier.wait_until_paused().await;
+            grace
+                .wait_until_paused_before(tokio::time::Instant::now() + Duration::from_secs(30))
+                .await;
             second_namespace_barrier.release_and_wait_until_namespace_pending().await;
             tokio::task::yield_now().await;
             assert!(
-                !second.is_finished(),
+                !second.is_finished() && !second_namespace_barrier.namespace_acquired(),
                 "second writer must remain blocked until the first early-ACK tail drain releases the namespace lock"
             );
 
@@ -28698,6 +28736,7 @@ mod put_object_tmp_cleanup_tests {
             })
             .await
             .expect("early-ACK tail rename should drain after release");
+            drop(grace);
             second
                 .await
                 .expect("second overwrite task should join")

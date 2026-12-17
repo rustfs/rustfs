@@ -118,6 +118,7 @@ async fn persist_companion_fixture(
     snapshot.usage_snapshot_bucket_observations.insert(
         bucket.into(),
         DataUsageBucketObservation {
+            local_walk_started_at: None,
             version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
             usage,
             snapshot_identity: snapshot.snapshot_identity(),

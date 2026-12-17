@@ -1883,6 +1883,9 @@ fn map_mrf_lifecycle_control_error(error: rustfs_heal::heal::mrf_queue::MrfLifec
             S3ErrorCode::ServiceUnavailable,
             "current bucket identity is unavailable; retry after storage recovers",
         ),
+        MrfLifecycleControlError::RevisionChanged | MrfLifecycleControlError::RequestIdConflict => {
+            admin_error(S3ErrorCode::InvalidRequest, "MRF action target or request changed")
+        }
         MrfLifecycleControlError::InvalidAction(reason) => admin_error(S3ErrorCode::InvalidRequest, reason),
     }
 }

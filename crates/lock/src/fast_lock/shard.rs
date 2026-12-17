@@ -19,7 +19,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use crate::distributed_lock::LockLostSignal;
 use crate::fast_lock::{
+    guard::{FastLockGuard, record_lock_held_acquire, record_lock_held_release},
     metrics::ShardMetrics,
     object_pool::ObjectStatePool,
     publication::{self, AdmissionTicket},
@@ -33,6 +35,13 @@ struct ActiveGuardInfo {
     key: ObjectKey,
     mode: LockMode,
     owner: Arc<str>,
+    loss_signal: Option<Arc<LockLostSignal>>,
+}
+
+impl ActiveGuardInfo {
+    fn matches(&self, key: &ObjectKey, mode: LockMode, owner: &Arc<str>) -> bool {
+        &self.key == key && self.mode == mode && &self.owner == owner
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -48,6 +57,7 @@ enum TestPausePoint {
     FastExisting,
     BeforeFastWrite,
     FastWriteExisting,
+    BeforeGuardRegistration,
     SlowLookup,
 }
 
@@ -72,7 +82,9 @@ fn test_pause(point: TestPausePoint, key: &ObjectKey) {
 
 /// Lock shard to reduce global contention.
 ///
-/// When both are needed, lock `objects` before a state's owner metadata.
+/// Lock `objects` before acquiring an owner or guard registry lock. The
+/// state change and guard registration must both happen under that map lock
+/// so force-unlock cannot revoke a hold before its guard is registered.
 #[derive(Debug)]
 pub struct LockShard {
     /// Object lock states - using parking_lot for better performance
@@ -152,19 +164,40 @@ impl LockShard {
 
     /// Acquire lock with fast path optimization
     pub async fn acquire_lock(&self, request: &ObjectLockRequest) -> Result<(), LockResult> {
-        self.acquire_lock_with_contended(request).await.map(|_| ())
+        self.acquire_lock_with_contended(request, None).await.map(|_| ())
+    }
+
+    pub(super) async fn acquire_guard(
+        self: &Arc<Self>,
+        request: ObjectLockRequest,
+        batch_fast_path: bool,
+    ) -> Result<FastLockGuard, LockResult> {
+        let id = FastLockGuard::next_id(self);
+        let contended = if batch_fast_path && self.try_fast_path_only_with_guard(&request, Some(id)) {
+            false
+        } else {
+            self.acquire_lock_with_contended(&request, Some(id)).await?
+        };
+        Ok(FastLockGuard::new_registered(
+            request.key,
+            request.mode,
+            request.owner,
+            self.clone(),
+            id,
+            contended,
+        ))
     }
 
     /// Acquire lock and report whether acquisition waited behind contention.
-    pub(crate) async fn acquire_lock_with_contended(&self, request: &ObjectLockRequest) -> Result<bool, LockResult> {
+    async fn acquire_lock_with_contended(&self, request: &ObjectLockRequest, guard_id: Option<u64>) -> Result<bool, LockResult> {
         if publication::applies(&request.key) {
             return self
-                .acquire_queued(request, self.runtime.now_instant(), request.acquire_timeout)
+                .acquire_queued(request, guard_id, self.runtime.now_instant(), request.acquire_timeout)
                 .await;
         }
 
         // Try fast path first without sampling Instant::now()
-        if let Some(_state) = self.try_fast_path(request) {
+        if let Some(_state) = self.try_fast_path(request, guard_id) {
             self.metrics.record_fast_path_success();
             return Ok(false);
         }
@@ -172,8 +205,11 @@ impl LockShard {
         let started = self.runtime.now_instant();
         let budget = self.calculate_adaptive_timeout(request);
         match request.mode {
-            LockMode::Exclusive => self.acquire_queued(request, started, budget).await,
-            LockMode::Shared => self.acquire_read_slow_path(request, started, budget).await.map(|()| true),
+            LockMode::Exclusive => self.acquire_queued(request, guard_id, started, budget).await,
+            LockMode::Shared => self
+                .acquire_read_slow_path(request, guard_id, started, budget)
+                .await
+                .map(|()| true),
         }
     }
 
@@ -192,9 +228,19 @@ impl LockShard {
         ticket
     }
 
+    fn try_acquire_ticket(&self, ticket: &AdmissionTicket, request: &ObjectLockRequest, guard_id: Option<u64>) -> bool {
+        let _objects = self.objects.read();
+        if !ticket.try_acquire(request) {
+            return false;
+        }
+        self.register_acquired_guard(request, guard_id);
+        true
+    }
+
     async fn acquire_queued(
         &self,
         request: &ObjectLockRequest,
+        guard_id: Option<u64>,
         started: LockInstant,
         budget: Duration,
     ) -> Result<bool, LockResult> {
@@ -211,7 +257,7 @@ impl LockShard {
                 self.metrics.record_timeout();
                 return Err(LockResult::Timeout);
             }
-            if ticket.try_acquire(request) {
+            if self.try_acquire_ticket(&ticket, request, guard_id) {
                 self.metrics.record_slow_path_success();
                 return Ok(!first_attempt);
             }
@@ -225,12 +271,16 @@ impl LockShard {
 
     /// Try fast path only (without fallback to slow path)
     pub fn try_fast_path_only(&self, request: &ObjectLockRequest) -> bool {
+        self.try_fast_path_only_with_guard(request, None)
+    }
+
+    fn try_fast_path_only_with_guard(&self, request: &ObjectLockRequest, guard_id: Option<u64>) -> bool {
         if publication::applies(&request.key) {
             // Batch acquisition must join the same queue, even for a no-wait
             // attempt. Dropping a failed ticket does not consume a queue turn.
             return self
                 .admission_ticket(request)
-                .is_some_and(|ticket| ticket.try_acquire(request));
+                .is_some_and(|ticket| self.try_acquire_ticket(&ticket, request, guard_id));
         }
         // Early check to avoid unnecessary lock contention
         if let Some(state) = self.objects.read().get(&request.key)
@@ -241,7 +291,7 @@ impl LockShard {
         // Count the acquisition like `acquire_lock` does: batch callers use
         // this path for every uncontended key, and the metric promises the
         // total of successful acquisitions.
-        if self.try_fast_path(request).is_some() {
+        if self.try_fast_path(request, guard_id).is_some() {
             self.metrics.record_fast_path_success();
             true
         } else {
@@ -250,7 +300,7 @@ impl LockShard {
     }
 
     /// Try fast path lock acquisition (lock-free when possible)
-    fn try_fast_path(&self, request: &ObjectLockRequest) -> Option<Arc<ObjectLockState>> {
+    fn try_fast_path(&self, request: &ObjectLockRequest, guard_id: Option<u64>) -> Option<Arc<ObjectLockState>> {
         // First try to get existing state without write lock
         {
             let objects = self.objects.read();
@@ -265,9 +315,8 @@ impl LockShard {
                     LockMode::Shared => state.try_acquire_shared_fast(&request.owner, request.lock_timeout),
                     LockMode::Exclusive => state.try_acquire_unqueued_exclusive(&request.owner, request.lock_timeout),
                 };
-                drop(objects);
-
                 if success {
+                    self.register_acquired_guard(request, guard_id);
                     return Some(state);
                 }
             }
@@ -283,14 +332,14 @@ impl LockShard {
             // Double-check after acquiring write lock
             if let Some(state) = objects.get(&request.key) {
                 let state = state.clone();
-                let objects = parking_lot::RwLockWriteGuard::downgrade(objects);
+                let _objects = parking_lot::RwLockWriteGuard::downgrade(objects);
 
                 #[cfg(test)]
                 test_pause(TestPausePoint::FastWriteExisting, &request.key);
 
                 let acquired = state.try_acquire_unqueued_exclusive(&request.owner, request.lock_timeout);
-                drop(objects);
                 if acquired {
+                    self.register_acquired_guard(request, guard_id);
                     return Some(state);
                 }
             } else {
@@ -299,6 +348,7 @@ impl LockShard {
                 let state = Arc::new(*state_box);
                 if state.try_acquire_unqueued_exclusive(&request.owner, request.lock_timeout) {
                     objects.insert(request.key.clone(), state.clone());
+                    self.register_acquired_guard(request, guard_id);
                     return Some(state);
                 }
             }
@@ -311,6 +361,7 @@ impl LockShard {
     async fn acquire_read_slow_path(
         &self,
         request: &ObjectLockRequest,
+        guard_id: Option<u64>,
         started: LockInstant,
         budget: Duration,
     ) -> Result<(), LockResult> {
@@ -346,6 +397,9 @@ impl LockShard {
                 #[cfg(test)]
                 test_pause(TestPausePoint::SlowLookup, &request.key);
                 let success = state.try_acquire_shared_fast(&request.owner, request.lock_timeout);
+                if success {
+                    self.register_acquired_guard(request, guard_id);
+                }
                 drop(objects);
                 (state, success)
             };
@@ -379,7 +433,7 @@ impl LockShard {
                             backoff_duration,
                             state
                                 .optimized_notify
-                                .wait_for_read_unless(|| self.try_fast_path(request).is_some()),
+                                .wait_for_read_unless(|| self.try_fast_path(request, guard_id).is_some()),
                         )
                         .await
                         .unwrap_or(false)
@@ -404,7 +458,7 @@ impl LockShard {
                     wait,
                     state
                         .optimized_notify
-                        .wait_for_read_unless(|| self.try_fast_path(request).is_some()),
+                        .wait_for_read_unless(|| self.try_fast_path(request, guard_id).is_some()),
                 )
                 .await
                 .unwrap_or(false)
@@ -416,14 +470,47 @@ impl LockShard {
         }
     }
 
-    /// Release lock
+    /// Release a hold acquired through the raw shard API.
     pub fn release_lock(&self, key: &ObjectKey, owner: &Arc<str>, mode: LockMode) -> bool {
+        self.release_unregistered_lock(key, owner, mode, None)
+    }
+
+    fn release_unregistered_lock(&self, key: &ObjectKey, owner: &Arc<str>, mode: LockMode, guard_id: Option<u64>) -> bool {
         let should_cleanup;
         let result;
 
         {
-            let objects = self.objects.read();
+            // Freeze new guard registration while distinguishing raw and keyed holds.
+            let objects = self.objects.write();
             if let Some(state) = objects.get(key) {
+                {
+                    let mut guards = self.active_guards.lock();
+                    let registered_count = guards
+                        .values()
+                        .flatten()
+                        .filter(|info| info.matches(key, mode, owner))
+                        .count();
+                    if registered_count != 0 {
+                        let held_count = match mode {
+                            LockMode::Exclusive => 1,
+                            LockMode::Shared => state
+                                .shared_owners
+                                .read()
+                                .iter()
+                                .find(|entry| &entry.owner == owner)
+                                .map_or(0, |entry| entry.count as usize),
+                        };
+                        if held_count <= registered_count {
+                            return false;
+                        }
+                    }
+                    if let Some(guard_id) = guard_id {
+                        if !matches!(guards.get(&guard_id), Some(None)) {
+                            return false;
+                        }
+                        guards.remove(&guard_id);
+                    }
+                }
                 result = match mode {
                     LockMode::Shared => state.release_shared(owner),
                     LockMode::Exclusive => state.release_exclusive(owner),
@@ -463,7 +550,7 @@ impl LockShard {
             }
         }
 
-        // Perform cleanup outside of the read lock
+        // Perform cleanup outside of the map lock
         if should_cleanup {
             self.schedule_cleanup(key.clone());
         }
@@ -473,46 +560,38 @@ impl LockShard {
 
     /// Release lock with guard ID tracking for double-release prevention
     pub fn release_lock_with_guard(&self, key: &ObjectKey, owner: &Arc<str>, mode: LockMode, guard_id: u64) -> bool {
-        // First, try to remove the guard from active set
-        let guard_was_active = {
-            let mut guards = self.active_guards.lock();
-            guards.remove(&guard_id).is_some()
-        };
-
-        // If guard was not active, this is a double-release attempt
-        if !guard_was_active {
-            tracing::debug!(
-                "Double-release attempt blocked: key={}, owner={}, mode={:?}, guard_id={}",
-                key,
-                owner,
-                mode,
-                guard_id
-            );
-            return false;
-        }
-
-        // Proceed with normal release
         let should_cleanup;
         let result;
-
         {
             let objects = self.objects.read();
-            if let Some(state) = objects.get(key) {
-                result = match mode {
-                    LockMode::Shared => state.release_shared(owner),
-                    LockMode::Exclusive => state.release_exclusive(owner),
-                };
-
-                if result {
-                    self.metrics.record_release();
-                    should_cleanup = !state.is_locked() && !state.atomic_state.has_waiters();
-                } else {
-                    should_cleanup = false;
+            let Some(state) = objects.get(key) else {
+                return false;
+            };
+            {
+                let mut guards = self.active_guards.lock();
+                match guards.get(&guard_id) {
+                    Some(Some(info)) if info.matches(key, mode, owner) => {
+                        if let Some(signal) = &info.loss_signal {
+                            signal.mark_lost();
+                        }
+                    }
+                    Some(None) => {
+                        drop(guards);
+                        drop(objects);
+                        return self.release_unregistered_lock(key, owner, mode, Some(guard_id));
+                    }
+                    _ => return false,
                 }
-            } else {
-                result = false;
-                should_cleanup = false;
+                guards.remove(&guard_id);
             }
+            result = match mode {
+                LockMode::Shared => state.release_shared(owner),
+                LockMode::Exclusive => state.release_exclusive(owner),
+            };
+            if result {
+                self.metrics.record_release();
+            }
+            should_cleanup = result && !state.is_locked() && !state.atomic_state.has_waiters();
         }
 
         if should_cleanup {
@@ -524,25 +603,61 @@ impl LockShard {
 
     /// Register a guard to prevent premature cleanup
     pub fn register_guard(&self, guard_id: u64) {
-        self.active_guards.lock().insert(guard_id, None);
+        self.active_guards.lock().entry(guard_id).or_insert(None);
     }
 
-    pub(crate) fn register_guard_with_info(&self, guard_id: u64, key: &ObjectKey, mode: LockMode, owner: &Arc<str>) {
+    fn register_acquired_guard(&self, request: &ObjectLockRequest, guard_id: Option<u64>) {
+        if let Some(guard_id) = guard_id {
+            #[cfg(test)]
+            test_pause(TestPausePoint::BeforeGuardRegistration, &request.key);
+            self.active_guards.lock().insert(
+                guard_id,
+                Some(ActiveGuardInfo {
+                    key: request.key.clone(),
+                    mode: request.mode,
+                    owner: request.owner.clone(),
+                    loss_signal: None,
+                }),
+            );
+            record_lock_held_acquire(request.mode);
+        }
+    }
+
+    pub(super) fn holds_registered_guard(&self, guard_id: u64, key: &ObjectKey, mode: LockMode, owner: &Arc<str>) -> bool {
+        self.active_guards
+            .lock()
+            .get(&guard_id)
+            .and_then(Option::as_ref)
+            .is_some_and(|info| info.matches(key, mode, owner))
+    }
+
+    pub(super) fn guard_loss_signal(
+        &self,
+        guard_id: u64,
+        key: &ObjectKey,
+        mode: LockMode,
+        owner: &Arc<str>,
+    ) -> Arc<LockLostSignal> {
+        // Signal registration and grant revocation share the same mutex. A
+        // subscriber sees either the registered signal or an already lost one.
         let mut guards = self.active_guards.lock();
-        guards.insert(
-            guard_id,
-            Some(ActiveGuardInfo {
-                key: key.clone(),
-                mode,
-                owner: owner.clone(),
-            }),
-        );
+        if let Some(Some(info)) = guards.get_mut(&guard_id)
+            && info.matches(key, mode, owner)
+        {
+            return Arc::clone(info.loss_signal.get_or_insert_with(|| Arc::new(LockLostSignal::default())));
+        }
+        drop(guards);
+        let signal = Arc::new(LockLostSignal::default());
+        signal.mark_lost();
+        signal
     }
 
-    /// Unregister a guard (called when guard is dropped)
+    /// Unregister a raw shard guard.
     pub fn unregister_guard(&self, guard_id: u64) {
         let mut guards = self.active_guards.lock();
-        guards.remove(&guard_id);
+        if matches!(guards.get(&guard_id), Some(None)) {
+            guards.remove(&guard_id);
+        }
     }
 
     /// Get count of active guards (for testing)
@@ -811,26 +926,51 @@ impl LockShard {
     /// Returns the number of owners that were released. Used by the admin
     /// force-unlock path to clear a stuck resource.
     pub fn force_release_all(&self, key: &ObjectKey) -> usize {
-        let owners_modes: Vec<(Arc<str>, LockMode)> = {
-            let objects = self.objects.read();
+        let released = {
+            // Exclude acquisition, registration and release for this interval.
+            // This prevents a revoked guard from removing a successor with the
+            // same owner string, including grants racing force-unlock.
+            let objects = self.objects.write();
             let Some(state) = objects.get(key) else {
                 return 0;
             };
-            let mut pairs = Vec::new();
-            if let Some(info) = state.current_owner.read().clone() {
-                pairs.push((info.owner, LockMode::Exclusive));
-            }
-            for entry in state.shared_owners.read().iter() {
-                pairs.push((entry.owner.clone(), LockMode::Shared));
-            }
-            pairs
-        };
+            self.active_guards.lock().retain(|_, guard| {
+                if let Some(info) = guard
+                    && &info.key == key
+                {
+                    if let Some(signal) = &info.loss_signal {
+                        signal.mark_lost();
+                    }
+                    record_lock_held_release(info.mode);
+                    return false;
+                }
+                true
+            });
 
-        let mut released = 0;
-        for (owner, mode) in owners_modes {
-            if self.release_lock(key, &owner, mode) {
+            let exclusive = state.current_owner.read().clone();
+            let shared = state.shared_owners.read().clone();
+            let mut released = 0;
+            if let Some(info) = exclusive
+                && state.release_exclusive(&info.owner)
+            {
+                self.metrics.record_release();
                 released += 1;
             }
+            for entry in shared {
+                let mut released_owner = false;
+                for _ in 0..entry.count {
+                    if state.release_shared(&entry.owner) {
+                        self.metrics.record_release();
+                        released_owner = true;
+                    }
+                }
+                released += usize::from(released_owner);
+            }
+            released
+        };
+
+        if released > 0 {
+            self.schedule_cleanup(key.clone());
         }
         released
     }
@@ -1087,6 +1227,47 @@ mod tests {
     ) -> tokio::task::JoinHandle<Result<FastLockGuard, LockResult>> {
         let manager = manager.clone();
         tokio::spawn(async move { manager.acquire_lock(request).await })
+    }
+
+    #[tokio::test]
+    async fn raw_release_preserves_the_managed_hold_for_the_same_owner() {
+        let manager = test_manager();
+        let key = ObjectKey::new("bucket", "raw-and-managed-hold");
+        let owner = Arc::<str>::from("owner");
+        let shard = manager.get_shard(&key);
+        let request = ObjectLockRequest::new_read(key.clone(), owner.clone());
+        let unkeyed_id = u64::MAX;
+        shard.acquire_lock(&request).await.expect("raw shared hold");
+        shard.register_guard(unkeyed_id);
+        let mut managed = manager.acquire_lock(request).await.expect("managed shared hold");
+
+        shard.register_guard(managed.guard_id());
+        shard.unregister_guard(managed.guard_id());
+        assert!(!managed.is_released());
+        assert!(shard.release_lock_with_guard(&key, &owner, LockMode::Shared, unkeyed_id));
+        assert!(!shard.release_lock(&key, &owner, LockMode::Shared));
+        assert!(managed.release());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn force_unlock_cannot_split_acquisition_and_guard_registration() {
+        let manager = test_manager();
+        let key = ObjectKey::new("bucket", "force-unlock-registration-race");
+        let (entered, resume) = install_pause(TestPausePoint::BeforeGuardRegistration, &key);
+        let pending = start_acquisition(&manager, ObjectLockRequest::new_write(key.clone(), "owner"));
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("before guard registration");
+
+        let force_unlock_can_enter = manager.get_shard(&key).objects.try_write().is_some();
+        resume.send(()).expect("resume acquisition");
+        let old = pending.await.expect("acquisition task").expect("old guard");
+        assert!(!force_unlock_can_enter);
+        assert_eq!(manager.force_unlock(&key), 1);
+        let mut successor = manager.acquire_write_lock(key, "owner").await.expect("successor guard");
+        assert!(old.is_released());
+        drop(old);
+        assert!(successor.release());
     }
 
     async fn assert_cleanup_cannot_split_state(

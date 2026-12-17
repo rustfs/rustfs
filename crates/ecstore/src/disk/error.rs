@@ -336,8 +336,8 @@ impl DiskError {
         io::Error::new(source.kind(), ConditionalFileNotCommittedError { source })
     }
 
-    /// Whether a local conditional-file replacement failed before the target
-    /// publication rename and therefore cannot have committed new owner bytes.
+    /// Whether a local conditional-file update was rejected before it could
+    /// publish a change. An unmarked error may require committed-state readback.
     pub fn is_conditional_file_not_committed(&self) -> bool {
         matches!(
             self,

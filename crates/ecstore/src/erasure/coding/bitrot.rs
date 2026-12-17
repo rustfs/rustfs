@@ -70,6 +70,12 @@ pub trait ShardSource: AsyncRead + Send + Sync + Unpin {
         None
     }
 
+    /// Like `try_take_block`, but a deferred reader can first finish opening its source.
+    /// A short or streaming source must return `None` without consuming bytes.
+    fn poll_take_block(&mut self, _cx: &mut Context<'_>, n: usize) -> Poll<std::io::Result<Option<bytes::Bytes>>> {
+        Poll::Ready(Ok(self.try_take_block(n)))
+    }
+
     /// Polls one owned chunk when the source supports chunk handoff.
     /// `Unsupported` must leave the source untouched.
     fn poll_read_chunk(self: Pin<&mut Self>, _cx: &mut Context<'_>, _max: usize) -> Poll<std::io::Result<ShardChunkRead>> {
@@ -682,7 +688,7 @@ where
         if want <= self.frame_size {
             self.begin_read(want)?;
             let hash_size = self.hash_algo.size();
-            if let Some(frame) = self.inner.try_take_block(hash_size + want) {
+            if let Some(frame) = poll_fn(|cx| self.inner.poll_take_block(cx, hash_size + want)).await? {
                 self.last_frame_count = 1;
                 let (frame, verify) = if should_offload_verify(self.skip_verify, frame.len()) {
                     let algo = self.hash_algo.clone();

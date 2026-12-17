@@ -765,6 +765,37 @@ async fn test_namespace_lock_wrapper() {
 }
 
 #[tokio::test]
+async fn force_unlock_revokes_the_namespace_guard_without_releasing_a_same_owner_successor() {
+    let fast = Arc::new(crate::fast_lock::FastObjectLockManager::new());
+    let manager = Arc::new(GlobalLockManager::Enabled(fast.clone()));
+    let key = create_test_object_key("bucket", "tier-mutation-owner");
+    let owner = NamespaceLockWrapper::new(
+        NamespaceLock::with_local_manager("tier".to_owned(), manager),
+        key.clone(),
+        "same-node".to_owned(),
+    );
+    let timeout = Duration::from_secs(1);
+    let stale = owner.get_write_lock(timeout).await.expect("original proof lock");
+    assert!(owner.still_holds_write_guard(&stale));
+
+    assert_eq!(fast.force_unlock(&key), 1);
+    assert!(!owner.still_holds_write_guard(&stale));
+
+    let mut successor = owner.get_write_lock(timeout).await.expect("same-node successor proof lock");
+    assert!(owner.still_holds_write_guard(&successor));
+    assert!(!owner.still_holds_write_guard(&stale));
+    drop(stale);
+
+    assert!(fast.get_lock_info(&key).is_some());
+    assert!(owner.still_holds_write_guard(&successor));
+    assert!(successor.release());
+    let read_only = owner.get_read_lock(timeout).await.expect("shared grant");
+    assert!(!owner.still_holds_write_guard(&read_only));
+    drop(read_only);
+    fast.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_namespace_lock_get_health_local() {
     let manager = Arc::new(GlobalLockManager::new());
     let lock = NamespaceLock::with_local_manager("health-test".to_string(), manager);
@@ -1357,7 +1388,7 @@ async fn test_namespace_lock_distributed_read_lock_succeeds_with_two_nodes_one_o
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_namespace_lock_distributed_write_lock_fails_with_two_nodes_one_offline() {
     let manager = Arc::new(GlobalLockManager::new());
     let client_ok: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(manager));
@@ -1371,9 +1402,8 @@ async fn test_namespace_lock_distributed_write_lock_fails_with_two_nodes_one_off
         .await
         .expect_err("write lock should fail with one healthy node in a two-node cluster");
 
-    let err_str = err.to_string().to_lowercase();
     assert!(
-        err_str.contains("quorum") || err_str.contains("not reached"),
+        matches!(err, LockError::QuorumNotReached { required: 2, .. }),
         "expected quorum error, got: {err}"
     );
 }

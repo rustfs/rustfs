@@ -23,6 +23,9 @@ pub mod tier_handlers;
 pub(crate) mod tier_mutation_intent;
 pub mod tier_mutation_peer;
 pub(crate) mod tier_probe_intent;
+mod tier_proof;
+#[cfg(all(feature = "e2e-test-hooks", debug_assertions))]
+mod tier_proof_barrier;
 pub mod warm_backend;
 pub mod warm_backend_aliyun;
 pub mod warm_backend_azure;

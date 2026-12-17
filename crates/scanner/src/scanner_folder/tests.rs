@@ -374,6 +374,7 @@ async fn build_test_scanner() -> (FolderScanner, std::path::PathBuf) {
         prefix_scan_scope: None,
         failed_object_ttl_secs: u64::MAX,
         failed_objects_max: usize::MAX,
+        failed_by_age: None,
         failed_object_paths_seen: HashSet::new(),
         resolved_failed_object_paths: HashSet::new(),
         sleeper: SCANNER_SLEEPER.clone(),
@@ -405,6 +406,7 @@ async fn build_test_scanner() -> (FolderScanner, std::path::PathBuf) {
         },
         pending_heals_changed: false,
         coverage_frontier: None,
+        circular_root: false,
         resume_frontier: None,
         resume_failed_paths: Vec::new(),
         coverage_gap: false,
@@ -1430,6 +1432,24 @@ async fn test_record_failed_prunes_to_max_entries() {
 }
 
 #[tokio::test]
+async fn repeated_failures_keep_only_retained_paths_in_the_walker() {
+    let (mut scanner, temp_dir) = build_test_scanner().await;
+    let _guard = TestGuard::new(60, 64, &mut scanner, temp_dir);
+    for ordinal in 0..2048 {
+        scanner.record_failed(&format!("key-{ordinal:04}"));
+    }
+    let retained = &scanner.new_cache.info.failed_objects;
+    assert_eq!(retained.len(), 64);
+    assert_eq!(scanner.failed_object_paths_seen.len(), retained.len());
+    assert!(retained.keys().all(|key| scanner.failed_object_paths_seen.contains(key)));
+    scanner.record_failed("key-2047");
+    assert_eq!(scanner.failed_by_age.as_ref().expect("age index").len(), 64);
+    scanner.prune_failed_objects(FolderScanner::now_secs() + 61, 60);
+    assert!(scanner.new_cache.info.failed_objects.is_empty());
+    assert!(scanner.failed_object_paths_seen.is_empty());
+}
+
+#[tokio::test]
 #[serial]
 async fn test_prune_failed_objects_cache_drops_expired() {
     let (mut scanner, temp_dir) = build_test_scanner().await;
@@ -1601,8 +1621,25 @@ fn test_build_object_heal_request_omits_nil_version_id() {
     assert_eq!(request.scan_mode, Some(HealScanMode::Deep));
     assert_eq!(request.priority, HealChannelPriority::Low);
     assert_eq!(request.source, HealRequestSource::Scanner);
-    assert_eq!(request.remove_corrupted, Some(HEAL_DELETE_DANGLING));
+    assert_eq!(request.remove_corrupted, Some(false));
     assert_eq!(request.recreate_missing, Some(false));
+}
+
+#[test]
+fn pending_scanner_heal_removal_requires_an_exact_version() {
+    let known = Uuid::new_v4().to_string();
+    let nil = Uuid::nil().to_string();
+    for (id, removable) in [
+        (None, false),
+        (Some(""), false),
+        (Some("invalid"), false),
+        (Some(nil.as_str()), false),
+        (Some(known.as_str()), HEAL_DELETE_DANGLING),
+    ] {
+        let entry = pending_heal(PendingScannerHealKind::Object, "bucket", Some("object"), id, 0, 1);
+        let request = build_pending_scanner_heal_request(&entry).expect("object request");
+        assert_eq!(request.remove_corrupted, Some(removable));
+    }
 }
 
 #[test]
@@ -2548,7 +2585,7 @@ async fn vanished_child_directory_does_not_leave_bucket_failure_debt_case() {
 
     // Cycle 1: a failed bucket sweep persists debt for BUCKET.
     let failing = crate::scanner_io::tests::fail_coordinator_bucket_scan(BUCKET);
-    let (failed, _) = crate::scanner_io::tests::run_full_cycle(&store, 1).await;
+    let (failed, _) = crate::scanner_io::tests::run_full_cycle_with_usage(&store, 1).await;
     assert!(failed.has_failed_dirty_usage(), "the forced sweep failure must be recorded");
     drop(failing);
     let set = store.pools[0].disk_set[0].clone();
@@ -2575,7 +2612,7 @@ async fn vanished_child_directory_does_not_leave_bucket_failure_debt_case() {
         .expect("create the child directory that will vanish");
     let vanished = bucket_root.join("gone");
     let _vanished = erasure_probe::OrderedDirectory::fail_open(&vanished, ErrorKind::NotFound);
-    let (swept, usage) = crate::scanner_io::tests::run_full_cycle(&store, 2).await;
+    let (swept, usage) = crate::scanner_io::tests::run_full_cycle_with_usage(&store, 2).await;
     let fail_open_hits = erasure_probe::fail_open_hits(&vanished);
     assert!(
         fail_open_hits >= 1,
@@ -3169,6 +3206,12 @@ async fn scan_corrupt_metadata_with_captured_logs(logs: &CapturedLogs) {
 #[tokio::test]
 #[serial]
 async fn test_scan_folder_missing_xl_meta_stops_erasure_data_dir_descent() {
+    for erasure_healing in [false, true] {
+        check_missing_xl_meta_with_external_parts(erasure_healing).await;
+    }
+}
+
+async fn check_missing_xl_meta_with_external_parts(erasure_healing: bool) {
     let (mut scanner, temp_dir) = build_test_scanner().await;
     let _guard = TestGuard::new(60, 100, &mut scanner, temp_dir.clone());
 
@@ -3184,7 +3227,7 @@ async fn test_scan_folder_missing_xl_meta_stops_erasure_data_dir_descent() {
 
     scanner.old_cache.info.name = "bucket".to_string();
     scanner.new_cache.info.name = "bucket".to_string();
-    scanner.is_erasure_mode = true;
+    scanner.is_erasure_mode = erasure_healing;
     scanner.sleeper = DynamicSleeper::new(rustfs_config::ScannerSpeed::Fastest).for_disk_with_budget_for_tests(
         &temp_dir,
         crate::sleeper::ScannerDiskIoBudgetLimits {

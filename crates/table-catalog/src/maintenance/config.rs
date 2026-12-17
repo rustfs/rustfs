@@ -85,8 +85,8 @@ pub const ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT: &str = "RUSTFS_S3VECTORS_
 #[derive(Clone, Debug)]
 pub struct VectorMaintenanceRuntimeConfig {
     pub enabled: bool,
-    /// A server-local signal for required metadata builds, independent of periodic maintenance.
-    pub text_build_notify: Option<Arc<tokio::sync::Notify>>,
+    /// Server-local access to the bounded queue for committed search builds.
+    pub text_build_requests: Option<Arc<super::periodic::VectorTextBuildRequests>>,
     pub execution_account: String,
     pub discovery_interval: Duration,
     pub pass_admission_budget: Duration,
@@ -110,7 +110,7 @@ pub struct VectorMaintenanceRuntimeConfig {
 impl Default for VectorMaintenanceRuntimeConfig {
     fn default() -> Self {
         Self {
-            text_build_notify: None,
+            text_build_requests: None,
             enabled: rustfs_config::DEFAULT_S3VECTORS_MAINTENANCE_ENABLE.is_enabled(),
             execution_account: String::new(),
             discovery_interval: Duration::from_secs(300),
@@ -483,6 +483,7 @@ pub struct VectorMaintenanceControl {
     pub budgets: Arc<VectorMaintenanceBudgets>,
     dispatch: Option<Arc<VectorMaintenanceDispatchGuard>>,
     pub(super) text_batch_fence: Option<TableCatalogObjectMutationFence>,
+    pub(super) text_progress: Option<Arc<std::sync::OnceLock<(Uuid, u64)>>>,
 }
 
 impl VectorMaintenanceControl {
@@ -493,6 +494,20 @@ impl VectorMaintenanceControl {
             budgets,
             dispatch: None,
             text_batch_fence: None,
+            text_progress: None,
+        }
+    }
+
+    pub(super) fn with_text_progress(mut self, enabled: bool) -> Self {
+        self.text_progress = enabled.then(Arc::default);
+        self
+    }
+
+    /// Report the checkpoint from a published text batch. The scheduler consumes this
+    /// hint only after the worker has durably finished the corresponding job.
+    pub fn record_text_progress(&self, id: Uuid, completed_batches: u64) {
+        if let Some(progress) = &self.text_progress {
+            let _ = progress.set((id, completed_batches));
         }
     }
 

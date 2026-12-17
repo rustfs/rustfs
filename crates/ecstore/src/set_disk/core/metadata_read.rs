@@ -110,6 +110,8 @@ impl MetadataReadTarget {
 pub(in crate::set_disk) struct MetadataReadResult {
     pub(in crate::set_disk) slots: Vec<MetadataDiskObservation>,
     pub(in crate::set_disk) diagnostics: MetadataFanoutDiagnostics,
+    // Keep legacy quorum slots unavailable without attributing a local cancellation to a disk.
+    quorum_grace_elapsed: bool,
     pub(in crate::set_disk) condition_stopped: bool,
     pub(in crate::set_disk) verified_inline_body: Option<bytes::Bytes>,
 }
@@ -128,6 +130,10 @@ impl MetadataReadResult {
         self.slots.iter().all(|slot| slot.result.is_some())
     }
 
+    pub(in crate::set_disk) fn has_disk_error(&self) -> bool {
+        self.slots.iter().any(|slot| matches!(slot.result, Some(Err(_))))
+    }
+
     /// Legacy quorum/layout helpers still require aligned slices. Only this
     /// boundary produces their empty placeholders; the scheduler and reducer
     /// never infer a response from a default `FileInfo` or a missing error.
@@ -139,7 +145,7 @@ impl MetadataReadResult {
             match slot.result {
                 None => {
                     metadata.push(FileInfo::default());
-                    errors.push(None);
+                    errors.push(self.quorum_grace_elapsed.then_some(DiskError::Timeout));
                 }
                 Some(Ok(file_info)) => {
                     metadata.push(file_info);
@@ -1349,19 +1355,11 @@ impl SetDisks {
             // Dropping remaining `AbortOnDropJoinHandle`s aborts hung tasks.
             drop(pending);
             for slot in &mut slots {
-                if slot.result.is_none() {
-                    if let Some(Some(disk)) = disks.get(slot.disk_index)
-                        && let Disk::Remote(remote) = disk.as_ref()
-                    {
-                        remote.record_straggler_timeout_if_stalled(fanout_host_progress[slot.disk_index]);
-                    }
-                    if let Some(observations) = &mut observations {
-                        observations.push(MetadataFanoutObservation::from_error(
-                            &DiskError::Timeout,
-                            fanout_start.map_or(Duration::ZERO, |s| s.elapsed()),
-                        ));
-                    }
-                    slot.result = Some(Err(DiskError::Timeout));
+                if slot.result.is_none()
+                    && let Some(Some(disk)) = disks.get(slot.disk_index)
+                    && let Disk::Remote(remote) = disk.as_ref()
+                {
+                    remote.record_straggler_timeout_if_stalled(fanout_host_progress[slot.disk_index]);
                 }
             }
         } else {
@@ -1397,15 +1395,17 @@ impl SetDisks {
         let diagnostics = observations.map_or_else(MetadataFanoutDiagnostics::default, |observations| {
             MetadataFanoutDiagnostics::new(fanout_start.map_or(Duration::ZERO, |start| start.elapsed()), observations)
         });
+        let cancelled = slots.iter().filter(|slot| slot.result.is_none()).count();
         if observe {
             rustfs_io_metrics::record_get_object_metadata_fanout_lifecycle(
                 metadata_metrics_path(bucket),
                 scheduled_count,
-                scheduled_count,
-                0,
+                scheduled_count.saturating_sub(cancelled),
+                cancelled,
             );
         }
         Ok(MetadataReadResult {
+            quorum_grace_elapsed: cancelled != 0,
             slots,
             diagnostics,
             condition_stopped: false,
@@ -1647,15 +1647,12 @@ impl SetDisks {
                                 }
                                 let elapsed = fanout_start.map_or(Duration::ZERO, |s| s.elapsed());
                                 for slot in &mut slots {
-                                    if slot.result.is_none() {
-                                        if let Some((_, host_completed_before)) = tasks[slot.disk_index]
-                                            && let Some(Some(disk)) = disks.get(slot.disk_index)
-                                            && let Disk::Remote(remote) = disk.as_ref()
-                                        {
-                                            remote.record_straggler_timeout_if_stalled(host_completed_before);
-                                        }
-                                        observations.push(MetadataFanoutObservation::from_error(&DiskError::Timeout, elapsed));
-                                        slot.result = Some(Err(DiskError::Timeout));
+                                    if slot.result.is_none()
+                                        && let Some((_, host_completed_before)) = tasks[slot.disk_index]
+                                        && let Some(Some(disk)) = disks.get(slot.disk_index)
+                                        && let Disk::Remote(remote) = disk.as_ref()
+                                    {
+                                        remote.record_straggler_timeout_if_stalled(host_completed_before);
                                     }
                                 }
                                 rustfs_io_metrics::record_get_object_metadata_early_stop_hit(
@@ -1674,6 +1671,7 @@ impl SetDisks {
                                 );
                                 let diagnostics = MetadataFanoutDiagnostics::new(elapsed, observations);
                                 return Ok(MetadataReadResult {
+                                    quorum_grace_elapsed: true,
                                     slots,
                                     diagnostics,
                                     condition_stopped: false,
@@ -1822,6 +1820,7 @@ impl SetDisks {
                     let diagnostics =
                         MetadataFanoutDiagnostics::new(fanout_start.map_or(Duration::ZERO, |s| s.elapsed()), observations);
                     return Ok(MetadataReadResult {
+                        quorum_grace_elapsed: false,
                         slots,
                         diagnostics,
                         condition_stopped,
@@ -1947,6 +1946,7 @@ impl SetDisks {
         rustfs_io_metrics::record_get_object_metadata_fanout_lifecycle(metrics_path, scheduled_count, scheduled_count, 0);
         let diagnostics = MetadataFanoutDiagnostics::new(fanout_start.map_or(Duration::ZERO, |s| s.elapsed()), observations);
         Ok(MetadataReadResult {
+            quorum_grace_elapsed: false,
             slots,
             diagnostics,
             condition_stopped: false,
@@ -2165,5 +2165,31 @@ mod tests {
             assert!(before_fill.elapsed() < delay);
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod quorum_grace_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_quorum_tail_is_unavailable_without_triggering_read_repair() {
+        let mut slots = MetadataReadResult::pending(4);
+        for slot in &mut slots[..3] {
+            slot.result = Some(Ok(FileInfo::default()));
+        }
+        let mut read = MetadataReadResult {
+            slots,
+            diagnostics: MetadataFanoutDiagnostics::default(),
+            quorum_grace_elapsed: true,
+            condition_stopped: false,
+            verified_inline_body: None,
+        };
+        assert!(!read.is_complete());
+        assert!(!read.has_disk_error());
+        read.slots[0].result = Some(Err(DiskError::FileCorrupt));
+        assert!(read.has_disk_error());
+        let (_, errors, _) = read.into_legacy();
+        assert_eq!(errors, vec![Some(DiskError::FileCorrupt), None, None, Some(DiskError::Timeout)]);
     }
 }

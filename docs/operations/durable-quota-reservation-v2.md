@@ -120,7 +120,7 @@ limit and type with `reservation_protocol: 2`; `created_at` is preserved.
 
 Each migration trigger uses the same guarded save:
 
-- Lazily, when a quota query through the instance's registered bucket metadata system finds a legacy quota. The query returns the configuration it found and schedules the re-save in the background. If a background attempt leaves the legacy quota in place, another background attempt can run after five minutes.
+- Lazily, when a quota query through the instance's registered bucket metadata system finds a legacy quota. The query returns the configuration it found and schedules the re-save in the background. If a peer changed the quota, a successful metadata reload lets the next request use it immediately. An attempt that fails to migrate or refresh the cache can be retried after five minutes.
 - At object write ingress after the fleet capability is confirmed. An admitted legacy write keeps its admission if activation encounters a transient error. A denied write keeps its refusal and can queue a background migration for the next request. If migration discovers a concurrent quota change, the ingress reloads the persisted metadata before using the current quota. The storage commit checks the persisted configuration under its metadata guard.
 - In bulk, with `POST /rustfs/admin/v3/quota-migration`
   (`admin:SetBucketQuota`). The sweep visits every bucket and answers with a

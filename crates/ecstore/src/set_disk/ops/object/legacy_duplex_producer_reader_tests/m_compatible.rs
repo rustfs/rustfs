@@ -15,6 +15,7 @@
 //! Tests of what only an `m-compatible` build compiles.
 
 use super::*;
+use crate::set_disk::adaptive_duplex_buffer_size;
 
 struct ObjectKeyResolver {
     object_key: [u8; 32],

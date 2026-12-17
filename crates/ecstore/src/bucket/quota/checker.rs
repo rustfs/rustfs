@@ -71,21 +71,35 @@ impl QuotaChecker {
         }
         let outcome = self.migrate_reservation_protocol(bucket).await;
         record_reservation_protocol_migration(bucket, "write_ingress", &outcome);
+        if self.reload_after_migration_outcome(bucket, &outcome).await? {
+            return self.read_quota_config(bucket).await.map(Some);
+        }
         match outcome {
-            Ok(QuotaProtocolMigration::Migrated { .. } | QuotaProtocolMigration::AlreadyDurable { .. }) => {}
-            Ok(QuotaProtocolMigration::Skipped { .. } | QuotaProtocolMigration::NoQuota)
-            | Err(QuotaError::StorageError(StorageError::BucketNotFound(_))) => {
-                // Another writer won. Publish its current metadata for this
-                // request and for the CopyObject check under the later locks.
-                let sys = self.metadata_sys.read().await.clone();
-                sys.reload_after_quota_migration(bucket).await?;
+            Ok(QuotaProtocolMigration::Migrated { .. } | QuotaProtocolMigration::AlreadyDurable { .. }) => {
+                self.read_quota_config(bucket).await.map(Some)
             }
-            Err(err @ QuotaError::InvalidConfig { .. }) => return Err(err),
+            Err(err @ QuotaError::InvalidConfig { .. }) => Err(err),
             // Activation is opportunistic. Storage still validates the
             // current quota under its commit guard.
-            Err(_) => return Ok(None),
+            _ => Ok(None),
         }
-        self.read_quota_config(bucket).await.map(Some)
+    }
+
+    async fn reload_after_migration_outcome(
+        &self,
+        bucket: &str,
+        outcome: &Result<QuotaProtocolMigration, QuotaError>,
+    ) -> Result<bool, QuotaError> {
+        if !matches!(
+            outcome,
+            Ok(QuotaProtocolMigration::Skipped { .. } | QuotaProtocolMigration::NoQuota)
+                | Err(QuotaError::StorageError(StorageError::BucketNotFound(_)))
+        ) {
+            return Ok(false);
+        }
+        let sys = self.metadata_sys.read().await.clone();
+        sys.reload_after_quota_migration(bucket).await?;
+        Ok(true)
     }
 
     /// Preserve an already established quota refusal during protocol activation.
@@ -560,15 +574,21 @@ impl QuotaChecker {
         let bucket = bucket.to_string();
         tokio::spawn(async move {
             let outcome = checker.migrate_reservation_protocol(&bucket).await;
+            let outcome = match checker.reload_after_migration_outcome(&bucket, &outcome).await {
+                Ok(refreshed) => {
+                    if refreshed
+                        || matches!(
+                            outcome,
+                            Ok(QuotaProtocolMigration::Migrated { .. } | QuotaProtocolMigration::AlreadyDurable { .. })
+                        )
+                    {
+                        lazy_migration_attempt_settled(&bucket);
+                    }
+                    outcome
+                }
+                Err(err) => Err(err),
+            };
             record_reservation_protocol_migration(&bucket, "lazy", &outcome);
-            if matches!(
-                outcome,
-                Ok(QuotaProtocolMigration::Migrated { .. }
-                    | QuotaProtocolMigration::AlreadyDurable { .. }
-                    | QuotaProtocolMigration::NoQuota)
-            ) {
-                lazy_migration_attempt_settled(&bucket);
-            }
         });
     }
 
@@ -1236,13 +1256,7 @@ mod tests {
             .expect("a readable over-limit snapshot yields a denial");
         assert!(!denied.allowed);
         assert!(!denied.uses_durable_reservations);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while lazy_migration_attempt_pending(&bucket) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the lazy migration should finish");
+        wait_for_lazy_migration(&bucket).await;
         assert!(persisted_quota(&store, &bucket).await.uses_sharded_reservations());
         let next = checker
             .check_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 512)
@@ -1251,6 +1265,59 @@ mod tests {
         assert!(next.allowed);
         assert!(next.uses_durable_reservations);
         crate::data_usage::invalidate_data_usage_snapshot_cache().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_ingress_denial_refreshes_peer_edits_without_waiting_for_retry() {
+        let (_dirs, store, sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let checker = QuotaChecker::new(Arc::clone(&sys));
+        let raised_limit = 16_384;
+        for peer_config in [
+            legacy_quota_json(raised_limit),
+            BucketQuota::new_sharded(raised_limit)
+                .marshal_msg()
+                .expect("encode peer quota"),
+        ] {
+            let bucket = format!("quota-denial-peer-{}", Uuid::new_v4().simple());
+            create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+            let (stale, _) = sys.read().await.get_config(&bucket).await.expect("cached quota");
+            store
+                .update_bucket_metadata_config(&bucket, QUOTA_CONFIG_FILE, peer_config)
+                .await
+                .expect("commit the peer quota edit");
+            sys.read().await.set(bucket.clone(), stale).await;
+            save_legacy_usage(&store, &bucket, 8192).await;
+
+            let first = checker
+                .check_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 512)
+                .await
+                .expect("the first request sees the old quota");
+            assert!(!first.allowed);
+            wait_for_lazy_migration(&bucket).await;
+            assert_eq!(
+                checker.read_quota_config(&bucket).await.expect("refreshed quota").quota,
+                Some(raised_limit)
+            );
+            let next = checker
+                .check_quota_at_write_ingress(&bucket, QuotaOperation::PutObject, 512)
+                .await
+                .expect("the next request sees the peer's edit");
+            assert!(next.allowed);
+            assert_eq!(next.quota_limit, Some(raised_limit));
+        }
+        crate::data_usage::invalidate_data_usage_snapshot_cache().await;
+    }
+
+    async fn wait_for_lazy_migration(bucket: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while lazy_migration_attempt_pending(bucket) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the lazy attempt should settle without waiting for its retry interval");
     }
 
     #[tokio::test]

@@ -38,10 +38,7 @@ impl FolderScanner {
                 return Err(ScannerError::Other("Operation cancelled".to_string()));
             }
             let queued_folder = if let Some(work) = &mut work {
-                let Some(name) =
-                    wait_for_scanner_io(ctx, run_scanner_node_operation(self.node_admission.as_ref(), ctx, work.next_name()))
-                        .await???
-                else {
+                let Some(name) = work.next_name() else {
                     return Ok(None);
                 };
                 let name = path_join_buf(&[&folder.name, &name]);
@@ -86,7 +83,8 @@ impl FolderScanner {
                 continue;
             }
             let reuse_covered = self.can_reuse_covered_namespace(&folder_item.name, into.compacted);
-            let mut child_mode = if self.is_erasure_mode && is_erasure_candidate(&folder_item.name) {
+            // Single-drive objects also store external parts below a UUID directory.
+            let mut child_mode = if is_erasure_candidate(&folder_item.name) {
                 FolderScanMode::ErasureCandidate {
                     reuse_namespace: reuse_covered,
                     parent_has_metadata: listing.found_object_metadata,
@@ -420,6 +418,7 @@ mod tests {
             failed_object_ttl_secs: u64::MAX,
             failed_objects_max: usize::MAX,
             failed_object_paths_seen: HashSet::new(),
+            failed_by_age: None,
             resolved_failed_object_paths: HashSet::new(),
             sleeper: SCANNER_SLEEPER.clone(),
             pacing_debt: PacingDebt::default(),
@@ -451,6 +450,7 @@ mod tests {
             pending_heals_changed: false,
             coverage_frontier: None,
             resume_frontier: None,
+            circular_root: false,
             resume_failed_paths: Vec::new(),
             coverage_gap: false,
             raw_enumeration_progress: Vec::new(),
@@ -660,6 +660,7 @@ mod tests {
             failed_object_ttl_secs: u64::MAX,
             failed_objects_max: usize::MAX,
             failed_object_paths_seen: HashSet::new(),
+            failed_by_age: None,
             resolved_failed_object_paths: HashSet::new(),
             sleeper: SCANNER_SLEEPER.clone(),
             pacing_debt: PacingDebt::default(),
@@ -691,6 +692,7 @@ mod tests {
             pending_heals_changed: false,
             coverage_frontier: None,
             resume_frontier: None,
+            circular_root: false,
             resume_failed_paths: Vec::new(),
             coverage_gap: false,
             raw_enumeration_progress: Vec::new(),
