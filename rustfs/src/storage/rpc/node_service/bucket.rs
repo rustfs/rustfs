@@ -87,8 +87,24 @@ impl NodeService {
                 }));
             };
 
-            match reload_bucket_metadata(store, &bucket).await {
+            match reload_bucket_metadata(store.clone(), &bucket).await {
                 Ok(()) => {
+                    // A reload that shows a table bucket may come from its enablement, which
+                    // waits for this node's ordinary-bucket writes before it releases its fence.
+                    let drained = match store.table_bucket_enabled(&bucket).await {
+                        Ok(true) => crate::storage::authorization::drain_ordinary_bucket_writers(&bucket)
+                            .await
+                            .map_err(|err| err.to_string()),
+                        Ok(false) => Ok(()),
+                        Err(err) => Err(err.to_string()),
+                    };
+                    if let Err(error_info) = drained {
+                        return Ok(Response::new(LoadBucketMetadataResponse {
+                            error_code: None,
+                            success: false,
+                            error_info: Some(error_info),
+                        }));
+                    }
                     if scanner_maintenance_change {
                         rustfs_scanner::record_scanner_maintenance_change(&bucket);
                     }

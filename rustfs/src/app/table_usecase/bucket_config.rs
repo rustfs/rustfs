@@ -191,6 +191,11 @@ where
         }
         let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(publication);
         enable_table_bucket_marker(object_store, bucket).await?;
+        // Ordinary-bucket writes do not take this fence; they hold a node-local gate that
+        // every node drains once it shows the marker. Finish that before the fence releases,
+        // so no write authorized as ordinary is still in flight when table publication starts.
+        crate::storage::authorization::drain_ordinary_bucket_writers(bucket).await?;
+        crate::app::bucket_usecase::reload_enabled_table_bucket_on_peers(bucket).await?;
         if let Some(mut entry) = store.get_table_bucket(bucket).await.map_err(catalog_store_error)?
             && entry.state == crate::table_catalog::TableCatalogEntryState::Deleted
         {

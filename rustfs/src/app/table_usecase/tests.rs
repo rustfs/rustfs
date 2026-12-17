@@ -1264,10 +1264,20 @@ fn enable_table_bucket_response_fences_before_marker_and_catalog_entry() {
     let catalog_entry_write = block
         .find("ensure_table_bucket_entry(store, bucket, true).await?;")
         .expect("enable should write the catalog entry");
+    let local_drain = block
+        .find("drain_ordinary_bucket_writers(bucket).await?;")
+        .expect("enable should drain this node's ordinary-bucket writes");
+    let peer_drain = block
+        .find("reload_enabled_table_bucket_on_peers(bucket).await?;")
+        .expect("enable should drain every peer's ordinary-bucket writes");
 
     assert!(
         publication_fence < marker_write && marker_write < catalog_entry_write,
         "enable should fence object mutations before writing the metadata marker and catalog entry"
+    );
+    assert!(
+        marker_write < local_drain && local_drain < peer_drain && peer_drain < catalog_entry_write,
+        "enable should drain ordinary-bucket writes on every node after the marker and under the fence"
     );
 }
 

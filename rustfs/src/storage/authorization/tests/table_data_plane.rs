@@ -30,11 +30,11 @@ use crate::storage::access_owned::object_commit::{
 use crate::storage::access_owned::object_write::authorize_upload_part;
 use crate::storage::authorization::tests::fixture::{request, server_context};
 use crate::storage::authorization::{
-    AuthorizationRequest, TABLE_DATA_PLANE_LIST_CURSOR_MAX_ENCODED_LEN, TableDataPlaneListAccess,
-    TableDataPlaneListCursorPosition, TableDataPlaneListResource, TableDataPlanePublicationGuards,
-    require_owned_reserved_table_object, retain_table_bucket_publication_guard, table_catalog_backend_for_data_plane,
-    table_data_plane_admin_action, table_data_plane_content_mutation, table_data_plane_resource_for_request,
-    table_publication_guard_error,
+    AuthorizationRequest, ORDINARY_BUCKET_WRITE_GATE_KEY, TABLE_DATA_PLANE_LIST_CURSOR_MAX_ENCODED_LEN, TableDataPlaneListAccess,
+    TableDataPlaneListCursorPosition, TableDataPlaneListResource, TableDataPlanePublicationGuards, drain_ordinary_bucket_writers,
+    drain_ordinary_bucket_writers_within, require_owned_reserved_table_object, retain_table_bucket_publication_guard,
+    table_catalog_backend_for_data_plane, table_data_plane_admin_action, table_data_plane_content_mutation,
+    table_data_plane_resource_for_request, table_publication_guard_error,
 };
 use crate::storage::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
 use http::Method;
@@ -355,12 +355,9 @@ async fn table_data_plane_cold_lookup_does_not_wait_for_backup_while_holding_pub
     );
 }
 
-#[tokio::test]
-#[serial]
-async fn multipart_parts_skip_table_publication_fence_but_completion_retains_it() {
-    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
-    let server_ctx = server_context(Arc::clone(&store));
-    let bucket = format!("multipart-table-fence-{}", uuid::Uuid::new_v4());
+/// Creates a bucket whose policy lets anonymous callers read and write objects.
+async fn anonymous_writable_bucket(store: &Arc<crate::storage::storage_api::ECStore>, prefix: &str) -> String {
+    let bucket = format!("{prefix}-{}", uuid::Uuid::new_v4());
     store
         .make_bucket(&bucket, &MakeBucketOptions::default())
         .await
@@ -377,6 +374,39 @@ async fn multipart_parts_skip_table_publication_fence_but_completion_retains_it(
     crate::storage::storage_api::set_bucket_metadata(bucket.clone(), metadata)
         .await
         .expect("test bucket policy should be published");
+    bucket
+}
+
+/// Marks `bucket` as a table bucket in the cached metadata, as an enablement leaves it.
+async fn mark_table_bucket(bucket: &str) {
+    let mut metadata = (*crate::storage::get_bucket_metadata(bucket)
+        .await
+        .expect("bucket metadata should be cached"))
+    .clone();
+    metadata.table_bucket_config_json = crate::table_catalog::table_bucket_marker_json().expect("table marker");
+    crate::storage::storage_api::set_bucket_metadata(bucket.to_string(), metadata)
+        .await
+        .expect("table marker should be published");
+}
+
+/// Which publication fences a request retains for `bucket`: the node-local ordinary-bucket
+/// write gate and the cluster-wide table-bucket publication fence.
+fn retained_bucket_fences(guards: Option<&TableDataPlanePublicationGuards>, bucket: &str) -> (bool, bool) {
+    let Some(guards) = guards else {
+        return (false, false);
+    };
+    let state = guards.state.lock();
+    let gate = (bucket.to_string(), ORDINARY_BUCKET_WRITE_GATE_KEY.to_string());
+    let fence = (bucket.to_string(), crate::table_catalog::default_table_bucket_publication_lock_path());
+    (state.keys.contains(&gate), state.keys.contains(&fence))
+}
+
+#[tokio::test]
+#[serial]
+async fn multipart_parts_skip_table_publication_fence_but_completion_retains_it() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let server_ctx = server_context(Arc::clone(&store));
+    let bucket = anonymous_writable_bucket(&store, "multipart-table-fence").await;
 
     // UploadPart: upload id `upload-id`, part number 1.
     let mut part_req = request(Method::PUT).req_info().server_context(&server_ctx).build();
@@ -413,11 +443,147 @@ async fn multipart_parts_skip_table_publication_fence_but_completion_retains_it(
     authorize_complete_multipart_upload(&mut complete_req, &server_ctx, &bucket, "object", false)
         .await
         .expect("anonymous CompleteMultipartUpload should be authorized by the test policy");
-    let bucket_fence = (bucket, crate::table_catalog::default_table_bucket_publication_lock_path());
-    let guards = complete_req
-        .table_publication_guards()
-        .expect("completion should retain a table publication fence");
-    assert!(guards.state.lock().keys.contains(&bucket_fence));
+    assert_eq!(
+        retained_bucket_fences(complete_req.table_publication_guards(), &bucket),
+        (true, false),
+        "completion should retain the ordinary-bucket write fence until it publishes"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn ordinary_bucket_writes_retain_the_node_gate_instead_of_the_table_bucket_fence() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let server_ctx = server_context(Arc::clone(&store));
+    let bucket = anonymous_writable_bucket(&store, "ordinary-write-gate").await;
+
+    let mut complete_req = request(Method::POST).req_info().server_context(&server_ctx).build();
+    authorize_complete_multipart_upload(&mut complete_req, &server_ctx, &bucket, "object", false)
+        .await
+        .expect("anonymous CompleteMultipartUpload should be authorized by the test policy");
+    assert_eq!(
+        retained_bucket_fences(complete_req.table_publication_guards(), &bucket),
+        (true, false),
+        "an ordinary bucket's write should hold only the node-local gate"
+    );
+    drop(complete_req);
+
+    // A table bucket denies anonymous writes, after taking the cluster-wide fence that keeps
+    // the marker from changing under the decision.
+    mark_table_bucket(&bucket).await;
+    let mut table_req = request(Method::POST).req_info().server_context(&server_ctx).build();
+    let err = authorize_complete_multipart_upload(&mut table_req, &server_ctx, &bucket, "object", false)
+        .await
+        .expect_err("a table bucket should deny anonymous writes");
+    assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+    assert_eq!(
+        retained_bucket_fences(table_req.table_publication_guards(), &bucket),
+        (false, true),
+        "a table bucket's write should hold the table-bucket publication fence and no ordinary gate"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn table_bucket_enablement_waits_for_ordinary_writes_admitted_before_the_marker() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let server_ctx = server_context(Arc::clone(&store));
+    let bucket = anonymous_writable_bucket(&store, "enable-drains-writes").await;
+
+    let mut inflight = request(Method::POST).req_info().server_context(&server_ctx).build();
+    authorize_complete_multipart_upload(&mut inflight, &server_ctx, &bucket, "object", false)
+        .await
+        .expect("the in-flight write should be admitted into the ordinary bucket");
+    assert_eq!(retained_bucket_fences(inflight.table_publication_guards(), &bucket), (true, false));
+
+    let enable_store = Arc::clone(&store);
+    let enable_bucket = bucket.clone();
+    let enable = tokio::spawn(async move {
+        let backend = crate::table_catalog::EcStoreTableCatalogObjectBackend::new(Arc::clone(&enable_store));
+        let catalog = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+        let publication = crate::app::table_usecase::publication::TableCommitObjectBackend::preauthorized(backend);
+        crate::app::table_usecase::bucket_config::enable_table_bucket_response(
+            &catalog,
+            &publication,
+            enable_store.as_ref(),
+            &enable_bucket,
+        )
+        .await
+        .map(|response| response.enabled)
+    });
+
+    // Enablement writes the marker, then waits for the admitted write to publish.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !store.table_bucket_enabled(&bucket).await.expect("read table marker") {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("enablement should write the table marker");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), async {
+            while !enable.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_err(),
+        "enablement must not release its fence while an ordinary-bucket write is in flight"
+    );
+
+    // The in-flight request keeps its ordinary admission instead of queueing behind the
+    // enablement that is waiting for it.
+    // Other checks may deny it now that the bucket is a table bucket; it must not hang.
+    let _reauthorized = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        authorize_complete_multipart_upload(&mut inflight, &server_ctx, &bucket, "object", false),
+    )
+    .await
+    .expect("re-authorizing an admitted write must not wait for the drain it blocks");
+    assert_eq!(retained_bucket_fences(inflight.table_publication_guards(), &bucket), (true, false));
+
+    drop(inflight);
+    let enabled = tokio::time::timeout(std::time::Duration::from_secs(5), enable)
+        .await
+        .expect("enablement should finish once the ordinary write publishes")
+        .expect("enablement task should join")
+        .expect("enablement should succeed");
+    assert!(enabled);
+
+    // Nothing is admitted as an ordinary-bucket write once enablement has finished.
+    let mut after = request(Method::POST).req_info().server_context(&server_ctx).build();
+    let err = authorize_complete_multipart_upload(&mut after, &server_ctx, &bucket, "object", false)
+        .await
+        .expect_err("the table bucket should deny anonymous writes");
+    assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+    assert!(
+        !retained_bucket_fences(after.table_publication_guards(), &bucket).0,
+        "a write after enablement must not be admitted as an ordinary-bucket write"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn ordinary_bucket_writer_drain_times_out_as_service_unavailable() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let server_ctx = server_context(Arc::clone(&store));
+    let bucket = anonymous_writable_bucket(&store, "drain-timeout").await;
+    drain_ordinary_bucket_writers(&bucket)
+        .await
+        .expect("a bucket without admitted writes drains at once");
+
+    let mut inflight = request(Method::POST).req_info().server_context(&server_ctx).build();
+    authorize_complete_multipart_upload(&mut inflight, &server_ctx, &bucket, "object", false)
+        .await
+        .expect("the in-flight write should be admitted into the ordinary bucket");
+    let err = drain_ordinary_bucket_writers_within(&bucket, std::time::Duration::from_millis(100))
+        .await
+        .expect_err("a drain must not wait past its timeout");
+    assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+    drop(inflight);
+    drain_ordinary_bucket_writers(&bucket)
+        .await
+        .expect("the drain should succeed once the write publishes");
 }
 
 #[tokio::test]

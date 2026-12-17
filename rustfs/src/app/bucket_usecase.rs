@@ -314,6 +314,25 @@ pub(crate) fn notify_table_bucket_metadata_reload(
     notify_bucket_metadata_reload_with_context(bucket, operation, None, false, app_context)
 }
 
+/// Reloads `bucket`'s metadata on every peer and waits until each has drained the
+/// ordinary-bucket writes it admitted, so table-bucket enablement can finish that drain before
+/// it releases its publication fence.
+///
+/// # Errors
+///
+/// Returns `ServiceUnavailable` when a peer cannot be reached or does not finish its drain.
+pub(crate) async fn reload_enabled_table_bucket_on_peers(bucket: &str) -> S3Result<()> {
+    let Some(notification_sys) = current_notification_system() else {
+        return Ok(());
+    };
+    notification_sys.load_bucket_metadata(bucket).await.map_err(|err| {
+        S3Error::with_message(
+            S3ErrorCode::ServiceUnavailable,
+            format!("table bucket {bucket} is enabled but not every node has drained its ordinary-bucket writes: {err}"),
+        )
+    })
+}
+
 #[cfg(test)]
 type BucketMetadataReloadObserver = Box<dyn Fn(bool, &'static str, bool) + Send + Sync>;
 
