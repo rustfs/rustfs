@@ -106,6 +106,10 @@ impl Drop for RegisteredProbe {
 
 async fn recovery_fixture(bucket: &str, before: bool, replace: bool, faulty: bool, eof: bool) -> Option<(usize, DataUsageEntry)> {
     let (dir, store) = setup_local_scanner_store(1, 1).await;
+    // This fixture controls when a replacement becomes available.
+    tokio::time::timeout(Duration::from_secs(30), store.pools[0].stop_endpoint_monitor_for_test())
+        .await
+        .expect("fixture endpoint monitor stops");
     clear_dirty_usage_buckets_for_tests();
     for name in [bucket, "unaffected-bucket"] {
         store
@@ -137,7 +141,7 @@ async fn recovery_fixture(bucket: &str, before: bool, replace: bool, faulty: boo
         .expect("probe registry")
         .insert(bucket.to_string(), probe.clone());
     let registered = RegisteredProbe(bucket.to_string());
-    let (result, snapshot) = run_full_cycle(&store, 1).await;
+    let (result, snapshot) = run_full_cycle_with_usage(&store, 1).await;
     let attempts = probe.attempts.load(Ordering::SeqCst);
     let recovered = if replace || faulty {
         assert_eq!(result.status, ScannerCycleStatus::Complete);
@@ -281,7 +285,7 @@ async fn checkpoint_retry_requeues_without_hard_failure_case() {
     let registered = RegisteredProbe(bucket.to_string());
     let _forced = super::checkpoint_retry::force(bucket, 1);
 
-    let (result, _) = run_full_cycle(&store, 1).await;
+    let (result, _) = run_full_cycle_with_usage(&store, 1).await;
     assert_eq!(result.status, ScannerCycleStatus::Complete, "{result:?}");
     assert!(
         !result.failed_dirty_usage,
@@ -359,7 +363,7 @@ async fn checkpoint_retry_exhaustion_records_a_hard_failure_case() {
     let max_attempts = super::super::io_cache::MAX_CHECKPOINT_RELOAD_ATTEMPTS as usize;
     let _forced = super::checkpoint_retry::force(bucket, max_attempts + 1);
 
-    let (result, _) = run_full_cycle(&store, 1).await;
+    let (result, _) = run_full_cycle_with_usage(&store, 1).await;
     assert_eq!(
         probe.attempts.load(Ordering::SeqCst),
         max_attempts + 1,

@@ -39,6 +39,20 @@ fn resolve_upload<'id, 'store>(
     Ok((id.id(), upload))
 }
 
+/// The checksums a CompleteMultipartUpload lists for one part, by algorithm.
+fn completed_part_checksums(part: &dto::CompletedPart) -> Vec<(&'static str, String)> {
+    [
+        ("CRC32", part.checksum_crc32.clone()),
+        ("CRC32C", part.checksum_crc32c.clone()),
+        ("CRC64NVME", part.checksum_crc64nvme.clone()),
+        ("SHA1", part.checksum_sha1.clone()),
+        ("SHA256", part.checksum_sha256.clone()),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name, value?)))
+    .collect()
+}
+
 impl FakeBackend {
     pub(super) async fn create_multipart_upload(
         &self,
@@ -63,6 +77,10 @@ impl FakeBackend {
             expires: input.expires.map(|value| value.as_str().to_owned()),
         };
         standard_headers.validate()?;
+        let checksum_algorithm = input
+            .checksum_algorithm
+            .as_ref()
+            .map(|algorithm| algorithm.as_str().to_ascii_uppercase());
         let upload_id = Uuid::new_v4().to_string();
         // Read the flags before the mutable borrow of `state.uploads` below
         // (and never re-lock the store: the mutex is not reentrant).
@@ -88,6 +106,7 @@ impl FakeBackend {
                     input.object_lock_retain_until_date,
                     input.object_lock_legal_hold_status,
                 ),
+                checksum_algorithm,
                 parts: BTreeMap::new(),
             },
         );
@@ -116,17 +135,66 @@ impl FakeBackend {
             .await
             .map_err(|_| s3_error!(RequestTimeout, "fake target body limiter wait exceeded 30 seconds"))?
             .map_err(|_| s3_error!(ServiceUnavailable, "fake target body limiter closed"))?;
+        let transport = TransportSnapshot::from_headers(&req.headers);
+        let req_headers = req.headers;
         let input = req.input;
         if !(1..=10_000).contains(&input.part_number) {
             return Err(s3_error!(InvalidArgument, "part number must be in 1..=10000"));
         }
-        let max_object_bytes = lock(&self.store).limits.max_object_bytes;
+        let (max_object_bytes, require_checksum) = {
+            let state = lock(&self.store);
+            (
+                state.limits.max_object_bytes,
+                state.require_checksum_for_object_lock && bucket_default_retention(&state, input.bucket.as_str()),
+            )
+        };
+        // AWS S3 locks every part of an upload into a bucket with a default
+        // retention and refuses one without an integrity header.
+        if require_checksum && transport.content_md5.is_none() && transport.checksum_headers.is_empty() {
+            return Err(s3_error!(
+                InvalidRequest,
+                "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Part requests with Object Lock parameters"
+            ));
+        }
         let body =
             collect_stream(input.body, Some(input.content_length), fault.as_ref(), &self.control, max_object_bytes).await?;
         let (digest, _body_permit) = md5_digest(body.clone(), _body_permit).await?;
+        if let Some(expected) = &transport.content_md5
+            && BASE64_STANDARD.encode_to_string(digest) != expected.trim()
+        {
+            return Err(s3_error!(BadDigest, "The Content-MD5 you specified did not match what we received."));
+        }
         let e_tag = hex_simd::encode_to_string(digest, hex_simd::AsciiCase::Lower);
         let mut state = lock(&self.store);
         let (upload_id, upload) = resolve_upload(&state, &input.upload_id, &input.bucket, &input.key)?;
+        // An upload created with a checksum algorithm takes only parts that
+        // carry a checksum of it, as a header or an announced trailer (the
+        // gateway verifies a trailer's value against the body).
+        let checksum = match upload.checksum_algorithm.as_deref() {
+            Some(algorithm) => {
+                let header = format!("x-amz-checksum-{}", algorithm.to_ascii_lowercase());
+                let announced = transport.checksum_headers.contains(&header)
+                    || header_value(&req_headers, &["x-amz-sdk-checksum-algorithm"])
+                        .is_some_and(|value| value.eq_ignore_ascii_case(algorithm));
+                if !announced {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "the upload was created with {algorithm}; the part must carry {header}"
+                    ));
+                }
+                let computed = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::from_string(algorithm), &body)
+                    .ok_or_else(|| s3_error!(InvalidRequest, "unsupported checksum algorithm {algorithm}"))?
+                    .encoded;
+                if header_value(&req_headers, &[header.as_str()]).is_some_and(|value| value.trim() != computed) {
+                    return Err(s3_error!(
+                        BadDigest,
+                        "The {algorithm} you specified did not match the calculated checksum."
+                    ));
+                }
+                Some((header, computed))
+            }
+            None => None,
+        };
         let existing = upload.parts.get(&input.part_number);
         let existing_bytes = existing.map_or(0, |part| part.body.len());
         let adds_part = existing.is_none();
@@ -144,15 +212,21 @@ impl FakeBackend {
                 e_tag: e_tag.clone(),
                 digest,
                 actual_size: declared_actual_size,
+                checksum: checksum.as_ref().map(|(_, value)| value.clone()),
             },
         );
-        Ok(apply_response_fault(
-            TargetResponse::new(dto::UploadPartOutput {
-                e_tag: rustfs_gateway::ETag::from_stored(maybe_wrong_etag(fault.as_ref(), e_tag)),
-                ..Default::default()
-            }),
-            fault.as_ref(),
-        ))
+        let mut response = TargetResponse::new(dto::UploadPartOutput {
+            e_tag: rustfs_gateway::ETag::from_stored(maybe_wrong_etag(fault.as_ref(), e_tag)),
+            ..Default::default()
+        });
+        // S3 answers every part of a checksummed upload with its checksum.
+        if let Some((header, value)) = checksum {
+            response.headers.insert(
+                http::HeaderName::try_from(header).map_err(|_| s3_error!(InternalError, "checksum header name"))?,
+                http::HeaderValue::try_from(value).map_err(|_| s3_error!(InternalError, "checksum header value"))?,
+            );
+        }
+        Ok(apply_response_fault(response, fault.as_ref()))
     }
 
     pub(super) async fn complete_multipart_upload(
@@ -189,20 +263,31 @@ impl FakeBackend {
                 .e_tag
                 .as_ref()
                 .ok_or_else(|| s3_error!(InvalidPart, "part ETag is missing"))?;
-            requested_parts.push((number, normalize_etag(requested_etag.opaque_tag())));
+            requested_parts.push((number, normalize_etag(requested_etag.opaque_tag()), completed_part_checksums(part)));
         }
 
         let (upload_id, upload, selected_parts) = {
             let state = lock(&self.store);
             let (upload_id, upload) = resolve_upload(&state, &input.upload_id, &input.bucket, &input.key)?;
             let mut selected = Vec::with_capacity(requested_parts.len());
-            for (index, (number, requested_etag)) in requested_parts.iter().enumerate() {
+            for (index, (number, requested_etag, requested_checksums)) in requested_parts.iter().enumerate() {
                 let stored = upload
                     .parts
                     .get(number)
                     .ok_or_else(|| s3_error!(InvalidPart, "part was not uploaded"))?;
                 if requested_etag != &stored.e_tag {
                     return Err(s3_error!(InvalidPart, "part ETag does not match"));
+                }
+                // A checksummed upload is completed only with every part's
+                // checksum of its algorithm listed again.
+                if let Some(algorithm) = upload.checksum_algorithm.as_deref() {
+                    let listed = requested_checksums
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(algorithm))
+                        .map(|(_, value)| value.as_str());
+                    if listed.is_none() || listed != stored.checksum.as_deref() {
+                        return Err(s3_error!(InvalidPart, "part {number} does not list its {algorithm} checksum"));
+                    }
                 }
                 if index + 1 != requested_parts.len()
                     && stored.actual_size.unwrap_or(stored.body.len()) < MIN_MULTIPART_PART_BYTES
@@ -222,6 +307,7 @@ impl FakeBackend {
                     standard_headers: upload.standard_headers.clone(),
                     replication_sse_headers: upload.replication_sse_headers.clone(),
                     lock: upload.lock.clone(),
+                    checksum_algorithm: upload.checksum_algorithm.clone(),
                     parts: BTreeMap::new(),
                 },
                 selected,

@@ -438,7 +438,7 @@ pub fn reload_bucket_metadata(api: Arc<ECStore>, bucket: &str) -> BoxFuture<'_, 
             .await?;
         let sys = bucket_metadata_sys_of(&api.ctx)?;
         let sys = sys.read().await.clone();
-        sys.reload_from_store_under_namespace(bucket, &namespace_guard).await
+        sys.reload_from_store_under_namespace(bucket, &namespace_guard, false).await
     })
 }
 
@@ -1034,6 +1034,26 @@ pub fn delete_if_incarnation_at<'a>(
     })
 }
 
+pub(crate) async fn prepare_quota_migration_metadata(
+    sys: Arc<RwLock<BucketMetadataSys>>,
+    bucket: &str,
+) -> Result<Arc<BucketMetadata>> {
+    let guard = acquire_config_write_guard(sys.clone(), bucket).await?;
+    let metadata_sys = sys.read().await.clone();
+    let authority = metadata_sys
+        .read_authoritative_metadata_from_disk_under_transaction_lock(bucket)
+        .await?;
+    guard.ensure_valid(bucket)?;
+    match authority {
+        BucketMetadataAuthority::Authoritative(metadata)
+            if metadata.bucket_incarnation_sidecar && metadata.bucket_incarnation_id == guard.incarnation_id =>
+        {
+            Ok(metadata)
+        }
+        _ => Err(Error::BucketNotFound(bucket.to_owned())),
+    }
+}
+
 pub fn capture_bucket_metadata_incarnation(bucket: &str) -> BoxFuture<'_, Result<Uuid>> {
     Box::pin(async move {
         let guard = acquire_config_write_guard(get_bucket_metadata_sys()?, bucket).await?;
@@ -1400,6 +1420,47 @@ pub fn update_quota_if_incarnation<'a>(
     Box::pin(async move { update_quota_if_incarnation_stamped(bucket, data, expected_incarnation_id, proof, None).await })
 }
 
+pub(crate) async fn set_quota_limit_with_sys_if_incarnation(
+    sys: Arc<RwLock<BucketMetadataSys>>,
+    bucket: &str,
+    limit: u64,
+    requested_protocol: Option<u32>,
+    default_protocol: u32,
+    expected_incarnation_id: Uuid,
+    proof: &crate::services::notification_sys::CrossPoolFenceFleetProofToken,
+) -> Result<(OffsetDateTime, BucketQuota)> {
+    use super::quota::{QUOTA_RESERVATION_PROTOCOL_V1, QUOTA_RESERVATION_PROTOCOL_V2};
+
+    // A preserved on-disk v2 needs no new activation. Only a request
+    // that can select v2 as its initial protocol needs to probe.
+    if requested_protocol.unwrap_or(default_protocol) == QUOTA_RESERVATION_PROTOCOL_V2 {
+        let _ = crate::services::notification_sys::acquire_or_probe_sharded_quota_fleet_proof().await;
+    }
+    let guard = acquire_config_write_guard_for_incarnation(sys.clone(), bucket, Some(expected_incarnation_id))
+        .boxed()
+        .await?;
+    validate_quota_fleet_proof(bucket, proof)?;
+    update_config_with_guard(sys, &guard, rustfs_config::QUOTA_CONFIG_FILE, |metadata| {
+        let protocol = match requested_protocol {
+            Some(protocol) => protocol,
+            None if metadata.quota_config_json.is_empty() => default_protocol,
+            None => BucketQuota::unmarshal(&metadata.quota_config_json)
+                .map_err(Error::other)?
+                .reservation_protocol
+                .unwrap_or(default_protocol),
+        };
+        let quota = match protocol {
+            QUOTA_RESERVATION_PROTOCOL_V1 => BucketQuota::new(Some(limit)),
+            QUOTA_RESERVATION_PROTOCOL_V2 => BucketQuota::new_sharded(limit),
+            _ => return Err(Error::PreconditionFailed),
+        };
+        let data = serde_json::to_vec(&quota).map_err(Error::other)?;
+        Ok((data, quota))
+    })
+    .boxed()
+    .await
+}
+
 /// [`update_quota_if_incarnation`] stamping the quota config with
 /// `updated_at` (a replicated edit's source time) instead of the local
 /// clock; see [`update_if_incarnation_at`] (backlog#2292).
@@ -1422,10 +1483,21 @@ async fn update_quota_if_incarnation_stamped(
     proof: &crate::services::notification_sys::CrossPoolFenceFleetProofToken,
     updated_at: Option<OffsetDateTime>,
 ) -> Result<OffsetDateTime> {
+    if BucketQuota::unmarshal(&data).is_ok_and(|quota| quota.uses_sharded_reservations()) {
+        let _ = crate::services::notification_sys::acquire_or_probe_sharded_quota_fleet_proof().await;
+    }
     let sys = get_bucket_metadata_sys()?;
     let guard = acquire_config_write_guard_for_incarnation(sys.clone(), bucket, Some(expected_incarnation_id))
         .boxed()
         .await?;
+    validate_quota_fleet_proof(bucket, proof)?;
+    update_under_config_write_guard(sys, &guard, rustfs_config::QUOTA_CONFIG_FILE, data, updated_at).await
+}
+
+fn validate_quota_fleet_proof(
+    bucket: &str,
+    proof: &crate::services::notification_sys::CrossPoolFenceFleetProofToken,
+) -> Result<()> {
     if !crate::services::notification_sys::cross_pool_fence_fleet_proof_matches(proof) {
         return Err(Error::NamespaceLockQuorumUnavailable {
             mode: "quota_capability",
@@ -1435,7 +1507,7 @@ async fn update_quota_if_incarnation_stamped(
             achieved: 0,
         });
     }
-    update_under_config_write_guard(sys, &guard, rustfs_config::QUOTA_CONFIG_FILE, data, updated_at).await
+    Ok(())
 }
 
 /// Rewrite the quota configuration only while the bucket still carries
@@ -1461,15 +1533,7 @@ pub fn update_quota_with_sys_if_incarnation_and_revision<'a>(
         let guard = acquire_config_write_guard_for_incarnation(sys.clone(), bucket, Some(expected_incarnation_id))
             .boxed()
             .await?;
-        if !crate::services::notification_sys::cross_pool_fence_fleet_proof_matches(proof) {
-            return Err(Error::NamespaceLockQuorumUnavailable {
-                mode: "quota_capability",
-                bucket: bucket.to_string(),
-                object: rustfs_config::QUOTA_CONFIG_FILE.to_string(),
-                required: 1,
-                achieved: 0,
-            });
-        }
+        validate_quota_fleet_proof(bucket, proof)?;
         let metadata_sys = sys.read().await.clone();
         match metadata_sys
             .read_authoritative_metadata_from_disk_under_transaction_lock(bucket)
@@ -1742,6 +1806,23 @@ where
     let guard = acquire_config_write_guard_for_incarnation(sys.clone(), bucket, expected_incarnation_id)
         .boxed()
         .await?;
+    let (updated, ()) = update_config_with_guard(sys, &guard, config_file, |metadata| Ok((mutate(metadata)?, ())))
+        .boxed()
+        .await?;
+    Ok(updated)
+}
+
+async fn update_config_with_guard<F, T>(
+    sys: Arc<RwLock<BucketMetadataSys>>,
+    guard: &BucketMetadataMutationGuard,
+    config_file: &str,
+    mutate: F,
+) -> Result<(OffsetDateTime, T)>
+where
+    F: FnOnce(&BucketMetadata) -> Result<(Vec<u8>, T)> + Send,
+    T: Send,
+{
+    let bucket = &guard.bucket;
     guard.ensure_valid(bucket)?;
     let metadata_sys = sys.read().await.clone();
     let updated = await_bucket_namespace_operation(
@@ -3013,6 +3094,8 @@ pub struct BucketMetadataSys {
     legacy_migration_lock_probe: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     object_lock_disk_read_errors: Arc<RwLock<HashSet<String>>>,
+    #[cfg(test)]
+    quota_migration_reload_timeouts: Arc<RwLock<HashSet<String>>>,
     /// Existing buckets confirmed to have no persisted metadata. These entries
     /// are non-authoritative and never enter `metadata_map`; config publish,
     /// peer reload, refresh, and bucket deletion fence their invalidation.
@@ -3053,6 +3136,8 @@ impl BucketMetadataSys {
             legacy_migration_lock_probe: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             object_lock_disk_read_errors: Arc::new(RwLock::new(HashSet::new())),
+            #[cfg(test)]
+            quota_migration_reload_timeouts: Arc::new(RwLock::new(HashSet::new())),
             fabricated_metadata: Arc::new(RwLock::new(HashSet::new())),
             missing_buckets: moka::future::Cache::builder()
                 .max_capacity(MISSING_BUCKET_MAX_ENTRIES)
@@ -3602,6 +3687,7 @@ impl BucketMetadataSys {
             return Err(Error::BucketNotFound(bucket.to_string()));
         }
 
+        let _quota_activation = Self::validate_quota_protocol_update(&bm, bucket, config_file, &data)?;
         let updated = match updated_at {
             Some(updated_at) => bm.update_config_at(config_file, data, updated_at)?,
             None => bm.update_config(config_file, data)?,
@@ -3622,19 +3708,22 @@ impl BucketMetadataSys {
         F: FnOnce(&BucketMetadata) -> Result<Vec<u8>> + Send,
     {
         let incarnation_id = self.get_bucket_incarnation_id(bucket).await?;
-        self.update_config_with_checked(bucket, config_file, mutate, incarnation_id)
-            .await
+        let (updated, ()) = self
+            .update_config_with_checked(bucket, config_file, |metadata| Ok((mutate(metadata)?, ())), incarnation_id)
+            .await?;
+        Ok(updated)
     }
 
-    async fn update_config_with_checked<F>(
+    async fn update_config_with_checked<F, T>(
         &self,
         bucket: &str,
         config_file: &str,
         mutate: F,
         expected_incarnation_id: Uuid,
-    ) -> Result<OffsetDateTime>
+    ) -> Result<(OffsetDateTime, T)>
     where
-        F: FnOnce(&BucketMetadata) -> Result<Vec<u8>> + Send,
+        F: FnOnce(&BucketMetadata) -> Result<(Vec<u8>, T)> + Send,
+        T: Send,
     {
         let mut bm = Self::load_bucket_metadata_for_update(self.object_store(), bucket, true)
             .boxed()
@@ -3650,12 +3739,45 @@ impl BucketMetadataSys {
             return Err(unreadable_config_error(bucket, config_file, raw_len));
         }
 
-        let data = mutate(&bm)?;
+        let (data, result) = mutate(&bm)?;
+        let _quota_activation = Self::validate_quota_protocol_update(&bm, bucket, config_file, &data)?;
         let updated = bm.update_config(config_file, data)?;
 
         self.save(bm).boxed().await?;
 
-        Ok(updated)
+        Ok((updated, result))
+    }
+
+    fn validate_quota_protocol_update(
+        metadata: &BucketMetadata,
+        bucket: &str,
+        config_file: &str,
+        data: &[u8],
+    ) -> Result<Option<crate::services::notification_sys::ShardedQuotaActivation>> {
+        if config_file != rustfs_config::QUOTA_CONFIG_FILE || data.is_empty() {
+            return Ok(None);
+        }
+        let next = BucketQuota::unmarshal(data).map_err(Error::other)?;
+        let previous = metadata.quota_config.as_ref();
+
+        if next.quota.is_some()
+            && previous.is_some_and(BucketQuota::uses_sharded_reservations)
+            && !next.uses_sharded_reservations()
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        if next.uses_sharded_reservations() && !previous.is_some_and(BucketQuota::uses_sharded_reservations) {
+            return crate::services::notification_sys::acquire_sharded_quota_activation()
+                .map(Some)
+                .ok_or_else(|| Error::NamespaceLockQuorumUnavailable {
+                    mode: "quota_sharded_capability",
+                    bucket: bucket.to_owned(),
+                    object: config_file.to_owned(),
+                    required: 1,
+                    achieved: 0,
+                });
+        }
+        Ok(None)
     }
 
     /// Load a bucket's on-disk metadata as the base of a config rewrite.
@@ -3757,13 +3879,27 @@ impl BucketMetadataSys {
         })
     }
 
-    /// Reload persisted metadata under the bucket namespace generation fence.
-    ///
-    /// A miss is never published as an authoritative default, and a snapshot
-    /// read before delete plus same-name recreation cannot replace the new
-    /// generation.
-    #[allow(dead_code, reason = "asserted by this file's tests (backlog#1823)")]
+    #[cfg(test)]
     pub(crate) fn reload_from_store<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<()>> {
+        self.reload_under_bucket_read_lock(bucket, false)
+    }
+
+    /// Converge a stale quota cache after a guarded migration saw a peer edit.
+    /// A confirmed absence clears the stale entry under the same namespace fence.
+    pub(crate) async fn reload_after_quota_migration(&self, bucket: &str) -> Result<()> {
+        #[cfg(test)]
+        if self.quota_migration_reload_timeouts.write().await.remove(bucket) {
+            return Err(Error::Timeout);
+        }
+        self.reload_under_bucket_read_lock(bucket, true).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn inject_quota_migration_reload_timeout(&self, bucket: &str) {
+        self.quota_migration_reload_timeouts.write().await.insert(bucket.to_owned());
+    }
+
+    fn reload_under_bucket_read_lock<'a>(&'a self, bucket: &'a str, allow_missing_bucket: bool) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             if is_meta_bucketname(bucket) {
                 return Err(Error::other("errInvalidArgument"));
@@ -3773,7 +3909,8 @@ impl BucketMetadataSys {
             let namespace_guard = namespace_lock
                 .get_read_lock(crate::set_disk::get_lock_acquire_timeout())
                 .await?;
-            self.reload_from_store_under_namespace(bucket, &namespace_guard).await
+            self.reload_from_store_under_namespace(bucket, &namespace_guard, allow_missing_bucket)
+                .await
         })
     }
 
@@ -3781,13 +3918,21 @@ impl BucketMetadataSys {
         &self,
         bucket: &str,
         namespace_guard: &rustfs_lock::NamespaceLockGuard,
+        allow_missing_bucket: bool,
     ) -> Result<()> {
         self.revoke_pending_bucket_creation(bucket).await;
         if !self
-            .bucket_exists(bucket, namespace_guard, "peer bucket metadata existence check")
+            .bucket_exists(bucket, namespace_guard, "bucket metadata reload existence check")
             .await?
         {
-            return Err(Error::other(PEER_METADATA_NOT_PERSISTED));
+            if !allow_missing_bucket {
+                return Err(Error::other(PEER_METADATA_NOT_PERSISTED));
+            }
+            return await_bucket_namespace_operation(Some(namespace_guard), bucket, "missing quota metadata publish", async {
+                self.remove(bucket).await;
+                Ok(())
+            })
+            .await;
         }
         // A concurrent publication can reject the snapshot we read. Re-read
         // from storage so a newer committed config does not lose its reload to
@@ -3797,7 +3942,7 @@ impl BucketMetadataSys {
             let (metadata, persisted) = await_bucket_namespace_operation(
                 Some(namespace_guard),
                 bucket,
-                "peer bucket metadata load",
+                "bucket metadata reload",
                 load_bucket_metadata_parse_with_presence(self.object_store(), bucket, true),
             )
             .await?;
@@ -3815,7 +3960,7 @@ impl BucketMetadataSys {
                 return Ok(());
             }
         }
-        Err(Error::other("bucket metadata changed repeatedly during peer reload"))
+        Err(Error::other("bucket metadata changed repeatedly during reload"))
     }
 
     pub async fn get_config(&self, bucket: &str) -> Result<(Arc<BucketMetadata>, bool)> {
@@ -7635,6 +7780,10 @@ mod tests {
             b"<ObjectLockConfiguration/>".to_vec(),
             "a reload miss must not replace the cached entry with a fabricated default"
         );
+        sys.reload_after_quota_migration("reload-bucket")
+            .await
+            .expect("quota recovery can invalidate a confirmed missing bucket");
+        assert!(sys.get("reload-bucket").await.is_err());
 
         // (c) Persisted metadata reloads over a stale cached entry: the
         // reload converges the cache to disk truth.

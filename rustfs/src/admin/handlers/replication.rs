@@ -275,13 +275,7 @@ fn parse_remote_target_update_ops(queries: &HashMap<String, String>) -> S3Result
 }
 
 fn site_endpoint_for(endpoint: &str, secure: bool) -> String {
-    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-        endpoint.to_string()
-    } else if secure {
-        format!("https://{endpoint}")
-    } else {
-        format!("http://{endpoint}")
-    }
+    rustfs_site_replication::bucket_target_endpoint_parts(secure, endpoint)
 }
 
 /// A site-replication peer's bucket target follows the site topology: the
@@ -852,11 +846,12 @@ impl Operation for SetRemoteTargetHandler {
         // Endpoint, TLS, and credential fields from the body only take effect on
         // create or a `creds` update; a partial update body may omit them.
         if replacing_connection {
+            // Normalize first: an explicit scheme on the endpoint sets `secure`,
+            // and the TLS settings must be checked against that value.
+            let target_url = remote_target
+                .normalize_endpoint()
+                .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid target url: {err}")))?;
             validate_remote_target_tls_settings(&remote_target)?;
-
-            let Ok(target_url) = remote_target.url() else {
-                return Err(s3_error!(InvalidRequest, "invalid target url"));
-            };
 
             let same_target = rustfs_utils::net::is_local_host(
                 target_url.host().unwrap_or(Host::Domain("localhost")),
@@ -4002,6 +3997,75 @@ mod target_repair_tests {
                 );
                 assert_published_targets(&stale).await;
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn target_create_rejects_an_endpoint_that_is_not_an_origin() {
+        temp_env::async_with_vars(ORDINARY_TARGET_ENV, async {
+            let (_temp, _env) = test_env().await;
+            let server = RemoteTargetServer::start().await;
+            for suffix in ["/prefix", "/prefix/", "/?x=1"] {
+                let mut target = server.target();
+                target.endpoint = format!("{}{suffix}", server.endpoint);
+                let error = repair(&target, "")
+                    .await
+                    .expect_err("an endpoint that is not an origin must be rejected");
+                assert_eq!(error.code(), &S3ErrorCode::InvalidRequest, "{suffix}: {error}");
+                assert!(
+                    error.to_string().contains("without a path, query or fragment"),
+                    "{suffix}: unexpected error: {error}"
+                );
+            }
+            assert!(
+                BucketTargetSys::get()
+                    .list_bucket_targets(BUCKET)
+                    .await
+                    .map(|targets| targets.targets.is_empty())
+                    .unwrap_or(true),
+                "a rejected target must not be persisted"
+            );
+        })
+        .await;
+    }
+
+    // Peer matching and target identity read the stored endpoint as
+    // `host[:port]`; the scheme the operator wrote must end up in `secure`,
+    // and the TLS settings are checked against that scheme.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn target_create_stores_a_scheme_prefixed_endpoint_as_host_port() {
+        temp_env::async_with_vars(ORDINARY_TARGET_ENV, async {
+            let (_temp, _env) = test_env().await;
+            let server = RemoteTargetServer::start().await;
+
+            let mut insecure_tls = server.target();
+            insecure_tls.endpoint = format!("http://{}", server.endpoint);
+            insecure_tls.secure = true;
+            insecure_tls.skip_tls_verify = true;
+            let error = repair(&insecure_tls, "")
+                .await
+                .expect_err("an http:// endpoint must not carry skipTlsVerify");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidRequest, "{error}");
+
+            let mut target = server.target();
+            target.endpoint = format!("http://{}/", server.endpoint);
+            target.secure = true;
+            let arn = repair(&target, "")
+                .await
+                .expect("a scheme-prefixed origin should be accepted");
+            let stored = BucketTargetSys::get()
+                .list_bucket_targets(BUCKET)
+                .await
+                .expect("list stored targets")
+                .targets
+                .into_iter()
+                .find(|stored| stored.arn == arn)
+                .expect("the created target should be stored");
+            assert_eq!(stored.endpoint, server.endpoint);
+            assert!(!stored.secure, "the explicit http:// scheme should decide `secure`");
         })
         .await;
     }

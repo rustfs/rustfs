@@ -338,7 +338,9 @@ const REPLICATION_TARGET_OFFLINE_ERROR_MARKERS: &[&str] = &[
 ];
 
 /// True when a target operation error reads as a network/transport failure —
-/// the only class of error that should mark a replication target offline.
+/// the only class of error that may mark a replication target offline. The
+/// error alone is not enough: a timeout over a saturated link says nothing
+/// about the target, so the caller confirms with a health probe first.
 pub fn is_replication_target_offline_error(err: &(impl std::fmt::Display + ?Sized)) -> bool {
     let message = err.to_string().to_ascii_lowercase();
     REPLICATION_TARGET_OFFLINE_ERROR_MARKERS

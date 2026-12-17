@@ -81,7 +81,7 @@ fn admitted_runtime<'a>(
     async move {
         let mut config = VectorMaintenanceRuntimeConfig::from_server_config(&snapshot)?.with_env_overrides()?;
         if super::super::s3vectors_enabled_from_env() || config.enabled {
-            config.text_build_notify = Some(server.text_build_notify.clone());
+            config.text_build_requests = Some(server.text_build_requests.clone());
         } else {
             return Ok(None);
         }

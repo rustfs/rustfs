@@ -118,6 +118,7 @@ async fn persist_companion_fixture(
     snapshot.usage_snapshot_bucket_observations.insert(
         bucket.into(),
         DataUsageBucketObservation {
+            local_walk_started_at: None,
             version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
             usage,
             snapshot_identity: snapshot.snapshot_identity(),
@@ -162,6 +163,9 @@ async fn usage_companions_do_not_expand_legacy_fallback_or_durable_admission() {
     for protocol in [0, 1, 2] {
         for (primary, companion_size) in [(true, 0), (true, 1_000_000), (false, 1_000_000)] {
             let (dirs, store, sys) = isolated_durable_quota_store().await;
+            if protocol == 2 {
+                crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+            }
             let bucket = format!("usage-companion-quota-{}", Uuid::new_v4().simple());
             let quota = match protocol {
                 0 => legacy_quota_json(4096),

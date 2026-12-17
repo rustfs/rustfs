@@ -33,6 +33,7 @@ const RULE_ID: &str = "retain-history";
 
 fn count_only_policy(prefix: String, size_floor: u8, keep: u8, enabled: bool) -> PersistedLifecycleConfiguration {
     PersistedLifecycleConfiguration {
+        transition_default_minimum_object_size: None,
         expiry_updated_at: None,
         rules: vec![PersistedLifecycleRule {
             id: Some(RULE_ID.to_owned()),

@@ -30,9 +30,10 @@ use crate::cluster::fleet_capabilities::{CapabilityBits, FleetCapabilityRuntime,
 use crate::cluster::rpc::context_propagation::{inject_request_id_into_http_headers, inject_trace_context_into_http_headers};
 use crate::storage_api_contracts::internode::{
     NS_SCANNER_PROTOCOL_VERSION, PUT_FILE_AUTH_TRAILER_DIGEST_LEN, PUT_FILE_AUTH_TRAILER_LEN, PUT_FILE_AUTH_TRAILER_MAC_LEN,
-    PUT_FILE_AUTH_TRAILER_MAGIC, PUT_FILE_CAPABILITY_VERSION, STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN,
-    STREAM_RESPONSE_FRAME_KIND_DATA, STREAM_RESPONSE_FRAME_KIND_EOF, STREAM_RESPONSE_FRAME_MAGIC,
-    STREAM_RESPONSE_FRAME_MAX_PAYLOAD,
+    PUT_FILE_AUTH_TRAILER_MAGIC, PUT_FILE_CAPABILITY_VERSION, STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_AUTH_V2,
+    STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN, STREAM_RESPONSE_FRAME_KIND_DATA,
+    STREAM_RESPONSE_FRAME_KIND_EOF, STREAM_RESPONSE_FRAME_MAGIC, STREAM_RESPONSE_FRAME_MAGIC_V2,
+    STREAM_RESPONSE_FRAME_MAX_PAYLOAD, STREAM_RESPONSE_V2_DATA_HEADER_LEN, STREAM_RESPONSE_V2_EOF_FRAME_LEN,
 };
 
 use hashbrown::HashSet;
@@ -51,6 +52,9 @@ use rustfs_io_metrics::internode_metrics::{
     global_internode_metrics,
 };
 use rustfs_object_data_cache::{MemoryBasis, resolve_effective_memory};
+#[cfg(test)]
+use rustfs_utils::crypto::Aes256GmacOpener;
+use rustfs_utils::crypto::Aes256GmacSealer;
 use rustfs_utils::crypto::{HmacSha256, KeyInit, Mac, Sha256Hasher, sha256};
 use rustfs_utils::get_env_bool;
 #[cfg(test)]
@@ -1331,6 +1335,372 @@ impl StreamAuthMacTemplate {
                 "invalid authenticated internode stream EOF frame MAC",
             )
         })
+    }
+}
+
+/// An explicit framed-v2 query from 1.1.0 uses GMAC. A framed-v1 query
+/// with an accept header negotiates the HMAC stream, even if the response
+/// carries the same version string. The two wire layouts are distinct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamResponseAuthVersion {
+    Hmac(StreamAuthVersion),
+    QueryV2,
+}
+
+impl StreamResponseAuthVersion {
+    #[must_use]
+    pub const fn header_value(self) -> &'static str {
+        match self {
+            Self::Hmac(StreamAuthVersion::V1) => STREAM_RESPONSE_AUTH_V1,
+            Self::Hmac(StreamAuthVersion::V2) | Self::QueryV2 => STREAM_RESPONSE_AUTH_V2,
+        }
+    }
+
+    #[must_use]
+    pub const fn magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::Hmac(_) => STREAM_RESPONSE_FRAME_MAGIC,
+            Self::QueryV2 => STREAM_RESPONSE_FRAME_MAGIC_V2,
+        }
+    }
+
+    #[must_use]
+    pub const fn data_header_len(self) -> usize {
+        match self {
+            Self::Hmac(_) => STREAM_RESPONSE_DATA_HEADER_LEN,
+            Self::QueryV2 => STREAM_RESPONSE_V2_DATA_HEADER_LEN,
+        }
+    }
+
+    #[must_use]
+    pub const fn eof_frame_len(self) -> usize {
+        match self {
+            Self::Hmac(_) => STREAM_RESPONSE_EOF_FRAME_LEN,
+            Self::QueryV2 => STREAM_RESPONSE_V2_EOF_FRAME_LEN,
+        }
+    }
+}
+
+fn derive_stream_v2_key(domain: StreamResponseAuthDomain, url: &str, method: &Method, nonce: Uuid) -> std::io::Result<[u8; 32]> {
+    if nonce.is_nil() {
+        return Err(std::io::Error::other("Invalid stream response auth nonce"));
+    }
+    let path_and_query = canonical_path_and_query(url)?;
+    let mut kdf = shared_rpc_hmac_templates()?.base.clone();
+    kdf.update(domain.domain_bytes());
+    kdf.update(b"stream-key-v2\0");
+    kdf.update(path_and_query.as_bytes());
+    kdf.update(b"|");
+    kdf.update(method.as_str().as_bytes());
+    kdf.update(b"|");
+    kdf.update(nonce.as_bytes());
+    Ok(kdf.finalize().into_bytes().into())
+}
+
+fn stream_v2_eof_mac(
+    stream_key: &[u8; 32],
+    domain: StreamResponseAuthDomain,
+    seq: u64,
+    total_bytes: u64,
+    tag_chain: &[u8; 32],
+) -> std::io::Result<HmacSha256> {
+    let mut mac =
+        <HmacSha256 as KeyInit>::new_from_slice(stream_key).map_err(|_| std::io::Error::other("Invalid stream EOF HMAC key"))?;
+    mac.update(domain.domain_bytes());
+    mac.update(b"eof-v2\0");
+    mac.update(&seq.to_be_bytes());
+    mac.update(&total_bytes.to_be_bytes());
+    mac.update(tag_chain);
+    Ok(mac)
+}
+
+#[inline]
+fn stream_v2_data_nonce(seq: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[3] = STREAM_RESPONSE_FRAME_KIND_DATA;
+    nonce[4..12].copy_from_slice(&seq.to_be_bytes());
+    nonce
+}
+
+/// Per-stream authenticated frame encoder supporting `framed-v1` (HMAC-SHA256) and `framed-v2` (AES-256-GMAC).
+pub enum StreamResponseAuthSealer {
+    Hmac {
+        version: StreamAuthVersion,
+        state: Box<StreamAuthMacTemplate>,
+        payload_hasher: Sha256Hasher,
+    },
+    V2 {
+        sealer: Aes256GmacSealer,
+        stream_key: [u8; 32],
+        domain: StreamResponseAuthDomain,
+        tag_hasher: Sha256Hasher,
+    },
+}
+
+impl StreamResponseAuthSealer {
+    pub fn new(
+        version: StreamResponseAuthVersion,
+        domain: StreamResponseAuthDomain,
+        url: &str,
+        method: &Method,
+        nonce: Uuid,
+    ) -> std::io::Result<Self> {
+        match version {
+            StreamResponseAuthVersion::Hmac(version) => Ok(Self::Hmac {
+                version,
+                state: Box::new(StreamAuthMacTemplate::new(domain, url, method, nonce)?),
+                payload_hasher: Sha256Hasher::new(),
+            }),
+            StreamResponseAuthVersion::QueryV2 => {
+                let stream_key = derive_stream_v2_key(domain, url, method, nonce)?;
+                let sealer = Aes256GmacSealer::new(&stream_key).map_err(std::io::Error::other)?;
+                Ok(Self::V2 {
+                    sealer,
+                    stream_key,
+                    domain,
+                    tag_hasher: Sha256Hasher::new(),
+                })
+            }
+        }
+    }
+
+    pub fn encode_data_header(
+        &mut self,
+        seq: u64,
+        payload: &[u8],
+    ) -> std::io::Result<([u8; STREAM_RESPONSE_DATA_HEADER_LEN], usize)> {
+        if payload.is_empty() || payload.len() > STREAM_RESPONSE_FRAME_MAX_PAYLOAD {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream response auth frame payload size is out of bounds",
+            ));
+        }
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream response frame length overflow"))?;
+        match self {
+            Self::Hmac {
+                version,
+                state,
+                payload_hasher,
+            } => {
+                let header = state.encode_data_header(seq, payload)?;
+                match version {
+                    StreamAuthVersion::V1 => payload_hasher.update(payload),
+                    StreamAuthVersion::V2 => payload_hasher.update(&header[21..53]),
+                }
+                Ok((header, STREAM_RESPONSE_DATA_HEADER_LEN))
+            }
+            Self::V2 { sealer, tag_hasher, .. } => {
+                let tag = sealer
+                    .tag(stream_v2_data_nonce(seq), payload)
+                    .map_err(std::io::Error::other)?;
+                tag_hasher.update(&tag);
+                let mut header = [0u8; STREAM_RESPONSE_DATA_HEADER_LEN];
+                header[..8].copy_from_slice(STREAM_RESPONSE_FRAME_MAGIC_V2);
+                header[8] = STREAM_RESPONSE_FRAME_KIND_DATA;
+                header[9..17].copy_from_slice(&seq.to_be_bytes());
+                header[17..21].copy_from_slice(&payload_len.to_be_bytes());
+                header[21..37].copy_from_slice(&tag);
+                Ok((header, STREAM_RESPONSE_V2_DATA_HEADER_LEN))
+            }
+        }
+    }
+
+    pub fn encode_eof_frame(&self, seq: u64, total_bytes: u64) -> std::io::Result<[u8; STREAM_RESPONSE_EOF_FRAME_LEN]> {
+        match self {
+            Self::Hmac {
+                version,
+                state,
+                payload_hasher,
+            } => {
+                let digest = payload_hasher.clone().finalize();
+                Ok(state.encode_eof_frame_for_version(*version, seq, total_bytes, &digest))
+            }
+            Self::V2 {
+                stream_key,
+                domain,
+                tag_hasher,
+                ..
+            } => {
+                let tag_chain = tag_hasher.clone().finalize();
+                let mac = stream_v2_eof_mac(stream_key, *domain, seq, total_bytes, &tag_chain)?;
+                let tag = mac.finalize().into_bytes();
+                let mut frame = [0u8; STREAM_RESPONSE_V2_EOF_FRAME_LEN];
+                frame[..8].copy_from_slice(STREAM_RESPONSE_FRAME_MAGIC_V2);
+                frame[8] = STREAM_RESPONSE_FRAME_KIND_EOF;
+                frame[9..17].copy_from_slice(&seq.to_be_bytes());
+                frame[17..25].copy_from_slice(&total_bytes.to_be_bytes());
+                frame[25..57].copy_from_slice(&tag_chain);
+                frame[57..89].copy_from_slice(&tag);
+                Ok(frame)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+/// Per-stream authenticated frame verifier supporting `framed-v1` (HMAC-SHA256) and `framed-v2` (AES-256-GMAC).
+pub enum StreamResponseAuthVerifier {
+    Hmac {
+        version: StreamAuthVersion,
+        state: Box<StreamAuthMacTemplate>,
+        payload_hasher: Sha256Hasher,
+    },
+    V2 {
+        opener: Aes256GmacOpener,
+        stream_key: [u8; 32],
+        domain: StreamResponseAuthDomain,
+        tag_hasher: Sha256Hasher,
+    },
+}
+
+#[cfg(test)]
+impl StreamResponseAuthVerifier {
+    pub fn new(
+        version: StreamResponseAuthVersion,
+        domain: StreamResponseAuthDomain,
+        url: &str,
+        method: &Method,
+        nonce: Uuid,
+    ) -> std::io::Result<Self> {
+        match version {
+            StreamResponseAuthVersion::Hmac(version) => Ok(Self::Hmac {
+                version,
+                state: Box::new(StreamAuthMacTemplate::new(domain, url, method, nonce)?),
+                payload_hasher: Sha256Hasher::new(),
+            }),
+            StreamResponseAuthVersion::QueryV2 => {
+                let stream_key = derive_stream_v2_key(domain, url, method, nonce)?;
+                let opener = Aes256GmacOpener::new(&stream_key).map_err(std::io::Error::other)?;
+                Ok(Self::V2 {
+                    opener,
+                    stream_key,
+                    domain,
+                    tag_hasher: Sha256Hasher::new(),
+                })
+            }
+        }
+    }
+
+    pub fn verify_data_frame(&mut self, expected_seq: u64, header: &[u8], payload: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Hmac {
+                version,
+                state,
+                payload_hasher,
+            } => {
+                let hdr: [u8; STREAM_RESPONSE_DATA_HEADER_LEN] = header
+                    .try_into()
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream header"))?;
+                state.verify_data_frame(expected_seq, &hdr, payload)?;
+                match version {
+                    StreamAuthVersion::V1 => payload_hasher.update(payload),
+                    StreamAuthVersion::V2 => payload_hasher.update(&hdr[21..53]),
+                }
+                Ok(())
+            }
+            Self::V2 { opener, tag_hasher, .. } => {
+                if header.len() != STREAM_RESPONSE_V2_DATA_HEADER_LEN
+                    || &header[..8] != STREAM_RESPONSE_FRAME_MAGIC_V2
+                    || header[8] != STREAM_RESPONSE_FRAME_KIND_DATA
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid authenticated internode stream data frame header",
+                    ));
+                }
+                let seq = u64::from_be_bytes(
+                    header[9..17]
+                        .try_into()
+                        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream frame sequence"))?,
+                );
+                if seq != expected_seq {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "authenticated internode stream frame sequence mismatch",
+                    ));
+                }
+                let declared_len = u32::from_be_bytes(
+                    header[17..21]
+                        .try_into()
+                        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream frame length"))?,
+                ) as usize;
+                if declared_len == 0 || declared_len != payload.len() || declared_len > STREAM_RESPONSE_FRAME_MAX_PAYLOAD {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "authenticated internode stream frame length mismatch",
+                    ));
+                }
+                let tag: [u8; 16] = header[21..37]
+                    .try_into()
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream frame GMAC tag"))?;
+                opener
+                    .verify(stream_v2_data_nonce(expected_seq), payload, &tag)
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "invalid authenticated internode stream data frame MAC",
+                        )
+                    })?;
+                tag_hasher.update(&tag);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn verify_eof_frame(
+        &self,
+        expected_seq: u64,
+        expected_total_bytes: u64,
+        frame: &[u8; STREAM_RESPONSE_EOF_FRAME_LEN],
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Hmac {
+                version,
+                state,
+                payload_hasher,
+            } => {
+                let digest = payload_hasher.clone().finalize();
+                state.verify_eof_frame_for_version(*version, expected_seq, expected_total_bytes, &digest, frame)
+            }
+            Self::V2 {
+                stream_key,
+                domain,
+                tag_hasher,
+                ..
+            } => {
+                if &frame[..8] != STREAM_RESPONSE_FRAME_MAGIC_V2 || frame[8] != STREAM_RESPONSE_FRAME_KIND_EOF {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid authenticated internode stream EOF frame header",
+                    ));
+                }
+                let seq = u64::from_be_bytes(
+                    frame[9..17]
+                        .try_into()
+                        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream EOF sequence"))?,
+                );
+                let total_bytes = u64::from_be_bytes(
+                    frame[17..25]
+                        .try_into()
+                        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream EOF byte count"))?,
+                );
+                let expected_tag_chain = tag_hasher.clone().finalize();
+                if seq != expected_seq || total_bytes != expected_total_bytes || frame[25..57] != expected_tag_chain {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "authenticated internode stream EOF summary mismatch",
+                    ));
+                }
+                let mac = stream_v2_eof_mac(stream_key, *domain, expected_seq, expected_total_bytes, &expected_tag_chain)?;
+                mac.verify_slice(&frame[57..89]).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "invalid authenticated internode stream EOF frame MAC",
+                    )
+                })
+            }
+        }
     }
 }
 
@@ -6653,6 +7023,71 @@ mod tests {
         fn capability_bitset_header_parser_never_panics_on_arbitrary_input(raw in ".*") {
             let _ = parse_capability_bitset_header(&raw);
         }
+    }
+
+    #[test]
+    fn stream_response_auth_v2_gmac_verifies_and_rejects_tamper_reorder_and_replay() {
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let nonce = Uuid::new_v4();
+        let url =
+            format!("http://127.0.0.1:9000/rustfs/rpc/read_file_stream?disk=d1&stream_auth=framed-v2&stream_auth_nonce={nonce}");
+        let mut sealer = StreamResponseAuthSealer::new(
+            StreamResponseAuthVersion::QueryV2,
+            StreamResponseAuthDomain::ReadFileStream,
+            &url,
+            &Method::GET,
+            nonce,
+        )
+        .expect("v2 sealer");
+        let mut verifier = StreamResponseAuthVerifier::new(
+            StreamResponseAuthVersion::QueryV2,
+            StreamResponseAuthDomain::ReadFileStream,
+            &url,
+            &Method::GET,
+            nonce,
+        )
+        .expect("v2 verifier");
+
+        let p0 = b"chunk-zero-payload";
+        let p1 = b"chunk-one-payload-longer";
+        let (h0, l0) = sealer.encode_data_header(0, p0).expect("h0");
+        let (h1, l1) = sealer.encode_data_header(1, p1).expect("h1");
+        assert_eq!(l0, STREAM_RESPONSE_V2_DATA_HEADER_LEN);
+        assert_eq!(l1, STREAM_RESPONSE_V2_DATA_HEADER_LEN);
+        let eof = sealer.encode_eof_frame(2, (p0.len() + p1.len()) as u64).expect("eof");
+
+        let mut tampered = p0.to_vec();
+        tampered[0] ^= 0x01;
+        assert_eq!(
+            verifier
+                .verify_data_frame(0, &h0[..l0], &tampered)
+                .expect_err("tamper rejected")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(verifier.verify_data_frame(0, &h1[..l1], p1).is_err());
+        let mut wrong_domain = StreamResponseAuthVerifier::new(
+            StreamResponseAuthVersion::QueryV2,
+            StreamResponseAuthDomain::WalkDir,
+            &url,
+            &Method::GET,
+            nonce,
+        )
+        .expect("wrong domain verifier");
+        assert_eq!(
+            wrong_domain
+                .verify_data_frame(0, &h0[..l0], p0)
+                .expect_err("cross-domain rejected")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        verifier.verify_data_frame(0, &h0[..l0], p0).expect("frame 0 ok");
+        verifier.verify_data_frame(1, &h1[..l1], p1).expect("frame 1 ok");
+        verifier
+            .verify_eof_frame(2, (p0.len() + p1.len()) as u64, &eof)
+            .expect("eof ok");
+        assert!(verifier.verify_eof_frame(2, (p0.len() + p1.len() + 1) as u64, &eof).is_err());
     }
 
     #[test]

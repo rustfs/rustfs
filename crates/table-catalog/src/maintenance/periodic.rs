@@ -207,7 +207,7 @@ impl VectorMaintenanceQueuedTarget {
     fn same_work(&self, other: &Self) -> bool {
         self.resource == other.resource
             && match (&self.action, &other.action) {
-                (VectorMaintenanceQueuedAction::TextBuild(a), VectorMaintenanceQueuedAction::TextBuild(b)) => a == b,
+                (VectorMaintenanceQueuedAction::TextBuild((a, _)), VectorMaintenanceQueuedAction::TextBuild((b, _))) => a == b,
                 (
                     VectorMaintenanceQueuedAction::InspectRetirementRecovery {
                         job_id: a,
@@ -267,6 +267,76 @@ struct VectorMaintenanceQueueSlot {
     _memory: Arc<VectorMaintenanceMemoryReservation>,
 }
 
+/// A server-local route to the bounded maintenance queue.
+/// A dropped scheduler leaves no queue or memory reservations in the server slot.
+#[derive(Debug, Default)]
+pub struct VectorTextBuildRequests {
+    queue: parking_lot::Mutex<std::sync::Weak<SharedVectorMaintenanceQueue>>,
+    pub(super) ready: tokio::sync::Notify,
+}
+
+impl VectorTextBuildRequests {
+    /// Submit a newly committed build using the same resource as the authorized write.
+    /// Startup and periodic scans recover committed builds when the scheduler is offline
+    /// or the queue is full. A worker always rechecks the checkpoint under the batch lock.
+    pub fn submit(&self, entry: &VectorCatalogEntry, checkpoint: (Uuid, u64)) {
+        let head = entry.head();
+        if let Ok(resource) = VectorMaintenanceResourceV1::try_new(head.resource_identity(), head.namespace(), head.name()) {
+            self.enqueue(resource, checkpoint);
+        }
+    }
+
+    fn enqueue(&self, resource: VectorMaintenanceResourceV1, checkpoint: (Uuid, u64)) {
+        let Some(queue) = self.queue.lock().upgrade() else {
+            return;
+        };
+        let target = VectorMaintenanceQueuedTarget {
+            resource,
+            action: VectorMaintenanceQueuedAction::TextBuild(checkpoint),
+        };
+        // A full queue can still hold ready work after node admission recovers.
+        if matches!(queue.push(target), Ok(true) | Err(_)) {
+            self.ready.notify_one();
+        }
+    }
+}
+
+struct SharedVectorMaintenanceQueue {
+    slots: parking_lot::Mutex<VectorMaintenanceQueue>,
+}
+
+impl SharedVectorMaintenanceQueue {
+    fn push(&self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        self.slots.lock().push(target)
+    }
+
+    fn len(&self) -> usize {
+        self.slots.lock().len()
+    }
+
+    fn try_admit(
+        &self,
+        lane: VectorMaintenanceLane,
+        unavailable: &mut Vec<VectorMaintenanceResourceV1>,
+    ) -> TableCatalogStoreResult<Option<(VectorMaintenanceQueueSlot, VectorMaintenanceTaskPermit)>> {
+        // Keep the slot reserved until admission succeeds. Producers must not fill
+        // a slot that the scheduler is about to restore.
+        let mut queue = self.slots.lock();
+        let Some(slot) = queue.pop_ready_excluding(lane, OffsetDateTime::now_utc(), unavailable) else {
+            return Ok(None);
+        };
+        let resource = slot.target.resource.identity()?;
+        match queue.budgets.try_admit(&resource, lane) {
+            Ok(permit) => Ok(Some((slot, permit))),
+            Err(_) => {
+                unavailable.push(slot.target.resource.clone());
+                queue.restore(slot);
+                Ok(None)
+            }
+        }
+    }
+}
+
 struct VectorMaintenanceQueue {
     compute: Vec<VectorMaintenanceQueueSlot>,
     control: Vec<VectorMaintenanceQueueSlot>,
@@ -312,12 +382,22 @@ impl VectorMaintenanceQueue {
     }
 
     fn push(&mut self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
-        if self
+        if let Some(slot) = self
             .compute
-            .iter()
-            .chain(&self.control)
-            .any(|slot| slot.target.same_work(&target))
+            .iter_mut()
+            .chain(&mut self.control)
+            .find(|slot| slot.target.same_work(&target))
         {
+            // A worker can advance a checkpoint already queued by discovery.
+            if let (
+                VectorMaintenanceQueuedAction::TextBuild((_, queued)),
+                VectorMaintenanceQueuedAction::TextBuild((_, incoming)),
+            ) = (&mut slot.target.action, target.action)
+                && incoming > *queued
+            {
+                *queued = incoming;
+                return Ok(true);
+            }
             return Ok(false);
         }
         let bytes = target.heap_bytes().ok_or(VectorMaintenanceBudgetError::Exceeded {
@@ -574,7 +654,8 @@ pub struct VectorMaintenanceScheduler<B: TableCatalogObjectBackend> {
     worker: VectorMaintenanceWorker,
     policy: VectorMaintenancePolicyV1,
     budgets: Arc<VectorMaintenanceBudgets>,
-    queue: VectorMaintenanceQueue,
+    queue: Arc<SharedVectorMaintenanceQueue>,
+    admission_retry_at: Option<Instant>,
     cursor: Option<VectorMaintenanceDiscoveryCursor>,
     text_cursor: Option<VectorMaintenanceDiscoveryCursor>,
     #[cfg(not(any(test, feature = "test-support")))]
@@ -600,7 +681,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
         node_admission: Option<Arc<rustfs_concurrency::adaptive::NodeAdmission>>,
     ) -> TableCatalogStoreResult<Self> {
         config.validate()?;
-        if (!config.enabled && config.text_build_notify.is_none())
+        if (!config.enabled && config.text_build_requests.is_none())
             || !identity.matches_configured_account(&config.execution_account)
         {
             return Err(TableCatalogStoreError::Invalid(
@@ -608,10 +689,19 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             ));
         }
         let budgets = VectorMaintenanceBudgets::new(&config, node_admission)?;
-        let queue = VectorMaintenanceQueue::new(&config, budgets.clone())?;
+        let queue = Arc::new(SharedVectorMaintenanceQueue {
+            slots: parking_lot::Mutex::new(VectorMaintenanceQueue::new(&config, budgets.clone())?),
+        });
         let policy = config.job_policy()?;
         let worker =
             VectorMaintenanceWorker::try_new(format!("vector-maintenance-{}", Uuid::new_v4()), Uuid::new_v4(), identity.clone())?;
+        if let Some(requests) = &config.text_build_requests {
+            let mut current = requests.queue.lock();
+            if current.upgrade().is_some() {
+                return Err(TableCatalogStoreError::Conflict("Vector text build scheduler already installed".into()));
+            }
+            *current = Arc::downgrade(&queue);
+        }
         Ok(Self {
             config,
             backend,
@@ -622,6 +712,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             policy,
             budgets,
             queue,
+            admission_retry_at: None,
             cursor: None,
             text_cursor: None,
             in_flight: FuturesUnordered::new(),
@@ -651,8 +742,8 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
         self.config.enabled
     }
 
-    pub(super) fn text_build_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
-        self.config.text_build_notify.clone()
+    pub(super) fn text_build_requests(&self) -> Option<Arc<VectorTextBuildRequests>> {
+        self.config.text_build_requests.clone()
     }
 
     pub fn run_pass<'a>(
@@ -943,7 +1034,11 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             if cancellation.is_cancelled() || self.has_fatal_failure() {
                 return Ok(0);
             }
-            self.source.check_admission(&self.identity).await?;
+            // A direct wakeup is consumed before admission and may be the only one.
+            let admission = self.source.check_admission(&self.identity).await;
+            self.admission_retry_at =
+                (admission.is_err() && self.queue.len() > 0).then(|| Instant::now() + self.config.retry_initial_backoff);
+            admission?;
             let mut started = 0u64;
             let mut unavailable = Vec::new();
             let attempts = self.queue.len().saturating_mul(2);
@@ -956,17 +1051,8 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     VectorMaintenanceLane::Compute => VectorMaintenanceLane::Control,
                     VectorMaintenanceLane::Control => VectorMaintenanceLane::Compute,
                 };
-                let Some(slot) = self.queue.pop_ready_excluding(lane, OffsetDateTime::now_utc(), &unavailable) else {
+                let Some((slot, permit)) = self.queue.try_admit(lane, &mut unavailable)? else {
                     continue;
-                };
-                let resource = slot.target.resource.identity()?;
-                let permit = match self.budgets.try_admit(&resource, lane) {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        unavailable.push(slot.target.resource.clone());
-                        self.queue.restore(slot);
-                        continue;
-                    }
                 };
                 let backend = self.backend.clone();
                 let context = VectorMaintenanceExecutionContext {
@@ -978,14 +1064,18 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 let policy = self.policy.clone();
                 let text_notify = self
                     .config
-                    .text_build_notify
+                    .text_build_requests
                     .clone()
-                    .filter(|_| matches!(slot.target.action, VectorMaintenanceQueuedAction::TextBuild(_)));
+                    .filter(|_| slot.target.kind() == Some(VectorMaintenanceKind::TextBuild));
                 let control = VectorMaintenanceControl::new(
                     cancellation.child_token(),
                     Instant::now() + self.config.execution_admission_budget,
                     self.budgets.clone(),
-                );
+                )
+                .with_text_progress(text_notify.is_some());
+                let continuation = text_notify
+                    .zip(control.text_progress.clone())
+                    .map(|(requests, progress)| (requests, slot.target.resource.clone(), progress));
                 #[cfg(any(test, feature = "test-support"))]
                 let observation = self.completion_observer.as_ref().map(|observer| {
                     let (job_id, operation) = match &slot.target.action {
@@ -1013,6 +1103,8 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 });
                 #[cfg(any(test, feature = "test-support"))]
                 let task_observation = observation.clone();
+                let shutdown = cancellation.clone();
+                let admission_deadline = control.admission_deadline;
                 let execution = async move {
                     let VectorMaintenanceQueueSlot { target, _memory, .. } = slot;
                     let result = async {
@@ -1082,13 +1174,15 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             | VectorMaintenanceWorkerResult::Prepared)
                     ) {
                         permit.complete();
-                        if let Some(notify) = text_notify {
-                            notify.notify_one();
+                        if let Some((requests, resource, progress)) = continuation
+                            && let Some(&checkpoint) = progress.get()
+                        {
+                            requests.enqueue(resource, checkpoint);
                         }
                     }
                     // The descriptor allocation also remains owned while dispatch uses its strings.
                     drop(_memory);
-                    result
+                    result.or_else(|error| interrupted_on_shutdown(error, &shutdown, admission_deadline))
                 };
                 #[cfg(any(test, feature = "test-support"))]
                 let execution = fault_observation::scope(task_observation, execution);
@@ -1097,6 +1191,10 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 let task = VectorMaintenanceObservedTask::new(task, observation);
                 self.in_flight.push(task);
                 started = started.saturating_add(1);
+            }
+            // Other schedulers can release node capacity without waking this one.
+            if !unavailable.is_empty() {
+                self.admission_retry_at = Some(Instant::now() + self.config.retry_initial_backoff);
             }
             Ok(started)
         })
@@ -1107,9 +1205,14 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
     }
 
     pub fn next_retry_delay(&self) -> Option<StdDuration> {
-        self.queue
+        let job_retry = self
+            .queue
+            .slots
+            .lock()
             .earliest_due()
-            .and_then(|due| StdDuration::try_from(due - OffsetDateTime::now_utc()).ok())
+            .and_then(|due| StdDuration::try_from(due - OffsetDateTime::now_utc()).ok());
+        let admission_retry = self.admission_retry_at.map(|at| at.saturating_duration_since(Instant::now()));
+        job_retry.into_iter().chain(admission_retry).min()
     }
 
     pub fn has_failure(&self) -> bool {
@@ -1183,6 +1286,19 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             }
         }
     }
+}
+
+fn interrupted_on_shutdown(
+    error: VectorMaintenanceExecutionError,
+    shutdown: &CancellationToken,
+    admission_deadline: Instant,
+) -> Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> {
+    // The worker has drained. Discovery will resume an unfinished checkpoint or
+    // reconcile a claimed job whose durable state still requires recovery.
+    if shutdown.is_cancelled() && Instant::now() < admission_deadline && error.is_admission_stop() {
+        return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::RecoveryRequired));
+    }
+    Err(error)
 }
 
 fn record_vector_completion(
@@ -1399,6 +1515,35 @@ mod vector_queue_tests {
         };
         assert_eq!(source.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(5));
         assert!(scheduler.take_failure().is_none());
+    }
+
+    #[test]
+    fn vector_scheduler_only_defers_shutdown_interruptions() {
+        let shutdown = CancellationToken::new();
+        let deadline = Instant::now() + StdDuration::from_secs(30);
+        let stopped = || VectorMaintenanceExecutionError::Budget(VectorMaintenanceBudgetError::Stopped);
+        assert!(interrupted_on_shutdown(stopped(), &shutdown, deadline).is_err());
+        shutdown.cancel();
+        assert!(interrupted_on_shutdown(stopped(), &shutdown, Instant::now()).is_err());
+        for error in [
+            VectorMaintenanceExecutionError::FailedJob,
+            VectorMaintenanceExecutionError::Budget(VectorMaintenanceBudgetError::Unavailable),
+            VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Unavailable("lost batch lock".into())),
+            VectorMaintenanceExecutionError::Executor {
+                category: VectorMaintenanceFailureCode::Interrupted,
+                source: Box::new(std::io::Error::other("executor stopped")),
+            },
+            VectorMaintenanceExecutionError::Executor {
+                category: VectorMaintenanceFailureCode::UnknownOutcome,
+                source: Box::new(std::io::Error::other("storage error")),
+            },
+        ] {
+            assert!(interrupted_on_shutdown(error, &shutdown, deadline).is_err());
+        }
+        let mut report = VectorMaintenancePassReport::default();
+        let result = interrupted_on_shutdown(stopped(), &shutdown, deadline);
+        assert!(record_vector_completion(&mut report, result).is_none());
+        assert_eq!((report.retry_pending, report.failed, report.completed), (1, 0, 0));
     }
 
     #[tokio::test]
@@ -1760,9 +1905,9 @@ mod vector_queue_tests {
             let target = scheduler.prepare_target(make_target(), &budget).await.unwrap().unwrap();
             assert_eq!(target.lane(), VectorMaintenanceLane::Control);
             assert_eq!(target.priority(), 0);
-            let before_bytes = scheduler.queue.control_bytes;
+            let before_bytes = scheduler.queue.slots.lock().control_bytes;
             assert!(scheduler.queue.push(target).unwrap());
-            assert!(scheduler.queue.control_bytes > before_bytes);
+            assert!(scheduler.queue.slots.lock().control_bytes > before_bytes);
             let duplicate = scheduler.prepare_target(make_target(), &budget).await.unwrap().unwrap();
             assert!(!scheduler.queue.push(duplicate).unwrap());
             let next_revision = scheduler
@@ -2521,6 +2666,204 @@ mod vector_queue_tests {
                 not_before: None,
             },
         }
+    }
+
+    fn text_scheduler(
+        requests: Arc<VectorTextBuildRequests>,
+        queue_capacity: usize,
+    ) -> TableCatalogStoreResult<VectorMaintenanceScheduler<crate::test_support::TestCatalogObjectBackend>> {
+        VectorMaintenanceScheduler::new(
+            VectorMaintenanceRuntimeConfig {
+                enabled: false,
+                queue_capacity: NonZeroUsize::new(queue_capacity).unwrap(),
+                text_build_requests: Some(requests),
+                ..enabled_config()
+            },
+            crate::test_support::TestCatalogObjectBackend::default(),
+            Arc::new(ControlledSource),
+            Arc::new(NoExecution),
+            execution_identity(),
+            None,
+        )
+    }
+
+    #[test]
+    fn vector_text_build_requests_share_queue_limits_and_rotate_across_indexes() {
+        let requests = Arc::new(VectorTextBuildRequests::default());
+        let scheduler = || text_scheduler(requests.clone(), 4);
+        let first = resource(Uuid::from_u128(1));
+        let second = resource(Uuid::from_u128(2));
+        let third = resource(Uuid::from_u128(3));
+        let id = Uuid::from_u128(4);
+        let worker = scheduler().unwrap();
+        assert!(scheduler().is_err());
+        requests.enqueue(first.clone(), (id, 0));
+        requests.enqueue(first.clone(), (id, 0));
+        requests.enqueue(second.clone(), (id, 0));
+        requests.enqueue(third.clone(), (id, 0));
+        assert_eq!(worker.queue.len(), 2);
+        let next = || {
+            worker
+                .queue
+                .slots
+                .lock()
+                .pop_ready(VectorMaintenanceLane::Compute, OffsetDateTime::now_utc())
+                .unwrap()
+                .target
+        };
+        assert_eq!(next().resource, first);
+        requests.enqueue(first.clone(), (id, 1));
+        assert_eq!(next().resource, second);
+        let continuation = next();
+        assert_eq!(continuation.resource, first);
+        assert!(matches!(continuation.action, VectorMaintenanceQueuedAction::TextBuild((build, 1)) if build == id));
+        assert_eq!(worker.queue.len(), 0);
+        drop(worker);
+        assert!(requests.queue.lock().upgrade().is_none());
+        let restarted = scheduler().unwrap();
+        requests.enqueue(third, (id, 0));
+        assert_eq!(restarted.queue.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vector_full_text_queue_wakes_waiting_work_after_admission_recovers() {
+        let requests = Arc::new(VectorTextBuildRequests::default());
+        let mut scheduler = text_scheduler(requests.clone(), 2).unwrap();
+        let token = CancellationToken::new();
+        let first = resource(Uuid::from_u128(1));
+        let second = resource(Uuid::from_u128(2));
+        // Hold the only compute permit without a worker whose completion could wake the scheduler.
+        let busy = scheduler
+            .budgets
+            .try_admit(&second.identity().unwrap(), VectorMaintenanceLane::Compute)
+            .unwrap();
+        requests.enqueue(first.clone(), (Uuid::from_u128(3), 0));
+        assert!(requests.ready.notified().now_or_never().is_some());
+        assert_eq!(scheduler.start_ready(&token).await.unwrap(), 0);
+        assert_eq!(scheduler.queue.len(), 1);
+        assert_eq!(scheduler.next_retry_delay(), Some(scheduler.config.retry_initial_backoff));
+        drop(busy);
+
+        requests.enqueue(second, (Uuid::from_u128(4), 0));
+        assert!(requests.ready.notified().now_or_never().is_some(), "a full queue must wake waiting work");
+        let (waiting, _permit) = scheduler
+            .queue
+            .try_admit(VectorMaintenanceLane::Compute, &mut Vec::new())
+            .unwrap()
+            .expect("the original build should be ready immediately");
+        assert_eq!(waiting.target.resource, first);
+        assert_eq!(scheduler.queue.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vector_text_build_retries_node_admission_while_control_work_is_running() {
+        use rustfs_concurrency::adaptive::{FeedbackController, FeedbackObservation, NodeAdmission, ResourcePressure};
+        use std::num::NonZeroU16;
+
+        // Let the shared node admit two tasks under steady load.
+        let node = NodeAdmission::new(NonZeroU16::new(2).expect("two node slots"));
+        let mut controller = FeedbackController::new();
+        let sample = Some(FeedbackObservation {
+            generation: 1,
+            max_concurrency: 2,
+            pressure: ResourcePressure::Stable,
+            completed_units: None,
+        });
+        for _ in 0..12 {
+            if node.update(&mut controller, sample).limit == 2 {
+                break;
+            }
+            node.try_acquire().expect("admit background work").complete();
+            tokio::time::advance(StdDuration::from_secs(1)).await;
+        }
+        assert_eq!(node.snapshot().limit, 2);
+
+        let fixture = crate::tests::prepared_commit::prepared_v3_fixture().await;
+        let entry = VectorCatalogEntry::from_entry(fixture.entry).expect("load active Vector index");
+        let requests = Arc::new(VectorTextBuildRequests::default());
+        let mut scheduler = VectorMaintenanceScheduler::new(
+            VectorMaintenanceRuntimeConfig {
+                text_build_requests: Some(requests.clone()),
+                ..enabled_config()
+            },
+            fixture.backend,
+            Arc::new(ControlledSource),
+            Arc::new(NoExecution),
+            execution_identity(),
+            Some(node.clone()),
+        )
+        .expect("create shared-node scheduler");
+        let other = resource(Uuid::from_u128(1)).identity().expect("unrelated index");
+        let control = scheduler
+            .budgets
+            .try_admit(&other, VectorMaintenanceLane::Control)
+            .expect("admit control work");
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            wait.await.expect("release control work");
+            control.complete();
+            Ok(VectorMaintenanceWorkerResult::Prepared)
+        });
+        scheduler.in_flight.push(task.into());
+        let external = node.try_acquire().expect("occupy the second node slot");
+
+        let token = CancellationToken::new();
+        requests.submit(&entry, (Uuid::from_u128(2), 0));
+        assert!(requests.ready.notified().now_or_never().is_some());
+        assert_eq!(scheduler.start_ready(&token).await.expect("try while node is full"), 0);
+        assert_eq!(scheduler.queue.len(), 1);
+        let backoff = scheduler.config.retry_initial_backoff;
+        assert_eq!(scheduler.next_retry_delay(), Some(backoff));
+
+        // External completion releases capacity without waking the Vector scheduler.
+        external.complete();
+        for _ in 0..backoff.as_secs() {
+            tokio::time::advance(StdDuration::from_secs(1)).await;
+            node.update(&mut controller, sample);
+        }
+        assert_eq!(scheduler.next_retry_delay(), Some(StdDuration::ZERO));
+        assert!(scheduler.has_in_flight());
+        assert_eq!(scheduler.start_ready(&token).await.expect("retry queued build"), 1);
+        assert_eq!(scheduler.next_retry_delay(), None);
+        assert_eq!(scheduler.queue.len(), 0);
+        release.send(()).expect("finish control work");
+        assert_eq!(scheduler.drain().await.failed, 0);
+    }
+
+    #[test]
+    fn vector_full_text_queue_keeps_the_latest_checkpoint_for_each_build() {
+        let requests = Arc::new(VectorTextBuildRequests::default());
+        let scheduler = text_scheduler(requests.clone(), 4).expect("create text scheduler");
+        let index = resource(Uuid::from_u128(1));
+        let build = Uuid::from_u128(2);
+        let other = Uuid::from_u128(3);
+        let discovered = |id, completed| VectorMaintenanceQueuedTarget {
+            resource: index.clone(),
+            action: VectorMaintenanceQueuedAction::TextBuild((id, completed)),
+        };
+
+        // Discovery can observe the old checkpoint while its worker is publishing the next one.
+        assert!(
+            scheduler
+                .queue
+                .push(discovered(build, 0))
+                .expect("queue discovered checkpoint")
+        );
+        assert!(scheduler.queue.push(discovered(other, 0)).expect("fill the compute lane"));
+        requests.enqueue(index.clone(), (build, 1));
+        assert!(!scheduler.queue.push(discovered(build, 0)).expect("ignore stale discovery"));
+        assert!(!scheduler.queue.push(discovered(build, 1)).expect("ignore duplicate progress"));
+        let mut queue = scheduler.queue.slots.lock();
+        let mut next = || {
+            queue
+                .pop_ready(VectorMaintenanceLane::Compute, OffsetDateTime::now_utc())
+                .expect("pop queued checkpoint")
+                .target
+                .action
+        };
+        assert!(matches!(next(), VectorMaintenanceQueuedAction::TextBuild((id, 1)) if id == build));
+        assert!(matches!(next(), VectorMaintenanceQueuedAction::TextBuild((id, 0)) if id == other));
+        assert_eq!(queue.len(), 0);
     }
 
     #[test]

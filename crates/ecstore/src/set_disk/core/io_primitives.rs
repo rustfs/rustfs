@@ -13935,8 +13935,8 @@ mod tests {
         let calls = disk_call_counters::observe(object);
         let read = SetDisks::read_all_fileinfo_observed(disks, bucket, bucket, object, "", true, false, false, true, 2);
 
-        // Hold the disk before its I/O begins. Only the post-quorum grace can
-        // produce a timeout for this slot while preserving the healthy replies.
+        // Hold the disk before its I/O begins. The quorum adapter must leave
+        // its vote unavailable without counting a reply from that disk.
         let ((), result) = tokio::time::timeout(BARRIER_PAUSE_GUARD, async { tokio::join!(barrier.wait_until_paused(), read) })
             .await
             .expect("full fanout must dispatch the paused disk and finish within its grace");
@@ -13949,10 +13949,49 @@ mod tests {
                 "full fanout must dispatch slot {disk_index} exactly once"
             );
         }
-        assert_eq!(diagnostics.total_responses(), disks.len());
+        assert_eq!(diagnostics.total_responses(), disks.len() - 1);
         assert!(matches!(errs[paused_disk], Some(DiskError::Timeout)));
         assert_eq!(errs.iter().filter(|error| error.is_some()).count(), 1);
         assert_eq!(parts.iter().filter(|part| part.name == object).count(), disks.len() - 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_quorum_tails_on_two_peer_drives_do_not_trip_host_timeout() {
+        let bucket = "peer-timeout-bucket";
+        let object = "peer-timeout-object";
+        let (_dirs, mut disks) = call_counter_local_disks(bucket, 4).await;
+        install_metadata_fanout_fileinfo(&disks, bucket, object, None).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind test peer");
+        let peer = format!("http://{}", listener.local_addr().expect("test peer address"));
+        for (path, early_stop) in [("disk-a", "false"), ("disk-b", "true")] {
+            let endpoint = Endpoint {
+                url: url::Url::parse(&format!("{peer}/{path}")).expect("test disk URL"),
+                is_local: false,
+                pool_idx: 0,
+                set_idx: 0,
+                disk_idx: 3,
+            };
+            disks[3] = Some(
+                new_disk(
+                    &endpoint,
+                    &DiskOption {
+                        cleanup: false,
+                        health_check: false,
+                    },
+                )
+                .await
+                .expect("test remote disk"),
+            );
+            temp_env::async_with_vars(
+                [
+                    ("RUSTFS_GET_METADATA_EARLY_STOP_ENABLE", Some(early_stop)),
+                    ("RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT", Some("false")),
+                ],
+                assert_metadata_fanout_bounds_a_paused_disk(&disks, bucket, object, 3),
+            )
+            .await;
+        }
+        assert!(!crate::cluster::rpc::remote_disk::peer_health_for_addr(&peer).is_degraded());
     }
 
     #[tokio::test]
@@ -15005,6 +15044,8 @@ mod tests {
             }
 
             let file_infos = rename_commit_fileinfos(object, DISKS, "early-old-dir-quorum-etag");
+            // Exercise a successful tail before timeout, even when the last disk is slow.
+            let grace = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_EARLY_ACK_TAIL_GRACE);
             let barrier = rename_fanout_barrier::arm(object, 3, rename_fanout_barrier::PHASE_RENAME);
             let mut rename = Box::pin(SetDisks::rename_data_owned(
                 &disks,
@@ -15032,12 +15073,16 @@ mod tests {
             );
             let tail_drain = commit.tail_drain.expect("early ACK must return a tail drain");
 
+            grace
+                .wait_until_paused_before(tokio::time::Instant::now() + BARRIER_PAUSE_GUARD)
+                .await;
             barrier.release();
             let outcome = tokio::time::timeout(BARRIER_PAUSE_GUARD, tail_drain)
                 .await
                 .expect("the paused majority-vote disk must drain after release")
                 .expect("background tail task must join")
                 .expect("a committed early-ACK tail must return final observations");
+            drop(grace);
             let cleanup_indexes: Vec<_> = outcome.cleanup.iter().map(|target| target.disk_index).collect();
             assert_eq!(
                 cleanup_indexes,

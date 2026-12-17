@@ -22,6 +22,16 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tracing_subscriber::fmt::MakeWriter;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn fd_cache_requires_sixteen_k_soft_nofile() {
+    assert!(rlimit_allows_fd_cache(None));
+    assert!(!rlimit_allows_fd_cache(Some(FD_CACHE_MIN_SOFT_NOFILE - 1)));
+    assert!(rlimit_allows_fd_cache(Some(FD_CACHE_MIN_SOFT_NOFILE)));
+    assert_eq!(nofile_limit_label(Some(1024)), "1024");
+    assert_eq!(nofile_limit_label(None), "unlimited");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn owned_direct_child_open_attempt_consumes_native_history() {
@@ -3230,7 +3240,7 @@ async fn format_control_publication_keeps_metadata_reads_on_foreground_lane() {
     fs::write(&metadata, b"readable").await.expect("foreground metadata");
     let mut releases = Vec::new();
     let mut blockers = Vec::new();
-    for _ in 0..os::MAX_FSYNC_WORKERS_PER_DISK {
+    for _ in 0..disk.blocking_queue.fsync_workers_for_test() {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let queue = Arc::clone(&disk.blocking_queue);
@@ -17954,7 +17964,7 @@ async fn durable_owned_write_leaves_metadata_reads_on_foreground_lane() {
     for sync in [SyncMode::None, SyncMode::FileOnly, SyncMode::FileAndDir] {
         let mut release_txs = Vec::new();
         let mut blockers = Vec::new();
-        for _ in 0..os::MAX_FSYNC_WORKERS_PER_DISK {
+        for _ in 0..disk.blocking_queue.fsync_workers_for_test() {
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             let queue = Arc::clone(&disk.blocking_queue);

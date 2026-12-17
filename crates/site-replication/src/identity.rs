@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use url::Url;
 use uuid::Uuid;
 
-fn has_http_scheme(endpoint: &str) -> bool {
+pub(crate) fn has_http_scheme(endpoint: &str) -> bool {
     endpoint.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
         || endpoint
             .get(..8)
@@ -160,6 +160,29 @@ where
 mod tests {
     use super::*;
     use rustfs_madmin::{BucketBandwidth, SyncStatus};
+
+    // A bucket target stored before endpoints were normalized may carry its
+    // scheme; prefixing another one produced `https://https://...`.
+    #[test]
+    fn bucket_target_endpoint_honours_a_stored_scheme_prefix() {
+        use crate::hooks::{bucket_target_endpoint_parts, bucket_target_matches_peer_parts};
+
+        assert_eq!(
+            bucket_target_endpoint_parts(true, "peer.example.com:9000"),
+            "https://peer.example.com:9000"
+        );
+        assert_eq!(
+            bucket_target_endpoint_parts(false, "https://peer.example.com:9000/"),
+            "https://peer.example.com:9000"
+        );
+        assert_eq!(
+            bucket_target_endpoint_parts(true, "HTTP://peer.example.com"),
+            "http://peer.example.com:80"
+        );
+        let site = peer("site-b", "https://peer.example.com:9000");
+        assert!(bucket_target_matches_peer_parts("", true, "https://peer.example.com:9000", &site));
+        assert!(bucket_target_matches_peer_parts("", true, "peer.example.com:9000", &site));
+    }
 
     fn peer(name: &str, endpoint: &str) -> PeerInfo {
         PeerInfo {
