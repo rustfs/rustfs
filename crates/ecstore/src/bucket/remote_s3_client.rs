@@ -466,9 +466,15 @@ fn parse_endpoint_url(spec: &RemoteS3EndpointSpec) -> Result<Url, RemoteS3Client
 ///
 /// # Errors
 ///
-/// Returns [`RemoteS3ClientError::InvalidEndpoint`] when `url` carries
-/// userinfo, a path other than `/`, a query, or a fragment.
+/// Returns [`RemoteS3ClientError::InvalidEndpoint`] when `url` is not
+/// `http`/`https`, has no host, or carries userinfo, a path other than `/`, a
+/// query, or a fragment.
 pub fn validate_endpoint_origin(url: &Url) -> Result<(), RemoteS3ClientError> {
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+        return Err(RemoteS3ClientError::InvalidEndpoint(
+            "endpoint must be an http or https origin with a host".to_string(),
+        ));
+    }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(RemoteS3ClientError::InvalidEndpoint(
             "endpoint must not carry userinfo; pass credentials separately".to_string(),
@@ -1593,6 +1599,32 @@ mod tests {
             "https://remote.example.com:443",
             "the configured form, and the destination identity derived from it, must not change"
         );
+    }
+
+    #[test]
+    fn endpoint_origin_requires_an_http_scheme_and_a_host() {
+        for endpoint in [
+            "foo:",
+            "file:///",
+            "s3://",
+            "s3://bucket",
+            "mailto:ops@example.com",
+            "unix:/run/s3.sock",
+        ] {
+            let url = Url::parse(endpoint).expect("test endpoint should parse as a URL");
+            assert!(
+                matches!(validate_endpoint_origin(&url), Err(RemoteS3ClientError::InvalidEndpoint(_))),
+                "{endpoint} must be rejected"
+            );
+        }
+        for endpoint in [
+            "http://remote.example.com",
+            "https://remote.example.com:9000/",
+            "https://[fd00::1]",
+        ] {
+            let url = Url::parse(endpoint).expect("test endpoint should parse as a URL");
+            validate_endpoint_origin(&url).unwrap_or_else(|err| panic!("{endpoint} must be accepted: {err}"));
+        }
     }
 
     // See `validate_endpoint_origin`: given `host/prefix`, the SDK sends

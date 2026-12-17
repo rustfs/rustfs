@@ -1277,7 +1277,8 @@ impl BucketTargetSys {
             if update && existing.arn == target.arn {
                 replace_index.get_or_insert(index);
             } else if existing.arn == target.arn
-                || (existing.endpoint == target.endpoint && existing.target_bucket == target.target_bucket)
+                || (target::endpoint_identity(&existing.endpoint) == target::endpoint_identity(&target.endpoint)
+                    && existing.target_bucket == target.target_bucket)
             {
                 return Err(BucketTargetError::BucketRemoteAlreadyExists {
                     bucket: existing.target_bucket.clone(),
@@ -1715,7 +1716,7 @@ impl BucketTargetSys {
         for tgt in targets {
             if tgt.target_type == target.target_type
                 && tgt.target_bucket == target.target_bucket
-                && target.endpoint == tgt.endpoint
+                && target::endpoint_identity(&target.endpoint) == target::endpoint_identity(&tgt.endpoint)
                 && tgt
                     .credentials
                     .as_ref()
@@ -7191,6 +7192,32 @@ mod tests {
         duplicate_bucket_target.target_bucket = "bkt-bucket-repl-replica".to_string();
         let err = BucketTargetSys::upsert_target_entry(&mut targets, &duplicate_bucket_target, false)
             .expect_err("duplicate endpoint + target_bucket should be rejected");
+        assert!(matches!(err, BucketTargetError::BucketRemoteAlreadyExists { .. }));
+    }
+
+    // Targets stored before endpoints were normalized may carry a scheme; a
+    // normalized request for the same destination must still match them.
+    #[test]
+    fn target_identity_matches_a_stored_scheme_prefixed_endpoint() {
+        let bucket = "legacy-scheme";
+        let mut stored = repair_target(bucket, "stored");
+        stored.endpoint = "https://remote.example.com:9000/".to_string();
+        stored.credentials = Some(Credentials {
+            access_key: "access".to_string(),
+            ..Default::default()
+        });
+        let mut incoming = repair_target(bucket, "incoming");
+        incoming.endpoint = "remote.example.com:9000".to_string();
+        incoming.secure = true;
+        incoming.credentials = stored.credentials.clone();
+
+        let (arn, exists) = BucketTargetSys::remote_arn_for_targets(std::slice::from_ref(&stored), &incoming, "");
+        assert!(exists, "the stored target should be reused");
+        assert_eq!(arn, stored.arn);
+
+        let mut targets = vec![stored];
+        let err = BucketTargetSys::upsert_target_entry(&mut targets, &incoming, false)
+            .expect_err("the same destination should be a duplicate");
         assert!(matches!(err, BucketTargetError::BucketRemoteAlreadyExists { .. }));
     }
 
