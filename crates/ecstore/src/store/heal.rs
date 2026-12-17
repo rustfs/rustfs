@@ -36,9 +36,11 @@ const LOG_SUBSYSTEM_HEAL: &str = "heal";
 /// bucket heal outside the incarnation scope.
 fn reject_bucket_removal_under_lifecycle_reader(bucket: &str, remove: bool, dry_run: bool) -> Result<()> {
     if remove && !dry_run {
-        return Err(Error::other(format!(
-            "incarnation-bound heal of bucket {bucket} cannot remove bucket volumes: it holds only the bucket lifecycle reader"
-        )));
+        return Err(StorageError::InvalidArgument(
+            bucket.to_owned(),
+            "remove".to_owned(),
+            "an incarnation-bound heal holds only the bucket lifecycle reader and cannot remove bucket volumes".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -3731,8 +3733,8 @@ mod tests {
         };
         let result = store.heal_bucket_at_incarnation(&bucket, incarnation, &opts).await;
         assert!(
-            result.is_err(),
-            "an incarnation-bound heal holds only the lifecycle reader and must not remove bucket volumes, got {result:?}"
+            matches!(result, Err(StorageError::InvalidArgument(..))),
+            "an incarnation-bound heal holds only the lifecycle reader and must refuse bucket volume removal, got {result:?}"
         );
         disks[0]
             .stat_volume(&bucket)
@@ -3753,8 +3755,8 @@ mod tests {
             .heal_local_bucket_at_incarnation(&bucket, incarnation, &opts, Vec::new(), None)
             .await;
         assert!(
-            result.is_err(),
-            "a peer-side incarnation-bound heal must not remove bucket volumes, got {result:?}"
+            matches!(result, Err(StorageError::InvalidArgument(..))),
+            "a peer-side incarnation-bound heal must refuse bucket volume removal, got {result:?}"
         );
         disks[0]
             .stat_volume(&bucket)
