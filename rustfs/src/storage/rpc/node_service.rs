@@ -218,7 +218,8 @@ static NODE_CAPABILITY_SERVER_EPOCH: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4
 // promises the sticky per-target decommission capacity fence; v5 supports
 // conditional transition-state repair and preserves its destination binding.
 // Normal object operations reuse the periodic topology capability probe.
-const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = 5;
+// v6 additionally understands sharded quota configuration and ledger writes.
+const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = 6;
 
 fn encode_heal_capability_response(
     topology_member: &str,

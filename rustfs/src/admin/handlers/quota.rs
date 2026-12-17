@@ -25,7 +25,7 @@ use crate::admin::runtime_sources::{
 use crate::admin::storage_api::bucket::metadata_sys::{self, BucketMetadataSys};
 use crate::admin::storage_api::bucket::quota::checker::{QuotaChecker, record_reservation_protocol_migration};
 use crate::admin::storage_api::bucket::quota::{
-    BucketQuota, QUOTA_RESERVATION_PROTOCOL_V2, QuotaError, QuotaOperation, QuotaProtocolMigration,
+    BucketQuota, QUOTA_RESERVATION_PROTOCOL_V1, QUOTA_RESERVATION_PROTOCOL_V2, QuotaError, QuotaOperation, QuotaProtocolMigration,
 };
 use crate::admin::storage_api::cluster::NotificationPeerErr;
 use crate::admin::storage_api::contract::bucket::{BucketOperations as _, BucketOptions};
@@ -256,6 +256,8 @@ pub struct BucketQuotaResponse {
     /// never reported as zero.
     pub size: Option<u64>,
     pub quota_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reservation_protocol: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -543,62 +545,51 @@ impl Operation for SetBucketQuotaHandler {
             return Err(s3_error!(InvalidArgument, "{}", rustfs_config::QUOTA_INVALID_TYPE_ERROR_MSG));
         }
 
-        let fleet_proof = if request.quota.is_some() {
-            Some(
-                crate::admin::storage_api::acquire_or_probe_cross_pool_fence_fleet_proof()
-                    .await
-                    .ok_or_else(|| {
-                        S3Error::with_message(
-                            rustfs_s3_types::S3ErrorCode::ServiceUnavailable,
-                            "durable quota capability is not confirmed across the cluster".to_string(),
-                        )
-                    })?,
-            )
-        } else {
-            None
-        };
-
         if is_vector_storage_bucket(&bucket)
             && request.quota.is_some()
-            && request.reservation_protocol != Some(crate::admin::storage_api::bucket::quota::QUOTA_RESERVATION_PROTOCOL_V2)
+            && request.reservation_protocol != Some(QUOTA_RESERVATION_PROTOCOL_V2)
         {
             return Err(s3_error!(InvalidArgument, "vector storage buckets require quota reservation protocol 2"));
         }
 
-        let effective_protocol = match request.reservation_protocol {
-            Some(protocol) => Some(protocol),
-            None if rustfs_utils::get_env_bool("RUSTFS_QUOTA_V2", false) => {
-                Some(crate::admin::storage_api::bucket::quota::QUOTA_RESERVATION_PROTOCOL_V2)
-            }
-            None => None,
-        };
-        let quota = match effective_protocol {
-            None | Some(crate::admin::storage_api::bucket::quota::QUOTA_RESERVATION_PROTOCOL_V1) => {
-                BucketQuota::new(request.quota)
-            }
-            Some(crate::admin::storage_api::bucket::quota::QUOTA_RESERVATION_PROTOCOL_V2) => match request.quota {
-                Some(limit) => BucketQuota::new_sharded(limit),
-                None => BucketQuota::new(None),
-            },
-            Some(_) => {
-                return Err(rustfs_s3_types::s3_error!(InvalidArgument, "unsupported quota reservation protocol"));
-            }
-        };
-
         let metadata_sys_lock = bucket_metadata_from_context()
             .ok_or_else(|| s3_error!(InternalError, "{}", rustfs_config::QUOTA_METADATA_SYSTEM_ERROR_MSG))?;
-        let mut quota_checker = QuotaChecker::new(metadata_sys_lock.clone());
-
-        let updated_at = match fleet_proof.as_ref() {
-            Some(fleet_proof) => {
+        let mut quota_checker = QuotaChecker::new(metadata_sys_lock);
+        if request
+            .reservation_protocol
+            .is_some_and(|protocol| !matches!(protocol, QUOTA_RESERVATION_PROTOCOL_V1 | QUOTA_RESERVATION_PROTOCOL_V2))
+        {
+            return Err(s3_error!(InvalidArgument, "unsupported quota reservation protocol"));
+        }
+        let (updated_at, quota) = match request.quota {
+            Some(limit) => {
+                let fleet_proof = crate::admin::storage_api::acquire_or_probe_cross_pool_fence_fleet_proof()
+                    .await
+                    .ok_or_else(|| {
+                        s3_error!(ServiceUnavailable, "durable quota capability is not confirmed across the cluster")
+                    })?;
+                let default_protocol = if rustfs_utils::get_env_bool("RUSTFS_QUOTA_V2", false) {
+                    QUOTA_RESERVATION_PROTOCOL_V2
+                } else {
+                    QUOTA_RESERVATION_PROTOCOL_V1
+                };
                 quota_checker
-                    .set_durable_quota_config_if_incarnation(&bucket, quota.clone(), expected_incarnation_id, fleet_proof)
+                    .set_quota_limit_if_incarnation(
+                        &bucket,
+                        limit,
+                        request.reservation_protocol,
+                        default_protocol,
+                        expected_incarnation_id,
+                        &fleet_proof,
+                    )
                     .await
             }
             None => {
+                let quota = BucketQuota::new(None);
                 quota_checker
                     .set_quota_config_if_incarnation(&bucket, quota.clone(), expected_incarnation_id)
                     .await
+                    .map(|updated_at| (updated_at, quota))
             }
         }
         .map_err(ApiError::from)?;
@@ -644,6 +635,7 @@ impl Operation for SetBucketQuotaHandler {
                     quota: quota.quota,
                     size: current_usage,
                     quota_type: rustfs_config::QUOTA_TYPE_HARD.to_string(),
+                    reservation_protocol: quota.reservation_protocol,
                 },
                 metadata_reload,
             };
@@ -720,6 +712,7 @@ impl Operation for GetBucketQuotaHandler {
             quota: quota.quota,
             size: current_usage,
             quota_type: rustfs_config::QUOTA_TYPE_HARD.to_string(),
+            reservation_protocol: quota.reservation_protocol,
         };
 
         let json =
@@ -837,6 +830,7 @@ impl Operation for ClearBucketQuotaHandler {
                 quota: None,
                 size: current_usage,
                 quota_type: rustfs_config::QUOTA_TYPE_HARD.to_string(),
+                reservation_protocol: None,
             },
             metadata_reload,
         };
@@ -1192,6 +1186,7 @@ mod tests {
             quota: Some(4096),
             size: None,
             quota_type: default_quota_type(),
+            reservation_protocol: None,
         };
         let original = serde_json::to_value(&quota).expect("serialize GET response");
         assert!(original.get("metadata_reload").is_none());
@@ -1366,6 +1361,7 @@ mod tests {
             quota: Some(2147483648),
             size: Some(1073741824),
             quota_type: rustfs_config::QUOTA_TYPE_HARD.to_string(),
+            reservation_protocol: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -1381,6 +1377,7 @@ mod tests {
             quota: Some(2147483648),
             size: None,
             quota_type: rustfs_config::QUOTA_TYPE_HARD.to_string(),
+            reservation_protocol: None,
         };
 
         let json: serde_json::Value = serde_json::to_value(&response).unwrap();
@@ -1394,6 +1391,7 @@ mod tests {
             quota: Some(2048),
             size: Some(0),
             quota_type: default_quota_type(),
+            reservation_protocol: None,
         };
         let stats = BucketQuotaStats {
             bucket: "test-bucket".to_string(),
