@@ -91,6 +91,9 @@ type PoolSpaceCacheEntry = (std::time::Instant, Vec<Option<crate::disk::DiskInfo
 #[derive(Debug, Default)]
 pub(crate) struct PoolSpaceDiskInfoCache {
     entries: parking_lot::RwLock<HashMap<PoolSpaceCacheKey, PoolSpaceCacheEntry>>,
+    /// Bumped under the `entries` write lock by every invalidation, so a
+    /// reading taken before a failed write is not cached after it.
+    invalidations: AtomicU64,
 }
 
 impl PoolSpaceDiskInfoCache {
@@ -110,20 +113,52 @@ impl PoolSpaceDiskInfoCache {
         (cached_at.elapsed() < ttl).then(|| infos.clone())
     }
 
-    pub(crate) fn insert(&self, generation: u64, pool_idx: usize, set_idx: usize, infos: Vec<Option<crate::disk::DiskInfo>>) {
+    /// The invalidation count to pass to [`Self::insert`] for a reading
+    /// that starts now.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.invalidations.load(Ordering::Acquire)
+    }
+
+    /// Cache a reading that started at `read_epoch`, unless an invalidation
+    /// happened while it was being taken.
+    pub(crate) fn insert(
+        &self,
+        generation: u64,
+        pool_idx: usize,
+        set_idx: usize,
+        infos: Vec<Option<crate::disk::DiskInfo>>,
+        read_epoch: u64,
+    ) {
         let now = std::time::Instant::now();
         let mut guard = self.entries.write();
+        if self.invalidations.load(Ordering::Acquire) != read_epoch {
+            return;
+        }
         if guard.len() >= POOL_SPACE_CACHE_MAX_ENTRIES {
             guard.retain(|&(entry_gen, _, _), (ts, _)| entry_gen == generation && ts.elapsed() < POOL_SPACE_CACHE_TTL);
         }
         guard.insert((generation, pool_idx, set_idx), (now, infos));
     }
 
-    /// Drop every cached set of `pool_idx`, so the next placement reads its
-    /// drives again instead of reusing a reading the pool just disproved.
-    pub(crate) fn invalidate_pool(&self, pool_idx: usize) {
-        self.entries.write().retain(|&(_, entry_pool, _), _| entry_pool != pool_idx);
+    /// After a write to set `set_idx` of pool `pool_idx` fails with an error a
+    /// full drive can cause, drop that set's reading so the next placement
+    /// reads its drives again. Returns whether the reading was dropped.
+    pub(crate) fn forget_after_write_error(&self, pool_idx: usize, set_idx: usize, err: &crate::error::Error) -> bool {
+        if !is_write_capacity_or_quorum_error(err) {
+            return false;
+        }
+        let mut guard = self.entries.write();
+        guard.retain(|&(_, entry_pool, entry_set), _| (entry_pool, entry_set) != (pool_idx, set_idx));
+        self.invalidations.fetch_add(1, Ordering::AcqRel);
+        true
     }
+}
+
+/// Errors a set returns when its drives ran out of space: a full drive
+/// fails its part of the write, and enough of them lose write quorum.
+fn is_write_capacity_or_quorum_error(err: &crate::error::Error) -> bool {
+    use crate::error::Error;
+    matches!(err, Error::DiskFull | Error::StorageFull | Error::ErasureWriteQuorum)
 }
 
 /// Observational leases hold data-movement fencing but may coexist with
@@ -2917,7 +2952,7 @@ mod multipart_instance_authority_tests {
         })];
 
         assert!(cache.get(1, 0, 3).is_none());
-        cache.insert(1, 0, 3, sample);
+        cache.insert(1, 0, 3, sample, cache.epoch());
 
         let hit = cache.get(1, 0, 3).expect("same generation must hit");
         assert_eq!(hit.len(), 1);
@@ -2934,17 +2969,40 @@ mod multipart_instance_authority_tests {
     }
 
     #[test]
-    fn pool_space_disk_info_cache_invalidates_only_the_named_pool() {
+    fn pool_space_disk_info_cache_forgets_only_the_failed_set() {
+        use crate::error::Error;
         let cache = PoolSpaceDiskInfoCache::default();
         let sample = vec![Some(crate::disk::DiskInfo::default())];
-        cache.insert(1, 0, 0, sample.clone());
-        cache.insert(1, 0, 1, sample.clone());
-        cache.insert(1, 1, 0, sample);
+        cache.insert(1, 0, 0, sample.clone(), cache.epoch());
+        cache.insert(1, 0, 1, sample.clone(), cache.epoch());
+        cache.insert(1, 1, 0, sample, cache.epoch());
 
-        cache.invalidate_pool(0);
+        for err in [Error::PreconditionFailed, Error::SlowDown, Error::VolumeNotFound] {
+            assert!(!cache.forget_after_write_error(0, 0, &err), "{err:?} says nothing about free space");
+        }
+        assert!(cache.get(1, 0, 0).is_some());
 
-        assert!(cache.get(1, 0, 0).is_none(), "every set of the failed pool must be read again");
-        assert!(cache.get(1, 0, 1).is_none(), "every set of the failed pool must be read again");
+        for err in [Error::DiskFull, Error::StorageFull, Error::ErasureWriteQuorum] {
+            assert!(cache.forget_after_write_error(0, 0, &err), "{err:?}");
+        }
+        assert!(cache.get(1, 0, 0).is_none(), "the failed set must be read again");
+        assert!(cache.get(1, 0, 1).is_some(), "other sets of the pool keep their readings");
         assert!(cache.get(1, 1, 0).is_some(), "other pools keep their readings");
+    }
+
+    #[test]
+    fn pool_space_disk_info_cache_ignores_a_reading_taken_before_a_failed_write() {
+        let cache = PoolSpaceDiskInfoCache::default();
+        let read_epoch = cache.epoch();
+        assert!(cache.forget_after_write_error(0, 0, &crate::error::Error::StorageFull));
+
+        cache.insert(1, 0, 0, vec![Some(crate::disk::DiskInfo::default())], read_epoch);
+        assert!(
+            cache.get(1, 0, 0).is_none(),
+            "a reading that started before the failure must not be cached"
+        );
+
+        cache.insert(1, 0, 0, vec![Some(crate::disk::DiskInfo::default())], cache.epoch());
+        assert!(cache.get(1, 0, 0).is_some());
     }
 }

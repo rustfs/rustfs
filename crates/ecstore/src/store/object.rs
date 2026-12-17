@@ -2164,12 +2164,6 @@ fn data_movement_pool_lookup_opts(opts: &ObjectOptions, no_lock: bool) -> Object
     lookup_opts
 }
 
-/// Errors a set returns when its drives ran out of space: a full drive
-/// fails its part of the write, and enough of them lose write quorum.
-fn is_write_capacity_or_quorum_error(err: &Error) -> bool {
-    matches!(err, Error::DiskFull | Error::StorageFull | Error::ErasureWriteQuorum)
-}
-
 fn uses_data_movement_pool_selection(opts: &ObjectOptions) -> bool {
     opts.data_movement && (opts.version_id.is_some() || DecommissionCapacityOwner::from_options(opts).is_some())
 }
@@ -5574,16 +5568,14 @@ impl ECStore {
                     .await?
             }
         };
-        let result = self.pools[idx]
-            .get_disks_by_key(object)
+        let set = self.pools[idx].get_disks_by_key(object);
+        let result = set
             .put_object_in_store(bucket, object, data, opts, self, multipool_commit)
             .await;
-        if let Err(err) = &result
-            && is_write_capacity_or_quorum_error(err)
-        {
+        if let Err(err) = &result {
             // Placement may have chosen this pool from a cached free-space
-            // reading. Read it again before the next write picks a pool.
-            self.ctx.pool_space_cache.invalidate_pool(idx);
+            // reading of this set. Read it again before the next placement.
+            self.ctx.pool_space_cache.forget_after_write_error(idx, set.set_index, err);
         }
         result
     }
@@ -18227,20 +18219,5 @@ mod copy_object_suspended_version_tests {
             .await
             .expect("list versions after explicit same-version update");
         assert_eq!(versions.objects.len(), 1, "explicit same-version update must not create a second version");
-    }
-}
-
-#[cfg(test)]
-mod pool_space_invalidation_tests {
-    use super::*;
-
-    #[test]
-    fn only_errors_a_full_drive_can_cause_drop_cached_pool_space() {
-        for err in [Error::DiskFull, Error::StorageFull, Error::ErasureWriteQuorum] {
-            assert!(is_write_capacity_or_quorum_error(&err), "{err:?}");
-        }
-        for err in [Error::PreconditionFailed, Error::SlowDown, Error::VolumeNotFound] {
-            assert!(!is_write_capacity_or_quorum_error(&err), "{err:?}");
-        }
     }
 }

@@ -583,8 +583,9 @@ impl ECStore {
         // Placement reads one set per pool, so every new key costs a
         // `DiskInfo` call on each drive of that set in every pool. A reading
         // up to `POOL_SPACE_CACHE_TTL` old is enough: pools are excluded at
-        // `DISK_RESERVE_FRACTION` headroom, well before a drive is full, and a
-        // failed write drops its pool's entry (see `put_object_in_pool`).
+        // `DISK_RESERVE_FRACTION` headroom, well before a drive is full. A
+        // single PUT or copy that fails for lack of space also drops its set's
+        // reading at once (see `put_object_in_pool`); other writes rely on the TTL.
         let topology_generation = self.ctx.topology_generation();
 
         let mut n_sets = vec![0; self.pools.len()];
@@ -599,6 +600,7 @@ impl ECStore {
             let disk_infos = if let Some(cached) = self.ctx.pool_space_cache.get(topology_generation, idx, set_idx) {
                 cached
             } else {
+                let read_epoch = self.ctx.pool_space_cache.epoch();
                 let disks = set.disk_inventory().await;
                 let fetched = get_disk_infos(&disks).await;
                 let all_present_healthy = disks
@@ -608,7 +610,7 @@ impl ECStore {
                 if !fetched.is_empty() && all_present_healthy {
                     self.ctx
                         .pool_space_cache
-                        .insert(topology_generation, idx, set_idx, fetched.clone());
+                        .insert(topology_generation, idx, set_idx, fetched.clone(), read_epoch);
                 }
                 fetched
             };
@@ -3794,30 +3796,36 @@ mod tests {
 
 #[cfg(test)]
 mod pool_space_cache_tests {
+    use std::time::Duration;
+
+    // Long enough that a slow test runner cannot expire an entry between steps.
+    const NO_EXPIRY: Duration = Duration::from_secs(3600);
+
     #[tokio::test]
     async fn placement_caches_drive_space_on_a_cluster_with_few_sets() {
         let (_temp_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
         let total_sets: usize = store.pools.iter().map(|pool| pool.set_count).sum();
         assert!(total_sets < 16, "the fixture must stay below the former wide-cluster threshold");
         let generation = store.ctx.topology_generation();
+        let cache = &store.ctx.pool_space_cache;
         let object = "placement/new-key";
 
         assert!(store.get_available_pool_idx("bucket", object, 1024).await.is_some());
         for (pool_idx, pool) in store.pools.iter().enumerate() {
             let set_idx = pool.get_disks_by_key(object).set_index;
             assert!(
-                store.ctx.pool_space_cache.get(generation, pool_idx, set_idx).is_some(),
+                cache.get_with_ttl(generation, pool_idx, set_idx, NO_EXPIRY).is_some(),
                 "placement must cache the space it read from pool {pool_idx}"
             );
         }
 
-        store.ctx.pool_space_cache.invalidate_pool(0);
         let set_idx = store.pools[0].get_disks_by_key(object).set_index;
-        assert!(store.ctx.pool_space_cache.get(generation, 0, set_idx).is_none());
+        assert!(cache.forget_after_write_error(0, set_idx, &crate::error::Error::StorageFull));
+        assert!(cache.get_with_ttl(generation, 0, set_idx, NO_EXPIRY).is_none());
         assert!(store.get_available_pool_idx("bucket", object, 1024).await.is_some());
         assert!(
-            store.ctx.pool_space_cache.get(generation, 0, set_idx).is_some(),
-            "the next placement must read an invalidated pool again"
+            cache.get_with_ttl(generation, 0, set_idx, NO_EXPIRY).is_some(),
+            "the next placement must read a forgotten set again"
         );
     }
 }
