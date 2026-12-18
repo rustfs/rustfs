@@ -20,24 +20,7 @@ use rustfs_common::mrf_channel::{
 use std::sync::Mutex;
 
 fn isolated(name: &str) -> bool {
-    const CHILD: &str = "RUSTFS_MRF_EMPTY_EVENTS_TEST";
-    let test = format!("heal::mrf_queue::tests::empty_events_tests::{name}");
-    if let Ok(current) = env::var(CHILD) {
-        assert_eq!(current, test, "only the selected registry test may run in the child");
-        return false;
-    }
-    let output = std::process::Command::new(env::current_exe().expect("test executable"))
-        .args([&test, "--exact", "--test-threads=1"])
-        .env(CHILD, &test)
-        .output()
-        .expect("run isolated MRF consumer test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed; 0 failed"),
-        "consumer child must execute exactly once: {stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    true
+    crate::tests::run_isolated(module_path!(), name)
 }
 
 fn runtime() -> MrfRuntime {
