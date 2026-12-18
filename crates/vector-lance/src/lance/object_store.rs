@@ -42,6 +42,53 @@ use super::{LanceManifestError, ManagedDatasetMultipart, ManagedManifestObjects,
 const DATA_READ_CHUNK_BYTES: u64 = 1024 * 1024;
 const MULTIPART_CHUNK_BYTES: usize = 5 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ManagedObjectIoSnapshot {
+    pub read_ops: u64,
+    pub read_bytes: u64,
+    pub write_ops: u64,
+    pub write_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ManagedObjectIoCounters {
+    read_ops: std::sync::atomic::AtomicU64,
+    read_bytes: std::sync::atomic::AtomicU64,
+    write_ops: std::sync::atomic::AtomicU64,
+    write_bytes: std::sync::atomic::AtomicU64,
+}
+
+impl ManagedObjectIoCounters {
+    fn record_read(&self, bytes: u64, control: Option<&crate::table_catalog::VectorMaintenanceControl>) {
+        self.read_ops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if bytes > 0 {
+            self.read_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(control) = control {
+            control.record_io_read(bytes);
+        }
+    }
+
+    fn record_write(&self, bytes: u64, control: Option<&crate::table_catalog::VectorMaintenanceControl>) {
+        self.write_ops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if bytes > 0 {
+            self.write_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(control) = control {
+            control.record_io_write(bytes);
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> ManagedObjectIoSnapshot {
+        ManagedObjectIoSnapshot {
+            read_ops: self.read_ops.load(std::sync::atomic::Ordering::Relaxed),
+            read_bytes: self.read_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            write_ops: self.write_ops.load(std::sync::atomic::Ordering::Relaxed),
+            write_bytes: self.write_bytes.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
 pub(super) struct ManagedObjectStore {
     objects: Arc<dyn ManagedManifestObjects>,
     access: ManagedObjectAccess,
@@ -50,6 +97,7 @@ pub(super) struct ManagedObjectStore {
     data_references: Arc<RwLock<HashMap<Path, TableCatalogObjectMetadata>>>,
     read_permits: Arc<Semaphore>,
     control: OnceLock<crate::table_catalog::VectorMaintenanceControl>,
+    io_counters: Arc<ManagedObjectIoCounters>,
     #[cfg(test)]
     delete_attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -79,9 +127,14 @@ impl ManagedObjectStore {
             data_references: Arc::new(RwLock::new(HashMap::new())),
             read_permits: Arc::new(Semaphore::new(limits.max_concurrent_reads.get())),
             control: OnceLock::new(),
+            io_counters: Arc::default(),
             #[cfg(test)]
             delete_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    pub(super) fn io_snapshot(&self) -> ManagedObjectIoSnapshot {
+        self.io_counters.snapshot()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -106,6 +159,10 @@ impl ManagedObjectStore {
 
     pub(super) fn has_maintenance_control(&self) -> bool {
         self.control.get().is_some()
+    }
+
+    pub(super) fn maintenance_control(&self) -> Option<&crate::table_catalog::VectorMaintenanceControl> {
+        self.control.get()
     }
 
     pub(super) fn check_admission(&self) -> Result<(), LanceManifestError> {
@@ -161,12 +218,14 @@ impl ManagedObjectStore {
             let objects = self.objects.clone();
             let access = self.access.clone();
             let key = key.clone();
-            tokio::spawn(async move {
+            let metadata = tokio::spawn(async move {
                 let _permit = permit;
                 objects.head(&access, &key).await
             })
             .await
-            .map_err(owned_join_error)?
+            .map_err(owned_join_error)??;
+            self.io_counters.record_read(0, self.control.get());
+            Ok(metadata)
         })
     }
 
@@ -186,16 +245,18 @@ impl ManagedObjectStore {
             let objects = self.objects.clone();
             let access = self.access.clone();
             let key = key.clone();
-            tokio::spawn(async move {
+            let read = tokio::spawn(async move {
                 let _permit = permit;
                 let object = objects.get(&access, &key, range, Some(revision)).await?;
-                Ok(BudgetedRead {
+                Ok::<_, LanceManifestError>(BudgetedRead {
                     object,
                     _reservation: reservation,
                 })
             })
             .await
-            .map_err(owned_join_error)?
+            .map_err(owned_join_error)??;
+            self.io_counters.record_read(read.data.len() as u64, self.control.get());
+            Ok(read)
         })
     }
 
@@ -205,10 +266,11 @@ impl ManagedObjectStore {
         content: Bytes,
     ) -> BoxFuture<'a, Result<TableCatalogObjectMetadata, LanceManifestError>> {
         Box::pin(async move {
+            let byte_len = content.len() as u64;
             let reservation = self
                 .control
                 .get()
-                .map(|control| control.reserve_memory(content.len() as u64))
+                .map(|control| control.reserve_memory(byte_len))
                 .transpose()?;
             let content = Bytes::from_owner(BudgetedBytes {
                 bytes: content,
@@ -221,12 +283,14 @@ impl ManagedObjectStore {
             let objects = self.objects.clone();
             let access = self.access.clone();
             let key = key.clone();
-            tokio::spawn(async move {
+            let metadata = tokio::spawn(async move {
                 let _permit = permit;
                 objects.create_only(&access, &key, content).await
             })
             .await
-            .map_err(owned_join_error)?
+            .map_err(owned_join_error)??;
+            self.io_counters.record_write(byte_len, self.control.get());
+            Ok(metadata)
         })
     }
 
@@ -379,6 +443,7 @@ impl ManagedObjectStore {
             let permits = self.read_permits.clone();
             let expected_etag = actual.etag;
             let control = self.control.get().cloned();
+            let io_counters = self.io_counters.clone();
             let io_owner = match &control {
                 Some(control) => Some(Arc::new(control.acquire_io().await.map_err(|error| object_error(error.into()))?)),
                 None => None,
@@ -390,6 +455,7 @@ impl ManagedObjectStore {
                 let key = key.clone();
                 let expected_etag = expected_etag.clone();
                 let control = control.clone();
+                let io_counters = io_counters.clone();
                 let io_owner = io_owner.clone();
                 async move {
                     if start >= stream_end {
@@ -429,6 +495,7 @@ impl ManagedObjectStore {
                             reason: "Dataset range differs from the bound identity or requested length",
                         }));
                     }
+                    io_counters.record_read(end - start, control.as_ref());
                     Ok(Some((object.into_bytes(), end)))
                 }
             })
@@ -705,6 +772,7 @@ struct DatasetMultipart {
     completed: Option<TableCatalogObjectMetadata>,
     aborted: bool,
     control: Option<crate::table_catalog::VectorMaintenanceControl>,
+    io_counters: Arc<ManagedObjectIoCounters>,
 }
 
 impl fmt::Debug for DatasetMultipart {
@@ -731,6 +799,7 @@ impl MultipartUpload for DatasetMultipart {
         let number = self.parts;
         let upload = self.upload.clone();
         let control = self.control.clone();
+        let io_counters = self.io_counters.clone();
         let reservation = match control.as_ref().map(|control| control.reserve_memory(size)).transpose() {
             Ok(reservation) => reservation,
             Err(error) => return futures::future::ready(Err(object_error(error.into()))).boxed(),
@@ -755,7 +824,9 @@ impl MultipartUpload for DatasetMultipart {
             })
             .await
             .map_err(|error| object_error(owned_join_error(error)))?
-            .map_err(object_error)
+            .map_err(object_error)?;
+            io_counters.record_write(size, control.as_ref());
+            Ok(())
         }
         .boxed()
     }
@@ -780,6 +851,7 @@ impl MultipartUpload for DatasetMultipart {
         .await
         .map_err(|error| object_error(owned_join_error(error)))?
         .map_err(object_error)?;
+        self.io_counters.record_write(0, self.control.as_ref());
         if metadata.size != self.length {
             return Err(object_error(LanceManifestError::LengthMismatch {
                 expected: self.length,
@@ -951,6 +1023,7 @@ impl ObjectStore for ManagedObjectStore {
         .await
         .map_err(|error| object_error(owned_join_error(error)))?
         .map_err(object_error)?;
+        self.io_counters.record_write(0, self.control.get());
         Ok(Box::new(DatasetMultipart {
             upload,
             location: location.clone(),
@@ -960,6 +1033,7 @@ impl ObjectStore for ManagedObjectStore {
             completed: None,
             aborted: false,
             control: self.control.get().cloned(),
+            io_counters: self.io_counters.clone(),
         }))
     }
 

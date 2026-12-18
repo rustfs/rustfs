@@ -144,6 +144,7 @@ pub(crate) struct VectorService<B: TableCatalogObjectBackend> {
     limits: VectorIoLimits,
     max_write_attempts: NonZeroUsize,
     numeric_proof_cache: Arc<VectorEngineCache>,
+    diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
 }
 
 pub(crate) enum VectorExecution<B: TableCatalogObjectBackend> {
@@ -237,11 +238,17 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             limits,
             max_write_attempts,
             numeric_proof_cache: Arc::new(VectorEngineCache::default()),
+            diagnostics: crate::table_catalog::global_vector_diagnostics(),
         }
     }
 
     pub(crate) fn with_numeric_proof_cache(mut self, cache: Arc<VectorEngineCache>) -> Self {
         self.numeric_proof_cache = cache;
+        self
+    }
+
+    pub(crate) fn with_diagnostics(mut self, diagnostics: Arc<crate::table_catalog::VectorDiagnostics>) -> Self {
+        self.diagnostics = diagnostics;
         self
     }
 
@@ -697,7 +704,8 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 }
             };
             let (session, snapshot, mut offset) = if let Some(token) = &input.next_token {
-                let (session, snapshot, position) = self.resume_page_session(context, &bound, token, &binding).await?;
+                let (session, snapshot, position, _session_io) =
+                    self.resume_page_session(context, &bound, token, &binding).await?;
                 if !matches!(session.state.results, SessionResults::List) || position == 0 {
                     return Err(PaginationError::invalid_token().into());
                 }
@@ -788,18 +796,33 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         input: &'a dto::GetVectorsInput,
     ) -> BoxFuture<'a, Result<dto::GetVectorsOutput, VectorServiceError>> {
         Box::pin(async move {
-            let bound = self.bind_current_index(context).await?;
-            let snapshot = bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?;
-            let records = snapshot
-                .get(
-                    &input.keys,
-                    VectorProjection {
-                        data: input.return_data.unwrap_or(false),
-                        metadata: input.return_metadata.unwrap_or(false),
-                    },
-                )
-                .await?;
-            bound.guard.check_held()?;
+            let result: Result<(Vec<ProjectedVector>, bool), VectorServiceError> = async {
+                let bound = self.bind_current_index(context).await?;
+                let snapshot = bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?;
+                let (records, used_key_btree) = snapshot
+                    .get_with_observation(
+                        &input.keys,
+                        VectorProjection {
+                            data: input.return_data.unwrap_or(false),
+                            metadata: input.return_metadata.unwrap_or(false),
+                        },
+                    )
+                    .await?;
+                bound.guard.check_held()?;
+                Ok((records, used_key_btree))
+            }
+            .await;
+            let (records, used_key_btree) = match result {
+                Ok(pair) => {
+                    crate::table_catalog::record_vector_key_lookup(true, pair.1);
+                    pair
+                }
+                Err(err) => {
+                    crate::table_catalog::record_vector_key_lookup(false, false);
+                    return Err(err);
+                }
+            };
+            let _ = used_key_btree;
             Ok(dto::GetVectorsOutput {
                 vectors: records
                     .into_iter()
@@ -819,9 +842,13 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         input: &'a dto::QueryVectorsInput,
     ) -> BoxFuture<'a, Result<PreparedVectorQuery<B>, VectorServiceError>> {
         Box::pin(async move {
-            let issued_at = context.pagination_now();
-            let bound = self.bind_current_index(context).await?;
-            let binding = self.page_binding(context, &bound)?;
+            use crate::table_catalog::{
+                VectorDiagnosticResourceRef, VectorIndexKind, VectorQueryDiagnosticInput, VectorQueryFallbackReason,
+                VectorQueryIndexState, VectorQueryMode, VectorQueryOutcome,
+            };
+
+            let started = std::time::Instant::now();
+            let top_k_requested = u32::try_from(input.top_k).unwrap_or(0);
             // Continuations refer to fields by canonical position so each result stores only its scores.
             let mut fields: Vec<_> = input
                 .query_texts
@@ -830,135 +857,258 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 .map(|field| (field.metadata_key.as_str(), field.text.as_str()))
                 .collect();
             fields.sort_unstable_by_key(|&(key, _)| key);
-            let (snapshot, candidates, next_token) = if let Some(token) = &input.next_token {
-                let (session, snapshot, position) = self.resume_page_session(context, &bound, token, &binding).await?;
-                let SessionResults::Query { matches } = &session.state.results else {
-                    return Err(PaginationError::invalid_token().into());
-                };
-                let start = usize::try_from(position).map_err(|_| PaginationError::invalid_token())?;
-                if start == 0 || start >= matches.len() || !start.is_multiple_of(pagination::QUERY_PAGE_SIZE) {
-                    return Err(PaginationError::invalid_token().into());
-                }
-                let end = start.saturating_add(pagination::QUERY_PAGE_SIZE).min(matches.len());
-                let candidates = matches[start..end]
-                    .iter()
-                    .map(|item| {
-                        let bm25 = item
-                            .bm25_bits
-                            .iter()
-                            .map(|(position, bits)| {
-                                let (key, _) = fields.get(*position).ok_or(PaginationError::CorruptSession)?;
-                                Ok(((*key).to_owned(), f32::from_bits(*bits)))
-                            })
-                            .collect::<Result<_, PaginationError>>()?;
-                        Ok(QueryMatch {
-                            key: item.key.clone(),
-                            locator: item.locator,
-                            distance_f64: item.distance_bits.map(f64::from_bits),
-                            fused: item.fused_bits.map(f64::from_bits),
-                            bm25,
-                        })
-                    })
-                    .collect::<Result<_, PaginationError>>()?;
-                let next = if end < matches.len() {
-                    Some(session.token(end as u64)?)
-                } else {
-                    None
-                };
-                (snapshot, candidates, next)
+
+            let mut mode = if input.next_token.is_some() {
+                VectorQueryMode::Pagination
+            } else if input.query_vector.is_some() && !fields.is_empty() {
+                VectorQueryMode::Hybrid
+            } else if !fields.is_empty() {
+                VectorQueryMode::FullText
             } else {
-                let index = &bound.index;
-                if !fields.is_empty() {
-                    if index.search.mode != VectorIndexMode::Enhanced {
-                        return Err(ProtocolError::validation("queryTexts", "Full-text search requires an ENHANCED index").into());
+                VectorQueryMode::ExactScan
+            };
+            let mut index_state = VectorQueryIndexState::NotEligible;
+            let mut ann_index_kind: Option<VectorIndexKind> = None;
+            let mut index_built = false;
+            let mut index_used = false;
+            let mut fallback_reason = VectorQueryFallbackReason::None;
+            let mut rows_read: u64 = 0;
+            let mut bytes_read: u64 = 0;
+            let mut io_read_ops: u64 = 0;
+            let mut catalog_generation: Option<u64> = None;
+            let mut manifest_version: Option<u64> = None;
+            let mut snapshot_digest_sha256: Option<[u8; 32]> = None;
+            let mut resource_ref = VectorDiagnosticResourceRef {
+                instance_id: self.diagnostics.instance_id(),
+                storage_bucket_id: context.bucket().storage_bucket_id().as_str().to_owned(),
+                bucket_incarnation: context.bucket().incarnation().as_uuid(),
+                table_id: String::new(),
+            };
+
+            let execution: Result<PreparedVectorQuery<B>, VectorServiceError> = async {
+                let issued_at = context.pagination_now();
+                let bound = self.bind_current_index(context).await?;
+                resource_ref =
+                    VectorDiagnosticResourceRef::from_identity(self.diagnostics.instance_id(), bound.guard.resource_identity());
+                catalog_generation = Some(bound.entry.head().expected_head().generation().get());
+                let binding = self.page_binding(context, &bound)?;
+                let (snapshot, candidates, next_token) = if let Some(token) = &input.next_token {
+                    let (session, snapshot, position, session_io) =
+                        self.resume_page_session(context, &bound, token, &binding).await?;
+                    bytes_read = bytes_read.saturating_add(session_io.bytes_read);
+                    io_read_ops = io_read_ops.saturating_add(session_io.io_read_ops);
+                    manifest_version = Some(snapshot.snapshot_version());
+                    snapshot_digest_sha256 = Some(snapshot.snapshot_digest());
+                    let SessionResults::Query { matches } = &session.state.results else {
+                        return Err(PaginationError::invalid_token().into());
+                    };
+                    let start = usize::try_from(position).map_err(|_| PaginationError::invalid_token())?;
+                    if start == 0 || start >= matches.len() || !start.is_multiple_of(pagination::QUERY_PAGE_SIZE) {
+                        return Err(PaginationError::invalid_token().into());
                     }
-                    if fields.iter().any(|(key, _)| index.search.is_building(key)) {
-                        return Err(
-                            ProtocolError::validation("queryTexts", "Full-text search is still building for this field").into(),
-                        );
-                    }
-                    if fields.iter().any(|(key, _)| !index.search.fields.contains_key(*key)) {
-                        return Err(ProtocolError::validation(
-                            "queryTexts",
-                            "Metadata key is not configured for full-text search",
-                        )
-                        .into());
-                    }
-                }
-                let filter = input
-                    .filter
-                    .as_ref()
-                    .map(|filter| ValidatedFilter::parse(filter, &index.non_filterable_metadata_keys))
-                    .transpose()?;
-                let top_k = usize::try_from(input.top_k)
-                    .ok()
-                    .filter(|count| *count <= 10_000)
-                    .and_then(NonZeroUsize::new)
-                    .ok_or_else(|| ProtocolError::validation("topK", "must be between 1 and 10000"))?;
-                let snapshot = bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?;
-                #[cfg(test)]
-                bound
-                    .engine
-                    .pause_query_snapshot(&snapshot, &bound.entry.head().expected_head())
-                    .await;
-                let mut candidates = snapshot
-                    .query_matches(input.query_vector.as_ref().map(|v| v.float32.as_slice()), &fields, top_k, filter)
-                    .await?;
-                let next = if candidates.len() > pagination::QUERY_PAGE_SIZE {
-                    let matches = candidates
+                    let end = start.saturating_add(pagination::QUERY_PAGE_SIZE).min(matches.len());
+                    let candidates = matches[start..end]
                         .iter()
-                        .map(|candidate| StoredMatch {
-                            key: candidate.key.clone(),
-                            locator: candidate.locator,
-                            distance_bits: candidate.distance_f64.map(f64::to_bits),
-                            bm25_bits: fields
+                        .map(|item| {
+                            let bm25 = item
+                                .bm25_bits
                                 .iter()
-                                .enumerate()
-                                .filter_map(|(position, (key, _))| {
-                                    candidate.bm25.get(*key).map(|score| (position, score.to_bits()))
+                                .map(|(position, bits)| {
+                                    let (key, _) = fields.get(*position).ok_or(PaginationError::CorruptSession)?;
+                                    Ok(((*key).to_owned(), f32::from_bits(*bits)))
                                 })
-                                .collect(),
-                            fused_bits: candidate.fused.map(f64::to_bits),
+                                .collect::<Result<_, PaginationError>>()?;
+                            Ok(QueryMatch {
+                                key: item.key.clone(),
+                                locator: item.locator,
+                                distance_f64: item.distance_bits.map(f64::from_bits),
+                                fused: item.fused_bits.map(f64::from_bits),
+                                bm25,
+                            })
                         })
-                        .collect();
-                    let session = self.new_page_session(binding, &snapshot, issued_at, SessionResults::Query { matches })?;
-                    self.persist_page_session(context, &bound, &session).await?;
-                    candidates.truncate(pagination::QUERY_PAGE_SIZE);
-                    Some(session.token(pagination::QUERY_PAGE_SIZE as u64)?)
+                        .collect::<Result<_, PaginationError>>()?;
+                    let next = if end < matches.len() {
+                        Some(session.token(end as u64)?)
+                    } else {
+                        None
+                    };
+                    (snapshot, candidates, next)
+                } else {
+                    let index = &bound.index;
+                    if !fields.is_empty() {
+                        if index.search.mode != VectorIndexMode::Enhanced {
+                            return Err(
+                                ProtocolError::validation("queryTexts", "Full-text search requires an ENHANCED index").into()
+                            );
+                        }
+                        if fields.iter().any(|(key, _)| index.search.is_building(key)) {
+                            index_state = VectorQueryIndexState::BuildEligible;
+                            ann_index_kind = Some(VectorIndexKind::FullText);
+                            return Err(ProtocolError::validation(
+                                "queryTexts",
+                                "Full-text search is still building for this field",
+                            )
+                            .into());
+                        }
+                        if fields.iter().any(|(key, _)| !index.search.fields.contains_key(*key)) {
+                            return Err(ProtocolError::validation(
+                                "queryTexts",
+                                "Metadata key is not configured for full-text search",
+                            )
+                            .into());
+                        }
+                    }
+                    let filter = input
+                        .filter
+                        .as_ref()
+                        .map(|filter| ValidatedFilter::parse(filter, &index.non_filterable_metadata_keys))
+                        .transpose()?;
+                    let top_k = usize::try_from(input.top_k)
+                        .ok()
+                        .filter(|count| *count <= 10_000)
+                        .and_then(NonZeroUsize::new)
+                        .ok_or_else(|| ProtocolError::validation("topK", "must be between 1 and 10000"))?;
+                    let snapshot = bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?;
+                    manifest_version = Some(snapshot.snapshot_version());
+                    snapshot_digest_sha256 = Some(snapshot.snapshot_digest());
+                    #[cfg(test)]
+                    bound
+                        .engine
+                        .pause_query_snapshot(&snapshot, &bound.entry.head().expected_head())
+                        .await;
+                    let query_result = snapshot
+                        .query_matches_with_observation(
+                            input.query_vector.as_ref().map(|v| v.float32.as_slice()),
+                            &fields,
+                            top_k,
+                            filter,
+                        )
+                        .await;
+                    let (mut candidates, obs) = match query_result {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let io = snapshot.io_snapshot();
+                            bytes_read = bytes_read.saturating_add(io.read_bytes);
+                            io_read_ops = io_read_ops.saturating_add(io.read_ops);
+                            return Err(err.into());
+                        }
+                    };
+                    mode = obs.mode;
+                    index_state = obs.index_state;
+                    ann_index_kind = obs.ann_index_kind;
+                    index_built = obs.index_built;
+                    index_used = obs.index_used;
+                    fallback_reason = obs.fallback_reason;
+                    rows_read = obs.rows_read;
+                    let next = if candidates.len() > pagination::QUERY_PAGE_SIZE {
+                        let matches = candidates
+                            .iter()
+                            .map(|candidate| StoredMatch {
+                                key: candidate.key.clone(),
+                                locator: candidate.locator,
+                                distance_bits: candidate.distance_f64.map(f64::to_bits),
+                                bm25_bits: fields
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(position, (key, _))| {
+                                        candidate.bm25.get(*key).map(|score| (position, score.to_bits()))
+                                    })
+                                    .collect(),
+                                fused_bits: candidate.fused.map(f64::to_bits),
+                            })
+                            .collect();
+                        let session = self.new_page_session(binding, &snapshot, issued_at, SessionResults::Query { matches })?;
+                        self.persist_page_session(context, &bound, &session).await?;
+                        candidates.truncate(pagination::QUERY_PAGE_SIZE);
+                        Some(session.token(pagination::QUERY_PAGE_SIZE as u64)?)
+                    } else {
+                        None
+                    };
+                    (snapshot, candidates, next)
+                };
+                let metadata_rows = if input.return_metadata.unwrap_or(false) {
+                    let locators: Vec<engine::EngineRowLocator> = candidates.iter().map(|candidate| candidate.locator).collect();
+                    let rows = snapshot
+                        .hydrate_rows(
+                            &locators,
+                            VectorProjection {
+                                data: false,
+                                metadata: true,
+                            },
+                        )
+                        .await?;
+                    rows_read = rows_read.saturating_add(rows.len() as u64);
+                    if rows.len() != candidates.len()
+                        || rows.iter().zip(&candidates).any(|(row, candidate)| row.key != candidate.key)
+                    {
+                        let io = snapshot.io_snapshot();
+                        bytes_read = bytes_read.saturating_add(io.read_bytes);
+                        io_read_ops = io_read_ops.saturating_add(io.read_ops);
+                        return Err(VectorServiceError::InvalidContext("query row lookup differs from its fixed candidates"));
+                    }
+                    Some(rows)
                 } else {
                     None
                 };
-                (snapshot, candidates, next)
+                let io = snapshot.io_snapshot();
+                bytes_read = bytes_read.saturating_add(io.read_bytes);
+                io_read_ops = io_read_ops.saturating_add(io.read_ops);
+                bound.guard.check_held()?;
+                Ok(PreparedVectorQuery {
+                    snapshot,
+                    candidates,
+                    metadata_rows,
+                    return_distance: input.return_distance.unwrap_or(false),
+                    return_scores: input.return_scores.unwrap_or(false),
+                    next_token,
+                })
+            }
+            .await;
+
+            let (outcome, returned_count) = match &execution {
+                Ok(prepared) => (VectorQueryOutcome::Success, u32::try_from(prepared.candidates.len()).unwrap_or(u32::MAX)),
+                Err(error) => (classify_query_error(error), 0),
             };
-            let metadata_rows = if input.return_metadata.unwrap_or(false) {
-                let locators: Vec<engine::EngineRowLocator> = candidates.iter().map(|candidate| candidate.locator).collect();
-                let rows = snapshot
-                    .hydrate_rows(
-                        &locators,
-                        VectorProjection {
-                            data: false,
-                            metadata: true,
-                        },
-                    )
-                    .await?;
-                if rows.len() != candidates.len() || rows.iter().zip(&candidates).any(|(row, candidate)| row.key != candidate.key)
-                {
-                    return Err(VectorServiceError::InvalidContext("query row lookup differs from its fixed candidates"));
-                }
-                Some(rows)
-            } else {
-                None
-            };
-            bound.guard.check_held()?;
-            Ok(PreparedVectorQuery {
-                snapshot,
-                candidates,
-                metadata_rows,
-                return_distance: input.return_distance.unwrap_or(false),
-                return_scores: input.return_scores.unwrap_or(false),
-                next_token,
-            })
+            let duration_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.diagnostics.record_query(VectorQueryDiagnosticInput {
+                resource: resource_ref,
+                catalog_generation,
+                manifest_version,
+                snapshot_digest_sha256,
+                mode,
+                outcome,
+                index_state,
+                ann_index_kind,
+                index_built,
+                index_used,
+                fallback_reason,
+                top_k: top_k_requested,
+                returned_count,
+                rows_read,
+                bytes_read,
+                io_read_ops,
+                duration_ns,
+            });
+            execution
         })
+    }
+}
+
+fn classify_query_error(error: &VectorServiceError) -> crate::table_catalog::VectorQueryOutcome {
+    use crate::table_catalog::VectorQueryOutcome;
+
+    match error {
+        VectorServiceError::Protocol(err) if err.code() == ErrorCode::Validation => VectorQueryOutcome::ValidationError,
+        VectorServiceError::Input(_)
+        | VectorServiceError::Filter(_)
+        | VectorServiceError::InvalidMetadataShape { .. }
+        | VectorServiceError::Dataset(VectorDatasetError::InvalidVector(_) | VectorDatasetError::InvalidQueryLimit) => {
+            VectorQueryOutcome::ValidationError
+        }
+        VectorServiceError::Pagination(err) if !matches!(err, PaginationError::CorruptSession) => {
+            VectorQueryOutcome::ValidationError
+        }
+        _ => VectorQueryOutcome::ExecutionError,
     }
 }
 

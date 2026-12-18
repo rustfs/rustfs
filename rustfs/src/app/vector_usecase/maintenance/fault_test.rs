@@ -205,6 +205,7 @@ impl MaintenanceDriver {
         let config = VectorMaintenanceRuntimeConfig {
             enabled: true,
             execution_account: execution_account.into(),
+            diagnostics: Some(app.vector_diagnostics()),
             ..VectorMaintenanceRuntimeConfig::default()
         };
         config.validate()?;

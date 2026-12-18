@@ -67,6 +67,7 @@ pub(crate) mod storage_api;
 pub mod store;
 mod vector_bucket_retirement_model;
 mod vector_maintenance_model;
+pub mod vector_observability;
 pub mod warehouse;
 
 pub use background::{CatalogBackgroundTask, CatalogBackgroundTaskError};
@@ -93,6 +94,7 @@ pub use rename_recovery::spawn_table_rename_recovery;
 pub use store::*;
 pub use vector_bucket_retirement_model::*;
 pub use vector_maintenance_model::*;
+pub use vector_observability::*;
 pub use warehouse::*;
 
 pub const CATALOG_META_BUCKET: &str = RUSTFS_META_BUCKET;

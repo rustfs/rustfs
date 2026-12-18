@@ -63,6 +63,8 @@ uuid = { workspace = true, features = ["v4", "fast-rng"] }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+metrics = { workspace = true }
+metrics-util = { workspace = true, features = ["debugging"] }
 proptest = { workspace = true }
 rustfs-gateway = { workspace = true }
 rustfs-table-catalog = { workspace = true, features = ["test-support"] }

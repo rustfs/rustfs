@@ -27,6 +27,10 @@ use super::config::{
     VectorMaintenanceBudgetError, VectorMaintenanceBudgets, VectorMaintenanceDiscoveryBudget, VectorMaintenanceLane,
     VectorMaintenanceMemoryReservation, VectorMaintenanceRuntimeConfig,
 };
+use crate::vector_observability::{
+    VectorDiagnostics, VectorMaintenanceQueueEvent, VectorMaintenanceTaskType, global_vector_diagnostics,
+    publish_vector_maintenance_queue_backlog, record_vector_maintenance_queue_event, record_vector_maintenance_queue_wait,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorMaintenancePreparationKind {
@@ -264,6 +268,7 @@ impl VectorMaintenanceQueuedTarget {
 struct VectorMaintenanceQueueSlot {
     target: VectorMaintenanceQueuedTarget,
     bytes: usize,
+    enqueued_at: Instant,
     _memory: Arc<VectorMaintenanceMemoryReservation>,
 }
 
@@ -342,11 +347,23 @@ struct VectorMaintenanceQueue {
     control: Vec<VectorMaintenanceQueueSlot>,
     compute_bytes: usize,
     control_bytes: usize,
+    base_bytes: usize,
     lane_capacity: usize,
     lane_bytes: usize,
     next_compute: VectorMaintenanceKind,
     budgets: Arc<VectorMaintenanceBudgets>,
     _allocation: Arc<VectorMaintenanceMemoryReservation>,
+}
+
+impl Drop for VectorMaintenanceQueue {
+    fn drop(&mut self) {
+        if !self.compute.is_empty() {
+            publish_vector_maintenance_queue_backlog(VectorMaintenanceLane::Compute, 0, 0);
+        }
+        if !self.control.is_empty() {
+            publish_vector_maintenance_queue_backlog(VectorMaintenanceLane::Control, 0, 0);
+        }
+    }
 }
 
 impl VectorMaintenanceQueue {
@@ -369,6 +386,7 @@ impl VectorMaintenanceQueue {
             control: Vec::with_capacity(lane_capacity),
             compute_bytes: base_bytes,
             control_bytes: base_bytes,
+            base_bytes,
             lane_capacity,
             lane_bytes,
             next_compute: VectorMaintenanceKind::AnnBuild,
@@ -377,11 +395,20 @@ impl VectorMaintenanceQueue {
         })
     }
 
+    fn publish_lane_backlog(&self, lane: VectorMaintenanceLane) {
+        let (depth, used) = match lane {
+            VectorMaintenanceLane::Compute => (self.compute.len(), self.compute_bytes),
+            VectorMaintenanceLane::Control => (self.control.len(), self.control_bytes),
+        };
+        publish_vector_maintenance_queue_backlog(lane, depth, used.saturating_sub(self.base_bytes));
+    }
+
     fn len(&self) -> usize {
         self.compute.len() + self.control.len()
     }
 
     fn push(&mut self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        let target_lane = target.lane();
         if let Some(slot) = self
             .compute
             .iter_mut()
@@ -396,35 +423,49 @@ impl VectorMaintenanceQueue {
                 && incoming > *queued
             {
                 *queued = incoming;
+                record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::Deduplicated);
                 return Ok(true);
             }
+            record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::Deduplicated);
             return Ok(false);
         }
-        let bytes = target.heap_bytes().ok_or(VectorMaintenanceBudgetError::Exceeded {
-            requested_bytes: u64::MAX,
-            limit_bytes: self.lane_bytes as u64,
+        let bytes = target.heap_bytes().ok_or_else(|| {
+            record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::RejectedMemory);
+            VectorMaintenanceBudgetError::Exceeded {
+                requested_bytes: u64::MAX,
+                limit_bytes: self.lane_bytes as u64,
+            }
         })?;
-        let (lane, used) = match target.lane() {
+        let (lane, used) = match target_lane {
             VectorMaintenanceLane::Compute => (&mut self.compute, &mut self.compute_bytes),
             VectorMaintenanceLane::Control => (&mut self.control, &mut self.control_bytes),
         };
         if lane.len() == self.lane_capacity {
+            record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::RejectedFull);
             return Err(VectorMaintenanceBudgetError::Unavailable);
         }
-        let next =
-            used.checked_add(bytes)
-                .filter(|total| *total <= self.lane_bytes)
-                .ok_or(VectorMaintenanceBudgetError::Exceeded {
+        let next = used
+            .checked_add(bytes)
+            .filter(|total| *total <= self.lane_bytes)
+            .ok_or_else(|| {
+                record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::RejectedMemory);
+                VectorMaintenanceBudgetError::Exceeded {
                     requested_bytes: bytes as u64,
                     limit_bytes: self.lane_bytes as u64,
-                })?;
-        let memory = self.budgets.try_reserve_memory(bytes as u64)?;
+                }
+            })?;
+        let memory = self.budgets.try_reserve_memory(bytes as u64).inspect_err(|_| {
+            record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::RejectedMemory);
+        })?;
         lane.push(VectorMaintenanceQueueSlot {
             target,
             bytes,
+            enqueued_at: Instant::now(),
             _memory: memory,
         });
         *used = next;
+        record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::Enqueued);
+        self.publish_lane_backlog(target_lane);
         Ok(true)
     }
 
@@ -461,16 +502,19 @@ impl VectorMaintenanceQueue {
                 _ => VectorMaintenanceKind::AnnBuild,
             };
         }
+        self.publish_lane_backlog(lane);
         Some(slot)
     }
 
     fn restore(&mut self, slot: VectorMaintenanceQueueSlot) {
-        let (lane, used) = match slot.target.lane() {
+        let target_lane = slot.target.lane();
+        let (lane, used) = match target_lane {
             VectorMaintenanceLane::Compute => (&mut self.compute, &mut self.compute_bytes),
             VectorMaintenanceLane::Control => (&mut self.control, &mut self.control_bytes),
         };
         *used += slot.bytes;
         lane.push(slot);
+        self.publish_lane_backlog(target_lane);
     }
 
     fn earliest_due(&self) -> Option<OffsetDateTime> {
@@ -654,6 +698,7 @@ pub struct VectorMaintenanceScheduler<B: TableCatalogObjectBackend> {
     worker: VectorMaintenanceWorker,
     policy: VectorMaintenancePolicyV1,
     budgets: Arc<VectorMaintenanceBudgets>,
+    diagnostics: Arc<VectorDiagnostics>,
     queue: Arc<SharedVectorMaintenanceQueue>,
     admission_retry_at: Option<Instant>,
     cursor: Option<VectorMaintenanceDiscoveryCursor>,
@@ -689,6 +734,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             ));
         }
         let budgets = VectorMaintenanceBudgets::new(&config, node_admission)?;
+        let diagnostics = config.diagnostics.clone().unwrap_or_else(global_vector_diagnostics);
         let queue = Arc::new(SharedVectorMaintenanceQueue {
             slots: parking_lot::Mutex::new(VectorMaintenanceQueue::new(&config, budgets.clone())?),
         });
@@ -711,6 +757,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             worker,
             policy,
             budgets,
+            diagnostics,
             queue,
             admission_retry_at: None,
             cursor: None,
@@ -724,6 +771,14 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             fatal_failure: None,
             next_lane: VectorMaintenanceLane::Control,
         })
+    }
+
+    pub fn diagnostics(&self) -> &Arc<VectorDiagnostics> {
+        &self.diagnostics
+    }
+
+    pub fn budgets(&self) -> &Arc<VectorMaintenanceBudgets> {
+        &self.budgets
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1054,6 +1109,9 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 let Some((slot, permit)) = self.queue.try_admit(lane, &mut unavailable)? else {
                     continue;
                 };
+                let queue_wait = slot.enqueued_at.elapsed();
+                let task_type = VectorMaintenanceTaskType::from_kind(slot.target.kind());
+                record_vector_maintenance_queue_wait(lane, task_type, queue_wait.as_secs_f64());
                 let backend = self.backend.clone();
                 let context = VectorMaintenanceExecutionContext {
                     identity: self.identity.clone(),
@@ -1072,6 +1130,8 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     Instant::now() + self.config.execution_admission_budget,
                     self.budgets.clone(),
                 )
+                .with_diagnostics(self.diagnostics.clone())
+                .with_queue_wait(queue_wait)
                 .with_text_progress(text_notify.is_some());
                 let continuation = text_notify
                     .zip(control.text_progress.clone())

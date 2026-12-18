@@ -891,8 +891,12 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 uuid::Uuid::parse_str(request.parts.commit_id.as_str()).map_err(|_| LanceManifestError::ReferenceMismatch {
                     reason: "invalid configuration change identity",
                 })?;
+            let had_active_build = self.inner.index.search.build.is_some();
             let search = self.inner.index.search.updated(fields, id, snapshot.dataset.manifest())?;
             self.commit_search(snapshot.dataset, request, search.clone()).await?;
+            if !had_active_build && search.build.is_some() {
+                crate::table_catalog::record_vector_index_threshold_reached(crate::table_catalog::VectorIndexKind::FullText);
+            }
             Ok(search)
         })
     }
@@ -923,6 +927,12 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         Box::pin(async move {
             let search = &snapshot.info.index.search;
             let build = search.build.as_ref().ok_or(LanceManifestError::ExpectedHeadConflict)?;
+            if let Some(control) = self.inner.objects.maintenance_control() {
+                control.record_index_build_eligibility(
+                    crate::table_catalog::VectorIndexKind::FullText,
+                    crate::table_catalog::VectorIndexBuildEligibility::Eligible,
+                );
+            }
             // The scan and encoded chunks are temporary. Reserve the retained
             // Arrow batch separately until the merge and publication finish.
             let memory = self.inner.objects.budget_memory(64 * 1024 * 1024)?;
@@ -959,6 +969,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             self.inner.check_access(access)?;
             let batch = dataset::record_batch(records, &self.inner.index)?;
             let snapshot = self.write_base(access, &request).await?;
+            let prev_rows = u64::try_from(snapshot.dataset.count_rows(None).await?).unwrap_or(0);
             #[cfg(any(test, feature = "test-support"))]
             if let Some(probe) = crate::fault_test::hit(
                 self.inner.objects.fault_instance_id(),
@@ -995,7 +1006,20 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             raw_handler.write_metadata.numeric_eligible = Some(batch_eligible);
             let handler = Arc::new(raw_handler);
             let dataset = dataset::put(snapshot.dataset.clone(), batch, handler.clone()).await?;
-            self.committed_snapshot(dataset, &handler)
+            let committed = self.committed_snapshot(dataset, &handler)?;
+            let next_rows = u64::try_from(committed.dataset.count_rows(None).await?).unwrap_or(0);
+            if committed.descriptor_numeric_eligible != Some(false) {
+                if prev_rows < dataset::ANN_MIN_ROWS && (dataset::ANN_MIN_ROWS..dataset::IVF_SQ_MIN_ROWS).contains(&next_rows) {
+                    crate::table_catalog::record_vector_index_threshold_reached(crate::table_catalog::VectorIndexKind::IvfFlat);
+                }
+                if prev_rows < dataset::IVF_SQ_MIN_ROWS && next_rows >= dataset::IVF_SQ_MIN_ROWS {
+                    crate::table_catalog::record_vector_index_threshold_reached(crate::table_catalog::VectorIndexKind::IvfSq);
+                }
+            }
+            if prev_rows < dataset::KEY_BTREE_MIN_ROWS && next_rows >= dataset::KEY_BTREE_MIN_ROWS {
+                crate::table_catalog::record_vector_index_threshold_reached(crate::table_catalog::VectorIndexKind::KeyBtree);
+            }
+            Ok(committed)
         })
     }
 
@@ -1178,6 +1202,10 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         &self.info
     }
 
+    pub fn io_snapshot(&self) -> super::object_store::ManagedObjectIoSnapshot {
+        self.owner.objects.io_snapshot()
+    }
+
     pub fn get<'a>(
         &'a self,
         keys: &'a [String],
@@ -1186,6 +1214,18 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         async move {
             self.owner.check_guard()?;
             dataset::get(&self.dataset, keys, projection).await
+        }
+        .boxed()
+    }
+
+    pub fn get_with_observation<'a>(
+        &'a self,
+        keys: &'a [String],
+        projection: VectorProjection,
+    ) -> BoxFuture<'a, Result<(Vec<ProjectedVector>, bool), DatasetError>> {
+        async move {
+            self.owner.check_guard()?;
+            dataset::get_with_observation(&self.dataset, keys, projection).await
         }
         .boxed()
     }
@@ -1230,6 +1270,16 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         super::text::search(&self.dataset, &self.info.index.search, fields, top_k, filter).await
     }
 
+    pub async fn text_matches_with_observation(
+        &self,
+        fields: &[(&str, &str)],
+        top_k: std::num::NonZeroUsize,
+        filter: Option<crate::filter::ValidatedFilter>,
+    ) -> Result<(Vec<super::TextMatch>, u64), DatasetError> {
+        self.owner.check_guard()?;
+        super::text::search_with_rows_read(&self.dataset, &self.info.index.search, fields, top_k, filter).await
+    }
+
     pub fn query_matches<'a>(
         &'a self,
         query: &'a [f32],
@@ -1237,15 +1287,29 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         filter: Option<crate::filter::ValidatedFilter>,
     ) -> BoxFuture<'a, Result<Vec<super::dataset::QueryMatch>, DatasetError>> {
         async move {
+            self.query_matches_with_observation(query, top_k, filter)
+                .await
+                .map(|(matches, _)| matches)
+        }
+        .boxed()
+    }
+
+    pub fn query_matches_with_observation<'a>(
+        &'a self,
+        query: &'a [f32],
+        top_k: std::num::NonZeroUsize,
+        filter: Option<crate::filter::ValidatedFilter>,
+    ) -> BoxFuture<'a, Result<(Vec<super::dataset::QueryMatch>, dataset::VectorSearchObservation), DatasetError>> {
+        async move {
             self.owner.check_guard()?;
-            let ann_partitions = self.ann_numeric_proof().await?;
-            dataset::query_matches(
+            let ann_proof = self.ann_proof_resolution().await?;
+            dataset::query_matches_with_observation(
                 &self.dataset,
                 query,
                 &self.info.index,
                 top_k,
                 filter,
-                ann_partitions,
+                ann_proof,
                 #[cfg(test)]
                 &self.owner.ann_completions,
             )
@@ -1259,23 +1323,43 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         self.owner.ann_completions.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn ann_numeric_proof<'a>(&'a self) -> BoxFuture<'a, Result<Option<usize>, DatasetError>> {
+    fn ann_proof_resolution<'a>(&'a self) -> BoxFuture<'a, Result<dataset::AnnProofResolution, DatasetError>> {
         Box::pin(async move {
+            use crate::table_catalog::VectorQueryFallbackReason;
             use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
+
             let indices = self.dataset.load_indices().await?;
             let Some(current_index) = indices.iter().find(|idx| idx.name == super::files::ANN_INDEX_NAME) else {
-                return Ok(None);
+                let rows = u64::try_from(self.dataset.count_rows(None).await?).unwrap_or(0);
+                let eligible_plan = (self.descriptor_numeric_eligible != Some(false))
+                    .then(|| dataset::plan_adaptive_index(rows))
+                    .transpose()?
+                    .flatten();
+                return Ok(dataset::AnnProofResolution::NoIndex {
+                    build_eligible: eligible_plan.is_some(),
+                    eligible_kind: eligible_plan.map(dataset::AdaptiveIndexPlan::vector_index_kind),
+                });
             };
+            let kind = super::files::classify_ann_index_kind(current_index);
             if self.descriptor_numeric_eligible == Some(false) {
-                return Ok(None);
+                return Ok(dataset::AnnProofResolution::Fallback {
+                    kind,
+                    reason: VectorQueryFallbackReason::DatasetNumericIneligible,
+                });
             }
             if self.descriptor_numeric_eligible == Some(true)
                 && let Some(partitions) = self
                     .descriptor_ann_partitions
                     .and_then(|partitions| usize::try_from(partitions).ok())
-                    .filter(|partitions| *partitions > 0)
             {
-                return Ok(Some(partitions));
+                return Ok(if partitions > 0 {
+                    dataset::AnnProofResolution::Ready { partitions, kind }
+                } else {
+                    dataset::AnnProofResolution::Fallback {
+                        kind,
+                        reason: VectorQueryFallbackReason::InvalidIndexPartitions,
+                    }
+                });
             }
 
             let snapshot_cache_key: [u8; 32] = {
@@ -1295,9 +1379,6 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                 }
                 digest.finalize().into()
             };
-            if let Some(cached) = self.owner.numeric_proofs.get_entry(&snapshot_cache_key)? {
-                return Ok(cached);
-            }
             let base_index_key: [u8; 32] = {
                 let mut digest = Sha256::new();
                 digest.update(b"rustfs.vector.ann-base-index-proof.v2\0");
@@ -1310,6 +1391,19 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                 digest.update(current_index.uuid.as_bytes());
                 digest.finalize().into()
             };
+            if let Some(cached) = self.owner.numeric_proofs.get_entry(&snapshot_cache_key)? {
+                return Ok(match cached {
+                    Some(partitions) => dataset::AnnProofResolution::Ready { partitions, kind },
+                    None => {
+                        let reason = if self.owner.numeric_proofs.get_base_partitions(&base_index_key)? == Some(0) {
+                            VectorQueryFallbackReason::InvalidIndexPartitions
+                        } else {
+                            VectorQueryFallbackReason::DatasetNumericIneligible
+                        };
+                        dataset::AnnProofResolution::Fallback { kind, reason }
+                    }
+                });
+            }
 
             if self.descriptor_numeric_eligible == Some(true) {
                 let partitions = match self.owner.numeric_proofs.get_base_partitions(&base_index_key)? {
@@ -1326,7 +1420,13 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                 };
                 let result = (partitions > 0).then_some(partitions);
                 self.owner.numeric_proofs.put_entry(snapshot_cache_key, result)?;
-                return Ok(result);
+                return Ok(match result {
+                    Some(partitions) => dataset::AnnProofResolution::Ready { partitions, kind },
+                    None => dataset::AnnProofResolution::Fallback {
+                        kind,
+                        reason: VectorQueryFallbackReason::InvalidIndexPartitions,
+                    },
+                });
             }
 
             if let Some(partitions) = self
@@ -1339,14 +1439,33 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                     .is_some();
                 let result = eligible.then_some(partitions);
                 self.owner.numeric_proofs.put_entry(snapshot_cache_key, result)?;
-                return Ok(result);
+                return Ok(match result {
+                    Some(partitions) => dataset::AnnProofResolution::Ready { partitions, kind },
+                    None => dataset::AnnProofResolution::Fallback {
+                        kind,
+                        reason: VectorQueryFallbackReason::DatasetNumericIneligible,
+                    },
+                });
             }
 
             if let Some(partitions) = self.owner.numeric_proofs.get_base_partitions(&base_index_key)? {
+                if partitions == 0 {
+                    self.owner.numeric_proofs.put_entry(snapshot_cache_key, None)?;
+                    return Ok(dataset::AnnProofResolution::Fallback {
+                        kind,
+                        reason: VectorQueryFallbackReason::InvalidIndexPartitions,
+                    });
+                }
                 let eligible = dataset::numeric_eligibility_unindexed(&self.dataset, &self.info.index, current_index).await?;
                 let result = eligible.then_some(partitions);
                 self.owner.numeric_proofs.put_entry(snapshot_cache_key, result)?;
-                return Ok(result);
+                return Ok(match result {
+                    Some(partitions) => dataset::AnnProofResolution::Ready { partitions, kind },
+                    None => dataset::AnnProofResolution::Fallback {
+                        kind,
+                        reason: VectorQueryFallbackReason::DatasetNumericIneligible,
+                    },
+                });
             }
 
             let versions = self.owner.committed_versions_since(None).await?;
@@ -1426,7 +1545,10 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
             };
             if !source_eligible {
                 self.owner.numeric_proofs.put_entry(snapshot_cache_key, None)?;
-                return Ok(None);
+                return Ok(dataset::AnnProofResolution::Fallback {
+                    kind,
+                    reason: VectorQueryFallbackReason::DatasetNumericIneligible,
+                });
             }
             let native = self
                 .dataset
@@ -1434,6 +1556,13 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                 .await?;
             let partitions = native.total_partitions();
             self.owner.numeric_proofs.put_base_partitions(base_index_key, partitions)?;
+            if partitions == 0 {
+                self.owner.numeric_proofs.put_entry(snapshot_cache_key, None)?;
+                return Ok(dataset::AnnProofResolution::Fallback {
+                    kind,
+                    reason: VectorQueryFallbackReason::InvalidIndexPartitions,
+                });
+            }
             let current_eligible = if check_unindexed {
                 dataset::numeric_eligibility_unindexed(&self.dataset, &self.info.index, current_index).await?
             } else {
@@ -1441,7 +1570,13 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
             };
             let result = current_eligible.then_some(partitions);
             self.owner.numeric_proofs.put_entry(snapshot_cache_key, result)?;
-            Ok(result)
+            Ok(match result {
+                Some(partitions) => dataset::AnnProofResolution::Ready { partitions, kind },
+                None => dataset::AnnProofResolution::Fallback {
+                    kind,
+                    reason: VectorQueryFallbackReason::DatasetNumericIneligible,
+                },
+            })
         })
     }
 
@@ -2699,7 +2834,7 @@ impl<B: TableCatalogObjectBackend> CompactionCommitHandler<B> {
         Box::pin(async move {
             self.control
                 .check_admission()
-                .map_err(|error| lance_core::Error::prerequisite_failed(error.to_string()))?;
+                .map_err(|error| to_engine_error(LanceManifestError::Budget(error)))?;
             let handler = self.active();
             let expected = handler
                 .attempt
@@ -3294,17 +3429,19 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                         .build_text_batch(snapshot, request)
                         .await
                         .map_err(maintenance_execution_error)?;
-                    vec![
-                        self.maintenance_stage_result(&work, &control, stage, base_record.clone(), &handler)
-                            .await?,
-                    ]
+                    let result = self
+                        .maintenance_stage_result(&work, &control, stage, base_record.clone(), &handler)
+                        .await?;
+                    control.record_completed_batch(VectorMaintenanceTaskType::TextBuild);
+                    vec![result]
                 }
                 VectorMaintenanceKind::AnnBuild => {
                     #[cfg(any(test, feature = "test-support"))]
                     let fault_context =
                         self.maintenance_fault_context(&request, snapshot.info.manifest_version, job, "ann-build");
                     let handler = Arc::new(self.handler(Some(request)));
-                    let operation = dataset::build_ann(snapshot.dataset.clone(), &self.inner.index, handler.clone(), &control);
+                    let operation =
+                        dataset::build_ann_with_kinds(snapshot.dataset.clone(), &self.inner.index, handler.clone(), &control);
                     #[cfg(any(test, feature = "test-support"))]
                     let operation = crate::fault_test::with_ann_context(fault_context, operation);
                     match operation.await {
@@ -3313,10 +3450,14 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                                 .maintenance_no_work(&work, VectorMaintenanceNoWorkReason::NoCandidates)
                                 .await;
                         }
-                        Ok(Some(_)) => {
+                        Ok(Some((_, built_kinds))) => {
                             let result = self
                                 .maintenance_stage_result(&work, &control, "ann-build", base_record.clone(), &handler)
                                 .await?;
+                            control.record_completed_batch(VectorMaintenanceTaskType::AnnBuild);
+                            for kind in built_kinds {
+                                control.record_index_build_completed(kind);
+                            }
                             vec![result]
                         }
                         Err(error) => return Err(maintenance_execution_error(error)),
@@ -3392,6 +3533,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                     let rewritten = self
                         .maintenance_stage_result(&work, &control, "rewrite", reserve_head, rewrite)
                         .await?;
+                    control.record_completed_batch(VectorMaintenanceTaskType::Compaction);
                     vec![reserve, rewritten]
                 }
                 _ => unreachable!(),
@@ -3467,12 +3609,19 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             {
                 return Err(TableCatalogStoreError::Unavailable("stage log does not prove the publication".into()).into());
             }
+            control.record_manifest_version(published.manifest_version);
+            if let Some(published_head) = handler.published_record.get() {
+                control.record_published_generation(*published_head.generation());
+            }
             let reference = if *work.snapshot().job().kind() == VectorMaintenanceKind::TextBuild {
                 if let (Some(previous), Some(next)) = (&self.inner.index.search.build, &published.index.search.build)
                     && previous.id == next.id
                     && previous.completed_batches.checked_add(1) == Some(next.completed_batches)
                 {
                     control.record_text_progress(next.id, next.completed_batches);
+                }
+                if self.inner.index.search.build.is_some() && published.index.search.build.is_none() {
+                    control.record_index_build_completed(VectorIndexKind::FullText);
                 }
                 // Bucket retirement verifies this attempt's canonical commit log path.
                 reference
@@ -3504,6 +3653,7 @@ fn maintenance_execution_error(error: impl Into<DatasetError>) -> crate::table_c
     let stopped = std::iter::successors(Some(root), |cause| cause.source()).any(|cause| {
         matches!(cause.downcast_ref::<DatasetError>(), Some(DatasetError::Budget(Stopped)))
             || matches!(cause.downcast_ref::<LanceManifestError>(), Some(LanceManifestError::Budget(Stopped)))
+            || matches!(cause.downcast_ref::<crate::table_catalog::VectorMaintenanceBudgetError>(), Some(Stopped))
     });
     let category = if error.is_definite_conflict() {
         VectorMaintenanceFailureCode::Conflict

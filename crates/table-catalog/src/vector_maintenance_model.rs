@@ -432,7 +432,7 @@ maintenance_record! { VectorMaintenanceJobV1 {
     job_id: Uuid => job_id,
     resource: VectorMaintenanceResourceV1 => resource,
     kind: VectorMaintenanceKind => kind,
-    origin: VectorMaintenanceOrigin,
+    origin: VectorMaintenanceOrigin => origin,
     request_id: Uuid,
     spec_sha256: String,
     revision: Uuid => revision,
@@ -449,7 +449,7 @@ maintenance_record! { VectorMaintenanceJobV1 {
     updated_at: String,
     next_retry_at: Option<String> => next_retry_at,
     finished_at: Option<String>,
-    failure: Option<VectorMaintenanceFailureCode>,
+    failure: Option<VectorMaintenanceFailureCode> => failure,
     result_ref: Option<CatalogMetadataRefRecordV1> => result_ref,
 } }
 

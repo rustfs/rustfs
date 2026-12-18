@@ -152,6 +152,26 @@ const BYTE_SIZE_HISTOGRAM_BUCKETS: &[f64] = &[
     68_719_476_736.0,
 ];
 
+// Row-count boundaries for `rustfs_vector_*_rows` histograms, aligned with S3 Vectors
+// adaptive index thresholds (1,024 IVF_FLAT, 10,000 Key BTree, 25,000 IVF_SQ) up to 16M rows.
+const VECTOR_ROW_COUNT_HISTOGRAM_BUCKETS: &[f64] = &[
+    0.0,
+    1.0,
+    4.0,
+    16.0,
+    64.0,
+    256.0,
+    1_024.0,
+    4_096.0,
+    10_000.0,
+    25_000.0,
+    65_536.0,
+    262_144.0,
+    1_048_576.0,
+    4_194_304.0,
+    16_777_216.0,
+];
+
 const DEFAULT_OTLP_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const OTEL_EXPORTER_OTLP_TIMEOUT: &str = "OTEL_EXPORTER_OTLP_TIMEOUT";
 const OTEL_EXPORTER_OTLP_TRACES_TIMEOUT: &str = "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT";
@@ -571,11 +591,19 @@ fn build_meter_provider(
     Ok(Some(provider))
 }
 
+/// Apply RustFS's explicit histogram bucket views for duration (`_seconds` / internode `_ms`),
+/// byte-size (`_bytes`), and vector row-count (`rustfs_vector_*_rows`) instruments.
+pub fn default_histogram_view(instrument: &Instrument) -> Option<Stream> {
+    duration_histogram_view(instrument)
+}
+
 fn duration_histogram_view(instrument: &Instrument) -> Option<Stream> {
     if !matches!(instrument.kind(), opentelemetry_sdk::metrics::InstrumentKind::Histogram) {
         return None;
     }
-    let boundaries = duration_histogram_buckets(instrument.name()).or_else(|| byte_size_histogram_buckets(instrument.name()))?;
+    let boundaries = duration_histogram_buckets(instrument.name())
+        .or_else(|| byte_size_histogram_buckets(instrument.name()))
+        .or_else(|| vector_row_count_histogram_buckets(instrument.name()))?;
 
     Stream::builder()
         .with_aggregation(Aggregation::ExplicitBucketHistogram {
@@ -602,6 +630,10 @@ fn duration_histogram_buckets(name: &str) -> Option<&'static [f64]> {
 
 fn byte_size_histogram_buckets(name: &str) -> Option<&'static [f64]> {
     (name.starts_with("rustfs_") && name.ends_with("_bytes")).then_some(BYTE_SIZE_HISTOGRAM_BUCKETS)
+}
+
+fn vector_row_count_histogram_buckets(name: &str) -> Option<&'static [f64]> {
+    (name.starts_with("rustfs_vector_") && name.ends_with("_rows")).then_some(VECTOR_ROW_COUNT_HISTOGRAM_BUCKETS)
 }
 
 /// Build an optional [`SdkLoggerProvider`] for the given log endpoint.
@@ -1461,6 +1493,17 @@ mod tests {
         }
         assert_eq!(checked, names.len(), "byte-size histograms were exported");
         provider.shutdown().expect("stop byte-size histogram test provider");
+    }
+
+    #[test]
+    fn test_vector_row_count_histogram_metric_match_is_scoped() {
+        assert!(VECTOR_ROW_COUNT_HISTOGRAM_BUCKETS.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(
+            vector_row_count_histogram_buckets("rustfs_vector_query_rows"),
+            Some(VECTOR_ROW_COUNT_HISTOGRAM_BUCKETS)
+        );
+        assert!(vector_row_count_histogram_buckets("rustfs_s3_put_object_size_bytes").is_none());
+        assert!(vector_row_count_histogram_buckets("rustfs_table_catalog_commit_rows").is_none());
     }
 
     #[test]

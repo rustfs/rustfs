@@ -84,6 +84,7 @@ impl CatalogManagedCandidateReader for CandidateReader {
         let io = control.acquire_io().await.map_err(budget_error)?;
         let result = reader.read_managed_candidate(bucket, metadata, size, lifecycle).await?;
         drop(io);
+        control.record_io_read(result.as_ref().map_or(0, |object| object.data.len() as u64));
         if let Some(object) = &result {
             let retained = control
                 .reserve_memory(u64::try_from(object.data.capacity()).unwrap_or(u64::MAX))
