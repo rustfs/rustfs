@@ -705,7 +705,14 @@ async fn the_cors_document_is_stored_and_removed(server: RustFSServer) {
             .await,
     );
     assert_eq!(without_claim.sent_claims(), Some(vec![]), "the request left without an integrity claim");
-    assert_eq!(refused(no_integrity_claim), Ok(()));
+    assert_eq!(refused(no_integrity_claim), Err((Some("InvalidRequest".to_owned()), Some(400))));
+    assert_eq!(stored_cors(CORS_BUCKET).await, "", "a missing checksum must not persist the document");
+
+    let retry = put_cors(&root, CORS_BUCKET, cors_document())
+        .checksum_algorithm(aws_sdk_s3::types::ChecksumAlgorithm::Crc32)
+        .send()
+        .await;
+    assert_eq!(refused(outcome(retry)), Ok(()));
     assert_eq!(stored_cors(CORS_BUCKET).await, PERSISTED_CORS);
 
     let mut negative_age = cors_document();

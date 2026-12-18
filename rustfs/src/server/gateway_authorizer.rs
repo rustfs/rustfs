@@ -97,6 +97,28 @@ impl Authorizer for EarlyAuthorizer {
         Box::pin(self.decide_route(context, request))
     }
 
+    fn authorize_route_result<'a>(
+        &'a self,
+        context: &'a GatewayRequestContext<'a>,
+        request: &'a AuthzRequest<'a>,
+    ) -> BoxFuture<'a, Result<Decision, rustfs_gateway::HandlerError>> {
+        Box::pin(async move {
+            let decision = self.decide_route(context, request).await;
+            // Preserve the SigV2 error after route authorization, before Gateway's
+            // generic checksum check can return InvalidRequest during decoding.
+            if decision == Decision::Allow
+                && matches!(context.auth_scheme(), AuthSchemeRef::SigV2Header | AuthSchemeRef::SigV2Presigned)
+                && request.operation.starts_with("Put")
+                && rustfs_gateway::CHECKSUM_REQUIRED_OPERATIONS.contains(&request.operation)
+                && let Some(headers) = context.headers()
+            {
+                super::gateway_handlers::require_sigv2_content_md5(headers, request.operation)
+                    .map_err(super::gateway_handlers::handler_error)?;
+            }
+            Ok(decision)
+        })
+    }
+
     fn authorize_copy_source<'a>(
         &'a self,
         _context: &'a GatewayRequestContext<'a>,
