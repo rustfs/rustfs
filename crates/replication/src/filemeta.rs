@@ -1047,6 +1047,11 @@ pub struct ReplicateObjectInfo {
     pub carried_expected_target_version_ledger: HashMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub carried_expected_expired_retention_rejections: HashMap<String, Option<String>>,
+    /// Durable target statuses captured before any legacy-role status synthesis.
+    /// `None` keeps the compatibility fallback to the in-memory snapshot for
+    /// tasks constructed without a durable capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_target_statuses: Option<HashMap<String, ReplicationStatusType>>,
     /// Durable source metadata captured with the queued attempt, used to fence
     /// writebacks for target version ledgers and expired-retention deadlines.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
