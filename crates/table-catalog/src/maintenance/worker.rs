@@ -603,6 +603,12 @@ where
 
 #[derive(Debug)]
 pub enum VectorMaintenanceWorkerResult {
+    TextRetry {
+        resource: Box<VectorMaintenanceResourceV1>,
+        checkpoint: (Uuid, u64),
+        not_before: OffsetDateTime,
+        diagnostic: Option<Box<VectorMaintenanceExecutionError>>,
+    },
     Finished(VectorMaintenanceJobState),
     Replay(VectorMaintenanceJobState),
     Skipped(VectorMaintenanceNotEligible),
@@ -663,16 +669,48 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
         )?;
         fence.ensure_held()?;
         control.check_admission()?;
-        let job = store.create_vector_text_job(semantic).await?;
+        let job = store
+            .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(semantic)?)
+            .await?;
+        let job_id = *job.job().job_id();
+        let retry = |not_before, diagnostic| VectorMaintenanceWorkerResult::TextRetry {
+            resource: Box::new(resource.clone()),
+            checkpoint,
+            not_before,
+            diagnostic,
+        };
+        if let Some(due) = text_build_retry_deadline(job.job())?
+            && due > OffsetDateTime::now_utc()
+        {
+            return Ok(retry(due, None));
+        }
         control.text_batch_fence = Some(fence.clone());
-        let result = execute_vector_maintenance_job(store, resource, *job.job().job_id(), worker, context, control).await;
+        let result = execute_vector_maintenance_job(store.clone(), resource.clone(), job_id, worker, context, control).await;
         if result.as_ref().is_err_and(VectorMaintenanceExecutionError::is_admission_stop) {
             // A lost batch lock also stops admission. Report it before releasing ownership.
             fence.ensure_held()?;
         }
+        // A failed response may follow a durable update. Only an observed
+        // deadline on this job may rearm the checkpoint's timer.
+        if !matches!(&result, Ok(VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)))
+            && let Ok(Some(latest)) = store.read_vector_maintenance_job(&identity, job_id).await
+            && let Ok(Some(due)) = text_build_retry_deadline(latest.job())
+            && due > OffsetDateTime::now_utc()
+        {
+            return Ok(retry(due, result.err().map(Box::new)));
+        }
         drop(batch);
         result
     })
+}
+
+fn text_build_retry_deadline(job: &VectorMaintenanceJobV1) -> TableCatalogStoreResult<Option<OffsetDateTime>> {
+    let timestamp = match job.state() {
+        VectorMaintenanceJobState::Running => job.lease().as_ref().map(|lease| lease.expires_at()),
+        VectorMaintenanceJobState::RecoveryRequired => job.next_retry_at().as_ref(),
+        _ => None,
+    };
+    timestamp.map(|value| vector_maintenance_timestamp(value)).transpose()
 }
 
 pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(

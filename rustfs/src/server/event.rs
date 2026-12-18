@@ -128,6 +128,7 @@ fn convert_ecstore_event_args(args: EcstoreEventArgs) -> Option<NotifyEventArgs>
         host,
         port,
         user_agent: args.user_agent,
+        multipart_upload_event_data: None,
     })
 }
 

@@ -132,6 +132,7 @@ impl RequestEnvelope {
             .as_mut()
             .and_then(|p| p.service.take())
             .or_else(|| scope.map(|s| s.service().to_owned()));
+        let multipart_sse_conditions = early_parts.as_mut().and_then(|p| p.multipart_sse_conditions.take());
         let head = RequestHead {
             method: context.method().clone(),
             uri,
@@ -141,6 +142,9 @@ impl RequestEnvelope {
             service,
         };
         let mut envelope = Self::from_direct_parts(head, parts);
+        if let Some(conditions) = multipart_sse_conditions {
+            envelope.install_multipart_sse_conditions(conditions);
+        }
         if context.operation() == "PostObject" {
             envelope.mark_gateway_post();
         }

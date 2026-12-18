@@ -366,6 +366,14 @@ impl DiskError {
         Some(io::Error::other(deferred.clone()))
     }
 
+    /// Keep a store error boxed in an I/O error typed across clones: quorum
+    /// aggregation clones the error it reports, and a heal classifies a lock
+    /// quorum loss by its type.
+    pub(crate) fn clone_storage_error_source(error: &io::Error) -> Option<io::Error> {
+        let storage = error.get_ref()?.downcast_ref::<crate::error::StorageError>()?;
+        Some(io::Error::other(storage.clone()))
+    }
+
     pub fn dangling_delete_retry_after(&self) -> Option<std::time::Duration> {
         match self {
             Self::Io(error) => Self::io_error_dangling_delete_retry_after(error),
@@ -747,6 +755,7 @@ impl Clone for DiskError {
                 DiskError::Io(
                     Self::clone_dangling_delete_grace(io_error)
                         .or_else(|| Self::clone_retired_marker_deferred(io_error))
+                        .or_else(|| Self::clone_storage_error_source(io_error))
                         .or_else(|| rustfs_rio::clone_internode_http_io_error(io_error))
                         .and_then(std::io::Error::into_inner)
                         // The helper derives a kind from the source; Clone must retain the original outer kind.

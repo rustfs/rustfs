@@ -74,6 +74,8 @@ Catalog cleanup publishes an immutable retirement authority under `s3vectors/cat
 
 ## Failure and shutdown handling
 
+A text build reuses its durable job while the input and Catalog head stay unchanged. Retries use exponential backoff up to the configured maximum. A worker that exhausts its attempts advances the retry generation under the job lease and uses new stage identities. Restarting a node preserves the retry deadline.
+
 New admissions stop when the worker loses authorization, reaches its concurrency/memory/queue budget, or receives shutdown cancellation. In-flight operations retain their Catalog and storage guards until underlying I/O completes so recorded outcomes reflect actual storage state. Shutdown drains worker handles and propagates nested errors or timeouts; inspect `vector_maintenance_admission` events and `.rustfs.sys` job/retirement records before retrying failed work, and never manually delete uncertain candidate or journal files.
 
 ## Upgrading Vector indexes
@@ -83,6 +85,14 @@ Each new index uses five Arrow columns, including nullable `text_terms` from cre
 Existing four-column Lance `2.2` indexes without text search keep their original schema. Reads, upserts and deletes preserve compatibility with four-column readers. To enable text search on these indexes, export and reload them into new five-column indexes using the procedure below. A reader that only supports four columns cannot open new five-column indexes on rollback.
 
 All Vector nodes must support the same pre-release version tokens and retirement evidence format. For indexes created by an incompatible build, export the index definitions, keys, vectors and metadata with the original build. Pause Vector traffic and maintenance during the transition, recreate those indexes and reload the vectors before resuming traffic. The same restriction applies to rollback. Recreated indexes have new identities and require fresh pagination sessions.
+
+### Preview transition for text build retries
+
+This preview introduces an incompatible Vector maintenance format. The new reader requires `text_retry_generation` on every job and result, including non-text records. Earlier readers reject that field. Text build receipt IDs also change at generation zero. In-place upgrades, mixed-version operation and in-place rollback across this change are unsupported.
+
+Start with a fresh Vector catalog. To keep preview data, pause writes and export index definitions, keys, vectors and metadata with the original build. Drain the original deployment and preserve its catalog. Recreate the indexes on the new deployment, reload the export and verify the data before resuming traffic.
+
+For rollback, the preserved deployment contains only the data from before the switch. If writes have resumed, repeat the export and reload procedure in reverse using a fresh deployment of the earlier build. Otherwise, drain the new deployment and return to the preserved one.
 
 ### Rolling upgrades with compatible Vector formats
 

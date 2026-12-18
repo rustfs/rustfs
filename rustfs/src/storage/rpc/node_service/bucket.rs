@@ -266,7 +266,7 @@ impl NodeService {
         Box::pin(async move {
             debug!("heal bucket");
             let request = request.into_inner();
-            let (options, fenced_pools) = match decode_heal_bucket_rpc_options(&request.options) {
+            let (options, fenced_pools, lifecycle_writer) = match decode_heal_bucket_rpc_options(&request.options) {
                 Ok(options) => options,
                 Err(err) => {
                     return Ok(Response::new(HealBucketResponse {
@@ -277,6 +277,11 @@ impl NodeService {
             };
 
             let result = if request.bucket_incarnation_id.is_empty() {
+                if lifecycle_writer {
+                    return Err(Status::invalid_argument(
+                        "only an incarnation-bound bucket heal can run under the coordinator's lifecycle writer",
+                    ));
+                }
                 self.local_peer
                     .heal_bucket_with_fence(&request.bucket, &options, &fenced_pools)
                     .await
@@ -288,6 +293,8 @@ impl NodeService {
                 let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
                     return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
                 };
+                // Under the coordinator's lifecycle writer, asking for the lifecycle lock
+                // here would wait behind it: validate the local incarnation only.
                 store
                     .heal_local_bucket_at_incarnation(
                         &request.bucket,
@@ -295,6 +302,7 @@ impl NodeService {
                         &options,
                         fenced_pools,
                         self.local_peer.pools.clone(),
+                        lifecycle_writer,
                     )
                     .await
                     .map_err(|error| DiskError::other(error.to_string()))
