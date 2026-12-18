@@ -1523,3 +1523,354 @@ fn get_part_completed_sse_kms_authorization_precedes_part_probe() {
         assert_eq!(allowed.code().as_str(), "NoSuchPart");
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn get_part_active_unversioned_upload_does_not_inherit_published_object_tags() {
+    use crate::app::storage_api::multipart_usecase::authorize_get_part;
+    use crate::storage::authorization::tests::fixture::{request, server_context};
+    use crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG;
+    use rustfs_utils::http::AMZ_OBJECT_TAGGING;
+
+    run_large_stack_test("get-part-active-tags", || async {
+        let store = shared_gating_ecstore().await;
+        let usecase = DefaultMultipartUsecase::with_context(Some(shared_gating_ambient().await));
+        let bucket = format!("get-part-active-tags-{}", Uuid::new_v4().simple());
+        let key = "published-tagged-key";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create test bucket");
+        let mut published = PutObjReader::from_vec(b"published".to_vec());
+        store
+            .put_object(
+                &bucket,
+                key,
+                &mut published,
+                &ObjectOptions {
+                    user_defined: HashMap::from([(AMZ_OBJECT_TAGGING.to_owned(), "state=public".to_owned())]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write tagged published object");
+        let upload = store
+            .new_multipart_upload(&bucket, key, &ObjectOptions::default())
+            .await
+            .expect("create active upload");
+        let upload_id = upload.upload_id;
+        let _ = put_part(&store, &bucket, key, &upload_id, 1, b"active-payload").await;
+
+        let policy = serde_json::json!({"Version":"2012-10-17","Statement":[{
+            "Effect":"Allow","Principal":{"AWS":"*"},
+            "Action":["s3:GetObject","s3:GetIncompleteUpload","s3:GetObjectVersion"],
+            "Resource":format!("arn:aws:s3:::{bucket}/{key}"),
+            "Condition":{"StringEquals":{"s3:ExistingObjectTag/state":"public"}}
+        }]});
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                BUCKET_POLICY_CONFIG,
+                serde_json::to_vec(&policy).expect("serialize active tag policy"),
+            )
+            .await
+            .expect("publish active tag policy");
+
+        let slot = server_context(store.clone());
+        let uri = format!("/{bucket}/{key}?uploadId={upload_id}&partNumber=1");
+        let mut envelope = request(Method::GET).uri(&uri).server_context(&slot).req_info().build();
+        authorize_get_part(&slot, &mut envelope, &bucket, key)
+            .await
+            .expect("pre-lookup authorization can still follow the published object tag");
+        let denied = usecase
+            .execute_get_part(envelope, get_part_input(&bucket, key, &upload_id, 1, None))
+            .await
+            .expect_err("an unpublished active upload has no object tags");
+        assert_eq!(denied.code(), &S3ErrorCode::AccessDenied);
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn get_part_superseded_null_completed_version_uses_null_selector_and_tags() {
+    use crate::app::storage_api::multipart_usecase::authorize_get_part;
+    use crate::storage::authorization::tests::fixture::{request, server_context};
+    use crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG;
+    use rustfs_utils::http::AMZ_OBJECT_TAGGING;
+
+    run_large_stack_test("get-part-null-superseded", || async {
+        let store = shared_gating_ecstore().await;
+        let usecase = DefaultMultipartUsecase::with_context(Some(shared_gating_ambient().await));
+        let bucket = format!("get-part-null-superseded-{}", Uuid::new_v4().simple());
+        let key = "superseded-null-part";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create test bucket");
+        crate::app::bucket_usecase::DefaultBucketUsecase::from_global()
+            .execute_put_bucket_versioning(
+                owned_envelope(Method::PUT),
+                &bucket,
+                Ok(rustfs_gateway_types::persistence::PersistedVersioningConfiguration {
+                    status: Some("Suspended".to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("suspend versioning");
+        let create = CreateMultipartUploadFields {
+            bucket: bucket.clone(),
+            key: key.to_owned(),
+            metadata: None,
+            tagging: Some("state=private".to_owned()),
+            storage_class: None,
+            server_side_encryption: None,
+            sse_customer_algorithm: None,
+            sse_customer_key: None,
+            sse_customer_key_md5: None,
+            ssekms_key_id: None,
+            bucket_key_enabled: None,
+            object_lock_legal_hold_status: None,
+            object_lock_mode: None,
+            object_lock_retain_until_date: None,
+        };
+        let created = usecase
+            .execute_create_multipart_upload(owned_envelope(Method::POST), create, None)
+            .await
+            .expect("create suspended upload");
+        let upload_id = created.upload_id;
+        let part_etag = put_part(&store, &bucket, key, &upload_id, 1, b"null-superseded").await;
+        usecase
+            .execute_complete_multipart_upload(
+                owned_envelope(Method::POST),
+                completion_input(&bucket, key, &upload_id, vec![completion_part(1, Some(part_etag.as_str()))]),
+            )
+            .await
+            .expect("complete suspended upload");
+        crate::app::bucket_usecase::DefaultBucketUsecase::from_global()
+            .execute_put_bucket_versioning(
+                owned_envelope(Method::PUT),
+                &bucket,
+                Ok(rustfs_gateway_types::persistence::PersistedVersioningConfiguration {
+                    status: Some("Enabled".to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("enable versioning after completing the null version");
+        let mut newer = PutObjReader::from_vec(b"newer version".to_vec());
+        store
+            .put_object(
+                &bucket,
+                key,
+                &mut newer,
+                &ObjectOptions {
+                    versioned: true,
+                    user_defined: HashMap::from([(AMZ_OBJECT_TAGGING.to_owned(), "state=public".to_owned())]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write a newer version with a different tag");
+
+        let policy = serde_json::json!({"Version":"2012-10-17","Statement":[{
+            "Effect":"Allow","Principal":{"AWS":"*"},
+            "Action":["s3:GetObject","s3:GetIncompleteUpload","s3:GetObjectVersion"],
+            "Resource":format!("arn:aws:s3:::{bucket}/{key}"),
+            "Condition":{"StringEquals":{"s3:ExistingObjectTag/state":"private"}}
+        }]});
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                BUCKET_POLICY_CONFIG,
+                serde_json::to_vec(&policy).expect("serialize null-version tag policy"),
+            )
+            .await
+            .expect("publish null-version tag policy");
+
+        let slot = server_context(store.clone());
+        let uri = format!("/{bucket}/{key}?uploadId={upload_id}&partNumber=1");
+        let envelope = || request(Method::GET).uri(&uri).server_context(&slot).req_info().build();
+        let mut first = envelope();
+        authorize_get_part(&slot, &mut first, &bucket, key)
+            .await
+            .expect("historical null-version tag allows pre-lookup authorization");
+        let answered = usecase
+            .execute_get_part(first, get_part_input(&bucket, key, &upload_id, 1, None))
+            .await
+            .expect("superseded null completed version stays readable");
+        assert_eq!(answered.output.version_id.as_deref(), Some("null"));
+        assert_eq!(body_bytes(answered.output.body.expect("null-version body")).await, b"null-superseded");
+
+        store
+            .delete_object(
+                &bucket,
+                key,
+                ObjectOptions {
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write a delete marker above the null version");
+        let mut second = envelope();
+        authorize_get_part(&slot, &mut second, &bucket, key)
+            .await
+            .expect("null-version tag allows pre-lookup authorization under a delete marker");
+        let answered = usecase
+            .execute_get_part(second, get_part_input(&bucket, key, &upload_id, 1, None))
+            .await
+            .expect("null completed version stays readable under a delete marker");
+        assert_eq!(answered.output.version_id.as_deref(), Some("null"));
+        assert_eq!(
+            body_bytes(answered.output.body.expect("null-version body under delete marker")).await,
+            b"null-superseded"
+        );
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn get_part_historical_version_policy_allows_before_latest_matches() {
+    use crate::app::storage_api::multipart_usecase::authorize_get_part;
+    use crate::storage::authorization::tests::fixture::{request, server_context};
+    use crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG;
+    use rustfs_utils::http::AMZ_OBJECT_TAGGING;
+
+    run_large_stack_test("get-part-historical-prelookup", || async {
+        let store = shared_gating_ecstore().await;
+        let usecase = DefaultMultipartUsecase::with_context(Some(shared_gating_ambient().await));
+        let bucket = format!("get-part-historical-prelookup-{}", Uuid::new_v4().simple());
+        let key = "historical-version-policy";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create versioned test bucket");
+        crate::app::bucket_usecase::DefaultBucketUsecase::from_global()
+            .execute_put_bucket_versioning(
+                owned_envelope(Method::PUT),
+                &bucket,
+                Ok(rustfs_gateway_types::persistence::PersistedVersioningConfiguration {
+                    status: Some("Enabled".to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("enable versioning");
+        let create = CreateMultipartUploadFields {
+            bucket: bucket.clone(),
+            key: key.to_owned(),
+            metadata: None,
+            tagging: Some("state=private".to_owned()),
+            storage_class: None,
+            server_side_encryption: None,
+            sse_customer_algorithm: None,
+            sse_customer_key: None,
+            sse_customer_key_md5: None,
+            ssekms_key_id: None,
+            bucket_key_enabled: None,
+            object_lock_legal_hold_status: None,
+            object_lock_mode: None,
+            object_lock_retain_until_date: None,
+        };
+        let created = usecase
+            .execute_create_multipart_upload(owned_envelope(Method::POST), create, None)
+            .await
+            .expect("create versioned upload");
+        let upload_id = created.upload_id;
+        let version_id = created.version_id.expect("versioned create returns a version id");
+        let part_etag = put_part(&store, &bucket, key, &upload_id, 1, b"historical-payload").await;
+        store
+            .clone()
+            .complete_multipart_upload(
+                &bucket,
+                key,
+                &upload_id,
+                vec![CompletePart {
+                    part_num: 1,
+                    etag: Some(part_etag),
+                    ..Default::default()
+                }],
+                &ObjectOptions {
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("complete versioned upload");
+        let mut newer = PutObjReader::from_vec(b"newer version".to_vec());
+        store
+            .put_object(
+                &bucket,
+                key,
+                &mut newer,
+                &ObjectOptions {
+                    versioned: true,
+                    user_defined: HashMap::from([(AMZ_OBJECT_TAGGING.to_owned(), "state=public".to_owned())]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write a newer version with a different tag");
+
+        let actions = ["s3:GetObject", "s3:GetIncompleteUpload", "s3:GetObjectVersion"];
+        let tag_policy = serde_json::json!({"Version":"2012-10-17","Statement":[{
+            "Effect":"Allow","Principal":{"AWS":"*"},
+            "Action":actions,
+            "Resource":format!("arn:aws:s3:::{bucket}/{key}"),
+            "Condition":{"StringEquals":{"s3:ExistingObjectTag/state":"private"}}
+        }]});
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                BUCKET_POLICY_CONFIG,
+                serde_json::to_vec(&tag_policy).expect("serialize historical tag policy"),
+            )
+            .await
+            .expect("publish historical tag policy");
+        let slot = server_context(store.clone());
+        let uri = format!("/{bucket}/{key}?uploadId={upload_id}&partNumber=1");
+        let envelope = || request(Method::GET).uri(&uri).server_context(&slot).req_info().build();
+        let mut tagged = envelope();
+        authorize_get_part(&slot, &mut tagged, &bucket, key)
+            .await
+            .expect("historical tag policy allows pre-lookup authorization");
+        let answered = usecase
+            .execute_get_part(tagged, get_part_input(&bucket, key, &upload_id, 1, None))
+            .await
+            .expect("historical version tag policy serves the completed part");
+        assert_eq!(answered.output.version_id.as_deref(), Some(version_id.as_str()));
+        assert_eq!(
+            body_bytes(answered.output.body.expect("historical tagged body")).await,
+            b"historical-payload"
+        );
+
+        let version_policy = serde_json::json!({"Version":"2012-10-17","Statement":[{
+            "Effect":"Allow","Principal":{"AWS":"*"},
+            "Action":actions,
+            "Resource":format!("arn:aws:s3:::{bucket}/{key}"),
+            "Condition":{"StringEquals":{"s3:versionid":version_id.as_str()}}
+        }]});
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                BUCKET_POLICY_CONFIG,
+                serde_json::to_vec(&version_policy).expect("serialize historical version policy"),
+            )
+            .await
+            .expect("publish historical version policy");
+        let mut versioned = envelope();
+        authorize_get_part(&slot, &mut versioned, &bucket, key)
+            .await
+            .expect("historical version policy allows pre-lookup authorization");
+        let answered = usecase
+            .execute_get_part(versioned, get_part_input(&bucket, key, &upload_id, 1, None))
+            .await
+            .expect("historical version-id policy serves the completed part");
+        assert_eq!(answered.output.version_id.as_deref(), Some(version_id.as_str()));
+        assert_eq!(
+            body_bytes(answered.output.body.expect("historical versioned body")).await,
+            b"historical-payload"
+        );
+    });
+}

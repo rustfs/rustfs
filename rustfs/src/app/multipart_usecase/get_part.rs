@@ -23,8 +23,8 @@ use crate::app::storage_api::multipart_usecase::contract::multipart::{MultipartI
 use crate::app::storage_api::multipart_usecase::sse::{classify_sse_read_response, managed_read_encryption_resolver};
 use crate::app::storage_api::multipart_usecase::storage_class::effective_class;
 use crate::app::storage_api::multipart_usecase::{
-    ActiveMultipartPart, CompletedMultipartObject, GetObjectReader, authorize_get_part_version, validate_bucket_exists,
-    validate_object_key, validate_sse_headers_for_read, validate_ssec_for_read,
+    ActiveMultipartPart, CompletedMultipartObject, GetObjectReader, authorize_get_part_active, authorize_get_part_version,
+    validate_bucket_exists, validate_object_key, validate_sse_headers_for_read, validate_ssec_for_read,
 };
 use bytes::Bytes;
 use futures::{FutureExt as _, future::BoxFuture};
@@ -496,7 +496,7 @@ impl DefaultMultipartUsecase {
                 }
             };
             let active_version = storage_version_selector(info.version_id.as_deref());
-            authorize_get_part_version(&mut envelope, bucket, key, active_version.as_deref()).await?;
+            authorize_get_part_active(&mut envelope, bucket, key, active_version.as_deref()).await?;
             validate_sse_headers_for_read(&info.user_defined, envelope.headers())?;
             let (_, sse_customer_key, sse_customer_key_md5) = extract_ssec_params_from_headers(envelope.headers())?;
             validate_ssec_for_read(&info.user_defined, sse_customer_key.as_ref(), sse_customer_key_md5.as_ref())?;

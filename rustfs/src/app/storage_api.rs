@@ -1907,7 +1907,7 @@ pub(crate) mod object_meta_usecase {
 pub(crate) mod multipart_usecase {
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::access_consumer::authorize_get_part;
-    pub(crate) use crate::storage::storage_api::access_consumer::authorize_get_part_version;
+    pub(crate) use crate::storage::storage_api::access_consumer::{authorize_get_part_active, authorize_get_part_version};
 
     pub(crate) mod contract {
         #[cfg(test)]

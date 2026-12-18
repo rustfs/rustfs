@@ -27,10 +27,11 @@ use crate::storage::authorization::*;
 use crate::storage::authorization_actions::list_parts_authorize_action;
 use crate::storage::options::destination_version_id;
 use crate::storage::storage_api::runtime_sources_consumer::{ServerContextSlot, runtime_sources};
+use crate::storage::{ObjectOptions, StorageError};
 use futures::future::BoxFuture;
 use rustfs_policy::policy::Args;
 use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
-use rustfs_s3_types::{S3Error, S3Result};
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 use rustfs_utils::http::SUFFIX_INCLUDE_DELETED;
 use rustfs_utils::http::get_header;
 use sha2::{Digest, Sha256};
@@ -151,10 +152,185 @@ fn authorize_get_part_erased<'a>(
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         let bucket_generation = load_bucket_generation(server_ctx, req, bucket).await;
-        authorize_get_part_target(req, bucket, key, None).await?;
+        authorize_get_part_request(req, bucket, key).await?;
         req.install_bucket_generation(bucket_generation?);
         Ok(())
     })
+}
+
+#[derive(Clone, Copy)]
+enum GetPartAuthorization<'a> {
+    Active { version_id: Option<&'a str> },
+    Completed { version_id: Option<&'a str> },
+    Unresolved,
+}
+
+enum ResolvedGetPartAuthorization {
+    Active(Option<String>),
+    Completed(Option<String>),
+    Unresolved,
+}
+
+fn normalize_get_part_version_id(version_id: Option<&str>) -> Option<String> {
+    version_id.map(|version_id| {
+        if version_id.eq_ignore_ascii_case("null") {
+            uuid::Uuid::nil().to_string()
+        } else {
+            version_id.to_owned()
+        }
+    })
+}
+
+fn request_upload_id<R: AuthorizationRequest + ?Sized>(req: &R) -> Option<String> {
+    let query = req.uri().query()?;
+    let (_, value) = url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "uploadId")?;
+    let upload_id = value.into_owned();
+    let plausible = !upload_id.is_empty()
+        && !upload_id.starts_with(['/', '\\'])
+        && !upload_id.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+        && !upload_id.split(['/', '\\']).any(|segment| segment == "..");
+    plausible.then_some(upload_id)
+}
+
+async fn resolve_get_part_authorization<R: AuthorizationRequest + ?Sized>(
+    req: &R,
+    bucket: &str,
+    key: &str,
+) -> ResolvedGetPartAuthorization {
+    let Some(upload_id) = request_upload_id(req) else {
+        return ResolvedGetPartAuthorization::Unresolved;
+    };
+    let Ok(store) = request_object_store(req) else {
+        return ResolvedGetPartAuthorization::Unresolved;
+    };
+    let opts = ObjectOptions::default();
+    // Resolution only refines a provisional denial. Any lookup failure leaves
+    // that denial in place instead of replacing it with a storage error.
+    match store.lookup_multipart_part_binding(bucket, key, &upload_id, &opts).await {
+        Ok((info, Some(_owner))) => {
+            ResolvedGetPartAuthorization::Active(normalize_get_part_version_id(info.version_id.as_deref()))
+        }
+        Ok((_, None)) | Err(StorageError::InvalidUploadID(..)) | Err(StorageError::MalformedUploadID(..)) => {
+            match store.lookup_completed_multipart_object(bucket, key, &upload_id, &opts).await {
+                Ok(Some(completed)) => {
+                    ResolvedGetPartAuthorization::Completed(completed.info.version_id.map(|version_id| version_id.to_string()))
+                }
+                _ => ResolvedGetPartAuthorization::Unresolved,
+            }
+        }
+        Err(_) => ResolvedGetPartAuthorization::Unresolved,
+    }
+}
+
+async fn authorize_get_part_actions<R: AuthorizationRequest + ?Sized>(
+    req: &mut R,
+    bucket: &str,
+    key: &str,
+    authorization: GetPartAuthorization<'_>,
+) -> S3Result<()> {
+    let version_id = match authorization {
+        GetPartAuthorization::Active { version_id } | GetPartAuthorization::Completed { version_id } => version_id,
+        GetPartAuthorization::Unresolved => None,
+    };
+    let req_info = req_info_mut(req)?;
+    req_info.bucket = Some(bucket.to_owned());
+    req_info.object = Some(key.to_owned());
+    req_info.version_id = version_id.map(str::to_owned);
+    match authorization {
+        GetPartAuthorization::Active { .. } => {
+            req.install_object_tag_conditions(ObjectTagConditions::new(bucket, key, version_id, HashMap::new()));
+        }
+        GetPartAuthorization::Completed { .. } => {
+            let _ = req.take_object_tag_conditions();
+        }
+        GetPartAuthorization::Unresolved => {}
+    }
+
+    for action in [
+        S3Action::GetObjectAction,
+        S3Action::GetIncompleteUploadAction,
+        S3Action::GetObjectVersionAction,
+    ] {
+        authorize_request(req, Action::S3Action(action)).await?;
+    }
+    Ok(())
+}
+
+/// Authorizes the GetPart actions before the upload has been resolved.
+///
+/// A versionless allow is sufficient because the use case re-authorizes against
+/// the resolved upload before serving a part. A versionless denial is retried
+/// against the upload's actual version and object tags, so policies that allow
+/// a historical completed version are not refused while the current latest
+/// version or a delete marker does not match.
+pub(crate) fn authorize_get_part_request<'a, R: AuthorizationRequest + ?Sized>(
+    req: &'a mut R,
+    bucket: &'a str,
+    key: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let (suppress_log, suppress_audit) = {
+            let info = req_info_ref(req)?;
+            (info.suppress_denial_log, info.suppress_denial_audit)
+        };
+        {
+            let info = req_info_mut(req)?;
+            info.suppress_denial_log = true;
+            info.suppress_denial_audit = true;
+        }
+        let provisional = authorize_get_part_actions(req, bucket, key, GetPartAuthorization::Unresolved).await;
+        {
+            let info = req_info_mut(req)?;
+            info.suppress_denial_log = suppress_log;
+            info.suppress_denial_audit = suppress_audit;
+        }
+        match provisional {
+            Ok(()) => return Ok(()),
+            Err(error) if error.code() != &S3ErrorCode::AccessDenied => return Err(error),
+            Err(_) => {}
+        }
+
+        let resolved = resolve_get_part_authorization(req, bucket, key).await;
+        match resolved {
+            ResolvedGetPartAuthorization::Active(version_id) => {
+                authorize_get_part_actions(
+                    req,
+                    bucket,
+                    key,
+                    GetPartAuthorization::Active {
+                        version_id: version_id.as_deref(),
+                    },
+                )
+                .await
+            }
+            ResolvedGetPartAuthorization::Completed(version_id) => {
+                authorize_get_part_actions(
+                    req,
+                    bucket,
+                    key,
+                    GetPartAuthorization::Completed {
+                        version_id: version_id.as_deref(),
+                    },
+                )
+                .await
+            }
+            ResolvedGetPartAuthorization::Unresolved => {
+                authorize_get_part_actions(req, bucket, key, GetPartAuthorization::Unresolved).await
+            }
+        }
+    })
+}
+
+/// Re-checks the three GetPart actions against an active upload. An unpublished
+/// upload has no object tags, so ExistingObjectTag conditions must not resolve
+/// the current published object at the same key.
+pub(crate) fn authorize_get_part_active<'a, R: AuthorizationRequest + ?Sized>(
+    req: &'a mut R,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move { authorize_get_part_actions(req, bucket, key, GetPartAuthorization::Active { version_id }).await })
 }
 
 /// Re-checks the three GetPart actions against the object version a completed
@@ -167,28 +343,7 @@ pub(crate) fn authorize_get_part_version<'a, R: AuthorizationRequest + ?Sized>(
     key: &'a str,
     version_id: Option<&'a str>,
 ) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move { authorize_get_part_target(req.as_dyn_mut(), bucket, key, version_id).await })
-}
-
-async fn authorize_get_part_target<R: AuthorizationRequest + ?Sized>(
-    req: &mut R,
-    bucket: &str,
-    key: &str,
-    version_id: Option<&str>,
-) -> S3Result<()> {
-    let req_info = req_info_mut(req)?;
-    req_info.bucket = Some(bucket.to_owned());
-    req_info.object = Some(key.to_owned());
-    req_info.version_id = version_id.map(str::to_owned);
-
-    for action in [
-        S3Action::GetObjectAction,
-        S3Action::GetIncompleteUploadAction,
-        S3Action::GetObjectVersionAction,
-    ] {
-        authorize_request(req, Action::S3Action(action)).await?;
-    }
-    Ok(())
+    Box::pin(async move { authorize_get_part_actions(req, bucket, key, GetPartAuthorization::Completed { version_id }).await })
 }
 
 /// Authorizes Abort on the object and installs the bucket generation captured before the decision.

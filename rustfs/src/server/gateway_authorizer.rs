@@ -38,6 +38,7 @@ use crate::server::gateway_handlers::{
 use crate::server::gateway_stack::{AuthorizedReadProof, EarlyAuthHandoff, EarlyEnvelopeParts, OwnedKeystoneIdentity};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::access::access_owned::bucket_core::authorize_delete_bucket;
+use crate::storage_api::server::http::access::access_owned::listing_multipart::authorize_get_part_request;
 use crate::storage_api::server::http::access::access_owned::object_commit::{has_non_empty_request_tags, write_tagging_action};
 use crate::storage_api::server::http::access::access_owned::object_misc::{
     authorize_select_object_content, decide_delete_object,
@@ -511,16 +512,8 @@ fn evaluate<'a>(
             authorize_object_request(route, bucket, key, None, action).await
         }),
         Eval::GetPart => Box::pin(async move {
-            for s3_action in [
-                S3Action::GetObjectAction,
-                S3Action::GetIncompleteUploadAction,
-                S3Action::GetObjectVersionAction,
-            ] {
-                let action = Action::S3Action(s3_action);
-                arm(route, action);
-                authorize_object_request(route, bucket, key, None, action).await?;
-            }
-            Ok(())
+            route.evaluate_table = true;
+            authorize_get_part_request(route, bucket, key).await
         }),
     }
 }

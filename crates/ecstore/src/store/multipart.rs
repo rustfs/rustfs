@@ -1093,9 +1093,15 @@ impl ECStore {
         opts: &ObjectOptions,
     ) -> Result<Option<CompletedMultipartObject>> {
         check_list_parts_args(bucket, object, upload_id)?;
+        let (opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
+        let metadata_sys = crate::bucket::metadata_sys::bucket_metadata_sys_of(&self.ctx)?;
+        let metadata_sys = metadata_sys.read().await.clone();
+        let (versioning, _) = metadata_sys.get_versioning_config(bucket).await?;
+        // Derive null-version semantics from the current bucket configuration;
+        // `FileInfo.versioned` is a read option rather than persisted state.
+        let versioned = crate::bucket::versioning::VersioningApi::versioned(&versioning, object);
         let encoded_object = encode_dir_object_ref(object);
         let object = encoded_object.as_ref();
-        let (opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
         let order = if self.single_pool() {
             vec![0]
         } else {
@@ -1111,7 +1117,7 @@ impl ECStore {
                 .find_completed_multipart_fileinfo(bucket, object, upload_id, &scan_opts, false)
                 .await?
             {
-                let info = ObjectInfo::from_file_info(&fi, bucket, object, fi.versioned);
+                let info = ObjectInfo::from_file_info(&fi, bucket, object, versioned);
                 return Ok(Some(CompletedMultipartObject { info }));
             }
         }
