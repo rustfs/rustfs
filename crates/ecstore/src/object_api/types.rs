@@ -1310,6 +1310,259 @@ impl std::fmt::Debug for GetObjectSink {
     }
 }
 
+struct ChunkPipeState {
+    chunks: std::collections::VecDeque<Bytes>,
+    queued_bytes: usize,
+    capacity: usize,
+    producer_closed: bool,
+    consumer_closed: bool,
+    producer_waker: Option<std::task::Waker>,
+    consumer_waker: Option<std::task::Waker>,
+}
+
+struct ChunkPipeProducerHandle {
+    state: Arc<parking_lot::Mutex<ChunkPipeState>>,
+}
+
+impl Drop for ChunkPipeProducerHandle {
+    fn drop(&mut self) {
+        let waker = {
+            let mut state = self.state.lock();
+            state.producer_closed = true;
+            state.consumer_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+struct ChunkPipeAsyncWriter {
+    producer: Arc<ChunkPipeProducerHandle>,
+}
+
+impl tokio::io::AsyncWrite for ChunkPipeAsyncWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        let (room, waker) = {
+            let mut state = self.producer.state.lock();
+            if state.consumer_closed {
+                return std::task::Poll::Ready(Err(crate::diagnostics::get::mark_get_object_downstream_closed(
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "GetObject chunk receiver closed"),
+                )));
+            }
+            if state.queued_bytes > 0 && state.queued_bytes >= state.capacity {
+                state.producer_waker = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            let room = if state.queued_bytes == 0 {
+                buf.len()
+            } else {
+                (state.capacity - state.queued_bytes).max(1).min(buf.len())
+            };
+            let chunk = Bytes::copy_from_slice(&buf[..room]);
+            state.queued_bytes = state.queued_bytes.saturating_add(chunk.len());
+            state.chunks.push_back(chunk);
+            (room, state.consumer_waker.take())
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        std::task::Poll::Ready(Ok(room))
+    }
+
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let waker = {
+            let mut state = self.producer.state.lock();
+            state.producer_closed = true;
+            state.consumer_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+struct ChunkPipeShardEmitter {
+    producer: Arc<ChunkPipeProducerHandle>,
+}
+
+impl crate::erasure::codec::shard_emit::ShardEmitter for ChunkPipeShardEmitter {
+    fn accepts_heap_shards(&self) -> bool {
+        true
+    }
+
+    fn poll_emit_shard(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        shard: &mut Option<crate::erasure::codec::shard_buf::ShardBuf>,
+        range: std::ops::Range<usize>,
+    ) -> std::task::Poll<std::io::Result<bool>> {
+        self.poll_emit_shard_observed(cx, shard, range, &mut |_| {})
+    }
+
+    fn poll_emit_shard_observed(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        shard: &mut Option<crate::erasure::codec::shard_buf::ShardBuf>,
+        range: std::ops::Range<usize>,
+        on_accept: &mut dyn FnMut(&[u8]),
+    ) -> std::task::Poll<std::io::Result<bool>> {
+        let Some(shard_ref) = shard.as_ref() else {
+            return std::task::Poll::Ready(Ok(false));
+        };
+        if range.start > range.end || range.end > shard_ref.len() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "shard range exceeds shard length",
+            )));
+        }
+        let waker = {
+            let mut state = self.producer.state.lock();
+            if state.consumer_closed {
+                return std::task::Poll::Ready(Err(crate::diagnostics::get::mark_get_object_downstream_closed(
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "GetObject chunk receiver closed"),
+                )));
+            }
+            let emit_len = range.len();
+            if state.queued_bytes > 0 && state.queued_bytes.saturating_add(emit_len) > state.capacity {
+                state.producer_waker = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            let Some(shard_buf) = shard.as_mut() else {
+                return std::task::Poll::Ready(Ok(false));
+            };
+            on_accept(&shard_buf[range.clone()]);
+            let chunk = shard_buf.take_slice_as_bytes(range);
+            if !chunk.is_empty() {
+                state.queued_bytes = state.queued_bytes.saturating_add(chunk.len());
+                state.chunks.push_back(chunk);
+            }
+            state.consumer_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        std::task::Poll::Ready(Ok(true))
+    }
+}
+
+/// Close-on-drop handle paired with [`GetObjectChunkReceiver`] so retiring an
+/// outer disk-read lease wakes a parked chunk producer immediately.
+pub struct GetObjectChunkAbortHandle {
+    state: Arc<parking_lot::Mutex<ChunkPipeState>>,
+}
+
+impl Drop for GetObjectChunkAbortHandle {
+    fn drop(&mut self) {
+        let waker = {
+            let mut state = self.state.lock();
+            state.consumer_closed = true;
+            state.chunks.clear();
+            state.queued_bytes = 0;
+            state.producer_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// Zero-copy [`Bytes`] chunk receiver paired with [`new_get_object_chunk_sink`].
+pub struct GetObjectChunkReceiver {
+    state: Arc<parking_lot::Mutex<ChunkPipeState>>,
+}
+
+impl GetObjectChunkReceiver {
+    pub fn abort_handle(&self) -> GetObjectChunkAbortHandle {
+        GetObjectChunkAbortHandle {
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    pub fn poll_next_chunk(&mut self, cx: &mut std::task::Context<'_>, max_len: usize) -> std::task::Poll<Option<Bytes>> {
+        if max_len == 0 {
+            return std::task::Poll::Ready(None);
+        }
+        let (chunk, producer_waker) = {
+            let mut state = self.state.lock();
+            if let Some(front) = state.chunks.pop_front() {
+                let chunk = if front.len() <= max_len {
+                    state.queued_bytes = state.queued_bytes.saturating_sub(front.len());
+                    front
+                } else {
+                    let head = front.slice(..max_len);
+                    let tail = front.slice(max_len..);
+                    state.chunks.push_front(tail);
+                    state.queued_bytes = state.queued_bytes.saturating_sub(max_len);
+                    head
+                };
+                (Some(chunk), state.producer_waker.take())
+            } else if state.producer_closed {
+                return std::task::Poll::Ready(None);
+            } else {
+                state.consumer_waker = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+        };
+        if let Some(waker) = producer_waker {
+            waker.wake();
+        }
+        std::task::Poll::Ready(chunk)
+    }
+}
+
+impl Drop for GetObjectChunkReceiver {
+    fn drop(&mut self) {
+        let waker = {
+            let mut state = self.state.lock();
+            state.consumer_closed = true;
+            state.chunks.clear();
+            state.queued_bytes = 0;
+            state.producer_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// Creates a bounded zero-copy [`GetObjectSink`] and [`GetObjectChunkReceiver`]
+/// that transfers verified `ShardBuf` slices as `Bytes` without `tokio::io::duplex`
+/// buffer copies.
+pub fn new_get_object_chunk_sink(capacity: usize) -> (GetObjectSink, GetObjectChunkReceiver) {
+    let state = Arc::new(parking_lot::Mutex::new(ChunkPipeState {
+        chunks: std::collections::VecDeque::with_capacity(16),
+        queued_bytes: 0,
+        capacity: capacity.max(64 * 1024),
+        producer_closed: false,
+        consumer_closed: false,
+        producer_waker: None,
+        consumer_waker: None,
+    }));
+    let producer = Arc::new(ChunkPipeProducerHandle {
+        state: Arc::clone(&state),
+    });
+    let writer = GetObjectSinkWriter::with_emitter(
+        Box::new(ChunkPipeAsyncWriter {
+            producer: Arc::clone(&producer),
+        }),
+        Box::new(ChunkPipeShardEmitter { producer }),
+    );
+    (GetObjectSink::new(writer), GetObjectChunkReceiver { state })
+}
+
 /// In-process identity check for a tagged replica version. Never persisted or sent over RPC.
 #[derive(Clone)]
 pub struct ReplicaTagRepairCondition {
@@ -1409,6 +1662,10 @@ pub struct ObjectOptions {
     /// This transient value is never serialized or persisted.
     #[doc(hidden)]
     pub metadata_cache_fence_proof: Option<Arc<rustfs_lock::CacheFenceProof>>,
+    /// Read-quorum proof captured from the fixed store namespace guard to
+    /// fence multi-pool object location hints across nodes. Never persisted.
+    #[doc(hidden)]
+    pub pool_location_fence_proof: Option<Arc<rustfs_lock::CacheFenceProof>>,
 
     pub versioned: bool,
     pub version_suspended: bool,
@@ -1824,6 +2081,11 @@ impl ObjectOptions {
     pub(crate) fn add_metadata_cache_read_guard(&mut self, guard: &rustfs_lock::NamespaceLockGuard) {
         self.add_namespace_lock_guard(guard);
         self.metadata_cache_fence_proof = guard.cache_fence_proof().cloned().map(Arc::new);
+    }
+
+    pub(crate) fn add_pool_location_read_guard(&mut self, guard: &rustfs_lock::NamespaceLockGuard) {
+        self.add_namespace_lock_guard(guard);
+        self.pool_location_fence_proof = guard.cache_fence_proof().cloned().map(Arc::new);
     }
 
     pub fn add_bucket_lifecycle_lock_guard(&mut self, guard: &rustfs_lock::NamespaceLockGuard) {

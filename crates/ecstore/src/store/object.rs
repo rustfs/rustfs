@@ -3638,6 +3638,7 @@ impl ECStore {
         let mut opts = opts.clone();
         opts.metadata_cache_safe = false;
         opts.metadata_cache_fence_proof = None;
+        opts.pool_location_fence_proof = None;
         Ok(if self.single_pool() {
             let pool = Arc::clone(&self.pools[0]);
             let metadata = pool.prepare_get_object_reader_metadata(bucket, object, &opts).await?;
@@ -3828,6 +3829,7 @@ impl ECStore {
         };
         attempt.observe(&result);
         let guard = result.map_err(|err| Self::map_namespace_lock_error(bucket, object, "write", err))?;
+        self.invalidate_pool_location_hint(bucket, object);
         let owner = diag_enabled.then(|| ns_lock.owner().to_string());
         log_object_lock_acquire_if_slow(
             op,
@@ -4020,9 +4022,16 @@ impl ECStore {
         let acquire_start = Instant::now();
         let timeout = get_lock_acquire_timeout();
         let mut attempt = ObjectLockAttempt::start(op, bucket, object, opts.version_id.as_deref(), &ns_lock, "read", timeout);
+        let is_dist_erasure = self.ctx.is_dist_erasure().await;
         let distributed_cache_proof =
-            crate::set_disk::is_get_object_metadata_cache_distributed_proof_enabled() && self.ctx.is_dist_erasure().await;
-        let result = if distributed_cache_proof {
+            crate::set_disk::is_get_object_metadata_cache_distributed_proof_enabled() && is_dist_erasure;
+        let distributed_pool_hint_proof = is_dist_erasure
+            && !self.single_pool()
+            && !opts.versioned
+            && !opts.version_suspended
+            && opts.version_id.is_none()
+            && !is_meta_bucketname(bucket);
+        let result = if distributed_cache_proof || distributed_pool_hint_proof {
             ns_lock.get_read_lock_with_cache_fence(timeout).await
         } else {
             ns_lock.get_read_lock(timeout).await
@@ -4043,6 +4052,9 @@ impl ECStore {
         opts.metadata_cache_safe = true;
         if distributed_cache_proof {
             opts.add_metadata_cache_read_guard(&guard);
+        }
+        if distributed_pool_hint_proof {
+            opts.add_pool_location_read_guard(&guard);
         }
 
         Ok(Some(
@@ -5568,10 +5580,13 @@ impl ECStore {
                     .await?
             }
         };
-        self.pools[idx]
+        self.invalidate_pool_location_hint(bucket, object);
+        let result = self.pools[idx]
             .get_disks_by_key(object)
             .put_object_in_store(bucket, object, data, opts, self, multipool_commit)
-            .await
+            .await;
+        self.invalidate_pool_location_hint(bucket, object);
+        result
     }
 
     #[instrument(level = "debug", skip(self, data))]
@@ -6219,6 +6234,11 @@ impl ECStore {
                 opts.delete_recovery_work_budget = Some(Arc::new(crate::object_api::DeleteRecoveryWorkBudget::for_disks(disks)));
             }
             let receipt_sink = install_tier_free_version_receipt_sink(&mut opts);
+            self.invalidate_pool_location_hint(bucket, object);
+            let encoded = encode_dir_object(object);
+            if encoded != object {
+                self.invalidate_pool_location_hint(bucket, &encoded);
+            }
             let result = self
                 .handle_delete_object_with_journal_inner_boxed(bucket, object, opts, tier_journal_api)
                 .await;
@@ -7194,6 +7214,9 @@ impl ECStore {
                 v
             })
             .collect();
+        for obj in &objects {
+            self.invalidate_pool_location_hint(bucket, &obj.object_name);
+        }
 
         let mut opts = opts;
         opts.conditional_delete_generations = None;

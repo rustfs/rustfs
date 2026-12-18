@@ -299,6 +299,27 @@ struct HeapShard {
     frame: Option<Bytes>,
 }
 
+struct PooledShardVecSlice {
+    vec: Vec<u8>,
+    range: std::ops::Range<usize>,
+}
+
+impl AsRef<[u8]> for PooledShardVecSlice {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.vec.get(self.range.clone()).unwrap_or(&[])
+    }
+}
+
+impl Drop for PooledShardVecSlice {
+    fn drop(&mut self) {
+        let vec = std::mem::take(&mut self.vec);
+        if vec.capacity() > 0 {
+            crate::erasure::codec::buffer_pool::ec_vec_pool().checkin(vec);
+        }
+    }
+}
+
 impl HeapShard {
     const fn new(buffer: Vec<u8>) -> Self {
         Self { buffer, frame: None }
@@ -414,6 +435,39 @@ impl ShardBuf {
                 heap.buffer
             }
             Storage::Arena { block, len } => block.as_slice(len).to_vec(),
+        }
+    }
+
+    /// Extracts `range` as a zero-copy [`Bytes`] slice while keeping `self`
+    /// recyclable for subsequent stripes.
+    ///
+    /// - When backed by an attached `Bytes` frame (`InMemory` shard), returns
+    ///   `frame.slice(range)` in O(1) without touching `heap.buffer`.
+    /// - When backed by `heap.buffer` (`RemoteDisk` / local file shard), swaps
+    ///   `heap.buffer` with a pooled `Vec<u8>` of matching capacity and wraps
+    ///   the original `Vec<u8>` in a [`Bytes::from_owner`] handle that checks
+    ///   it back into `ec_vec_pool()` once the HTTP socket finishes sending it.
+    pub fn take_slice_as_bytes(&mut self, range: std::ops::Range<usize>) -> Bytes {
+        if range.start >= range.end || range.end > self.len() {
+            if range.is_empty()
+                && let Storage::Heap(heap) = &mut self.storage
+            {
+                heap.frame = None;
+                heap.buffer.clear();
+            }
+            return Bytes::new();
+        }
+        match &mut self.storage {
+            Storage::Heap(heap) => {
+                if let Some(frame) = heap.frame.take() {
+                    return frame.slice(range);
+                }
+                let pool = crate::erasure::codec::buffer_pool::ec_vec_pool();
+                let next_cap = heap.buffer.capacity().max(range.len());
+                let vec = std::mem::replace(&mut heap.buffer, pool.checkout(next_cap));
+                Bytes::from_owner(PooledShardVecSlice { vec, range })
+            }
+            Storage::Arena { block, len } => Bytes::copy_from_slice(&block.as_slice(*len)[range]),
         }
     }
 
@@ -886,5 +940,34 @@ mod tests {
         }
         assert_eq!(&*buf, b"abcde");
         assert_eq!(buf.remaining_mut(), 3);
+    }
+
+    #[test]
+    fn take_slice_as_bytes_preserves_frame_pointer_and_recycles_heap_vec() {
+        let frame = Bytes::from_static(b"0123456789abcdef");
+        let mut frame_buf = ShardBuf::with_heap_capacity(32);
+        frame_buf.append_verified(frame.clone());
+        let sliced = frame_buf.take_slice_as_bytes(3..11);
+        assert_eq!(sliced.as_ref(), b"3456789a");
+        assert_eq!(sliced.as_ptr(), frame.slice(3..11).as_ptr(), "frame slice must stay zero-copy");
+        assert!(frame_buf.is_empty(), "frame slot must be cleared for next stripe");
+        assert!(frame_buf.capacity() >= 32, "scratch Vec capacity must remain intact");
+
+        let mut vec_buf = ShardBuf::with_heap_capacity(64 * 1024);
+        vec_buf.extend_from_slice(&[0x5Au8; 16 * 1024]);
+        let original_ptr = vec_buf[128..].as_ptr();
+        let owned = vec_buf.take_slice_as_bytes(128..1024);
+        assert_eq!(owned.len(), 896);
+        assert!(owned.iter().all(|&b| b == 0x5A));
+        assert_eq!(owned.as_ptr(), original_ptr, "heap Vec slice must wrap original allocation without copy");
+        assert!(vec_buf.is_empty(), "replacement heap buffer must start empty");
+        assert!(vec_buf.capacity() >= 64 * 1024, "replacement heap buffer must retain shard capacity");
+        drop(owned);
+
+        assert!(vec_buf.take_slice_as_bytes(5..5).is_empty());
+        assert!(
+            vec_buf.take_slice_as_bytes(0..1).is_empty(),
+            "out-of-bounds range must return empty Bytes"
+        );
     }
 }

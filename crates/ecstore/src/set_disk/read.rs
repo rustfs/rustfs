@@ -2952,7 +2952,8 @@ impl SetDisks {
                     .metadata
                     .keys()
                     .any(|key| rustfs_utils::http::is_object_encryption_marker(key))
-                && !crate::erasure::codec::shard_emit::shard_emitter_offered())
+                && (!crate::erasure::codec::shard_emit::shard_emitter_offered()
+                    || crate::erasure::codec::shard_emit::shard_emitter_accepts_heap()))
             .then(|| parse_plain_md5_hex(&fi.parts[current_part].etag))
             .flatten();
 
@@ -2969,9 +2970,8 @@ impl SetDisks {
                 use tokio::io::AsyncWriteExt as _;
 
                 let mut staged = Vec::with_capacity(part_length);
-                let mut outcome = erasure
-                    .clone()
-                    .decode_with_stripe_handles_and_reopeners_with_diagnostics(
+                let mut outcome = crate::erasure::codec::shard_emit::without_shard_emitter(
+                    erasure.clone().decode_with_stripe_handles_and_reopeners_with_diagnostics(
                         &mut staged,
                         readers,
                         part_offset,
@@ -2980,8 +2980,9 @@ impl SetDisks {
                         read_costs,
                         deferred_stripe_handles,
                         deferred_reopeners,
-                    )
-                    .await;
+                    ),
+                )
+                .await;
                 if outcome.error.is_none() && outcome.written == part_length {
                     if outcome.exact_quorum && rustfs_utils::hash::FastMd5::digest(&staged) != expected_digest {
                         outcome.written = 0;
@@ -3009,7 +3010,7 @@ impl SetDisks {
                 let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer, &exact_quorum_signal, mode);
                 let mut outcome = erasure
                     .clone()
-                    .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
+                    .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal_observed(
                         &mut hashing_writer,
                         readers,
                         part_offset,
@@ -3019,6 +3020,7 @@ impl SetDisks {
                         deferred_stripe_handles,
                         deferred_reopeners,
                         &exact_quorum_signal,
+                        Some(DegradedPartMd5Writer::accepted),
                     )
                     .await;
                 if let Some(actual_digest) = hashing_writer.finish_digest()
@@ -13269,6 +13271,75 @@ mod tests {
         assert!(outcome.exact_quorum);
         assert_eq!(writer.finish_digest(), Some(expected_two_stripe));
         assert_eq!(out, two_stripe_payload);
+
+        // 4. Zero-copy chunk sink (accepts_heap_shards == true): both mid-stream degraded decode
+        // and staged exact-quorum decode compute full-part MD5 and preserve intact output.
+        use crate::erasure::codec::shard_emit::{
+            shard_emitter_accepts_heap, shard_emitter_offered, with_shard_emitter, without_shard_emitter,
+        };
+        let (chunk_sink, mut chunk_rx) = crate::object_api::new_get_object_chunk_sink(64 * 1024);
+        let (mut chunk_writer, chunk_emitter) = chunk_sink.take().expect("take chunk sink").into_parts();
+        let exact_quorum_chunk = AtomicBool::new(false);
+        let mode_chunk = PartMd5Mode::for_part(two_stripe_payload.len(), erasure.block_size, &budget);
+        let (outcome_chunk, digest_chunk) = with_shard_emitter(chunk_emitter.expect("chunk emitter"), async {
+            assert!(shard_emitter_offered() && shard_emitter_accepts_heap());
+            // Verify staged exact-quorum decode suppresses outer emitter so staged Vec<u8> receives bytes.
+            let mut staged = Vec::with_capacity(single_payload.len());
+            let staged_outcome = without_shard_emitter(erasure.clone().decode_with_stripe_handles_and_reopeners(
+                &mut staged,
+                make_readers(&single_payload, &[], &[2, 3]),
+                0,
+                single_payload.len(),
+                single_payload.len(),
+                None,
+                Vec::new(),
+                Vec::new(),
+            ))
+            .await;
+            assert!(staged_outcome.1.is_none());
+            assert_eq!(staged, single_payload);
+            assert_eq!(rustfs_utils::hash::FastMd5::digest(&staged), expected_single);
+
+            let mut hashing_writer = DegradedPartMd5Writer::new(&mut chunk_writer, &exact_quorum_chunk, mode_chunk);
+            let outcome = erasure
+                .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal_observed(
+                    &mut hashing_writer,
+                    make_readers(&two_stripe_payload, &[2, 3], &[]),
+                    0,
+                    two_stripe_payload.len(),
+                    two_stripe_payload.len(),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    &exact_quorum_chunk,
+                    Some(DegradedPartMd5Writer::accepted),
+                )
+                .await;
+            let digest = hashing_writer.finish_digest();
+            (outcome, digest)
+        })
+        .await;
+        drop(chunk_writer);
+        assert!(outcome_chunk.error.is_none());
+        assert!(outcome_chunk.exact_quorum);
+        assert_eq!(digest_chunk, Some(expected_two_stripe));
+        let mut received = Vec::new();
+        while let Some(chunk) = std::future::poll_fn(|cx| chunk_rx.poll_next_chunk(cx, usize::MAX)).await {
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, two_stripe_payload);
+
+        // Dropping GetObjectChunkReceiver marks subsequent producer writes as DownstreamClosed.
+        let (closed_sink, closed_rx) = crate::object_api::new_get_object_chunk_sink(64);
+        drop(closed_rx);
+        let (mut closed_writer, _) = closed_sink.take().expect("take closed sink").into_parts();
+        let closed_err = tokio::io::AsyncWriteExt::write(&mut closed_writer, b"x")
+            .await
+            .expect_err("write after receiver drop must fail");
+        assert_eq!(
+            crate::diagnostics::get::classify_io_error(&closed_err),
+            crate::diagnostics::get::GetObjectFailureReason::DownstreamClosed
+        );
     }
 }
 

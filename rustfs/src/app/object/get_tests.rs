@@ -6942,3 +6942,225 @@ fn build_get_object_checksums_preserves_part_number_checksums_with_synthesized_r
         .expect("byte-range checksum lookup must succeed");
     assert!(ranged.crc32.is_none());
 }
+
+#[tokio::test]
+async fn get_object_chunk_sink_streams_exact_bytes_and_surfaces_short_or_overlong_errors() {
+    use futures::StreamExt as _;
+
+    // 1. Exact multi-chunk stream delivers byte-identical payload and clean EOF.
+    let (sink, rx) = crate::app::storage_api::object_usecase::new_get_object_chunk_sink(64 * 1024);
+    let (mut writer, _emitter) = sink.take().expect("take chunk sink writer").into_parts();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        writer.write_all(b"hello ").await.expect("write chunk 1");
+        writer.write_all(b"zero-copy ").await.expect("write chunk 2");
+        writer.write_all(b"world").await.expect("write chunk 3");
+        writer.shutdown().await.expect("shutdown chunk writer");
+    });
+
+    let mut streaming_reader = GetObjectStreamingReader::new(
+        tokio::io::empty(),
+        "test-bucket",
+        "exact.bin",
+        "req-exact",
+        None,
+        21,
+        Duration::from_secs(5),
+        GetObjectBodyLifecycle::disabled(),
+        None,
+    )
+    .with_chunk_receiver(rx, None);
+    let first = std::future::poll_fn(|cx| streaming_reader.poll_read_chunk(cx, 21))
+        .await
+        .expect("preflight chunk")
+        .expect("non-empty preflight chunk");
+    let mut stream = GetObjectChunkReaderStream {
+        reader: Some(streaming_reader),
+        primed_chunk: Some(first),
+        strategy: "standard",
+        buffer_source: "default",
+        remaining: 21,
+        emitted: 0,
+        expected: 21,
+        diagnostics: GetObjectReaderStreamDiagnostics::default(),
+    };
+    let mut collected = Vec::new();
+    while let Some(item) = stream.next().await {
+        collected.extend_from_slice(&item.expect("chunk item should succeed"));
+    }
+    assert_eq!(collected, b"hello zero-copy world");
+
+    // 2. Short producer close before expected length surfaces IncompleteBody error.
+    let (short_sink, short_rx) = crate::app::storage_api::object_usecase::new_get_object_chunk_sink(64 * 1024);
+    let (mut short_writer, _) = short_sink.take().expect("take short sink").into_parts();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        short_writer.write_all(b"short").await.expect("write partial chunk");
+    });
+    let mut short_reader = GetObjectStreamingReader::new(
+        tokio::io::empty(),
+        "test-bucket",
+        "short.bin",
+        "req-short",
+        None,
+        10,
+        Duration::from_secs(5),
+        GetObjectBodyLifecycle::disabled(),
+        None,
+    )
+    .with_chunk_receiver(short_rx, None);
+    let first_short = std::future::poll_fn(|cx| short_reader.poll_read_chunk(cx, 10))
+        .await
+        .expect("short preflight")
+        .expect("short prefix");
+    let mut short_stream = GetObjectChunkReaderStream {
+        reader: Some(short_reader),
+        primed_chunk: Some(first_short),
+        strategy: "standard",
+        buffer_source: "default",
+        remaining: 10,
+        emitted: 0,
+        expected: 10,
+        diagnostics: GetObjectReaderStreamDiagnostics::default(),
+    };
+    let head = short_stream.next().await.expect("first item").expect("prefix ok");
+    assert_eq!(head.as_ref(), b"short");
+    let err = short_stream
+        .next()
+        .await
+        .expect("short EOF must yield an error item")
+        .expect_err("short EOF must fail");
+    let short_io = err
+        .downcast_ref::<std::io::Error>()
+        .expect("short EOF must surface std::io::Error");
+    assert_eq!(short_io.kind(), std::io::ErrorKind::UnexpectedEof);
+    let incomplete = short_io
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustfs_rio::IncompleteBody>())
+        .expect("short EOF must carry IncompleteBody");
+    assert_eq!(incomplete.remaining, 5);
+
+    // 3. Over-long producer emitting past committed length fails closed at terminal check.
+    let (over_sink, over_rx) = crate::app::storage_api::object_usecase::new_get_object_chunk_sink(64 * 1024);
+    let (mut over_writer, _) = over_sink.take().expect("take overlong sink").into_parts();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        over_writer.write_all(b"abcdef").await.expect("write overlong bytes");
+    });
+    let mut over_reader = GetObjectStreamingReader::new(
+        tokio::io::empty(),
+        "test-bucket",
+        "overlong.bin",
+        "req-overlong",
+        None,
+        4,
+        Duration::from_secs(5),
+        GetObjectBodyLifecycle::disabled(),
+        None,
+    )
+    .with_chunk_receiver(over_rx, None);
+    let first_over = std::future::poll_fn(|cx| over_reader.poll_read_chunk(cx, 4))
+        .await
+        .expect("bounded preflight")
+        .expect("4-byte prefix");
+    assert_eq!(first_over.as_ref(), b"abcd");
+    let mut over_stream = GetObjectChunkReaderStream {
+        reader: Some(over_reader),
+        primed_chunk: Some(first_over),
+        strategy: "standard",
+        buffer_source: "default",
+        remaining: 4,
+        emitted: 0,
+        expected: 4,
+        diagnostics: GetObjectReaderStreamDiagnostics::default(),
+    };
+    let head_over = over_stream.next().await.expect("bounded chunk").expect("4 bytes");
+    assert_eq!(head_over.as_ref(), b"abcd");
+    let trailing_err = over_stream
+        .next()
+        .await
+        .expect("over-long stream must yield terminal error")
+        .expect_err("trailing bytes must fail");
+    assert!(trailing_err.to_string().contains("past committed length"));
+
+    // 4. Dropping a stream before its primed chunk is consumed rewinds emitted accounting.
+    let (drop_sink, drop_rx) = crate::app::storage_api::object_usecase::new_get_object_chunk_sink(64 * 1024);
+    let (mut drop_writer, _) = drop_sink.take().expect("take drop sink").into_parts();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        drop_writer.write_all(b"fullbody").await.expect("write full body");
+        drop_writer.shutdown().await.expect("shutdown drop writer");
+    });
+    let mut drop_reader = GetObjectStreamingReader::new(
+        tokio::io::empty(),
+        "test-bucket",
+        "dropped.bin",
+        "req-dropped",
+        None,
+        8,
+        Duration::from_secs(5),
+        GetObjectBodyLifecycle::disabled(),
+        None,
+    )
+    .with_chunk_receiver(drop_rx, None);
+    let primed = std::future::poll_fn(|cx| drop_reader.poll_read_chunk(cx, 8))
+        .await
+        .expect("preflight primed")
+        .expect("8-byte primed chunk");
+    assert_eq!(drop_reader.emitted, 8);
+    let mut unpolled_stream = GetObjectChunkReaderStream {
+        reader: Some(drop_reader),
+        primed_chunk: Some(primed),
+        strategy: "standard",
+        buffer_source: "default",
+        remaining: 8,
+        emitted: 0,
+        expected: 8,
+        diagnostics: GetObjectReaderStreamDiagnostics::default(),
+    };
+    unpolled_stream.unwind_unconsumed_primed();
+    assert_eq!(
+        unpolled_stream.reader.as_ref().expect("reader present").emitted,
+        0,
+        "unconsumed primed chunk must be subtracted from reader.emitted before drop"
+    );
+    drop(unpolled_stream);
+
+    // 5. Dropping HttpChunkBridgedReader aborts the chunk pipe even if the shared bridge Arc stays alive.
+    let (abort_sink, abort_rx) = crate::app::storage_api::object_usecase::new_get_object_chunk_sink(64 * 1024);
+    let abort_handle = abort_rx.abort_handle();
+    let shared_bridge = Arc::new(parking_lot::Mutex::new(HttpChunkBridgeState {
+        rx: Some(abort_rx),
+        buffered_chunk: None,
+        async_read_started: false,
+        lease_control: None,
+    }));
+    let bridged_reader = HttpChunkBridgedReader {
+        bridge: Arc::clone(&shared_bridge),
+        _abort_handle: abort_handle,
+        tail: Box::new(tokio::io::empty()),
+    };
+    let (mut blocked_writer, _) = abort_sink.take().expect("take abort sink").into_parts();
+    let write_task = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        blocked_writer
+            .write_all(&[0x5au8; 64 * 1024])
+            .await
+            .expect("initial write fills 64 KiB pipe");
+        blocked_writer.write_all(&[0x5au8; 64]).await
+    });
+    tokio::task::yield_now().await;
+    assert!(!write_task.is_finished(), "second write must park while pipe is full");
+    drop(bridged_reader);
+    let write_err = tokio::time::timeout(Duration::from_secs(2), write_task)
+        .await
+        .expect("producer must wake when bridged reader drops")
+        .expect("producer task must not panic")
+        .expect_err("aborted chunk pipe must fail producer write");
+    assert_eq!(write_err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert!(
+        write_err.get_ref().is_some_and(|inner| inner.source().is_some()),
+        "chunk pipe close must wrap BrokenPipe in downstream-closed marker"
+    );
+    drop(shared_bridge);
+}

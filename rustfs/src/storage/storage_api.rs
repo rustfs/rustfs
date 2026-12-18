@@ -122,8 +122,10 @@ pub(crate) type StorageDeletedObject = contract::object::DeletedObject;
 pub(crate) type StorageObjectInfo = super::ObjectInfo;
 pub(crate) type StorageObjectLockDeleteOptions = contract::object::ObjectLockDeleteOptions;
 pub(crate) type StorageObjectOptions = super::ObjectOptions;
-#[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
 pub(crate) type StorageGetObjectSink = ecstore_object::GetObjectSink;
+pub(crate) type StorageGetObjectChunkReceiver = ecstore_object::GetObjectChunkReceiver;
+pub(crate) type StorageGetObjectChunkAbortHandle = ecstore_object::GetObjectChunkAbortHandle;
+pub(crate) use ecstore_object::new_get_object_chunk_sink;
 #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
 pub(crate) type StorageGetObjectSinkSegments = ecstore_object::GetObjectSinkSegments;
 #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
@@ -792,8 +794,11 @@ pub(crate) mod ecstore_object {
         register_get_object_body_cache_hook, register_object_mutation_hook, resolve_ec_block_size_hint,
         unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
     };
+    pub(crate) use rustfs_ecstore::api::object::{
+        GetObjectChunkAbortHandle, GetObjectChunkReceiver, GetObjectSink, new_get_object_chunk_sink,
+    };
     #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
-    pub(crate) use rustfs_ecstore::api::object::{GetObjectSink, GetObjectSinkSegments, GetObjectSinkWriter};
+    pub(crate) use rustfs_ecstore::api::object::{GetObjectSinkSegments, GetObjectSinkWriter};
 }
 
 pub(crate) use ecstore_object::{

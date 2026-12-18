@@ -2506,12 +2506,27 @@ where
 }
 
 /// Write data blocks from encoded blocks to target, supporting offset and length
+#[cfg(test)]
 async fn write_data_blocks<W>(
+    writer: &mut W,
+    en_blocks: &mut [Option<ShardBuf>],
+    data_blocks: usize,
+    offset: usize,
+    length: usize,
+) -> std::io::Result<usize>
+where
+    W: tokio::io::AsyncWrite + Send + Sync + Unpin,
+{
+    write_data_blocks_observed(writer, en_blocks, data_blocks, offset, length, None).await
+}
+
+async fn write_data_blocks_observed<W>(
     writer: &mut W,
     en_blocks: &mut [Option<ShardBuf>],
     data_blocks: usize,
     mut offset: usize,
     length: usize,
+    on_zero_copy_emit: Option<fn(&mut W, &[u8])>,
 ) -> std::io::Result<usize>
 where
     W: tokio::io::AsyncWrite + Send + Sync + Unpin,
@@ -2566,6 +2581,7 @@ where
     let mut write_left = length;
 
     let emitter_offered = crate::erasure::codec::shard_emit::shard_emitter_offered();
+    let emitter_accepts_heap = emitter_offered && crate::erasure::codec::shard_emit::shard_emitter_accepts_heap();
     let mut emitted_any = false;
     for block_op in en_blocks[..data_blocks].iter_mut() {
         let Some(block) = block_op.as_ref() else {
@@ -2594,34 +2610,41 @@ where
         let write_len = write_left.min(block_len - start);
         let write_stage_start = get_stage_timer_if_enabled(rustfs_io_metrics::get_stage_metrics_enabled());
         // Zero-copy emit: a consumer that can send straight out of registered
-        // arena memory takes the whole shard; the bytes still go out in order.
-        // The three counters (zero duration, one per decision) show in the
-        // stage summary how many shards an emitter saw, how many lived in the
-        // arena and how many it took.
+        // arena memory (or a zero-copy HTTP chunk pipe) takes the shard slice;
+        // the bytes still go out in order.
         if emitter_offered && write_stage_start.is_some() {
             rustfs_io_metrics::record_get_object_stage_duration("legacy_duplex", "emit_shard_offered", 0.0);
             if block.is_arena() {
                 rustfs_io_metrics::record_get_object_stage_duration("legacy_duplex", "emit_shard_arena", 0.0);
             }
         }
-        if emitter_offered
-            && block.is_arena()
-            && crate::erasure::codec::shard_emit::emit_shard(block_op, start..start + write_len).await?
-        {
-            if write_stage_start.is_some() {
-                rustfs_io_metrics::record_get_object_stage_duration("legacy_duplex", "emit_shard_taken", 0.0);
+        if emitter_offered && (block.is_arena() || emitter_accepts_heap) {
+            let emitted = if emitter_accepts_heap {
+                crate::erasure::codec::shard_emit::emit_shard_observed(block_op, start..start + write_len, |slice| {
+                    if let Some(observer) = on_zero_copy_emit {
+                        observer(writer, slice);
+                    }
+                })
+                .await?
+            } else {
+                crate::erasure::codec::shard_emit::emit_shard(block_op, start..start + write_len).await?
+            };
+            if emitted {
+                if write_stage_start.is_some() {
+                    rustfs_io_metrics::record_get_object_stage_duration("legacy_duplex", "emit_shard_taken", 0.0);
+                }
+                if let Some(write_stage_start) = write_stage_start {
+                    rustfs_io_metrics::record_get_object_duplex_backpressure_duration(write_stage_start.elapsed().as_secs_f64());
+                }
+                emitted_any = true;
+                total_written += write_len;
+                write_left -= write_len;
+                if write_left == 0 {
+                    crate::erasure::codec::shard_emit::flush_shards().await?;
+                    return Ok(total_written);
+                }
+                continue;
             }
-            if let Some(write_stage_start) = write_stage_start {
-                rustfs_io_metrics::record_get_object_duplex_backpressure_duration(write_stage_start.elapsed().as_secs_f64());
-            }
-            emitted_any = true;
-            total_written += write_len;
-            write_left -= write_len;
-            if write_left == 0 {
-                crate::erasure::codec::shard_emit::flush_shards().await?;
-                return Ok(total_written);
-            }
-            continue;
         }
         let block = block_op.as_ref().expect("the shard was not taken");
         let block_slice = &block[start..];
@@ -2697,7 +2720,7 @@ impl Erasure {
         R: crate::erasure::coding::ShardSource,
     {
         let outcome = self
-            .decode_inner(writer, readers, offset, length, total_length, None, Vec::new(), Vec::new(), None)
+            .decode_inner(writer, readers, offset, length, total_length, None, Vec::new(), Vec::new(), None, None)
             .await;
         (outcome.written, outcome.error)
     }
@@ -2726,6 +2749,7 @@ impl Erasure {
                 Some(read_costs),
                 Vec::new(),
                 Vec::new(),
+                None,
                 None,
             )
             .await;
@@ -2797,6 +2821,7 @@ impl Erasure {
                 deferred_handles,
                 deferred_reopeners,
                 None,
+                None,
             )
             .await;
         (outcome.written, outcome.error)
@@ -2828,10 +2853,12 @@ impl Erasure {
             deferred_handles,
             deferred_reopeners,
             None,
+            None,
         )
         .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal<W, R>(
         &self,
@@ -2859,6 +2886,40 @@ impl Erasure {
             deferred_handles,
             deferred_reopeners,
             Some(exact_quorum_signal),
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal_observed<W, R>(
+        &self,
+        writer: &mut W,
+        readers: Vec<Option<BitrotReader<R>>>,
+        offset: usize,
+        length: usize,
+        total_length: usize,
+        read_costs: Option<Vec<ShardReadCost>>,
+        deferred_handles: Vec<Option<DeferredReaderStripeHandle>>,
+        deferred_reopeners: Vec<Option<DeferredReaderReopener<R>>>,
+        exact_quorum_signal: &std::sync::atomic::AtomicBool,
+        on_zero_copy_emit: Option<fn(&mut W, &[u8])>,
+    ) -> DecodeOutcome
+    where
+        W: AsyncWrite + Send + Sync + Unpin,
+        R: crate::erasure::coding::ShardSource,
+    {
+        self.decode_inner(
+            writer,
+            readers,
+            offset,
+            length,
+            total_length,
+            read_costs,
+            deferred_handles,
+            deferred_reopeners,
+            Some(exact_quorum_signal),
+            on_zero_copy_emit,
         )
         .await
     }
@@ -3142,6 +3203,7 @@ impl Erasure {
                 integrity.as_ref(),
                 0,
                 Some(&mut reader),
+                None,
             )
             .await;
         if matches!(flow, StripeFlow::Continue) {
@@ -3186,6 +3248,7 @@ impl Erasure {
         integrity: Option<&std::sync::Arc<crate::io_support::shard_integrity::PartProofReader>>,
         request_offset: usize,
         mut parity_fallback: Option<&mut ParallelReader<R>>,
+        on_zero_copy_emit: Option<fn(&mut W, &[u8])>,
     ) -> StripeFlow
     where
         W: AsyncWrite + Send + Sync + Unpin,
@@ -3305,7 +3368,9 @@ impl Erasure {
             return StripeFlow::Stop;
         }
         let emit_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-        let n = match write_data_blocks(writer, shards, self.data_shards, block_offset, block_length).await {
+        let n = match write_data_blocks_observed(writer, shards, self.data_shards, block_offset, block_length, on_zero_copy_emit)
+            .await
+        {
             Ok(n) => {
                 record_get_stage_duration_if_enabled(GET_OBJECT_PATH_LEGACY_DUPLEX, GET_STAGE_EMIT, emit_stage_start);
                 n
@@ -3355,6 +3420,7 @@ impl Erasure {
         deferred_handles: Vec<Option<DeferredReaderStripeHandle>>,
         deferred_reopeners: Vec<Option<DeferredReaderReopener<R>>>,
         exact_quorum_signal: Option<&std::sync::atomic::AtomicBool>,
+        on_zero_copy_emit: Option<fn(&mut W, &[u8])>,
     ) -> DecodeOutcome
     where
         W: AsyncWrite + Send + Sync + Unpin,
@@ -3540,6 +3606,7 @@ impl Erasure {
                                 integrity.as_ref(),
                                 offset,
                                 None,
+                                on_zero_copy_emit,
                             );
                             tokio::pin!(read_fut);
                             tokio::pin!(emit_fut);
@@ -3592,6 +3659,7 @@ impl Erasure {
                                 integrity.as_ref(),
                                 offset,
                                 None,
+                                on_zero_copy_emit,
                             )
                             .await
                         {
@@ -3641,6 +3709,7 @@ impl Erasure {
                         integrity.as_ref(),
                         offset,
                         Some(&mut reader),
+                        on_zero_copy_emit,
                     )
                     .await
                 {
@@ -8023,5 +8092,93 @@ mod tests {
             .into_iter()
             .map(|writer| writer.into_inner().into_inner())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn write_data_blocks_observed_notifies_only_when_heap_emitter_accepts() {
+        use crate::erasure::codec::shard_emit::{ShardEmitter, with_shard_emitter};
+        use std::task::{Context, Poll};
+
+        struct DecliningHeapEmitter;
+        impl ShardEmitter for DecliningHeapEmitter {
+            fn accepts_heap_shards(&self) -> bool {
+                true
+            }
+            fn poll_emit_shard(
+                &mut self,
+                _cx: &mut Context<'_>,
+                _shard: &mut Option<ShardBuf>,
+                _range: std::ops::Range<usize>,
+            ) -> Poll<std::io::Result<bool>> {
+                Poll::Ready(Ok(false))
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingWriter {
+            stream_bytes: Vec<u8>,
+            zero_copy_bytes: Vec<u8>,
+        }
+        impl tokio::io::AsyncWrite for RecordingWriter {
+            fn poll_write(mut self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+                self.stream_bytes.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. Declining emitter must NOT fire `on_zero_copy_emit`; bytes fall back to `AsyncWrite` once.
+        let mut declining_blocks = vec![Some(ShardBuf::from(b"abcd".to_vec())), Some(ShardBuf::from(b"efgh".to_vec()))];
+        let mut writer = RecordingWriter::default();
+        let written = with_shard_emitter(
+            Box::new(DecliningHeapEmitter),
+            write_data_blocks_observed(
+                &mut writer,
+                &mut declining_blocks,
+                2,
+                1,
+                6,
+                Some(|w, slice| w.zero_copy_bytes.extend_from_slice(slice)),
+            ),
+        )
+        .await
+        .expect("declining emitter should fall back to writer");
+        assert_eq!(written, 6);
+        assert!(writer.zero_copy_bytes.is_empty(), "declined shards must not trigger zero-copy observer");
+        assert_eq!(writer.stream_bytes, b"bcdefg");
+
+        // 2. Accepting chunk-pipe emitter fires `on_zero_copy_emit` once per accepted slice and skips `AsyncWrite`.
+        let (sink, mut rx) = crate::object_api::new_get_object_chunk_sink(64 * 1024);
+        let (_, emitter) = sink.take().expect("sink writer").into_parts();
+        let emitter = emitter.expect("chunk pipe must attach a shard emitter");
+        let mut accepting_blocks = vec![Some(ShardBuf::from(b"abcd".to_vec())), Some(ShardBuf::from(b"efgh".to_vec()))];
+        let mut writer = RecordingWriter::default();
+        let written = with_shard_emitter(
+            emitter,
+            write_data_blocks_observed(
+                &mut writer,
+                &mut accepting_blocks,
+                2,
+                1,
+                6,
+                Some(|w, slice| w.zero_copy_bytes.extend_from_slice(slice)),
+            ),
+        )
+        .await
+        .expect("accepting emitter should take heap shards");
+        assert_eq!(written, 6);
+        assert_eq!(writer.zero_copy_bytes, b"bcdefg");
+        assert!(writer.stream_bytes.is_empty(), "accepted shards must bypass AsyncWrite copy");
+
+        let mut received = Vec::new();
+        while let Some(chunk) = std::future::poll_fn(|cx| rx.poll_next_chunk(cx, 1024)).await {
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, b"bcdefg");
     }
 }

@@ -1437,15 +1437,22 @@ impl ECStore {
                 .boxed()
         };
         let result = match self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await {
-            Ok(pool_idx) => complete(pool_idx, uploaded_parts).await,
+            Ok(pool_idx) => {
+                self.invalidate_pool_location_hint(bucket, object);
+                let res = complete(pool_idx, uploaded_parts).await;
+                self.invalidate_pool_location_hint(bucket, object);
+                res
+            }
             // The staging upload is already gone. The completed object lives on
             // the pool that published it; other pools answer InvalidUploadID.
             Err(err) if is_err_invalid_upload_id(&err) => {
                 let mut missing = err;
                 let mut found = None;
                 for pool_idx in self.existing_multipart_pool_order().await {
+                    self.invalidate_pool_location_hint(bucket, object);
                     match complete(pool_idx, uploaded_parts.clone()).await {
                         Ok(info) => {
+                            self.invalidate_pool_location_hint(bucket, object);
                             found = Some(Ok(info));
                             break;
                         }

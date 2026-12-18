@@ -544,6 +544,7 @@ impl Drop for ECStore {
     /// bootstrap), and the next `object_store()` call panics.
     fn drop(&mut self) {
         self.ctx.clear_bucket_metadata_sys_if_stale();
+        rebalance::clear_pool_location_hints_for_store(self.id);
     }
 }
 
@@ -657,7 +658,7 @@ fn valid_scanner_data_movement_timestamp_generation(value: OffsetDateTime) -> Op
     (generation != 0 && generation != u64::MAX).then_some(generation)
 }
 
-fn durable_scanner_data_movement_generation(pool_meta: &PoolMeta, rebalance_meta: Option<&RebalanceMeta>) -> u64 {
+pub(super) fn durable_scanner_data_movement_generation(pool_meta: &PoolMeta, rebalance_meta: Option<&RebalanceMeta>) -> u64 {
     let mut generation = 0;
     for pool in pool_meta.pools.iter().filter(|pool| pool.decommission.is_some()) {
         let Some(pool_generation) = valid_scanner_data_movement_timestamp_generation(pool.last_update) else {

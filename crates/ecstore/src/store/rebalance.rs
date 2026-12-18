@@ -28,6 +28,194 @@ const EVENT_POOL_META_RELOAD: &str = "pool_meta_reload";
 
 type PoolAndSetLocation = (Option<usize>, Option<usize>, Option<usize>);
 
+const ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE: &str = "RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE";
+const DEFAULT_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE: bool = true;
+const POOL_LOCATION_HINT_SHARDS: usize = 16;
+const POOL_LOCATION_HINT_GENERATION_CAP: usize = 2048;
+
+fn is_multipool_read_location_hint_enabled() -> bool {
+    #[cfg(test)]
+    {
+        rustfs_utils::get_env_bool(
+            ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE,
+            DEFAULT_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE,
+        )
+    }
+    #[cfg(not(test))]
+    {
+        static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            rustfs_utils::get_env_bool(
+                ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE,
+                DEFAULT_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE,
+            )
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum PoolLocationHintAuthority {
+    Distributed(Arc<rustfs_lock::CacheFenceProof>),
+    Local { generation: u64 },
+}
+
+#[derive(Clone)]
+struct PoolLocationHintEntry {
+    pool_idx: usize,
+    authority: PoolLocationHintAuthority,
+}
+
+type PoolLocationStoreMap = HashMap<Uuid, HashMap<String, HashMap<String, PoolLocationHintEntry>>>;
+
+#[derive(Default)]
+struct PoolLocationHintShard {
+    active: PoolLocationStoreMap,
+    active_count: usize,
+    previous: PoolLocationStoreMap,
+    local_generation: u64,
+}
+
+static POOL_LOCATION_HINT_CACHE: std::sync::LazyLock<[parking_lot::Mutex<PoolLocationHintShard>; POOL_LOCATION_HINT_SHARDS]> =
+    std::sync::LazyLock::new(Default::default);
+
+#[inline]
+fn pool_location_hint_shard_idx(store_id: Uuid, bucket: &str, object: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    store_id.hash(&mut hasher);
+    bucket.hash(&mut hasher);
+    object.hash(&mut hasher);
+    let mask = (POOL_LOCATION_HINT_SHARDS as u64) - 1;
+    usize::try_from(hasher.finish() & mask).unwrap_or(0)
+}
+
+fn current_local_pool_location_generation(store_id: Uuid, bucket: &str, object: &str) -> u64 {
+    POOL_LOCATION_HINT_CACHE[pool_location_hint_shard_idx(store_id, bucket, object)]
+        .lock()
+        .local_generation
+}
+
+fn lookup_pool_location_hint_entry(
+    store_id: Uuid,
+    bucket: &str,
+    object: &str,
+    authority: &PoolLocationHintAuthority,
+) -> Option<usize> {
+    let mut shard = POOL_LOCATION_HINT_CACHE[pool_location_hint_shard_idx(store_id, bucket, object)].lock();
+    if let PoolLocationHintAuthority::Local { generation } = authority
+        && shard.local_generation != *generation
+    {
+        return None;
+    }
+    if let Some(entry) = shard
+        .active
+        .get(&store_id)
+        .and_then(|b| b.get(bucket))
+        .and_then(|o| o.get(object))
+    {
+        return (&entry.authority == authority).then_some(entry.pool_idx);
+    }
+    let promoted = shard
+        .previous
+        .get(&store_id)
+        .and_then(|b| b.get(bucket))
+        .and_then(|o| o.get(object))
+        .cloned()?;
+    if &promoted.authority != authority {
+        return None;
+    }
+    let pool_idx = promoted.pool_idx;
+    if shard.active_count >= POOL_LOCATION_HINT_GENERATION_CAP {
+        shard.previous = std::mem::take(&mut shard.active);
+        shard.active_count = 0;
+    }
+    shard
+        .active
+        .entry(store_id)
+        .or_default()
+        .entry(bucket.to_owned())
+        .or_default()
+        .insert(object.to_owned(), promoted);
+    shard.active_count += 1;
+    Some(pool_idx)
+}
+
+fn insert_pool_location_hint_entry(
+    store_id: Uuid,
+    bucket: &str,
+    object: &str,
+    pool_idx: usize,
+    authority: PoolLocationHintAuthority,
+) {
+    let mut shard = POOL_LOCATION_HINT_CACHE[pool_location_hint_shard_idx(store_id, bucket, object)].lock();
+    if let PoolLocationHintAuthority::Local { generation } = &authority
+        && shard.local_generation != *generation
+    {
+        return;
+    }
+    let entry = PoolLocationHintEntry { pool_idx, authority };
+    if let Some(existing) = shard
+        .active
+        .get_mut(&store_id)
+        .and_then(|b| b.get_mut(bucket))
+        .and_then(|o| o.get_mut(object))
+    {
+        *existing = entry;
+        return;
+    }
+    if shard.active_count >= POOL_LOCATION_HINT_GENERATION_CAP {
+        shard.previous = std::mem::take(&mut shard.active);
+        shard.active_count = 0;
+    }
+    shard
+        .active
+        .entry(store_id)
+        .or_default()
+        .entry(bucket.to_owned())
+        .or_default()
+        .insert(object.to_owned(), entry);
+    shard.active_count += 1;
+}
+
+fn remove_pool_location_hint_entry(store_id: Uuid, bucket: &str, object: &str) {
+    let mut shard = POOL_LOCATION_HINT_CACHE[pool_location_hint_shard_idx(store_id, bucket, object)].lock();
+    shard.local_generation = shard.local_generation.saturating_add(1);
+    if let Some(buckets) = shard.active.get_mut(&store_id)
+        && let Some(objects) = buckets.get_mut(bucket)
+        && objects.remove(object).is_some()
+    {
+        shard.active_count = shard.active_count.saturating_sub(1);
+    }
+    if let Some(buckets) = shard.previous.get_mut(&store_id)
+        && let Some(objects) = buckets.get_mut(bucket)
+    {
+        objects.remove(object);
+    }
+}
+
+pub(super) fn clear_pool_location_hints_for_store(store_id: Uuid) {
+    for shard_lock in POOL_LOCATION_HINT_CACHE.iter() {
+        let mut shard = shard_lock.lock();
+        shard.local_generation = shard.local_generation.saturating_add(1);
+        if let Some(buckets) = shard.active.remove(&store_id) {
+            let removed: usize = buckets.values().map(HashMap::len).sum();
+            shard.active_count = shard.active_count.saturating_sub(removed);
+        }
+        shard.previous.remove(&store_id);
+    }
+}
+
+fn all_pool_candidates_definitive(candidates: &[LatestObjectInfoCandidate], pool_count: usize) -> bool {
+    candidates.len() == pool_count
+        && candidates.iter().all(|candidate| {
+            candidate.info.is_some()
+                || candidate
+                    .err
+                    .as_ref()
+                    .is_some_and(|err| is_err_object_not_found(err) || is_err_version_not_found(err))
+        })
+}
+
 #[cfg(test)]
 struct PreparedPoolReadFallbackBarrierState {
     object: String,
@@ -950,6 +1138,31 @@ impl ECStore {
         policy: LatestObjectInfoPolicy,
     ) -> Result<(ObjectInfo, usize)> {
         let require_all_pools = policy != LatestObjectInfoPolicy::Read;
+        let initial_hint_authority = if !require_all_pools {
+            self.pool_location_hint_authority(bucket, object, opts).await
+        } else {
+            None
+        };
+        let mut hinted_miss: Option<(usize, Error)> = None;
+        if let Some(ref authority) = initial_hint_authority
+            && let Some(hint_idx) = self.lookup_pool_location_hint(bucket, object, authority)
+            && let Some(pool) = self.pools.get(hint_idx)
+        {
+            match pool.get_object_info(bucket, object, opts).await {
+                Ok(info) => {
+                    if !info.delete_marker
+                        && self.pool_location_hint_authority(bucket, object, opts).await.as_ref() == Some(authority)
+                    {
+                        return Ok((info, hint_idx));
+                    }
+                }
+                Err(err) => {
+                    self.invalidate_pool_location_hint(bucket, object);
+                    hinted_miss = Some((hint_idx, err));
+                }
+            }
+        }
+
         let suspended_pools = if opts.skip_decommissioned && !require_all_pools {
             let pool_meta = self.pool_meta.read().await;
             Some(
@@ -966,7 +1179,11 @@ impl ECStore {
             Vec::new()
         };
         let mut futures = Vec::with_capacity(self.pools.len());
+        let hinted_miss_idx = hinted_miss.as_ref().map(|(idx, _)| *idx);
         for (idx, pool) in self.pools.iter().enumerate() {
+            if hinted_miss_idx == Some(idx) {
+                continue;
+            }
             if completed.contains(&idx) || suspended_pools.as_ref().is_some_and(|pools| pools[idx]) {
                 continue;
             }
@@ -986,7 +1203,10 @@ impl ECStore {
             });
         }
 
-        let results = join_all(futures).await;
+        let mut results = join_all(futures).await;
+        if let Some((idx, err)) = hinted_miss {
+            results.push((idx, Err(err)));
+        }
         let mut candidates = Vec::with_capacity(self.pools.len());
 
         for (idx, result) in results {
@@ -1024,7 +1244,18 @@ impl ECStore {
         // Delete markers are returned as latest object infos here. Higher-level
         // access paths are responsible for translating them into read/write
         // semantics such as object-not-found or method-not-allowed.
-        resolve_latest_object_info_candidates_with_pool_state(candidates, &suspended_pools, bucket, object, opts)
+        let all_definitive = all_pool_candidates_definitive(&candidates, self.pools.len());
+        let resolved = resolve_latest_object_info_candidates_with_pool_state(candidates, &suspended_pools, bucket, object, opts)?;
+        if !require_all_pools
+            && all_definitive
+            && !resolved.0.delete_marker
+            && let Some(ref initial) = initial_hint_authority
+            && let Some(current) = self.pool_location_hint_authority(bucket, object, opts).await
+            && &current == initial
+        {
+            self.record_pool_location_hint(bucket, object, resolved.1, current);
+        }
+        Ok(resolved)
     }
 
     pub(super) async fn prepare_latest_object_metadata_with_idx(
@@ -1033,6 +1264,31 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
     ) -> Result<(crate::set_disk::PreparedGetObjectMetadata, usize)> {
+        let initial_hint_authority = self.pool_location_hint_authority(bucket, object, opts).await;
+        let mut hinted_miss: Option<(usize, Error)> = None;
+        if let Some(ref authority) = initial_hint_authority
+            && let Some(hint_idx) = self.lookup_pool_location_hint(bucket, object, authority)
+            && let Some(pool) = self.pools.get(hint_idx)
+        {
+            match pool
+                .prepare_get_object_reader_metadata(bucket, object, opts)
+                .await
+                .map_err(|err| to_object_err(err, vec![bucket, object]))
+            {
+                Ok(metadata) => {
+                    if !metadata.object_info().delete_marker
+                        && self.pool_location_hint_authority(bucket, object, opts).await.as_ref() == Some(authority)
+                    {
+                        return Ok((metadata, hint_idx));
+                    }
+                }
+                Err(err) => {
+                    self.invalidate_pool_location_hint(bucket, object);
+                    hinted_miss = Some((hint_idx, err));
+                }
+            }
+        }
+
         let suspended_pools = if opts.skip_decommissioned {
             let pool_meta = self.pool_meta.read().await;
             Some(
@@ -1044,7 +1300,11 @@ impl ECStore {
             None
         };
         let mut futures = FuturesUnordered::new();
+        let hinted_miss_idx = hinted_miss.as_ref().map(|(idx, _)| *idx);
         for (idx, pool) in self.pools.iter().enumerate() {
+            if hinted_miss_idx == Some(idx) {
+                continue;
+            }
             if suspended_pools.as_ref().is_some_and(|pools| pools[idx]) {
                 continue;
             }
@@ -1063,6 +1323,13 @@ impl ECStore {
         }
 
         let mut candidates = (0..self.pools.len()).map(|_| None).collect::<Vec<_>>();
+        if let Some((idx, err)) = hinted_miss {
+            candidates[idx] = Some(LatestObjectInfoCandidate {
+                info: None,
+                idx,
+                err: Some(err),
+            });
+        }
         // Retain one provisional winner. Other pools only need their lightweight
         // identity for final conflict checks; if pool state changes while the
         // fanout runs, the final winner is refetched and revalidated below.
@@ -1135,12 +1402,21 @@ impl ECStore {
             }
         };
 
-        let candidates = candidates.into_iter().flatten().collect();
+        let candidates: Vec<_> = candidates.into_iter().flatten().collect();
+        let all_definitive = all_pool_candidates_definitive(&candidates, self.pools.len());
         let (winner_info, winner_idx) =
             resolve_latest_object_info_candidates_with_pool_state(candidates, &suspended_pools, bucket, object, opts)?;
         if let Some((prepared_idx, metadata)) = latest_prepared
             && prepared_idx == winner_idx
         {
+            if all_definitive
+                && !winner_info.delete_marker
+                && let Some(ref initial) = initial_hint_authority
+                && let Some(current) = self.pool_location_hint_authority(bucket, object, opts).await
+                && &current == initial
+            {
+                self.record_pool_location_hint(bucket, object, winner_idx, current);
+            }
             return Ok((metadata, winner_idx));
         }
 
@@ -1152,7 +1428,78 @@ impl ECStore {
             .await
             .map_err(|err| to_object_err(err, vec![bucket, object]))?;
         validate_prepared_pool_refetch_identity(&winner_info, metadata.object_info())?;
+        if all_definitive
+            && !winner_info.delete_marker
+            && let Some(ref initial) = initial_hint_authority
+            && let Some(current) = self.pool_location_hint_authority(bucket, object, opts).await
+            && &current == initial
+        {
+            self.record_pool_location_hint(bucket, object, winner_idx, current);
+        }
         Ok((metadata, winner_idx))
+    }
+
+    async fn pool_location_hint_authority(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+    ) -> Option<PoolLocationHintAuthority> {
+        if self.pools.len() <= 1
+            || opts.versioned
+            || opts.version_suspended
+            || opts.version_id.is_some()
+            || is_meta_bucketname(bucket)
+            || self.ctx.lock_manager().is_disabled()
+            || opts
+                .namespace_lock_fence
+                .as_ref()
+                .is_some_and(crate::object_api::NamespaceLockFence::is_lock_lost)
+            || !is_multipool_read_location_hint_enabled()
+        {
+            return None;
+        }
+        let authority = if self.ctx.is_dist_erasure().await {
+            PoolLocationHintAuthority::Distributed(Arc::clone(opts.pool_location_fence_proof.as_ref()?))
+        } else {
+            if !opts.metadata_cache_safe {
+                return None;
+            }
+            PoolLocationHintAuthority::Local {
+                generation: current_local_pool_location_generation(self.id, bucket, object),
+            }
+        };
+        let pool_meta = self.pool_meta.read().await;
+        if (0..self.pools.len()).any(|idx| pool_meta.is_suspended(idx)) {
+            return None;
+        }
+        let rebalance_meta = self.rebalance_meta.read().await;
+        (super::durable_scanner_data_movement_generation(&pool_meta, rebalance_meta.as_ref()) == 0).then_some(authority)
+    }
+
+    fn lookup_pool_location_hint(&self, bucket: &str, object: &str, authority: &PoolLocationHintAuthority) -> Option<usize> {
+        if self.pools.len() <= 1 || is_meta_bucketname(bucket) {
+            return None;
+        }
+        lookup_pool_location_hint_entry(self.id, bucket, object, authority).filter(|&idx| idx < self.pools.len())
+    }
+
+    fn record_pool_location_hint(&self, bucket: &str, object: &str, pool_idx: usize, authority: PoolLocationHintAuthority) {
+        if self.pools.len() <= 1
+            || pool_idx >= self.pools.len()
+            || is_meta_bucketname(bucket)
+            || !is_multipool_read_location_hint_enabled()
+        {
+            return;
+        }
+        insert_pool_location_hint_entry(self.id, bucket, object, pool_idx, authority);
+    }
+
+    pub(super) fn invalidate_pool_location_hint(&self, bucket: &str, object: &str) {
+        if self.pools.len() <= 1 || is_meta_bucketname(bucket) {
+            return;
+        }
+        remove_pool_location_hint_entry(self.id, bucket, object);
     }
 
     pub(super) async fn delete_object_from_all_pools(
@@ -3785,6 +4132,186 @@ mod tests {
             .ensure_pool_meta_side_effects_safe("future identity version side effect")
             .await
             .expect_err("future identity version must latch the runtime side-effect gate");
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn multipool_location_hint_tracks_cross_pool_writes_deletes_and_pool_suspension() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (_temp_dir, store, shutdown) = setup_multi_pool_test_store("multipool-location-hint", &[2, 2]).await;
+        let bucket = "hint-bucket";
+        let key = "hint-object";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create multipool hint test bucket");
+
+        // Seed v1 directly on pool 0.
+        store.pools[0]
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(b"v1-pool0".to_vec()),
+                &ObjectOptions {
+                    mod_time: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed v1 on pool 0");
+
+        // First GET/HEAD populates the location hint pointing to pool 0.
+        let info_v1 = store
+            .get_object_info(bucket, key, &ObjectOptions::default())
+            .await
+            .expect("HEAD v1 should succeed");
+        assert_eq!(info_v1.size, 8);
+        let auth_before = store
+            .pool_location_hint_authority(
+                bucket,
+                key,
+                &ObjectOptions {
+                    metadata_cache_safe: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("local authority must be available");
+        assert_eq!(store.lookup_pool_location_hint(bucket, key, &auth_before), Some(0));
+
+        // Simulate a cross-pool overwrite landing v2 (newer mod_time) on pool 1 after acquiring the store write lock.
+        {
+            let _write_guard = store
+                .acquire_object_write_lock("test_cross_pool_put", bucket, key)
+                .await
+                .expect("acquire store write lock");
+            store.pools[1]
+                .put_object(
+                    bucket,
+                    key,
+                    &mut PutObjReader::from_vec(b"v2-newer-pool1".to_vec()),
+                    &ObjectOptions {
+                        no_lock: true,
+                        mod_time: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(20)),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("write newer v2 on pool 1");
+        }
+
+        // Stale pre-write authority must miss, and live GET/HEAD must resolve v2 from pool 1 and update the hint.
+        assert_eq!(
+            store.lookup_pool_location_hint(bucket, key, &auth_before),
+            None,
+            "write lock generation advance must invalidate stale pool hint"
+        );
+        let mut reader = store
+            .prepare_get_object_reader(bucket, key, None, http::HeaderMap::new(), &ObjectOptions::default())
+            .await
+            .expect("prepare GET after cross-pool write")
+            .into_reader()
+            .await
+            .expect("open GET reader after cross-pool write");
+        let mut body = Vec::new();
+        reader.stream.read_to_end(&mut body).await.expect("read v2 body");
+        assert_eq!(body, b"v2-newer-pool1");
+
+        let auth_after_v2 = store
+            .pool_location_hint_authority(
+                bucket,
+                key,
+                &ObjectOptions {
+                    metadata_cache_safe: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("local authority after v2");
+        assert_eq!(store.lookup_pool_location_hint(bucket, key, &auth_after_v2), Some(1));
+
+        // Starting decommission/suspension on a pool disables single-pool hint authority immediately.
+        store.pool_meta.write().await.pools[1].decommission = Some(Default::default());
+        assert!(
+            store
+                .pool_location_hint_authority(
+                    bucket,
+                    key,
+                    &ObjectOptions {
+                        metadata_cache_safe: true,
+                        ..Default::default()
+                    }
+                )
+                .await
+                .is_none(),
+            "pool decommission/suspension must disable single-pool location hints"
+        );
+        store.pool_meta.write().await.pools[1].decommission = None;
+
+        // DeleteObject across pools invalidates the hint and returns ObjectNotFound on subsequent GET/HEAD.
+        store
+            .delete_object(bucket, key, ObjectOptions::default())
+            .await
+            .expect("delete multipool object");
+        let err = store
+            .get_object_info(bucket, key, &ObjectOptions::default())
+            .await
+            .expect_err("deleted object must return not found");
+        assert!(is_err_object_not_found(&err), "unexpected error after delete: {err:?}");
+
+        // Partial/degraded pool fanout must never satisfy all_pool_candidates_definitive.
+        let sample_info = ObjectInfo {
+            bucket: bucket.to_string(),
+            name: key.to_string(),
+            ..Default::default()
+        };
+        assert!(all_pool_candidates_definitive(
+            &[
+                LatestObjectInfoCandidate {
+                    info: Some(sample_info.clone()),
+                    idx: 0,
+                    err: None,
+                },
+                LatestObjectInfoCandidate {
+                    info: None,
+                    idx: 1,
+                    err: Some(Error::ObjectNotFound(bucket.to_string(), key.to_string())),
+                },
+            ],
+            2,
+        ));
+        assert!(
+            !all_pool_candidates_definitive(
+                &[
+                    LatestObjectInfoCandidate {
+                        info: Some(sample_info.clone()),
+                        idx: 0,
+                        err: None,
+                    },
+                    LatestObjectInfoCandidate {
+                        info: None,
+                        idx: 1,
+                        err: Some(Error::ErasureReadQuorum),
+                    },
+                ],
+                2,
+            ),
+            "quorum error on a peer pool must block caching a location hint"
+        );
+        assert!(
+            !all_pool_candidates_definitive(
+                &[LatestObjectInfoCandidate {
+                    info: Some(sample_info),
+                    idx: 0,
+                    err: None,
+                }],
+                2,
+            ),
+            "missing pool candidate must block caching a location hint"
+        );
 
         shutdown.cancel();
     }

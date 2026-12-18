@@ -40,6 +40,27 @@ pub trait ShardEmitter: Send {
         range: Range<usize>,
     ) -> Poll<io::Result<bool>>;
 
+    /// Whether this emitter accepts heap-backed [`ShardBuf`]s in addition to
+    /// arena-backed blocks. RDMA emitters return `false` (default); HTTP chunk
+    /// pipe emitters return `true`.
+    fn accepts_heap_shards(&self) -> bool {
+        false
+    }
+
+    /// Variant of [`Self::poll_emit_shard`] that invokes `on_accept` with the
+    /// exact emitted byte slice immediately before taking ownership, and only
+    /// when returning `Ready(Ok(true))`.
+    fn poll_emit_shard_observed(
+        &mut self,
+        cx: &mut Context<'_>,
+        shard: &mut Option<ShardBuf>,
+        range: Range<usize>,
+        on_accept: &mut dyn FnMut(&[u8]),
+    ) -> Poll<io::Result<bool>> {
+        let _ = on_accept;
+        self.poll_emit_shard(cx, shard, range)
+    }
+
     /// Called at a stripe boundary: an emitter that batches shards submits
     /// what it holds. `Pending` while it waits for room.
     fn poll_flush_shards(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -56,21 +77,43 @@ pub async fn with_shard_emitter<F: Future>(emitter: Box<dyn ShardEmitter>, futur
     SHARD_EMITTER.scope(RefCell::new(Some(emitter)), future).await
 }
 
+/// Runs `future` with any active task-local shard emitter temporarily masked
+/// so staging buffers receive decoded bytes directly.
+pub async fn without_shard_emitter<F: Future>(future: F) -> F::Output {
+    SHARD_EMITTER.scope(RefCell::new(None), future).await
+}
+
 /// Whether the current task offers a shard emitter.
 pub fn shard_emitter_offered() -> bool {
     SHARD_EMITTER.try_with(|cell| cell.borrow().is_some()).unwrap_or(false)
 }
 
+/// Whether the current task's shard emitter accepts heap-backed shards.
+pub fn shard_emitter_accepts_heap() -> bool {
+    SHARD_EMITTER
+        .try_with(|cell| cell.borrow().as_ref().is_some_and(|e| e.accepts_heap_shards()))
+        .unwrap_or(false)
+}
+
 /// Offers `shard[range]` to the task's emitter. Resolves to `true` when the
 /// emitter took the shard, `false` when there is no emitter or it declined.
 pub async fn emit_shard(shard: &mut Option<ShardBuf>, range: Range<usize>) -> io::Result<bool> {
+    emit_shard_observed(shard, range, |_| {}).await
+}
+
+/// Offers `shard[range]` to the task's emitter, invoking `on_accept` with the
+/// emitted slice iff the emitter accepts it (`Ready(Ok(true))`).
+pub async fn emit_shard_observed<F>(shard: &mut Option<ShardBuf>, range: Range<usize>, mut on_accept: F) -> io::Result<bool>
+where
+    F: FnMut(&[u8]),
+{
     if !shard_emitter_offered() {
         return Ok(false);
     }
     std::future::poll_fn(|cx| {
         SHARD_EMITTER
             .try_with(|cell| match cell.borrow_mut().as_mut() {
-                Some(emitter) => emitter.poll_emit_shard(cx, shard, range.clone()),
+                Some(emitter) => emitter.poll_emit_shard_observed(cx, shard, range.clone(), &mut on_accept),
                 None => Poll::Ready(Ok(false)),
             })
             .unwrap_or(Poll::Ready(Ok(false)))

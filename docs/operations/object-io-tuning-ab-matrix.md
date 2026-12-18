@@ -171,10 +171,14 @@ NO_PROXY='*' no_proxy='*' cargo nextest run -p rustfs --lib --no-tests fail \
 | `RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_ENABLE` (+ `_MAX_SIZE`, `_FIRST_READER_SETUP`) | `false` / 512KiB | Prefer data-shard readers before parity | `stripe_read_first_shard`/`stripe_read_quorum` | Shard-selection order change |
 | `RUSTFS_OBJECT_GET_SKIP_BITROT_VERIFY` | `false` | Skip per-shard HighwayHash verify | `bitrot_verify` | **Never default on** — measures the theoretical ceiling only |
 | `RUSTFS_OBJECT_DUPLEX_BUFFER_SIZE` | 4MiB | Legacy GET in-process pipe capacity | `output_lock_wait`/`output_poll` | Memory per in-flight GET |
+| `RUSTFS_GET_ZERO_COPY_CHUNK_SINK_ENABLE` | `true` | Passes owned shard buffers to eligible HTTP GET bodies without copying through the legacy duplex pipe | GET throughput and CPU per operation | Changes buffer ownership and backpressure |
+| `RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE` | `true` | Probes a previously resolved pool first for eligible unversioned reads when the namespace lock fence still matches | GET and HEAD throughput on multiple pools | Adds a bounded in-memory cache; uncertain lookups fall back to pool fanout |
 | `RUSTFS_GET_SEEK_BUFFER_ENABLE` [^latched] | `false` | Serves small GETs through an in-memory seek buffer (seek support without re-reading the object); gates `should_buffer_get_object_in_memory_with_threshold` | `first_byte` | Experimental; read by `scripts/run_get_1mib_abba_stage_metrics.sh` |
 | `RUSTFS_GET_OUTPUT_HANDOFF_ATTRIBUTION_ENABLE` [^latched] | `false` | Attributes output-handoff timing to the `response_handoff` stage (metrics only) | `response_handoff` | Small per-request bookkeeping cost; set by `scripts/run_get_codec_streaming_smoke.sh` and `scripts/test_get_1mib_abba_stage_metrics.sh` |
 
 [^latched]: Both switches are startup-latched `OnceLock` booleans in `rustfs/src/app/object/get.rs` (`ENV_RUSTFS_GET_SEEK_BUFFER_ENABLE` / `is_get_seek_buffer_enabled`, `ENV_RUSTFS_GET_OUTPUT_HANDOFF_ATTRIBUTION_ENABLE` / `is_get_output_handoff_attribution_enabled`), read once via `get_env_bool(.., false)`; changing a value requires a process restart. They exist to support A/B runs, are referenced only by the harness scripts named above, and are kept deliberately — do not remove either switch or the seek-buffer path as dead code. Leave both unset in production. The codec-streaming switches above are startup-latched as well.
+
+Set either `RUSTFS_GET_ZERO_COPY_CHUNK_SINK_ENABLE` or `RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE` to `false` and restart to disable that optimization independently. Use the same binary with both switches disabled as the control for a knob-level comparison.
 
 #### Allocator purge delay for page-cached range GETs
 

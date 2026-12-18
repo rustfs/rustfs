@@ -1070,6 +1070,226 @@ impl<R> DiskReadLeaseControl<R> {
     }
 }
 
+impl<R: AsyncRead + Send + 'static> DiskReadLeaseControl<R> {
+    fn check_and_record_chunk_progress(&self, progress: usize) -> std::io::Result<()> {
+        let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = tokio::time::Instant::now();
+        if !state.closed {
+            state.check_deadline(now);
+        }
+        if state.expired {
+            let parts = take_retired_lease_parts(&mut state);
+            drop(state);
+            finish_retired_lease_parts(parts);
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "GetObject disk-read admission expired"));
+        }
+        state.pending = None;
+        if progress > 0 {
+            state.last_progress = now;
+            state.window_bytes = state.window_bytes.saturating_add(progress);
+        }
+        Ok(())
+    }
+
+    fn register_chunk_pending(&self, waker: &std::task::Waker, capacity: usize) -> std::io::Result<()> {
+        let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.closed {
+            state.check_deadline(tokio::time::Instant::now());
+        }
+        if state.expired {
+            let parts = take_retired_lease_parts(&mut state);
+            drop(state);
+            finish_retired_lease_parts(parts);
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "GetObject disk-read admission expired"));
+        }
+        if let Some(read) = state.pending.as_mut() {
+            read.capacity = capacity;
+            read.waker.clone_from(waker);
+        } else {
+            state.pending = Some(PendingDiskRead {
+                capacity,
+                waker: waker.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+struct HttpChunkBridgeState {
+    rx: Option<crate::app::storage_api::object_usecase::StorageGetObjectChunkReceiver>,
+    buffered_chunk: Option<Bytes>,
+    async_read_started: bool,
+    lease_control: Option<DiskReadLeaseControl<DynReader>>,
+}
+
+struct HttpChunkBridgedReader {
+    bridge: Arc<parking_lot::Mutex<HttpChunkBridgeState>>,
+    _abort_handle: crate::app::storage_api::object_usecase::StorageGetObjectChunkAbortHandle,
+    tail: Box<dyn AsyncRead + Send + Sync + Unpin + 'static>,
+}
+
+impl AsyncRead for HttpChunkBridgedReader {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.as_mut().get_mut();
+        loop {
+            let mut guard = this.bridge.lock();
+            let state = &mut *guard;
+            if let Some(chunk) = state.buffered_chunk.take() {
+                state.async_read_started = true;
+                let take = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    state.buffered_chunk = Some(chunk.slice(take..));
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if let Some(rx) = state.rx.as_mut() {
+                state.async_read_started = true;
+                match rx.poll_next_chunk(cx, buf.remaining()) {
+                    Poll::Ready(Some(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let take = chunk.len().min(buf.remaining());
+                        buf.put_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            state.buffered_chunk = Some(chunk.slice(take..));
+                        }
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Ready(None) => {
+                        state.rx = None;
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            drop(guard);
+            return Pin::new(&mut this.tail).poll_read(cx, buf);
+        }
+    }
+}
+
+tokio::task_local! {
+    static PENDING_GET_CHUNK_BRIDGE: std::cell::RefCell<Option<Arc<parking_lot::Mutex<HttpChunkBridgeState>>>>;
+}
+
+fn clear_pending_get_chunk_bridge() {
+    let _ = PENDING_GET_CHUNK_BRIDGE.try_with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+fn attach_lease_to_pending_get_chunk_bridge(lease_control: DiskReadLeaseControl<DynReader>) {
+    let _ = PENDING_GET_CHUNK_BRIDGE.try_with(|cell| {
+        if let Some(bridge) = cell.borrow().as_ref() {
+            bridge.lock().lease_control = Some(lease_control);
+        }
+    });
+}
+
+fn take_unconsumed_get_chunk_bridge() -> Option<(
+    crate::app::storage_api::object_usecase::StorageGetObjectChunkReceiver,
+    Option<DiskReadLeaseControl<DynReader>>,
+)> {
+    PENDING_GET_CHUNK_BRIDGE
+        .try_with(|cell| {
+            let bridge = cell.borrow_mut().take()?;
+            let mut state = bridge.lock();
+            if state.async_read_started || state.buffered_chunk.is_some() {
+                return None;
+            }
+            let rx = state.rx.take()?;
+            let lease_control = state.lease_control.take();
+            Some((rx, lease_control))
+        })
+        .ok()
+        .flatten()
+}
+
+const ENV_RUSTFS_GET_ZERO_COPY_CHUNK_SINK_ENABLE: &str = "RUSTFS_GET_ZERO_COPY_CHUNK_SINK_ENABLE";
+const DEFAULT_RUSTFS_GET_ZERO_COPY_CHUNK_SINK_ENABLE: bool = true;
+const GET_ZERO_COPY_CHUNK_SINK_CAPACITY_BYTES: usize = 2 * 1024 * 1024;
+
+fn is_get_zero_copy_chunk_sink_enabled() -> bool {
+    #[cfg(test)]
+    {
+        rustfs_utils::get_env_bool(ENV_RUSTFS_GET_ZERO_COPY_CHUNK_SINK_ENABLE, DEFAULT_RUSTFS_GET_ZERO_COPY_CHUNK_SINK_ENABLE)
+    }
+    #[cfg(not(test))]
+    {
+        static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            rustfs_utils::get_env_bool(ENV_RUSTFS_GET_ZERO_COPY_CHUNK_SINK_ENABLE, DEFAULT_RUSTFS_GET_ZERO_COPY_CHUNK_SINK_ENABLE)
+        })
+    }
+}
+
+fn prepare_http_chunk_sink_for_object(
+    prepared: crate::storage::storage_api::ecstore_object::PreparedGetObjectReader,
+    rdma_active: bool,
+    has_range: bool,
+) -> (
+    crate::storage::storage_api::ecstore_object::PreparedGetObjectReader,
+    Option<(
+        crate::app::storage_api::object_usecase::StorageGetObjectSink,
+        crate::app::storage_api::object_usecase::StorageGetObjectChunkReceiver,
+    )>,
+) {
+    let info = prepared.object_info();
+    // Preserve direct single-drive EC:0 ranged reads, inline/empty bodies, and
+    // transformed streams that do not use the legacy erasure decode sink.
+    if rdma_active
+        || info.size <= 0
+        || info.inlined
+        || (has_range && info.data_blocks <= 1 && info.parity_blocks == 0)
+        || info.is_compressed()
+        || info.is_encrypted()
+        || !is_get_zero_copy_chunk_sink_enabled()
+    {
+        return (prepared, None);
+    }
+    clear_pending_get_chunk_bridge();
+    let in_scope = PENDING_GET_CHUNK_BRIDGE.try_with(|_| ()).is_ok();
+    if !in_scope {
+        return (prepared, None);
+    }
+    let (sink, rx) = crate::app::storage_api::object_usecase::new_get_object_chunk_sink(GET_ZERO_COPY_CHUNK_SINK_CAPACITY_BYTES);
+    let prepared = prepared.with_sink(Some(sink.clone()));
+    (prepared, Some((sink, rx)))
+}
+
+fn finalize_http_chunk_sink_reader(
+    mut reader: GetObjectReader,
+    http_sink: Option<(
+        crate::app::storage_api::object_usecase::StorageGetObjectSink,
+        crate::app::storage_api::object_usecase::StorageGetObjectChunkReceiver,
+    )>,
+) -> GetObjectReader {
+    if let Some((sink, rx)) = http_sink
+        && sink.is_taken()
+    {
+        let abort_handle = rx.abort_handle();
+        let bridge = Arc::new(parking_lot::Mutex::new(HttpChunkBridgeState {
+            rx: Some(rx),
+            buffered_chunk: None,
+            async_read_started: false,
+            lease_control: None,
+        }));
+        let _ = PENDING_GET_CHUNK_BRIDGE.try_with(|cell| {
+            *cell.borrow_mut() = Some(Arc::clone(&bridge));
+        });
+        reader.stream = Box::new(HttpChunkBridgedReader {
+            bridge,
+            _abort_handle: abort_handle,
+            tail: reader.stream,
+        });
+    }
+    reader
+}
+
 impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
     fn new(inner: R, disk_permit: GetObjectDiskPermit) -> Self {
         // Leave the configured upstream stall/reopen window ahead of this
@@ -1975,6 +2195,8 @@ where
 
 struct GetObjectStreamingReader<R> {
     inner: Option<R>,
+    chunk_rx: Option<crate::app::storage_api::object_usecase::StorageGetObjectChunkReceiver>,
+    lease_control: Option<DiskReadLeaseControl<DynReader>>,
     // bucket/object + request_id + optional content_range are only used for diagnostic
     // correlation and failure bucketing; they do not alter stream behavior. The object
     // identity is what turns a mid-stream failure into an actionable report: a request_id
@@ -2010,6 +2232,8 @@ impl<R> GetObjectStreamingReader<R> {
     ) -> Self {
         Self {
             inner: Some(inner),
+            chunk_rx: None,
+            lease_control: None,
             bucket: bucket.to_string(),
             object: key.to_string(),
             request_id: request_id.to_string(),
@@ -2025,6 +2249,16 @@ impl<R> GetObjectStreamingReader<R> {
             resume,
             _foreground_read_guard: rustfs_scanner::ForegroundReadGuard::new(),
         }
+    }
+
+    fn with_chunk_receiver(
+        mut self,
+        chunk_rx: crate::app::storage_api::object_usecase::StorageGetObjectChunkReceiver,
+        lease_control: Option<DiskReadLeaseControl<DynReader>>,
+    ) -> Self {
+        self.chunk_rx = Some(chunk_rx);
+        self.lease_control = lease_control;
+        self
     }
 
     fn elapsed(&self) -> Duration {
@@ -2058,6 +2292,8 @@ impl<R> GetObjectStreamingReader<R> {
         let Some(resume) = self.resume.as_mut() else {
             return;
         };
+        self.chunk_rx.take();
+        self.lease_control.take();
         self.inner.take();
         resume.begin(error);
     }
@@ -2180,6 +2416,310 @@ impl<R> GetObjectStreamingReader<R> {
         }
 
         Poll::Pending
+    }
+}
+
+impl<R: AsyncRead + Unpin> GetObjectStreamingReader<R> {
+    fn poll_read_chunk(&mut self, cx: &mut Context<'_>, max_len: usize) -> Poll<std::io::Result<Option<Bytes>>> {
+        loop {
+            if self.completed && self.chunk_rx.is_none() && !self.resume_in_flight() {
+                return Poll::Ready(Ok(None));
+            }
+            if !self.resume_in_flight()
+                && let Some(rx) = self.chunk_rx.as_mut()
+            {
+                if max_len > 0 {
+                    match rx.poll_next_chunk(cx, max_len) {
+                        Poll::Ready(Some(chunk)) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            if let Some(ctrl) = self.lease_control.as_ref()
+                                && let Err(err) = ctrl.check_and_record_chunk_progress(chunk.len())
+                            {
+                                self.chunk_rx = None;
+                                self.lease_control = None;
+                                self.timer = None;
+                                self.finish_err();
+                                return Poll::Ready(Err(err));
+                            }
+                            self.timer = None;
+                            self.emitted = self.emitted.saturating_add(chunk.len());
+                            if !self.first_byte_reported {
+                                self.first_byte_reported = true;
+                                let elapsed = self.elapsed();
+                                rustfs_io_metrics::record_get_object_first_byte_latency(
+                                    GET_OBJECT_STAGE_PATH_S3_HANDLER,
+                                    elapsed.as_secs_f64(),
+                                );
+                                if elapsed >= GET_OBJECT_STREAM_WARN_THRESHOLD {
+                                    warn!(
+                                        event = EVENT_GET_OBJECT_STREAM_BODY,
+                                        component = LOG_COMPONENT_APP,
+                                        subsystem = LOG_SUBSYSTEM_OBJECT,
+                                        bucket = %self.bucket,
+                                        object = %self.object,
+                                        request_id = %self.request_id,
+                                        range = %self.content_range.as_deref().unwrap_or("full"),
+                                        size_bucket = get_object_stream_size_bucket(self.expected),
+                                        expected = self.expected,
+                                        emitted = self.emitted,
+                                        elapsed_ms = elapsed.as_millis(),
+                                        state = "first_byte_slow",
+                                        "GetObject streaming body first byte was slow"
+                                    );
+                                }
+                            }
+                            return Poll::Ready(Ok(Some(chunk)));
+                        }
+                        Poll::Ready(None) => {
+                            self.chunk_rx = None;
+                            self.lease_control = None;
+                        }
+                        Poll::Pending => {
+                            if let Some(ctrl) = self.lease_control.as_ref()
+                                && let Err(err) = ctrl.register_chunk_pending(cx.waker(), max_len)
+                            {
+                                self.chunk_rx = None;
+                                self.lease_control = None;
+                                self.timer = None;
+                                self.finish_err();
+                                return Poll::Ready(Err(err));
+                            }
+                            return match self.poll_stall_timeout(cx) {
+                                Poll::Pending => Poll::Pending,
+                                Poll::Ready(Ok(())) => Poll::Pending,
+                                Poll::Ready(Err(err)) => {
+                                    self.chunk_rx = None;
+                                    self.lease_control = None;
+                                    Poll::Ready(Err(err))
+                                }
+                            };
+                        }
+                    }
+                } else {
+                    match rx.poll_next_chunk(cx, 1) {
+                        Poll::Ready(None) => {
+                            self.chunk_rx = None;
+                            self.lease_control = None;
+                        }
+                        Poll::Ready(Some(_)) => {
+                            self.chunk_rx = None;
+                            self.lease_control = None;
+                            self.timer = None;
+                            self.finish_err();
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "GetObject chunk sink produced bytes past committed length",
+                            )));
+                        }
+                        Poll::Pending => {
+                            return match self.poll_stall_timeout(cx) {
+                                Poll::Pending => Poll::Pending,
+                                Poll::Ready(Ok(())) => Poll::Pending,
+                                Poll::Ready(Err(err)) => {
+                                    self.chunk_rx = None;
+                                    self.lease_control = None;
+                                    Poll::Ready(Err(err))
+                                }
+                            };
+                        }
+                    }
+                }
+            }
+
+            if max_len == 0 {
+                let mut probe = [0u8; 1];
+                let mut rb = ReadBuf::new(&mut probe);
+                return match Pin::new(&mut *self).poll_read(cx, &mut rb) {
+                    Poll::Ready(Ok(())) => Poll::Ready(Ok(None)),
+                    Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                    Poll::Pending => Poll::Pending,
+                };
+            }
+
+            let cap = max_len.min(64 * 1024);
+            let mut scratch = BytesMut::with_capacity(cap);
+            let mut limited = bytes::BufMut::limit(&mut scratch, cap);
+            return match poll_read_buf(Pin::new(&mut *self), cx, &mut limited) {
+                Poll::Ready(Ok(0)) => Poll::Ready(Ok(None)),
+                Poll::Ready(Ok(_)) => Poll::Ready(Ok(Some(scratch.freeze()))),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Pending => Poll::Pending,
+            };
+        }
+    }
+}
+
+struct GetObjectChunkReaderStream<R> {
+    reader: Option<GetObjectStreamingReader<R>>,
+    primed_chunk: Option<Bytes>,
+    strategy: &'static str,
+    buffer_source: &'static str,
+    remaining: usize,
+    emitted: usize,
+    expected: usize,
+    diagnostics: GetObjectReaderStreamDiagnostics,
+}
+
+impl<R> GetObjectChunkReaderStream<R> {
+    fn unwind_unconsumed_primed(&mut self) {
+        if let Some(primed) = self.primed_chunk.take()
+            && let Some(reader) = self.reader.as_mut()
+        {
+            reader.emitted = reader.emitted.saturating_sub(primed.len());
+        }
+    }
+}
+
+impl<R> Drop for GetObjectChunkReaderStream<R> {
+    fn drop(&mut self) {
+        self.unwind_unconsumed_primed();
+    }
+}
+
+impl<R: AsyncRead + Unpin> futures::Stream for GetObjectChunkReaderStream<R> {
+    type Item = Result<Bytes, S3StdError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        let remaining_before = this.remaining;
+        let attribution_enabled = is_get_output_handoff_attribution_enabled();
+        let poll_start = attribution_enabled.then(std::time::Instant::now);
+
+        if let Some(chunk) = this.primed_chunk.take() {
+            let len = chunk.len().min(this.remaining);
+            let chunk = if len < chunk.len() { chunk.slice(..len) } else { chunk };
+            this.remaining -= chunk.len();
+            this.emitted += chunk.len();
+            if attribution_enabled {
+                rustfs_io_metrics::record_get_object_reader_stream_poll(
+                    this.strategy,
+                    this.buffer_source,
+                    GET_READER_STREAM_POLL_READY_DATA,
+                    remaining_before,
+                    chunk.len(),
+                    poll_start.map_or(0.0, |start| start.elapsed().as_secs_f64()),
+                );
+            }
+            return Poll::Ready(Some(Ok(chunk)));
+        }
+
+        let Some(reader) = this.reader.as_mut() else {
+            return Poll::Ready(None);
+        };
+
+        if this.remaining == 0 {
+            return match reader.poll_read_chunk(cx, 0) {
+                Poll::Ready(Ok(_)) => {
+                    this.reader = None;
+                    Poll::Ready(None)
+                }
+                Poll::Ready(Err(err)) => {
+                    this.reader = None;
+                    let error_class = classify_get_object_stream_read_error(&err);
+                    record_get_object_reader_stream_failure(
+                        get_object_stream_failure_reason(error_class),
+                        error_class,
+                        this.strategy,
+                        this.buffer_source,
+                        this.expected,
+                        this.emitted,
+                        this.remaining,
+                    );
+                    Poll::Ready(Some(Err(Box::new(err) as S3StdError)))
+                }
+                Poll::Pending => Poll::Pending,
+            };
+        }
+
+        let result: Poll<Option<Self::Item>> = match reader.poll_read_chunk(cx, this.remaining) {
+            Poll::Ready(Ok(Some(bytes))) if !bytes.is_empty() => {
+                let len = bytes.len().min(this.remaining);
+                let bytes = if len < bytes.len() { bytes.slice(..len) } else { bytes };
+                this.remaining -= bytes.len();
+                this.emitted += bytes.len();
+                Poll::Ready(Some(Ok(bytes)))
+            }
+            Poll::Ready(Ok(_)) => {
+                this.reader = None;
+                let remaining = i64::try_from(this.remaining).unwrap_or(i64::MAX);
+                let err = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, rustfs_rio::IncompleteBody { remaining });
+                record_get_object_reader_stream_failure(
+                    GET_STREAMING_BODY_FAILURE_REASON_SHORT_EOF,
+                    "short_eof",
+                    this.strategy,
+                    this.buffer_source,
+                    this.expected,
+                    this.emitted,
+                    this.remaining,
+                );
+                error!(
+                    event = EVENT_GET_OBJECT_STREAM_BODY,
+                    component = LOG_COMPONENT_APP,
+                    subsystem = LOG_SUBSYSTEM_OBJECT,
+                    bucket = %this.diagnostics.bucket,
+                    object = %this.diagnostics.object,
+                    request_id = %this.diagnostics.request_id,
+                    size_bucket = get_object_stream_size_bucket(this.expected),
+                    expected = this.expected,
+                    emitted = this.emitted,
+                    remaining = this.remaining,
+                    strategy = this.strategy,
+                    buffer_source = this.buffer_source,
+                    state = "reader_stream_short_eof",
+                    error = %err,
+                    "GetObject reader stream ended before the committed content length"
+                );
+                Poll::Ready(Some(Err(Box::new(err) as S3StdError)))
+            }
+            Poll::Ready(Err(err)) => {
+                this.reader = None;
+                let error_class = classify_get_object_stream_read_error(&err);
+                record_get_object_reader_stream_failure(
+                    get_object_stream_failure_reason(error_class),
+                    error_class,
+                    this.strategy,
+                    this.buffer_source,
+                    this.expected,
+                    this.emitted,
+                    this.remaining,
+                );
+                Poll::Ready(Some(Err(Box::new(err) as S3StdError)))
+            }
+            Poll::Pending => Poll::Pending,
+        };
+
+        if attribution_enabled {
+            let emitted_bytes = match &result {
+                Poll::Ready(Some(Ok(bytes))) => bytes.len(),
+                _ => 0,
+            };
+            let outcome = match &result {
+                Poll::Ready(Some(Ok(bytes))) if !bytes.is_empty() => GET_READER_STREAM_POLL_READY_DATA,
+                Poll::Ready(Some(Ok(_))) | Poll::Ready(None) => GET_READER_STREAM_POLL_READY_EMPTY,
+                Poll::Ready(Some(Err(_))) => GET_READER_STREAM_POLL_READY_ERROR,
+                Poll::Pending => GET_READER_STREAM_POLL_PENDING,
+            };
+            rustfs_io_metrics::record_get_object_reader_stream_poll(
+                this.strategy,
+                this.buffer_source,
+                outcome,
+                remaining_before,
+                emitted_bytes,
+                poll_start.map_or(0.0, |start| start.elapsed().as_secs_f64()),
+            );
+        }
+
+        result
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.remaining == 0 && self.reader.is_none() {
+            (0, Some(0))
+        } else {
+            (1, None)
+        }
     }
 }
 
@@ -3054,6 +3594,63 @@ impl DefaultObjectUsecase {
             );
         }
         let handoff_start = get_stage_metrics_enabled.then(std::time::Instant::now);
+        if let Some((chunk_rx, lease_control)) = take_unconsumed_get_chunk_bridge() {
+            let mut reader = GetObjectStreamingReader::new(
+                reader,
+                bucket,
+                key,
+                request_id,
+                content_range.map(|content_range| content_range.to_string()),
+                expected,
+                get_object_disk_read_timeout(),
+                lifecycle,
+                resume,
+            )
+            .with_chunk_receiver(chunk_rx, lease_control);
+            let primed_chunk = if expected == 0 {
+                None
+            } else {
+                match std::future::poll_fn(|cx| reader.poll_read_chunk(cx, expected)).await {
+                    Ok(Some(chunk)) => Some(chunk),
+                    Ok(None) => {
+                        return Err(map_get_object_reader_error(StorageError::from(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            rustfs_rio::IncompleteBody {
+                                remaining: i64::try_from(expected).unwrap_or(i64::MAX),
+                            },
+                        )))
+                        .into());
+                    }
+                    Err(error) => return Err(map_get_object_reader_error(StorageError::from(error)).into()),
+                }
+            };
+            let stream = GetObjectChunkReaderStream {
+                reader: Some(reader),
+                primed_chunk,
+                strategy: stream_strategy.as_str(),
+                buffer_source,
+                remaining: expected,
+                emitted: 0,
+                expected,
+                diagnostics: GetObjectReaderStreamDiagnostics {
+                    bucket: bucket.to_string(),
+                    object: key.to_string(),
+                    request_id: request_id.to_string(),
+                },
+            };
+            let blob = GetObjectBody::Stream(Box::pin(stream));
+            if let Some(handoff_start) = handoff_start {
+                rustfs_io_metrics::record_get_object_response_handoff(
+                    stream_strategy.as_str(),
+                    buffer_source,
+                    stream_buffer_size,
+                    response_content_length,
+                    handoff_start.elapsed().as_secs_f64(),
+                );
+            }
+            record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_BODY_STREAMING_BLOB, streaming_blob_start);
+            return Ok(blob);
+        }
         let mut reader = GetObjectStreamingReader::new(
             reader,
             bucket,
@@ -3556,7 +4153,12 @@ impl DefaultObjectUsecase {
             let (sink, rdma_sink) =
                 Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info()).await?;
             #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let rdma_active = sink.is_some();
+            #[cfg(not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")))]
+            let rdma_active = false;
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
             let prepared = prepared.with_sink(sink);
+            let (prepared, http_chunk_sink) = prepare_http_chunk_sink_for_object(prepared, rdma_active, rs.is_some());
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -3570,6 +4172,7 @@ impl DefaultObjectUsecase {
             )
             .await
             .map_err(map_get_object_reader_error)?;
+            let reader = finalize_http_chunk_sink_reader(reader, http_chunk_sink);
             let read_setup = Self::finish_get_object_read(
                 envelope,
                 input,
@@ -3961,13 +4564,17 @@ impl DefaultObjectUsecase {
                 .take()
                 .ok_or_else(|| s3_error!(InternalError, "prepared metadata admission is unavailable"))?;
             #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
-            let prepared = {
+            let (prepared, rdma_active) = {
                 let (sink, handle) =
                     Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info())
                         .await?;
+                let active = sink.is_some();
                 rdma_sink = handle;
-                prepared.with_sink(sink)
+                (prepared.with_sink(sink), active)
             };
+            #[cfg(not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")))]
+            let rdma_active = false;
+            let (prepared, http_chunk_sink) = prepare_http_chunk_sink_for_object(prepared, rdma_active, rs.is_some());
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -3981,6 +4588,7 @@ impl DefaultObjectUsecase {
             )
             .await
             .map_err(map_get_object_reader_error)?;
+            let reader = finalize_http_chunk_sink_reader(reader, http_chunk_sink);
             (io_planning, reader)
         } else {
             let io_planning = Self::acquire_get_object_io_planning(
@@ -4009,13 +4617,17 @@ impl DefaultObjectUsecase {
                 Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
             }
             #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
-            let prepared = {
+            let (prepared, rdma_active) = {
                 let (sink, handle) =
                     Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info())
                         .await?;
+                let active = sink.is_some();
                 rdma_sink = handle;
-                prepared.with_sink(sink)
+                (prepared.with_sink(sink), active)
             };
+            #[cfg(not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")))]
+            let rdma_active = false;
+            let (prepared, http_chunk_sink) = prepare_http_chunk_sink_for_object(prepared, rdma_active, rs.is_some());
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -4029,6 +4641,7 @@ impl DefaultObjectUsecase {
             )
             .await
             .map_err(map_get_object_reader_error)?;
+            let reader = finalize_http_chunk_sink_reader(reader, http_chunk_sink);
             (io_planning, reader)
         };
         let read_setup = Self::finish_get_object_read(
@@ -4403,6 +5016,7 @@ impl DefaultObjectUsecase {
             }
 
             debug!(buffer_size = optimal_buffer_size, "Encrypted object uses streaming decrypt path");
+            clear_pending_get_chunk_bridge();
             let stream_strategy_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
             let (stream_buffer_size, stream_strategy) =
                 Self::select_stream_buffer_strategy(response_content_length, optimal_buffer_size, enable_readahead, has_range);
@@ -5310,7 +5924,10 @@ impl DefaultObjectUsecase {
         input: GetObjectFields,
     ) -> S3Result<Answered<GetObjectOutputFacts>> {
         let helper = OperationHelper::audit_only_from_view(&envelope.audit_view(), S3Operation::GetObject);
-        let result = self.execute_get_object_inner(envelope, input).boxed().await;
+        let result = PENDING_GET_CHUNK_BRIDGE
+            .scope(std::cell::RefCell::new(None), self.execute_get_object_inner(envelope, input))
+            .boxed()
+            .await;
         let event_complete_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         complete_read(helper, &result, GetObjectOutputFacts::range_status);
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_RESPONSE_EVENT_COMPLETE, event_complete_start);
@@ -5620,7 +6237,9 @@ impl DefaultObjectUsecase {
             resume_range_end,
         } = read_setup;
         let final_stream = if let Some(disk_permit) = disk_permit {
-            wrap_reader(DiskReadPermitReader::new(final_stream, disk_permit))
+            let permit_reader = DiskReadPermitReader::new(final_stream, disk_permit);
+            attach_lease_to_pending_get_chunk_bridge(permit_reader.lease_control());
+            wrap_reader(permit_reader)
         } else {
             final_stream
         };
@@ -6129,6 +6748,21 @@ impl rustfs_gateway_stream::PayloadStream for MemoryTrackedBytesStream {
         } else {
             self.expected as u64
         })
+    }
+}
+
+impl<R: AsyncRead + Send + Unpin> rustfs_gateway_stream::PayloadStream for GetObjectChunkReaderStream<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<rustfs_gateway_stream::PayloadRead, rustfs_gateway_stream::StreamError>> {
+        super::get_response::poll_stream(self, cx)
+    }
+    fn caps(&self) -> rustfs_gateway_stream::PayloadCaps {
+        rustfs_gateway_stream::PayloadCaps::PUSH | rustfs_gateway_stream::PayloadCaps::KNOWN_LENGTH
+    }
+    fn len_hint(&self) -> Option<u64> {
+        Some(u64::try_from(self.remaining).unwrap_or(u64::MAX))
     }
 }
 
