@@ -11460,6 +11460,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mrf_object_target_retry_clears_persisted_carried_writeback() {
+        use super::super::replication_filemeta_boundary::{MrfOpKind, MrfReplicateEntry, replication_statuses_map};
+
+        let version = Uuid::new_v4();
+        let target = test_target_client("http://127.0.0.1:1".to_string());
+        register_test_target(&target).await;
+        ReplicationTargetStore::mark_target_offline_for_test(&target).await;
+        let sync_arn = "arn:rustfs:replication:us-east-1:target:carried-sync".to_string();
+        let source = mixed_source(version, &sync_arn, &target.arn);
+        let ledger_key = format!("{}{sync_arn}", rustfs_utils::http::SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX);
+        let mut metadata = (*source.user_defined).clone();
+        insert_str(&mut metadata, &ledger_key, "fresh-version".to_string());
+        let source = ObjectInfo {
+            user_defined: Arc::new(metadata),
+            ..source
+        };
+        let entry = MrfReplicateEntry {
+            bucket: "source".to_string(),
+            object: "object".to_string(),
+            version_id: Some(version),
+            op: MrfOpKind::Object,
+            target_arns: vec![target.arn.clone()],
+            carried_target_statuses: HashMap::from([(sync_arn.clone(), ReplicationStatusType::Failed)]),
+            carried_target_version_ledger: vec![(sync_arn.clone(), "stale-version".to_string())],
+            carried_resync_stamps: vec![(sync_arn.clone(), "stale-stamp".to_string())],
+            carried_expired_retention_rejections: vec![(sync_arn.clone(), "stale-deadline".to_string())],
+            ..Default::default()
+        };
+
+        let storage = stateful_replay_storage(source.clone());
+        let mut retained = Vec::new();
+        let admission = super::super::replication_pool::replay_mrf_object_entry(&entry, &storage, &mut retained).await;
+        assert_eq!(admission, None);
+        assert_eq!(retained.len(), 1, "target retry must retain the MRF entry");
+        assert!(retained[0].carried_target_statuses.is_empty());
+        assert!(retained[0].carried_target_version_ledger.is_empty());
+        assert!(retained[0].carried_resync_stamps.is_empty());
+        assert!(retained[0].carried_expired_retention_rejections.is_empty());
+
+        let mut resynced = storage.current_info.lock().expect("info lock").clone();
+        resynced.replication_status_internal = Some(format!("{sync_arn}=COMPLETED;{}=PENDING;", target.arn));
+        *storage.current_info.lock().expect("info lock") = resynced;
+        *storage.last_put_eval.lock().expect("eval lock") = None;
+        let mut retained_again = Vec::new();
+        let admission =
+            super::super::replication_pool::replay_mrf_object_entry(&retained[0], &storage, &mut retained_again).await;
+        assert_eq!(admission, None);
+        assert_eq!(retained_again.len(), 1);
+        let eval = storage
+            .last_put_eval
+            .lock()
+            .expect("eval lock")
+            .clone()
+            .expect("retry must write the current status");
+        let statuses = replication_statuses_map(
+            &rustfs_utils::http::metadata_compat::get_str(&eval, rustfs_utils::http::SUFFIX_REPLICATION_STATUS)
+                .expect("writeback status"),
+        );
+        assert_eq!(
+            statuses.get(&sync_arn),
+            Some(&ReplicationStatusType::Completed),
+            "replayed retry must keep the newer same-generation sync verdict"
+        );
+        assert_eq!(
+            rustfs_utils::http::metadata_compat::get_str(&eval, &ledger_key).as_deref(),
+            None,
+            "cleared carried ledger must not overwrite the newer source ledger"
+        );
+    }
+
+    #[tokio::test]
     async fn replicate_object_with_outcome_maps_prepare_precondition_failed_to_superseded_and_passes_sibling_ledger_on_pending_live_replay()
      {
         // Part 1: prepare_replica_origins PreconditionFailed maps to Superseded (while other errors map to Retry).

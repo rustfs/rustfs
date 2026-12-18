@@ -17,8 +17,8 @@ use super::replication_delete_retry;
 use super::replication_error_boundary::{Error as EcstoreError, is_err_object_not_found, is_err_version_not_found};
 use super::replication_filemeta_boundary::{
     MrfOpKind, MrfReplicateEntry, PendingReplicationStatusWriteback, REPLICATE_HEAL_DELETE, ReplicateDecision,
-    ReplicateObjectInfo, ReplicatedTargetInfo, ReplicationGenerationSnapshot, ReplicationStatusType, ReplicationType,
-    ReplicationWorkerOperation, ResyncDecision, replicate_decision_for_admitted_targets,
+    ReplicateObjectInfo, ReplicatedTargetInfo, ReplicationGenerationSnapshot, ReplicationState, ReplicationStatusType,
+    ReplicationType, ReplicationWorkerOperation, ResyncDecision, replicate_decision_for_admitted_targets,
 };
 use super::replication_lock_boundary::ReplicationLockTiming;
 use super::replication_logging::{EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION};
@@ -1038,6 +1038,15 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                 let mut pending_entry = entry.clone();
                 pending_entry.pending_replication_status_writeback = Some(pending);
                 retry_entries.push(pending_entry);
+                return None;
+            }
+            if disposition == ReplicationAttemptDisposition::PersistedTargetNeedsRetry {
+                let mut retry_entry = entry.clone();
+                retry_entry.carried_target_statuses.clear();
+                retry_entry.carried_target_version_ledger.clear();
+                retry_entry.carried_resync_stamps.clear();
+                retry_entry.carried_expired_retention_rejections.clear();
+                retry_entries.push(retry_entry);
                 return None;
             }
             if disposition.consumes_mrf_entry() {
@@ -3175,7 +3184,7 @@ struct ObjectRetryDispositionContext<'a> {
 async fn handle_object_replication_disposition(
     disposition: ReplicationAttemptDisposition,
     pending_status_writeback: Option<PendingReplicationStatusWriteback>,
-    ctx: ObjectRetryDispositionContext<'_>,
+    mut ctx: ObjectRetryDispositionContext<'_>,
 ) {
     if let Some(pending) = pending_status_writeback {
         if let (Some(fast_retry), Some(retry_key)) = (ctx.fast_retry, ctx.in_flight_guard.key.as_ref()) {
@@ -3216,6 +3225,12 @@ async fn handle_object_replication_disposition(
     }
 
     if let Some(reason) = journal_reason {
+        if disposition == ReplicationAttemptDisposition::PersistedTargetNeedsRetry {
+            ctx.object.carried_target_statuses.clear();
+            ctx.object.carried_target_version_ledger.clear();
+            ctx.object.carried_resync_stamps.clear();
+            ctx.object.carried_expired_retention_rejections.clear();
+        }
         queue_mrf_save_entry(ctx.mrf_save_tx, ctx.object.to_mrf_entry(), reason).await;
     }
 }
@@ -3961,6 +3976,36 @@ pub(crate) fn journal_pending_status_writeback(
     })
 }
 
+fn apply_sync_replication_continuation(
+    async_oi: &mut ObjectInfo,
+    synchronous_target_arns: &[String],
+    state: &ReplicationState,
+    disposition: ReplicationAttemptDisposition,
+    pending: Option<&PendingReplicationStatusWriteback>,
+) -> HashMap<String, ReplicationStatusType> {
+    async_oi.version_purge_status_internal = state.version_purge_status_internal.clone();
+    if pending.is_some() {
+        // The synchronous state is not durable yet. Carry only its target
+        // statuses as writeback values; keep the async request's prior state
+        // durable so its compare-and-set does not expect an unpersisted sync
+        // state.
+        let mut carried = HashMap::new();
+        for arn in synchronous_target_arns {
+            if let Some(status) = state.targets.get(arn) {
+                carried.insert(arn.clone(), status.clone());
+            }
+        }
+        return carried;
+    }
+    if matches!(
+        disposition,
+        ReplicationAttemptDisposition::Persisted | ReplicationAttemptDisposition::PersistedTargetNeedsRetry
+    ) {
+        async_oi.replication_status_internal = state.replication_status_internal.clone();
+    }
+    HashMap::new()
+}
+
 pub(crate) fn schedule_replication<S: ReplicationStorage>(
     oi: ObjectInfo,
     o: Arc<S>,
@@ -3979,7 +4024,8 @@ pub(crate) fn schedule_replication<S: ReplicationStorage>(
             let ri =
                 replicate_object_info_from_object_info(async_oi.clone(), synchronous, op_type, notification_bucket_incarnation)
                     .await;
-            let (state, _, pending) = replicate_object_with_outcome(&ri, o.clone(), ReplicationAttemptOrigin::Live).await;
+            let (state, disposition, pending) =
+                replicate_object_with_outcome(&ri, o.clone(), ReplicationAttemptOrigin::Live).await;
             if let Some(pending) = pending.as_ref()
                 && journal_pending_status_writeback(&ri, pending).await != ReplicationQueueAdmission::Queued
             {
@@ -3994,20 +4040,13 @@ pub(crate) fn schedule_replication<S: ReplicationStorage>(
                 )
                 .await;
             }
-            async_oi.version_purge_status_internal = state.version_purge_status_internal.clone();
-            if pending.is_some() {
-                // The synchronous state is not durable yet. Carry only its target
-                // statuses as writeback values; keep the async request's prior
-                // state durable so its compare-and-set does not expect an
-                // unpersisted sync state.
-                for arn in &synchronous_target_arns {
-                    if let Some(status) = state.targets.get(arn) {
-                        carried_target_statuses.insert(arn.clone(), status.clone());
-                    }
-                }
-            } else {
-                async_oi.replication_status_internal = state.replication_status_internal.clone();
-            }
+            carried_target_statuses = apply_sync_replication_continuation(
+                &mut async_oi,
+                &synchronous_target_arns,
+                &state,
+                disposition,
+                pending.as_ref(),
+            );
             pending_status_writeback = pending;
         }
 
@@ -6846,6 +6885,80 @@ mod tests {
         assert_eq!(ri.dsc.to_string(), expected_async.to_string());
     }
 
+    #[test]
+    fn sync_retry_without_pending_keeps_durable_async_state() {
+        let arn_sync = "arn:rustfs:replication:us-east-1:target:sync";
+        let arn_async = "arn:rustfs:replication:us-east-1:target:async";
+        let durable = format!("{arn_sync}=PENDING;{arn_async}=PENDING;");
+        let source = || ObjectInfo {
+            replication_status_internal: Some(durable.clone()),
+            ..Default::default()
+        };
+        let failed_state = ReplicationState {
+            replication_status_internal: Some(format!("{arn_sync}=FAILED;{arn_async}=PENDING;")),
+            targets: HashMap::from([
+                (arn_sync.to_string(), ReplicationStatusType::Failed),
+                (arn_async.to_string(), ReplicationStatusType::Pending),
+            ]),
+            ..Default::default()
+        };
+        let sync_arns = vec![arn_sync.to_string()];
+
+        let mut retry_oi = source();
+        let carried = apply_sync_replication_continuation(
+            &mut retry_oi,
+            &sync_arns,
+            &failed_state,
+            ReplicationAttemptDisposition::Retry,
+            None,
+        );
+        assert!(carried.is_empty());
+        assert_eq!(
+            retry_oi.replication_status_internal.as_deref(),
+            Some(durable.as_str()),
+            "an unpersisted sync retry result must not poison the async request's expected state"
+        );
+
+        let mut persisted_oi = source();
+        let carried = apply_sync_replication_continuation(
+            &mut persisted_oi,
+            &sync_arns,
+            &failed_state,
+            ReplicationAttemptDisposition::PersistedTargetNeedsRetry,
+            None,
+        );
+        assert!(carried.is_empty());
+        assert_eq!(persisted_oi.replication_status_internal, failed_state.replication_status_internal);
+
+        let pending = PendingReplicationStatusWriteback {
+            replication_status_internal: Some(format!("{arn_sync}=COMPLETED;{arn_async}=PENDING;")),
+            target_statuses: HashMap::from([
+                (arn_sync.to_string(), ReplicationStatusType::Completed),
+                (arn_async.to_string(), ReplicationStatusType::Pending),
+            ]),
+            ..Default::default()
+        };
+        let completed_state = ReplicationState {
+            replication_status_internal: pending.replication_status_internal.clone(),
+            targets: pending.target_statuses.clone(),
+            ..Default::default()
+        };
+        let mut pending_oi = source();
+        let carried = apply_sync_replication_continuation(
+            &mut pending_oi,
+            &sync_arns,
+            &completed_state,
+            ReplicationAttemptDisposition::Retry,
+            Some(&pending),
+        );
+        assert_eq!(carried, HashMap::from([(arn_sync.to_string(), ReplicationStatusType::Completed)]));
+        assert_eq!(
+            pending_oi.replication_status_internal.as_deref(),
+            Some(durable.as_str()),
+            "pending sync state is carried as writeback values, not expected state"
+        );
+    }
+
     #[tokio::test]
     async fn metadata_mrf_roundtrip_preserves_tags_and_admitted_targets() {
         let target = "arn:rustfs:replication:target-a";
@@ -9480,6 +9593,10 @@ mod tests {
             version_id: Some(version_id),
             op_type: ReplicationType::Object,
             dsc: test_replicate_decision(&[arn]),
+            carried_target_statuses: HashMap::from([("arn:sync".to_string(), ReplicationStatusType::Completed)]),
+            carried_target_version_ledger: vec![("arn:sync".to_string(), "stale-version".to_string())],
+            carried_resync_stamps: vec![("arn:sync".to_string(), "stale-stamp".to_string())],
+            carried_expired_retention_rejections: vec![("arn:sync".to_string(), "stale-deadline".to_string())],
             ..Default::default()
         };
         let retry_key = ReplicationInFlightKey::from(&obj);
@@ -9508,6 +9625,10 @@ mod tests {
         assert_eq!((journaled.bucket.as_str(), journaled.object.as_str()), ("source", "offline-key"));
         assert_eq!(journaled.version_id, Some(version_id));
         assert_eq!(journaled.target_arns, vec![arn.to_string()]);
+        assert!(journaled.carried_target_statuses.is_empty());
+        assert!(journaled.carried_target_version_ledger.is_empty());
+        assert!(journaled.carried_resync_stamps.is_empty());
+        assert!(journaled.carried_expired_retention_rejections.is_empty());
         assert!(
             tokio::time::timeout(Duration::from_millis(50), retry_rx.recv())
                 .await
