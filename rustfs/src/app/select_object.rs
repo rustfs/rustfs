@@ -6,8 +6,8 @@ use super::storage_api::select_object::sse::{
     SseKmsPrincipal, SseKmsPrincipalExt, authorize_sse_kms_object_read, project_sse_read_response_headers,
 };
 use super::storage_api::select_object::{
-    StoragePrepareSelectObjectSnapshotError, StorageSelectObjectSnapshot, get_validated_store, validate_sse_headers_for_read,
-    validate_ssec_for_read,
+    StoragePrepareSelectObjectSnapshotError, StorageSelectObjectSnapshot, bind_select_bucket_key_reader, get_validated_store,
+    validate_sse_headers_for_read, validate_ssec_for_read,
 };
 use crate::app::runtime_sources::current_s3select_db;
 use crate::app::{Answered, RequestEnvelope};
@@ -890,7 +890,7 @@ async fn prepare_select_object_snapshot(
         input.sse_customer_algorithm.as_ref(),
         input.sse_customer_key_md5.as_ref(),
     )?;
-    Ok((snapshot, response_headers))
+    Ok((bind_select_bucket_key_reader(snapshot, read_principal), response_headers))
 }
 
 fn map_prepare_snapshot_error(err: StoragePrepareSelectObjectSnapshotError) -> S3Error {
@@ -1681,6 +1681,7 @@ mod tests {
                 NullArray, RunArray, StringArray, StringDictionaryBuilder, StringViewArray, StructArray,
                 builder::{BooleanBuilder, FixedSizeListBuilder, Int32Builder, ListBuilder},
             },
+            buffer::OffsetBuffer,
             datatypes::{DataType, Field, Int32Type, Schema},
             error::ArrowError,
             json::writer::{LineDelimited, WriterBuilder},
@@ -2483,8 +2484,24 @@ mod tests {
                 Arc::new(Int32Array::from(vec![None])) as ArrayRef,
             ),
         ]);
-        let labels =
-            MapArray::from_vec_of_maps::<StringArray, Int32Array, _, _>(vec![Some(vec![("a", Some(1)), ("b", None)])], true);
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("keys", DataType::Utf8, false)),
+                Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("values", DataType::Int32, true)),
+                Arc::new(Int32Array::from(vec![Some(1), None])) as ArrayRef,
+            ),
+        ]);
+        let labels = MapArray::try_new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::from_lengths([2]),
+            entries,
+            None,
+            true,
+        )
+        .expect("test map should be valid");
         let mut dictionary = StringDictionaryBuilder::<Int32Type>::new();
         dictionary.append("small").expect("dictionary value should append");
         let dictionary = dictionary.finish();

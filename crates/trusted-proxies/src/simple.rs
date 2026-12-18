@@ -21,8 +21,8 @@
 use crate::{
     ClientInfo, ConfigLoader, LegacyTrustedProxyLayer, LegacyTrustedProxyMiddleware, TrustedProxy, ValidationMode, global,
 };
-use axum::http::{HeaderMap, Request, Response, StatusCode};
 use futures::future::{Either, Ready, ready};
+use http::{HeaderMap, Request, Response, StatusCode};
 use rustfs_config::{
     DEFAULT_TRUSTED_PROXY_ENABLED, DEFAULT_TRUSTED_PROXY_IMPLEMENTATION, ENV_TRUSTED_PROXY_ENABLED,
     ENV_TRUSTED_PROXY_IMPLEMENTATION,
@@ -432,7 +432,7 @@ mod tests {
         parse_implementation, parse_ip_token, resolve_client_info_with_proxies,
     };
     use crate::{ClientInfo, ConfigLoader, TrustedProxy};
-    use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
+    use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
     use ipnetwork::IpNetwork;
     use rustfs_config::{ENV_TRUSTED_PROXY_EXTRA_PROXIES, ENV_TRUSTED_PROXY_IPS, ENV_TRUSTED_PROXY_PROXIES};
     use serial_test::serial;

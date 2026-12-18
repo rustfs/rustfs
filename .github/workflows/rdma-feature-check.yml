@@ -62,7 +62,7 @@ jobs:
         run: |
           packages=()
           command -v g++ >/dev/null || packages+=(g++)
-          ldconfig -p | grep -q 'libclang' || packages+=(libclang-dev)
+          ldconfig -p | grep 'libclang' >/dev/null || packages+=(libclang-dev)
           if (( ${#packages[@]} )); then
             sudo apt-get update
             sudo apt-get install --no-install-recommends -y "${packages[@]}"

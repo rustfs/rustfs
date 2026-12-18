@@ -27,6 +27,7 @@ their issue closes.
 |---|---|---|---|
 | `check_architecture_migration_rules.sh` | ci-gate | Architecture-boundary anti-regression guard | ci.yml Quick Checks; `make pre-commit` |
 | `check_body_cache_whitelist.sh` | ci-gate | Keeps the app-layer body-cache eligibility gate fail-closed | ci.yml Quick Checks |
+| `check_bucket_engine_boundaries.sh` | ci-gate | Bucket-engine contract crate boundary guard (`--self-test` for its fixtures) | ci.yml Quick Checks; `make pre-commit` |
 | `check_doc_paths.sh` | ci-gate | Fails when instruction/architecture docs reference repo paths that no longer exist | `make pre-commit` / `pre-pr` |
 | `check_kms_format_versions.py` | ci-gate | Verifies KMS/SSE/encryption format version constants and active deprecation guard tests against `docs/architecture/kms-format-version-policy.md` | `check_architecture_migration_rules.sh`; `test_check_kms_format_versions.py` (`make script-tests`) |
 | `test_check_kms_format_versions.py` | ci-gate | Contract tests (valid repo, tampered decimal/hex constants, undocumented constants, missing deprecation guards) for `check_kms_format_versions.py` | `make script-tests` |
@@ -82,6 +83,8 @@ their issue closes.
 | `run_scanner_validation_harness.sh` | dev-tool | Scanner validation harness | `docs/operations/scanner-benchmark-runbook.md` |
 | `scanner_memory_acceptance.py` | dev-tool | Owned S3 scanner-memory and scanner-off burst acceptance phases | [Memory acceptance](../docs/testing/scanner-memory-acceptance.md) |
 | `test_scanner_memory_acceptance.py` | dev-tool | Dataset, ownership, telemetry and acceptance-oracle tests | Python unittest; same guide |
+| `lifecycle_memory_acceptance.py` | dev-tool | Operator-run versioned-bucket lifecycle memory observation | [Lifecycle memory acceptance](../docs/testing/lifecycle-memory-acceptance.md) |
+| `test_lifecycle_memory_acceptance.py` | dev-tool | Endpoint, metric parsing and summary tests for the lifecycle memory runner | Python unittest; same guide |
 | `check_test_wiring.py` | dev-tool | Validates test wiring and assembles one or more measured Scanner/Heal release descriptors into a single release evidence bundle | `.config/scanner-heal-required-tests.json`; `check_test_wiring.py --self-test` |
 | `run_scanner_heal_evidence_case.sh` | dev-tool | Runs one Scanner/Heal release-evidence registry case and checks the produced receipt/oracle | `.config/scanner-heal-required-tests.json`; `check_test_wiring.py --check-scanner-heal` |
 | `run_scanner_heal_authority_evidence.py` | dev-tool | Assembles measured Scanner/Heal G01 root/quota authority release descriptors from operator-collected authority artifacts | `.config/scanner-heal-required-tests.json`; `test_scanner_heal_authority_evidence.sh` |
@@ -128,6 +131,8 @@ their issue closes.
 
 | Entry | Status | Purpose | Wiring / docs |
 |---|---|---|---|
+| `performance_vmss.py` | ci-gate | Scales the performance VMSS up for one benchmark and back to zero, and rejects stale or duplicate jumpbox SSH, hosts, and ansible inventory entries | `.github/workflows/rustfs-performance-test.yml`; `make script-tests` |
+| `test_performance_vmss.py` | ci-gate | Inventory idempotence, scale retry, and workflow-order tests for `performance_vmss.py` | `make script-tests` |
 | `run_hotpath_warp_ab.sh` | dev-tool | Linux warp A/B rig for the hotpath series (quick local A/B) | `docs/operations/hotpath-warp-ab-runbook.md` |
 | `run_hotpath_warp_abba.sh` | dev-tool | Formal ABBA warp runner (baseline/candidate interleaved, `--rounds >= 3`) | `docs/operations/hotpath-warp-ab-runbook.md` |
 | `hotpath_warp_ab_gate.sh` | dev-tool | Relative-budget gate evaluated over the warp A/B results | used by `run_hotpath_warp_ab.sh`; hotpath runbook |
@@ -151,6 +156,8 @@ their issue closes.
 | `run_gt1g_multipart_put_matrix.sh` | dev-tool | >1 GiB multipart PUT matrix | `docs/testing/ecstore-validation-suite-design.md` |
 | `sample_remote_rustfs_rss.sh` | dev-tool | Remote RustFS PID CPU/RSS TSV sampler for hotpath profiling runs | `test_sample_remote_rustfs_rss.sh`; backlog#1647 |
 | `summarize_samply_profile_symbols.py` | dev-tool | Offline samply `profile.json.gz` + `.syms.json` function-level hotpath summarizer | `test_summarize_samply_profile_symbols.py`; backlog#1647 |
+| `performance_workloads.py` | dev-tool | Seeds a run-scoped prefix and measures LIST, batch DELETE, or multipart workloads with schema-versioned JSON; the endpoint is omitted unless `--include-endpoint`; repository-owned half of #9849 (the dashboard stays in rustfs/performance) | rustfs/rustfs#9849; `test_performance_workloads.py` |
+| `test_performance_workloads.py` | ci-gate | Contract tests for the workload runner: pagination, fail-closed state verification, per-key delete errors, multipart abort, JSON endpoint handling, and failure documents | `make script-tests` |
 | `run_scanner_benchmarks.sh` | dev-tool (disposition pending) | Scanner performance benchmark runner. Contains a hardcoded stale path; **disposition owned by backlog perf-10 — do not fix, move, or delete it here** | — |
 
 ## Local development & operations

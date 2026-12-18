@@ -26,8 +26,10 @@ use crate::diagnostics::get::{
 };
 use crate::disk::error::DiskError;
 use crate::disk::error_reduce::OBJECT_OP_IGNORED_ERRS;
+#[cfg(test)]
 use crate::set_disk::file_info_is_valid_for_metadata;
 use rustfs_filemeta::FileInfo;
+use uuid::Uuid;
 
 /// One disk's observation. Pending is neither a successful vote nor an offline
 /// disk: the scheduler may not have issued this slot or may still be waiting.
@@ -75,7 +77,8 @@ pub(in crate::set_disk) struct MetadataQuorumAccumulator {
     pub(in crate::set_disk) delete_marker_seen: bool,
     pub(in crate::set_disk) delete_marker_candidates: Vec<(FileInfo, usize)>,
     pub(in crate::set_disk) delete_marker_votes: usize,
-    pub(in crate::set_disk) requested_version_id: String,
+    explicit_version_requested: bool,
+    canonical_requested_version_id: Option<Uuid>,
     pub(in crate::set_disk) matching_version_votes: usize,
 }
 
@@ -83,7 +86,9 @@ impl MetadataQuorumAccumulator {
     pub(in crate::set_disk) fn observe(&mut self, observation: &MetadataDiskObservation) {
         match &observation.result {
             None => {}
-            Some(Ok(metadata)) => self.observe_file_info_at(observation.disk_index, metadata),
+            Some(Ok(metadata)) => {
+                self.observe_file_info_at(observation.disk_index, metadata);
+            }
             Some(Err(error)) => self.observe_error(error),
         }
     }
@@ -105,13 +110,17 @@ impl MetadataQuorumAccumulator {
             delete_marker_seen: false,
             delete_marker_candidates: Vec::new(),
             delete_marker_votes: 0,
-            requested_version_id: String::new(),
+            explicit_version_requested: false,
+            canonical_requested_version_id: None,
             matching_version_votes: 0,
         }
     }
 
     pub(in crate::set_disk) fn with_requested_version_id(mut self, version_id: &str) -> Self {
-        self.requested_version_id = version_id.to_string();
+        self.explicit_version_requested = !version_id.is_empty();
+        self.canonical_requested_version_id = Uuid::try_parse(version_id)
+            .ok()
+            .filter(|id| id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == version_id);
         self
     }
 
@@ -120,45 +129,40 @@ impl MetadataQuorumAccumulator {
         self.observe_file_info_with_index(None, file_info);
     }
 
-    pub(in crate::set_disk) fn observe_file_info_at(&mut self, disk_index: usize, file_info: &FileInfo) {
-        self.observe_file_info_with_index(Some(disk_index), file_info);
+    pub(in crate::set_disk) fn observe_file_info_at(&mut self, disk_index: usize, file_info: &FileInfo) -> bool {
+        self.observe_file_info_with_index(Some(disk_index), file_info)
     }
 
-    fn observe_file_info_with_index(&mut self, disk_index: Option<usize>, file_info: &FileInfo) {
-        if !file_info_is_valid_for_metadata(file_info) {
+    fn observe_file_info_with_index(&mut self, disk_index: Option<usize>, file_info: &FileInfo) -> bool {
+        let delete_marker = file_info.is_canonical_delete_marker();
+        if !delete_marker && !file_info.has_valid_erasure_geometry() {
             self.hard_errors = self.hard_errors.saturating_add(1);
-            return;
+            return false;
         }
 
         self.valid_responses = self.valid_responses.saturating_add(1);
 
         // Track version match for versioned requests
-        if !self.requested_version_id.is_empty()
-            && let Some(ref vid) = file_info.version_id
-            && vid.to_string() == self.requested_version_id
-        {
+        if self.canonical_requested_version_id.is_some() && self.canonical_requested_version_id == file_info.version_id {
             self.matching_version_votes = self.matching_version_votes.saturating_add(1);
         }
 
-        if file_info.is_canonical_delete_marker() {
+        if delete_marker {
             self.delete_marker_seen = true;
-            if let Some((_, votes)) = self
+            let candidate_votes = if let Some((_, votes)) = self
                 .delete_marker_candidates
                 .iter_mut()
                 .find(|(candidate, _)| metadata_early_stop_candidate_matches(candidate, file_info))
             {
                 *votes = votes.saturating_add(1);
+                *votes
             } else {
                 self.delete_marker_candidates.push((file_info.clone(), 1));
-            }
-            self.delete_marker_votes = self
-                .delete_marker_candidates
-                .iter()
-                .map(|(_, votes)| *votes)
-                .max()
-                .unwrap_or_default();
+                1
+            };
+            self.delete_marker_votes = self.delete_marker_votes.max(candidate_votes);
             self.conflicting_metadata |= self.delete_marker_candidates.len() > 1;
-            return;
+            return true;
         }
 
         match &self.candidate {
@@ -183,6 +187,7 @@ impl MetadataQuorumAccumulator {
                 }
             }
         }
+        true
     }
 
     fn candidate_shard_bit(candidate: &FileInfo, file_info: &FileInfo, disk_index: usize) -> Option<u16> {
@@ -261,7 +266,7 @@ impl MetadataQuorumAccumulator {
         if !self.allow_early_stop {
             return None;
         }
-        if self.requested_version_id.is_empty() {
+        if !self.explicit_version_requested {
             return None;
         }
         if self.conflicting_metadata
@@ -295,7 +300,7 @@ impl MetadataQuorumAccumulator {
         {
             return false;
         }
-        if !self.requested_version_id.is_empty()
+        if self.explicit_version_requested
             && self.matching_version_votes.saturating_add(pending) >= self.read_quorum_for_version()
         {
             return true;
@@ -395,18 +400,18 @@ pub(in crate::set_disk) fn metadata_early_stop_candidate_matches(left: &FileInfo
         && left.mod_time == right.mod_time
         && left.mode == right.mode
         && left.written_by_version == right.written_by_version
-        && left.metadata == right.metadata
-        && left.replication_state_internal == right.replication_state_internal
-        && left.parts == right.parts
-        && left.checksum == right.checksum
         && left.versioned == right.versioned
         && left.num_versions == right.num_versions
         && left.successor_mod_time == right.successor_mod_time
         && left.data_dir == right.data_dir
-        && left.erasure.algorithm == right.erasure.algorithm
         && left.erasure.data_blocks == right.erasure.data_blocks
         && left.erasure.parity_blocks == right.erasure.parity_blocks
         && left.erasure.block_size == right.erasure.block_size
+        && left.metadata == right.metadata
+        && left.replication_state_internal == right.replication_state_internal
+        && left.parts == right.parts
+        && left.checksum == right.checksum
+        && left.erasure.algorithm == right.erasure.algorithm
         && left.erasure.distribution == right.erasure.distribution
 }
 
@@ -419,7 +424,6 @@ mod tests {
     use super::*;
     use crate::set_disk::SetDisks;
     use time::OffsetDateTime;
-    use uuid::Uuid;
 
     fn payload(disk_index: usize) -> FileInfo {
         let mut metadata = FileInfo::new("object", 2, 2);
@@ -472,7 +476,9 @@ mod tests {
     fn observe_legacy(accumulator: &mut MetadataQuorumAccumulator, observation: &MetadataDiskObservation) {
         match &observation.result {
             None => {}
-            Some(Ok(metadata)) => accumulator.observe_file_info_at(observation.disk_index, metadata),
+            Some(Ok(metadata)) => {
+                accumulator.observe_file_info_at(observation.disk_index, metadata);
+            }
             Some(Err(error)) => accumulator.observe_error(error),
         }
     }
@@ -654,6 +660,55 @@ mod tests {
     }
 
     #[test]
+    fn metadata_observation_explicit_version_votes_preserve_canonical_spelling() {
+        let version = Uuid::from_u128(0xAABB);
+        let mut metadata = payload(0);
+        metadata.version_id = Some(version);
+        for (requested, votes) in [
+            (version.to_string(), 1),
+            (version.to_string().to_ascii_uppercase(), 0),
+            (version.simple().to_string(), 0),
+            (format!("urn:uuid:{version}"), 0),
+            ("not-a-version".to_string(), 0),
+            (Uuid::nil().to_string(), 0),
+        ] {
+            let mut accumulator = MetadataQuorumAccumulator::new(4, 2, true).with_requested_version_id(&requested);
+            assert!(accumulator.can_still_reach_early_stop_with_pending(2));
+            accumulator.observe_file_info_at(0, &metadata);
+            assert_eq!(accumulator.matching_version_votes, votes);
+        }
+
+        let nil = Uuid::nil();
+        let mut accumulator = MetadataQuorumAccumulator::new(4, 2, true).with_requested_version_id(&nil.to_string());
+        accumulator.observe_file_info_at(0, &metadata);
+        assert_eq!(accumulator.matching_version_votes, 0);
+        metadata.version_id = Some(nil);
+        accumulator.observe_file_info_at(1, &metadata);
+        assert_eq!(accumulator.matching_version_votes, 1);
+    }
+
+    #[test]
+    fn metadata_observation_tracks_maximum_marker_votes_when_the_leader_changes() {
+        let mut accumulator = MetadataQuorumAccumulator::new(8, 4, true);
+        let first = FileInfo {
+            volume: "bucket".to_owned(),
+            name: "object".to_owned(),
+            deleted: true,
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1)),
+            ..Default::default()
+        };
+        let second = FileInfo {
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(2)),
+            ..first.clone()
+        };
+        for (marker, expected) in [(&first, 1), (&first, 2), (&second, 2), (&second, 2), (&second, 3)] {
+            accumulator.observe_file_info(marker);
+            assert_eq!(accumulator.delete_marker_votes, expected);
+        }
+        assert!(accumulator.conflicting_metadata);
+    }
+
+    #[test]
     fn metadata_observation_null_versions_markers_and_invalid_success_keep_their_meaning() {
         let mut null_version = MetadataQuorumAccumulator::new(4, 2, true);
         for index in 0..3 {
@@ -688,5 +743,47 @@ mod tests {
         assert_eq!(invalid.valid_responses, 0);
         assert_eq!(invalid.hard_errors, 1);
         assert_eq!(invalid.early_stop_decision(), None);
+    }
+
+    #[test]
+    fn metadata_quorum_intersection_holds_across_all_supported_erasure_geometries() {
+        for total_disks in 1..=16 {
+            for default_parity_count in 0..=(total_disks / 2) {
+                super::metadata_quorum_verification::assert_quorum_intersection(total_disks, default_parity_count);
+            }
+        }
+    }
+}
+
+#[cfg(any(test, kani))]
+mod metadata_quorum_verification {
+    use super::MetadataQuorumAccumulator;
+
+    pub(super) fn assert_quorum_intersection(total_disks: usize, default_parity_count: usize) {
+        let accumulator = MetadataQuorumAccumulator::new(total_disks, default_parity_count, true);
+        let read_quorum = total_disks - default_parity_count;
+        let write_quorum = accumulator.default_write_quorum();
+        let missing_quorum = accumulator.missing_response_quorum();
+
+        assert!((1..=total_disks).contains(&read_quorum));
+        assert!((1..=total_disks).contains(&write_quorum));
+        assert!(read_quorum + write_quorum > total_disks);
+        assert!(write_quorum + write_quorum > total_disks);
+        assert!((1..=total_disks).contains(&missing_quorum));
+        assert!(missing_quorum + write_quorum >= total_disks);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::metadata_quorum_verification;
+
+    #[kani::proof]
+    fn verify_metadata_quorum_accumulator_write_and_read_intersection() {
+        let total_disks: usize = kani::any();
+        let default_parity_count: usize = kani::any();
+        kani::assume(total_disks >= 1 && total_disks <= 16);
+        kani::assume(default_parity_count <= total_disks / 2);
+        metadata_quorum_verification::assert_quorum_intersection(total_disks, default_parity_count);
     }
 }

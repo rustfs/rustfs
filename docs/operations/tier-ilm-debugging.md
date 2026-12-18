@@ -60,7 +60,9 @@ The structured `lifecycle_worker_state` recovery event reports `duration_ms`, `s
 
 ## Tier-delete journal recovery scheduling
 
-Tier-delete journal recovery starts immediately and remains enabled independently of the free-version discovery switch. A complete, successful scan that finds both the dispatch-manifest and journal queues empty backs off with jitter, from 60 seconds to at most five minutes. Local recovery notifications wake the loop immediately and reset the idle delay. Durable work without a local notification, including work written by another node, is discovered by the bounded periodic scan; process restart starts a fresh scan immediately.
+Tier-delete journal recovery remains enabled independently of the free-version discovery switch. Journal, transition-transaction, and recovery-disposition maintenance loops each hold an independent renewable namespace lease across scans and idle waits, at every cluster size. This keeps a single periodic owner per loop after hot expansion without depending on a drive-count threshold. Followers retry ownership with a one-second acquisition budget and a random 15–30 second delay; loss of the lease cancels the loop and waits for its cooperative cleanup before relinquishing the guard. The existing per-record mutation fences remain authoritative for work already admitted.
+
+A complete, successful journal scan that finds both the dispatch-manifest and journal queues empty backs off with jitter, from 60 seconds to at most five minutes. Notifications on the owner wake its loop immediately and reset the idle delay. An Aborted-dispatch request on a follower instead submits an exact-name cleanup to the existing four-worker budget. If all four slots are occupied, at most one page of eight distinct pending names is retained locally; releasing a slot admits the next name without waiting for the owner's idle scan. Repeated names coalesce, shutdown discards pending local retries, and overflow remains durable for the owner's periodic scan. Other durable work is also discovered by that bounded periodic scan. Periodic recovery competes for ownership immediately at startup; manual job recovery remains a separate one-time operation with its wide-cluster startup stagger.
 
 Recovery passes that observe retained entries, failed pages, continuation markers, or exhausted budgets keep the original 60-second retry cadence. Foreground dispatch still queues committed work directly; the idle wait before the next scan of unnotified new durable work can grow from 60 seconds to five minutes. In-flight recovery, listing and processing time are additional; this cap bounds idle delay rather than end-to-end cleanup latency. This scheduling does not change dispatch ownership, exact-version validation, or remote-delete authorization. An empty-queue backoff therefore reduces background listing traffic while preserving durable crash recovery; it is independent of diagnosing multipart session errors.
 
@@ -85,6 +87,24 @@ The check stops after the first observed blocker and reports `scanStatus: "stopp
 The pass has a 10-second work deadline, followed by at most five seconds to stop its active walk, and scans at most 100 buckets / 10,000 objects with up to 1,000 matching free versions enqueued. `enqueued` and `failed` count queue outcomes for the requested tier. `unreadableObjects` counts unreadable keys encountered anywhere in this pass, including keys whose tier could not be determined. `scanTruncated` indicates that the pass reached a scan or queue-candidate limit. Zero enqueues do not prove that there is no remaining cleanup. A full queue, cancellation, or remote cleanup failure leaves the durable owner available to existing recovery. Background recovery keeps its own cursor and continues independently; repeated manual passes start at the namespace beginning. Persisted deletion journals and transition transactions retain their existing recovery cadence and procedures.
 
 After cleanup, rerun the check and explicitly retry tier deletion. A retry request never creates a persistent task to delete the tier configuration automatically.
+
+## Monitoring or cancelling an active tier mutation
+
+A non-force tier removal can spend more than 15 minutes checking current objects, historical versions and persisted work for references to the tier. Each unit of completed scan work renews the 15-minute idle deadline. A scan that makes no progress for the full interval stops and reports HTTP 504 with `TierProofStalled`. The original tier remains configured after a successful abort. A backend, disk or authorization error keeps its existing error semantics.
+
+Use a signed request for these management operations.
+
+| Operation | Method and path | Permission |
+| --- | --- | --- |
+| Read the active mutation | `GET /rustfs/admin/v3/tier/{tier}/mutation` | `admin:ListTier` |
+| Read a specific mutation | `GET /rustfs/admin/v3/tier/{tier}/mutations/{mutationId}` | `admin:ListTier` |
+| Request cancellation | `DELETE /rustfs/admin/v3/tier/{tier}/mutations/{mutationId}` | `admin:SetTier` |
+
+Record the UUID returned by the first request. Use that same UUID in later status and cancellation requests to avoid targeting a replacement operation. The response includes its state, progress sequence and milliseconds since the last advance. A node that does not own the scan reports the most recent published snapshot. A cancelled or completed mutation remains queryable by ID for at least 20 minutes after cleanup. A wrong tier or unknown UUID returns `TierMutationNotFound`.
+
+Once cancellation is accepted, the original request returns HTTP 409 with `TierMutationCancelled` after cleanup. The cancellation request itself returns HTTP 202 while cancellation is in progress and HTTP 200 after it is complete. Once a timeout or commit wins the decision, cancellation returns HTTP 409 with `TierMutationNotCancelable`. A `TierMutationCleanupPending` response includes the UUID for checking the outcome as recovery converges. Disconnecting the original client leaves the service-side task running.
+
+In a rolling upgrade, crossing the original Prepared deadline requires the active coordinator and all participating peers to support mutation ownership. A missing capability or a changed peer generation keeps the original expiration check. Restarting a coordinator relinquishes its ownership and lets recovery resolve the durable decision.
 
 ## Metadata key conventions
 

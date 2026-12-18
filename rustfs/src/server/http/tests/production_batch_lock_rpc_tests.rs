@@ -14,6 +14,10 @@
 
 use super::*;
 use prost::Message;
+use rustfs_lock::client::local::{
+    is_local_owner_incarnation_retired, promote_authenticated_owner_incarnation,
+    reclaim_stale_local_guards_for_authenticated_incarnation_sync,
+};
 use rustfs_lock::distributed_lock::DistributedLock;
 use rustfs_lock::{DistributedLockGuard, LockClient, ObjectKey};
 use rustfs_protos::proto_gen::node_service::{BatchGenerallyLockResponse, LockAcquireStatus};
@@ -31,6 +35,9 @@ const ROOT: &str = "RUSTFS_BATCH_LOCK_WIRE_TEST_ROOT";
 const PEER: &str = "RUSTFS_BATCH_LOCK_WIRE_TEST_PEER";
 const TTL: Duration = Duration::from_secs(30);
 const DEADLINE: Duration = Duration::from_secs(5);
+const EPOCH_OWNER: &str = "wire-restarted-peer:9000";
+const FIRST_EPOCH: uuid::Uuid = uuid::Uuid::from_u128(1);
+const NEXT_EPOCH: uuid::Uuid = uuid::Uuid::from_u128(2);
 
 type ObservedRpcFuture = futures::future::BoxFuture<'static, std::io::Result<Response<tonic::body::Body>>>;
 
@@ -57,6 +64,9 @@ struct Fault {
 enum Control {
     Snapshot,
     Configure(Fault),
+    PromoteFirstEpoch,
+    SweepFirstAndPromoteNextEpoch,
+    SupersedeNextEpoch,
     Stop,
 }
 
@@ -351,8 +361,32 @@ async fn receiver() {
         }
         let command: Control = serde_json::from_str(&line).expect("bounded test command");
         let stop = matches!(command, Control::Stop);
-        if let Control::Configure(fault) = command {
-            faults.send_replace(fault);
+        match command {
+            Control::Configure(fault) => {
+                faults.send_replace(fault);
+            }
+            Control::PromoteFirstEpoch => {
+                assert_eq!(promote_authenticated_owner_incarnation(EPOCH_OWNER, FIRST_EPOCH), None);
+            }
+            Control::SweepFirstAndPromoteNextEpoch => {
+                assert_eq!(
+                    reclaim_stale_local_guards_for_authenticated_incarnation_sync(EPOCH_OWNER, FIRST_EPOCH, None),
+                    (0, vec![])
+                );
+                assert!(!is_local_owner_incarnation_retired(EPOCH_OWNER, NEXT_EPOCH));
+                assert_eq!(promote_authenticated_owner_incarnation(EPOCH_OWNER, NEXT_EPOCH), Some(FIRST_EPOCH));
+            }
+            Control::SupersedeNextEpoch => {
+                // This also proves that the remote Lock really carried NEXT_EPOCH.
+                let later = uuid::Uuid::new_v4();
+                let retired = promote_authenticated_owner_incarnation(EPOCH_OWNER, later);
+                assert_eq!(retired, Some(NEXT_EPOCH));
+                assert_eq!(
+                    reclaim_stale_local_guards_for_authenticated_incarnation_sync(EPOCH_OWNER, later, retired),
+                    (1, vec![NEXT_EPOCH])
+                );
+            }
+            Control::Snapshot | Control::Stop => {}
         }
         let mut response = serde_json::to_vec(&snapshot(&counts, &local).await).expect("snapshot JSON");
         response.push(b'\n');
@@ -540,16 +574,20 @@ impl Cluster {
         );
     }
 
-    async fn wait_calls(&mut self, peer: usize, calls: usize, completed: bool) {
+    async fn wait_calls(&mut self, peer: usize, before: &Snapshot, additional: usize, completed: bool) {
+        // A cancelled RPC can enter the service without completing. Compare like counters.
+        let count = |state: &Snapshot| {
+            if completed {
+                state.completed_batches
+            } else {
+                state.batch_calls
+            }
+        };
+        let target = count(before) + additional;
         tokio::time::timeout(DEADLINE, async {
             loop {
                 let state = self.peers[peer].command(Control::Snapshot).await;
-                let count = if completed {
-                    state.completed_batches
-                } else {
-                    state.batch_calls
-                };
-                if count >= calls {
+                if count(&state) >= target {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -599,7 +637,7 @@ async fn healthy_and_contended(cluster: &mut Cluster) {
         .await;
     assert_grants(&results, 1000);
     for (index, state) in before.iter().enumerate() {
-        cluster.wait_calls(index, state.batch_calls + 1, false).await;
+        cluster.wait_calls(index, state, 1, false).await;
     }
     let after = cluster.states().await;
     for (before, after) in before.iter().zip(&after) {
@@ -662,7 +700,7 @@ async fn release_within_budget(cluster: &mut Cluster, wait_for_retry: bool) {
         .position(|state| state.leases_by_owner.contains_key("release-holder"))
         .expect("distributed holder has a remote lease");
     cluster
-        .wait_calls(conflicted, before[conflicted].batch_calls + if wait_for_retry { 2 } else { 1 }, false)
+        .wait_calls(conflicted, &before[conflicted], if wait_for_retry { 2 } else { 1 }, false)
         .await;
     assert!(!pending.is_finished(), "contender cannot succeed while holder owns a quorum");
     drop(held);
@@ -740,7 +778,7 @@ async fn ambiguous_peer_subset_retry(cluster: &mut Cluster, terminal: bool) {
     } else {
         // Local + the first remote are the two usable grants. Their next
         // acquire can start only after the old partial grants were released.
-        cluster.wait_calls(0, before[0].batch_calls + 2, false).await;
+        cluster.wait_calls(0, &before[0], 2, false).await;
         assert!(!pending.is_finished(), "the fourth peer remains legally held during retry");
         drop(held);
         let results = tokio::time::timeout(DEADLINE, pending)
@@ -750,7 +788,7 @@ async fn ambiguous_peer_subset_retry(cluster: &mut Cluster, terminal: bool) {
         assert_grants(&results, 1);
         results
     };
-    cluster.wait_calls(2, before[2].batch_calls + 1, false).await;
+    cluster.wait_calls(2, &before[2], 1, false).await;
     let after = cluster.states().await;
     assert_eq!(
         after[2].batch_calls - before[2].batch_calls,
@@ -802,7 +840,7 @@ async fn local_contention_with_degraded_remote(cluster: &mut Cluster) {
     });
     // Wait for a second real no-grant round instead of using a sleep to
     // presume that the first local wait has finished.
-    cluster.wait_calls(0, before[0].completed_batches + 2, true).await;
+    cluster.wait_calls(0, &before[0], 2, true).await;
     assert!(started.elapsed() > Duration::from_secs(1), "the holder outlives one peer wait window");
     assert!(!pending.is_finished(), "a live local quorum still excludes the contender");
     assert!(!held.is_lock_lost());
@@ -848,7 +886,7 @@ async fn overlapping_batches_survive_repeated_cancellation(cluster: &mut Cluster
                 .await
         });
         for (peer, state) in before.iter().enumerate().skip(1) {
-            cluster.wait_calls(peer, state.completed_batches + 1, true).await;
+            cluster.wait_calls(peer, state, 1, true).await;
         }
         assert!(!first.is_finished(), "two held replies prevent a completed quorum");
         let locks = Arc::clone(&cluster.locks);
@@ -858,7 +896,7 @@ async fn overlapping_batches_survive_repeated_cancellation(cluster: &mut Cluster
                 .await
         });
         for (peer, state) in before.iter().enumerate() {
-            cluster.wait_calls(peer, state.batch_calls + 2, false).await;
+            cluster.wait_calls(peer, state, 2, false).await;
         }
         assert!(!second.is_finished(), "overlapping acquisition reaches the same held peers");
         first.abort();
@@ -920,8 +958,8 @@ async fn pending_third_vote(cluster: &mut Cluster, ambiguous_fourth: bool) {
             .acquire_guard_batch(&resources, "third-vote-contender", DEADLINE, TTL)
             .await
     });
-    cluster.wait_calls(1, before[1].batch_calls + 1, false).await;
-    cluster.wait_calls(2, before[2].batch_calls + 1, ambiguous_fourth).await;
+    cluster.wait_calls(1, &before[1], 1, false).await;
+    cluster.wait_calls(2, &before[2], 1, ambiguous_fourth).await;
     assert!(!pending.is_finished(), "two votes plus a pending third must remain pending");
     cluster.peers[1].command(Control::Configure(Fault::default())).await;
     let results = tokio::time::timeout(Duration::from_secs(2), pending)
@@ -958,7 +996,7 @@ async fn late_rpc_cleanup(cluster: &mut Cluster) {
             .acquire_locks_batch_until(&[request], tokio::time::Instant::now() + Duration::from_secs(1))
             .await
     });
-    cluster.wait_calls(2, before.completed_batches + 1, true).await;
+    cluster.wait_calls(2, &before, 1, true).await;
     let outcomes = tokio::time::timeout(Duration::from_secs(2), pending)
         .await
         .expect("remote total deadline")
@@ -990,7 +1028,7 @@ async fn queued_rpc_deadline_never_reaches_backend(cluster: &mut Cluster) {
     // Preserve the production RemoteClient and authenticated request path while
     // making the real tonic Channel queue observable with one occupied permit.
     let peer = 2;
-    let address = endpoint(&cluster.peers[peer].rpc, false).url.to_string();
+    let address = endpoint(&cluster.peers[peer].rpc, false).grid_host();
     let original_channel = rustfs_common::cached_connection(&address)
         .await
         .expect("warmup cached the production control channel");
@@ -1018,7 +1056,7 @@ async fn queued_rpc_deadline_never_reaches_backend(cluster: &mut Cluster) {
             .acquire_locks_batch_until(&[first], tokio::time::Instant::now() + DEADLINE)
             .await
     });
-    cluster.wait_calls(peer, before.completed_batches + 1, true).await;
+    cluster.wait_calls(peer, &before, 1, true).await;
     let held = cluster.peers[peer].command(Control::Snapshot).await;
     assert_eq!(held.leases_by_owner.get("queue-permit-holder"), Some(&1));
     assert_eq!(held.active_batches, 1, "the first response still occupies the channel permit");
@@ -1185,7 +1223,7 @@ async fn wire_compatibility_and_unknowns(cluster: &mut Cluster) {
     );
     assert!(!held.is_lock_lost(), "uncertain cleanup must not release the legal legacy holder");
     for (peer, state) in before.iter().enumerate() {
-        cluster.wait_calls(peer, state.batch_calls + 1, false).await;
+        cluster.wait_calls(peer, state, 1, false).await;
     }
     let after = cluster.states().await;
     for (before, after) in before.iter().zip(&after) {
@@ -1218,7 +1256,7 @@ async fn wire_compatibility_and_unknowns(cluster: &mut Cluster) {
             .acquire_guard_batch(&resources, "unknown-wire-owner", DEADLINE, TTL)
             .await;
         assert_grants(&results, 32);
-        cluster.wait_calls(2, before.batch_calls + 1, false).await;
+        cluster.wait_calls(2, &before, 1, false).await;
         let after = cluster.peers[2].command(Control::Snapshot).await;
         assert_eq!(
             after.batch_calls - before.batch_calls,
@@ -1232,6 +1270,26 @@ async fn wire_compatibility_and_unknowns(cluster: &mut Cluster) {
         drop(holder(&probe, keys(&format!("wire-probe-{index}"), 1).remove(0), "wire-probe-holder").await);
         cluster.idle().await;
     }
+}
+
+async fn delayed_epoch_sweep_preserves_inbound_rpc_grant(cluster: &mut Cluster) {
+    use rustfs_lock::{LockRequest, LockType};
+
+    // Control messages split the receiver's promotion and cleanup around a real signed Lock RPC.
+    let peer = &mut cluster.peers[0];
+    let remote = &cluster.clients[1];
+    let before = peer.command(Control::PromoteFirstEpoch).await;
+    let request = LockRequest::new(ObjectKey::new("wire-bucket", "restart"), LockType::Exclusive, EPOCH_OWNER)
+        .with_owner_incarnation(NEXT_EPOCH)
+        .with_acquire_timeout(DEADLINE)
+        .with_ttl(TTL);
+    assert!(remote.acquire_lock(&request).await.expect("signed Lock RPC").success);
+    let after = peer.command(Control::SweepFirstAndPromoteNextEpoch).await;
+    assert!(after.single_calls > before.single_calls);
+    assert_eq!(after.leases_by_owner.get(EPOCH_OWNER), Some(&1));
+    assert!(remote.refresh(&request.lock_id).await.expect("refresh surviving grant"));
+    let retired = peer.command(Control::SupersedeNextEpoch).await;
+    assert!(!retired.leases_by_owner.contains_key(EPOCH_OWNER));
 }
 
 async fn coordinator() {
@@ -1267,6 +1325,8 @@ async fn coordinator() {
     short_rpc_budget_and_exhausted_deadline(&mut cluster).await;
     println!("BATCH_LOCK_WIRE_STAGE wire_compatibility_and_unknowns");
     wire_compatibility_and_unknowns(&mut cluster).await;
+    println!("BATCH_LOCK_WIRE_STAGE delayed_epoch_sweep_preserves_inbound_rpc_grant");
+    delayed_epoch_sweep_preserves_inbound_rpc_grant(&mut cluster).await;
     let statistics = cluster.states().await;
     assert!(
         statistics.iter().all(|state| state.peak_batches <= 4),

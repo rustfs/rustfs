@@ -31,6 +31,8 @@ Contract crates stay below implementation crates. Forbidden edges:
 | `extension-schema -> rustfs` | The extension schema is consumed by the binary, never the reverse |
 | `extension-schema -> ecstore` | The extension schema must not reach storage internals |
 | `sse -> ecstore`, `sse -> iam`, `sse -> rustfs` | SSE key resolution reaches the running server only through its `SseHost` port |
+| `bucket-engine -> rustfs` | Engine contracts are implemented and dispatched by the binary, never the reverse |
+| `bucket-engine -> ecstore` | Engine contracts must not reach the object layer; engines get storage through their own crates |
 
 - `rustfs-storage-api` exposes storage-facing replication status/state contracts only through `crates/storage-api/src/replication.rs`, so its temporary dependency on `rustfs-filemeta` wire types stays centralized and no `rustfs-replication` / `rustfs-storage-api` cycle appears.
 - Leaf crates (`config`, `credentials`, `crypto`, `io-metrics`, `madmin`) may not depend on other `rustfs-*` crates, in either TOML spelling, except the adjudicated edges pinned in the guard's leaf allowlist: `io-metrics -> rustfs-s3-ops` (pure contract crates sharing the `S3Operation` vocabulary) and `madmin -> rustfs-signer` (the SigV4-signed admin SDK client). A new leaf exception must be a pure contract dependency (types and enums only, no I/O, no globals, no non-contract internal dependencies) and land together with its allowlist entry.
@@ -105,15 +107,12 @@ need, including atomic commits, lifecycle locks and on-disk metadata. A service
 may use these primitives without moving its provider clients or scheduling
 policy into the engine.
 
-`rustfs/src/on_demand_migration/` owns source clients, pull scheduling, list
-merging, runtime state and backfill orchestration. Its `storage_api.rs` is the
-only ECStore facade boundary. Object write-back still enters the application's
-internal PUT and multipart use cases, including the atomic create-only commit,
-delete-marker protection, encryption, quota and notification rules.
+`crates/on-demand-migration/` owns source clients, pull scheduling, list merging, runtime state and backfill orchestration without depending on `rustfs-ecstore`, `rustfs-obs` or `s3s`. `rustfs/src/on_demand_migration.rs` implements its host and backfill storage ports over `rustfs/src/storage/storage_api.rs` (`crate::storage_api::on_demand_migration`), the only ECStore facade boundary. Object write-back still enters the application's internal PUT and multipart use cases, including the atomic create-only commit, delete-marker protection, encryption, quota and notification rules.
 
 ECStore stores the existing ODM bytes and update timestamp without interpreting
-the JSON. Every metadata cache install or removal publishes those bytes through
-`BUCKET_CONFIG_PUBLISH_HOOK`; the application decodes them and synchronously
+the JSON. Every metadata cache install or removal publishes those bytes to the
+application's bucket config subscription (`register_bucket_config_subscriber`
+in `crates/ecstore/src/bucket/metadata_sys.rs`); the application decodes them and synchronously
 withdraws corrupt configurations. Configuration writes validate structure and
 deployment constraints in the admin use case before the incarnation-fenced
 metadata update. Backfill reads metadata from its store's instance context and

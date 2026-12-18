@@ -809,6 +809,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{WebhookArgs, WebhookTarget, classify_delivery_status, probe_health_url};
+    use crate::TargetError;
     use crate::target::{REDACTED_SECRET, Target, TargetHealthReason, TargetHealthState, TargetType, decode_object_name};
     use std::net::{IpAddr, SocketAddr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1284,7 +1285,7 @@ mod tests {
     #[tokio::test]
     async fn tls_failure_has_stable_health_reason() {
         use rustls::{
-            ServerConfig, ServerConnection, StreamOwned,
+            ServerConnection, StreamOwned,
             pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
         };
         use std::io::Read;
@@ -1297,7 +1298,8 @@ mod tests {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert should generate");
         let server_config = Arc::new(
-            ServerConfig::builder()
+            rustfs_tls_runtime::server_config_builder()
+                .expect("test TLS server provider")
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![cert.der().clone()],
@@ -1330,12 +1332,32 @@ mod tests {
     fn post_status_classification_requires_success() {
         assert!(classify_delivery_status(reqwest::StatusCode::NO_CONTENT).is_ok());
         for status in [
-            reqwest::StatusCode::MOVED_PERMANENTLY,
-            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
         ] {
-            assert!(classify_delivery_status(status).is_err(), "POST {status} must fail");
+            assert!(
+                matches!(
+                    classify_delivery_status(status),
+                    Err(TargetError::RetryableWebhookStatus(actual)) if actual == status
+                ),
+                "POST {status} must be classified as retryable transient failure"
+            );
         }
+        assert!(matches!(
+            classify_delivery_status(reqwest::StatusCode::MOVED_PERMANENTLY),
+            Err(TargetError::Request(_))
+        ));
+        assert!(matches!(
+            classify_delivery_status(reqwest::StatusCode::UNAUTHORIZED),
+            Err(TargetError::Authentication(_))
+        ));
+        assert!(matches!(
+            classify_delivery_status(reqwest::StatusCode::BAD_REQUEST),
+            Err(TargetError::Request(_))
+        ));
     }
 
     #[test]
@@ -1432,7 +1454,7 @@ mod tests {
     #[tokio::test]
     async fn test_webhook_client_reaches_https_origin_with_custom_ca() {
         use rustls::{
-            ServerConfig, ServerConnection, StreamOwned,
+            ServerConnection, StreamOwned,
             pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
         };
         use std::io::{Read, Write};
@@ -1453,7 +1475,8 @@ mod tests {
         let cert_chain = vec![cert.der().clone()];
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
         let server_config = Arc::new(
-            ServerConfig::builder()
+            rustfs_tls_runtime::server_config_builder()
+                .expect("test TLS server provider")
                 .with_no_client_auth()
                 .with_single_cert(cert_chain, key_der)
                 .expect("server cert should be valid"),

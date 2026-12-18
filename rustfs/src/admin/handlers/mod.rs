@@ -32,6 +32,7 @@ pub mod gateway_key_inventory;
 pub mod group;
 pub mod heal;
 pub mod health;
+pub(crate) mod hourly_lifecycle;
 pub(crate) mod iam_error;
 pub mod idp_compat;
 pub mod ilm_transition;
@@ -70,6 +71,7 @@ pub(crate) mod s3_extension;
 pub mod scanner;
 pub mod service_account;
 pub mod site_replication;
+pub mod storage_units;
 pub mod sts;
 pub mod system;
 pub mod table_catalog;
@@ -84,6 +86,7 @@ pub mod user;
 pub mod user_iam;
 pub mod user_lifecycle;
 pub mod user_policy_binding;
+pub mod version_check;
 
 /// Serialize `payload` as the body of an admin JSON response.
 ///
@@ -111,17 +114,40 @@ pub(crate) fn owned_admin_json_response<T: serde::Serialize>(
     ))
 }
 
-pub(crate) async fn supervise_admin_mutation<T>(
+fn supervise_admin_mutation_erased(
+    operation: &'static str,
+    mutation: futures::future::BoxFuture<'static, rustfs_s3_types::S3Result<Box<dyn std::any::Any + Send>>>,
+) -> futures::future::BoxFuture<'static, rustfs_s3_types::S3Result<Box<dyn std::any::Any + Send>>> {
+    Box::pin(async move {
+        tokio::spawn(mutation).await.map_err(|err| {
+            let outcome = if err.is_cancelled() { "cancelled" } else { "panicked" };
+            rustfs_s3_types::s3_error!(InternalError, "{} task {}", operation, outcome)
+        })?
+    })
+}
+
+pub(crate) fn supervise_admin_mutation<T>(
     operation: &'static str,
     mutation: impl std::future::Future<Output = rustfs_s3_types::S3Result<T>> + Send + 'static,
-) -> rustfs_s3_types::S3Result<T>
+) -> futures::future::BoxFuture<'static, rustfs_s3_types::S3Result<T>>
 where
     T: Send + 'static,
 {
-    tokio::spawn(mutation).await.map_err(|err| {
-        let outcome = if err.is_cancelled() { "cancelled" } else { "panicked" };
-        rustfs_s3_types::s3_error!(InternalError, "{} task {}", operation, outcome)
-    })?
+    use futures::FutureExt as _;
+
+    let erased = async move {
+        let value = mutation.await?;
+        Ok(Box::new(value) as Box<dyn std::any::Any + Send>)
+    }
+    .boxed();
+    async move {
+        let boxed = supervise_admin_mutation_erased(operation, erased).await?;
+        boxed
+            .downcast::<T>()
+            .map(|value| *value)
+            .map_err(|_| rustfs_s3_types::s3_error!(InternalError, "{} task type mismatch", operation))
+    }
+    .boxed()
 }
 
 #[cfg(test)]
@@ -173,6 +199,9 @@ mod tests {
         let _set_config_handler = config_admin::SetConfigHandler {};
         let _list_audit_targets = audit::ListAuditTargets {};
         let _get_module_switches = module_switch::GetModuleSwitchesHandler {};
+        let _get_storage_units = storage_units::GetStorageUnitsHandler {};
+        let _update_storage_units = storage_units::UpdateStorageUnitsHandler {};
+        let _get_version_check = version_check::GetVersionCheckHandler {};
         let _get_cluster_snapshot = cluster_snapshot::GetClusterSnapshotHandler {};
         let _get_extension_catalog = extensions::GetExtensionCatalogHandler {};
         let _list_extension_instances = extensions::ListExtensionInstancesHandler {};

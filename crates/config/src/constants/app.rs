@@ -24,6 +24,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Restart-required configuration for resource-scoped Vector maintenance.
 pub const S3VECTORS_MAINTENANCE_SUB_SYS: &str = "s3vectors_maintenance";
+/// Deployment-wide Console storage-unit preference in the shared server config.
+pub const CONSOLE_STORAGE_UNITS_SUB_SYS: &str = "console_storage_units";
+pub const CONSOLE_STORAGE_UNITS_MODE: &str = "mode";
 /// Background maintenance starts only when explicitly enabled.
 pub const DEFAULT_S3VECTORS_MAINTENANCE_ENABLE: EnableState = EnableState::Off;
 /// Existing ordinary IAM account selected to execute Vector maintenance.
@@ -272,6 +275,12 @@ pub const ENV_RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY: &str = "RUSTFS_KMS_ENFORCE_SSE_
 /// Off for now so deployments whose identity policies only grant s3 actions keep
 /// working; the default flips to on in a later release.
 pub const DEFAULT_KMS_ENFORCE_SSE_KEY_POLICY: bool = false;
+
+/// Permit SSE-KMS Bucket Key writes after all readers support the wrapping format.
+pub const ENV_RUSTFS_SSE_KMS_BUCKET_KEYS_ENABLE: &str = "RUSTFS_SSE_KMS_BUCKET_KEYS_ENABLE";
+
+/// Keep new-format writes disabled by default for rolling upgrades.
+pub const DEFAULT_SSE_KMS_BUCKET_KEYS_ENABLE: bool = false;
 
 /// Write-side switch for opening every encrypted multipart part segment with
 /// an authenticated random segment-nonce frame (`0x03`).

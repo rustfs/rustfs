@@ -7,8 +7,8 @@
 # the background scanner and the stale-multipart cleanup loop.
 #
 # They CANNOT run in the default single-server gate (implemented_tests.txt) because:
-#   1. The default harness disables the background scanner (run.sh sets
-#      RUSTFS_SCANNER_ENABLED=false) — nothing expires.
+#   1. The default harness disables the background scanner. The best-effort
+#      config-update scan can skip a bucket while its single slot is occupied.
 #   2. A real day is 86400s; without acceleration a Days=1 rule takes 24h.
 #   3. Enabling RUSTFS_ILM_DEBUG_DAY_SECS *globally* would break the already-passing
 #      x-amz-expiration header tests (test_lifecycle_expiration_header_*), which
@@ -39,6 +39,8 @@
 
 # Basic prefix expiration: Days=1 / Days=5 rules, scanner-driven deletion.
 test_lifecycle_expiration
+# Past Date expires and future Date survives. The scanner covers a busy eager scan slot.
+test_lifecycle_expiration_date
 # Same as above but validates ListObjectsV2 sees the expirations.
 test_lifecyclev2_expiration
 # Versioned NoncurrentVersionExpiration (NoncurrentDays): noncurrent versions removed.

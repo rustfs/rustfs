@@ -21,6 +21,7 @@ use crate::diagnostics::get::{
 };
 use crate::disk::error::Error as DiskError;
 use crate::erasure::codec::bridge::{ErasureDecodeEngine, GET_RECONSTRUCT_OUTCOME_SKIP_DATA_COMPLETE};
+use crate::erasure::codec::buffer_pool::{checkout_ec_vec, return_ec_vec};
 use crate::set_disk::shard_source::{ShardStripeSource, StripeReadState};
 use std::collections::VecDeque;
 use std::io;
@@ -225,7 +226,11 @@ where
     }
 
     fn push_reusable_output_buf(&mut self, mut buf: Vec<u8>) {
-        if buf.capacity() == 0 || self.reusable_output_bufs.len() >= self.max_reusable_output_bufs() {
+        if buf.capacity() == 0 {
+            return;
+        }
+        if self.reusable_output_bufs.len() >= self.max_reusable_output_bufs() {
+            return_ec_vec(buf);
             return;
         }
         buf.clear();
@@ -488,7 +493,17 @@ async fn run_fill_worker<S, E>(
             reusable_buffers: request.reusable_buffers,
         })
         .await;
-        let _ = response.send(result);
+        if let Err(unsent) = response.send(result) {
+            if let Ok(Some(buf)) = unsent.result {
+                return_ec_vec(buf);
+            }
+            for buf in unsent.queued_buffers {
+                return_ec_vec(buf);
+            }
+            for buf in unsent.reusable_buffers {
+                return_ec_vec(buf);
+            }
+        }
     }
 }
 
@@ -528,7 +543,9 @@ where
     let mut state = source.read_next_stripe().await;
     record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_STRIPE_READ, stripe_read_stage_start);
     let decode_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-    let mut output_buf = reusable_buffers.pop().unwrap_or_default();
+    let mut output_buf = reusable_buffers
+        .pop()
+        .unwrap_or_else(|| checkout_ec_vec(engine.block_size().min(remaining)));
     let result = match decode_stripe_into(
         metrics_path,
         stage_metrics_enabled,
@@ -560,7 +577,9 @@ where
             let mut state = source.read_next_stripe().await;
             record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_STRIPE_READ, stripe_read_stage_start);
             let decode_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-            let mut queued_buf = reusable_buffers.pop().unwrap_or_default();
+            let mut queued_buf = reusable_buffers
+                .pop()
+                .unwrap_or_else(|| checkout_ec_vec(engine.block_size().min(remaining_after_first)));
             let queued_result = decode_stripe_into(
                 metrics_path,
                 stage_metrics_enabled,
@@ -612,6 +631,13 @@ where
         }
         if let Some(worker) = self.worker.take() {
             worker.task.abort();
+        }
+        return_ec_vec(std::mem::take(&mut self.output_buf));
+        for buf in self.reusable_output_bufs.drain(..) {
+            return_ec_vec(buf);
+        }
+        for buf in self.prefetched_bufs.drain(..) {
+            return_ec_vec(buf);
         }
     }
 }
@@ -789,11 +815,28 @@ where
         return Ok(false);
     }
     if !state.can_decode() {
+        if let Some(err) = state.parts_mut().1.iter_mut().find_map(|slot| match slot.take() {
+            Some(DiskError::Io(err))
+                if matches!(err.kind(), ErrorKind::InvalidData | ErrorKind::WouldBlock | ErrorKind::OutOfMemory) =>
+            {
+                Some(err)
+            }
+            other => {
+                *slot = other;
+                None
+            }
+        }) {
+            return Err(err);
+        }
         return Err(DiskError::ErasureReadQuorum.into());
     }
 
     let reconstruct_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
     if state.data_shards_complete(engine.data_shards()) {
+        // Surplus-parity verification and corrupt-shard localization are owned
+        // once upstream by `ParallelReader::read_next_stripe` under the
+        // foreground candidate budget (`MAX_LOCALIZE_CANDIDATES_FOREGROUND`),
+        // so complete stripes emit directly without a second parity pass.
         rustfs_io_metrics::record_get_object_reconstruct_outcome(
             metrics_path,
             engine.engine_name(),
@@ -2512,5 +2555,189 @@ mod tests {
 
         assert_eq!(decoded, data);
         assert!(reader.worker.is_some());
+    }
+
+    fn raw_bitrot_readers_from_payload(
+        erasure: &Erasure,
+        data: &[u8],
+        corrupt_first_stripe_indices: &[usize],
+    ) -> Vec<Option<BitrotReader<Cursor<Vec<u8>>>>> {
+        let total = erasure.total_shard_count();
+        let shard_size = erasure.shard_size();
+        let mut per_shard = vec![Vec::new(); total];
+        for (stripe_idx, block) in data.chunks(erasure.block_size).enumerate() {
+            let encoded = erasure.encode_data(block).expect("test stripe should encode");
+            for (shard_idx, shard) in encoded.into_iter().enumerate() {
+                let mut bytes = shard.to_vec();
+                if stripe_idx == 0 && corrupt_first_stripe_indices.contains(&shard_idx) {
+                    let flip_at = if bytes.len() > 64 { 65 } else { 0 };
+                    bytes[flip_at] ^= 0x5a;
+                }
+                per_shard[shard_idx].extend_from_slice(&bytes);
+            }
+        }
+        per_shard
+            .into_iter()
+            .map(|bytes| Some(BitrotReader::new(Cursor::new(bytes), shard_size, HashAlgorithm::None, false)))
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn erasure_decode_reader_codec_streaming_verifies_surplus_parity_stripes_once() {
+        use crate::erasure::codec::bridge::GET_CODEC_STREAMING_ENGINE_RUSTFS;
+        use crate::erasure::coding::erasure::{MAX_LOCALIZE_CANDIDATES_FOREGROUND, TestVerificationRecorder};
+
+        const BLOCK_SIZE: usize = 524;
+        const STRIPES: usize = 2;
+
+        temp_env::async_with_vars([("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", Some("false"))], async {
+            let erasure = Erasure::new(4, 2, BLOCK_SIZE);
+            let data: Vec<u8> = (0..(BLOCK_SIZE * STRIPES)).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+
+            for single_inflight in [false, true] {
+                let recorder = TestVerificationRecorder::for_block_size(BLOCK_SIZE);
+                let readers = raw_bitrot_readers_from_payload(&erasure, &data, &[]);
+                let source = ParallelReader::new_with_metrics_path_and_reconstruction_verification(
+                    readers,
+                    erasure.clone(),
+                    0,
+                    data.len(),
+                    Some(GET_OBJECT_PATH_CODEC_STREAMING),
+                );
+                let engine = CodecStreamingDecodeEngine::rustfs(&erasure).expect("rustfs codec engine should be created");
+                assert_eq!(engine.engine_name(), GET_CODEC_STREAMING_ENGINE_RUSTFS);
+                let mut reader = if single_inflight {
+                    ErasureDecodeReader::new_single_inflight_with_metrics_path(
+                        source,
+                        engine,
+                        data.len(),
+                        GET_OBJECT_PATH_CODEC_STREAMING,
+                    )
+                } else {
+                    ErasureDecodeReader::new_with_metrics_path(source, engine, data.len(), GET_OBJECT_PATH_CODEC_STREAMING)
+                }
+                .expect("codec-streaming reader should be constructed");
+
+                let mut decoded = Vec::new();
+                reader
+                    .read_to_end(&mut decoded)
+                    .await
+                    .expect("healthy surplus-parity codec-streaming read should succeed");
+                drop(reader);
+
+                assert_eq!(decoded, data);
+                let invocations = recorder.snapshot();
+                assert_eq!(
+                    invocations.len(),
+                    STRIPES,
+                    "each surplus-parity stripe must be verified exactly once (single_inflight={single_inflight})"
+                );
+                for invocation in invocations {
+                    assert_eq!(invocation.max_candidates, MAX_LOCALIZE_CANDIDATES_FOREGROUND);
+                    assert_eq!(invocation.candidates_evaluated, 0);
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn erasure_decode_reader_codec_streaming_localizes_corrupt_surplus_stripe_once_with_foreground_budget() {
+        use crate::erasure::codec::bridge::GET_CODEC_STREAMING_ENGINE_RUSTFS;
+        use crate::erasure::coding::erasure::{MAX_LOCALIZE_CANDIDATES_FOREGROUND, TestVerificationRecorder};
+        use crate::set_disk::shard_source::ShardReadRepair;
+
+        temp_env::async_with_vars([("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", Some("false"))], async {
+            for (block_size, corrupt_idx) in [(548usize, 1usize), (556usize, 4usize)] {
+                let recorder = TestVerificationRecorder::for_block_size(block_size);
+                let erasure = Erasure::new(4, 2, block_size);
+                let data: Vec<u8> = (0..block_size).map(|i| ((i * 53 + 19) % 251) as u8).collect();
+                let readers = raw_bitrot_readers_from_payload(&erasure, &data, &[corrupt_idx]);
+                let repair = Arc::new(ShardReadRepair::default());
+                let source = ParallelReader::new_with_metrics_path_and_reconstruction_verification(
+                    readers,
+                    erasure.clone(),
+                    0,
+                    data.len(),
+                    Some(GET_OBJECT_PATH_CODEC_STREAMING),
+                )
+                .with_repair_evidence(Arc::clone(&repair));
+                let engine = CodecStreamingDecodeEngine::rustfs(&erasure).expect("rustfs codec engine should be created");
+                assert_eq!(engine.engine_name(), GET_CODEC_STREAMING_ENGINE_RUSTFS);
+                let mut reader =
+                    ErasureDecodeReader::new_with_metrics_path(source, engine, data.len(), GET_OBJECT_PATH_CODEC_STREAMING)
+                        .expect("codec-streaming reader should be constructed");
+
+                let mut decoded = Vec::new();
+                reader
+                    .read_to_end(&mut decoded)
+                    .await
+                    .expect("single corrupt shard in surplus stripe must localize and repair");
+                drop(reader);
+
+                assert_eq!(decoded, data);
+                assert!(
+                    repair.needed(false),
+                    "localized corrupt shard {corrupt_idx} must record read-repair evidence"
+                );
+                let invocations = recorder.snapshot();
+                assert_eq!(
+                    invocations.len(),
+                    1,
+                    "corrupt surplus stripe must be verified exactly once (corrupt_idx={corrupt_idx})"
+                );
+                assert_eq!(invocations[0].max_candidates, MAX_LOCALIZE_CANDIDATES_FOREGROUND);
+                assert_eq!(invocations[0].candidates_evaluated, 6);
+                assert!(invocations[0].candidates_evaluated <= MAX_LOCALIZE_CANDIDATES_FOREGROUND);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn erasure_decode_reader_codec_streaming_enforces_foreground_candidate_budget_on_wide_stripe() {
+        use crate::erasure::codec::bridge::GET_CODEC_STREAMING_ENGINE_RUSTFS;
+        use crate::erasure::coding::erasure::{MAX_LOCALIZE_CANDIDATES_FOREGROUND, TestVerificationRecorder};
+
+        const BLOCK_SIZE: usize = 852;
+
+        temp_env::async_with_vars([("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", Some("false"))], async {
+            let recorder = TestVerificationRecorder::for_block_size(BLOCK_SIZE);
+            let erasure = Erasure::new(12, 4, BLOCK_SIZE);
+            let data: Vec<u8> = (0..BLOCK_SIZE).map(|i| ((i * 71 + 7) % 251) as u8).collect();
+            let readers = raw_bitrot_readers_from_payload(&erasure, &data, &[2, 14]);
+            let source = ParallelReader::new_with_metrics_path_and_reconstruction_verification(
+                readers,
+                erasure.clone(),
+                0,
+                data.len(),
+                Some(GET_OBJECT_PATH_CODEC_STREAMING),
+            );
+            let engine = CodecStreamingDecodeEngine::rustfs(&erasure).expect("rustfs codec engine should be created");
+            assert_eq!(engine.engine_name(), GET_CODEC_STREAMING_ENGINE_RUSTFS);
+            let mut reader =
+                ErasureDecodeReader::new_with_metrics_path(source, engine, data.len(), GET_OBJECT_PATH_CODEC_STREAMING)
+                    .expect("codec-streaming reader should be constructed");
+
+            let mut decoded = Vec::new();
+            let err = reader
+                .read_to_end(&mut decoded)
+                .await
+                .expect_err("two corrupt shards on 12+4 must fail closed under foreground budget");
+            drop(reader);
+
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert!(err.to_string().contains("inconsistent read source shards"));
+            assert!(decoded.is_empty());
+            let invocations = recorder.snapshot();
+            assert_eq!(invocations.len(), 1, "over-budget wide stripe must be verified exactly once");
+            assert_eq!(invocations[0].max_candidates, MAX_LOCALIZE_CANDIDATES_FOREGROUND);
+            assert_eq!(invocations[0].candidates_evaluated, 16);
+            assert!(invocations[0].candidates_evaluated <= MAX_LOCALIZE_CANDIDATES_FOREGROUND);
+        })
+        .await;
     }
 }

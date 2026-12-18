@@ -236,11 +236,22 @@ pub fn is_supported_ec_block_size(value: usize) -> bool {
 /// Read it on the write path so each new object uses the active process
 /// environment values.
 pub fn ec_read_quantum_write_enabled() -> bool {
-    rustfs_utils::get_env_bool(rustfs_config::ENV_EC_READ_QUANTUM_ENABLE, rustfs_config::DEFAULT_EC_READ_QUANTUM_ENABLE)
-        && rustfs_utils::get_env_bool(
-            rustfs_config::ENV_EC_READ_QUANTUM_FLEET_CONFIRMED,
-            rustfs_config::DEFAULT_EC_READ_QUANTUM_FLEET_CONFIRMED,
-        )
+    fn read_env() -> bool {
+        rustfs_utils::get_env_bool(rustfs_config::ENV_EC_READ_QUANTUM_ENABLE, rustfs_config::DEFAULT_EC_READ_QUANTUM_ENABLE)
+            && rustfs_utils::get_env_bool(
+                rustfs_config::ENV_EC_READ_QUANTUM_FLEET_CONFIRMED,
+                rustfs_config::DEFAULT_EC_READ_QUANTUM_FLEET_CONFIRMED,
+            )
+    }
+    #[cfg(test)]
+    {
+        read_env()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read_env);
+        *ENABLED
+    }
 }
 
 /// Select a frame size that preserves exact EC geometry.  A candidate must be
@@ -297,22 +308,18 @@ pub fn persisted_ec_read_quantum(
     data_shards: usize,
     shard_size: usize,
 ) -> Result<Option<usize>, EcReadQuantumMetadataError> {
-    let present = rustfs_utils::http::metadata_compat::contains_key_str(metadata, EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX);
-    let Some(value) = rustfs_utils::http::metadata_compat::get_consistent_str(metadata, EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX)
+    let Some(value) = rustfs_utils::http::metadata_compat::try_get_consistent_str(metadata, EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX)
+        .map_err(|_| EcReadQuantumMetadataError::ConflictingValues)?
     else {
-        return if present {
-            Err(EcReadQuantumMetadataError::ConflictingValues)
-        } else {
-            Ok(None)
-        };
+        return Ok(None);
     };
     let quantum = value.parse::<usize>().map_err(|_| EcReadQuantumMetadataError::InvalidValue)?;
     // Accept markers written by the previous selector as well as the current
     // smaller target. Existing 64 KiB and 256 KiB objects may carry a
     // full-shard marker and must remain readable after the rollout changes.
-    let current = select_ec_read_quantum(block_size, data_shards, shard_size);
-    let legacy = select_legacy_ec_read_quantum(block_size, data_shards, shard_size);
-    if current != Some(quantum) && legacy != Some(quantum) {
+    if select_ec_read_quantum(block_size, data_shards, shard_size) != Some(quantum)
+        && select_legacy_ec_read_quantum(block_size, data_shards, shard_size) != Some(quantum)
+    {
         return Err(EcReadQuantumMetadataError::UnsupportedGeometry);
     }
     Ok(Some(quantum))
@@ -324,12 +331,10 @@ pub fn insert_ec_read_quantum(metadata: &mut HashMap<String, String>, quantum: u
 
 /// Consume a trusted transient marker from storage options.
 pub fn take_ec_block_size_hint(metadata: &mut std::collections::HashMap<String, String>) -> Option<usize> {
-    let value = rustfs_utils::http::metadata_compat::get_consistent_str(metadata, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX)
-        .map(ToOwned::to_owned);
-    rustfs_utils::http::metadata_compat::remove_str(metadata, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX);
-    let value = value?;
-    let parsed = value.parse::<usize>().ok()?;
-    is_supported_ec_block_size(parsed).then_some(parsed)
+    rustfs_utils::http::metadata_compat::take_consistent_str(metadata, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX)?
+        .parse()
+        .ok()
+        .filter(|&size| is_supported_ec_block_size(size))
 }
 
 #[cfg(test)]
@@ -393,12 +398,37 @@ mod tests {
         assert_eq!(take_ec_block_size_hint(&mut unsupported), None);
         assert!(!unsupported.contains_key(EC_BLOCK_SIZE_HINT_INTERNAL_KEY));
 
+        let mut malformed =
+            std::collections::HashMap::from([("X-Minio-Internal-EC-Block-Size-Hint".to_owned(), "not-a-size".to_owned())]);
+        assert_eq!(take_ec_block_size_hint(&mut malformed), None);
+        assert!(malformed.is_empty());
+
         let mut conflicting = std::collections::HashMap::from([
             (EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_string(), "65536".to_string()),
             ("x-minio-internal-ec-block-size-hint".to_string(), "262144".to_string()),
         ]);
         assert_eq!(take_ec_block_size_hint(&mut conflicting), None);
         assert!(conflicting.is_empty());
+
+        let unrelated = ("content-type".to_owned(), "application/octet-stream".to_owned());
+        let mut aliases = std::collections::HashMap::from([
+            (EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_owned(), "262144".to_owned()),
+            ("X-Rustfs-Internal-EC-Block-Size-Hint".to_owned(), "262144".to_owned()),
+            ("X-Minio-Internal-EC-Block-Size-Hint".to_owned(), "262144".to_owned()),
+            unrelated.clone(),
+        ]);
+        assert_eq!(take_ec_block_size_hint(&mut aliases), Some(262_144));
+        assert_eq!(aliases, std::collections::HashMap::from([unrelated.clone()]));
+
+        for rejected_value in ["0262144", ""] {
+            aliases.extend([
+                (EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_owned(), "262144".to_owned()),
+                ("X-Rustfs-Internal-EC-Block-Size-Hint".to_owned(), rejected_value.to_owned()),
+                ("X-Minio-Internal-EC-Block-Size-Hint".to_owned(), "262144".to_owned()),
+            ]);
+            assert_eq!(take_ec_block_size_hint(&mut aliases), None);
+            assert_eq!(aliases, std::collections::HashMap::from([unrelated.clone()]));
+        }
     }
 
     #[test]
@@ -415,6 +445,13 @@ mod tests {
     #[test]
     fn persisted_read_quantum_rejects_conflicts_and_bad_geometry() {
         let mut metadata = HashMap::new();
+        assert_eq!(persisted_ec_read_quantum(&metadata, 64 * 1024, 2, 32 * 1024), Ok(None));
+        metadata.insert("X-Minio-Internal-EC-Read-Quantum".to_owned(), String::new());
+        assert_eq!(
+            persisted_ec_read_quantum(&metadata, 64 * 1024, 2, 32 * 1024),
+            Err(EcReadQuantumMetadataError::ConflictingValues)
+        );
+        metadata.clear();
         insert_ec_read_quantum(&mut metadata, 256 * 1024);
         assert_eq!(
             persisted_ec_read_quantum(&metadata, 4 * 1024 * 1024, 2, 2 * 1024 * 1024),

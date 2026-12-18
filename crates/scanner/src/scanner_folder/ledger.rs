@@ -56,7 +56,7 @@ impl FolderScanner {
         scan_mode: HealScanMode,
         result: HealAdmissionResult,
     ) {
-        let now = Self::now_secs();
+        let now = self.current_unix_secs();
         if let Some(entry) = self
             .new_cache
             .info
@@ -109,7 +109,7 @@ impl FolderScanner {
     }
 
     pub(super) fn prune_pending_scanner_heals(&mut self) {
-        let now = Self::now_secs();
+        let now = self.current_unix_secs();
         let before_expiry = self.new_cache.info.pending_heals.len();
         self.new_cache
             .info
@@ -216,7 +216,9 @@ impl FolderScanner {
                 .increment(u64::try_from(repaired.len()).unwrap_or(u64::MAX));
         }
         self.prune_pending_scanner_heals();
-        for pending in pending_scanner_heal_retry_candidates(&self.new_cache.info.pending_heals, &bucket) {
+        for pending in
+            pending_scanner_heal_retry_candidates_at(&self.new_cache.info.pending_heals, &bucket, self.current_unix_secs())
+        {
             if !self.try_should_heal().await? {
                 break;
             }
@@ -241,6 +243,7 @@ impl FolderScanner {
                 continue;
             };
 
+            let attempt_now = self.current_unix_secs();
             if let Some(entry) = self.new_cache.info.pending_heals.iter_mut().find(|entry| {
                 pending_scanner_heal_matches(
                     entry,
@@ -250,7 +253,7 @@ impl FolderScanner {
                     pending.version_id.as_deref(),
                 )
             }) {
-                record_pending_heal_attempt(entry, Self::now_secs());
+                record_pending_heal_attempt(entry, attempt_now);
                 self.pending_heals_changed = true;
             }
             self.send_required_scanner_heal_request(
@@ -300,6 +303,7 @@ pub(super) fn sort_pending_scanner_heals_for_retry(entries: &mut [PendingScanner
     });
 }
 
+#[cfg(test)]
 pub(super) fn pending_scanner_heal_retry_candidates(
     pending_heals: &[PendingScannerHeal],
     bucket: &str,

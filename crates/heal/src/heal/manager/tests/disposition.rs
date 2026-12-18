@@ -19,7 +19,6 @@ use crate::heal::manager::disposition::{HealDispositionCache, HealDispositionKey
 use crate::heal::storage::HealListItem;
 use rustfs_heal_contracts::heal_channel::{HealAdmissionDropReason, HealAdmissionResult};
 use std::time::Duration;
-use tokio::time::Instant;
 
 const BUCKET: &str = "bucket-a";
 
@@ -42,11 +41,12 @@ fn key(object: &str, version: Option<&str>) -> HealDispositionKey {
 }
 
 fn seed(manager: &HealManager, object: &str, kind: HealDispositionKind, task_id: &str) {
-    manager
-        .disposition_cache
-        .lock()
-        .expect("disposition cache")
-        .record(key(object, None), kind, task_id, Instant::now());
+    manager.disposition_cache.lock().expect("disposition cache").record(
+        key(object, None),
+        kind,
+        task_id,
+        manager.runtime().now_instant(),
+    );
 }
 
 fn cached_kind(manager: &HealManager, object: &str) -> Option<HealDispositionKind> {

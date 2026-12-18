@@ -43,6 +43,7 @@ script-tests: ## Run shell script tests
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_internode_msgpack_peer_canary.py
 	./scripts/test_internode_msgpack_peer_canary_runner.sh
 	./scripts/test_object_batch_bench_enhanced.sh
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_performance_workloads.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_warp_raw_quality.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_inline_docker_lab.py
 	./scripts/test_package_service_scripts.sh
@@ -67,12 +68,14 @@ script-tests: ## Run shell script tests
 	$(RUSTFS_PYTHON_BIN) ./scripts/security/check_rejection_mutants.py --self-test
 	./scripts/test_python_bin.sh
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_check_doc_paths.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_cloud_compute_skill.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_check_kms_format_versions.py
 	./scripts/check_embedded_secrets.sh --self-test
 	./scripts/check_s3s_footprint.sh --self-test
 	./scripts/test_check_test_count_ratchet.sh
 	./scripts/test_guard_source_set.sh
 	./scripts/test_split_guard_rules.sh
+	./scripts/check_bucket_engine_boundaries.sh --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/check_test_wiring.py --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/codemods/s3_error_to_s3_types.py --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/codemods/split_bucket_usecase.py --self-test
@@ -104,8 +107,10 @@ script-tests: ## Run shell script tests
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_nightly_candidate.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_functional_chain.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_functional_chain_health.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_performance_vmss.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_repro_rejoin_readiness_docker.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_validation_registry.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_nightly_jepsen_workflow.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_inspect_validation_runner.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_retain_validation_evidence.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_ci_timing_report.py

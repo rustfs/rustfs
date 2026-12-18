@@ -302,6 +302,7 @@ impl Drop for TopologyRun {
     fn drop(&mut self) {
         self.dist.cluster.stop();
         if !self.keep_artifacts
+            && self.dist.cluster.all_stopped()
             && let Err(error) = std::fs::remove_dir_all(&self.artifacts)
             && error.kind() != std::io::ErrorKind::NotFound
         {

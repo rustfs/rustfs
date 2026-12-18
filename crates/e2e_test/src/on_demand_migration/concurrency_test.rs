@@ -91,8 +91,8 @@ async fn test_odm_concurrent_misses_on_one_key_coalesce() -> TestResult {
     Ok(())
 }
 
-/// Case 10: 64 misses on distinct keys never exceed `max_concurrent_pulls`
-/// in flight, and all of them eventually land.
+/// Case 10: 64 inline misses land with bounded concurrency, and a miss that
+/// cannot get a permit within its budget still returns the source bytes.
 #[tokio::test]
 async fn test_odm_concurrent_pulls_respect_the_configured_ceiling() -> TestResult {
     let bucket = "odm-concurrency-ceiling";
@@ -108,26 +108,86 @@ async fn test_odm_concurrent_pulls_respect_the_configured_ceiling() -> TestResul
     let seeds: Vec<SeedObject> = keys.iter().map(|key| SeedObject::new(key.clone(), body.clone())).collect();
     env.seed_source(SOURCE_BUCKET, &seeds);
 
-    let reads = futures::future::try_join_all(keys.iter().map(|key| env.raw_get(bucket, key)));
-    let (responses, peak_inflight) = env.peak_inflight_pulls(bucket, reads).await?;
-    let responses = responses?;
-    for (key, response) in keys.iter().zip(&responses) {
-        assert_eq!(response.status, 200, "{key}: {}", String::from_utf8_lossy(&response.body));
-        assert_eq!(response.body, body, "{key} received different bytes");
-    }
+    // A read-through can finish before its write-back releases the permit.
+    // Keep each slot occupied until the object is listed so this workload
+    // exercises successful inline pulls without piling up permit waiters.
+    let width = usize::try_from(MAX_CONCURRENT_PULLS)?;
+    let reads = futures::stream::iter(keys.iter().map(|key| {
+        let env = &env;
+        let body = &body;
+        async move {
+            let response = env.raw_get(bucket, key).await?;
+            assert_eq!(response.status, 200, "{key}: {}", String::from_utf8_lossy(&response.body));
+            assert_eq!(&response.body, body, "{key} received different bytes");
+            assert!(env.wait_local_listed(bucket, key, SETTLE).await?, "{key} must be stored locally");
+            assert_eq!(source_get_count(env, key), 1, "{key} is pulled exactly once");
+            Ok::<(), BoxError>(())
+        }
+    }))
+    .buffer_unordered(width)
+    .try_collect::<Vec<_>>();
+    let (results, peak_inflight) = env.peak_inflight_pulls(bucket, reads).await?;
+    results?;
     assert!(
-        peak_inflight <= u64::from(MAX_CONCURRENT_PULLS),
-        "in-flight pulls peaked at {peak_inflight}, above the configured {MAX_CONCURRENT_PULLS}"
+        (1..=u64::from(MAX_CONCURRENT_PULLS)).contains(&peak_inflight),
+        "observed {peak_inflight} in-flight pulls, expected 1..={MAX_CONCURRENT_PULLS}"
     );
-    assert!(
-        peak_inflight >= 1,
-        "the poll never observed a pull in flight, so the ceiling assertion proves nothing"
+    assert_eq!(env.status_counter(bucket, "/inflight_pulls").await?, 0, "every pull slot is released");
+
+    check_saturated_inline_permit_falls_back().await
+}
+
+async fn check_saturated_inline_permit_falls_back() -> TestResult {
+    let bucket = "odm-concurrency-permit-wait";
+    let env = start_configured_env(bucket, SOURCE_BUCKET, |spec| {
+        spec.policy.max_concurrent_pulls = 1;
+    })
+    .await?;
+    let body = payload(256 * 1024);
+    let blocker = "saturated/blocker.bin";
+    let contender = "saturated/contender.bin";
+    env.seed_source(
+        SOURCE_BUCKET,
+        &[
+            SeedObject::new(blocker, body.clone()),
+            SeedObject::new(contender, body.clone()),
+        ],
     );
 
-    for key in &keys {
-        assert!(env.wait_local_listed(bucket, key, SETTLE).await?, "{key} must be stored locally");
-        assert_eq!(source_get_count(&env, key), 1, "{key} is pulled exactly once");
-    }
+    let mut gate = env.source.hold_get_object(SOURCE_BUCKET, blocker);
+    let probe = async {
+        tokio::time::timeout(Duration::from_secs(10), gate.wait_until_entered())
+            .await
+            .expect("the first pull must reach the held source GET")?;
+        assert_eq!(env.status_counter(bucket, "/inflight_pulls").await?, 1);
+
+        // The only permit stays occupied until the contender has read through.
+        let response = tokio::time::timeout(Duration::from_secs(10), env.raw_get(bucket, contender))
+            .await
+            .expect("the contender must read through while the permit stays occupied")?;
+        assert_eq!(response.status, 200, "{contender}: {}", String::from_utf8_lossy(&response.body));
+        assert_eq!(response.body, body, "{contender} received different bytes");
+        assert_eq!(env.status_counter(bucket, "/inflight_pulls").await?, 1);
+        assert_eq!(env.status_counter(bucket, "/queue_depth").await?, 0, "the timed-out pull is not queued");
+        assert_eq!(source_get_count(&env, contender), 1);
+        drop(gate);
+        Ok::<(), BoxError>(())
+    };
+    let (first, ()) = futures::try_join!(env.raw_get(bucket, blocker), probe)?;
+    assert_eq!(first.status, 200, "{blocker}: {}", String::from_utf8_lossy(&first.body));
+    assert_eq!(first.body, body, "{blocker} received different bytes");
+    assert!(env.wait_local_listed(bucket, blocker, SETTLE).await?, "{blocker} must be stored locally");
+    assert_eq!(source_get_count(&env, blocker), 1);
+    env.assert_local_absent(bucket, contender).await;
+
+    let retry = env.raw_get(bucket, contender).await?;
+    assert_eq!(retry.status, 200, "{contender}: {}", String::from_utf8_lossy(&retry.body));
+    assert_eq!(retry.body, body, "{contender} received different bytes");
+    assert!(
+        env.wait_local_listed(bucket, contender, SETTLE).await?,
+        "{contender} must be stored on retry"
+    );
+    assert_eq!(source_get_count(&env, contender), 2, "the retry starts exactly one new pull");
     assert_eq!(env.status_counter(bucket, "/inflight_pulls").await?, 0, "every pull slot is released");
     Ok(())
 }

@@ -5,6 +5,7 @@ use super::*;
 use crate::auth::facts::{AuthzFacts, AuthzPrincipal, AuthzTarget, base_conditions};
 use crate::storage_api::server::http::access::{VerifiedSignature, admit_operation, resolve_req_info};
 use crate::vector::access_core::{VectorTarget, authorize_with_iam, primary_action};
+use futures::{FutureExt as _, future::BoxFuture};
 use rustfs_gateway::{
     RequestContextView,
     sig::{SigFamily, SigLocation},
@@ -44,43 +45,46 @@ fn compute_pagination_principal(
 }
 
 impl VerifiedVectorRequest {
-    pub(super) async fn from_gateway(
+    pub(super) fn from_gateway<'a>(
         server: Arc<ServerContextSlot>,
-        context: &RequestContextView,
-        request: &Request,
-        region: &str,
-    ) -> Result<Self, ProtocolError> {
-        let principal = context.principal().ok_or_else(denied)?;
-        let scope = context.verified_scope().ok_or_else(denied)?;
-        let scheme = principal.scheme();
-        if scheme.family() != SigFamily::V4
-            || !matches!(scheme.location(), SigLocation::Header | SigLocation::Query)
-            || scope.service() != "s3vectors"
-            || scope.region() != region
-            || context.operation() != format!("s3vectors:{}", request.operation().name())
-        {
-            return Err(denied());
+        context: &'a RequestContextView,
+        request: &'a Request,
+        region: &'a str,
+    ) -> BoxFuture<'a, Result<Self, ProtocolError>> {
+        async move {
+            let principal = context.principal().ok_or_else(denied)?;
+            let scope = context.verified_scope().ok_or_else(denied)?;
+            let scheme = principal.scheme();
+            if scheme.family() != SigFamily::V4
+                || !matches!(scheme.location(), SigLocation::Header | SigLocation::Query)
+                || scope.service() != "s3vectors"
+                || scope.region() != region
+                || context.operation() != format!("s3vectors:{}", request.operation().name())
+            {
+                return Err(denied());
+            }
+            let signature = VerifiedSignature {
+                sigv4: true,
+                presigned: scheme.location() == SigLocation::Query,
+            };
+            let envelope = RequestEnvelope::from_gateway(context, &server, signature).map_err(s3_error)?;
+            admit_operation(
+                envelope.method(),
+                envelope.headers(),
+                envelope.uri().query(),
+                context.operation(),
+                signature,
+            )
+            .map_err(s3_error)?;
+            Ok(Self {
+                server,
+                envelope,
+                request: request.clone(),
+                region: region.to_owned(),
+                pagination_principal: OnceLock::new(),
+            })
         }
-        let signature = VerifiedSignature {
-            sigv4: true,
-            presigned: scheme.location() == SigLocation::Query,
-        };
-        let envelope = RequestEnvelope::from_gateway(context, &server, signature).map_err(s3_error)?;
-        admit_operation(
-            envelope.method(),
-            envelope.headers(),
-            envelope.uri().query(),
-            context.operation(),
-            signature,
-        )
-        .map_err(s3_error)?;
-        Ok(Self {
-            server,
-            envelope,
-            request: request.clone(),
-            region: region.to_owned(),
-            pagination_principal: OnceLock::new(),
-        })
+        .boxed()
     }
 
     pub(super) fn request(&self) -> &Request {
@@ -125,78 +129,91 @@ impl VerifiedVectorRequest {
         Ok(envelope)
     }
 
-    pub(super) async fn current_envelope(&self) -> Result<RequestEnvelope, ProtocolError> {
-        let credential = self.envelope.credentials().ok_or_else(denied)?;
-        let mut info = resolve_req_info(
-            &self.server,
-            Some(credential.access_key()),
-            credential.session_token().unwrap_or_default(),
-            self.envelope.request_context().cloned(),
-        )
-        .await
-        .map_err(s3_error)?;
-        if matches!(
-            self.request.operation(),
-            Operation::ListVectorBuckets | Operation::ListIndexes | Operation::ListVectors | Operation::QueryVectors
-        ) {
-            let cred = info.cred.as_ref().ok_or_else(denied)?;
-            let account = if cred.is_temp() || cred.is_service_account() {
-                &cred.parent_user
-            } else {
-                &cred.access_key
-            };
-            let generation = if account.is_empty() {
-                None
-            } else {
-                let app = self.server.installed_app_context().ok_or_else(unavailable)?;
-                let (user, _) = app.iam().handle().check_key(account).await.map_err(|_| unavailable())?;
-                user.and_then(|identity| identity.sts_generation)
-            };
-            let principal = compute_pagination_principal(cred, credential.session_token(), generation)?;
-            if self.pagination_principal.get_or_init(|| principal) != &principal {
+    pub(super) fn current_envelope(&self) -> BoxFuture<'_, Result<RequestEnvelope, ProtocolError>> {
+        async move {
+            let credential = self.envelope.credentials().ok_or_else(denied)?;
+            let mut info = resolve_req_info(
+                &self.server,
+                Some(credential.access_key()),
+                credential.session_token().unwrap_or_default(),
+                self.envelope.request_context().cloned(),
+            )
+            .await
+            .map_err(s3_error)?;
+            if matches!(
+                self.request.operation(),
+                Operation::ListVectorBuckets | Operation::ListIndexes | Operation::ListVectors | Operation::QueryVectors
+            ) {
+                let cred = info.cred.as_ref().ok_or_else(denied)?;
+                let account = if cred.is_temp() || cred.is_service_account() {
+                    &cred.parent_user
+                } else {
+                    &cred.access_key
+                };
+                let generation = if account.is_empty() {
+                    None
+                } else {
+                    let app = self.server.installed_app_context().ok_or_else(unavailable)?;
+                    let (user, _) = app.iam().handle().check_key(account).await.map_err(|_| unavailable())?;
+                    user.and_then(|identity| identity.sts_generation)
+                };
+                let principal = compute_pagination_principal(cred, credential.session_token(), generation)?;
+                if self.pagination_principal.get_or_init(|| principal) != &principal {
+                    return Err(denied());
+                }
+            }
+            match RequestTarget::resolve(&self.request, &self.region)? {
+                RequestTarget::Service => {}
+                RequestTarget::NewBucket(bucket) | RequestTarget::Bucket(bucket) => info.bucket = Some(bucket),
+                RequestTarget::NewIndex { bucket, index } | RequestTarget::Index { bucket, index } => {
+                    info.bucket = Some(bucket);
+                    info.object = Some(index.as_str().to_owned());
+                }
+            }
+            let mut envelope = self.envelope.fork_for_authorization();
+            envelope.install_req_info(info);
+            Ok(envelope)
+        }
+        .boxed()
+    }
+
+    pub(super) fn authorize_with_envelope<'a>(
+        &'a self,
+        envelope: &'a RequestEnvelope,
+        request: &'a Request,
+        target: &'a VectorTarget<'a>,
+    ) -> BoxFuture<'a, Result<(), ProtocolError>> {
+        async move {
+            if request != &self.request {
                 return Err(denied());
             }
-        }
-        match RequestTarget::resolve(&self.request, &self.region)? {
-            RequestTarget::Service => {}
-            RequestTarget::NewBucket(bucket) | RequestTarget::Bucket(bucket) => info.bucket = Some(bucket),
-            RequestTarget::NewIndex { bucket, index } | RequestTarget::Index { bucket, index } => {
-                info.bucket = Some(bucket);
-                info.object = Some(index.as_str().to_owned());
+            let app = self.server.installed_app_context().ok_or_else(unavailable)?;
+            if !app.iam().is_ready() {
+                return Err(unavailable());
             }
+            let info = envelope.req_info().ok_or_else(denied)?;
+            let credentials = info.cred.as_ref().ok_or_else(denied)?;
+            let (conditions, root_or_parent) =
+                authorization_conditions(&app, envelope, Action::S3VectorsAction(primary_action(request.operation())))?;
+            let iam = app.iam().handle();
+            authorize_with_iam(iam.as_ref(), credentials, root_or_parent, request, target, &self.region, conditions)
+                .await
+                .map_err(access_error)
         }
-        let mut envelope = self.envelope.fork_for_authorization();
-        envelope.install_req_info(info);
-        Ok(envelope)
+        .boxed()
     }
 
-    pub(super) async fn authorize_with_envelope(
-        &self,
-        envelope: &RequestEnvelope,
-        request: &Request,
-        target: &VectorTarget<'_>,
-    ) -> Result<(), ProtocolError> {
-        if request != &self.request {
-            return Err(denied());
+    pub(super) fn authorize<'a>(
+        &'a self,
+        request: &'a Request,
+        target: &'a VectorTarget<'a>,
+    ) -> BoxFuture<'a, Result<RequestEnvelope, ProtocolError>> {
+        async move {
+            let envelope = self.current_envelope().await?;
+            self.authorize_with_envelope(&envelope, request, target).await?;
+            Ok(envelope)
         }
-        let app = self.server.installed_app_context().ok_or_else(unavailable)?;
-        if !app.iam().is_ready() {
-            return Err(unavailable());
-        }
-        let info = envelope.req_info().ok_or_else(denied)?;
-        let credentials = info.cred.as_ref().ok_or_else(denied)?;
-        let (conditions, root_or_parent) =
-            authorization_conditions(&app, envelope, Action::S3VectorsAction(primary_action(request.operation())))?;
-        let iam = app.iam().handle();
-        authorize_with_iam(iam.as_ref(), credentials, root_or_parent, request, target, &self.region, conditions)
-            .await
-            .map_err(access_error)
-    }
-
-    pub(super) async fn authorize(&self, request: &Request, target: &VectorTarget<'_>) -> Result<RequestEnvelope, ProtocolError> {
-        let envelope = self.current_envelope().await?;
-        self.authorize_with_envelope(&envelope, request, target).await?;
-        Ok(envelope)
+        .boxed()
     }
 
     #[cfg(test)]

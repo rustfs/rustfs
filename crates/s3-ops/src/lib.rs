@@ -91,6 +91,8 @@ pub enum S3Operation {
     PutBucketWebsite,
     DeleteBucketWebsite,
     PostObject,
+    DeleteBucketNotificationConfiguration,
+    DeleteBucketLogging,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,7 +136,7 @@ impl EventMapping {
 }
 
 impl S3Operation {
-    pub const ALL: [Self; 74] = [
+    pub const ALL: [Self; 76] = [
         Self::AbortMultipartUpload,
         Self::CompleteMultipartUpload,
         Self::CopyObject,
@@ -209,6 +211,8 @@ impl S3Operation {
         Self::PutBucketWebsite,
         Self::DeleteBucketWebsite,
         Self::PostObject,
+        Self::DeleteBucketNotificationConfiguration,
+        Self::DeleteBucketLogging,
     ];
 
     #[inline]
@@ -281,6 +285,8 @@ impl S3Operation {
             Self::PutBucketVersioning => "s3:PutBucketVersioning",
             Self::PutBucketWebsite => "s3:PutBucketWebsite",
             Self::PostObject => "s3:PostObject",
+            Self::DeleteBucketNotificationConfiguration => "s3:DeleteBucketNotificationConfiguration",
+            Self::DeleteBucketLogging => "s3:DeleteBucketLogging",
             Self::PutObject => "s3:PutObject",
             Self::PutObjectAcl => "s3:PutObjectAcl",
             Self::PutObjectLegalHold => "s3:PutObjectLegalHold",
@@ -323,6 +329,8 @@ impl S3Operation {
             Self::DeleteBucketCors
             | Self::DeleteBucketEncryption
             | Self::DeleteBucketLifecycle
+            | Self::DeleteBucketLogging
+            | Self::DeleteBucketNotificationConfiguration
             | Self::DeleteBucketPolicy
             | Self::DeleteBucketReplication
             | Self::DeleteBucketTagging

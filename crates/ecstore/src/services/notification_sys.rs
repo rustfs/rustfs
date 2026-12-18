@@ -26,7 +26,8 @@ use crate::services::metrics_realtime::{CollectMetricsOpts, MetricType};
 use crate::storage_api_contracts::admin::StorageAdminApi;
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
-use futures::future::join_all;
+use futures::future::{BoxFuture, join_all};
+use futures::stream::{self, StreamExt as _};
 use lazy_static::lazy_static;
 use rustfs_madmin::health::{Cpus, MemInfo, OsInfo, Partitions, ProcInfo, SysConfig, SysErrors, SysServices};
 use rustfs_madmin::metrics::RealtimeMetrics;
@@ -45,8 +46,11 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+pub type ScannerUsageWatchTuple = (String, Vec<crate::runtime::usage_watch::ScannerUsageWatchObservation>);
 
 /// After this many consecutive admin-call failures, mark the peer as offline.
 const CONSECUTIVE_FAILURE_THRESHOLD: u32 = 3;
@@ -61,7 +65,56 @@ const TIER_CONFIG_RELOAD_RETRY_BASE: Duration = Duration::from_millis(100);
 const TIER_CONFIG_RELOAD_RETRY_CAP: Duration = Duration::from_secs(5);
 const REMOTE_VERSION_STATE_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const REMOTE_VERSION_STATE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const CROSS_POOL_FENCE_ON_DEMAND_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const REMOTE_VERSION_STATE_PROOF_TTL: Duration = Duration::from_secs(30);
+const LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD: usize = 16;
+const LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY: usize = 32;
+const LARGE_FLEET_CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const LARGE_FLEET_CAPABILITY_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+const LARGE_FLEET_CAPABILITY_PROOF_TTL: Duration = Duration::from_secs(180);
+const LARGE_FLEET_CAPABILITY_DEGRADED_RETRY_BASE: Duration = Duration::from_secs(2);
+const LARGE_FLEET_CAPABILITY_DEGRADED_RETRY_CAP: Duration = Duration::from_secs(30);
+
+fn fleet_capability_probe_timeout(peer_count: usize) -> Duration {
+    if peer_count >= LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD {
+        LARGE_FLEET_CAPABILITY_PROBE_TIMEOUT
+    } else {
+        REMOTE_VERSION_STATE_PROBE_TIMEOUT
+    }
+}
+
+fn fleet_capability_probe_interval(peer_count: usize) -> Duration {
+    if peer_count >= LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD {
+        LARGE_FLEET_CAPABILITY_PROBE_INTERVAL
+    } else {
+        REMOTE_VERSION_STATE_PROBE_INTERVAL
+    }
+}
+
+fn fleet_capability_proof_ttl(peer_count: usize) -> Duration {
+    if peer_count >= LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD {
+        LARGE_FLEET_CAPABILITY_PROOF_TTL
+    } else {
+        REMOTE_VERSION_STATE_PROOF_TTL
+    }
+}
+
+fn fleet_capability_degraded_retry_delay(peer_count: usize, consecutive_degraded: u32) -> Duration {
+    if peer_count < LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD {
+        return Duration::from_millis(250);
+    }
+    let shift = consecutive_degraded.saturating_sub(1).min(4);
+    LARGE_FLEET_CAPABILITY_DEGRADED_RETRY_BASE
+        .saturating_mul(1u32 << shift)
+        .min(LARGE_FLEET_CAPABILITY_DEGRADED_RETRY_CAP)
+}
+
+fn large_fleet_probe_jitter(max_ms: u64) -> Duration {
+    if max_ms == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis((Uuid::new_v4().as_u128() as u64) % max_ms)
+}
 const MRF_LIFECYCLE_WRITER_FORMAT_VERSION: u8 = 2;
 /// Fallback poll cadence while startup has not yet published the notification
 /// system. IAM finalization starts the probe before `init_notification_runtime`
@@ -77,7 +130,8 @@ const DECOMMISSION_TARGET_FENCE_POLICY_SUPPORTED_VERSION: u32 = 4;
 // Keep this synchronized with the version served by node_service. Including
 // the local member in the minimum prevents an older coordinator from
 // self-authorizing a policy implemented only by newer remote peers.
-const LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION: u32 = 5;
+const LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION: u32 = 6;
+const SHARDED_QUOTA_POLICY_SUPPORTED_VERSION: u32 = 6;
 /// Version 5 preserves explicit transition state/destination bindings and
 /// supports exact-generation metadata repair with strong all-copy readback.
 const LEGACY_TRANSITION_STATE_RECONCILE_POLICY_SUPPORTED_VERSION: u32 = 5;
@@ -355,6 +409,7 @@ pub(crate) struct TransitionTransactionCompactionFleetProofToken {
 
 static REMOTE_VERSION_STATE_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
 static CROSS_POOL_FENCE_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
+static SHARDED_QUOTA_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
 static TIER_DELETE_JOURNAL_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
 static DECOMMISSION_TARGET_FENCE_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
 static LEGACY_TRANSITION_STATE_RECONCILE_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
@@ -373,6 +428,7 @@ fn set_probe_topology_once(topology_fingerprint: String) -> std::result::Result<
         return Err(topology_fingerprint);
     }
     REMOTE_VERSION_STATE_PROBE_TOPOLOGY.store(Some(Arc::new(topology_fingerprint)));
+    crate::cluster::rpc::client::clear_all_peer_fleet_capabilities();
     Ok(())
 }
 
@@ -386,6 +442,7 @@ pub fn replace_remote_version_state_probe_topology(topology_fingerprint: String)
         state.topology_conflict = false;
         revoke_fleet_capability_proof_state(&mut state);
     }
+    crate::cluster::rpc::client::clear_all_peer_fleet_capabilities();
     NOTIFICATION_SYS_PUBLISHED.notify_one();
 }
 /// Signalled once `GLOBAL_NOTIFICATION_SYS` is published so the fleet probe can
@@ -395,6 +452,54 @@ static ILM_RECOVERY_EXPORT_LOCAL_PROCESS_EPOCH: LazyLock<Uuid> = LazyLock::new(U
 
 fn cross_pool_fence_fleet_proof_slot() -> &'static std::sync::RwLock<FleetCapabilityProofState> {
     CROSS_POOL_FENCE_FLEET_PROOF.get_or_init(|| std::sync::RwLock::new(FleetCapabilityProofState::default()))
+}
+
+fn sharded_quota_fleet_proof_slot() -> &'static std::sync::RwLock<FleetCapabilityProofState> {
+    SHARDED_QUOTA_FLEET_PROOF.get_or_init(|| std::sync::RwLock::new(FleetCapabilityProofState::default()))
+}
+
+pub(crate) struct ShardedQuotaActivation {
+    _permit: FleetCapabilityProofPermit,
+}
+
+pub(crate) fn acquire_sharded_quota_activation() -> Option<ShardedQuotaActivation> {
+    let expected_topology = current_probe_topology()?;
+    let state = sharded_quota_fleet_proof_slot()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    acquire_fleet_capability_proof_from(&state, expected_topology.as_str(), Instant::now())?;
+    let permit = state.proof.as_ref()?.generation.try_acquire()?;
+    Some(ShardedQuotaActivation { _permit: permit })
+}
+
+fn sharded_quota_policy(peers: BTreeMap<String, Uuid>, minimum_version: u32) -> Result<BTreeMap<String, Uuid>> {
+    if minimum_version < SHARDED_QUOTA_POLICY_SUPPORTED_VERSION {
+        return Err(Error::other("sharded quota protocol capability is unsupported"));
+    }
+    Ok(peers)
+}
+
+pub(crate) async fn acquire_or_probe_sharded_quota_fleet_proof() -> Option<CrossPoolFenceFleetProofToken> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    acquire_or_probe_cross_pool_fence_fleet_proof_with(
+        sharded_quota_fleet_proof_slot(),
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(())),
+        CROSS_POOL_FENCE_ON_DEMAND_PROBE_TIMEOUT,
+        current_probe_topology,
+        |topology| async move {
+            let notification_sys = get_global_notification_sys()
+                .ok_or_else(|| Error::other("sharded quota fleet capability probe is unavailable"))?;
+            let (peers, minimum_version) = notification_sys.probe_cross_pool_fence_fleet(&topology).await?;
+            let peers = sharded_quota_policy(peers, minimum_version)?;
+            Ok((peers, minimum_version))
+        },
+    )
+    .await
+}
+
+fn cross_pool_fence_on_demand_probe_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 fn remote_version_state_fleet_proof_slot() -> &'static std::sync::RwLock<FleetCapabilityProofState> {
@@ -421,10 +526,11 @@ fn transition_transaction_compaction_fleet_proof_slot() -> &'static std::sync::R
     TRANSITION_TRANSACTION_COMPACTION_FLEET_PROOF.get_or_init(|| std::sync::RwLock::new(FleetCapabilityProofState::default()))
 }
 
-fn all_fleet_capability_proof_slots() -> [&'static std::sync::RwLock<FleetCapabilityProofState>; 8] {
+fn all_fleet_capability_proof_slots() -> [&'static std::sync::RwLock<FleetCapabilityProofState>; 9] {
     [
         remote_version_state_fleet_proof_slot(),
         cross_pool_fence_fleet_proof_slot(),
+        sharded_quota_fleet_proof_slot(),
         tier_delete_journal_fleet_proof_slot(),
         decommission_target_fence_fleet_proof_slot(),
         legacy_transition_state_reconcile_fleet_proof_slot(),
@@ -462,9 +568,76 @@ fn revoke_fleet_capability_proof(slot: &std::sync::RwLock<FleetCapabilityProofSt
 }
 
 fn mark_fleet_capability_topology_conflict(slot: &std::sync::RwLock<FleetCapabilityProofState>) {
+    {
+        let mut state = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.topology_conflict = true;
+        revoke_fleet_capability_proof_state(&mut state);
+    }
+    // Clear cached peer fleet capability observations outside the proof-slot RwLock to preserve
+    // lock ordering, scoping invalidation to global slots so isolated unit-test slots stay pure.
+    if all_fleet_capability_proof_slots()
+        .iter()
+        .any(|global| std::ptr::eq(*global, slot))
+    {
+        crate::cluster::rpc::client::clear_all_peer_fleet_capabilities();
+    }
+}
+
+fn publish_fleet_capability_proof_ok_state(
+    state: &mut FleetCapabilityProofState,
+    topology_fingerprint: &str,
+    peer_epochs: BTreeMap<String, Uuid>,
+    observed_at: Instant,
+) -> Option<Error> {
+    let proof_ttl = fleet_capability_proof_ttl(peer_epochs.len());
+    if let Some(current) = state
+        .proof
+        .as_mut()
+        .filter(|proof| proof.topology_fingerprint == topology_fingerprint && proof.peer_epochs.as_ref() == &peer_epochs)
+    {
+        current.expires_at = observed_at + proof_ttl;
+        state.published.notify_waiters();
+        return None;
+    }
+
+    if let Some(previous) = state.proof.take() {
+        previous.generation.revoke();
+        if !previous.generation.is_drained() {
+            state.draining_generation = Some(previous.generation);
+        }
+    }
+    if state
+        .draining_generation
+        .as_ref()
+        .is_some_and(|generation| generation.is_drained())
+    {
+        state.draining_generation = None;
+    }
+    if state.draining_generation.is_some() {
+        return Some(Error::other(
+            "fleet capability proof successor waits for the previous generation to drain",
+        ));
+    }
+    state.proof = Some(FleetCapabilityProof::new(
+        topology_fingerprint.to_string(),
+        Arc::new(peer_epochs),
+        observed_at + proof_ttl,
+    ));
+    state.published.notify_waiters();
+    None
+}
+
+fn publish_fleet_capability_probe_result_if_unconflicted(
+    slot: &std::sync::RwLock<FleetCapabilityProofState>,
+    topology_fingerprint: &str,
+    peer_epochs: BTreeMap<String, Uuid>,
+    observed_at: Instant,
+) -> Option<Error> {
     let mut state = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.topology_conflict = true;
-    revoke_fleet_capability_proof_state(&mut state);
+    if state.topology_conflict {
+        return Some(Error::other("fleet capability proof topology conflict is active"));
+    }
+    publish_fleet_capability_proof_ok_state(&mut state, topology_fingerprint, peer_epochs, observed_at)
 }
 
 fn publish_fleet_capability_probe_result(
@@ -476,41 +649,7 @@ fn publish_fleet_capability_probe_result(
     match result {
         Ok(peer_epochs) => {
             let mut state = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(current) = state
-                .proof
-                .as_mut()
-                .filter(|proof| proof.topology_fingerprint == topology_fingerprint && proof.peer_epochs.as_ref() == &peer_epochs)
-            {
-                current.expires_at = observed_at + REMOTE_VERSION_STATE_PROOF_TTL;
-                state.published.notify_waiters();
-                return None;
-            }
-
-            if let Some(previous) = state.proof.take() {
-                previous.generation.revoke();
-                if !previous.generation.is_drained() {
-                    state.draining_generation = Some(previous.generation);
-                }
-            }
-            if state
-                .draining_generation
-                .as_ref()
-                .is_some_and(|generation| generation.is_drained())
-            {
-                state.draining_generation = None;
-            }
-            if state.draining_generation.is_some() {
-                return Some(Error::other(
-                    "fleet capability proof successor waits for the previous generation to drain",
-                ));
-            }
-            state.proof = Some(FleetCapabilityProof::new(
-                topology_fingerprint.to_string(),
-                Arc::new(peer_epochs),
-                observed_at + REMOTE_VERSION_STATE_PROOF_TTL,
-            ));
-            state.published.notify_waiters();
-            None
+            publish_fleet_capability_proof_ok_state(&mut state, topology_fingerprint, peer_epochs, observed_at)
         }
         Err(err) => {
             revoke_fleet_capability_proof(slot);
@@ -591,52 +730,266 @@ pub fn acquire_cross_pool_fence_fleet_proof() -> Option<CrossPoolFenceFleetProof
     acquire_fleet_capability_proof_from(&state, expected_topology.as_str(), Instant::now()).map(CrossPoolFenceFleetProofToken)
 }
 
-async fn wait_for_fleet_capability_proof(
-    rx: &CancellationToken,
-    published: &Notify,
-    mut available: impl FnMut() -> bool,
-) -> bool {
-    loop {
-        let publication = published.notified();
-        tokio::pin!(publication);
-        // Register before checking authority: a publication between the check
-        // and the await must wake us even when no further probe is needed.
-        publication.as_mut().enable();
-        if rx.is_cancelled() {
-            return false;
+/// Acquire a valid cross-pool fence fleet capability proof, falling back to a
+/// bounded single-flight on-demand fleet probe when the proof cache is cold.
+///
+/// Always fails closed (`None`) when no topology is bound, when a topology
+/// conflict has been recorded, when the notification system is unavailable, or
+/// when peers do not confirm capability within the bounded probe window.
+pub fn acquire_or_probe_cross_pool_fence_fleet_proof() -> BoxFuture<'static, Option<CrossPoolFenceFleetProofToken>> {
+    Box::pin(async move {
+        if let Some(token) = acquire_cross_pool_fence_fleet_proof() {
+            return Some(token);
         }
-        if available() {
-            return true;
+        if cross_pool_fence_fleet_proof_slot()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .topology_conflict
+        {
+            return None;
         }
-        tokio::select! {
-            biased;
-            _ = rx.cancelled() => return false,
-            _ = publication => {}
+        let _ = get_global_notification_sys()?;
+        trigger_fleet_capability_probe_refresh();
+        acquire_or_probe_cross_pool_fence_fleet_proof_with(
+            cross_pool_fence_fleet_proof_slot(),
+            cross_pool_fence_on_demand_probe_lock(),
+            CROSS_POOL_FENCE_ON_DEMAND_PROBE_TIMEOUT,
+            current_probe_topology,
+            |topology| async move {
+                let notification_sys = get_global_notification_sys()
+                    .ok_or_else(|| Error::other("cross-pool fence capability probe is unavailable"))?;
+                notification_sys.probe_cross_pool_fence_fleet(topology.as_str()).await
+            },
+        )
+        .await
+    })
+}
+
+fn acquire_or_probe_cross_pool_fence_fleet_proof_with<'a, TopologyFn, ProbeFn, ProbeFut>(
+    slot: &'a std::sync::RwLock<FleetCapabilityProofState>,
+    singleflight: &'a tokio::sync::Mutex<()>,
+    probe_timeout: Duration,
+    current_topology: TopologyFn,
+    probe: ProbeFn,
+) -> BoxFuture<'a, Option<CrossPoolFenceFleetProofToken>>
+where
+    TopologyFn: FnMut() -> Option<Arc<String>> + Send + 'a,
+    ProbeFn: FnMut(String) -> ProbeFut + Send + 'a,
+    ProbeFut: Future<Output = Result<(BTreeMap<String, Uuid>, u32)>> + Send + 'a,
+{
+    Box::pin(async move {
+        let mut current_topology = current_topology;
+        let mut probe = probe;
+
+        let expected_topology = current_topology()?;
+        let published = {
+            let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(token) = acquire_fleet_capability_proof_from(&state, expected_topology.as_str(), Instant::now()) {
+                return Some(CrossPoolFenceFleetProofToken(token));
+            }
+            if state.topology_conflict {
+                return None;
+            }
+            Arc::clone(&state.published)
+        };
+
+        let deadline = tokio::time::Instant::now() + probe_timeout;
+
+        let _guard = {
+            let publication = published.notified();
+            tokio::pin!(publication);
+            publication.as_mut().enable();
+
+            {
+                let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(token) = acquire_fleet_capability_proof_from(&state, expected_topology.as_str(), Instant::now()) {
+                    return Some(CrossPoolFenceFleetProofToken(token));
+                }
+                if state.topology_conflict {
+                    return None;
+                }
+            }
+
+            let lock_fut = singleflight.lock();
+            tokio::pin!(lock_fut);
+
+            tokio::select! {
+                biased;
+                guard = &mut lock_fut => guard,
+                _ = &mut publication => {
+                    let latest_topology = current_topology()?;
+                    {
+                        let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(token) = acquire_fleet_capability_proof_from(&state, latest_topology.as_str(), Instant::now()) {
+                            return Some(CrossPoolFenceFleetProofToken(token));
+                        }
+                        if state.topology_conflict {
+                            return None;
+                        }
+                    }
+                    match tokio::time::timeout_at(deadline, lock_fut).await {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            let latest_topology = current_topology()?;
+                            let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            return acquire_fleet_capability_proof_from(&state, latest_topology.as_str(), Instant::now())
+                                .map(CrossPoolFenceFleetProofToken);
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let latest_topology = current_topology()?;
+                    let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    return acquire_fleet_capability_proof_from(&state, latest_topology.as_str(), Instant::now())
+                        .map(CrossPoolFenceFleetProofToken);
+                }
+            }
+        };
+
+        let active_topology = current_topology()?;
+        {
+            let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(token) = acquire_fleet_capability_proof_from(&state, active_topology.as_str(), Instant::now()) {
+                return Some(CrossPoolFenceFleetProofToken(token));
+            }
+            if state.topology_conflict {
+                return None;
+            }
         }
-    }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+
+        let probe_result = match timeout(remaining, probe(active_topology.as_ref().clone())).await {
+            Ok(result) => result,
+            Err(_) => {
+                debug!(
+                    event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                    capability = "cross_pool_fence",
+                    state = "on_demand_probe_timeout",
+                    "notification capability probe"
+                );
+                let latest_topology = current_topology()?;
+                let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                return acquire_fleet_capability_proof_from(&state, latest_topology.as_str(), Instant::now())
+                    .map(CrossPoolFenceFleetProofToken);
+            }
+        };
+
+        match probe_result {
+            Ok((peer_epochs, minimum_version)) if minimum_version >= CROSS_POOL_FENCE_SUPPORTED_VERSION => {
+                if current_topology().as_deref().map(String::as_str) != Some(active_topology.as_str()) {
+                    return None;
+                }
+                if let Some(err) = publish_fleet_capability_probe_result_if_unconflicted(
+                    slot,
+                    active_topology.as_str(),
+                    peer_epochs,
+                    Instant::now(),
+                ) {
+                    debug!(
+                        event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                        capability = "cross_pool_fence",
+                        state = "on_demand_publish_rejected",
+                        error = %err,
+                        "notification capability probe"
+                    );
+                }
+            }
+            Ok((_, minimum_version)) => {
+                debug!(
+                    event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                    capability = "cross_pool_fence",
+                    state = "on_demand_probe_unsupported_version",
+                    minimum_version,
+                    required_version = CROSS_POOL_FENCE_SUPPORTED_VERSION,
+                    "notification capability probe"
+                );
+            }
+            Err(err) => {
+                debug!(
+                    event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                    capability = "cross_pool_fence",
+                    state = "on_demand_probe_failed",
+                    error = %err,
+                    "notification capability probe"
+                );
+            }
+        }
+
+        let latest_topology = current_topology()?;
+        let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        acquire_fleet_capability_proof_from(&state, latest_topology.as_str(), Instant::now()).map(CrossPoolFenceFleetProofToken)
+    })
+}
+
+fn wait_for_fleet_capability_proof<'a>(
+    rx: &'a CancellationToken,
+    published: &'a Notify,
+    available: impl FnMut() -> bool + Send + 'a,
+) -> BoxFuture<'a, bool> {
+    Box::pin(async move {
+        let mut available = available;
+
+        loop {
+            let publication = published.notified();
+            tokio::pin!(publication);
+            // Register before checking authority: a publication between the check
+            // and the await must wake us even when no further probe is needed.
+            publication.as_mut().enable();
+            if rx.is_cancelled() {
+                return false;
+            }
+            if available() {
+                return true;
+            }
+            tokio::select! {
+                biased;
+                _ = rx.cancelled() => return false,
+                _ = publication => {}
+            }
+        }
+    })
 }
 
 /// Wait only for readiness; callers must reacquire and validate authority at
 /// their operation boundary because a published proof may already be revoked.
-pub(crate) async fn wait_for_cross_pool_fence_fleet_proof(rx: CancellationToken) -> bool {
-    let published = Arc::clone(
-        &cross_pool_fence_fleet_proof_slot()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .published,
-    );
-    wait_for_fleet_capability_proof(&rx, &published, || acquire_cross_pool_fence_fleet_proof().is_some()).await
+pub(crate) fn wait_for_cross_pool_fence_fleet_proof(rx: CancellationToken) -> BoxFuture<'static, bool> {
+    Box::pin(async move {
+        let published = Arc::clone(
+            &cross_pool_fence_fleet_proof_slot()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .published,
+        );
+        wait_for_fleet_capability_proof(&rx, &published, || acquire_cross_pool_fence_fleet_proof().is_some()).await
+    })
 }
 
 /// Startup layout identity remains available when peers or the live fleet proof are unavailable.
-pub fn configured_fleet_topology_fingerprint() -> Option<String> {
+pub fn configured_fleet_topology_fingerprint_shared() -> Option<Arc<String>> {
     let state = cross_pool_fence_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if state.topology_conflict {
         return None;
     }
-    current_probe_topology().map(|topology| topology.as_ref().clone())
+    current_probe_topology()
+}
+
+/// Startup layout identity remains available when peers or the live fleet proof are unavailable.
+pub fn configured_fleet_topology_fingerprint() -> Option<String> {
+    configured_fleet_topology_fingerprint_shared().map(|topology| topology.as_ref().clone())
 }
 
 pub fn cross_pool_fence_fleet_proof_matches(proof: &CrossPoolFenceFleetProofToken) -> bool {
@@ -708,48 +1061,53 @@ pub(crate) fn cross_pool_fence_topology_generation(proof: &CrossPoolFenceFleetPr
 
 /// Acquire one non-cloneable authority that must span the complete reconcile
 /// effect window, including its final strong readback.
-pub async fn acquire_legacy_transition_state_reconcile_fleet_proof() -> Option<LegacyTransitionStateReconcileFleetProofToken> {
-    let expected_topology = current_probe_topology()?;
-    let proof = {
+pub fn acquire_legacy_transition_state_reconcile_fleet_proof()
+-> BoxFuture<'static, Option<LegacyTransitionStateReconcileFleetProofToken>> {
+    Box::pin(async move {
+        let expected_topology = current_probe_topology()?;
+        let proof = {
+            let state = legacy_transition_state_reconcile_fleet_proof_slot()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            acquire_legacy_transition_state_reconcile_fleet_proof_from(&state, expected_topology.as_str(), Instant::now())?
+        };
+        let observed_peer_epochs = observe_legacy_transition_state_reconcile_fleet(expected_topology.as_str()).await?;
         let state = legacy_transition_state_reconcile_fleet_proof_slot()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        acquire_legacy_transition_state_reconcile_fleet_proof_from(&state, expected_topology.as_str(), Instant::now())?
-    };
-    let observed_peer_epochs = observe_legacy_transition_state_reconcile_fleet(expected_topology.as_str()).await?;
-    let state = legacy_transition_state_reconcile_fleet_proof_slot()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    legacy_transition_state_reconcile_fleet_proof_matches_observation_at(
-        &state,
-        &proof,
-        expected_topology.as_str(),
-        &observed_peer_epochs,
-        Instant::now(),
-    )
-    .then_some(proof)
+        legacy_transition_state_reconcile_fleet_proof_matches_observation_at(
+            &state,
+            &proof,
+            expected_topology.as_str(),
+            &observed_peer_epochs,
+            Instant::now(),
+        )
+        .then_some(proof)
+    })
 }
 
-pub async fn require_restore_copyback_fleet_capability() -> Result<()> {
-    let Some(topology) = current_probe_topology() else {
-        #[cfg(any(test, feature = "test-util"))]
-        return Ok(());
-        #[cfg(not(any(test, feature = "test-util")))]
-        return Err(Error::other("restore copy-back capability topology is unavailable"));
-    };
-    let Some(notification_sys) = get_global_notification_sys() else {
-        #[cfg(any(test, feature = "test-util"))]
-        return Ok(());
-        #[cfg(not(any(test, feature = "test-util")))]
-        return Err(Error::other("restore copy-back capability probe is unavailable"));
-    };
-    timeout(
-        REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-        notification_sys.probe_restore_copyback_fleet(topology.as_str()),
-    )
-    .await
-    .map_err(|_| Error::other("restore copy-back capability fleet probe timed out"))??;
-    Ok(())
+pub fn require_restore_copyback_fleet_capability() -> BoxFuture<'static, Result<()>> {
+    Box::pin(async move {
+        let Some(topology) = current_probe_topology() else {
+            #[cfg(any(test, feature = "test-util"))]
+            return Ok(());
+            #[cfg(not(any(test, feature = "test-util")))]
+            return Err(Error::other("restore copy-back capability topology is unavailable"));
+        };
+        let Some(notification_sys) = get_global_notification_sys() else {
+            #[cfg(any(test, feature = "test-util"))]
+            return Ok(());
+            #[cfg(not(any(test, feature = "test-util")))]
+            return Err(Error::other("restore copy-back capability probe is unavailable"));
+        };
+        timeout(
+            REMOTE_VERSION_STATE_PROBE_TIMEOUT,
+            notification_sys.probe_restore_copyback_fleet(topology.as_str()),
+        )
+        .await
+        .map_err(|_| Error::other("restore copy-back capability fleet probe timed out"))??;
+        Ok(())
+    })
 }
 
 fn acquire_legacy_transition_state_reconcile_fleet_proof_from(
@@ -762,21 +1120,23 @@ fn acquire_legacy_transition_state_reconcile_fleet_proof_from(
     Some(LegacyTransitionStateReconcileFleetProofToken { token, _permit: permit })
 }
 
-async fn observe_legacy_transition_state_reconcile_fleet(expected_topology: &str) -> Option<BTreeMap<String, Uuid>> {
-    #[cfg(all(test, feature = "test-util"))]
-    if let Ok(observation) = LEGACY_RECONCILE_TEST_OBSERVATION.try_with(Clone::clone) {
-        return Some(observation);
-    }
-    let notification_sys = get_global_notification_sys()?;
-    let (peer_epochs, minimum_version) = timeout(
-        REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-        notification_sys.probe_cross_pool_fence_fleet(expected_topology),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let (_, _, _, reconcile_result) = cross_pool_fence_policy_results(peer_epochs, minimum_version);
-    reconcile_result.ok()
+fn observe_legacy_transition_state_reconcile_fleet(expected_topology: &str) -> BoxFuture<'_, Option<BTreeMap<String, Uuid>>> {
+    Box::pin(async move {
+        #[cfg(all(test, feature = "test-util"))]
+        if let Ok(observation) = LEGACY_RECONCILE_TEST_OBSERVATION.try_with(Clone::clone) {
+            return Some(observation);
+        }
+        let notification_sys = get_global_notification_sys()?;
+        let (peer_epochs, minimum_version) = timeout(
+            REMOTE_VERSION_STATE_PROBE_TIMEOUT,
+            notification_sys.probe_cross_pool_fence_fleet(expected_topology),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let (_, _, _, reconcile_result) = cross_pool_fence_policy_results(peer_epochs, minimum_version);
+        reconcile_result.ok()
+    })
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -810,19 +1170,21 @@ pub(crate) async fn with_legacy_transition_state_fleet_proof_for_test<F: std::fu
 /// Revalidate the exact fleet generation captured by a reconcile token with a
 /// fresh synchronous observation. Callers must await this before each
 /// conditional metadata write and after the final strong readback.
-pub async fn legacy_transition_state_reconcile_fleet_proof_matches(
+pub fn legacy_transition_state_reconcile_fleet_proof_matches(
     proof: &LegacyTransitionStateReconcileFleetProofToken,
-) -> bool {
-    let Some(expected_topology) = current_probe_topology() else {
-        return false;
-    };
-    legacy_transition_state_reconcile_fleet_proof_matches_with_observer(
-        legacy_transition_state_reconcile_fleet_proof_slot(),
-        proof,
-        expected_topology.as_str(),
-        || observe_legacy_transition_state_reconcile_fleet(expected_topology.as_str()),
-    )
-    .await
+) -> BoxFuture<'_, bool> {
+    Box::pin(async move {
+        let Some(expected_topology) = current_probe_topology() else {
+            return false;
+        };
+        legacy_transition_state_reconcile_fleet_proof_matches_with_observer(
+            legacy_transition_state_reconcile_fleet_proof_slot(),
+            proof,
+            expected_topology.as_str(),
+            || observe_legacy_transition_state_reconcile_fleet(expected_topology.as_str()),
+        )
+        .await
+    })
 }
 
 /// Final local check in the disk publication executor. The corresponding
@@ -837,20 +1199,28 @@ pub(crate) fn legacy_transition_state_reconcile_fleet_proof_current(
     legacy_transition_state_reconcile_fleet_proof_matches_at(&state, proof, topology.as_str(), Instant::now())
 }
 
-pub async fn acquire_ilm_recovery_export_fleet_proof() -> Option<IlmRecoveryExportFleetProofToken> {
-    let expected_topology = current_probe_topology()?;
-    let proof = {
+pub fn acquire_ilm_recovery_export_fleet_proof() -> BoxFuture<'static, Option<IlmRecoveryExportFleetProofToken>> {
+    Box::pin(async move {
+        let expected_topology = current_probe_topology()?;
+        let proof = {
+            let state = ilm_recovery_export_fleet_proof_slot()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            acquire_ilm_recovery_export_fleet_proof_from(&state, expected_topology.as_str(), Instant::now())?
+        };
+        let observed = observe_ilm_recovery_export_fleet(expected_topology.as_str()).await?;
         let state = ilm_recovery_export_fleet_proof_slot()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        acquire_ilm_recovery_export_fleet_proof_from(&state, expected_topology.as_str(), Instant::now())?
-    };
-    let observed = observe_ilm_recovery_export_fleet(expected_topology.as_str()).await?;
-    let state = ilm_recovery_export_fleet_proof_slot()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ilm_recovery_export_fleet_proof_matches_observation_at(&state, &proof, expected_topology.as_str(), &observed, Instant::now())
+        ilm_recovery_export_fleet_proof_matches_observation_at(
+            &state,
+            &proof,
+            expected_topology.as_str(),
+            &observed,
+            Instant::now(),
+        )
         .then_some(proof)
+    })
 }
 
 fn acquire_ilm_recovery_export_fleet_proof_from(
@@ -863,25 +1233,33 @@ fn acquire_ilm_recovery_export_fleet_proof_from(
     Some(IlmRecoveryExportFleetProofToken { token, _permit: permit })
 }
 
-pub async fn ilm_recovery_export_fleet_proof_matches(proof: &IlmRecoveryExportFleetProofToken) -> bool {
-    let Some(expected_topology) = current_probe_topology() else {
-        return false;
-    };
-    {
+pub fn ilm_recovery_export_fleet_proof_matches(proof: &IlmRecoveryExportFleetProofToken) -> BoxFuture<'_, bool> {
+    Box::pin(async move {
+        let Some(expected_topology) = current_probe_topology() else {
+            return false;
+        };
+        {
+            let state = ilm_recovery_export_fleet_proof_slot()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !ilm_recovery_export_fleet_proof_matches_at(&state, proof, expected_topology.as_str(), Instant::now()) {
+                return false;
+            }
+        }
+        let Some(observed) = observe_ilm_recovery_export_fleet(expected_topology.as_str()).await else {
+            return false;
+        };
         let state = ilm_recovery_export_fleet_proof_slot()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !ilm_recovery_export_fleet_proof_matches_at(&state, proof, expected_topology.as_str(), Instant::now()) {
-            return false;
-        }
-    }
-    let Some(observed) = observe_ilm_recovery_export_fleet(expected_topology.as_str()).await else {
-        return false;
-    };
-    let state = ilm_recovery_export_fleet_proof_slot()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ilm_recovery_export_fleet_proof_matches_observation_at(&state, proof, expected_topology.as_str(), &observed, Instant::now())
+        ilm_recovery_export_fleet_proof_matches_observation_at(
+            &state,
+            proof,
+            expected_topology.as_str(),
+            &observed,
+            Instant::now(),
+        )
+    })
 }
 
 pub fn ilm_recovery_export_topology_generation(proof: &IlmRecoveryExportFleetProofToken) -> String {
@@ -928,53 +1306,57 @@ fn ilm_recovery_export_fleet_proof_matches_observation_at(
         && proof.token.peer_epochs.as_ref() == observed
 }
 
-async fn observe_ilm_recovery_export_fleet(expected_topology: &str) -> Option<BTreeMap<String, Uuid>> {
-    #[cfg(test)]
-    {
-        let state = ilm_recovery_export_fleet_proof_slot()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if fleet_capability_proof_valid_at(state.proof.as_ref(), expected_topology, Instant::now()) {
-            return state.proof.as_ref().map(|proof| proof.peer_epochs.as_ref().clone());
+fn observe_ilm_recovery_export_fleet(expected_topology: &str) -> BoxFuture<'_, Option<BTreeMap<String, Uuid>>> {
+    Box::pin(async move {
+        #[cfg(test)]
+        {
+            let state = ilm_recovery_export_fleet_proof_slot()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if fleet_capability_proof_valid_at(state.proof.as_ref(), expected_topology, Instant::now()) {
+                return state.proof.as_ref().map(|proof| proof.peer_epochs.as_ref().clone());
+            }
         }
-    }
-    let notification_sys = get_global_notification_sys()?;
-    timeout(
-        REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-        notification_sys.probe_ilm_recovery_export_fleet(expected_topology),
-    )
-    .await
-    .ok()?
-    .ok()
+        let notification_sys = get_global_notification_sys()?;
+        timeout(
+            REMOTE_VERSION_STATE_PROBE_TIMEOUT,
+            notification_sys.probe_ilm_recovery_export_fleet(expected_topology),
+        )
+        .await
+        .ok()?
+        .ok()
+    })
 }
 
-async fn legacy_transition_state_reconcile_fleet_proof_matches_with_observer<F, Fut>(
-    slot: &std::sync::RwLock<FleetCapabilityProofState>,
-    proof: &LegacyTransitionStateReconcileFleetProofToken,
-    expected_topology: &str,
+fn legacy_transition_state_reconcile_fleet_proof_matches_with_observer<'a, F, Fut>(
+    slot: &'a std::sync::RwLock<FleetCapabilityProofState>,
+    proof: &'a LegacyTransitionStateReconcileFleetProofToken,
+    expected_topology: &'a str,
     observe: F,
-) -> bool
+) -> BoxFuture<'a, bool>
 where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Option<BTreeMap<String, Uuid>>>,
+    F: FnOnce() -> Fut + Send + 'a,
+    Fut: Future<Output = Option<BTreeMap<String, Uuid>>> + Send + 'a,
 {
-    {
-        let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !legacy_transition_state_reconcile_fleet_proof_matches_at(&state, proof, expected_topology, Instant::now()) {
-            return false;
+    Box::pin(async move {
+        {
+            let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !legacy_transition_state_reconcile_fleet_proof_matches_at(&state, proof, expected_topology, Instant::now()) {
+                return false;
+            }
         }
-    }
-    let Some(observed_peer_epochs) = observe().await else {
-        return false;
-    };
-    let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    legacy_transition_state_reconcile_fleet_proof_matches_observation_at(
-        &state,
-        proof,
-        expected_topology,
-        &observed_peer_epochs,
-        Instant::now(),
-    )
+        let Some(observed_peer_epochs) = observe().await else {
+            return false;
+        };
+        let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        legacy_transition_state_reconcile_fleet_proof_matches_observation_at(
+            &state,
+            proof,
+            expected_topology,
+            &observed_peer_epochs,
+            Instant::now(),
+        )
+    })
 }
 
 fn legacy_transition_state_reconcile_fleet_proof_matches_at(
@@ -1043,6 +1425,13 @@ pub(crate) fn install_cross_pool_fence_fleet_proof_for_test() {
     state.topology_conflict = false;
     state.proof = proof.clone();
     drop(state);
+    {
+        let mut quota_state = sharded_quota_fleet_proof_slot()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        quota_state.topology_conflict = false;
+        quota_state.proof = proof.as_ref().map(FleetCapabilityProof::with_fresh_generation);
+    }
     let mut journal_state = tier_delete_journal_fleet_proof_slot()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1388,11 +1777,11 @@ tokio::task_local! {
 
 /// Carry one publication's authority into local disk executors. Native CAS
 /// workers retain the same permit after an async timeout or cancellation.
-pub async fn with_mrf_lifecycle_writer_fleet_proof<F: std::future::Future>(
+pub fn with_mrf_lifecycle_writer_fleet_proof<'a, F: std::future::Future + Send + 'a>(
     proof: Arc<MrfLifecycleWriterFleetProofToken>,
     future: F,
-) -> F::Output {
-    MRF_LIFECYCLE_PUBLICATION.scope(proof, future).await
+) -> BoxFuture<'a, F::Output> {
+    Box::pin(async move { MRF_LIFECYCLE_PUBLICATION.scope(proof, future).await })
 }
 
 pub(crate) fn current_mrf_lifecycle_publication() -> Option<Arc<MrfLifecycleWriterFleetProofToken>> {
@@ -1400,13 +1789,13 @@ pub(crate) fn current_mrf_lifecycle_publication() -> Option<Arc<MrfLifecycleWrit
 }
 
 pub fn mrf_lifecycle_writer_fleet_proof_current(proof: &MrfLifecycleWriterFleetProofToken) -> bool {
-    let Some(topology) = configured_fleet_topology_fingerprint() else {
+    let Some(topology) = configured_fleet_topology_fingerprint_shared() else {
         return false;
     };
     let state = mrf_lifecycle_writer_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, &topology, Instant::now())
+    mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, topology.as_str(), Instant::now())
 }
 
 fn mrf_lifecycle_writer_fleet_proof_slot() -> &'static std::sync::RwLock<FleetCapabilityProofState> {
@@ -1419,19 +1808,28 @@ pub fn mrf_lifecycle_reader_local_process_epoch() -> Uuid {
 
 /// The caller supplies its decoder's actual maximum, not a deployment setting.
 /// Operator opt-in and rollback qualification remain the caller's responsibility.
-pub async fn acquire_mrf_lifecycle_writer_fleet_proof(local_reader_max_format: u8) -> Option<MrfLifecycleWriterFleetProofToken> {
-    let expected_topology = configured_fleet_topology_fingerprint()?;
-    let observed_at = Instant::now();
-    let observed = observe_mrf_lifecycle_reader_fleet(&expected_topology, local_reader_max_format).await;
-    if publish_fleet_capability_probe_result(mrf_lifecycle_writer_fleet_proof_slot(), &expected_topology, observed, observed_at)
+pub fn acquire_mrf_lifecycle_writer_fleet_proof(
+    local_reader_max_format: u8,
+) -> BoxFuture<'static, Option<MrfLifecycleWriterFleetProofToken>> {
+    Box::pin(async move {
+        let expected_topology = configured_fleet_topology_fingerprint_shared()?;
+        let observed_at = Instant::now();
+        let observed = observe_mrf_lifecycle_reader_fleet(expected_topology.as_str(), local_reader_max_format).await;
+        if publish_fleet_capability_probe_result(
+            mrf_lifecycle_writer_fleet_proof_slot(),
+            expected_topology.as_str(),
+            observed,
+            observed_at,
+        )
         .is_some()
-    {
-        return None;
-    }
-    let state = mrf_lifecycle_writer_fleet_proof_slot()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    acquire_mrf_lifecycle_writer_fleet_proof_from(&state, &expected_topology, local_reader_max_format, Instant::now())
+        {
+            return None;
+        }
+        let state = mrf_lifecycle_writer_fleet_proof_slot()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        acquire_mrf_lifecycle_writer_fleet_proof_from(&state, expected_topology.as_str(), local_reader_max_format, Instant::now())
+    })
 }
 
 fn acquire_mrf_lifecycle_writer_fleet_proof_from(
@@ -1470,41 +1868,45 @@ fn mrf_lifecycle_writer_fleet_proof_matches_at(
 
 /// Reobserve every member before a manifest commit. No proof-slot lock is held
 /// during network I/O, and any failed or changed observation revokes admission.
-pub async fn mrf_lifecycle_writer_fleet_proof_matches(proof: &MrfLifecycleWriterFleetProofToken) -> bool {
-    let Some(expected_topology) = configured_fleet_topology_fingerprint() else {
-        return false;
-    };
-    {
-        let state = mrf_lifecycle_writer_fleet_proof_slot()
-            .read()
+pub fn mrf_lifecycle_writer_fleet_proof_matches(proof: &MrfLifecycleWriterFleetProofToken) -> BoxFuture<'_, bool> {
+    Box::pin(async move {
+        let Some(expected_topology) = configured_fleet_topology_fingerprint_shared() else {
+            return false;
+        };
+        {
+            let state = mrf_lifecycle_writer_fleet_proof_slot()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, expected_topology.as_str(), Instant::now()) {
+                return false;
+            }
+        }
+        let observed = observe_mrf_lifecycle_reader_fleet(expected_topology.as_str(), proof.local_reader_max_format).await;
+        let mut state = mrf_lifecycle_writer_fleet_proof_slot()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, &expected_topology, Instant::now()) {
+        if !observed.is_ok_and(|observed| observed == *proof.token.peer_epochs) {
+            revoke_fleet_capability_proof_state(&mut state);
             return false;
         }
-    }
-    let observed = observe_mrf_lifecycle_reader_fleet(&expected_topology, proof.local_reader_max_format).await;
-    let mut state = mrf_lifecycle_writer_fleet_proof_slot()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !observed.is_ok_and(|observed| observed == *proof.token.peer_epochs) {
-        revoke_fleet_capability_proof_state(&mut state);
-        return false;
-    }
-    mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, &expected_topology, Instant::now())
+        mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, expected_topology.as_str(), Instant::now())
+    })
 }
 
-async fn observe_mrf_lifecycle_reader_fleet(
+fn observe_mrf_lifecycle_reader_fleet(
     topology_fingerprint: &str,
     local_reader_max_format: u8,
-) -> Result<BTreeMap<String, Uuid>> {
-    let notification_sys =
-        get_global_notification_sys().ok_or_else(|| Error::other("MRF lifecycle reader fleet is not initialized"))?;
-    timeout(
-        REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-        notification_sys.probe_mrf_lifecycle_reader_fleet(topology_fingerprint, local_reader_max_format),
-    )
-    .await
-    .map_err(|_| Error::other("MRF lifecycle reader fleet probe timed out"))?
+) -> BoxFuture<'_, Result<BTreeMap<String, Uuid>>> {
+    Box::pin(async move {
+        let notification_sys =
+            get_global_notification_sys().ok_or_else(|| Error::other("MRF lifecycle reader fleet is not initialized"))?;
+        timeout(
+            REMOTE_VERSION_STATE_PROBE_TIMEOUT,
+            notification_sys.probe_mrf_lifecycle_reader_fleet(topology_fingerprint, local_reader_max_format),
+        )
+        .await
+        .map_err(|_| Error::other("MRF lifecycle reader fleet probe timed out"))?
+    })
 }
 
 fn mrf_lifecycle_reader_epoch_map(
@@ -1540,9 +1942,12 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
 
     tokio::spawn(async move {
         let mut notification_sys_unavailable_logged = false;
+        let mut consecutive_degraded: u32 = 0;
+        let mut initial_large_fleet_stagger_done = false;
         loop {
             let Some(active_topology) = current_probe_topology() else {
                 revoke_all_fleet_capability_proofs();
+                consecutive_degraded = 0;
                 let _ = timeout(REMOTE_VERSION_STATE_PROBE_BOOTSTRAP_INTERVAL, NOTIFICATION_SYS_PUBLISHED.notified()).await;
                 continue;
             };
@@ -1567,44 +1972,59 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
                 continue;
             };
             notification_sys_unavailable_logged = false;
+            let peer_count = notification_sys.peer_clients.len();
+            let large_fleet = peer_count >= LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD;
+            if large_fleet && !initial_large_fleet_stagger_done {
+                initial_large_fleet_stagger_done = true;
+                // Desynchronize large-cluster fleet probes across nodes so all
+                // peers do not issue O(N^2) HealControl sweeps in lockstep at boot.
+                sleep(large_fleet_probe_jitter(15_000)).await;
+            }
+            let probe_timeout = fleet_capability_probe_timeout(peer_count);
             let remote_version_state_probe = async {
-                timeout(
-                    REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-                    notification_sys.probe_remote_version_state_fleet(topology_fingerprint),
-                )
-                .await
-                .unwrap_or_else(|_| Err(Error::other("remote version state fleet capability probe timed out")))
+                timeout(probe_timeout, notification_sys.probe_remote_version_state_fleet(topology_fingerprint))
+                    .await
+                    .unwrap_or_else(|_| Err(Error::other("remote version state fleet capability probe timed out")))
             };
             let cross_pool_fence_probe = async {
-                timeout(
-                    REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-                    notification_sys.probe_cross_pool_fence_fleet(topology_fingerprint),
-                )
-                .await
-                .unwrap_or_else(|_| Err(Error::other("cross-pool fence fleet capability probe timed out")))
+                timeout(probe_timeout, notification_sys.probe_cross_pool_fence_fleet(topology_fingerprint))
+                    .await
+                    .unwrap_or_else(|_| Err(Error::other("cross-pool fence fleet capability probe timed out")))
             };
             let recovery_export_probe = async {
-                timeout(
-                    REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-                    notification_sys.probe_ilm_recovery_export_fleet(topology_fingerprint),
-                )
-                .await
-                .unwrap_or_else(|_| Err(Error::other("ILM recovery export fleet capability probe timed out")))
+                timeout(probe_timeout, notification_sys.probe_ilm_recovery_export_fleet(topology_fingerprint))
+                    .await
+                    .unwrap_or_else(|_| Err(Error::other("ILM recovery export fleet capability probe timed out")))
             };
             let transition_transaction_compaction_probe = async {
                 timeout(
-                    REMOTE_VERSION_STATE_PROBE_TIMEOUT,
+                    probe_timeout,
                     notification_sys.probe_transition_transaction_compaction_fleet(topology_fingerprint),
                 )
                 .await
                 .unwrap_or_else(|_| Err(Error::other("transition transaction compaction fleet capability probe timed out")))
             };
-            let (result, fence_probe, recovery_export_result, transition_transaction_compaction_result) = tokio::join!(
-                remote_version_state_probe,
-                cross_pool_fence_probe,
-                recovery_export_probe,
-                transition_transaction_compaction_probe
-            );
+            let (result, fence_probe, recovery_export_result, transition_transaction_compaction_result) = if large_fleet {
+                // On large clusters, execute the four fleet sweeps sequentially
+                // (each with bounded peer concurrency) instead of firing 4*N
+                // simultaneous HealControl RPCs per node.
+                let fence_probe = cross_pool_fence_probe.await;
+                let result = remote_version_state_probe.await;
+                let recovery_export_result = recovery_export_probe.await;
+                let transition_transaction_compaction_result = transition_transaction_compaction_probe.await;
+                (result, fence_probe, recovery_export_result, transition_transaction_compaction_result)
+            } else {
+                tokio::join!(
+                    remote_version_state_probe,
+                    cross_pool_fence_probe,
+                    recovery_export_probe,
+                    transition_transaction_compaction_probe
+                )
+            };
+            let quota_result = match &fence_probe {
+                Ok((peers, minimum_version)) => sharded_quota_policy(peers.clone(), *minimum_version),
+                Err(err) => Err(Error::other(err.to_string())),
+            };
             let (fence_result, journal_result, decommission_target_fence_result, reconcile_result) = match fence_probe {
                 Ok((peer_epochs, minimum_version)) => cross_pool_fence_policy_results(peer_epochs, minimum_version),
                 Err(err) => {
@@ -1739,18 +2159,69 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
                     "notification capability probe"
                 );
             }
+            if !topology_conflict {
+                let _ = publish_fleet_capability_probe_result(
+                    sharded_quota_fleet_proof_slot(),
+                    topology_fingerprint,
+                    quota_result,
+                    Instant::now(),
+                );
+            }
             let probe_degraded = topology_conflict
                 || decommission_target_fence_fleet_proof_slot()
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .proof
                     .is_none();
-            let sleep_interval = if probe_degraded {
-                Duration::from_millis(250)
+            if probe_degraded {
+                consecutive_degraded = consecutive_degraded.saturating_add(1);
             } else {
-                REMOTE_VERSION_STATE_PROBE_INTERVAL
+                consecutive_degraded = 0;
+            }
+            let sleep_interval = if probe_degraded {
+                let base = fleet_capability_degraded_retry_delay(peer_count, consecutive_degraded);
+                if large_fleet {
+                    base + large_fleet_probe_jitter(5_000)
+                } else {
+                    base
+                }
+            } else {
+                let base = fleet_capability_probe_interval(peer_count);
+                if large_fleet {
+                    base + large_fleet_probe_jitter(15_000)
+                } else {
+                    base
+                }
             };
-            let _ = timeout(sleep_interval, NOTIFICATION_SYS_PUBLISHED.notified()).await;
+            if large_fleet && probe_degraded {
+                // Honor exponential backoff while degraded on large fleets so
+                // startup readiness warmups calling `trigger_fleet_capability_probe_refresh()`
+                // cannot turn this loop into a tight 250ms O(N^2) HealControl storm,
+                // while still waking promptly if a live topology reload changes the fingerprint.
+                let min_cooldown = Duration::from_secs(2).min(sleep_interval);
+                sleep(min_cooldown).await;
+                let remaining = sleep_interval.saturating_sub(min_cooldown);
+                if !remaining.is_zero() {
+                    let deadline = tokio::time::Instant::now() + remaining;
+                    loop {
+                        if current_probe_topology().as_deref() != Some(&active_topology) {
+                            break;
+                        }
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        if timeout(deadline - now, NOTIFICATION_SYS_PUBLISHED.notified()).await.is_err() {
+                            break;
+                        }
+                        if current_probe_topology().as_deref() != Some(&active_topology) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let _ = timeout(sleep_interval, NOTIFICATION_SYS_PUBLISHED.notified()).await;
+            }
         }
     });
 }
@@ -1767,31 +2238,35 @@ pub fn has_decommission_target_fence_fleet_proof() -> bool {
     acquire_decommission_target_fence_fleet_proof().is_some()
 }
 
-pub async fn new_global_notification_sys(eps: EndpointServerPools) -> Result<()> {
-    if GLOBAL_NOTIFICATION_SYS.load().is_none() {
-        GLOBAL_NOTIFICATION_SYS.store(Some(Arc::new(NotificationSys::new(eps).await)));
-        // `notify_one` stores a permit, so a probe that checks availability
-        // just before this publication still wakes without losing the signal.
-        NOTIFICATION_SYS_PUBLISHED.notify_one();
-    }
-    Ok(())
+pub fn new_global_notification_sys(eps: EndpointServerPools) -> BoxFuture<'static, Result<()>> {
+    Box::pin(async move {
+        if GLOBAL_NOTIFICATION_SYS.load().is_none() {
+            GLOBAL_NOTIFICATION_SYS.store(Some(Arc::new(NotificationSys::new(eps).await)));
+            // `notify_one` stores a permit, so a probe that checks availability
+            // just before this publication still wakes without losing the signal.
+            NOTIFICATION_SYS_PUBLISHED.notify_one();
+        }
+        Ok(())
+    })
 }
 
 /// Atomically replace the global notification system during a live pool
 /// topology hot-reload, optionally updating the active fleet probe topology
 /// fingerprint and waking the fleet capability probe immediately.
-pub async fn replace_global_notification_sys(
+pub fn replace_global_notification_sys(
     eps: EndpointServerPools,
     topology_fingerprint: Option<String>,
-) -> Arc<NotificationSys> {
-    let next = Arc::new(NotificationSys::new(eps).await);
-    GLOBAL_NOTIFICATION_SYS.store(Some(next.clone()));
-    if let Some(fingerprint) = topology_fingerprint {
-        replace_remote_version_state_probe_topology(fingerprint);
-    } else {
-        NOTIFICATION_SYS_PUBLISHED.notify_one();
-    }
-    next
+) -> BoxFuture<'static, Arc<NotificationSys>> {
+    Box::pin(async move {
+        let next = Arc::new(NotificationSys::new(eps).await);
+        GLOBAL_NOTIFICATION_SYS.store(Some(next.clone()));
+        if let Some(fingerprint) = topology_fingerprint {
+            replace_remote_version_state_probe_topology(fingerprint);
+        } else {
+            NOTIFICATION_SYS_PUBLISHED.notify_one();
+        }
+        next
+    })
 }
 
 // Owned handle rather than `&'static` (backlog#1052 S3): per-server contexts
@@ -1810,156 +2285,210 @@ pub struct NotificationSys {
 }
 
 impl NotificationSys {
-    pub async fn new(eps: EndpointServerPools) -> Self {
-        let expected_remote_hosts = eps
-            .peer_grid_host_slots_sorted()
-            .into_iter()
-            .filter_map(|(peer, _, is_local)| (!is_local).then_some(peer))
-            .collect::<Vec<_>>();
-        let (peer_clients, all_peer_clients, peer_topology_hosts) = PeerRestClient::new_clients_with_topology(eps).await;
-        let peer_topology_hosts = if peer_topology_hosts.is_empty() {
-            expected_remote_hosts
-        } else {
-            peer_topology_hosts
-        };
-        let peer_admin_caches = (0..peer_clients.len()).map(|_| Mutex::new(PeerAdminCache::new())).collect();
-        Self {
-            peer_clients,
-            all_peer_clients,
-            peer_topology_hosts,
-            peer_admin_caches,
-            tier_config_reload_workers: Default::default(),
-        }
-    }
-
-    async fn probe_remote_version_state_fleet(&self, topology_fingerprint: &str) -> Result<BTreeMap<String, Uuid>> {
-        if self.peer_clients.len() != self.peer_topology_hosts.len() {
-            return Err(Error::other("remote version state capability fleet membership is incomplete"));
-        }
-        let probes = self.peer_clients.iter().map(|client| async {
-            let client = client
-                .as_ref()
-                .ok_or_else(|| Error::other("remote version state capability peer is unreachable"))?;
-            client.probe_remote_version_state(topology_fingerprint.to_string()).await
-        });
-        let mut peer_epochs = BTreeMap::new();
-        for result in join_all(probes).await {
-            let (peer, epoch) = result?;
-            insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
-        }
-        Ok(peer_epochs)
-    }
-
-    async fn probe_restore_copyback_fleet(&self, topology_fingerprint: &str) -> Result<BTreeMap<String, Uuid>> {
-        if self.peer_clients.len() != self.peer_topology_hosts.len() {
-            return Err(Error::other("restore copy-back capability fleet membership is incomplete"));
-        }
-        let probes = self.peer_clients.iter().map(|client| async {
-            let client = client
-                .as_ref()
-                .ok_or_else(|| Error::other("restore copy-back capability peer is unreachable"))?;
-            client
-                .probe_restore_copyback_capability(topology_fingerprint.to_string())
-                .await
-        });
-        let mut peer_epochs = BTreeMap::new();
-        for result in join_all(probes).await {
-            let (peer, epoch) = result?;
-            insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
-        }
-        let expected = self.peer_topology_hosts.iter().cloned().collect::<BTreeSet<_>>();
-        if expected.len() != self.peer_topology_hosts.len() || peer_epochs.keys().ne(expected.iter()) {
-            return Err(Error::other("restore copy-back capability fleet membership does not match topology"));
-        }
-        Ok(peer_epochs)
-    }
-
-    async fn probe_transition_transaction_compaction_fleet(&self, topology_fingerprint: &str) -> Result<BTreeMap<String, Uuid>> {
-        if self.peer_clients.len() != self.peer_topology_hosts.len() {
-            return Err(Error::other(
-                "transition transaction compaction capability fleet membership is incomplete",
-            ));
-        }
-        let probes = self.peer_clients.iter().map(|client| async {
-            let client = client
-                .as_ref()
-                .ok_or_else(|| Error::other("transition transaction compaction capability peer is unreachable"))?;
-            client
-                .probe_transition_transaction_compaction(topology_fingerprint.to_string())
-                .await
-        });
-        let mut peer_epochs = BTreeMap::new();
-        for result in join_all(probes).await {
-            let (peer, epoch) = result?;
-            insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
-        }
-        Ok(peer_epochs)
-    }
-
-    async fn probe_cross_pool_fence_fleet(&self, topology_fingerprint: &str) -> Result<(BTreeMap<String, Uuid>, u32)> {
-        if self.peer_clients.len() != self.peer_topology_hosts.len() {
-            return Err(Error::other("cross-pool fence capability fleet membership is incomplete"));
-        }
-        let probes = self.peer_clients.iter().map(|client| async {
-            let client = client
-                .as_ref()
-                .ok_or_else(|| Error::other("cross-pool fence capability peer is unreachable"))?;
-            client.probe_cross_pool_fence(topology_fingerprint.to_string()).await
-        });
-        let mut peer_epochs = BTreeMap::new();
-        let mut minimum_version = LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION;
-        for result in join_all(probes).await {
-            let (peer, version, epoch) = result?;
-            if version < CROSS_POOL_FENCE_SUPPORTED_VERSION {
-                return Err(Error::other("cross-pool fence capability version is unsupported"));
+    pub fn new(eps: EndpointServerPools) -> BoxFuture<'static, Self> {
+        Box::pin(async move {
+            let expected_remote_hosts = eps
+                .peer_grid_host_slots_sorted()
+                .into_iter()
+                .filter_map(|(peer, _, is_local)| (!is_local).then_some(peer))
+                .collect::<Vec<_>>();
+            let (peer_clients, all_peer_clients, peer_topology_hosts) = PeerRestClient::new_clients_with_topology(eps).await;
+            let peer_topology_hosts = if peer_topology_hosts.is_empty() {
+                expected_remote_hosts
+            } else {
+                peer_topology_hosts
+            };
+            let peer_admin_caches = (0..peer_clients.len()).map(|_| Mutex::new(PeerAdminCache::new())).collect();
+            Self {
+                peer_clients,
+                all_peer_clients,
+                peer_topology_hosts,
+                peer_admin_caches,
+                tier_config_reload_workers: Default::default(),
             }
-            minimum_version = minimum_version.min(version);
-            insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
-        }
-        Ok((peer_epochs, minimum_version))
+        })
     }
 
-    async fn probe_mrf_lifecycle_reader_fleet(
-        &self,
-        topology_fingerprint: &str,
+    fn probe_remote_version_state_fleet<'a>(
+        &'a self,
+        topology_fingerprint: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, Uuid>>> {
+        Box::pin(async move {
+            if self.peer_clients.len() != self.peer_topology_hosts.len() {
+                return Err(Error::other("remote version state capability fleet membership is incomplete"));
+            }
+            let mut peer_epochs = BTreeMap::new();
+            let results = stream::iter(0..self.peer_clients.len())
+                .map(|idx| async move {
+                    let client = self.peer_clients[idx]
+                        .as_ref()
+                        .ok_or_else(|| Error::other("remote version state capability peer is unreachable"))?;
+                    client.probe_remote_version_state(topology_fingerprint.to_string()).await
+                })
+                .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            for result in results {
+                let (peer, epoch) = result?;
+                insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
+            }
+            Ok(peer_epochs)
+        })
+    }
+
+    fn probe_restore_copyback_fleet<'a>(
+        &'a self,
+        topology_fingerprint: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, Uuid>>> {
+        Box::pin(async move {
+            if self.peer_clients.len() != self.peer_topology_hosts.len() {
+                return Err(Error::other("restore copy-back capability fleet membership is incomplete"));
+            }
+            let mut peer_epochs = BTreeMap::new();
+            let results = stream::iter(0..self.peer_clients.len())
+                .map(|idx| async move {
+                    let client = self.peer_clients[idx]
+                        .as_ref()
+                        .ok_or_else(|| Error::other("restore copy-back capability peer is unreachable"))?;
+                    client
+                        .probe_restore_copyback_capability(topology_fingerprint.to_string())
+                        .await
+                })
+                .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            for result in results {
+                let (peer, epoch) = result?;
+                insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
+            }
+            let expected = self.peer_topology_hosts.iter().cloned().collect::<BTreeSet<_>>();
+            if expected.len() != self.peer_topology_hosts.len() || peer_epochs.keys().ne(expected.iter()) {
+                return Err(Error::other("restore copy-back capability fleet membership does not match topology"));
+            }
+            Ok(peer_epochs)
+        })
+    }
+
+    fn probe_transition_transaction_compaction_fleet<'a>(
+        &'a self,
+        topology_fingerprint: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, Uuid>>> {
+        Box::pin(async move {
+            if self.peer_clients.len() != self.peer_topology_hosts.len() {
+                return Err(Error::other(
+                    "transition transaction compaction capability fleet membership is incomplete",
+                ));
+            }
+            let mut peer_epochs = BTreeMap::new();
+            let results = stream::iter(0..self.peer_clients.len())
+                .map(|idx| async move {
+                    let client = self.peer_clients[idx]
+                        .as_ref()
+                        .ok_or_else(|| Error::other("transition transaction compaction capability peer is unreachable"))?;
+                    client
+                        .probe_transition_transaction_compaction(topology_fingerprint.to_string())
+                        .await
+                })
+                .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            for result in results {
+                let (peer, epoch) = result?;
+                insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
+            }
+            Ok(peer_epochs)
+        })
+    }
+
+    fn probe_cross_pool_fence_fleet<'a>(
+        &'a self,
+        topology_fingerprint: &'a str,
+    ) -> BoxFuture<'a, Result<(BTreeMap<String, Uuid>, u32)>> {
+        Box::pin(async move {
+            if self.peer_clients.len() != self.peer_topology_hosts.len() {
+                return Err(Error::other("cross-pool fence capability fleet membership is incomplete"));
+            }
+            let mut peer_epochs = BTreeMap::new();
+            let mut minimum_version = LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION;
+            let results = stream::iter(0..self.peer_clients.len())
+                .map(|idx| async move {
+                    let client = self.peer_clients[idx]
+                        .as_ref()
+                        .ok_or_else(|| Error::other("cross-pool fence capability peer is unreachable"))?;
+                    client.probe_cross_pool_fence(topology_fingerprint.to_string()).await
+                })
+                .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            for result in results {
+                let (peer, version, epoch) = result?;
+                if version < CROSS_POOL_FENCE_SUPPORTED_VERSION {
+                    return Err(Error::other("cross-pool fence capability version is unsupported"));
+                }
+                minimum_version = minimum_version.min(version);
+                insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
+            }
+            Ok((peer_epochs, minimum_version))
+        })
+    }
+
+    fn probe_mrf_lifecycle_reader_fleet<'a>(
+        &'a self,
+        topology_fingerprint: &'a str,
         local_reader_max_format: u8,
-    ) -> Result<BTreeMap<String, Uuid>> {
-        if self.peer_clients.len() != self.peer_topology_hosts.len() {
-            return Err(Error::other("MRF lifecycle reader fleet membership is incomplete"));
-        }
-        let local_member = runtime_sources::local_node_name().await;
-        let probes = self.peer_clients.iter().map(|client| async {
-            let client = client
-                .as_ref()
-                .ok_or_else(|| Error::other("MRF lifecycle reader peer is unreachable"))?;
-            client.probe_mrf_lifecycle_reader(topology_fingerprint.to_string()).await
-        });
-        let readers = join_all(probes).await.into_iter().collect::<Result<Vec<_>>>()?;
-        mrf_lifecycle_reader_epoch_map(&self.peer_topology_hosts, local_member, local_reader_max_format, readers)
+    ) -> BoxFuture<'a, Result<BTreeMap<String, Uuid>>> {
+        Box::pin(async move {
+            if self.peer_clients.len() != self.peer_topology_hosts.len() {
+                return Err(Error::other("MRF lifecycle reader fleet membership is incomplete"));
+            }
+            let local_member = runtime_sources::local_node_name().await;
+            let readers = stream::iter(0..self.peer_clients.len())
+                .map(|idx| async move {
+                    let client = self.peer_clients[idx]
+                        .as_ref()
+                        .ok_or_else(|| Error::other("MRF lifecycle reader peer is unreachable"))?;
+                    client.probe_mrf_lifecycle_reader(topology_fingerprint.to_string()).await
+                })
+                .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            mrf_lifecycle_reader_epoch_map(&self.peer_topology_hosts, local_member, local_reader_max_format, readers)
+        })
     }
 
-    async fn probe_ilm_recovery_export_fleet(&self, topology_fingerprint: &str) -> Result<BTreeMap<String, Uuid>> {
-        if self.peer_clients.len() != self.peer_topology_hosts.len() {
-            return Err(Error::other("ILM recovery export capability fleet membership is incomplete"));
-        }
-        let local_member = runtime_sources::local_node_name().await;
-        if local_member.trim().is_empty() {
-            return Err(Error::other("ILM recovery export local member identity is unavailable"));
-        }
-        let mut peer_epochs = BTreeMap::new();
-        insert_remote_version_state_peer(&mut peer_epochs, local_member.clone(), ilm_recovery_export_local_process_epoch())?;
-        let probes = self.peer_clients.iter().map(|client| async {
-            let client = client
-                .as_ref()
-                .ok_or_else(|| Error::other("ILM recovery export capability peer is unreachable"))?;
-            client.probe_ilm_recovery_export(topology_fingerprint.to_string()).await
-        });
-        for result in join_all(probes).await {
-            let (peer, epoch) = result?;
-            insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
-        }
-        validate_capability_fleet_members(&self.peer_topology_hosts, &local_member, &peer_epochs)?;
-        Ok(peer_epochs)
+    fn probe_ilm_recovery_export_fleet<'a>(
+        &'a self,
+        topology_fingerprint: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, Uuid>>> {
+        Box::pin(async move {
+            if self.peer_clients.len() != self.peer_topology_hosts.len() {
+                return Err(Error::other("ILM recovery export capability fleet membership is incomplete"));
+            }
+            let local_member = runtime_sources::local_node_name().await;
+            if local_member.trim().is_empty() {
+                return Err(Error::other("ILM recovery export local member identity is unavailable"));
+            }
+            let mut peer_epochs = BTreeMap::new();
+            insert_remote_version_state_peer(&mut peer_epochs, local_member.clone(), ilm_recovery_export_local_process_epoch())?;
+            let results = stream::iter(0..self.peer_clients.len())
+                .map(|idx| async move {
+                    let client = self.peer_clients[idx]
+                        .as_ref()
+                        .ok_or_else(|| Error::other("ILM recovery export capability peer is unreachable"))?;
+                    client.probe_ilm_recovery_export(topology_fingerprint.to_string()).await
+                })
+                .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            for result in results {
+                let (peer, epoch) = result?;
+                insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
+            }
+            validate_capability_fleet_members(&self.peer_topology_hosts, &local_member, &peer_epochs)?;
+            Ok(peer_epochs)
+        })
     }
 }
 
@@ -2028,56 +2557,58 @@ impl NotificationSys {
     /// node that finally committed it. Peers are probed concurrently under a
     /// per-peer deadline so one black-holed member cannot hold the admin
     /// request open.
-    pub async fn tier_daily_stats(&self, local: DailyAllTierStats) -> ClusterTierDailyStats {
-        let mut stats = local;
-        let nodes_expected = self.peer_clients.len() + 1;
-        let mut nodes_reporting = 1;
-        let mut unavailable_nodes = Vec::new();
+    pub fn tier_daily_stats(&self, local: DailyAllTierStats) -> BoxFuture<'_, ClusterTierDailyStats> {
+        Box::pin(async move {
+            let mut stats = local;
+            let nodes_expected = self.peer_clients.len() + 1;
+            let mut nodes_reporting = 1;
+            let mut unavailable_nodes = Vec::new();
 
-        let mut probes = Vec::with_capacity(self.peer_clients.len());
-        for (idx, client) in self.peer_clients.iter().enumerate() {
-            let host = self.tier_daily_stats_peer_host(idx, client.as_ref());
-            probes.push(async move {
-                let Some(client) = client.as_ref() else {
-                    return (host, Err(Error::other("peer is not reachable")));
-                };
-                // The peer is already named by the caller's `peer` log field
-                // and by `unavailable_nodes`, so the deadline is reported as
-                // the typed variant rather than a formatted fragment.
-                let result = timeout(TIER_DAILY_STATS_PROBE_TIMEOUT, client.tier_daily_stats())
-                    .await
-                    .unwrap_or(Err(Error::Timeout));
-                (host, result)
-            });
-        }
+            let mut probes = Vec::with_capacity(self.peer_clients.len());
+            for (idx, client) in self.peer_clients.iter().enumerate() {
+                let host = self.tier_daily_stats_peer_host(idx, client.as_ref());
+                probes.push(async move {
+                    let Some(client) = client.as_ref() else {
+                        return (host, Err(Error::other("peer is not reachable")));
+                    };
+                    // The peer is already named by the caller's `peer` log field
+                    // and by `unavailable_nodes`, so the deadline is reported as
+                    // the typed variant rather than a formatted fragment.
+                    let result = timeout(TIER_DAILY_STATS_PROBE_TIMEOUT, client.tier_daily_stats())
+                        .await
+                        .unwrap_or(Err(Error::Timeout));
+                    (host, result)
+                });
+            }
 
-        for (host, result) in join_all(probes).await {
-            match result {
-                Ok(peer_stats) => {
-                    nodes_reporting += 1;
-                    merge_tier_daily_stats(&mut stats, peer_stats);
-                }
-                Err(err) => {
-                    warn!(
-                        event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                        peer = host,
-                        error = %err,
-                        "tier daily stats peer did not report"
-                    );
-                    unavailable_nodes.push(host);
+            for (host, result) in join_all(probes).await {
+                match result {
+                    Ok(peer_stats) => {
+                        nodes_reporting += 1;
+                        merge_tier_daily_stats(&mut stats, peer_stats);
+                    }
+                    Err(err) => {
+                        warn!(
+                            event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                            peer = host,
+                            error = %err,
+                            "tier daily stats peer did not report"
+                        );
+                        unavailable_nodes.push(host);
+                    }
                 }
             }
-        }
 
-        unavailable_nodes.sort();
-        ClusterTierDailyStats {
-            stats,
-            nodes_reporting,
-            nodes_expected,
-            unavailable_nodes,
-        }
+            unavailable_nodes.sort();
+            ClusterTierDailyStats {
+                stats,
+                nodes_reporting,
+                nodes_expected,
+                unavailable_nodes,
+            }
+        })
     }
 
     /// Name a peer slot even when no client was ever built for it, so an
@@ -2137,155 +2668,170 @@ impl NotificationSys {
             .cloned()
     }
 
-    pub async fn delete_policy(&self, policy_name: &str) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            let policy = policy_name.to_string();
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client.delete_policy(&policy).await {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
+    pub fn delete_policy<'a>(&'a self, policy_name: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                let policy = policy_name.to_string();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client.delete_policy(&policy).await {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
                     }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn load_policy(&self, policy_name: &str) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            let policy = policy_name.to_string();
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client.load_policy(&policy).await {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
+    pub fn load_policy<'a>(&'a self, policy_name: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                let policy = policy_name.to_string();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client.load_policy(&policy).await {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
                     }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn load_policy_mapping(&self, user_or_group: &str, user_type: u64, is_group: bool) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            let uog = user_or_group.to_string();
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client.load_policy_mapping(&uog, user_type, is_group).await {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
+    pub fn load_policy_mapping<'a>(
+        &'a self,
+        user_or_group: &'a str,
+        user_type: u64,
+        is_group: bool,
+    ) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                let uog = user_or_group.to_string();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client.load_policy_mapping(&uog, user_type, is_group).await {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
                     }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn delete_user(&self, access_key: &str) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            let ak = access_key.to_string();
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client.delete_user(&ak).await {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
+    pub fn delete_user<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                let ak = access_key.to_string();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client.delete_user(&ak).await {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
                     }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    async fn signal_dynamic_config(&self, sub_sys: &str, dry_run: bool) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            let sub_sys = sub_sys.to_string();
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client
-                        .signal_service(
-                            crate::cluster::rpc::SERVICE_SIGNAL_RELOAD_DYNAMIC,
-                            &sub_sys,
-                            dry_run,
-                            SystemTime::UNIX_EPOCH,
-                        )
-                        .await
-                    {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
+    fn signal_dynamic_config<'a>(&'a self, sub_sys: &'a str, dry_run: bool) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                let sub_sys = sub_sys.to_string();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client
+                            .signal_service(
+                                crate::cluster::rpc::SERVICE_SIGNAL_RELOAD_DYNAMIC,
+                                &sub_sys,
+                                dry_run,
+                                SystemTime::UNIX_EPOCH,
+                            )
+                            .await
+                        {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
                     }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn preflight_dynamic_config(&self, sub_sys: &str) -> Vec<NotificationPeerErr> {
-        self.signal_dynamic_config(sub_sys, true).await
+    pub fn preflight_dynamic_config<'a>(&'a self, sub_sys: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move { self.signal_dynamic_config(sub_sys, true).await })
     }
 
-    pub async fn reload_dynamic_config(&self, sub_sys: &str) -> Vec<NotificationPeerErr> {
-        self.signal_dynamic_config(sub_sys, false).await
+    pub fn reload_dynamic_config<'a>(&'a self, sub_sys: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move { self.signal_dynamic_config(sub_sys, false).await })
     }
 
     /// Ask every peer to re-read the cluster-persisted KMS configuration.
@@ -2293,565 +2839,642 @@ impl NotificationSys {
     /// Best-effort by contract: the caller has already switched locally, so a
     /// peer that fails is reported rather than rolled back. Peers built before
     /// the KMS subsystem existed reject the signal with an explicit error.
-    pub async fn reload_kms_config(&self) -> Vec<NotificationPeerErr> {
-        self.reload_dynamic_config(crate::cluster::rpc::KMS_SIGNAL_SUBSYSTEM).await
+    pub fn reload_kms_config(&self) -> BoxFuture<'_, Vec<NotificationPeerErr>> {
+        Box::pin(async move { self.reload_dynamic_config(crate::cluster::rpc::KMS_SIGNAL_SUBSYSTEM).await })
+    }
+
+    /// Coordinate cooperative scanner leader yield (`acquire` or `release`) across
+    /// all cluster peers so an admin scanner reset does not race `.rustfs.sys/leader.lock`.
+    ///
+    /// Best-effort by contract: peers on older builds reject the unknown subsystem
+    /// cleanly, while unreachable peers time out within a bounded window so local
+    /// and reachable-peer yield still proceeds.
+    pub async fn signal_scanner_reset_yield(
+        &self,
+        op: &str,
+        token: uuid::Uuid,
+        ttl_ms: u64,
+        store_id: uuid::Uuid,
+    ) -> Vec<NotificationPeerErr> {
+        let mut futures = Vec::with_capacity(self.peer_clients.len());
+        for client in self.peer_clients.iter() {
+            let op = op.to_string();
+            futures.push(async move {
+                if let Some(client) = client {
+                    let result =
+                        timeout(Duration::from_secs(3), client.scanner_reset_yield_signal(&op, token, ttl_ms, store_id)).await;
+                    match result {
+                        Ok(Ok(())) => NotificationPeerErr {
+                            host: client.host.to_string(),
+                            err: None,
+                        },
+                        Ok(Err(e)) => NotificationPeerErr {
+                            host: client.host.to_string(),
+                            err: Some(e),
+                        },
+                        Err(_) => NotificationPeerErr {
+                            host: client.host.to_string(),
+                            err: Some(Error::other("scanner reset yield signal timed out")),
+                        },
+                    }
+                } else {
+                    NotificationPeerErr {
+                        host: "".to_string(),
+                        err: Some(Error::other("peer is not reachable")),
+                    }
+                }
+            });
+        }
+        join_all(futures).await
     }
 
     /// Collect the KMS configuration fingerprint each peer is running.
     ///
     /// A peer whose build predates the KMS subsystem rejects the probe, so it
     /// is reported as an error rather than silently agreeing with this node.
-    pub async fn kms_config_fingerprints(&self) -> Vec<PeerKmsConfigFingerprint> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            futures.push(async move {
-                let Some(client) = client else {
-                    return PeerKmsConfigFingerprint {
-                        host: String::new(),
-                        fingerprint: None,
-                        err: Some(Error::other("peer is not reachable")),
-                    };
-                };
-                match client.kms_config_fingerprint().await {
-                    Ok(fingerprint) => PeerKmsConfigFingerprint {
-                        host: client.host.to_string(),
-                        fingerprint,
-                        err: None,
-                    },
-                    Err(e) => PeerKmsConfigFingerprint {
-                        host: client.host.to_string(),
-                        fingerprint: None,
-                        err: Some(e),
-                    },
-                }
-            });
-        }
-        join_all(futures).await
-    }
-
-    pub async fn refresh_config_snapshot(&self) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client
-                        .signal_service(crate::cluster::rpc::SERVICE_SIGNAL_REFRESH_CONFIG, "", false, SystemTime::UNIX_EPOCH)
-                        .await
-                    {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
-                    }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
-    }
-
-    pub async fn storage_info<S>(&self, api: &S) -> rustfs_madmin::StorageInfo
-    where
-        S: StorageAdminApi<BackendInfo = rustfs_madmin::BackendInfo, StorageInfo = rustfs_madmin::StorageInfo>,
-    {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        let endpoints = runtime_sources::endpoint_pools().unwrap_or_else(|| Vec::new().into());
-        let peer_timeout = admin_peer_probe_timeout();
-
-        for (idx, client) in self.peer_clients.iter().enumerate() {
-            let endpoints = endpoints.clone();
-            let cache = self.peer_admin_caches.get(idx);
-            let topology_host = self.peer_topology_hosts.get(idx);
-            futures.push(async move {
-                if let Some(client) = client {
-                    let host = client.host.to_string();
-                    let deadline = Instant::now() + peer_timeout;
-                    let probe_timeout = remaining_admin_peer_probe_timeout(deadline).unwrap_or_default();
-                    match timeout(probe_timeout, client.local_storage_info()).await {
-                        Ok(Ok(mut info)) => {
-                            normalize_and_cache_peer_storage_info(cache, &host, &mut info);
-                            Some(info)
-                        }
-                        Ok(Err(err)) => handle_peer_failure(cache, &host, &endpoints, &err),
-                        Err(_) => handle_peer_failure(cache, &host, &endpoints, &Error::Timeout),
-                    }
-                } else {
-                    topology_host.and_then(|host| {
-                        handle_peer_failure(
-                            cache,
-                            host,
-                            &endpoints,
-                            &Error::RemoteClientUnavailable("storage inventory client is unavailable".to_string()),
-                        )
-                    })
-                }
-            });
-        }
-
-        let mut replies = join_all(futures).await;
-
-        let mut local = StorageAdminApi::local_storage_info(api).await;
-        local.observations = vec![storage_info_observation(
-            &runtime_sources::local_node_name().await,
-            StorageInfoProbeStatus::Succeeded,
-            false,
-            Some((SystemTime::now(), Instant::now())),
-        )];
-        replies.push(Some(local));
-
-        let mut disks = Vec::new();
-        let mut observations = Vec::new();
-        for info in replies.into_iter().flatten() {
-            disks.extend(info.disks);
-            observations.extend(info.observations);
-        }
-
-        let backend = StorageAdminApi::backend_info(api).await;
-        rustfs_madmin::StorageInfo {
-            disks,
-            backend,
-            observations,
-        }
-    }
-
-    pub async fn server_info(&self) -> Vec<ServerProperties> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        let endpoints = runtime_sources::endpoint_pools().unwrap_or_else(|| Vec::new().into());
-        let peer_timeout = admin_peer_probe_timeout();
-
-        for (idx, client) in self.peer_clients.iter().enumerate() {
-            let host = self
-                .peer_topology_hosts
-                .get(idx)
-                .cloned()
-                .or_else(|| client.as_ref().map(|client| client.host.to_string()))
-                .unwrap_or_default();
-            futures.push(async move {
-                let Some(client) = client else {
-                    return PeerServerInfoProbe {
-                        host,
-                        result: Err(PeerServerInfoProbeFailure::NoClient),
-                    };
-                };
-
-                let deadline = Instant::now() + peer_timeout;
-                let Some(first_timeout) = remaining_admin_peer_probe_timeout(deadline) else {
-                    let health = peer_disk_health_with_deadline(&host, deadline).await;
-                    return PeerServerInfoProbe {
-                        host,
-                        result: Err(PeerServerInfoProbeFailure::Rpc { health }),
-                    };
-                };
-
-                // First attempt. A single evicted or half-open internode channel
-                // is enough to fail one probe and, before retrying, would drop
-                // the member to unknown/offline for this whole snapshot. On a
-                // quick failure we evict the channel and re-dial once before
-                // falling back (rustfs/backlog#1049, P1-B). A slow attempt
-                // consumes the round budget and therefore does not trigger a
-                // second full wait or an asynchronous eviction side effect.
-                match timeout(first_timeout, client.server_info()).await {
-                    Ok(Ok(info)) => {
-                        return PeerServerInfoProbe { host, result: Ok(info) };
-                    }
-                    Ok(Err(err)) => debug!("peer {host} server_info failed (attempt 1/2): {err}"),
-                    Err(_) => debug!("peer {host} server_info timed out (attempt 1/2) after {peer_timeout:?}"),
-                }
-
-                // Drop the suspect channel AND clear the offline gate so the
-                // retry actually re-dials. A network-like first failure runs
-                // through `finalize_result`, which sets the offline gate; a bare
-                // `evict_connection` would leave that gate up and the retry would
-                // fast-fail with "temporarily offline" instead of reconnecting
-                // (rustfs/backlog#1049 P1-B).
-                let Some(retry_budget) = remaining_admin_peer_probe_timeout(deadline) else {
-                    let health = peer_disk_health_with_deadline(&host, deadline).await;
-                    return PeerServerInfoProbe {
-                        host,
-                        result: Err(PeerServerInfoProbeFailure::Rpc { health }),
-                    };
-                };
-                // Bound connection-cache cleanup too. The helper clears the offline gate even
-                // when eviction itself times out, so cancellation cannot strand this peer in
-                // fast-fail mode.
-                if !client.prepare_retry_with_timeout(retry_budget).await {
-                    let health = peer_disk_health_with_deadline(&host, deadline).await;
-                    return PeerServerInfoProbe {
-                        host,
-                        result: Err(PeerServerInfoProbeFailure::Rpc { health }),
-                    };
-                }
-
-                // Second and final attempt on the fresh channel.
-                let Some(retry_timeout) = remaining_admin_peer_probe_timeout(deadline) else {
-                    let health = peer_disk_health_with_deadline(&host, deadline).await;
-                    return PeerServerInfoProbe {
-                        host,
-                        result: Err(PeerServerInfoProbeFailure::Rpc { health }),
-                    };
-                };
-                match timeout(retry_timeout, client.server_info()).await {
-                    Ok(Ok(info)) => PeerServerInfoProbe { host, result: Ok(info) },
-                    Ok(Err(err)) => {
-                        warn!("peer {host} server_info failed after retry: {err}");
-                        let health = peer_disk_health_with_deadline(&host, deadline).await;
-                        PeerServerInfoProbe {
-                            host,
-                            result: Err(PeerServerInfoProbeFailure::Rpc { health }),
-                        }
-                    }
-                    Err(_) => {
-                        warn!("peer {host} server_info timed out after retry ({peer_timeout:?})");
-                        let health = peer_disk_health_with_deadline(&host, deadline).await;
-                        PeerServerInfoProbe {
-                            host,
-                            result: Err(PeerServerInfoProbeFailure::Rpc { health }),
-                        }
-                    }
-                }
-            });
-        }
-
-        publish_server_info_probe_round(&self.peer_admin_caches, &endpoints, join_all(futures).await)
-    }
-
-    pub async fn load_user(&self, access_key: &str, temp: bool) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            let ak = access_key.to_string();
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client.load_user(&ak, temp).await {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
-                    }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
-    }
-
-    pub async fn load_group(&self, group: &str) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            let gname = group.to_string();
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client.load_group(&gname).await {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
-                    }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
-    }
-
-    pub async fn delete_service_account(&self, access_key: &str) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            let ak = access_key.to_string();
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client.delete_service_account(&ak).await {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
-                    }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
-    }
-
-    pub async fn load_service_account(&self, access_key: &str) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            let ak = access_key.to_string();
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client.load_service_account(&ak).await {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
-                    }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
-    }
-
-    pub async fn reload_pool_meta(&self) -> Result<()> {
-        let mut failures = Vec::new();
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for (idx, client) in self.peer_clients.iter().enumerate() {
-            if let Some(client) = client {
-                let host = client.grid_host.clone();
-                futures.push(async move { client.reload_pool_meta().await.map_err(|err| (host, err)) });
-            } else {
-                warn!(
-                    event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    action = "reload_pool_meta",
-                    result = "peer_unreachable",
-                    peer_index = idx,
-                    "notification peer propagation"
-                );
-                failures.push(format!("peer[{idx}] reload_pool_meta failed: peer is not reachable"));
-            }
-        }
-
-        for result in join_all(futures).await {
-            if let Err((host, err)) = result {
-                let failure = format!("peer {host} reload_pool_meta failed: {err}");
-                error!(
-                    event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    action = "reload_pool_meta",
-                    result = "peer_failed",
-                    peer = %host,
-                    error = %err,
-                    "notification peer propagation"
-                );
-                failures.push(failure);
-            }
-        }
-
-        aggregate_notification_failures("reload_pool_meta", failures)
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn load_rebalance_meta(&self, start: bool) -> Result<()> {
-        let failures = self.load_rebalance_meta_failures(start).await?;
-        aggregate_notification_failures("load_rebalance_meta", failures)
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn load_rebalance_meta_failures(&self, start: bool) -> Result<Vec<String>> {
-        let operation = format!("load_rebalance_meta(start={start})");
-        let mut failures = Vec::new();
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for (idx, client) in self.peer_clients.iter().enumerate() {
-            if let Some(client) = client {
-                let host = client.grid_host.clone();
+    pub fn kms_config_fingerprints(&self) -> BoxFuture<'_, Vec<PeerKmsConfigFingerprint>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
                 futures.push(async move {
-                    let result = client.load_rebalance_meta(start).await;
-                    (host, result)
+                    let Some(client) = client else {
+                        return PeerKmsConfigFingerprint {
+                            host: String::new(),
+                            fingerprint: None,
+                            err: Some(Error::other("peer is not reachable")),
+                        };
+                    };
+                    match client.kms_config_fingerprint().await {
+                        Ok(fingerprint) => PeerKmsConfigFingerprint {
+                            host: client.host.to_string(),
+                            fingerprint,
+                            err: None,
+                        },
+                        Err(e) => PeerKmsConfigFingerprint {
+                            host: client.host.to_string(),
+                            fingerprint: None,
+                            err: Some(e),
+                        },
+                    }
                 });
-            } else {
-                warn!(
-                    event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    action = "load_rebalance_meta",
-                    result = "peer_unreachable",
-                    peer_index = idx,
-                    start_rebalance = start,
-                    "notification peer propagation"
-                );
-                failures.push(format!("peer[{idx}] {operation} failed: peer is not reachable"));
             }
-        }
-
-        for (host, result) in join_all(futures).await {
-            if let Err(err) = result {
-                let failure = format!("peer {host} {operation} failed: {err}");
-                error!(
-                    event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    action = "load_rebalance_meta",
-                    result = "peer_failed",
-                    peer = %host,
-                    start_rebalance = start,
-                    error = %err,
-                    "notification peer propagation"
-                );
-                failures.push(failure);
-            } else {
-                debug!(
-                    event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    action = "load_rebalance_meta",
-                    result = "peer_success",
-                    peer = %host,
-                    start_rebalance = start,
-                    "notification peer propagation"
-                );
-            }
-        }
-
-        Ok(failures)
+            join_all(futures).await
+        })
     }
 
-    pub async fn stop_rebalance(&self, expected_rebalance_id: Option<&str>) -> Result<()> {
-        let failures = self.stop_rebalance_failures(expected_rebalance_id).await?;
-        aggregate_notification_failures("stop_rebalance", failures)
+    pub fn refresh_config_snapshot(&self) -> BoxFuture<'_, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client
+                            .signal_service(crate::cluster::rpc::SERVICE_SIGNAL_REFRESH_CONFIG, "", false, SystemTime::UNIX_EPOCH)
+                            .await
+                        {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn stop_rebalance_failures(&self, expected_rebalance_id: Option<&str>) -> Result<Vec<String>> {
-        info!(
-            event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-            action = "stop_rebalance",
-            state = "started",
-            "notification peer propagation"
-        );
-        let Some(store) = runtime_sources::object_store_handle() else {
-            error!(
+    pub fn storage_info<'a, S>(&'a self, api: &'a S) -> BoxFuture<'a, rustfs_madmin::StorageInfo>
+    where
+        S: StorageAdminApi<BackendInfo = rustfs_madmin::BackendInfo, StorageInfo = rustfs_madmin::StorageInfo> + 'a,
+    {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            let endpoints = runtime_sources::endpoint_pools().unwrap_or_else(|| Vec::new().into());
+            let peer_timeout = admin_peer_probe_timeout();
+
+            for (idx, client) in self.peer_clients.iter().enumerate() {
+                let endpoints = endpoints.clone();
+                let cache = self.peer_admin_caches.get(idx);
+                let topology_host = self.peer_topology_hosts.get(idx);
+                futures.push(async move {
+                    if let Some(client) = client {
+                        let host = client.host.to_string();
+                        let deadline = Instant::now() + peer_timeout;
+                        let probe_timeout = remaining_admin_peer_probe_timeout(deadline).unwrap_or_default();
+                        match timeout(probe_timeout, client.local_storage_info()).await {
+                            Ok(Ok(mut info)) => {
+                                normalize_and_cache_peer_storage_info(cache, &host, &mut info);
+                                Some(info)
+                            }
+                            Ok(Err(err)) => handle_peer_failure(cache, &host, &endpoints, &err),
+                            Err(_) => handle_peer_failure(cache, &host, &endpoints, &Error::Timeout),
+                        }
+                    } else {
+                        topology_host.and_then(|host| {
+                            handle_peer_failure(
+                                cache,
+                                host,
+                                &endpoints,
+                                &Error::RemoteClientUnavailable("storage inventory client is unavailable".to_string()),
+                            )
+                        })
+                    }
+                });
+            }
+
+            let mut replies = join_all(futures).await;
+
+            let mut local = StorageAdminApi::local_storage_info(api).await;
+            local.observations = vec![storage_info_observation(
+                &runtime_sources::local_node_name().await,
+                StorageInfoProbeStatus::Succeeded,
+                false,
+                Some((SystemTime::now(), Instant::now())),
+            )];
+            replies.push(Some(local));
+
+            let mut disks = Vec::new();
+            let mut observations = Vec::new();
+            for info in replies.into_iter().flatten() {
+                disks.extend(info.disks);
+                observations.extend(info.observations);
+            }
+
+            let backend = StorageAdminApi::backend_info(api).await;
+            rustfs_madmin::StorageInfo {
+                disks,
+                backend,
+                observations,
+            }
+        })
+    }
+
+    pub fn server_info(&self) -> BoxFuture<'_, Vec<ServerProperties>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            let endpoints = runtime_sources::endpoint_pools().unwrap_or_else(|| Vec::new().into());
+            let peer_timeout = admin_peer_probe_timeout();
+
+            for (idx, client) in self.peer_clients.iter().enumerate() {
+                let host = self
+                    .peer_topology_hosts
+                    .get(idx)
+                    .cloned()
+                    .or_else(|| client.as_ref().map(|client| client.host.to_string()))
+                    .unwrap_or_default();
+                futures.push(async move {
+                    let Some(client) = client else {
+                        return PeerServerInfoProbe {
+                            host,
+                            result: Err(PeerServerInfoProbeFailure::NoClient),
+                        };
+                    };
+
+                    let deadline = Instant::now() + peer_timeout;
+                    let Some(first_timeout) = remaining_admin_peer_probe_timeout(deadline) else {
+                        let health = peer_disk_health_with_deadline(&host, deadline).await;
+                        return PeerServerInfoProbe {
+                            host,
+                            result: Err(PeerServerInfoProbeFailure::Rpc { health }),
+                        };
+                    };
+
+                    // First attempt. A single evicted or half-open internode channel
+                    // is enough to fail one probe and, before retrying, would drop
+                    // the member to unknown/offline for this whole snapshot. On a
+                    // quick failure we evict the channel and re-dial once before
+                    // falling back (rustfs/backlog#1049, P1-B). A slow attempt
+                    // consumes the round budget and therefore does not trigger a
+                    // second full wait or an asynchronous eviction side effect.
+                    match timeout(first_timeout, client.server_info()).await {
+                        Ok(Ok(info)) => {
+                            return PeerServerInfoProbe { host, result: Ok(info) };
+                        }
+                        Ok(Err(err)) => debug!("peer {host} server_info failed (attempt 1/2): {err}"),
+                        Err(_) => debug!("peer {host} server_info timed out (attempt 1/2) after {peer_timeout:?}"),
+                    }
+
+                    // Drop the suspect channel AND clear the offline gate so the
+                    // retry actually re-dials. A network-like first failure runs
+                    // through `finalize_result`, which sets the offline gate; a bare
+                    // `evict_connection` would leave that gate up and the retry would
+                    // fast-fail with "temporarily offline" instead of reconnecting
+                    // (rustfs/backlog#1049 P1-B).
+                    let Some(retry_budget) = remaining_admin_peer_probe_timeout(deadline) else {
+                        let health = peer_disk_health_with_deadline(&host, deadline).await;
+                        return PeerServerInfoProbe {
+                            host,
+                            result: Err(PeerServerInfoProbeFailure::Rpc { health }),
+                        };
+                    };
+                    // Bound connection-cache cleanup too. The helper clears the offline gate even
+                    // when eviction itself times out, so cancellation cannot strand this peer in
+                    // fast-fail mode.
+                    if !client.prepare_retry_with_timeout(retry_budget).await {
+                        let health = peer_disk_health_with_deadline(&host, deadline).await;
+                        return PeerServerInfoProbe {
+                            host,
+                            result: Err(PeerServerInfoProbeFailure::Rpc { health }),
+                        };
+                    }
+
+                    // Second and final attempt on the fresh channel.
+                    let Some(retry_timeout) = remaining_admin_peer_probe_timeout(deadline) else {
+                        let health = peer_disk_health_with_deadline(&host, deadline).await;
+                        return PeerServerInfoProbe {
+                            host,
+                            result: Err(PeerServerInfoProbeFailure::Rpc { health }),
+                        };
+                    };
+                    match timeout(retry_timeout, client.server_info()).await {
+                        Ok(Ok(info)) => PeerServerInfoProbe { host, result: Ok(info) },
+                        Ok(Err(err)) => {
+                            warn!("peer {host} server_info failed after retry: {err}");
+                            let health = peer_disk_health_with_deadline(&host, deadline).await;
+                            PeerServerInfoProbe {
+                                host,
+                                result: Err(PeerServerInfoProbeFailure::Rpc { health }),
+                            }
+                        }
+                        Err(_) => {
+                            warn!("peer {host} server_info timed out after retry ({peer_timeout:?})");
+                            let health = peer_disk_health_with_deadline(&host, deadline).await;
+                            PeerServerInfoProbe {
+                                host,
+                                result: Err(PeerServerInfoProbeFailure::Rpc { health }),
+                            }
+                        }
+                    }
+                });
+            }
+
+            publish_server_info_probe_round(&self.peer_admin_caches, &endpoints, join_all(futures).await)
+        })
+    }
+
+    pub fn load_user<'a>(&'a self, access_key: &'a str, temp: bool) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                let ak = access_key.to_string();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client.load_user(&ak, temp).await {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
+                    }
+                });
+            }
+            join_all(futures).await
+        })
+    }
+
+    pub fn load_group<'a>(&'a self, group: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                let gname = group.to_string();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client.load_group(&gname).await {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
+                    }
+                });
+            }
+            join_all(futures).await
+        })
+    }
+
+    pub fn delete_service_account<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                let ak = access_key.to_string();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client.delete_service_account(&ak).await {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
+                    }
+                });
+            }
+            join_all(futures).await
+        })
+    }
+
+    pub fn load_service_account<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                let ak = access_key.to_string();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client.load_service_account(&ak).await {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
+                    }
+                });
+            }
+            join_all(futures).await
+        })
+    }
+
+    pub fn reload_pool_meta(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut failures = Vec::new();
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for (idx, client) in self.peer_clients.iter().enumerate() {
+                if let Some(client) = client {
+                    let host = client.grid_host.clone();
+                    futures.push(async move { client.reload_pool_meta().await.map_err(|err| (host, err)) });
+                } else {
+                    warn!(
+                        event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                        action = "reload_pool_meta",
+                        result = "peer_unreachable",
+                        peer_index = idx,
+                        "notification peer propagation"
+                    );
+                    failures.push(format!("peer[{idx}] reload_pool_meta failed: peer is not reachable"));
+                }
+            }
+
+            for result in join_all(futures).await {
+                if let Err((host, err)) = result {
+                    let failure = format!("peer {host} reload_pool_meta failed: {err}");
+                    error!(
+                        event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                        action = "reload_pool_meta",
+                        result = "peer_failed",
+                        peer = %host,
+                        error = %err,
+                        "notification peer propagation"
+                    );
+                    failures.push(failure);
+                }
+            }
+
+            aggregate_notification_failures("reload_pool_meta", failures)
+        })
+    }
+
+    pub fn load_rebalance_meta(&self, start: bool) -> BoxFuture<'_, Result<()>> {
+        let span = tracing::info_span!("load_rebalance_meta", start);
+        Box::pin(
+            async move {
+                let failures = self.load_rebalance_meta_failures(start).await?;
+                aggregate_notification_failures("load_rebalance_meta", failures)
+            }
+            .instrument(span),
+        )
+    }
+
+    pub fn load_rebalance_meta_failures(&self, start: bool) -> BoxFuture<'_, Result<Vec<String>>> {
+        let span = tracing::info_span!("load_rebalance_meta_failures", start);
+        Box::pin(
+            async move {
+                let operation = format!("load_rebalance_meta(start={start})");
+                let mut failures = Vec::new();
+                let mut futures = Vec::with_capacity(self.peer_clients.len());
+                for (idx, client) in self.peer_clients.iter().enumerate() {
+                    if let Some(client) = client {
+                        let host = client.grid_host.clone();
+                        futures.push(async move {
+                            let result = client.load_rebalance_meta(start).await;
+                            (host, result)
+                        });
+                    } else {
+                        warn!(
+                            event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                            action = "load_rebalance_meta",
+                            result = "peer_unreachable",
+                            peer_index = idx,
+                            start_rebalance = start,
+                            "notification peer propagation"
+                        );
+                        failures.push(format!("peer[{idx}] {operation} failed: peer is not reachable"));
+                    }
+                }
+
+                for (host, result) in join_all(futures).await {
+                    if let Err(err) = result {
+                        let failure = format!("peer {host} {operation} failed: {err}");
+                        error!(
+                            event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                            action = "load_rebalance_meta",
+                            result = "peer_failed",
+                            peer = %host,
+                            start_rebalance = start,
+                            error = %err,
+                            "notification peer propagation"
+                        );
+                        failures.push(failure);
+                    } else {
+                        debug!(
+                            event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                            action = "load_rebalance_meta",
+                            result = "peer_success",
+                            peer = %host,
+                            start_rebalance = start,
+                            "notification peer propagation"
+                        );
+                    }
+                }
+
+                Ok(failures)
+            }
+            .instrument(span),
+        )
+    }
+
+    pub fn stop_rebalance<'a>(&'a self, expected_rebalance_id: Option<&'a str>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let failures = self.stop_rebalance_failures(expected_rebalance_id).await?;
+            aggregate_notification_failures("stop_rebalance", failures)
+        })
+    }
+
+    pub fn stop_rebalance_failures<'a>(&'a self, expected_rebalance_id: Option<&'a str>) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            info!(
                 event = EVENT_NOTIFICATION_PEER_PROPAGATION,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_NOTIFICATION,
                 action = "stop_rebalance",
-                result = "failed",
-                reason = "object_layer_not_initialized",
+                state = "started",
                 "notification peer propagation"
             );
-            return Err(Error::other("stop_rebalance: object layer not initialized"));
-        };
-
-        let mut failures = Vec::new();
-
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for (idx, client) in self.peer_clients.iter().enumerate() {
-            if let Some(client) = client {
-                let host = client.grid_host.clone();
-                futures.push(async move {
-                    let result = client.stop_rebalance(expected_rebalance_id).await;
-                    (host, result)
-                });
-            } else {
-                warn!(
-                    event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    action = "stop_rebalance",
-                    result = "peer_unreachable",
-                    peer_index = idx,
-                    "notification peer propagation"
-                );
-                failures.push(format!("peer[{idx}] stop_rebalance failed: peer is not reachable"));
-            }
-        }
-
-        for (host, result) in join_all(futures).await {
-            if let Err(err) = result {
-                let failure = format!("peer {host} stop_rebalance failed: {err}");
+            let Some(store) = runtime_sources::object_store_handle() else {
                 error!(
                     event = EVENT_NOTIFICATION_PEER_PROPAGATION,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_NOTIFICATION,
                     action = "stop_rebalance",
-                    result = "peer_failed",
-                    peer = %host,
-                    error = %err,
+                    result = "failed",
+                    reason = "object_layer_not_initialized",
                     "notification peer propagation"
                 );
-                failures.push(failure);
-            } else {
-                debug!(
-                    event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    action = "stop_rebalance",
-                    result = "peer_success",
-                    peer = %host,
-                    "notification peer propagation"
-                );
-            }
-        }
+                return Err(Error::other("stop_rebalance: object layer not initialized"));
+            };
 
-        let local_rebalance_id = match expected_rebalance_id {
-            Some(expected_id) => Some(expected_id.to_owned()),
-            None => store.current_rebalance_id().await,
-        };
-        match store.stop_rebalance_for_id(local_rebalance_id.as_deref()).await {
-            // `stop_rebalance_for_id` durably saves the terminal snapshot after
-            // activation readers drain. Do not acquire the same metadata lock
-            // again for an equivalent `StoppedAt` save while cleanup is still
-            // releasing its own metadata work.
-            Ok(_) => {}
-            Err(err) => {
-                error!(
-                    event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    action = "stop_rebalance",
-                    result = "local_stop_failed",
-                    error = %err,
-                    "notification peer propagation"
-                );
-                return Err(Error::other(format!("local stop_rebalance stop failed: {err}")));
-            }
-        }
+            let mut failures = Vec::new();
 
-        info!(
-            event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-            action = "stop_rebalance",
-            result = if failures.is_empty() { "success" } else { "partial_failure" },
-            "notification peer propagation"
-        );
-        Ok(failures)
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for (idx, client) in self.peer_clients.iter().enumerate() {
+                if let Some(client) = client {
+                    let host = client.grid_host.clone();
+                    futures.push(async move {
+                        let result = client.stop_rebalance(expected_rebalance_id).await;
+                        (host, result)
+                    });
+                } else {
+                    warn!(
+                        event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                        action = "stop_rebalance",
+                        result = "peer_unreachable",
+                        peer_index = idx,
+                        "notification peer propagation"
+                    );
+                    failures.push(format!("peer[{idx}] stop_rebalance failed: peer is not reachable"));
+                }
+            }
+
+            for (host, result) in join_all(futures).await {
+                if let Err(err) = result {
+                    let failure = format!("peer {host} stop_rebalance failed: {err}");
+                    error!(
+                        event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                        action = "stop_rebalance",
+                        result = "peer_failed",
+                        peer = %host,
+                        error = %err,
+                        "notification peer propagation"
+                    );
+                    failures.push(failure);
+                } else {
+                    debug!(
+                        event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                        action = "stop_rebalance",
+                        result = "peer_success",
+                        peer = %host,
+                        "notification peer propagation"
+                    );
+                }
+            }
+
+            let local_rebalance_id = match expected_rebalance_id {
+                Some(expected_id) => Some(expected_id.to_owned()),
+                None => store.current_rebalance_id().await,
+            };
+            match store.stop_rebalance_for_id(local_rebalance_id.as_deref()).await {
+                // `stop_rebalance_for_id` durably saves the terminal snapshot after
+                // activation readers drain. Do not acquire the same metadata lock
+                // again for an equivalent `StoppedAt` save while cleanup is still
+                // releasing its own metadata work.
+                Ok(_) => {}
+                Err(err) => {
+                    error!(
+                        event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                        action = "stop_rebalance",
+                        result = "local_stop_failed",
+                        error = %err,
+                        "notification peer propagation"
+                    );
+                    return Err(Error::other(format!("local stop_rebalance stop failed: {err}")));
+                }
+            }
+
+            info!(
+                event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                action = "stop_rebalance",
+                result = if failures.is_empty() { "success" } else { "partial_failure" },
+                "notification peer propagation"
+            );
+            Ok(failures)
+        })
     }
 
-    pub async fn load_bucket_metadata(&self, bucket: &str) -> Result<()> {
-        self.load_bucket_metadata_with_scanner_maintenance(bucket, false).await
+    pub fn load_bucket_metadata<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.load_bucket_metadata_with_scanner_maintenance(bucket, false).await })
     }
 
     /// Reload bucket metadata and report every configured remote member's acknowledgement.
@@ -2866,590 +3489,649 @@ impl NotificationSys {
     ///
     /// Returns an error when the complete peer inventory cannot be identified. Available
     /// clients are still notified before this error is returned.
-    pub async fn load_bucket_metadata_report(&self, bucket: &str) -> Result<Vec<NotificationPeerErr>> {
-        self.load_bucket_metadata_report_with(bucket, PeerRestClient::load_bucket_metadata)
-            .await
+    pub fn load_bucket_metadata_report<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<Vec<NotificationPeerErr>>> {
+        Box::pin(async move {
+            self.load_bucket_metadata_report_with(bucket, PeerRestClient::load_bucket_metadata)
+                .await
+        })
     }
 
-    pub async fn load_bucket_metadata_for_scanner_maintenance(&self, bucket: &str) -> Result<()> {
-        self.load_bucket_metadata_with_scanner_maintenance(bucket, true).await
+    pub fn load_bucket_metadata_for_scanner_maintenance<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.load_bucket_metadata_with_scanner_maintenance(bucket, true).await })
     }
 
-    async fn load_bucket_metadata_with_scanner_maintenance(&self, bucket: &str, scanner_maintenance_change: bool) -> Result<()> {
-        let results = self
-            .collect_bucket_metadata_reload_results(bucket, scanner_maintenance_change, PeerRestClient::load_bucket_metadata)
-            .await;
-        let operation = format!("load_bucket_metadata({bucket})");
-        let mut failures = Vec::new();
-        for (idx, client) in self.peer_clients.iter().enumerate() {
-            if client.is_none() {
-                failures.push(format!("peer[{idx}] {operation} failed: peer is not reachable"));
-            }
-        }
-        for (client, result) in self.peer_clients.iter().zip(results) {
-            if let Some(client) = client
-                && let Err(err) = result
-            {
-                failures.push(format!("peer {} {operation} failed: {err}", client.host));
-            }
-        }
-
-        aggregate_notification_failures(&operation, failures)
-    }
-
-    async fn load_bucket_metadata_report_with<'a, F, Fut>(
-        &'a self,
-        bucket: &'a str,
-        reload: F,
-    ) -> Result<Vec<NotificationPeerErr>>
-    where
-        F: FnMut(&'a PeerRestClient, &'a str, bool) -> Fut,
-        Fut: Future<Output = Result<()>>,
-    {
-        // A reporting failure must not suppress the best-effort reload itself.
-        let results = self.collect_bucket_metadata_reload_results(bucket, false, reload).await;
-        let mut members = BTreeSet::new();
-        if self.peer_clients.len() != self.peer_topology_hosts.len()
-            || self.peer_clients.iter().zip(&self.peer_topology_hosts).any(|(client, host)| {
-                host.is_empty()
-                    || !members.insert(host.as_str())
-                    || client.as_ref().is_some_and(|client| client.topology_member() != host)
-            })
-        {
-            return Err(Error::other("bucket metadata reload peer topology is incomplete or inconsistent"));
-        }
-
-        Ok(self
-            .peer_topology_hosts
-            .iter()
-            .zip(results)
-            .map(|(host, result)| NotificationPeerErr {
-                host: host.clone(),
-                err: result.err(),
-            })
-            .collect())
-    }
-
-    async fn collect_bucket_metadata_reload_results<'a, F, Fut>(
+    fn load_bucket_metadata_with_scanner_maintenance<'a>(
         &'a self,
         bucket: &'a str,
         scanner_maintenance_change: bool,
-        mut reload: F,
-    ) -> Vec<Result<()>>
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let results = self
+                .collect_bucket_metadata_reload_results(bucket, scanner_maintenance_change, PeerRestClient::load_bucket_metadata)
+                .await;
+            let operation = format!("load_bucket_metadata({bucket})");
+            let mut failures = Vec::new();
+            for (idx, client) in self.peer_clients.iter().enumerate() {
+                if client.is_none() {
+                    failures.push(format!("peer[{idx}] {operation} failed: peer is not reachable"));
+                }
+            }
+            for (client, result) in self.peer_clients.iter().zip(results) {
+                if let Some(client) = client
+                    && let Err(err) = result
+                {
+                    failures.push(format!("peer {} {operation} failed: {err}", client.host));
+                }
+            }
+
+            aggregate_notification_failures(&operation, failures)
+        })
+    }
+
+    fn load_bucket_metadata_report_with<'a, F, Fut>(
+        &'a self,
+        bucket: &'a str,
+        reload: F,
+    ) -> BoxFuture<'a, Result<Vec<NotificationPeerErr>>>
     where
-        F: FnMut(&'a PeerRestClient, &'a str, bool) -> Fut,
-        Fut: Future<Output = Result<()>>,
+        F: FnMut(&'a PeerRestClient, &'a str, bool) -> Fut + Send + 'a,
+        Fut: Future<Output = Result<()>> + Send + 'a,
     {
-        let futures = self.peer_clients.iter().map(|client| {
-            let attempt = client
-                .as_ref()
-                .map(|client| reload(client, bucket, scanner_maintenance_change));
-            async move {
-                match attempt {
-                    Some(attempt) => attempt.await,
-                    None => Err(Error::other("peer is not reachable")),
-                }
-            }
-        });
-        let results = join_all(futures).await;
-        for (client, result) in self.peer_clients.iter().zip(&results) {
-            if let Some(client) = client
-                && let Err(err) = result
+        Box::pin(async move {
+            // A reporting failure must not suppress the best-effort reload itself.
+            let results = self.collect_bucket_metadata_reload_results(bucket, false, reload).await;
+            let mut members = BTreeSet::new();
+            if self.peer_clients.len() != self.peer_topology_hosts.len()
+                || self.peer_clients.iter().zip(&self.peer_topology_hosts).any(|(client, host)| {
+                    host.is_empty()
+                        || !members.insert(host.as_str())
+                        || client.as_ref().is_some_and(|client| client.topology_member() != host)
+                })
             {
-                error!(
-                    event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    result = "failed",
-                    action = "load_bucket_metadata",
-                    peer = %client.topology_member(),
-                    bucket,
-                    error_code = ?err.code(),
-                    "notification peer propagation"
-                );
+                return Err(Error::other("bucket metadata reload peer topology is incomplete or inconsistent"));
             }
-        }
-        results
+
+            Ok(self
+                .peer_topology_hosts
+                .iter()
+                .zip(results)
+                .map(|(host, result)| NotificationPeerErr {
+                    host: host.clone(),
+                    err: result.err(),
+                })
+                .collect())
+        })
     }
 
-    pub async fn delete_bucket_metadata(&self, bucket: &str) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            let b = bucket.to_string();
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client.delete_bucket_metadata(&b).await {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
-                    }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
-    }
+    fn collect_bucket_metadata_reload_results<'a, F, Fut>(
+        &'a self,
+        bucket: &'a str,
+        scanner_maintenance_change: bool,
+        reload: F,
+    ) -> BoxFuture<'a, Vec<Result<()>>>
+    where
+        F: FnMut(&'a PeerRestClient, &'a str, bool) -> Fut + Send + 'a,
+        Fut: Future<Output = Result<()>> + Send + 'a,
+    {
+        Box::pin(async move {
+            let mut reload = reload;
 
-    pub async fn start_profiling(&self, profiler: &str) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            let pf = profiler.to_string();
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client.start_profiling(&pf).await {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
-                    }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
+            let futures = self.peer_clients.iter().map(|client| {
+                let attempt = client
+                    .as_ref()
+                    .map(|client| reload(client, bucket, scanner_maintenance_change));
+                async move {
+                    match attempt {
+                        Some(attempt) => attempt.await,
+                        None => Err(Error::other("peer is not reachable")),
                     }
                 }
             });
-        }
-        join_all(futures).await
-    }
-
-    pub async fn get_cpus(&self) -> Vec<Cpus> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            futures.push(async move {
-                if let Some(client) = client {
-                    client.get_cpus().await.unwrap_or_default()
-                } else {
-                    Cpus::default()
+            let results = join_all(futures).await;
+            for (client, result) in self.peer_clients.iter().zip(&results) {
+                if let Some(client) = client
+                    && let Err(err) = result
+                {
+                    error!(
+                        event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                        result = "failed",
+                        action = "load_bucket_metadata",
+                        peer = %client.topology_member(),
+                        bucket,
+                        error_code = ?err.code(),
+                        "notification peer propagation"
+                    );
                 }
-            });
-        }
-        join_all(futures).await
+            }
+            results
+        })
     }
 
-    pub async fn get_net_info(&self) -> Vec<NetInfo> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            futures.push(async move {
-                if let Some(client) = client {
-                    client.get_net_info().await.unwrap_or_default()
-                } else {
-                    NetInfo::default()
-                }
-            });
-        }
-        join_all(futures).await
+    pub fn delete_bucket_metadata<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                let b = bucket.to_string();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client.delete_bucket_metadata(&b).await {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn get_partitions(&self) -> Vec<Partitions> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            futures.push(async move {
-                if let Some(client) = client {
-                    client.get_partitions().await.unwrap_or_default()
-                } else {
-                    Partitions::default()
-                }
-            });
-        }
-        join_all(futures).await
+    pub fn start_profiling<'a>(&'a self, profiler: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                let pf = profiler.to_string();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client.start_profiling(&pf).await {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn get_os_info(&self) -> Vec<OsInfo> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            futures.push(async move {
-                if let Some(client) = client {
-                    client.get_os_info().await.unwrap_or_default()
-                } else {
-                    OsInfo::default()
-                }
-            });
-        }
-        join_all(futures).await
+    pub fn get_cpus(&self) -> BoxFuture<'_, Vec<Cpus>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                futures.push(async move {
+                    if let Some(client) = client {
+                        client.get_cpus().await.unwrap_or_default()
+                    } else {
+                        Cpus::default()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn get_sys_services(&self) -> Vec<SysServices> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            futures.push(async move {
-                if let Some(client) = client {
-                    client.get_se_linux_info().await.unwrap_or_default()
-                } else {
-                    SysServices::default()
-                }
-            });
-        }
-        join_all(futures).await
+    pub fn get_net_info(&self) -> BoxFuture<'_, Vec<NetInfo>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                futures.push(async move {
+                    if let Some(client) = client {
+                        client.get_net_info().await.unwrap_or_default()
+                    } else {
+                        NetInfo::default()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn get_sys_config(&self) -> Vec<SysConfig> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            futures.push(async move {
-                if let Some(client) = client {
-                    client.get_sys_config().await.unwrap_or_default()
-                } else {
-                    SysConfig::default()
-                }
-            });
-        }
-        join_all(futures).await
+    pub fn get_partitions(&self) -> BoxFuture<'_, Vec<Partitions>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                futures.push(async move {
+                    if let Some(client) = client {
+                        client.get_partitions().await.unwrap_or_default()
+                    } else {
+                        Partitions::default()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn get_sys_errors(&self) -> Vec<SysErrors> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            futures.push(async move {
-                if let Some(client) = client {
-                    client.get_sys_errors().await.unwrap_or_default()
-                } else {
-                    SysErrors::default()
-                }
-            });
-        }
-        join_all(futures).await
+    pub fn get_os_info(&self) -> BoxFuture<'_, Vec<OsInfo>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                futures.push(async move {
+                    if let Some(client) = client {
+                        client.get_os_info().await.unwrap_or_default()
+                    } else {
+                        OsInfo::default()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn get_mem_info(&self) -> Vec<MemInfo> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            futures.push(async move {
-                if let Some(client) = client {
-                    client.get_mem_info().await.unwrap_or_default()
-                } else {
-                    MemInfo::default()
-                }
-            });
-        }
-        join_all(futures).await
+    pub fn get_sys_services(&self) -> BoxFuture<'_, Vec<SysServices>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                futures.push(async move {
+                    if let Some(client) = client {
+                        client.get_se_linux_info().await.unwrap_or_default()
+                    } else {
+                        SysServices::default()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn get_proc_info(&self) -> Vec<ProcInfo> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            futures.push(async move {
-                if let Some(client) = client {
-                    client.get_proc_info().await.unwrap_or_default()
-                } else {
-                    ProcInfo::default()
-                }
-            });
-        }
-        join_all(futures).await
+    pub fn get_sys_config(&self) -> BoxFuture<'_, Vec<SysConfig>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                futures.push(async move {
+                    if let Some(client) = client {
+                        client.get_sys_config().await.unwrap_or_default()
+                    } else {
+                        SysConfig::default()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn get_metrics(&self, t: MetricType, opts: &CollectMetricsOpts) -> Vec<RealtimeMetrics> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            let t_clone = t;
-            let opts_clone = opts;
-            futures.push(async move {
-                if let Some(client) = client {
-                    client.get_metrics(t_clone, opts_clone).await.unwrap_or_default()
-                } else {
-                    RealtimeMetrics::default()
-                }
-            });
-        }
-        join_all(futures).await
+    pub fn get_sys_errors(&self) -> BoxFuture<'_, Vec<SysErrors>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                futures.push(async move {
+                    if let Some(client) = client {
+                        client.get_sys_errors().await.unwrap_or_default()
+                    } else {
+                        SysErrors::default()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn scanner_activity_snapshots(&self) -> Result<Vec<(String, ScannerPeerActivity)>> {
-        if self.peer_clients.is_empty() {
-            return Err(Error::other("scanner activity probe has no remote peers"));
-        }
-        if self.all_peer_clients.len() != self.peer_clients.len() + 1 {
-            return Err(Error::other(format!(
-                "scanner activity peer topology is incomplete: {} remote peers for {} cluster members",
-                self.peer_clients.len(),
-                self.all_peer_clients.len()
-            )));
-        }
-
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for (idx, client) in self.peer_clients.iter().cloned().enumerate() {
-            futures.push(async move {
-                let client = client.ok_or_else(|| Error::other(format!("scanner activity peer[{idx}] is unreachable")))?;
-                let host = client.grid_host.clone();
-                scanner_activity_with_retry(&client, &host)
-                    .await
-                    .map(|activity| (host, activity))
-            });
-        }
-
-        let mut generations = Vec::with_capacity(futures.len());
-        for result in join_all(futures).await {
-            generations.push(result?);
-        }
-        Ok(generations)
+    pub fn get_mem_info(&self) -> BoxFuture<'_, Vec<MemInfo>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                futures.push(async move {
+                    if let Some(client) = client {
+                        client.get_mem_info().await.unwrap_or_default()
+                    } else {
+                        MemInfo::default()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn scanner_dirty_usage_snapshots(&self) -> Result<Vec<(String, ScannerPeerDirtyUsageSnapshot)>> {
-        if self.peer_clients.is_empty() {
-            return Err(Error::other("scanner dirty usage snapshot probe has no remote peers"));
-        }
-        if self.all_peer_clients.len() != self.peer_clients.len() + 1 {
-            return Err(Error::other("scanner dirty usage snapshot peer topology is incomplete"));
-        }
-
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            futures.push(async move {
-                let client = client.ok_or_else(|| Error::other("scanner dirty usage snapshot peer is unreachable"))?;
-                let host = client.grid_host.clone();
-                scanner_dirty_usage_snapshot_with_retry(&client, &host)
-                    .await
-                    .map(|snapshot| (host, snapshot))
-            });
-        }
-
-        let mut snapshots = Vec::with_capacity(futures.len());
-        for result in join_all(futures).await {
-            snapshots.push(result?);
-        }
-        Ok(snapshots)
+    pub fn get_proc_info(&self) -> BoxFuture<'_, Vec<ProcInfo>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                futures.push(async move {
+                    if let Some(client) = client {
+                        client.get_proc_info().await.unwrap_or_default()
+                    } else {
+                        ProcInfo::default()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn scanner_scoped_dirty_usage_capabilities(
+    pub fn get_metrics<'a>(&'a self, t: MetricType, opts: &'a CollectMetricsOpts) -> BoxFuture<'a, Vec<RealtimeMetrics>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                let t_clone = t;
+                let opts_clone = opts;
+                futures.push(async move {
+                    if let Some(client) = client {
+                        client.get_metrics(t_clone, opts_clone).await.unwrap_or_default()
+                    } else {
+                        RealtimeMetrics::default()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
+    }
+
+    pub fn scanner_activity_snapshots(&self) -> BoxFuture<'_, Result<Vec<(String, ScannerPeerActivity)>>> {
+        Box::pin(async move {
+            if self.peer_clients.is_empty() {
+                return Err(Error::other("scanner activity probe has no remote peers"));
+            }
+            if self.all_peer_clients.len() != self.peer_clients.len() + 1 {
+                return Err(Error::other(format!(
+                    "scanner activity peer topology is incomplete: {} remote peers for {} cluster members",
+                    self.peer_clients.len(),
+                    self.all_peer_clients.len()
+                )));
+            }
+
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for (idx, client) in self.peer_clients.iter().cloned().enumerate() {
+                futures.push(async move {
+                    let client = client.ok_or_else(|| Error::other(format!("scanner activity peer[{idx}] is unreachable")))?;
+                    let host = client.grid_host.clone();
+                    scanner_activity_with_retry(&client, &host)
+                        .await
+                        .map(|activity| (host, activity))
+                });
+            }
+
+            let mut generations = Vec::with_capacity(futures.len());
+            for result in join_all(futures).await {
+                generations.push(result?);
+            }
+            Ok(generations)
+        })
+    }
+
+    pub fn scanner_dirty_usage_snapshots(&self) -> BoxFuture<'_, Result<Vec<(String, ScannerPeerDirtyUsageSnapshot)>>> {
+        Box::pin(async move {
+            if self.peer_clients.is_empty() {
+                return Err(Error::other("scanner dirty usage snapshot probe has no remote peers"));
+            }
+            if self.all_peer_clients.len() != self.peer_clients.len() + 1 {
+                return Err(Error::other("scanner dirty usage snapshot peer topology is incomplete"));
+            }
+
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                futures.push(async move {
+                    let client = client.ok_or_else(|| Error::other("scanner dirty usage snapshot peer is unreachable"))?;
+                    let host = client.grid_host.clone();
+                    scanner_dirty_usage_snapshot_with_retry(&client, &host)
+                        .await
+                        .map(|snapshot| (host, snapshot))
+                });
+            }
+
+            let mut snapshots = Vec::with_capacity(futures.len());
+            for result in join_all(futures).await {
+                snapshots.push(result?);
+            }
+            Ok(snapshots)
+        })
+    }
+
+    pub fn scanner_scoped_dirty_usage_capabilities(
         &self,
         acknowledgements: Vec<ScannerDirtyUsageAcknowledgement>,
-    ) -> Result<bool> {
-        let mut by_host = HashMap::with_capacity(acknowledgements.len());
-        for acknowledgement in acknowledgements {
-            let host = match &acknowledgement {
-                ScannerDirtyUsageAcknowledgement::Scoped { host, .. } => host.clone(),
-                ScannerDirtyUsageAcknowledgement::Generation { .. } => {
-                    return Err(Error::other("scanner scoped dirty usage capability requires scoped acknowledgements"));
-                }
-            };
-            if by_host.insert(host, acknowledgement).is_some() {
-                return Err(Error::other("duplicate scanner dirty usage acknowledgement target"));
-            }
-        }
-
-        let clients = self
-            .peer_clients
-            .iter()
-            .flatten()
-            .map(|client| (client.grid_host.clone(), client.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut futures = Vec::with_capacity(by_host.len());
-        for (host, acknowledgement) in by_host {
-            let Some(client) = clients.get(&host).cloned() else {
-                return Err(Error::other("scanner scoped dirty usage capability failed: peer is not reachable"));
-            };
-            futures.push(async move {
-                let ScannerDirtyUsageAcknowledgement::Scoped {
-                    owner_id,
-                    instance_id,
-                    entries,
-                    ..
-                } = acknowledgement
-                else {
-                    unreachable!("scoped acknowledgement was validated before probing");
-                };
-                timeout(
-                    SCANNER_ACTIVITY_PROBE_TIMEOUT,
-                    client.scanner_scoped_dirty_usage_capability(owner_id, instance_id, entries),
-                )
-                .await
-                .map_err(|_| Error::other("scanner scoped dirty usage capability timed out"))?
-            });
-        }
-
-        for result in join_all(futures).await {
-            if !result? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Query exactly the requested peers and buckets. Missing peers and old
-    /// protocol endpoints fail the query instead of fabricating clean entries.
-    pub async fn scanner_usage_watches(
-        &self,
-        requests: Vec<(String, uuid::Uuid, Vec<crate::runtime::usage_watch::ScannerUsageWatchRequest>)>,
-    ) -> Result<Vec<(String, Vec<crate::runtime::usage_watch::ScannerUsageWatchObservation>)>> {
-        let clients = self
-            .peer_clients
-            .iter()
-            .flatten()
-            .map(|client| (client.grid_host.clone(), client.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut seen = std::collections::HashSet::new();
-        let mut futures = Vec::with_capacity(requests.len());
-        for (host, owner, entries) in requests {
-            if !seen.insert(host.clone()) {
-                return Err(Error::other("duplicate usage watch peer"));
-            }
-            let client = clients
-                .get(&host)
-                .cloned()
-                .ok_or_else(|| Error::other("usage watch peer is not reachable"))?;
-            futures.push(async move {
-                let observations = timeout(SCANNER_ACTIVITY_PROBE_TIMEOUT, client.scanner_usage_watch(owner, entries))
-                    .await
-                    .map_err(|_| Error::other("usage watch peer timed out"))??;
-                Ok::<_, Error>((host, observations))
-            });
-        }
-        let mut results = Vec::with_capacity(futures.len());
-        for result in join_all(futures).await {
-            results.push(result?);
-        }
-        Ok(results)
-    }
-
-    pub async fn acknowledge_scanner_dirty_usage(&self, acknowledgements: Vec<ScannerDirtyUsageAcknowledgement>) -> Result<bool> {
-        let mut by_host = HashMap::with_capacity(acknowledgements.len());
-        for acknowledgement in acknowledgements {
-            let host = match &acknowledgement {
-                ScannerDirtyUsageAcknowledgement::Generation { host, .. }
-                | ScannerDirtyUsageAcknowledgement::Scoped { host, .. } => host.clone(),
-            };
-            if by_host.insert(host, acknowledgement).is_some() {
-                return Err(Error::other("duplicate scanner dirty usage acknowledgement target"));
-            }
-        }
-
-        let clients = self
-            .peer_clients
-            .iter()
-            .flatten()
-            .map(|client| (client.grid_host.clone(), client.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut failures = Vec::new();
-        let mut futures = Vec::with_capacity(by_host.len());
-        for (host, acknowledgement) in by_host {
-            let Some(client) = clients.get(&host).cloned() else {
-                failures.push(format!("peer {host} scanner dirty usage acknowledgement failed: peer is not reachable"));
-                continue;
-            };
-            futures.push(async move {
-                let result = match acknowledgement {
-                    ScannerDirtyUsageAcknowledgement::Generation {
-                        instance_id, generation, ..
-                    } => {
-                        scanner_activity_with_timeout(
-                            SCANNER_ACTIVITY_PROBE_TIMEOUT,
-                            &host,
-                            client.acknowledge_scanner_dirty_usage(instance_id, generation),
-                        )
-                        .await
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let mut by_host = HashMap::with_capacity(acknowledgements.len());
+            for acknowledgement in acknowledgements {
+                let host = match &acknowledgement {
+                    ScannerDirtyUsageAcknowledgement::Scoped { host, .. } => host.clone(),
+                    ScannerDirtyUsageAcknowledgement::Generation { .. } => {
+                        return Err(Error::other("scanner scoped dirty usage capability requires scoped acknowledgements"));
                     }
-                    ScannerDirtyUsageAcknowledgement::Scoped {
+                };
+                if by_host.insert(host, acknowledgement).is_some() {
+                    return Err(Error::other("duplicate scanner dirty usage acknowledgement target"));
+                }
+            }
+
+            let clients = self
+                .peer_clients
+                .iter()
+                .flatten()
+                .map(|client| (client.grid_host.clone(), client.clone()))
+                .collect::<HashMap<_, _>>();
+            let mut futures = Vec::with_capacity(by_host.len());
+            for (host, acknowledgement) in by_host {
+                let Some(client) = clients.get(&host).cloned() else {
+                    return Err(Error::other("scanner scoped dirty usage capability failed: peer is not reachable"));
+                };
+                futures.push(async move {
+                    let ScannerDirtyUsageAcknowledgement::Scoped {
                         owner_id,
                         instance_id,
                         entries,
                         ..
-                    } => {
-                        client
-                            .acknowledge_scanner_scoped_dirty_usage(owner_id, instance_id, entries)
-                            .await
-                    }
+                    } = acknowledgement
+                    else {
+                        unreachable!("scoped acknowledgement was validated before probing");
+                    };
+                    timeout(
+                        SCANNER_ACTIVITY_PROBE_TIMEOUT,
+                        client.scanner_scoped_dirty_usage_capability(owner_id, instance_id, entries),
+                    )
+                    .await
+                    .map_err(|_| Error::other("scanner scoped dirty usage capability timed out"))?
+                });
+            }
+
+            for result in join_all(futures).await {
+                if !result? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    /// Query exactly the requested peers and buckets. Missing peers and old
+    /// protocol endpoints fail the query instead of fabricating clean entries.
+    pub fn scanner_usage_watches(
+        &self,
+        requests: Vec<(String, uuid::Uuid, Vec<crate::runtime::usage_watch::ScannerUsageWatchRequest>)>,
+    ) -> BoxFuture<'_, Result<Vec<ScannerUsageWatchTuple>>> {
+        Box::pin(async move {
+            let clients = self
+                .peer_clients
+                .iter()
+                .flatten()
+                .map(|client| (client.grid_host.clone(), client.clone()))
+                .collect::<HashMap<_, _>>();
+            let mut seen = std::collections::HashSet::new();
+            let mut futures = Vec::with_capacity(requests.len());
+            for (host, owner, entries) in requests {
+                if !seen.insert(host.clone()) {
+                    return Err(Error::other("duplicate usage watch peer"));
+                }
+                let client = clients
+                    .get(&host)
+                    .cloned()
+                    .ok_or_else(|| Error::other("usage watch peer is not reachable"))?;
+                futures.push(async move {
+                    let observations = timeout(SCANNER_ACTIVITY_PROBE_TIMEOUT, client.scanner_usage_watch(owner, entries))
+                        .await
+                        .map_err(|_| Error::other("usage watch peer timed out"))??;
+                    Ok::<_, Error>((host, observations))
+                });
+            }
+            let mut results = Vec::with_capacity(futures.len());
+            for result in join_all(futures).await {
+                results.push(result?);
+            }
+            Ok(results)
+        })
+    }
+
+    pub fn acknowledge_scanner_dirty_usage(
+        &self,
+        acknowledgements: Vec<ScannerDirtyUsageAcknowledgement>,
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let mut by_host = HashMap::with_capacity(acknowledgements.len());
+            for acknowledgement in acknowledgements {
+                let host = match &acknowledgement {
+                    ScannerDirtyUsageAcknowledgement::Generation { host, .. }
+                    | ScannerDirtyUsageAcknowledgement::Scoped { host, .. } => host.clone(),
                 };
-                (host, result)
-            });
-        }
-        aggregate_scanner_dirty_usage_acknowledgement_results(join_all(futures).await, failures)
+                if by_host.insert(host, acknowledgement).is_some() {
+                    return Err(Error::other("duplicate scanner dirty usage acknowledgement target"));
+                }
+            }
+
+            let clients = self
+                .peer_clients
+                .iter()
+                .flatten()
+                .map(|client| (client.grid_host.clone(), client.clone()))
+                .collect::<HashMap<_, _>>();
+            let mut failures = Vec::new();
+            let mut futures = Vec::with_capacity(by_host.len());
+            for (host, acknowledgement) in by_host {
+                let Some(client) = clients.get(&host).cloned() else {
+                    failures.push(format!("peer {host} scanner dirty usage acknowledgement failed: peer is not reachable"));
+                    continue;
+                };
+                futures.push(async move {
+                    let result = match acknowledgement {
+                        ScannerDirtyUsageAcknowledgement::Generation {
+                            instance_id, generation, ..
+                        } => {
+                            scanner_activity_with_timeout(
+                                SCANNER_ACTIVITY_PROBE_TIMEOUT,
+                                &host,
+                                client.acknowledge_scanner_dirty_usage(instance_id, generation),
+                            )
+                            .await
+                        }
+                        ScannerDirtyUsageAcknowledgement::Scoped {
+                            owner_id,
+                            instance_id,
+                            entries,
+                            ..
+                        } => {
+                            client
+                                .acknowledge_scanner_scoped_dirty_usage(owner_id, instance_id, entries)
+                                .await
+                        }
+                    };
+                    (host, result)
+                });
+            }
+            aggregate_scanner_dirty_usage_acknowledgement_results(join_all(futures).await, failures)
+        })
     }
 
     /// Acquire remote publication leases in a deterministic host order. A
     /// missing/legacy peer is a hard publication deferral; already acquired
     /// leases are released before returning so a partial acquisition cannot
     /// pin movement on one peer.
-    pub async fn acquire_scanner_publication_leases(
+    pub fn acquire_scanner_publication_leases(
         &self,
         targets: Vec<(String, String, u64)>,
-    ) -> Result<Vec<ScannerPublicationLeaseGrant>> {
-        self.acquire_scanner_publication_leases_with_purpose(targets, false).await
+    ) -> BoxFuture<'_, Result<Vec<ScannerPublicationLeaseGrant>>> {
+        Box::pin(async move { self.acquire_scanner_publication_leases_with_purpose(targets, false).await })
     }
 
-    pub async fn acquire_observational_scanner_publication_leases(
+    pub fn acquire_observational_scanner_publication_leases(
         &self,
         targets: Vec<(String, String, u64)>,
-    ) -> Result<Vec<ScannerPublicationLeaseGrant>> {
-        self.acquire_scanner_publication_leases_with_purpose(targets, true).await
+    ) -> BoxFuture<'_, Result<Vec<ScannerPublicationLeaseGrant>>> {
+        Box::pin(async move { self.acquire_scanner_publication_leases_with_purpose(targets, true).await })
     }
 
-    async fn acquire_scanner_publication_leases_with_purpose(
+    fn acquire_scanner_publication_leases_with_purpose(
         &self,
-        mut targets: Vec<(String, String, u64)>,
+        targets: Vec<(String, String, u64)>,
         observational_only: bool,
-    ) -> Result<Vec<ScannerPublicationLeaseGrant>> {
-        targets.sort_by(|left, right| left.0.cmp(&right.0));
-        for pair in targets.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                return Err(Error::other(format!("duplicate scanner publication lease target: {}", pair[0].0)));
-            }
-        }
+    ) -> BoxFuture<'_, Result<Vec<ScannerPublicationLeaseGrant>>> {
+        Box::pin(async move {
+            let mut targets = targets;
 
-        let mut grants = Vec::with_capacity(targets.len());
-        for (host, session_id, generation) in targets {
-            let Some(client) = self
-                .peer_clients
-                .iter()
-                .flatten()
-                .find(|client| client.grid_host == host)
-                .cloned()
-            else {
-                let _ = self.release_scanner_publication_leases(grants).await;
-                return Err(Error::other(format!("scanner publication lease peer {host} is unavailable")));
-            };
-            match client
-                .acquire_scanner_publication_lease(&session_id, generation, observational_only)
-                .await
-            {
-                Ok(lease) => grants.push(ScannerPublicationLeaseGrant { host, lease }),
-                Err(err) => {
-                    let _ = self.release_scanner_publication_leases(grants).await;
-                    return Err(scanner_publication_lease_acquisition_error(&host, observational_only, err));
+            targets.sort_by(|left, right| left.0.cmp(&right.0));
+            for pair in targets.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    return Err(Error::other(format!("duplicate scanner publication lease target: {}", pair[0].0)));
                 }
             }
-        }
-        Ok(grants)
+
+            let mut grants = Vec::with_capacity(targets.len());
+            for (host, session_id, generation) in targets {
+                let Some(client) = self
+                    .peer_clients
+                    .iter()
+                    .flatten()
+                    .find(|client| client.grid_host == host)
+                    .cloned()
+                else {
+                    let _ = self.release_scanner_publication_leases(grants).await;
+                    return Err(Error::other(format!("scanner publication lease peer {host} is unavailable")));
+                };
+                match client
+                    .acquire_scanner_publication_lease(&session_id, generation, observational_only)
+                    .await
+                {
+                    Ok(lease) => grants.push(ScannerPublicationLeaseGrant { host, lease }),
+                    Err(err) => {
+                        let _ = self.release_scanner_publication_leases(grants).await;
+                        return Err(scanner_publication_lease_acquisition_error(&host, observational_only, err));
+                    }
+                }
+            }
+            Ok(grants)
+        })
     }
 
-    pub async fn release_scanner_publication_leases(&self, mut grants: Vec<ScannerPublicationLeaseGrant>) -> Result<()> {
-        grants.sort_by(|left, right| right.host.cmp(&left.host));
-        let mut failures = Vec::new();
-        for grant in grants {
-            let Some(client) = self
-                .peer_clients
-                .iter()
-                .flatten()
-                .find(|client| client.grid_host == grant.host)
-            else {
-                failures.push(format!("peer {} is unavailable", grant.host));
-                continue;
-            };
-            if let Err(err) = client.release_scanner_publication_lease(&grant.lease).await {
-                failures.push(format!("peer {} release failed: {err}", grant.host));
+    pub fn release_scanner_publication_leases(&self, grants: Vec<ScannerPublicationLeaseGrant>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut grants = grants;
+
+            grants.sort_by(|left, right| right.host.cmp(&left.host));
+            let mut failures = Vec::new();
+            for grant in grants {
+                let Some(client) = self
+                    .peer_clients
+                    .iter()
+                    .flatten()
+                    .find(|client| client.grid_host == grant.host)
+                else {
+                    failures.push(format!("peer {} is unavailable", grant.host));
+                    continue;
+                };
+                if let Err(err) = client.release_scanner_publication_lease(&grant.lease).await {
+                    failures.push(format!("peer {} release failed: {err}", grant.host));
+                }
             }
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::other(format!(
-                "scanner publication lease release failures: {}",
-                failures.join("; ")
-            )))
-        }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::other(format!(
+                    "scanner publication lease release failures: {}",
+                    failures.join("; ")
+                )))
+            }
+        })
     }
 
     /// Revalidate every remote lease in deterministic host order immediately
@@ -3457,82 +4139,90 @@ impl NotificationSys {
     /// process-owned token table and changes its activity session, so an old
     /// generation cannot pass this proof even when the numeric generation is
     /// reused.
-    pub async fn validate_scanner_publication_leases(&self, grants: &[ScannerPublicationLeaseGrant]) -> Result<()> {
-        let mut grants = grants.to_vec();
-        grants.sort_by(|left, right| left.host.cmp(&right.host));
-        for pair in grants.windows(2) {
-            if pair[0].host == pair[1].host {
-                return Err(Error::other(format!("duplicate scanner publication lease target: {}", pair[0].host)));
+    pub fn validate_scanner_publication_leases<'a>(
+        &'a self,
+        grants: &'a [ScannerPublicationLeaseGrant],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut grants = grants.to_vec();
+            grants.sort_by(|left, right| left.host.cmp(&right.host));
+            for pair in grants.windows(2) {
+                if pair[0].host == pair[1].host {
+                    return Err(Error::other(format!("duplicate scanner publication lease target: {}", pair[0].host)));
+                }
             }
-        }
-        for grant in grants {
-            let Some(client) = self
-                .peer_clients
-                .iter()
-                .flatten()
-                .find(|client| client.grid_host == grant.host)
-                .cloned()
-            else {
-                return Err(Error::other(format!("scanner publication lease peer {} is unavailable", grant.host)));
-            };
-            client
-                .validate_scanner_publication_lease(&grant.lease)
-                .await
-                .map_err(|err| Error::other(format!("scanner publication lease validation failed for {}: {err}", grant.host)))?;
-        }
-        Ok(())
+            for grant in grants {
+                let Some(client) = self
+                    .peer_clients
+                    .iter()
+                    .flatten()
+                    .find(|client| client.grid_host == grant.host)
+                    .cloned()
+                else {
+                    return Err(Error::other(format!("scanner publication lease peer {} is unavailable", grant.host)));
+                };
+                client.validate_scanner_publication_lease(&grant.lease).await.map_err(|err| {
+                    Error::other(format!("scanner publication lease validation failed for {}: {err}", grant.host))
+                })?;
+            }
+            Ok(())
+        })
     }
 
-    pub async fn reload_site_replication_config(&self) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client.reload_site_replication_config().await {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
+    pub fn reload_site_replication_config(&self) -> BoxFuture<'_, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client.reload_site_replication_config().await {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
                     }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn load_transition_tier_config(&self) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter() {
-            futures.push(async move {
-                if let Some(client) = client {
-                    match client.load_transition_tier_config().await {
-                        Ok(_) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: None,
-                        },
-                        Err(e) => NotificationPeerErr {
-                            host: client.host.to_string(),
-                            err: Some(e),
-                        },
+    pub fn load_transition_tier_config(&self) -> BoxFuture<'_, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter() {
+                futures.push(async move {
+                    if let Some(client) = client {
+                        match client.load_transition_tier_config().await {
+                            Ok(_) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: None,
+                            },
+                            Err(e) => NotificationPeerErr {
+                                host: client.host.to_string(),
+                                err: Some(e),
+                            },
+                        }
+                    } else {
+                        NotificationPeerErr {
+                            host: "".to_string(),
+                            err: Some(Error::other("peer is not reachable")),
+                        }
                     }
-                } else {
-                    NotificationPeerErr {
-                        host: "".to_string(),
-                        err: Some(Error::other("peer is not reachable")),
-                    }
-                }
-            });
-        }
-        join_all(futures).await
+                });
+            }
+            join_all(futures).await
+        })
     }
 
     /// Starts one immediate configuration reload worker per peer. Concurrent
@@ -3654,153 +4344,171 @@ impl NotificationSys {
             .contains_key(host)
     }
 
-    pub async fn prepare_tier_mutation(&self, mutation_id: Uuid, canonical_payload: Bytes) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            let payload = canonical_payload.clone();
-            futures.push(async move {
-                if let Some(client) = client {
-                    notification_peer_result(client.host.to_string(), client.prepare_tier_mutation(mutation_id, payload).await)
-                } else {
-                    unreachable_notification_peer_err()
-                }
-            });
-        }
-        join_all(futures).await
+    pub fn prepare_tier_mutation(&self, mutation_id: Uuid, canonical_payload: Bytes) -> BoxFuture<'_, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                let payload = canonical_payload.clone();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        notification_peer_result(
+                            client.host.to_string(),
+                            client.prepare_tier_mutation(mutation_id, payload).await,
+                        )
+                    } else {
+                        unreachable_notification_peer_err()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn commit_tier_mutation(&self, mutation_id: Uuid, canonical_payload: Bytes) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            let payload = canonical_payload.clone();
-            futures.push(async move {
-                if let Some(client) = client {
-                    notification_peer_result(client.host.to_string(), client.commit_tier_mutation(mutation_id, payload).await)
-                } else {
-                    unreachable_notification_peer_err()
-                }
-            });
-        }
-        join_all(futures).await
+    pub fn commit_tier_mutation(&self, mutation_id: Uuid, canonical_payload: Bytes) -> BoxFuture<'_, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                let payload = canonical_payload.clone();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        notification_peer_result(client.host.to_string(), client.commit_tier_mutation(mutation_id, payload).await)
+                    } else {
+                        unreachable_notification_peer_err()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 
-    pub async fn abort_tier_mutation(&self, mutation_id: Uuid, canonical_prepare_payload: Bytes) -> Vec<NotificationPeerErr> {
-        let mut futures = Vec::with_capacity(self.peer_clients.len());
-        for client in self.peer_clients.iter().cloned() {
-            let payload = canonical_prepare_payload.clone();
-            futures.push(async move {
-                if let Some(client) = client {
-                    notification_peer_result(client.host.to_string(), client.abort_tier_mutation(mutation_id, payload).await)
-                } else {
-                    unreachable_notification_peer_err()
-                }
-            });
-        }
-        join_all(futures).await
+    pub fn abort_tier_mutation(
+        &self,
+        mutation_id: Uuid,
+        canonical_prepare_payload: Bytes,
+    ) -> BoxFuture<'_, Vec<NotificationPeerErr>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.peer_clients.len());
+            for client in self.peer_clients.iter().cloned() {
+                let payload = canonical_prepare_payload.clone();
+                futures.push(async move {
+                    if let Some(client) = client {
+                        notification_peer_result(client.host.to_string(), client.abort_tier_mutation(mutation_id, payload).await)
+                    } else {
+                        unreachable_notification_peer_err()
+                    }
+                });
+            }
+            join_all(futures).await
+        })
     }
 }
 
-async fn run_tier_config_reload_worker<F, Fut>(
+fn run_tier_config_reload_worker<'a, F, Fut>(
     sys: Arc<NotificationSys>,
     host: String,
     cancel_token: CancellationToken,
-    mut reload: F,
-) where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = TierConfigReloadOutcome>,
+    reload: F,
+) -> BoxFuture<'a, ()>
+where
+    F: FnMut() -> Fut + Send + 'a,
+    Fut: Future<Output = TierConfigReloadOutcome> + Send + 'a,
 {
-    let mut retry_attempt = 0;
-    loop {
-        if cancel_token.is_cancelled() {
-            sys.cancel_tier_config_reload_worker(&host);
-            return;
-        }
-        let result = tokio::select! {
-            _ = cancel_token.cancelled() => {
+    Box::pin(async move {
+        let mut reload = reload;
+
+        let mut retry_attempt = 0;
+        loop {
+            if cancel_token.is_cancelled() {
                 sys.cancel_tier_config_reload_worker(&host);
                 return;
             }
-            result = reload() => result,
-        };
-
-        match result {
-            TierConfigReloadOutcome::Success => match sys.finish_tier_config_reload_worker(&host) {
-                TierConfigReloadFinish::Completed => {
-                    debug!(
-                        event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                        action = "reload_transition_tier_config",
-                        host,
-                        result = "success",
-                        "notification peer propagation"
-                    );
+            let result = tokio::select! {
+                _ = cancel_token.cancelled() => {
+                    sys.cancel_tier_config_reload_worker(&host);
                     return;
                 }
-                TierConfigReloadFinish::Pending => retry_attempt = 0,
-            },
-            TierConfigReloadOutcome::Terminal(err) => match sys.finish_tier_config_reload_worker(&host) {
-                TierConfigReloadFinish::Completed => {
-                    // This peer keeps the previous tier configuration for good, so record
-                    // why. Dropping the error here hides the only evidence of a divergent
-                    // node behind an outcome label that cannot be acted on.
-                    warn!(
-                        event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                        action = "reload_transition_tier_config",
-                        host,
-                        outcome = "terminal",
-                        error = ?err,
-                        "tier configuration reload stopped after a terminal outcome"
-                    );
-                    return;
-                }
-                TierConfigReloadFinish::Pending => retry_attempt = 0,
-            },
-            TierConfigReloadOutcome::TransientReconnect(_) | TierConfigReloadOutcome::TransientRetrySameChannel(_) => {
-                let delay = tier_config_reload_retry_delay(retry_attempt);
-                retry_attempt = retry_attempt.saturating_add(1);
-                if sys.take_tier_config_reload_pending(&host) {
-                    retry_attempt = 0;
-                    continue;
-                }
-                if retry_attempt == 1 {
-                    warn!(
-                        event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                        action = "reload_transition_tier_config",
-                        host,
-                        retry_attempt,
-                        retry_delay_ms = delay.as_millis(),
-                        outcome = "transient",
-                        "tier configuration reload failed; retrying"
-                    );
-                } else if retry_attempt.is_power_of_two() {
-                    debug!(
-                        event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                        action = "reload_transition_tier_config",
-                        host,
-                        retry_attempt,
-                        retry_delay_ms = delay.as_millis(),
-                        outcome = "transient",
-                        "tier configuration reload retry failed"
-                    );
-                }
+                result = reload() => result,
+            };
 
-                tokio::select! {
-                    _ = cancel_token.cancelled() => {
-                        sys.cancel_tier_config_reload_worker(&host);
+            match result {
+                TierConfigReloadOutcome::Success => match sys.finish_tier_config_reload_worker(&host) {
+                    TierConfigReloadFinish::Completed => {
+                        debug!(
+                            event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                            action = "reload_transition_tier_config",
+                            host,
+                            result = "success",
+                            "notification peer propagation"
+                        );
                         return;
                     }
-                    _ = sleep(delay) => {}
+                    TierConfigReloadFinish::Pending => retry_attempt = 0,
+                },
+                TierConfigReloadOutcome::Terminal(err) => match sys.finish_tier_config_reload_worker(&host) {
+                    TierConfigReloadFinish::Completed => {
+                        // This peer keeps the previous tier configuration for good, so record
+                        // why. Dropping the error here hides the only evidence of a divergent
+                        // node behind an outcome label that cannot be acted on.
+                        warn!(
+                            event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                            action = "reload_transition_tier_config",
+                            host,
+                            outcome = "terminal",
+                            error = ?err,
+                            "tier configuration reload stopped after a terminal outcome"
+                        );
+                        return;
+                    }
+                    TierConfigReloadFinish::Pending => retry_attempt = 0,
+                },
+                TierConfigReloadOutcome::TransientReconnect(_) | TierConfigReloadOutcome::TransientRetrySameChannel(_) => {
+                    let delay = tier_config_reload_retry_delay(retry_attempt);
+                    retry_attempt = retry_attempt.saturating_add(1);
+                    if sys.take_tier_config_reload_pending(&host) {
+                        retry_attempt = 0;
+                        continue;
+                    }
+                    if retry_attempt == 1 {
+                        warn!(
+                            event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                            action = "reload_transition_tier_config",
+                            host,
+                            retry_attempt,
+                            retry_delay_ms = delay.as_millis(),
+                            outcome = "transient",
+                            "tier configuration reload failed; retrying"
+                        );
+                    } else if retry_attempt.is_power_of_two() {
+                        debug!(
+                            event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                            action = "reload_transition_tier_config",
+                            host,
+                            retry_attempt,
+                            retry_delay_ms = delay.as_millis(),
+                            outcome = "transient",
+                            "tier configuration reload retry failed"
+                        );
+                    }
+
+                    tokio::select! {
+                        _ = cancel_token.cancelled() => {
+                            sys.cancel_tier_config_reload_worker(&host);
+                            return;
+                        }
+                        _ = sleep(delay) => {}
+                    }
                 }
             }
         }
-    }
+    })
 }
 
 fn tier_config_reload_retry_delay(retry_attempt: u32) -> Duration {
@@ -3811,13 +4519,19 @@ fn tier_config_reload_retry_delay(retry_attempt: u32) -> Duration {
         .min(TIER_CONFIG_RELOAD_RETRY_CAP)
 }
 
-async fn scanner_activity_with_timeout<F>(timeout_duration: Duration, host: &str, activity: F) -> Result<ScannerPeerActivity>
+fn scanner_activity_with_timeout<'a, F>(
+    timeout_duration: Duration,
+    host: &'a str,
+    activity: F,
+) -> BoxFuture<'a, Result<ScannerPeerActivity>>
 where
-    F: Future<Output = Result<ScannerPeerActivity>>,
+    F: Future<Output = Result<ScannerPeerActivity>> + Send + 'a,
 {
-    timeout(timeout_duration, activity)
-        .await
-        .map_err(|_| Error::other(format!("scanner activity peer {host} timed out after {timeout_duration:?}")))?
+    Box::pin(async move {
+        timeout(timeout_duration, activity)
+            .await
+            .map_err(|_| Error::other(format!("scanner activity peer {host} timed out after {timeout_duration:?}")))?
+    })
 }
 
 /// Classify transport-only activity failures without treating an answered
@@ -3834,106 +4548,115 @@ fn scanner_activity_should_retry(first_error: Option<&Error>, timed_out: bool) -
 /// failed at the transport boundary.  A peer that answered with an invalid or
 /// incompatible activity response is not retried here: it must remain a hard
 /// fail-closed result for the all-peer publication proof.
-async fn scanner_activity_with_retry(client: &PeerRestClient, host: &str) -> Result<ScannerPeerActivity> {
-    let first = timeout(SCANNER_ACTIVITY_PROBE_TIMEOUT, client.scanner_activity()).await;
-    let should_retry = match &first {
-        Ok(Ok(_)) => false,
-        Ok(Err(err)) => scanner_activity_should_retry(Some(err), false),
-        Err(_) => scanner_activity_should_retry(None, true),
-    };
+fn scanner_activity_with_retry<'a>(client: &'a PeerRestClient, host: &'a str) -> BoxFuture<'a, Result<ScannerPeerActivity>> {
+    Box::pin(async move {
+        let first = timeout(SCANNER_ACTIVITY_PROBE_TIMEOUT, client.scanner_activity()).await;
+        let should_retry = match &first {
+            Ok(Ok(_)) => false,
+            Ok(Err(err)) => scanner_activity_should_retry(Some(err), false),
+            Err(_) => scanner_activity_should_retry(None, true),
+        };
 
-    match first {
-        Ok(Ok(activity)) => return Ok(activity),
-        Ok(Err(err)) if !should_retry => return Err(err),
-        Ok(Err(err)) => {
-            debug!(peer = host, error = %err, "scanner activity probe failed on first transport attempt; reconnecting");
-            client.prepare_retry().await;
+        match first {
+            Ok(Ok(activity)) => return Ok(activity),
+            Ok(Err(err)) if !should_retry => return Err(err),
+            Ok(Err(err)) => {
+                debug!(peer = host, error = %err, "scanner activity probe failed on first transport attempt; reconnecting");
+                client.prepare_retry().await;
+            }
+            Err(_) => {
+                debug!(peer = host, timeout = ?SCANNER_ACTIVITY_PROBE_TIMEOUT, "scanner activity probe timed out on first attempt; reconnecting");
+                client.prepare_retry().await;
+            }
         }
-        Err(_) => {
-            debug!(peer = host, timeout = ?SCANNER_ACTIVITY_PROBE_TIMEOUT, "scanner activity probe timed out on first attempt; reconnecting");
-            client.prepare_retry().await;
-        }
-    }
 
-    match timeout(SCANNER_ACTIVITY_PROBE_TIMEOUT, client.scanner_activity()).await {
-        Ok(result) => result,
-        Err(_) => {
-            client.evict_connection().await;
-            Err(Error::Timeout)
+        match timeout(SCANNER_ACTIVITY_PROBE_TIMEOUT, client.scanner_activity()).await {
+            Ok(result) => result,
+            Err(_) => {
+                client.evict_connection().await;
+                Err(Error::Timeout)
+            }
         }
-    }
+    })
 }
 
-async fn scanner_dirty_usage_snapshot_with_retry(client: &PeerRestClient, host: &str) -> Result<ScannerPeerDirtyUsageSnapshot> {
-    let first = timeout(SCANNER_ACTIVITY_PROBE_TIMEOUT, client.scanner_dirty_usage_snapshot()).await;
-    let should_retry = match &first {
-        Ok(Ok(_)) => false,
-        Ok(Err(err)) => scanner_activity_should_retry(Some(err), false),
-        Err(_) => scanner_activity_should_retry(None, true),
-    };
+fn scanner_dirty_usage_snapshot_with_retry<'a>(
+    client: &'a PeerRestClient,
+    host: &'a str,
+) -> BoxFuture<'a, Result<ScannerPeerDirtyUsageSnapshot>> {
+    Box::pin(async move {
+        let first = timeout(SCANNER_ACTIVITY_PROBE_TIMEOUT, client.scanner_dirty_usage_snapshot()).await;
+        let should_retry = match &first {
+            Ok(Ok(_)) => false,
+            Ok(Err(err)) => scanner_activity_should_retry(Some(err), false),
+            Err(_) => scanner_activity_should_retry(None, true),
+        };
 
-    match first {
-        Ok(Ok(snapshot)) => return Ok(snapshot),
-        Ok(Err(err)) if !should_retry => return Err(err),
-        Ok(Err(err)) => {
-            debug!(
-                event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                result = "retrying",
-                capability = "scanner_dirty_usage_snapshot",
-                peer = host,
-                error = %err,
-                "notification capability probe retrying"
-            );
-            client.prepare_retry().await;
+        match first {
+            Ok(Ok(snapshot)) => return Ok(snapshot),
+            Ok(Err(err)) if !should_retry => return Err(err),
+            Ok(Err(err)) => {
+                debug!(
+                    event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                    result = "retrying",
+                    capability = "scanner_dirty_usage_snapshot",
+                    peer = host,
+                    error = %err,
+                    "notification capability probe retrying"
+                );
+                client.prepare_retry().await;
+            }
+            Err(_) => {
+                debug!(
+                    event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                    result = "retrying",
+                    capability = "scanner_dirty_usage_snapshot",
+                    peer = host,
+                    timeout = ?SCANNER_ACTIVITY_PROBE_TIMEOUT,
+                    "notification capability probe retrying"
+                );
+                client.prepare_retry().await;
+            }
         }
-        Err(_) => {
-            debug!(
-                event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                result = "retrying",
-                capability = "scanner_dirty_usage_snapshot",
-                peer = host,
-                timeout = ?SCANNER_ACTIVITY_PROBE_TIMEOUT,
-                "notification capability probe retrying"
-            );
-            client.prepare_retry().await;
-        }
-    }
 
-    match timeout(SCANNER_ACTIVITY_PROBE_TIMEOUT, client.scanner_dirty_usage_snapshot()).await {
-        Ok(result) => result,
-        Err(_) => {
-            client.evict_connection().await;
-            Err(Error::Timeout)
+        match timeout(SCANNER_ACTIVITY_PROBE_TIMEOUT, client.scanner_dirty_usage_snapshot()).await {
+            Ok(result) => result,
+            Err(_) => {
+                client.evict_connection().await;
+                Err(Error::Timeout)
+            }
         }
-    }
+    })
 }
 
 #[allow(dead_code, reason = "asserted by this file's tests (backlog#1823)")]
-async fn call_peer_with_timeout<F, Fut>(
+fn call_peer_with_timeout<'a, F, Fut>(
     timeout_dur: Duration,
-    host_label: &str,
+    host_label: &'a str,
     op: F,
-    fallback: impl FnOnce() -> ServerProperties,
-) -> ServerProperties
+    fallback: impl FnOnce() -> ServerProperties + Send + 'a,
+) -> BoxFuture<'a, ServerProperties>
 where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<ServerProperties>> + Send,
+    F: FnOnce() -> Fut + Send + 'a,
+    Fut: Future<Output = Result<ServerProperties>> + Send + 'a,
 {
-    match timeout(timeout_dur, op()).await {
-        Ok(Ok(info)) => info,
-        Ok(Err(err)) => {
-            warn!("peer {host_label} server_info failed: {err}");
-            fallback()
+    Box::pin(async move {
+        match timeout(timeout_dur, op()).await {
+            Ok(Ok(info)) => info,
+            Ok(Err(err)) => {
+                warn!("peer {host_label} server_info failed: {err}");
+                fallback()
+            }
+            Err(_) => {
+                warn!("peer {host_label} server_info timed out after {:?}", timeout_dur);
+                fallback()
+            }
         }
-        Err(_) => {
-            warn!("peer {host_label} server_info timed out after {:?}", timeout_dur);
-            fallback()
-        }
-    }
+    })
 }
 
 fn storage_info_observation(
@@ -3969,9 +4692,13 @@ fn handle_peer_failure(
         .filter(|_| last_success.is_some_and(|(_, when)| when.elapsed() < STORAGE_INFO_CACHE_MAX_AGE))
         .and_then(|cache| cache.last_storage_info.clone());
     let cached = historical.is_some();
-    let mut info = historical.unwrap_or_else(|| StorageInfo {
-        disks: synthesized_disks(host, endpoints, ItemState::Unknown),
-        ..Default::default()
+    let mut info = historical.unwrap_or_else(|| {
+        let mut disks = synthesized_disks(host, endpoints, ItemState::Unknown);
+        restore_provisioned_drive_totals(&mut disks, cache.as_ref().and_then(|cache| cache.last_storage_info.as_ref()));
+        StorageInfo {
+            disks,
+            ..Default::default()
+        }
     });
     if let Some(cache) = &mut cache {
         cache.storage_failures = cache.storage_failures.saturating_add(1);
@@ -3989,11 +4716,12 @@ fn handle_peer_failure(
         }
     }
     for disk in &mut info.disks {
+        let has_capacity = disk.has_capacity_observation();
         disk.state = rustfs_madmin::ITEM_UNKNOWN.to_string();
         disk.runtime_state = Some(rustfs_madmin::ITEM_UNKNOWN.to_string());
         disk.offline_duration_seconds = None;
-        disk.capacity_observation_source = Some(if cached { "snapshot" } else { "missing" }.to_string());
-        disk.capacity_observation_age_seconds = if cached {
+        disk.capacity_observation_source = Some(if has_capacity { "snapshot" } else { "missing" }.to_string());
+        disk.capacity_observation_age_seconds = if has_capacity {
             disk.capacity_observation_age_seconds
                 .zip(last_success)
                 .map(|(age, (_, when))| age.saturating_add(when.elapsed().as_secs()))
@@ -4010,6 +4738,32 @@ fn handle_peer_failure(
     )];
     info.observations[0].error_code = Some(format!("{:?}", error.code()));
     Some(info)
+}
+
+fn restore_provisioned_drive_totals(disks: &mut [rustfs_madmin::Disk], previous: Option<&StorageInfo>) {
+    let Some(previous) = previous else {
+        return;
+    };
+    let mut totals = None;
+    for disk in disks.iter_mut().filter(|disk| !disk.has_capacity_observation()) {
+        let totals = totals.get_or_insert_with(|| {
+            previous
+                .disks
+                .iter()
+                .filter_map(|disk| {
+                    let total = if disk.has_capacity_observation() {
+                        disk.total_space
+                    } else {
+                        disk.last_known_total_space?
+                    };
+                    Some(((disk.endpoint.as_str(), disk.pool_index, disk.set_index, disk.disk_index), total))
+                })
+                .collect::<HashMap<_, _>>()
+        });
+        disk.last_known_total_space = totals
+            .get(&(disk.endpoint.as_str(), disk.pool_index, disk.set_index, disk.disk_index))
+            .copied();
+    }
 }
 
 fn normalize_and_cache_peer_storage_info(cache: Option<&Mutex<PeerAdminCache>>, host: &str, info: &mut StorageInfo) {
@@ -4051,6 +4805,7 @@ fn normalize_and_cache_peer_storage_info(cache: Option<&Mutex<PeerAdminCache>>, 
             "Storage inventory probe recovered"
         );
     }
+    restore_provisioned_drive_totals(&mut info.disks, c.last_storage_info.as_ref());
     c.last_storage_info = Some(info.clone());
     c.last_storage_success = Some(last_success);
     c.storage_failures = 0;
@@ -4083,55 +4838,59 @@ enum PeerServerInfoProbeFailure {
 /// `is_online()` is a pure atomic read of the heartbeat tracker (independent of
 /// the admin `server_info` RPC that just failed). Returns `None` when the store
 /// is not initialized or the host owns no drives in the topology.
-async fn peer_disk_health(host: &str) -> Option<PeerDiskHealth> {
-    let store = runtime_sources::object_store_handle()?;
+fn peer_disk_health(host: &str) -> BoxFuture<'_, Option<PeerDiskHealth>> {
+    Box::pin(async move {
+        let store = runtime_sources::object_store_handle()?;
 
-    let mut disks = Vec::new();
-    let mut any_online = false;
-    for sets in store.pools.iter() {
-        for set in sets.disk_set.iter() {
-            let guard = set.disks.read().await;
-            for (idx, slot) in guard.iter().enumerate() {
-                let Some(ep) = set.set_endpoints.get(idx) else {
-                    continue;
-                };
-                if !endpoint_host_matches(host, &ep.host_port()) {
-                    continue;
+        let mut disks = Vec::new();
+        let mut any_online = false;
+        for sets in store.pools.iter() {
+            for set in sets.disk_set.iter() {
+                let guard = set.disks.read().await;
+                for (idx, slot) in guard.iter().enumerate() {
+                    let Some(ep) = set.set_endpoints.get(idx) else {
+                        continue;
+                    };
+                    if !endpoint_host_matches(host, &ep.host_port()) {
+                        continue;
+                    }
+                    let online = match slot {
+                        Some(disk) => disk.is_online().await,
+                        None => false,
+                    };
+                    any_online |= online;
+                    // A live drive is counted online via the DriveState "ok" string;
+                    // a faulty one is counted offline. This keeps a degraded member's
+                    // drives in the real online/offline buckets.
+                    disks.push(rustfs_madmin::Disk {
+                        endpoint: ep.to_string(),
+                        state: if online {
+                            rustfs_heal_contracts::heal_channel::DriveState::Ok.to_string()
+                        } else {
+                            ItemState::Offline.to_string().to_owned()
+                        },
+                        pool_index: ep.pool_idx,
+                        set_index: ep.set_idx,
+                        disk_index: ep.disk_idx,
+                        ..Default::default()
+                    });
                 }
-                let online = match slot {
-                    Some(disk) => disk.is_online().await,
-                    None => false,
-                };
-                any_online |= online;
-                // A live drive is counted online via the DriveState "ok" string;
-                // a faulty one is counted offline. This keeps a degraded member's
-                // drives in the real online/offline buckets.
-                disks.push(rustfs_madmin::Disk {
-                    endpoint: ep.to_string(),
-                    state: if online {
-                        rustfs_heal_contracts::heal_channel::DriveState::Ok.to_string()
-                    } else {
-                        ItemState::Offline.to_string().to_owned()
-                    },
-                    pool_index: ep.pool_idx,
-                    set_index: ep.set_idx,
-                    disk_index: ep.disk_idx,
-                    ..Default::default()
-                });
             }
         }
-    }
 
-    if disks.is_empty() {
-        None
-    } else {
-        Some(PeerDiskHealth { any_online, disks })
-    }
+        if disks.is_empty() {
+            None
+        } else {
+            Some(PeerDiskHealth { any_online, disks })
+        }
+    })
 }
 
-async fn peer_disk_health_with_deadline(host: &str, deadline: Instant) -> Option<PeerDiskHealth> {
-    let remaining = remaining_admin_peer_probe_timeout(deadline)?;
-    timeout(remaining, peer_disk_health(host)).await.ok().flatten()
+fn peer_disk_health_with_deadline(host: &str, deadline: Instant) -> BoxFuture<'_, Option<PeerDiskHealth>> {
+    Box::pin(async move {
+        let remaining = remaining_admin_peer_probe_timeout(deadline)?;
+        timeout(remaining, peer_disk_health(host)).await.ok().flatten()
+    })
 }
 
 /// Handle a peer failure for server_info: return cached data if available, or
@@ -4535,6 +5294,8 @@ mod tests {
 
     #[test]
     fn cross_pool_policy_versions_authorize_only_their_supported_protocols() {
+        assert!(sharded_quota_policy(BTreeMap::new(), 5).is_err());
+        assert!(sharded_quota_policy(BTreeMap::new(), 6).is_ok());
         let peers = BTreeMap::from([("node-b:9000".to_string(), Uuid::new_v4())]);
         let (generic_v2, journal_v2, decommission_v2, reconcile_v2) = cross_pool_fence_policy_results(peers.clone(), 2);
         assert!(generic_v2.is_ok(), "v2 remains valid for existing cross-pool fencing");
@@ -4926,6 +5687,194 @@ mod tests {
         assert!(!task.await.expect("proof wait must observe cancellation"));
         assert_eq!(checks.load(Ordering::SeqCst), 1);
         assert_eq!(tokio::time::Instant::now(), cancelled_at);
+    }
+
+    #[tokio::test]
+    async fn acquire_or_probe_cross_pool_fence_fleet_proof_warms_cold_cache_on_demand() {
+        let slot = Arc::new(std::sync::RwLock::new(FleetCapabilityProofState::default()));
+        let singleflight = Arc::new(tokio::sync::Mutex::new(()));
+        let topology = Arc::new("topology-a".to_string());
+        let expected_peers = BTreeMap::from([
+            ("peer-a:9000".to_string(), Uuid::new_v4()),
+            ("peer-b:9000".to_string(), Uuid::new_v4()),
+        ]);
+
+        assert!(
+            acquire_fleet_capability_proof_from(&slot.read().expect("slot readable"), "topology-a", Instant::now()).is_none(),
+            "slot must start cold before on-demand probe"
+        );
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let token = acquire_or_probe_cross_pool_fence_fleet_proof_with(
+            &slot,
+            &singleflight,
+            Duration::from_secs(2),
+            || Some(Arc::clone(&topology)),
+            {
+                let probe_calls = Arc::clone(&probe_calls);
+                let expected_peers = expected_peers.clone();
+                move |probed_topology| {
+                    let probe_calls = Arc::clone(&probe_calls);
+                    let expected_peers = expected_peers.clone();
+                    async move {
+                        assert_eq!(probed_topology, "topology-a");
+                        probe_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok((expected_peers, LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION))
+                    }
+                }
+            },
+        )
+        .await
+        .expect("cold slot must warm immediately on demand with healthy peers");
+        assert_eq!(token.0.topology_fingerprint, "topology-a");
+        assert_eq!(token.0.peer_epochs.as_ref(), &expected_peers);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        let cached_token = acquire_or_probe_cross_pool_fence_fleet_proof_with(
+            &slot,
+            &singleflight,
+            Duration::from_secs(2),
+            || Some(Arc::clone(&topology)),
+            {
+                let probe_calls = Arc::clone(&probe_calls);
+                move |_| {
+                    let probe_calls = Arc::clone(&probe_calls);
+                    async move {
+                        probe_calls.fetch_add(1, Ordering::SeqCst);
+                        Err(Error::other("fast path must not re-probe a warm slot"))
+                    }
+                }
+            },
+        )
+        .await
+        .expect("warm slot must return cached proof on fast path");
+        assert!(cached_token == token);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // Concurrent cold-start callers must single-flight onto one fleet probe.
+        let sf_slot = Arc::new(std::sync::RwLock::new(FleetCapabilityProofState::default()));
+        let sf_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let sf_calls = Arc::new(AtomicUsize::new(0));
+        let probe_entered = Arc::new(Notify::new());
+        let release_probe = Arc::new(Notify::new());
+        let caller_a = tokio::spawn({
+            let sf_slot = Arc::clone(&sf_slot);
+            let sf_lock = Arc::clone(&sf_lock);
+            let topology = Arc::clone(&topology);
+            let sf_calls = Arc::clone(&sf_calls);
+            let probe_entered = Arc::clone(&probe_entered);
+            let release_probe = Arc::clone(&release_probe);
+            let expected_peers = expected_peers.clone();
+            async move {
+                acquire_or_probe_cross_pool_fence_fleet_proof_with(
+                    &sf_slot,
+                    &sf_lock,
+                    Duration::from_secs(2),
+                    || Some(Arc::clone(&topology)),
+                    move |_| {
+                        let sf_calls = Arc::clone(&sf_calls);
+                        let probe_entered = Arc::clone(&probe_entered);
+                        let release_probe = Arc::clone(&release_probe);
+                        let expected_peers = expected_peers.clone();
+                        async move {
+                            sf_calls.fetch_add(1, Ordering::SeqCst);
+                            probe_entered.notify_one();
+                            release_probe.notified().await;
+                            Ok((expected_peers, LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION))
+                        }
+                    },
+                )
+                .await
+            }
+        });
+        probe_entered.notified().await;
+        let caller_b = tokio::spawn({
+            let sf_slot = Arc::clone(&sf_slot);
+            let sf_lock = Arc::clone(&sf_lock);
+            let topology = Arc::clone(&topology);
+            let sf_calls = Arc::clone(&sf_calls);
+            let expected_peers = expected_peers.clone();
+            async move {
+                acquire_or_probe_cross_pool_fence_fleet_proof_with(
+                    &sf_slot,
+                    &sf_lock,
+                    Duration::from_secs(2),
+                    || Some(Arc::clone(&topology)),
+                    move |_| {
+                        let sf_calls = Arc::clone(&sf_calls);
+                        let expected_peers = expected_peers.clone();
+                        async move {
+                            sf_calls.fetch_add(1, Ordering::SeqCst);
+                            Ok((expected_peers, LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION))
+                        }
+                    },
+                )
+                .await
+            }
+        });
+        tokio::task::yield_now().await;
+        release_probe.notify_one();
+        let token_a = caller_a.await.expect("caller_a join").expect("caller_a receives proof");
+        let token_b = caller_b.await.expect("caller_b join").expect("caller_b receives proof");
+        assert!(token_a == token_b);
+        assert_eq!(sf_calls.load(Ordering::SeqCst), 1, "concurrent cold callers must share one probe");
+
+        // Fail-closed check: a recorded topology_conflict must return None immediately without probing.
+        mark_fleet_capability_topology_conflict(&slot);
+        let conflict_probe_calls = Arc::new(AtomicUsize::new(0));
+        let conflicted = acquire_or_probe_cross_pool_fence_fleet_proof_with(
+            &slot,
+            &singleflight,
+            Duration::from_secs(2),
+            || Some(Arc::clone(&topology)),
+            {
+                let conflict_probe_calls = Arc::clone(&conflict_probe_calls);
+                let expected_peers = expected_peers.clone();
+                move |_| {
+                    let conflict_probe_calls = Arc::clone(&conflict_probe_calls);
+                    let expected_peers = expected_peers.clone();
+                    async move {
+                        conflict_probe_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok((expected_peers, LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(conflicted.is_none(), "topology_conflict must fail closed");
+        assert_eq!(
+            conflict_probe_calls.load(Ordering::SeqCst),
+            0,
+            "topology_conflict must not issue an on-demand probe"
+        );
+
+        // A topology_conflict recorded while a probe is in flight must also fail closed without publishing.
+        let inflight_slot = Arc::new(std::sync::RwLock::new(FleetCapabilityProofState::default()));
+        let inflight_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let inflight_result = acquire_or_probe_cross_pool_fence_fleet_proof_with(
+            &inflight_slot,
+            &inflight_lock,
+            Duration::from_secs(2),
+            || Some(Arc::clone(&topology)),
+            {
+                let inflight_slot = Arc::clone(&inflight_slot);
+                let expected_peers = expected_peers.clone();
+                move |_| {
+                    let inflight_slot = Arc::clone(&inflight_slot);
+                    let expected_peers = expected_peers.clone();
+                    async move {
+                        mark_fleet_capability_topology_conflict(&inflight_slot);
+                        Ok((expected_peers, LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(inflight_result.is_none(), "in-flight topology_conflict must fail closed");
+        assert!(
+            inflight_slot.read().expect("slot readable").proof.is_none(),
+            "in-flight topology_conflict must prevent proof publication"
+        );
     }
 
     #[test]
@@ -6575,6 +7524,7 @@ mod tests {
             disks: vec![rustfs_madmin::Disk {
                 endpoint: "disk-0".to_string(),
                 state: "ok".to_string(),
+                total_space: 100,
                 ..Default::default()
             }],
             ..Default::default()
@@ -6602,6 +7552,70 @@ mod tests {
         assert_eq!(info.observations[0].status, StorageInfoProbeStatus::Failed);
         assert!(info.observations[0].last_success_unix_millis.is_some());
         assert_eq!(cache.lock().unwrap().storage_failures, 1);
+    }
+
+    #[test]
+    fn expired_peer_inventory_retains_only_matching_slot_provisioned_capacity() {
+        use crate::layout::endpoint::Endpoint;
+        use crate::layout::endpoints::PoolEndpoints;
+
+        let host = "peer-1:9000";
+        let mut endpoint = Endpoint::try_from("http://peer-1:9000/data").expect("endpoint");
+        endpoint.pool_idx = 0;
+        endpoint.set_idx = 0;
+        endpoint.disk_idx = 0;
+        let disk = rustfs_madmin::Disk {
+            endpoint: endpoint.to_string(),
+            total_space: 100,
+            available_space: 60,
+            capacity_observation_source: Some("live_probe".into()),
+            ..Default::default()
+        };
+        let cache = Mutex::new(PeerAdminCache::new());
+        normalize_and_cache_peer_storage_info(
+            Some(&cache),
+            host,
+            &mut StorageInfo {
+                disks: vec![disk.clone()],
+                ..Default::default()
+            },
+        );
+
+        // The peer can respond successfully before it can probe the disk again.
+        let mut partial = StorageInfo {
+            disks: vec![rustfs_madmin::Disk {
+                total_space: 0,
+                available_space: 0,
+                capacity_observation_source: Some("missing".into()),
+                ..disk
+            }],
+            ..Default::default()
+        };
+        normalize_and_cache_peer_storage_info(Some(&cache), host, &mut partial);
+        assert_eq!(partial.disks[0].last_known_total_space, Some(100));
+
+        cache.lock().expect("age cache").last_storage_success =
+            Some((SystemTime::now() - Duration::from_secs(61), Instant::now() - Duration::from_secs(61)));
+        let mut replacement = Endpoint::try_from("http://peer-1:9000/replacement").expect("replacement endpoint");
+        replacement.pool_idx = 0;
+        replacement.set_idx = 0;
+        replacement.disk_idx = 1;
+        let endpoints = EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 2,
+            endpoints: vec![endpoint, replacement].into(),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]);
+        let expired = handle_peer_failure(Some(&cache), host, &endpoints, &Error::Timeout).expect("expired probe");
+        assert!(!expired.observations[0].cached);
+        assert_eq!(expired.disks.len(), 2);
+        assert_eq!(expired.disks[0].last_known_total_space, Some(100));
+        assert_eq!(expired.disks[0].total_space, 0);
+        assert_eq!(expired.disks[0].available_space, 0);
+        assert_eq!(expired.disks[0].capacity_observation_source.as_deref(), Some("missing"));
+        assert_eq!(expired.disks[1].last_known_total_space, None);
     }
 
     #[test]

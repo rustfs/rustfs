@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::sys::{ScannerClock as _, ScannerInstant, ScannerRuntime};
 use rustfs_scanner_metrics::metrics::RemoteScanProgress;
 use std::sync::{
     Arc, OnceLock,
@@ -77,7 +78,7 @@ pub(crate) enum ScannerCycleBudgetReason {
 #[derive(Clone, Copy, Debug)]
 struct ScannerCycleBudgetStop {
     reason: ScannerCycleBudgetReason,
-    at: Instant,
+    at: ScannerInstant,
 }
 
 pub struct ScannerCycleBudget {
@@ -91,8 +92,9 @@ pub struct ScannerCycleBudget {
     production_drain_grace: AtomicBool,
     token: CancellationToken,
     stop: Arc<OnceLock<ScannerCycleBudgetStop>>,
-    started_at: Instant,
-    deadline: Option<Instant>,
+    started_at: ScannerInstant,
+    deadline: Option<ScannerInstant>,
+    runtime: ScannerRuntime,
     max_duration: Option<Duration>,
     max_objects: Option<u64>,
     max_directories: Option<u64>,
@@ -115,18 +117,55 @@ pub struct ScannerCycleBudget {
 impl ScannerCycleBudget {
     #[cfg(test)]
     pub(crate) fn new(parent: &CancellationToken, config: ScannerCycleBudgetConfig) -> Arc<Self> {
-        Self::new_inner(parent, config, false, false, None, false)
+        Self::new_inner(parent, config, false, false, None, false, ScannerRuntime::prod())
     }
 
     pub(crate) fn new_with_progress_tracking(parent: &CancellationToken, config: ScannerCycleBudgetConfig) -> Arc<Self> {
-        Self::new_inner(parent, config, true, true, None, false)
+        Self::new_inner(parent, config, true, true, None, false, ScannerRuntime::prod())
     }
 
     pub(crate) fn new_with_runtime_progress_tracking(parent: &CancellationToken, config: ScannerCycleBudgetConfig) -> Arc<Self> {
         let track_progress = config.max_duration.is_some();
-        Self::new_inner(parent, config, track_progress, false, None, false)
+        Self::new_inner(parent, config, track_progress, false, None, false, ScannerRuntime::prod())
     }
 
+    /// Construct a cycle budget driven by an explicit [`ScannerRuntime`] for
+    /// deterministic virtual-time simulations.
+    #[cfg(feature = "dst")]
+    pub fn new_for_dst(
+        parent: &CancellationToken,
+        max_duration: Option<Duration>,
+        max_objects: Option<u64>,
+        runtime: ScannerRuntime,
+    ) -> Arc<Self> {
+        Self::new_inner(
+            parent,
+            ScannerCycleBudgetConfig {
+                max_duration,
+                max_objects,
+                ..ScannerCycleBudgetConfig::default()
+            },
+            true,
+            true,
+            None,
+            false,
+            runtime,
+        )
+    }
+
+    /// Access the clock/timer runtime bound to this cycle budget.
+    #[inline(always)]
+    pub fn runtime(&self) -> &ScannerRuntime {
+        &self.runtime
+    }
+
+    /// Whether this budget (or an ancestor budget) has stopped.
+    #[cfg(feature = "dst")]
+    pub fn is_exhausted(&self) -> bool {
+        self.budget_elapsed()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         parent: &CancellationToken,
         config: ScannerCycleBudgetConfig,
@@ -134,10 +173,11 @@ impl ScannerCycleBudget {
         track_unbounded_counts: bool,
         cycle_budget: Option<Arc<ScannerCycleBudget>>,
         source_turn: bool,
+        runtime: ScannerRuntime,
     ) -> Arc<Self> {
         let token = parent.child_token();
         let stop = Arc::new(OnceLock::new());
-        let started_at = Instant::now();
+        let started_at = runtime.now_instant();
         let deadline = config.max_duration.map(|duration| match started_at.checked_add(duration) {
             Some(deadline) => deadline,
             // Runtime config rejects this range, but keep programmatic callers
@@ -150,11 +190,12 @@ impl ScannerCycleBudget {
             let token_wait = token.clone();
             let token_cancel = token.clone();
             let stop = stop.clone();
+            let timer_runtime = runtime.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     _ = parent.cancelled() => {}
                     _ = token_wait.cancelled() => {}
-                    _ = tokio::time::sleep_until(deadline) => {
+                    _ = timer_runtime.sleep_until(deadline) => {
                         Self::cancel_for_reason(&stop, &token_cancel, ScannerCycleBudgetReason::Runtime, deadline);
                     }
                 }
@@ -176,6 +217,7 @@ impl ScannerCycleBudget {
             stop,
             started_at,
             deadline,
+            runtime,
             max_duration: config.max_duration,
             max_objects: config.max_objects,
             max_directories: config.max_directories,
@@ -213,6 +255,7 @@ impl ScannerCycleBudget {
             self.track_unbounded_counts,
             Some(self.clone()),
             false,
+            self.runtime.clone(),
         );
         let token = budget.token();
         (budget, token)
@@ -239,7 +282,15 @@ impl ScannerCycleBudget {
             bucket_quantum: Some(quantum),
             ..quantum.into()
         };
-        let budget = Self::new_inner(ctx, config, self.track_progress, self.track_unbounded_counts, Some(self.clone()), true);
+        let budget = Self::new_inner(
+            ctx,
+            config,
+            self.track_progress,
+            self.track_unbounded_counts,
+            Some(self.clone()),
+            true,
+            self.runtime.clone(),
+        );
         let token = budget.token();
         (budget, token)
     }
@@ -293,7 +344,13 @@ impl ScannerCycleBudget {
     /// The first budget stop owns the entire drain window. Repeated stops and
     /// later control-plane phases cannot restart it.
     pub(crate) fn drain_deadline(&self, grace: Duration) -> Option<Instant> {
+        #[cfg(not(feature = "dst"))]
         let own = self.stop.get().map(|stop| stop.at + grace);
+        #[cfg(feature = "dst")]
+        let own = self
+            .stop
+            .get()
+            .and_then(|stop| stop.at.as_tokio().map(|instant| instant + grace));
         let parent = self.parent.as_ref().and_then(|parent| parent.drain_deadline(grace));
         minimum_limit(own, parent)
     }
@@ -330,7 +387,7 @@ impl ScannerCycleBudget {
     pub(crate) async fn wait_for_stop(&self) {
         let runtime = async {
             match self.deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                Some(deadline) => self.runtime.sleep_until(deadline).await,
                 None => std::future::pending::<()>().await,
             }
         };
@@ -347,6 +404,10 @@ impl ScannerCycleBudget {
 
     pub(crate) fn max_duration(&self) -> Option<Duration> {
         self.max_duration
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.started_at.elapsed()
     }
 
     pub(crate) fn cancel_for_runtime(&self) {
@@ -371,7 +432,7 @@ impl ScannerCycleBudget {
     pub(crate) fn remaining_config(&self) -> ScannerCycleBudgetConfig {
         let max_duration = self
             .max_duration
-            .map(|duration| duration.saturating_sub(self.started_at.elapsed()));
+            .map(|duration| duration.saturating_sub(self.runtime.elapsed(self.started_at)));
         if max_duration.is_some_and(|duration| duration.is_zero()) {
             self.cancel_for(ScannerCycleBudgetReason::Runtime);
         }
@@ -426,7 +487,7 @@ impl ScannerCycleBudget {
     }
 
     pub(crate) fn progress_age(&self) -> Duration {
-        let elapsed_millis = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let elapsed_millis = u64::try_from(self.runtime.elapsed(self.started_at).as_millis()).unwrap_or(u64::MAX);
         let last_progress = self.last_progress_millis.load(Ordering::Relaxed);
         Duration::from_millis(elapsed_millis.saturating_sub(last_progress))
     }
@@ -437,7 +498,7 @@ impl ScannerCycleBudget {
         if event == 0 || (event != 1 && !event.is_multiple_of(PROGRESS_CLOCK_SAMPLE_INTERVAL)) {
             return;
         }
-        let elapsed_millis = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let elapsed_millis = u64::try_from(self.runtime.elapsed(self.started_at).as_millis()).unwrap_or(u64::MAX);
         self.last_progress_millis.store(elapsed_millis, Ordering::Relaxed);
     }
 
@@ -564,7 +625,7 @@ impl ScannerCycleBudget {
     }
 
     fn cancel_for(&self, reason: ScannerCycleBudgetReason) {
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         let at = if reason == ScannerCycleBudgetReason::Runtime {
             self.deadline.map_or(now, |deadline| deadline.min(now))
         } else {
@@ -577,7 +638,7 @@ impl ScannerCycleBudget {
         stop: &OnceLock<ScannerCycleBudgetStop>,
         token: &CancellationToken,
         reason: ScannerCycleBudgetReason,
-        at: Instant,
+        at: ScannerInstant,
     ) {
         // Publish the reason and timestamp atomically before cancelling walks.
         // A second reason must never extend the original drain window.

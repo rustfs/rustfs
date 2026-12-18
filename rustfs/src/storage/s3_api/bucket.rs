@@ -52,12 +52,18 @@ pub(crate) struct ListObjectVersionsParams {
     pub delimiter: Option<String>,
     pub key_marker: Option<String>,
     pub version_id_marker: Option<String>,
+    /// The requested page size, echoed in the response as AWS does.
     pub max_keys: i32,
+    /// The page size the store is asked for: `max_keys` capped at 1000 entries.
+    pub page_size: i32,
 }
 #[derive(Debug)]
 pub(crate) struct ListObjectsV2Params {
     pub prefix: String,
+    /// The requested page size, echoed in the response as AWS does.
     pub max_keys: i32,
+    /// The page size the store is asked for: `max_keys` capped at 1000 entries.
+    pub page_size: i32,
     pub delimiter: Option<String>,
     pub response_start_after: Option<String>,
     pub start_after_for_query: Option<String>,
@@ -90,7 +96,7 @@ pub(crate) fn parse_list_object_versions_params(
     if max_keys < 0 {
         return Err(S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid max keys".to_string()));
     }
-    let max_keys = normalize_max_keys(max_keys);
+    let page_size = normalize_max_keys(max_keys);
 
     Ok(ListObjectVersionsParams {
         prefix,
@@ -98,6 +104,7 @@ pub(crate) fn parse_list_object_versions_params(
         key_marker,
         version_id_marker,
         max_keys,
+        page_size,
     })
 }
 
@@ -119,7 +126,7 @@ pub(crate) fn parse_list_objects_v2_params(
     if max_keys < 0 {
         return Err(S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid max keys".to_string()));
     }
-    let max_keys = normalize_max_keys(max_keys);
+    let page_size = normalize_max_keys(max_keys);
 
     let delimiter = delimiter.filter(|v| !v.is_empty());
 
@@ -138,6 +145,7 @@ pub(crate) fn parse_list_objects_v2_params(
     Ok(ListObjectsV2Params {
         prefix,
         max_keys,
+        page_size,
         delimiter,
         response_start_after,
         start_after_for_query,
@@ -173,6 +181,7 @@ mod tests {
         assert_eq!(parsed.key_marker, None);
         assert_eq!(parsed.version_id_marker, None);
         assert_eq!(parsed.max_keys, 1000);
+        assert_eq!(parsed.page_size, 1000);
     }
 
     #[test]
@@ -208,6 +217,7 @@ mod tests {
 
         assert_eq!(parsed.prefix, String::new());
         assert_eq!(parsed.max_keys, 1000);
+        assert_eq!(parsed.page_size, 1000);
         assert_eq!(parsed.delimiter, None);
         assert_eq!(parsed.response_start_after, Some(String::new()));
         assert_eq!(parsed.start_after_for_query, None);
@@ -216,17 +226,19 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_list_objects_v2_params_caps_large_max_keys() {
+    fn test_parse_list_objects_v2_params_caps_the_page_but_keeps_the_requested_max_keys() {
         let parsed = parse_list_objects_v2_params(None, None, Some(1001), None, None).expect("parse should succeed");
 
-        assert_eq!(parsed.max_keys, 1000);
+        assert_eq!(parsed.max_keys, 1001, "the response echoes what the client asked for");
+        assert_eq!(parsed.page_size, 1000, "the store is asked for at most a full page");
     }
 
     #[test]
-    fn test_parse_list_object_versions_params_caps_large_max_keys() {
+    fn test_parse_list_object_versions_params_caps_the_page_but_keeps_the_requested_max_keys() {
         let parsed = parse_list_object_versions_params(None, None, None, None, Some(1001)).expect("parse should succeed");
 
-        assert_eq!(parsed.max_keys, 1000);
+        assert_eq!(parsed.max_keys, 1001, "the response echoes what the client asked for");
+        assert_eq!(parsed.page_size, 1000, "the store is asked for at most a full page");
     }
 
     #[test]

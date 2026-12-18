@@ -91,7 +91,7 @@ mod tests {
             .ok_or("empty upload must return one page")??;
         assert!(empty.parts().is_empty());
         assert_eq!(empty.is_truncated(), Some(false));
-        assert_eq!(empty.next_part_number_marker(), None);
+        assert_eq!(empty.next_part_number_marker(), Some("0"));
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(30), empty_pages.next())
                 .await?
@@ -138,9 +138,12 @@ mod tests {
                 page_count += 1;
                 let truncated = page_count < expected_pages;
                 assert_eq!(page.is_truncated(), Some(truncated));
-                let last_part = page.parts().last().and_then(|part| part.part_number());
-                let expected_marker = truncated.then(|| last_part.expect("truncated page must contain parts").to_string());
-                assert_eq!(page.next_part_number_marker(), expected_marker.as_deref());
+                let expected_marker = page
+                    .parts()
+                    .last()
+                    .and_then(|part| part.part_number())
+                    .map_or_else(|| "0".to_owned(), |part| part.to_string());
+                assert_eq!(page.next_part_number_marker(), Some(expected_marker.as_str()));
                 listed_parts.extend(
                     page.parts()
                         .iter()
@@ -161,13 +164,13 @@ mod tests {
             .page_size(1)
             .stop_on_duplicate_token(false)
             .send();
-        for (part_number, next_marker) in [(3, Some("3")), (10, None)] {
+        for (part_number, truncated, next_marker) in [(3, true, Some("3")), (10, false, Some("10"))] {
             let page = tokio::time::timeout(std::time::Duration::from_secs(30), resumed_pages.next())
                 .await?
                 .ok_or("parts above a missing marker must still be listed")??;
             assert_eq!(page.parts().len(), 1);
             assert_eq!(page.parts()[0].part_number(), Some(part_number));
-            assert_eq!(page.is_truncated(), Some(next_marker.is_some()));
+            assert_eq!(page.is_truncated(), Some(truncated));
             assert_eq!(page.next_part_number_marker(), next_marker);
         }
         assert!(

@@ -52,6 +52,23 @@ fn trusted_client_ip<B>(req: &Request<B>) -> Option<IpAddr> {
         .filter(|ip| !ip.is_unspecified())
 }
 
+fn has_query_param(query: Option<&str>, name: &str) -> bool {
+    let Some(query) = query else {
+        return false;
+    };
+    query.split('&').any(|segment| {
+        let key = segment.split_once('=').map_or(segment, |(k, _)| k);
+        key == name
+    })
+}
+
+fn query_param_value<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> {
+    query?.split('&').find_map(|segment| {
+        let (key, value) = segment.split_once('=')?;
+        (key == name).then_some(value)
+    })
+}
+
 /// The request body as the Swift handlers read it: the body the server hands
 /// over, boxed without a `Sync` bound because the handlers only consume it and
 /// never pass it on.
@@ -332,11 +349,8 @@ async fn handle_authenticated_request(
 
     match route {
         SwiftRoute::Account { account, method } => {
-            // Check for bulk-delete query parameter
-            if method == Method::DELETE
-                && let Some(query) = uri_query
-                && query.contains("bulk-delete")
-            {
+            // Check for bulk-delete query parameter (Swift accepts both DELETE and POST)
+            if (method == Method::DELETE || method == Method::POST) && has_query_param(uri_query, "bulk-delete") {
                 // Bulk delete operation — bound request body at the streaming boundary
                 check_declared_body_limit(&headers, super::bulk::MAX_BULK_DELETE_BODY_SIZE, "Bulk delete request body")?;
                 let body_bytes =
@@ -345,7 +359,7 @@ async fn handle_authenticated_request(
                 let body_str = String::from_utf8(Vec::from(body_bytes))
                     .map_err(|e| SwiftError::BadRequest(format!("Invalid UTF-8 in body: {}", e)))?;
 
-                return super::bulk::handle_bulk_delete(&account, body_str, &credentials).await;
+                return super::bulk::handle_bulk_delete_with_headers(&account, body_str, &credentials, &headers).await;
             }
 
             match method {
@@ -402,22 +416,23 @@ async fn handle_authenticated_request(
             match method {
                 Method::PUT => {
                     // Check for bulk extract query parameter
-                    if let Some(query) = uri_query
-                        && let Some(format_str) = query.strip_prefix("extract-archive=")
-                    {
-                        // Bulk extract operation — bound compressed archive body at the streaming boundary
+                    if let Some(format_str) = query_param_value(uri_query, "extract-archive") {
+                        // Bulk extract operation — validate format, declared body bound, and
+                        // container write ACL before buffering the compressed archive body.
                         let format = super::bulk::ArchiveFormat::from_query(format_str)?;
                         check_declared_body_limit(&headers, super::bulk::MAX_BULK_EXTRACT_ARCHIVE_BYTES, "Bulk extract archive")?;
+                        check_container_acl(&account, &container, &credentials, true, &headers).await?;
                         let body_bytes =
                             collect_limited_body(body, super::bulk::MAX_BULK_EXTRACT_ARCHIVE_BYTES, "Bulk extract archive")
                                 .await?;
 
-                        return super::bulk::handle_bulk_extract(
+                        return super::bulk::handle_bulk_extract_with_headers(
                             &account,
                             &container,
                             format,
                             Vec::from(body_bytes),
                             &credentials,
+                            &headers,
                         )
                         .await;
                     }
@@ -1432,27 +1447,33 @@ pub(super) fn generate_trans_id() -> String {
 /// Check container ACL for read or write access
 ///
 /// Returns Ok(()) if access is allowed, Err(SwiftError::Forbidden) if denied
-async fn check_container_acl(
+pub(super) async fn check_container_acl(
     account: &str,
     container: &str,
     credentials: &Credentials,
     is_write: bool,
     headers: &http::HeaderMap,
 ) -> Result<(), SwiftError> {
+    let caller_project_id = super::account::validate_account_access(account, credentials)?;
+    let caller_account = format!("AUTH_{caller_project_id}");
+    let request_user = credentials
+        .claims
+        .as_ref()
+        .and_then(|claims| claims.get("keystone_user_id"))
+        .and_then(|v| v.as_str());
+
     // Get container ACLs
     let acl = container::get_container_acl(account, container, credentials).await?;
 
     if is_write {
-        // Check write access
-        // For now, we don't have user ID in credentials, just account
-        if !acl.check_write_access(account, None) {
+        if !acl.check_write_access(&caller_account, request_user) {
             return Err(SwiftError::Forbidden("Write access denied by container ACL".to_string()));
         }
     } else {
         // Check read access
         let referrer = headers.get("referer").and_then(|h| h.to_str().ok());
 
-        if !acl.check_read_access(Some(account), None, referrer) {
+        if !acl.check_read_access(Some(&caller_account), request_user, referrer) {
             return Err(SwiftError::Forbidden("Read access denied by container ACL".to_string()));
         }
     }
@@ -1854,5 +1875,24 @@ mod tests {
             "stream must stop promptly at the limit, yielded {} chunks",
             yielded.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn query_helpers_match_exact_parameter_names() {
+        use super::{has_query_param, query_param_value};
+
+        assert!(has_query_param(Some("bulk-delete"), "bulk-delete"));
+        assert!(has_query_param(Some("bulk-delete=1"), "bulk-delete"));
+        assert!(has_query_param(Some("foo=bar&bulk-delete"), "bulk-delete"));
+        assert!(!has_query_param(Some("not-bulk-delete=1"), "bulk-delete"));
+        assert!(!has_query_param(None, "bulk-delete"));
+
+        assert_eq!(query_param_value(Some("extract-archive=tar"), "extract-archive"), Some("tar"));
+        assert_eq!(
+            query_param_value(Some("foo=1&extract-archive=tar.gz&bar=2"), "extract-archive"),
+            Some("tar.gz")
+        );
+        assert_eq!(query_param_value(Some("extract-archive-extra=tar"), "extract-archive"), None);
+        assert_eq!(query_param_value(None, "extract-archive"), None);
     }
 }

@@ -19,8 +19,8 @@
 //! Responsible for: the allow/deny decisions and the `ReqInfo` version that `authorize_head_object`,
 //! `authorize_put_object`, `authorize_copy_object`, `authorize_create_multipart_upload` and
 //! `authorize_delete_object` reach for replication requests, against real bucket policies.
-//! Not responsible for: decoding the replication headers from the wire, or the storage use cases
-//! that run after authorization.
+//! Replica marker creation also exercises the delete use case and checks that data versions survive.
+//! The request fixture supplies decoded headers.
 //! Upstream: the owned request fixture and the gating test store. Downstream: `storage::access_owned`.
 
 use crate::storage::access_owned::listing_multipart::{CreateMultipartAuthorization, authorize_create_multipart_upload};
@@ -319,5 +319,157 @@ fn replication_delete_hook_authorizes_the_header_selected_version() {
             )
             .await
             .expect("the protected version survives the denied replica deletes");
+    });
+}
+
+#[test]
+fn replica_marker_creation_preserves_versions_without_delete_object_version() {
+    crate::app::gating_test_env::run_large_stack_test("replica-marker-creation", || async {
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        let bucket = format!("replica-marker-{}", uuid::Uuid::new_v4());
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create versioned bucket");
+        let slot = server_context(store.clone());
+        let usecase = crate::app::object::DefaultObjectUsecase::with_context(slot.installed_app_context());
+        let data = store
+            .put_object(
+                &bucket,
+                "key",
+                &mut crate::storage::PutObjReader::from_vec(b"protected".to_vec()),
+                &crate::storage::ObjectOptions {
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed data version")
+            .version_id
+            .expect("data version")
+            .to_string();
+        let policy = serde_json::json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:DeleteObject","s3:ReplicateDelete"],"Resource":format!("arn:aws:s3:::{bucket}/*")},
+            {"Effect":"Deny","Principal":{"AWS":"*"},"Action":"s3:DeleteObjectVersion","Resource":format!("arn:aws:s3:::{bucket}/*")}
+        ]});
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG,
+                serde_json::to_vec(&policy).expect("encode replication policy"),
+            )
+            .await
+            .expect("publish replication policy");
+
+        let marker = uuid::Uuid::new_v4().to_string();
+        let replica = |prefix: &str, version: &str| {
+            request(Method::DELETE)
+                .req_info()
+                .server_context(&slot)
+                .header(rustfs_utils::http::AMZ_BUCKET_REPLICATION_STATUS, "REPLICA")
+                .header(&format!("x-{prefix}-source-replication-request"), "true")
+                .header(&format!("x-{prefix}-source-version-id"), version)
+                .header(&format!("x-{prefix}-source-deletemarker"), "true")
+        };
+        for prefix in ["rustfs", "minio"] {
+            let mut envelope = replica(prefix, &marker).build();
+            authorize_delete_object(&slot, &mut envelope, &bucket, "key", None)
+                .await
+                .expect("allow a marker creation");
+            assert_eq!(envelope.req_info().expect("request info").version_id.as_deref(), Some(marker.as_str()));
+            let created = usecase
+                .execute_delete_object_fields(envelope, bucket.clone(), "key".to_owned(), None)
+                .await
+                .expect("create or redeliver marker");
+            assert_eq!(created.delete_marker, Some(true));
+            assert_eq!(created.version_id.as_deref(), Some(marker.as_str()));
+        }
+        for (query, header) in [
+            (Some(data.as_str()), marker.as_str()),
+            (Some(marker.as_str()), marker.as_str()),
+            (None, "null"),
+            (None, "00000000-0000-0000-0000-000000000000"),
+        ] {
+            let mut envelope = replica("rustfs", header).build();
+            let denied = authorize_delete_object(&slot, &mut envelope, &bucket, "key", query)
+                .await
+                .expect_err("permanent deletion requires DeleteObjectVersion");
+            assert_eq!(denied.code(), &S3ErrorCode::AccessDenied);
+        }
+        let mut collision = replica("rustfs", &data).build();
+        authorize_delete_object(&slot, &mut collision, &bucket, "key", None)
+            .await
+            .expect("authorize creation only");
+        let err = usecase
+            .execute_delete_object_fields(collision, bucket.clone(), "key".to_owned(), None)
+            .await
+            .expect_err("a creation cannot replace a data version");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        let preserved = store
+            .get_object_info(
+                &bucket,
+                "key",
+                &crate::storage::ObjectOptions {
+                    versioned: true,
+                    version_id: Some(data.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("protected version survives");
+        assert!(!preserved.delete_marker);
+        assert_eq!(preserved.version_id.expect("surviving version").to_string(), data);
+
+        // A legacy grant for permanent version deletion does not authorize
+        // marker creation. An explicit query must still select the version action.
+        let legacy = serde_json::json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:DeleteObjectVersion","s3:ReplicateDelete"],"Resource":format!("arn:aws:s3:::{bucket}/*")}
+        ]});
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG,
+                serde_json::to_vec(&legacy).expect("encode legacy policy"),
+            )
+            .await
+            .expect("publish legacy version-only policy");
+        for prefix in ["rustfs", "minio"] {
+            let mut create = replica(prefix, &marker).build();
+            let denied = authorize_delete_object(&slot, &mut create, &bucket, "key", None)
+                .await
+                .expect_err("marker creation requires DeleteObject");
+            assert_eq!(denied.code(), &S3ErrorCode::AccessDenied);
+            let mut purge = replica(prefix, &marker).build();
+            authorize_delete_object(&slot, &mut purge, &bucket, "key", Some(&marker))
+                .await
+                .expect("explicit version deletion remains authorized");
+        }
+
+        let policy = serde_json::json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:DeleteObject","Resource":format!("arn:aws:s3:::{bucket}/*")}
+        ]});
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG,
+                serde_json::to_vec(&policy).expect("encode plain delete policy"),
+            )
+            .await
+            .expect("withdraw replication permission");
+        let mut denied = replica("rustfs", &uuid::Uuid::new_v4().to_string()).build();
+        authorize_delete_object(&slot, &mut denied, &bucket, "key", None)
+            .await
+            .expect("plain delete is allowed");
+        let err = usecase
+            .execute_delete_object_fields(denied, bucket, "key".to_owned(), None)
+            .await
+            .expect_err("a replica still needs ReplicateDelete");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
     });
 }

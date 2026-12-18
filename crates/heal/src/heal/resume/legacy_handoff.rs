@@ -248,6 +248,7 @@ impl ResumeUtils {
                 throttle: Mutex::new(PersistThrottle::new()),
                 persistence_lock: tokio::sync::Mutex::new(()),
                 state_file: ResumeStateFile::ReplacementIntent,
+                runtime: crate::sys::HealRuntime::prod(),
             };
             manager.publish_new_replacement_intent(None).await?;
             manager.ensure_replacement_intent_seal().await?;

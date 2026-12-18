@@ -24,6 +24,28 @@ pub(super) struct DedupKeyEntry {
     pub(super) representative_request_id: String,
 }
 
+// A canonical ID normally has one queued request. Track extra holders so
+// removing a forced duplicate cannot hide the request that is still queued.
+#[derive(Debug)]
+struct QueuedTaskSources {
+    source: HealRequestSource,
+    duplicates: Vec<HealRequestSource>,
+}
+
+impl QueuedTaskSources {
+    fn remove(&mut self, source: HealRequestSource) -> bool {
+        if self.source == source {
+            let Some(replacement) = self.duplicates.pop() else {
+                return true;
+            };
+            self.source = replacement;
+        } else if let Some(index) = self.duplicates.iter().position(|candidate| *candidate == source) {
+            self.duplicates.swap_remove(index);
+        }
+        false
+    }
+}
+
 /// Priority queue wrapper for heal requests
 /// Uses BinaryHeap for priority-based ordering while maintaining FIFO for same-priority items
 #[derive(Debug)]
@@ -34,6 +56,7 @@ pub(super) struct PriorityHealQueue {
     pub(super) sequence: u64,
     /// Deduplication index for queued requests
     pub(super) dedup_keys: HashMap<String, DedupKeyEntry>,
+    task_sources: HashMap<String, QueuedTaskSources>,
     pub(super) best_effort_queued: usize,
     pub(super) best_effort_queued_by_source: [usize; 3],
     /// Number of MRF/Normal tasks dispatched since a best-effort task ran.
@@ -129,6 +152,10 @@ pub(super) struct CompletedHealStatus {
 }
 
 impl CompletedHealStatus {
+    pub(super) fn retained_at(&self, now: SystemTime) -> bool {
+        now.duration_since(self.completed_at).unwrap_or_default() <= KEEP_HEAL_TASK_STATUS_DURATION
+    }
+
     // Account for owned capacities, including nested drive arrays. Aliases
     // conservatively charge the shared allocation again, keeping both token
     // count and retained payload bounded without a second ownership index.
@@ -270,7 +297,7 @@ impl CompletedHealStatus {
             outcome: Some(Arc::new(outcome)),
             retained_bytes: std::sync::OnceLock::new(),
             result_items_truncated: task.result_items_truncated(),
-            completed_at: SystemTime::now(),
+            completed_at: task.runtime().now_system(),
             seqed_items,
             next_seq,
             min_seq,
@@ -298,6 +325,7 @@ impl PriorityHealQueue {
             heap: BinaryHeap::new(),
             sequence: 0,
             dedup_keys: HashMap::new(),
+            task_sources: HashMap::new(),
             best_effort_queued: 0,
             best_effort_queued_by_source: [0; 3],
             mrf_normal_dispatches_since_best_effort: 0,
@@ -312,8 +340,7 @@ impl PriorityHealQueue {
     #[cfg(test)]
     pub(super) fn pop_next(&mut self) -> Option<HealRequest> {
         self.heap.pop().map(|item| {
-            Self::decrement_or_remove_dedup_key(&mut self.dedup_keys, &item.dedup_key);
-            self.remove_best_effort_count(item.request.source);
+            self.remove_from_indexes(&item);
             item.request
         })
     }
@@ -346,6 +373,13 @@ impl PriorityHealQueue {
             .refcount += 1;
         self.sequence += 1;
         let source = request.source;
+        self.task_sources
+            .entry(request.id.clone())
+            .and_modify(|entry| entry.duplicates.push(source))
+            .or_insert_with(|| QueuedTaskSources {
+                source,
+                duplicates: Vec::new(),
+            });
         self.heap.push(PriorityQueueItem {
             priority: request.priority,
             sequence: self.sequence,
@@ -407,8 +441,7 @@ impl PriorityHealQueue {
         self.heap = retained;
 
         let displaced = displaced.map(|item| {
-            Self::decrement_or_remove_dedup_key(&mut self.dedup_keys, &item.dedup_key);
-            self.remove_best_effort_count(item.request.source);
+            self.remove_from_indexes(&item);
             self.refresh_dedup_representative(&item.dedup_key);
             item.request
         });
@@ -452,8 +485,7 @@ impl PriorityHealQueue {
     #[cfg(test)]
     pub(super) fn pop(&mut self) -> Option<HealRequest> {
         self.heap.pop().map(|item| {
-            Self::decrement_or_remove_dedup_key(&mut self.dedup_keys, &item.dedup_key);
-            self.remove_best_effort_count(item.request.source);
+            self.remove_from_indexes(&item);
             item.request
         })
     }
@@ -482,8 +514,7 @@ impl PriorityHealQueue {
 
         (
             selected.map(|item| {
-                Self::decrement_or_remove_dedup_key(&mut self.dedup_keys, &item.dedup_key);
-                self.remove_best_effort_count(item.request.source);
+                self.remove_from_indexes(&item);
                 item.request
             }),
             skipped,
@@ -559,11 +590,9 @@ impl PriorityHealQueue {
         self.heap = BinaryHeap::from(items);
 
         let chosen = chosen.map(|item| {
-            let request = item.request;
-            Self::decrement_or_remove_dedup_key(&mut self.dedup_keys, &item.dedup_key);
-            self.remove_best_effort_count(request.source);
-            self.record_dispatch(&request);
-            request
+            self.remove_from_indexes(&item);
+            self.record_dispatch(&item.request);
+            item.request
         });
         (chosen, skipped)
     }
@@ -577,6 +606,23 @@ impl PriorityHealQueue {
         {
             self.mrf_normal_dispatches_since_best_effort = self.mrf_normal_dispatches_since_best_effort.saturating_add(1);
         }
+    }
+
+    fn remove_from_indexes(&mut self, item: &PriorityQueueItem) {
+        let request = &item.request;
+        Self::decrement_or_remove_dedup_key(&mut self.dedup_keys, &item.dedup_key);
+        self.remove_best_effort_count(request.source);
+        if self
+            .task_sources
+            .get_mut(&request.id)
+            .is_some_and(|entry| entry.remove(request.source))
+        {
+            self.task_sources.remove(&request.id);
+        }
+    }
+
+    pub(super) fn task_source(&self, task_id: &str) -> Option<HealRequestSource> {
+        self.task_sources.get(task_id).map(|entry| entry.source)
     }
 
     fn remove_best_effort_count(&mut self, source: HealRequestSource) {
@@ -836,7 +882,7 @@ impl PriorityHealQueue {
 
     #[cfg(test)]
     pub(super) fn contains_request_id(&self, request_id: &str) -> bool {
-        self.heap.iter().any(|item| item.request.id == request_id)
+        self.task_sources.contains_key(request_id)
     }
 
     pub(super) fn request_matching_id_and_path(&self, request_id: &str, heal_path: Option<&str>) -> Option<&HealRequest> {
@@ -888,8 +934,7 @@ impl PriorityHealQueue {
         while let Some(item) = self.heap.pop() {
             if removed.is_none() && item.request.id == request_id {
                 let key = item.dedup_key.clone();
-                Self::decrement_or_remove_dedup_key(&mut self.dedup_keys, &key);
-                self.remove_best_effort_count(item.request.source);
+                self.remove_from_indexes(&item);
                 affected_key = Some(key);
                 removed = Some(item.request);
             } else {
@@ -914,8 +959,7 @@ impl PriorityHealQueue {
 
         while let Some(item) = self.heap.pop() {
             if should_remove(&item.request) {
-                Self::decrement_or_remove_dedup_key(&mut self.dedup_keys, &item.dedup_key);
-                self.remove_best_effort_count(item.request.source);
+                self.remove_from_indexes(&item);
                 affected_keys.push(item.dedup_key);
                 removed.push(item.request);
             } else {

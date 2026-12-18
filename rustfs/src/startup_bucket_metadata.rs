@@ -16,8 +16,8 @@ use crate::app::object::OnDemandMigrationWriteBack;
 use crate::module_switches::{on_demand_migration_enabled_from_env, set_on_demand_migration_module_enabled};
 use crate::on_demand_migration::OnDemandMigrationSys;
 use crate::storage_api::startup::bucket_metadata::{
-    ECStore, Error as StorageError, Result as StorageResult, get_global_replication_pool, init_bucket_metadata_sys,
-    reconcile_bucket_resync_target_intents, try_migrate_bucket_metadata, try_migrate_iam_config,
+    ECStore, Error as StorageError, Result as StorageResult, get_global_replication_pool, init_background_replication,
+    init_bucket_metadata_sys, reconcile_bucket_resync_target_intents, try_migrate_bucket_metadata, try_migrate_iam_config,
 };
 use std::{
     future::Future,
@@ -27,6 +27,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+const EVENT_BUCKET_ENGINE_RUNTIME_INITIALIZED: &str = "bucket_engine_runtime_initialized";
 const EVENT_ON_DEMAND_MIGRATION_RUNTIME_INITIALIZED: &str = "on_demand_migration_runtime_initialized";
 const EVENT_BUCKET_METADATA_STARTUP_RETRY: &str = "bucket_metadata_startup_retry";
 const EVENT_REPLICATION_RESYNC_STARTUP_BACKGROUND_CANCELED: &str = "replication_resync_startup_background_canceled";
@@ -34,6 +35,7 @@ const EVENT_REPLICATION_RESYNC_STARTUP_BACKGROUND_COMPLETED: &str = "replication
 const EVENT_REPLICATION_RESYNC_STARTUP_BACKGROUND_FAILED: &str = "replication_resync_startup_background_failed";
 const EVENT_REPLICATION_RESYNC_STARTUP_BACKGROUND_STARTED: &str = "replication_resync_startup_background_started";
 const LOG_COMPONENT_STARTUP_BUCKET_METADATA: &str = "startup_bucket_metadata";
+const LOG_SUBSYSTEM_BUCKET_ENGINE: &str = "bucket_engine";
 const LOG_SUBSYSTEM_ON_DEMAND_MIGRATION: &str = "on_demand_migration";
 const LOG_SUBSYSTEM_REPLICATION: &str = "replication";
 const LOG_SUBSYSTEM_METADATA_STARTUP: &str = "metadata_startup";
@@ -65,26 +67,61 @@ pub(crate) async fn init_embedded_bucket_metadata_runtime(store: Arc<ECStore>, c
 
     retry_metadata_startup(ctx, "bucket_migration", || try_migrate_bucket_metadata(store.clone(), &buckets)).await?;
     init_on_demand_migration_runtime();
+    init_bucket_engine_runtime();
     init_bucket_metadata_sys(store.clone(), buckets.clone()).await;
     retry_metadata_startup(ctx, "iam_migration", || try_migrate_iam_config(store.clone())).await?;
+    init_background_replication(store).await;
     spawn_bucket_resync_startup_reconcile(buckets.clone(), ctx.clone(), false);
 
     Ok(buckets)
 }
 
 pub(crate) async fn init_bucket_metadata_runtime(store: Arc<ECStore>, ctx: CancellationToken) -> IoResult<Vec<String>> {
-    let buckets_list = retry_metadata_startup(&ctx, "list_buckets", || async {
-        store.list_buckets_for_metadata_startup().await.map_err(IoError::other)
-    })
+    let total_drives: usize = store
+        .instance_endpoints()
+        .unwrap_or_else(|| store.endpoints())
+        .as_ref()
+        .iter()
+        .map(|pool| pool.endpoints.as_ref().len())
+        .sum();
+    let (max_retries, retry_interval) = if total_drives >= 256 {
+        (120, Duration::from_secs(2))
+    } else {
+        (METADATA_STARTUP_MAX_RETRIES, METADATA_STARTUP_RETRY_INTERVAL)
+    };
+
+    let buckets_list = retry_metadata_startup_with(
+        &ctx,
+        "list_buckets",
+        &mut || async { store.list_buckets_for_metadata_startup().await.map_err(IoError::other) },
+        max_retries,
+        retry_interval,
+    )
     .await?;
 
     let buckets: Vec<String> = buckets_list.into_iter().map(|v| v.name).collect();
 
-    retry_metadata_startup(&ctx, "bucket_migration", || try_migrate_bucket_metadata(store.clone(), &buckets)).await?;
+    retry_metadata_startup_with(
+        &ctx,
+        "bucket_migration",
+        &mut || try_migrate_bucket_metadata(store.clone(), &buckets),
+        max_retries,
+        retry_interval,
+    )
+    .await?;
 
-    retry_metadata_startup(&ctx, "iam_migration", || try_migrate_iam_config(store.clone())).await?;
+    retry_metadata_startup_with(
+        &ctx,
+        "iam_migration",
+        &mut || try_migrate_iam_config(store.clone()),
+        max_retries,
+        retry_interval,
+    )
+    .await?;
     init_on_demand_migration_runtime();
-    init_bucket_metadata_sys(store, buckets.clone()).await;
+    init_bucket_engine_runtime();
+    init_bucket_metadata_sys(store.clone(), buckets.clone()).await;
+    init_background_replication(store).await;
     spawn_bucket_resync_startup_reconcile(buckets.clone(), ctx, true);
 
     Ok(buckets)
@@ -150,7 +187,18 @@ fn metadata_startup_error_is_retryable(error: &IoError) -> bool {
     error
         .get_ref()
         .and_then(|source| source.downcast_ref::<StorageError>())
-        .is_some_and(StorageError::is_quorum_error)
+        .is_some_and(|err| {
+            err.is_quorum_error()
+                || matches!(
+                    err,
+                    StorageError::Timeout
+                        | StorageError::FaultyRemoteDisk
+                        | StorageError::FaultyDisk
+                        | StorageError::DiskNotFound
+                        | StorageError::Lock(_)
+                        | StorageError::NamespaceLockQuorumUnavailable { .. }
+                )
+        })
 }
 
 /// Publishes the on-demand migration module switch, installs the app-layer
@@ -174,6 +222,20 @@ fn init_on_demand_migration_runtime() {
         state = if enabled { "enabled" } else { "disabled" },
         hook_registered,
         "On-demand migration runtime initialized"
+    );
+}
+
+/// Subscribes the bucket engine registry to engine bindings before bucket
+/// metadata is loaded, so buckets bound to an engine are never served by the
+/// object layer. Idempotent across embedded and server startups.
+fn init_bucket_engine_runtime() {
+    let hook_registered = crate::bucket_engine::init_bucket_engine_runtime();
+    tracing::info!(
+        event = EVENT_BUCKET_ENGINE_RUNTIME_INITIALIZED,
+        component = LOG_COMPONENT_STARTUP_BUCKET_METADATA,
+        subsystem = LOG_SUBSYSTEM_BUCKET_ENGINE,
+        hook_registered,
+        "Bucket engine runtime initialized"
     );
 }
 
@@ -416,6 +478,39 @@ mod tests {
         ] {
             assert!(!metadata_startup_error_is_retryable(&error));
         }
+    }
+
+    #[tokio::test]
+    async fn metadata_startup_retries_typed_timeout_and_remote_disk_errors() {
+        for transient in [
+            StorageError::Timeout,
+            StorageError::FaultyRemoteDisk,
+            StorageError::DiskNotFound,
+        ] {
+            assert!(
+                metadata_startup_error_is_retryable(&IoError::other(transient)),
+                "typed transient startup storage error must be retryable"
+            );
+        }
+
+        let mut attempts = 0;
+        retry_metadata_startup_with(
+            &CancellationToken::new(),
+            "list_buckets",
+            &mut || {
+                attempts += 1;
+                std::future::ready(if attempts == 1 {
+                    Err(IoError::other(StorageError::Timeout))
+                } else {
+                    Ok(())
+                })
+            },
+            2,
+            Duration::ZERO,
+        )
+        .await
+        .expect("transient timeout during peer restart must be retried");
+        assert_eq!(attempts, 2);
     }
 
     #[tokio::test(start_paused = true)]

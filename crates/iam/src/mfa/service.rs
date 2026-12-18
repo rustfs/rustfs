@@ -29,6 +29,7 @@ use super::totp::{TOTP_ALGORITHM, TOTP_DIGITS, TOTP_PERIOD_SECONDS, TotpSecret, 
 use super::{challenge, qr, recovery, store};
 use crate::IamStore;
 use crate::error::Error;
+use futures::future::BoxFuture;
 use rustfs_madmin::account::{MfaEnrollResponse, MfaStatus, RecoveryCodesResponse, UserMfaStatus};
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -96,26 +97,28 @@ fn map_verify_error(error: MfaVerifyError) -> MfaServiceError {
 }
 
 /// Report the caller's own MFA state.
-pub async fn status(api: Arc<IamStore>, access_key: &str, now: OffsetDateTime) -> Result<MfaStatus, MfaServiceError> {
-    let loaded = store::load(api, access_key, now).await?;
-    let record = loaded.record;
-    let available = store::at_rest_protection_available();
+pub fn status(api: Arc<IamStore>, access_key: &str, now: OffsetDateTime) -> BoxFuture<'_, Result<MfaStatus, MfaServiceError>> {
+    Box::pin(async move {
+        let loaded = store::load(api, access_key, now).await?;
+        let record = loaded.record;
+        let available = store::at_rest_protection_available();
 
-    Ok(MfaStatus {
-        enabled: record.is_enabled(),
-        pending: record.has_pending_enrollment(now),
-        algorithm: record.algorithm.clone(),
-        digits: record.digits,
-        period_seconds: record.period_seconds,
-        activated_at: record.activated_at,
-        pending_expires_at: record
-            .has_pending_enrollment(now)
-            .then_some(record.pending_expires_at)
-            .flatten(),
-        recovery_codes_remaining: record.recovery_codes_remaining(),
-        last_verified_at: record.last_verified_at,
-        enrollment_available: available,
-        enrollment_blocked_reason: (!available).then(|| store::ENROLLMENT_UNAVAILABLE_REASON.to_string()),
+        Ok::<_, MfaServiceError>(MfaStatus {
+            enabled: record.is_enabled(),
+            pending: record.has_pending_enrollment(now),
+            algorithm: record.algorithm.clone(),
+            digits: record.digits,
+            period_seconds: record.period_seconds,
+            activated_at: record.activated_at,
+            pending_expires_at: record
+                .has_pending_enrollment(now)
+                .then_some(record.pending_expires_at)
+                .flatten(),
+            recovery_codes_remaining: record.recovery_codes_remaining(),
+            last_verified_at: record.last_verified_at,
+            enrollment_available: available,
+            enrollment_blocked_reason: (!available).then(|| store::ENROLLMENT_UNAVAILABLE_REASON.to_string()),
+        })
     })
 }
 
@@ -123,14 +126,20 @@ pub async fn status(api: Arc<IamStore>, access_key: &str, now: OffsetDateTime) -
 ///
 /// Narrower than [`status`] on purpose: an administrator inspecting someone
 /// else's account has no need for their enrollment internals.
-pub async fn admin_status(api: Arc<IamStore>, access_key: &str, now: OffsetDateTime) -> Result<UserMfaStatus, MfaServiceError> {
-    let record = store::load(api, access_key, now).await?.record;
+pub fn admin_status(
+    api: Arc<IamStore>,
+    access_key: &str,
+    now: OffsetDateTime,
+) -> BoxFuture<'_, Result<UserMfaStatus, MfaServiceError>> {
+    Box::pin(async move {
+        let record = store::load(api, access_key, now).await?.record;
 
-    Ok(UserMfaStatus {
-        access_key: access_key.to_string(),
-        enabled: record.is_enabled(),
-        activated_at: record.activated_at,
-        recovery_codes_remaining: record.recovery_codes_remaining(),
+        Ok::<_, MfaServiceError>(UserMfaStatus {
+            access_key: access_key.to_string(),
+            enabled: record.is_enabled(),
+            activated_at: record.activated_at,
+            recovery_codes_remaining: record.recovery_codes_remaining(),
+        })
     })
 }
 
@@ -138,8 +147,8 @@ pub async fn admin_status(api: Arc<IamStore>, access_key: &str, now: OffsetDateT
 ///
 /// The login path's gate. Propagates a store failure rather than answering
 /// `false`, so an outage cannot silently disable the second factor.
-pub async fn is_enabled(api: Arc<IamStore>, access_key: &str, now: OffsetDateTime) -> Result<bool, MfaServiceError> {
-    Ok(store::is_enabled(api, access_key, now).await?)
+pub fn is_enabled(api: Arc<IamStore>, access_key: &str, now: OffsetDateTime) -> BoxFuture<'_, Result<bool, MfaServiceError>> {
+    Box::pin(async move { store::is_enabled(api, access_key, now).await.map_err(MfaServiceError::from) })
 }
 
 /// Require proof of the active factor before an enrollment may replace it.
@@ -164,100 +173,106 @@ fn authorize_enrollment(record: &mut MfaRecord, current_code: Option<&str>, now:
 /// a factor is already active, `current_code` must prove possession of that
 /// active factor (in addition to the handler verifying the account password);
 /// failed codes increment the persisted failure counter and honour lockout.
-pub async fn enroll(
+pub fn enroll<'a>(
     api: Arc<IamStore>,
-    access_key: &str,
-    current_code: Option<&str>,
+    access_key: &'a str,
+    current_code: Option<&'a str>,
     now: OffsetDateTime,
-) -> Result<MfaEnrollResponse, MfaServiceError> {
-    if !store::at_rest_protection_available() {
-        return Err(MfaServiceError::EnrollmentUnavailable(store::ENROLLMENT_UNAVAILABLE_REASON));
-    }
+) -> BoxFuture<'a, Result<MfaEnrollResponse, MfaServiceError>> {
+    Box::pin(async move {
+        if !store::at_rest_protection_available() {
+            return Err(MfaServiceError::EnrollmentUnavailable(store::ENROLLMENT_UNAVAILABLE_REASON));
+        }
 
-    let secret = TotpSecret::generate();
-    let uri = provisioning_uri(MFA_ISSUER, access_key, &secret);
-    let rendered = qr::render(&uri).map_err(|err| MfaServiceError::Internal(err.to_string()))?;
+        let secret = TotpSecret::generate();
+        let uri = provisioning_uri(MFA_ISSUER, access_key, &secret);
+        let rendered = qr::render(&uri).map_err(|err| MfaServiceError::Internal(err.to_string()))?;
 
-    let secret_for_store = secret.clone();
-    let current_code = current_code.map(str::to_string);
-    let expires_at = store::update(api, access_key, now, move |record| {
-        authorize_enrollment(record, current_code.as_deref(), now)?;
-        record.begin_enrollment(&secret_for_store, now);
-        Ok::<_, MfaServiceError>(record.pending_expires_at)
-    })
-    .await?;
+        let secret_for_store = secret.clone();
+        let current_code = current_code.map(str::to_string);
+        let expires_at = store::update(api, access_key, now, move |record| {
+            authorize_enrollment(record, current_code.as_deref(), now)?;
+            record.begin_enrollment(&secret_for_store, now);
+            Ok::<_, MfaServiceError>(record.pending_expires_at)
+        })
+        .await?;
 
-    let expires_at = expires_at.ok_or_else(|| MfaServiceError::Internal("enrollment expiry was not recorded".to_string()))?;
+        let expires_at = expires_at.ok_or_else(|| MfaServiceError::Internal("enrollment expiry was not recorded".to_string()))?;
 
-    Ok(MfaEnrollResponse {
-        secret_base32: secret.to_base32(),
-        otpauth_uri: uri,
-        qr_svg: rendered.svg,
-        qr_utf8: rendered.utf8,
-        algorithm: TOTP_ALGORITHM.to_string(),
-        digits: TOTP_DIGITS,
-        period_seconds: TOTP_PERIOD_SECONDS,
-        expires_at,
+        Ok(MfaEnrollResponse {
+            secret_base32: secret.to_base32(),
+            otpauth_uri: uri,
+            qr_svg: rendered.svg,
+            qr_utf8: rendered.utf8,
+            algorithm: TOTP_ALGORITHM.to_string(),
+            digits: TOTP_DIGITS,
+            period_seconds: TOTP_PERIOD_SECONDS,
+            expires_at,
+        })
     })
 }
 
 /// Confirm a pending enrollment and issue the first set of recovery codes.
 ///
 /// The codes are returned once and never again: only their hashes are stored.
-pub async fn activate(
+pub fn activate<'a>(
     api: Arc<IamStore>,
-    access_key: &str,
-    code: &str,
+    access_key: &'a str,
+    code: &'a str,
     now: OffsetDateTime,
-) -> Result<RecoveryCodesResponse, MfaServiceError> {
-    let code = code.to_string();
+) -> BoxFuture<'a, Result<RecoveryCodesResponse, MfaServiceError>> {
+    Box::pin(async move {
+        let code = code.to_string();
 
-    let plaintext = store::update(api, access_key, now, move |record| {
-        if !record.has_pending_enrollment(now) {
-            return Err(MfaServiceError::NoPendingEnrollment);
-        }
+        let plaintext = store::update(api, access_key, now, move |record| {
+            if !record.has_pending_enrollment(now) {
+                return Err(MfaServiceError::NoPendingEnrollment);
+            }
 
-        record.activate_enrollment(&code, now).map_err(map_verify_error)?;
+            record.activate_enrollment(&code, now).map_err(map_verify_error)?;
 
-        // Activation always replaces the recovery codes. Reusing a previous set
-        // would leave codes valid for a secret they were never issued against.
-        let generated = recovery::generate();
-        record.set_recovery_codes(generated.stored, now);
-        Ok(generated.plaintext)
-    })
-    .await?;
+            // Activation always replaces the recovery codes. Reusing a previous set
+            // would leave codes valid for a secret they were never issued against.
+            let generated = recovery::generate();
+            record.set_recovery_codes(generated.stored, now);
+            Ok(generated.plaintext)
+        })
+        .await?;
 
-    Ok(RecoveryCodesResponse {
-        recovery_codes: plaintext,
-        generated_at: now,
+        Ok(RecoveryCodesResponse {
+            recovery_codes: plaintext,
+            generated_at: now,
+        })
     })
 }
 
 /// Replace the recovery codes, after proving possession of the second factor.
-pub async fn regenerate_recovery_codes(
+pub fn regenerate_recovery_codes<'a>(
     api: Arc<IamStore>,
-    access_key: &str,
-    code: &str,
+    access_key: &'a str,
+    code: &'a str,
     now: OffsetDateTime,
-) -> Result<RecoveryCodesResponse, MfaServiceError> {
-    let code = code.to_string();
+) -> BoxFuture<'a, Result<RecoveryCodesResponse, MfaServiceError>> {
+    Box::pin(async move {
+        let code = code.to_string();
 
-    let plaintext = store::update(api, access_key, now, move |record| {
-        if !record.is_enabled() {
-            return Err(MfaServiceError::NotEnabled);
-        }
+        let plaintext = store::update(api, access_key, now, move |record| {
+            if !record.is_enabled() {
+                return Err(MfaServiceError::NotEnabled);
+            }
 
-        record.verify(&code, now).map_err(map_verify_error)?;
+            record.verify(&code, now).map_err(map_verify_error)?;
 
-        let generated = recovery::generate();
-        record.set_recovery_codes(generated.stored, now);
-        Ok(generated.plaintext)
-    })
-    .await?;
+            let generated = recovery::generate();
+            record.set_recovery_codes(generated.stored, now);
+            Ok(generated.plaintext)
+        })
+        .await?;
 
-    Ok(RecoveryCodesResponse {
-        recovery_codes: plaintext,
-        generated_at: now,
+        Ok(RecoveryCodesResponse {
+            recovery_codes: plaintext,
+            generated_at: now,
+        })
     })
 }
 
@@ -265,20 +280,27 @@ pub async fn regenerate_recovery_codes(
 ///
 /// The caller is expected to have already re-verified the account password:
 /// this function checks the factor, not the identity.
-pub async fn disable(api: Arc<IamStore>, access_key: &str, code: &str, now: OffsetDateTime) -> Result<(), MfaServiceError> {
-    let code = code.to_string();
+pub fn disable<'a>(
+    api: Arc<IamStore>,
+    access_key: &'a str,
+    code: &'a str,
+    now: OffsetDateTime,
+) -> BoxFuture<'a, Result<(), MfaServiceError>> {
+    Box::pin(async move {
+        let code = code.to_string();
 
-    store::update(api, access_key, now, move |record| {
-        if !record.is_enabled() {
-            return Err(MfaServiceError::NotEnabled);
-        }
+        store::update(api, access_key, now, move |record| {
+            if !record.is_enabled() {
+                return Err(MfaServiceError::NotEnabled);
+            }
 
-        record.verify(&code, now).map_err(map_verify_error)?;
+            record.verify(&code, now).map_err(map_verify_error)?;
 
-        record.disable();
-        Ok(())
+            record.disable();
+            Ok(())
+        })
+        .await
     })
-    .await
 }
 
 /// Clear an identity's second factor administratively.
@@ -286,23 +308,25 @@ pub async fn disable(api: Arc<IamStore>, access_key: &str, code: &str, now: Offs
 /// The break-glass path for a user who lost both their authenticator and their
 /// recovery codes. Deletes the record outright rather than disabling it, so no
 /// stale lockout counter survives to block the user's next enrollment.
-pub async fn admin_reset(api: Arc<IamStore>, access_key: &str) -> Result<(), MfaServiceError> {
-    Ok(store::delete(api, access_key).await?)
+pub fn admin_reset(api: Arc<IamStore>, access_key: &str) -> BoxFuture<'_, Result<(), MfaServiceError>> {
+    Box::pin(async move { store::delete(api, access_key).await.map_err(MfaServiceError::from) })
 }
 
 /// Verify a second factor during session minting.
 ///
 /// Returns which factor satisfied it, so the caller can audit a recovery-code
 /// login differently from a routine one and warn when the codes run low.
-pub async fn verify(
+pub fn verify<'a>(
     api: Arc<IamStore>,
-    access_key: &str,
-    code: &str,
+    access_key: &'a str,
+    code: &'a str,
     now: OffsetDateTime,
-) -> Result<MfaVerification, MfaServiceError> {
-    let code = code.to_string();
+) -> BoxFuture<'a, Result<MfaVerification, MfaServiceError>> {
+    Box::pin(async move {
+        let code = code.to_string();
 
-    store::update(api, access_key, now, move |record| record.verify(&code, now).map_err(map_verify_error)).await
+        store::update(api, access_key, now, move |record| record.verify(&code, now).map_err(map_verify_error)).await
+    })
 }
 
 /// Issue a login challenge for `access_key`.

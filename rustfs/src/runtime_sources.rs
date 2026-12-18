@@ -30,7 +30,8 @@ pub(crate) use context::{
     default_scanner_metrics_interface as fallback_scanner_metrics_interface,
     default_server_config_interface as fallback_server_config_interface,
     default_storage_class_interface as fallback_storage_class_interface, publish_server_config, publish_storage_class_config,
-    resolve_action_credentials as current_action_credentials, resolve_boot_time as current_boot_time,
+    resolve_action_credentials as current_action_credentials,
+    resolve_action_credentials_shared as current_action_credentials_shared, resolve_boot_time as current_boot_time,
     resolve_bucket_metadata_handle as current_bucket_metadata_handle,
     resolve_bucket_monitor_handle as current_bucket_monitor_handle, resolve_buffer_config as current_buffer_config,
     resolve_daily_tier_stats as current_daily_tier_stats, resolve_deployment_id as current_deployment_id,
@@ -89,9 +90,9 @@ pub(crate) fn set_test_outbound_tls_generation(generation: u64) {
 }
 
 #[cfg(test)]
-pub(crate) use context::install_test_app_context;
-#[cfg(test)]
 pub(crate) use context::publish_global_app_context as publish_test_app_context;
+#[cfg(test)]
+pub(crate) use context::{install_test_app_context, with_test_global_app_context};
 
 #[cfg(test)]
 pub(crate) use context::{IamInterface, KmsInterface, NotificationSystemInterface, ServerConfigInterface, StorageClassInterface};

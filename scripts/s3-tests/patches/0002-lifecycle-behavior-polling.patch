@@ -1,5 +1,5 @@
 diff --git a/s3tests/functional/test_s3.py b/s3tests/functional/test_s3.py
-index bf2f2b1..f3ef394 100644
+index bf2f2b1..51774b0 100644
 --- a/s3tests/functional/test_s3.py
 +++ b/s3tests/functional/test_s3.py
 @@ -8509,6 +8509,26 @@ def test_lifecycle_get_no_id():
@@ -80,7 +80,33 @@ index bf2f2b1..f3ef394 100644
  
      assert len(init_objects) == 6
      assert len(expire1_objects) == 4
-@@ -9308,11 +9321,9 @@ def test_lifecycle_noncur_expiration():
+@@ -9081,19 +9093,15 @@ def test_lifecycle_expiration_date():
+     rules=[{'ID': 'rule1', 'Expiration': {'Date': '2015-01-01'}, 'Prefix': 'past/', 'Status':'Enabled'},
+            {'ID': 'rule2', 'Expiration': {'Date': '2030-01-01'}, 'Prefix': 'future/', 'Status':'Enabled'}]
+     lifecycle = {'Rules': rules}
+-    client.put_bucket_lifecycle_configuration(Bucket=bucket_name, LifecycleConfiguration=lifecycle)
+-    response = client.list_objects(Bucket=bucket_name)
+-    init_objects = response['Contents']
+
+-    lc_interval = get_lc_debug_interval()
++    def list_objects():
++        return client.list_objects(Bucket=bucket_name).get('Contents', [])
+
+-    # Wait for first expiration (plus fudge to handle the timer window)
+-    time.sleep(3*lc_interval)
+-    response = client.list_objects(Bucket=bucket_name)
+-    expire_objects = response['Contents']
++    assert {obj['Key'] for obj in list_objects()} == {'past/foo', 'future/bar'}
++    client.put_bucket_lifecycle_configuration(Bucket=bucket_name, LifecycleConfiguration=lifecycle)
+
+-    assert len(init_objects) == 2
+-    assert len(expire_objects) == 1
++    remaining_objects = _wait_for_lifecycle_count(list_objects, 1, 3*get_lc_debug_interval())
++    assert [obj['Key'] for obj in remaining_objects] == ['future/bar']
+
+ @pytest.mark.lifecycle
+ @pytest.mark.lifecycle_expiration
+@@ -9308,11 +9317,9 @@ def test_lifecycle_noncur_expiration():
  
      lc_interval = get_lc_debug_interval()
  
@@ -95,7 +121,7 @@ index bf2f2b1..f3ef394 100644
      assert len(init_versions) == 6
      assert len(expire_versions) == 4
  
-@@ -9367,13 +9378,12 @@ def test_lifecycle_deletemarker_expiration():
+@@ -9367,13 +9374,12 @@ def test_lifecycle_deletemarker_expiration():
  
      lc_interval = get_lc_debug_interval()
  
@@ -114,7 +140,7 @@ index bf2f2b1..f3ef394 100644
  
      assert len(total_init_versions) == 4
      assert len(total_expire_versions) == 2
-@@ -9441,8 +9451,7 @@ def test_lifecycle_multipart_expiration():
+@@ -9441,8 +9447,7 @@ def test_lifecycle_multipart_expiration():
          response = client.create_multipart_upload(Bucket=bucket_name, Key=key)
          upload_ids.append(response['UploadId'])
  
@@ -124,7 +150,7 @@ index bf2f2b1..f3ef394 100644
  
      rules = [
          {'ID': 'rule1', 'Prefix': 'test1/', 'Status': 'Enabled',
-@@ -9453,10 +9462,8 @@ def test_lifecycle_multipart_expiration():
+@@ -9453,10 +9458,8 @@ def test_lifecycle_multipart_expiration():
  
      lc_interval = get_lc_debug_interval()
  

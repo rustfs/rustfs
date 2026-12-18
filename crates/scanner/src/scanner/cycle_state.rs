@@ -18,7 +18,7 @@ use crate::data_usage_define::{
     DATA_USAGE_BLOOM_RECOVERY_PATH, DATA_USAGE_RECOVERY_PATH, usage_floor_primary_read_error_allows_backup,
 };
 use crate::storage_api::owner::ObjectIO as _;
-use rustfs_filemeta::MetaCacheEntry;
+use rustfs_filemeta::MetaCacheEntries;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU64;
 use tokio::io::AsyncReadExt as _;
@@ -384,6 +384,12 @@ impl ActiveScannerLeaderEpoch {
 impl Drop for ActiveScannerLeaderEpoch {
     fn drop(&mut self) {
         let _ = ACTIVE_SCANNER_LEADER_EPOCH.compare_exchange(self.0, 0, Ordering::Relaxed, Ordering::Relaxed);
+        let mut current = SCANNER_CYCLE_RECOVERY_STATUS
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current.state == "healthy" && current.classification.is_none() && current.leader_epoch == Some(self.0) {
+            current.leader_epoch = None;
+        }
     }
 }
 
@@ -394,7 +400,9 @@ pub fn scanner_cycle_recovery_status() -> ScannerCycleRecoveryStatus {
         .clone();
     if status.state == "healthy" {
         let epoch = ACTIVE_SCANNER_LEADER_EPOCH.load(Ordering::Relaxed);
-        status.leader_epoch = (epoch != 0).then_some(epoch);
+        if epoch != 0 {
+            status.leader_epoch = Some(epoch);
+        }
     }
     status
 }
@@ -540,9 +548,22 @@ pub(super) fn record_scanner_cache_cycle_recovery_attempt() {
     set_scanner_cycle_recovery_status(status);
 }
 
+/// Record the claimed leadership epoch in the local cycle-recovery status
+/// while keeping healthy state intact.
+pub(crate) fn record_scanner_leader_epoch_healthy(leader_epoch: u64) {
+    let mut status = scanner_cycle_recovery_status();
+    if status.state == "healthy" && status.classification.is_none() {
+        status.leader_epoch = Some(leader_epoch);
+        set_scanner_cycle_recovery_status(status);
+    }
+}
+
 pub(super) fn clear_scanner_cache_cycle_ahead() {
-    if scanner_cycle_recovery_status().classification.as_deref() == Some(CACHE_CYCLE_AHEAD) {
-        set_scanner_cycle_recovery_status(recovery_status("healthy", None, false));
+    let previous = scanner_cycle_recovery_status();
+    if previous.classification.as_deref() == Some(CACHE_CYCLE_AHEAD) {
+        let mut healthy = recovery_status("healthy", None, false);
+        healthy.leader_epoch = previous.leader_epoch;
+        set_scanner_cycle_recovery_status(healthy);
     }
 }
 
@@ -573,8 +594,11 @@ pub(super) fn record_legacy_incomplete_usage_floor_recovery_pending(leader_epoch
 }
 
 pub(super) fn clear_legacy_incomplete_usage_floor_recovery_status() {
-    if scanner_cycle_recovery_status().classification.as_deref() == Some(LEGACY_INCOMPLETE_USAGE_FLOOR_RECOVERY) {
-        set_scanner_cycle_recovery_status(recovery_status("healthy", None, false));
+    let previous = scanner_cycle_recovery_status();
+    if previous.classification.as_deref() == Some(LEGACY_INCOMPLETE_USAGE_FLOOR_RECOVERY) {
+        let mut healthy = recovery_status("healthy", None, false);
+        healthy.leader_epoch = previous.leader_epoch;
+        set_scanner_cycle_recovery_status(healthy);
     }
 }
 
@@ -952,16 +976,21 @@ pub(super) async fn scanner_usage_recovery_intents_for_startup(
                     min_disks: read_quorum,
                     report_not_found: true,
                     per_disk_limit: i32::try_from(SCANNER_RECOVERY_INTENT_STARTUP_PAGE_SIZE).unwrap_or(i32::MAX),
-                    agreed: Some(Box::new(move |entry: MetaCacheEntry| {
+                    // List names even when a replica is missing or stale. Only the
+                    // subsequent quorum read decides which record can be replayed.
+                    preserve_replica_metadata: true,
+                    partial: Some(Box::new(move |entries: MetaCacheEntries, _| {
                         let page_entries = page_entries_for_set.clone();
                         Box::pin(async move {
-                            if scanner_recovery_intent_id_from_entry_name(&entry.name).is_some() {
+                            // The merge groups replicas by name, including exact matches.
+                            if let Some(entry) = entries.0.into_iter().flatten().next()
+                                && scanner_recovery_intent_id_from_entry_name(&entry.name).is_some()
+                            {
                                 page_entries
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                                     .push(entry.name);
                             }
-                            Ok(())
                         })
                     })),
                     ..Default::default()
@@ -2004,7 +2033,38 @@ pub(super) async fn reset_scanner_cycle_recovery_for_intent(
     ctx: CancellationToken,
     storeapi: Arc<ECStore>,
     expected_cleanup_revision: Option<DataUsageCacheRevision>,
+    observation: Option<&mut Option<u64>>,
+) -> Result<(), ScannerError> {
+    let yield_guard = if expected_cleanup_revision.is_none() {
+        Some(Box::pin(super::coordinate_scanner_reset_yield(&storeapi)).await)
+    } else {
+        None
+    };
+    let lock_timeout = if yield_guard.is_some() {
+        super::SCANNER_RESET_LEADER_LOCK_TIMEOUT
+    } else {
+        Duration::from_secs(5)
+    };
+    let result = Box::pin(reset_scanner_cycle_recovery_for_intent_locked(
+        ctx,
+        storeapi,
+        expected_cleanup_revision,
+        observation,
+        lock_timeout,
+    ))
+    .await;
+    if let Some(yield_guard) = yield_guard {
+        yield_guard.release().await;
+    }
+    result
+}
+
+async fn reset_scanner_cycle_recovery_for_intent_locked(
+    ctx: CancellationToken,
+    storeapi: Arc<ECStore>,
+    expected_cleanup_revision: Option<DataUsageCacheRevision>,
     mut observation: Option<&mut Option<u64>>,
+    lock_timeout: Duration,
 ) -> Result<(), ScannerError> {
     #[cfg(test)]
     let resume_only = expected_cleanup_revision.is_some();
@@ -2024,7 +2084,7 @@ pub(super) async fn reset_scanner_cycle_recovery_for_intent(
         .await
         .map_err(|err| ScannerError::Other(format!("failed to acquire scanner leader lock: {err}")))?;
     let guard = lock
-        .get_write_lock_quiet(Duration::from_secs(5))
+        .get_write_lock_quiet(lock_timeout)
         .await
         .map_err(|err| ScannerError::Other(format!("scanner leader lock is busy: {err}")))?;
     let owns_reset = || !guard.is_lock_lost() && !ctx.is_cancelled();
@@ -3309,12 +3369,22 @@ pub async fn reset_scanner_usage_state_for_full_rebuild(
     ctx: CancellationToken,
     storeapi: Arc<ECStore>,
 ) -> Result<ScannerUsageStateResetResult, ScannerError> {
+    let yield_guard = Box::pin(super::coordinate_scanner_reset_yield(&storeapi)).await;
+    let result = Box::pin(reset_scanner_usage_state_for_full_rebuild_locked(ctx, storeapi)).await;
+    yield_guard.release().await;
+    result
+}
+
+async fn reset_scanner_usage_state_for_full_rebuild_locked(
+    ctx: CancellationToken,
+    storeapi: Arc<ECStore>,
+) -> Result<ScannerUsageStateResetResult, ScannerError> {
     let lock = storeapi
         .new_ns_lock(RUSTFS_META_BUCKET, "leader.lock")
         .await
         .map_err(|err| ScannerError::Other(format!("failed to acquire scanner leader lock: {err}")))?;
     let guard = lock
-        .get_write_lock_quiet(Duration::from_secs(5))
+        .get_write_lock_quiet(super::SCANNER_RESET_LEADER_LOCK_TIMEOUT)
         .await
         .map_err(|err| ScannerError::Other(format!("scanner leader lock is busy: {err}")))?;
     if guard.is_lock_lost() {
@@ -4606,7 +4676,7 @@ pub(super) async fn persist_scanner_cycle_state_for_epoch(
                 revision.preconditions(),
             );
             #[cfg(test)]
-            let injected_failure = tests::cycle_persist_failure::take_failure(leader_epoch);
+            let injected_failure = crate::scanner::tests::cycle_persist_failure::take_failure(leader_epoch);
             #[cfg(test)]
             let save = async {
                 if injected_failure == Some(false) {
@@ -5060,5 +5130,44 @@ where
                 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn record_scanner_leader_epoch_healthy_populates_epoch_without_clobbering_recovery() {
+        let original = scanner_cycle_recovery_status();
+        set_scanner_cycle_recovery_status(recovery_status("healthy", None, false));
+        assert_eq!(scanner_cycle_recovery_status().leader_epoch, None);
+
+        record_scanner_leader_epoch_healthy(7);
+        let healthy = scanner_cycle_recovery_status();
+        assert_eq!(healthy.state, "healthy");
+        assert!(healthy.classification.is_none());
+        assert_eq!(healthy.leader_epoch, Some(7));
+
+        // Subsequent leader epochs overwrite cleanly while staying healthy.
+        record_scanner_leader_epoch_healthy(8);
+        assert_eq!(scanner_cycle_recovery_status().leader_epoch, Some(8));
+
+        // Active non-healthy recovery classifications are not clobbered.
+        record_scanner_cache_cycle_ahead(1, 5, 8);
+        record_scanner_leader_epoch_healthy(9);
+        let ahead = scanner_cycle_recovery_status();
+        assert_eq!(ahead.classification.as_deref(), Some(CACHE_CYCLE_AHEAD));
+        assert_eq!(ahead.leader_epoch, Some(8));
+
+        // Clearing back to healthy retains the recorded leader epoch.
+        clear_scanner_cache_cycle_ahead();
+        let cleared = scanner_cycle_recovery_status();
+        assert_eq!(cleared.state, "healthy");
+        assert_eq!(cleared.leader_epoch, Some(8));
+
+        set_scanner_cycle_recovery_status(original);
     }
 }

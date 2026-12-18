@@ -18,12 +18,12 @@ use super::meta::{
 };
 use super::migration::{RebalanceMigrationBackend, migrate_entry_version};
 use super::worker::{
-    RebalanceEntryCleanupResult, RebalanceEntryTask, load_rebalance_bucket_configs, rebalance_max_attempts,
-    record_rebalance_error, resolve_rebalance_bucket_error, resolve_rebalance_entry_cleanup_delete_result,
-    resolve_rebalance_file_info_versions_result, resolve_rebalance_migrate_result_error, resolve_rebalance_stats_update_result,
-    resolve_rebalance_worker_result, retry_rebalance_metadata_access, run_rebalance_listing_with_retry,
-    should_cleanup_rebalance_source_entry, should_count_rebalance_version_complete, should_defer_rebalance_entry_failure,
-    should_skip_rebalance_delete_marker, wait_rebalance_entry_tasks, with_rebalance_entry_context,
+    RebalanceEntryCleanupResult, RebalanceEntryTask, rebalance_max_attempts, record_rebalance_error,
+    resolve_rebalance_bucket_error, resolve_rebalance_entry_cleanup_delete_result, resolve_rebalance_file_info_versions_result,
+    resolve_rebalance_migrate_result_error, resolve_rebalance_stats_update_result, resolve_rebalance_worker_result,
+    retry_rebalance_metadata_access, run_rebalance_listing_with_retry, should_cleanup_rebalance_source_entry,
+    should_count_rebalance_version_complete, should_defer_rebalance_entry_failure, should_skip_rebalance_delete_marker,
+    wait_rebalance_entry_tasks, with_rebalance_entry_context,
 };
 use super::{
     EVENT_REBALANCE_BUCKET, EVENT_REBALANCE_ENTRY, EVENT_REBALANCE_STATE, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REBALANCE,
@@ -37,11 +37,28 @@ use crate::object_api::{GetObjectReader, ObjectOptions};
 use crate::set_disk::SetDisks;
 use crate::storage_api_contracts::object::ObjectOperations as _;
 use crate::store::ECStore;
+use futures::FutureExt as _;
 use rustfs_filemeta::{FileInfo, MetaCacheEntry};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
+
+const REBALANCE_ENTRY_CONCURRENCY_ENV: &str = "RUSTFS_REBALANCE_ENTRY_CONCURRENCY";
+#[cfg(not(test))]
+const REBALANCE_ENTRY_CONCURRENCY_DEFAULT_CAP: usize = 16;
+const REBALANCE_ENTRY_CONCURRENCY_HARD_CAP: usize = 64;
+
+fn rebalance_entry_concurrency_limit(set_count: usize) -> usize {
+    let min_workers = set_count.max(1);
+    #[cfg(test)]
+    let default_limit = min_workers;
+    #[cfg(not(test))]
+    let default_limit = num_cpus::get()
+        .clamp(4, REBALANCE_ENTRY_CONCURRENCY_DEFAULT_CAP)
+        .max(min_workers);
+    rustfs_utils::get_env_usize(REBALANCE_ENTRY_CONCURRENCY_ENV, default_limit).clamp(1, REBALANCE_ENTRY_CONCURRENCY_HARD_CAP)
+}
 
 fn ensure_rebalance_entry_active(cancel: &CancellationToken) -> Result<()> {
     if cancel.is_cancelled() {
@@ -201,25 +218,8 @@ impl ECStore {
         cancel: CancellationToken,
         // wk: Arc<Workers>,
     ) -> Result<RebalanceEntryOutcome> {
-        let RebalanceEntryTarget { bucket, pool_index } = target;
-        debug!(
-            event = EVENT_REBALANCE_ENTRY,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REBALANCE,
-            bucket = %bucket,
-            object = %entry.name,
-            pool_index,
-            state = "started",
-            "Starting rebalance entry"
-        );
-
-        // defer!(|| async {
-        //     warn!("rebalance_entry: defer give worker start");
-        //     wk.give().await;
-        //     warn!("rebalance_entry: defer give worker done");
-        // });
-
-        if entry.is_dir() {
+        async move {
+            let RebalanceEntryTarget { bucket, pool_index } = target;
             debug!(
                 event = EVENT_REBALANCE_ENTRY,
                 component = LOG_COMPONENT_ECSTORE,
@@ -227,231 +227,133 @@ impl ECStore {
                 bucket = %bucket,
                 object = %entry.name,
                 pool_index,
-                state = "skipped",
-                reason = "directory_entry",
-                "Skipped rebalance entry"
+                state = "started",
+                "Starting rebalance entry"
             );
-            return Ok(RebalanceEntryOutcome::Completed);
-        }
 
-        if self.check_if_rebalance_done(pool_index, rebalance_id.as_ref()).await? {
-            debug!(
-                event = EVENT_REBALANCE_ENTRY,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REBALANCE,
-                pool_index,
-                bucket = %bucket,
-                object = %entry.name,
-                state = "skipped",
-                reason = "pool_completed",
-                "Skipped rebalance entry"
-            );
-            return Ok(RebalanceEntryOutcome::Completed);
-        }
+            // defer!(|| async {
+            //     warn!("rebalance_entry: defer give worker start");
+            //     wk.give().await;
+            //     warn!("rebalance_entry: defer give worker done");
+            // });
 
-        let bucket_incarnation_fence = match bucket_configs.bucket_incarnation_id {
-            Some(expected) => Some(self.acquire_bucket_incarnation_fence(&bucket, expected).await?),
-            None => None,
-        };
+            if entry.is_dir() {
+                debug!(
+                    event = EVENT_REBALANCE_ENTRY,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REBALANCE,
+                    bucket = %bucket,
+                    object = %entry.name,
+                    pool_index,
+                    state = "skipped",
+                    reason = "directory_entry",
+                    "Skipped rebalance entry"
+                );
+                return Ok(RebalanceEntryOutcome::Completed);
+            }
 
-        let mut fivs = resolve_rebalance_file_info_versions_result(
-            entry.file_info_versions_with_free_versions(&bucket),
-            bucket.as_str(),
-            entry.name.as_str(),
-        )?;
-        // Tier free versions own the remote objects of removed transitioned
-        // versions. They move with the entry like decommission moves them, and
-        // sit inline like the exact snapshot the source-cleanup preflight reads;
-        // left out, that preflight defers the entry forever.
-        let free_versions = std::mem::take(&mut fivs.free_versions);
-        fivs.versions.extend(free_versions);
-        let object_versions = fivs.versions.iter().filter(|version| !version.tier_free_version()).count();
+            if self.check_if_rebalance_done(pool_index, rebalance_id.as_ref()).await? {
+                debug!(
+                    event = EVENT_REBALANCE_ENTRY,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REBALANCE,
+                    pool_index,
+                    bucket = %bucket,
+                    object = %entry.name,
+                    state = "skipped",
+                    reason = "pool_completed",
+                    "Skipped rebalance entry"
+                );
+                return Ok(RebalanceEntryOutcome::Completed);
+            }
 
-        fivs.versions
-            .sort_by_key(|v| (v.mod_time.is_none(), std::cmp::Reverse(v.mod_time)));
+            let bucket_incarnation_fence = match bucket_configs.bucket_incarnation_id {
+                Some(expected) => Some(self.acquire_bucket_incarnation_fence(&bucket, expected).await?),
+                None => None,
+            };
 
-        // Entry lock order is bucket incarnation -> activation_gate -> rebalance.bin -> movement gate.
-        // Target capacity admission can then acquire pool.bin under the run fence.
-        // Stop waits for in-flight entries through cleanup, but not for entries admitted later.
-        ensure_rebalance_entry_active(&cancel)?;
-        let run_guard = retry_rebalance_metadata_access(Some(&cancel), rebalance_max_attempts(), || {
-            self.rebalance_run_guard(rebalance_id.as_ref(), "rebalance entry")
-        })
-        .await?;
-        #[cfg(any(test, feature = "test-util"))]
-        if let Ok((arrived, release)) = REBALANCE_ENTRY_RUN_FENCE_BARRIER.try_with(Clone::clone) {
-            arrived.notify_one();
-            release.notified().await;
-        }
-        #[cfg(feature = "e2e-test-hooks")]
-        tokio::select! {
-            // Stop must drain this pause before taking the activation writer.
-            _ = cancel.cancelled() => return Err(Error::OperationCanceled),
-            result = data_movement::e2e_barrier::wait(
-                "rebalance",
+            let mut fivs = resolve_rebalance_file_info_versions_result(
+                entry.file_info_versions_with_free_versions(&bucket),
                 bucket.as_str(),
                 entry.name.as_str(),
-                data_movement::e2e_barrier::STAGE_AFTER_ENTRY_ADMISSION,
-            ) => result.map_err(Error::from)?,
-        }
-        let lock_lost_signal = run_guard.lock_lost_signal();
-        #[cfg(test)]
-        let _run_signal_test_fence = lock_lost_signal
-            .as_ref()
-            .and_then(|signal| attach_rebalance_run_signal_test_fence(rebalance_id.as_ref(), signal));
+            )?;
+            // Tier free versions own the remote objects of removed transitioned
+            // versions. They move with the entry like decommission moves them, and
+            // sit inline like the exact snapshot the source-cleanup preflight reads;
+            // left out, that preflight defers the entry forever.
+            let free_versions = std::mem::take(&mut fivs.free_versions);
+            fivs.versions.extend(free_versions);
+            let object_versions = fivs.versions.iter().filter(|version| !version.tier_free_version()).count();
 
-        let mut rebalanced: usize = 0;
-        let mut expired: usize = 0;
-        let mut cleanup_preflight_allowed_missing = Vec::new();
-        let mut cleanup_preflight_vanished = Vec::new();
-        let mut cleanup_transferred_tier_versions = Vec::new();
-        let mut stats_updates = Vec::with_capacity(fivs.versions.len());
-        for version in fivs.versions.iter() {
+            fivs.versions
+                .sort_by_key(|v| (v.mod_time.is_none(), std::cmp::Reverse(v.mod_time)));
+
+            // Entry lock order is bucket incarnation -> activation_gate -> rebalance.bin -> movement gate.
+            // Target capacity admission can then acquire pool.bin under the run fence.
+            // Stop waits for in-flight entries through cleanup, but not for entries admitted later.
             ensure_rebalance_entry_active(&cancel)?;
-            // A tier free version is not an object version: lifecycle rules and
-            // the delete-marker policy do not apply to it.
-            let tier_free_version = version.tier_free_version();
-            let expired_by_lifecycle = if tier_free_version {
-                false
-            } else {
-                run_guard.ensure_held("rebalance lifecycle mutation")?;
-                let lifecycle_result = crate::core::pools::should_skip_lifecycle_for_data_movement(
-                    self.clone(),
-                    &bucket,
-                    version,
-                    bucket_configs.lifecycle_config.as_ref(),
-                    bucket_configs.object_lock_config.as_ref(),
-                    true,
-                    &crate::bucket::lifecycle::bucket_lifecycle_audit::LcEventSrc::Rebal,
-                    lock_lost_signal.clone(),
-                )
-                .await;
-                ensure_rebalance_entry_active(&cancel)?;
-                run_guard.ensure_held("rebalance lifecycle mutation")?;
-                lifecycle_result?
-            };
-            if expired_by_lifecycle {
-                expired += 1;
-                // The lifecycle expiry above physically deleted this version from the source set.
-                // Record its identity so the source-cleanup preflight tolerates its absence,
-                // mirroring decommission; otherwise the entry can never be cleaned up.
-                cleanup_preflight_allowed_missing.push(data_movement::source_cleanup_version_identity(version));
-                debug!(
-                    event = EVENT_REBALANCE_ENTRY,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REBALANCE,
-                    pool_index,
-                    bucket = %bucket,
-                    object = %version.name,
-                    state = "skipped",
-                    reason = "expired_by_lifecycle",
-                    "Skipped rebalance version"
-                );
-                continue;
+            let run_guard = retry_rebalance_metadata_access(Some(&cancel), rebalance_max_attempts(), || {
+                self.rebalance_run_guard(rebalance_id.as_ref(), "rebalance entry")
+            })
+            .await?;
+            #[cfg(any(test, feature = "test-util"))]
+            if let Ok((arrived, release)) = REBALANCE_ENTRY_RUN_FENCE_BARRIER.try_with(Clone::clone) {
+                arrived.notify_one();
+                release.notified().await;
             }
-
-            let remaining_versions = object_versions - expired;
-            if !tier_free_version
-                && should_skip_rebalance_delete_marker(version, remaining_versions, bucket_configs.replication_config.is_some())
-            {
-                rebalanced += 1;
-                debug!(
-                    event = EVENT_REBALANCE_ENTRY,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REBALANCE,
-                    pool_index,
-                    bucket = %bucket,
-                    object = %version.name,
-                    state = "skipped",
-                    reason = "last_delete_marker_without_replication",
-                    "Skipped rebalance version"
-                );
-                continue;
-            }
-
-            let version_id = version.version_id.map(|v| v.to_string());
-            let expected_bucket_incarnation_id = bucket_configs.bucket_incarnation_id;
-            let transfer_lock_lost_signal = lock_lost_signal.clone();
-            let mut transfer = |src_pool_idx: usize, bucket: String, rd: GetObjectReader| {
-                let store = self.clone();
-                let lock_lost_signal = transfer_lock_lost_signal.clone();
-                async move {
-                    store
-                        .rebalance_object(src_pool_idx, bucket, rd, expected_bucket_incarnation_id, lock_lost_signal)
-                        .await
-                }
-            };
-            // Route delete-marker migration through the store layer so it lands on the
-            // cross-pool target (excluding the source pool), not back onto the source set.
-            let delete_marker_lock_lost_signal = lock_lost_signal.clone();
-            let mut delete_marker = |bucket: String, object: String, mut opts: ObjectOptions| {
-                let store = self.clone();
-                if let Some(signal) = delete_marker_lock_lost_signal.as_ref() {
-                    opts.add_namespace_lock_lost_signal(Arc::clone(signal));
-                }
-                async move {
-                    // Keep the full delete path on a fresh poll stack while retaining abort-on-drop cancellation.
-                    let mut deletion = tokio::task::JoinSet::new();
-                    deletion.spawn(async move { store.delete_object(&bucket, &object, opts).await });
-                    deletion
-                        .join_next()
-                        .await
-                        .ok_or_else(|| Error::other("rebalance delete-marker task was not started"))?
-                        .map_err(|err| Error::other(format!("rebalance delete-marker task join error: {err}")))?
-                }
-            };
-            run_guard.ensure_held("rebalance version migration")?;
-            let result = migrate_entry_version(
-                &RebalanceMigrationBackend::new(set.as_ref(), self.clone(), lock_lost_signal.clone()),
-                bucket.clone(),
-                pool_index,
-                version,
-                version_id.clone(),
-                expected_bucket_incarnation_id,
-                rebalance_max_attempts(),
-                should_ignore_rebalance_data_usage_cache(bucket.as_str()),
-                &mut transfer,
-                &mut delete_marker,
-            )
-            .await;
-            ensure_rebalance_entry_active(&cancel)?;
-            run_guard.ensure_held("rebalance version migration")?;
-
-            if result.ignored {
-                if result.cleanup_ignored {
-                    cleanup_preflight_vanished.push(data_movement::source_cleanup_version_identity(version));
-                }
-                if should_count_rebalance_version_complete(&result) {
-                    rebalanced += 1;
-                }
-                debug!(
-                    event = EVENT_REBALANCE_ENTRY,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REBALANCE,
-                    pool_index,
-                    bucket = %bucket,
-                    object = %version.name,
-                    state = "skipped",
-                    reason = "already_deleted",
-                    "Skipped rebalance version"
-                );
-                continue;
-            }
-
-            if result.failed {
-                let err = resolve_rebalance_migrate_result_error(
-                    result.error,
-                    pool_index,
+            #[cfg(feature = "e2e-test-hooks")]
+            tokio::select! {
+                // Stop must drain this pause before taking the activation writer.
+                _ = cancel.cancelled() => return Err(Error::OperationCanceled),
+                result = data_movement::e2e_barrier::wait(
+                    "rebalance",
                     bucket.as_str(),
-                    version.name.as_str(),
-                    version_id.as_deref(),
-                );
-                error!(
-                    "rebalance_entry {} Error rebalancing entry {}/{:?}: {:?}",
-                    &bucket, &version.name, &version.version_id, err
-                );
-                if should_defer_rebalance_entry_failure(&err) {
-                    let deferred_error = format!("{REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX} {err}");
+                    entry.name.as_str(),
+                    data_movement::e2e_barrier::STAGE_AFTER_ENTRY_ADMISSION,
+                ) => result.map_err(Error::from)?,
+            }
+            let lock_lost_signal = run_guard.lock_lost_signal();
+            #[cfg(test)]
+            let _run_signal_test_fence = lock_lost_signal
+                .as_ref()
+                .and_then(|signal| attach_rebalance_run_signal_test_fence(rebalance_id.as_ref(), signal));
+
+            let mut rebalanced: usize = 0;
+            let mut expired: usize = 0;
+            let mut cleanup_preflight_allowed_missing = Vec::new();
+            let mut cleanup_preflight_vanished = Vec::new();
+            let mut cleanup_transferred_tier_versions = Vec::new();
+            let mut stats_updates = Vec::with_capacity(fivs.versions.len());
+            for version in fivs.versions.iter() {
+                ensure_rebalance_entry_active(&cancel)?;
+                // A tier free version is not an object version: lifecycle rules and
+                // the delete-marker policy do not apply to it.
+                let tier_free_version = version.tier_free_version();
+                let expired_by_lifecycle = if tier_free_version {
+                    false
+                } else {
+                    run_guard.ensure_held("rebalance lifecycle mutation")?;
+                    let lifecycle_result = crate::core::pools::should_skip_lifecycle_for_data_movement(
+                        self.clone(),
+                        &bucket,
+                        version,
+                        bucket_configs.lifecycle_config.as_ref(),
+                        bucket_configs.object_lock_config.as_ref(),
+                        true,
+                        &crate::bucket::lifecycle::bucket_lifecycle_audit::LcEventSrc::Rebal,
+                        lock_lost_signal.clone(),
+                    )
+                    .await;
+                    ensure_rebalance_entry_active(&cancel)?;
+                    run_guard.ensure_held("rebalance lifecycle mutation")?;
+                    lifecycle_result?
+                };
+                if expired_by_lifecycle {
+                    expired += 1;
+                    // The lifecycle expiry above physically deleted this version from the source set.
+                    // Record its identity so the source-cleanup preflight tolerates its absence,
+                    // mirroring decommission; otherwise the entry can never be cleaned up.
+                    cleanup_preflight_allowed_missing.push(data_movement::source_cleanup_version_identity(version));
                     debug!(
                         event = EVENT_REBALANCE_ENTRY,
                         component = LOG_COMPONENT_ECSTORE,
@@ -459,174 +361,308 @@ impl ECStore {
                         pool_index,
                         bucket = %bucket,
                         object = %version.name,
-                        state = "deferred",
-                        error = %err,
-                        "Deferred rebalance entry after transient migration failure"
+                        state = "skipped",
+                        reason = "expired_by_lifecycle",
+                        "Skipped rebalance version"
                     );
-                    run_guard.ensure_held("record rebalance last error")?;
-                    if let Err(stats_err) = self
-                        .update_rebalance_last_error(pool_index, deferred_error.clone(), rebalance_id.as_ref())
-                        .await
-                    {
-                        error!(
-                            "rebalance_entry {} failed to record deferred transient failure for {}: {}",
-                            &bucket, &entry.name, stats_err
-                        );
-                    }
-                    run_guard.ensure_held("record rebalance last error")?;
-                    return Ok(RebalanceEntryOutcome::Deferred {
-                        last_error: deferred_error,
-                    });
-                }
-                let entry_err =
-                    with_rebalance_entry_context(result.stage.unwrap_or("migrate"), bucket.as_str(), version.name.as_str(), err);
-
-                if !stats_updates.is_empty() {
-                    run_guard.ensure_held("record rebalance stats before migration error")?;
-                    let stats_result = self
-                        .update_pool_stats_batch_for_rebalance(
-                            pool_index,
-                            bucket.clone(),
-                            stats_updates.as_slice(),
-                            rebalance_id.as_ref(),
-                        )
-                        .await;
-                    run_guard.ensure_held("record rebalance stats before migration error")?;
-                    if let Err(stats_err) = stats_result {
-                        error!(
-                            "rebalance_entry {} failed to update stats before returning migration error for {}: {}",
-                            &bucket, &entry.name, stats_err
-                        );
-                    }
+                    continue;
                 }
 
-                return Err(entry_err);
-            }
-
-            if tier_free_version {
-                // Like decommission, tolerate a free version the tier sweeper
-                // consumes from the source after its copy committed: the copy
-                // owns the same remote tuple, and it holds no pool data.
-                cleanup_preflight_allowed_missing.push(data_movement::source_cleanup_version_identity(version));
-            } else {
-                stats_updates.push(version);
-            }
-            if should_count_rebalance_version_complete(&result) {
-                rebalanced += 1;
-            }
-            if result.moved && !result.superseded && version.transition_status == rustfs_filemeta::TRANSITION_COMPLETE {
-                cleanup_transferred_tier_versions.push(data_movement::source_cleanup_version_identity(version));
-            }
-        }
-
-        if should_cleanup_rebalance_source_entry(rebalanced, fivs.versions.len(), expired) {
-            if bucket_incarnation_fence.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
-                return Err(Error::other("rebalance bucket incarnation fence was lost before source cleanup"));
-            }
-            let cleanup_expected = data_movement::source_cleanup_expected_without_vanished(&fivs, &cleanup_preflight_vanished);
-            let cleanup_result = self
-                .finish_rebalance_entry_after_cleanup(
-                    &RebalanceEntryCleanupContext {
-                        run_guard: &run_guard,
-                        pool_index,
-                        bucket: bucket.as_str(),
-                        object: entry.name.as_str(),
-                        stats_updates: stats_updates.as_slice(),
-                        expected_id: rebalance_id.as_ref(),
-                        cancel: &cancel,
-                    },
-                    data_movement::cleanup_source_entry_if_unchanged(
-                        set.clone(),
-                        bucket.as_str(),
-                        entry.name.as_str(),
-                        &cleanup_expected,
-                        &cleanup_preflight_allowed_missing,
-                        &cleanup_transferred_tier_versions,
-                        data_movement::SourceCleanupBucketFence {
-                            expected_incarnation_id: bucket_configs.bucket_incarnation_id,
-                            lifecycle_guard: bucket_incarnation_fence
-                                .as_ref()
-                                .and_then(|guard| guard.namespace_lock_guard()),
-                            namespace_lock_lost_signal: lock_lost_signal.clone(),
-                            ..Default::default()
-                        },
-                        "rebalance",
-                    ),
-                )
-                .await?;
-            match cleanup_result {
-                RebalanceEntryCleanupResult::Deferred { last_error } => {
+                let remaining_versions = object_versions - expired;
+                if !tier_free_version
+                    && should_skip_rebalance_delete_marker(
+                        version,
+                        remaining_versions,
+                        bucket_configs.replication_config.is_some(),
+                    )
+                {
+                    rebalanced += 1;
                     debug!(
                         event = EVENT_REBALANCE_ENTRY,
                         component = LOG_COMPONENT_ECSTORE,
                         subsystem = LOG_SUBSYSTEM_REBALANCE,
                         pool_index,
                         bucket = %bucket,
-                        object = %entry.name,
-                        state = "deferred",
-                        error = %last_error,
-                        "Deferred rebalance entry after source cleanup conflict"
+                        object = %version.name,
+                        state = "skipped",
+                        reason = "last_delete_marker_without_replication",
+                        "Skipped rebalance version"
                     );
-                    return Ok(RebalanceEntryOutcome::Deferred { last_error });
+                    continue;
                 }
-                RebalanceEntryCleanupResult::Completed { warning: Some(message) } => {
-                    warn!(
-                        event = EVENT_REBALANCE_ENTRY,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REBALANCE,
-                        pool_index,
-                        bucket = %bucket,
-                        object = %entry.name,
-                        stage = "cleanup_source",
-                        cleanup_status = "failed_ignored",
-                        error = %message,
-                        "Ignored rebalance source cleanup failure"
-                    );
-                }
-                RebalanceEntryCleanupResult::Completed { warning: None } => {
-                    debug!(
-                        event = EVENT_REBALANCE_ENTRY,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REBALANCE,
-                        pool_index,
-                        bucket = %bucket,
-                        object = %entry.name,
-                        state = "source_deleted",
-                        "Deleted rebalance source entry"
-                    );
-                }
-            }
-        } else if rebalanced != fivs.versions.len() || expired > 0 {
-            warn!(
-                event = EVENT_REBALANCE_ENTRY,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REBALANCE,
-                pool_index,
-                bucket = %bucket,
-                object = %entry.name,
-                rebalanced,
-                total_versions = fivs.versions.len(),
-                expired,
-                state = "source_retained",
-                "Rebalance source object retained"
-            );
 
-            run_guard.ensure_held("record retained rebalance entry stats")?;
-            let stats_result = self
-                .update_pool_stats_batch_for_rebalance(
-                    pool_index,
+                let version_id = version.version_id.map(|v| v.to_string());
+                let expected_bucket_incarnation_id = bucket_configs.bucket_incarnation_id;
+                let transfer_lock_lost_signal = lock_lost_signal.clone();
+                let mut transfer = |src_pool_idx: usize, bucket: String, rd: GetObjectReader| {
+                    let store = self.clone();
+                    let lock_lost_signal = transfer_lock_lost_signal.clone();
+                    async move {
+                        store
+                            .rebalance_object(src_pool_idx, bucket, rd, expected_bucket_incarnation_id, lock_lost_signal)
+                            .await
+                    }
+                };
+                // Route delete-marker migration through the store layer so it lands on the
+                // cross-pool target (excluding the source pool), not back onto the source set.
+                let delete_marker_lock_lost_signal = lock_lost_signal.clone();
+                let mut delete_marker = |bucket: String, object: String, mut opts: ObjectOptions| {
+                    let store = self.clone();
+                    if let Some(signal) = delete_marker_lock_lost_signal.as_ref() {
+                        opts.add_namespace_lock_lost_signal(Arc::clone(signal));
+                    }
+                    async move {
+                        // Keep the full delete path on a fresh poll stack while retaining abort-on-drop cancellation.
+                        let mut deletion = tokio::task::JoinSet::new();
+                        deletion.spawn(async move { store.delete_object(&bucket, &object, opts).await });
+                        deletion
+                            .join_next()
+                            .await
+                            .ok_or_else(|| Error::other("rebalance delete-marker task was not started"))?
+                            .map_err(|err| Error::other(format!("rebalance delete-marker task join error: {err}")))?
+                    }
+                };
+                run_guard.ensure_held("rebalance version migration")?;
+                let result = migrate_entry_version(
+                    &RebalanceMigrationBackend::new(set.as_ref(), self.clone(), lock_lost_signal.clone()),
                     bucket.clone(),
-                    stats_updates.as_slice(),
-                    rebalance_id.as_ref(),
+                    pool_index,
+                    version,
+                    version_id.clone(),
+                    expected_bucket_incarnation_id,
+                    rebalance_max_attempts(),
+                    should_ignore_rebalance_data_usage_cache(bucket.as_str()),
+                    &mut transfer,
+                    &mut delete_marker,
                 )
                 .await;
-            run_guard.ensure_held("record retained rebalance entry stats")?;
-            resolve_rebalance_stats_update_result(stats_result, pool_index, bucket.as_str(), entry.name.as_str())?;
-        }
+                ensure_rebalance_entry_active(&cancel)?;
+                run_guard.ensure_held("rebalance version migration")?;
 
-        ensure_rebalance_entry_active(&cancel)?;
-        run_guard.ensure_held("rebalance entry completion")?;
-        Ok(RebalanceEntryOutcome::Completed)
+                if result.ignored {
+                    if result.cleanup_ignored {
+                        cleanup_preflight_vanished.push(data_movement::source_cleanup_version_identity(version));
+                    }
+                    if should_count_rebalance_version_complete(&result) {
+                        rebalanced += 1;
+                    }
+                    debug!(
+                        event = EVENT_REBALANCE_ENTRY,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REBALANCE,
+                        pool_index,
+                        bucket = %bucket,
+                        object = %version.name,
+                        state = "skipped",
+                        reason = "already_deleted",
+                        "Skipped rebalance version"
+                    );
+                    continue;
+                }
+
+                if result.failed {
+                    let err = resolve_rebalance_migrate_result_error(
+                        result.error,
+                        pool_index,
+                        bucket.as_str(),
+                        version.name.as_str(),
+                        version_id.as_deref(),
+                    );
+                    error!(
+                        "rebalance_entry {} Error rebalancing entry {}/{:?}: {:?}",
+                        &bucket, &version.name, &version.version_id, err
+                    );
+                    if should_defer_rebalance_entry_failure(&err) {
+                        let deferred_error = format!("{REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX} {err}");
+                        debug!(
+                            event = EVENT_REBALANCE_ENTRY,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REBALANCE,
+                            pool_index,
+                            bucket = %bucket,
+                            object = %version.name,
+                            state = "deferred",
+                            error = %err,
+                            "Deferred rebalance entry after transient migration failure"
+                        );
+                        run_guard.ensure_held("record rebalance last error")?;
+                        if let Err(stats_err) = self
+                            .update_rebalance_last_error(pool_index, deferred_error.clone(), rebalance_id.as_ref())
+                            .await
+                        {
+                            error!(
+                                "rebalance_entry {} failed to record deferred transient failure for {}: {}",
+                                &bucket, &entry.name, stats_err
+                            );
+                        }
+                        run_guard.ensure_held("record rebalance last error")?;
+                        return Ok(RebalanceEntryOutcome::Deferred {
+                            last_error: deferred_error,
+                        });
+                    }
+                    let entry_err = with_rebalance_entry_context(
+                        result.stage.unwrap_or("migrate"),
+                        bucket.as_str(),
+                        version.name.as_str(),
+                        err,
+                    );
+
+                    if !stats_updates.is_empty() {
+                        run_guard.ensure_held("record rebalance stats before migration error")?;
+                        let stats_result = self
+                            .update_pool_stats_batch_for_rebalance(
+                                pool_index,
+                                bucket.clone(),
+                                stats_updates.as_slice(),
+                                rebalance_id.as_ref(),
+                            )
+                            .await;
+                        run_guard.ensure_held("record rebalance stats before migration error")?;
+                        if let Err(stats_err) = stats_result {
+                            error!(
+                                "rebalance_entry {} failed to update stats before returning migration error for {}: {}",
+                                &bucket, &entry.name, stats_err
+                            );
+                        }
+                    }
+
+                    return Err(entry_err);
+                }
+
+                if tier_free_version {
+                    // Like decommission, tolerate a free version the tier sweeper
+                    // consumes from the source after its copy committed: the copy
+                    // owns the same remote tuple, and it holds no pool data.
+                    cleanup_preflight_allowed_missing.push(data_movement::source_cleanup_version_identity(version));
+                } else {
+                    stats_updates.push(version);
+                }
+                if should_count_rebalance_version_complete(&result) {
+                    rebalanced += 1;
+                }
+                if result.moved && !result.superseded && version.transition_status == rustfs_filemeta::TRANSITION_COMPLETE {
+                    cleanup_transferred_tier_versions.push(data_movement::source_cleanup_version_identity(version));
+                }
+                if !cfg!(any(test, feature = "test-util")) && result.moved && self.ctx.is_dist_erasure().await {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(Error::OperationCanceled),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    }
+                }
+            }
+
+            if should_cleanup_rebalance_source_entry(rebalanced, fivs.versions.len(), expired) {
+                if bucket_incarnation_fence.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
+                    return Err(Error::other("rebalance bucket incarnation fence was lost before source cleanup"));
+                }
+                let cleanup_expected =
+                    data_movement::source_cleanup_expected_without_vanished(&fivs, &cleanup_preflight_vanished);
+                let cleanup_result = self
+                    .finish_rebalance_entry_after_cleanup(
+                        &RebalanceEntryCleanupContext {
+                            run_guard: &run_guard,
+                            pool_index,
+                            bucket: bucket.as_str(),
+                            object: entry.name.as_str(),
+                            stats_updates: stats_updates.as_slice(),
+                            expected_id: rebalance_id.as_ref(),
+                            cancel: &cancel,
+                        },
+                        data_movement::cleanup_source_entry_if_unchanged(
+                            set.clone(),
+                            bucket.as_str(),
+                            entry.name.as_str(),
+                            &cleanup_expected,
+                            &cleanup_preflight_allowed_missing,
+                            &cleanup_transferred_tier_versions,
+                            data_movement::SourceCleanupBucketFence {
+                                expected_incarnation_id: bucket_configs.bucket_incarnation_id,
+                                lifecycle_guard: bucket_incarnation_fence
+                                    .as_ref()
+                                    .and_then(|guard| guard.namespace_lock_guard()),
+                                namespace_lock_lost_signal: lock_lost_signal.clone(),
+                                ..Default::default()
+                            },
+                            "rebalance",
+                        ),
+                    )
+                    .await?;
+                match cleanup_result {
+                    RebalanceEntryCleanupResult::Deferred { last_error } => {
+                        debug!(
+                            event = EVENT_REBALANCE_ENTRY,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REBALANCE,
+                            pool_index,
+                            bucket = %bucket,
+                            object = %entry.name,
+                            state = "deferred",
+                            error = %last_error,
+                            "Deferred rebalance entry after source cleanup conflict"
+                        );
+                        return Ok(RebalanceEntryOutcome::Deferred { last_error });
+                    }
+                    RebalanceEntryCleanupResult::Completed { warning: Some(message) } => {
+                        warn!(
+                            event = EVENT_REBALANCE_ENTRY,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REBALANCE,
+                            pool_index,
+                            bucket = %bucket,
+                            object = %entry.name,
+                            stage = "cleanup_source",
+                            cleanup_status = "failed_ignored",
+                            error = %message,
+                            "Ignored rebalance source cleanup failure"
+                        );
+                    }
+                    RebalanceEntryCleanupResult::Completed { warning: None } => {
+                        debug!(
+                            event = EVENT_REBALANCE_ENTRY,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REBALANCE,
+                            pool_index,
+                            bucket = %bucket,
+                            object = %entry.name,
+                            state = "source_deleted",
+                            "Deleted rebalance source entry"
+                        );
+                    }
+                }
+            } else if rebalanced != fivs.versions.len() || expired > 0 {
+                warn!(
+                    event = EVENT_REBALANCE_ENTRY,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REBALANCE,
+                    pool_index,
+                    bucket = %bucket,
+                    object = %entry.name,
+                    rebalanced,
+                    total_versions = fivs.versions.len(),
+                    expired,
+                    state = "source_retained",
+                    "Rebalance source object retained"
+                );
+
+                run_guard.ensure_held("record retained rebalance entry stats")?;
+                let stats_result = self
+                    .update_pool_stats_batch_for_rebalance(
+                        pool_index,
+                        bucket.clone(),
+                        stats_updates.as_slice(),
+                        rebalance_id.as_ref(),
+                    )
+                    .await;
+                run_guard.ensure_held("record retained rebalance entry stats")?;
+                resolve_rebalance_stats_update_result(stats_result, pool_index, bucket.as_str(), entry.name.as_str())?;
+            }
+
+            ensure_rebalance_entry_active(&cancel)?;
+            run_guard.ensure_held("rebalance entry completion")?;
+            Ok(RebalanceEntryOutcome::Completed)
+        }
+        .boxed()
+        .await
     }
 
     #[tracing::instrument(level = "trace", skip(self, rd))]
@@ -676,6 +712,14 @@ impl ECStore {
         rebalance_id: Arc<str>,
     ) -> Result<RebalanceBucketOutcome> {
         ensure_valid_rebalance_pool_index(self.pools.len(), pool_index)?;
+        let objects_before_bucket = self
+            .rebalance_meta
+            .read()
+            .await
+            .as_ref()
+            .and_then(|meta| meta.pool_stats.get(pool_index))
+            .map(|stat| stat.num_objects)
+            .unwrap_or(0);
 
         // Placeholder for actual bucket rebalance logic
         debug!(
@@ -689,11 +733,11 @@ impl ECStore {
         );
 
         let pool = clone_arc_by_index(self.pools.as_slice(), pool_index, "invalid rebalance pool index")?;
-        let bucket_configs = Arc::new(load_rebalance_bucket_configs(self, &bucket).await?);
+        let bucket_configs = Arc::new(crate::bucket::metadata_sys::load_data_movement_bucket_configs(self, &bucket).await?);
 
         let mut jobs = Vec::new();
         let entry_error = Arc::new(tokio::sync::Mutex::new(None::<Error>));
-        let entry_workers = Arc::new(tokio::sync::Semaphore::new(pool.disk_set.len().max(1)));
+        let entry_workers = Arc::new(tokio::sync::Semaphore::new(rebalance_entry_concurrency_limit(pool.disk_set.len())));
 
         for (set_idx, set) in pool.disk_set.iter().enumerate() {
             let entry_tasks = Arc::new(tokio::sync::Mutex::new(Vec::<RebalanceEntryTask>::new()));
@@ -856,6 +900,23 @@ impl ECStore {
         resolve_rebalance_bucket_error(entry_error, worker_error)?;
         if let Some(last_error) = deferred_error {
             return Ok(RebalanceBucketOutcome::Deferred { last_error });
+        }
+
+        if !cfg!(any(test, feature = "test-util")) && self.ctx.is_dist_erasure().await {
+            let objects_after_bucket = self
+                .rebalance_meta
+                .read()
+                .await
+                .as_ref()
+                .and_then(|meta| meta.pool_stats.get(pool_index))
+                .map(|stat| stat.num_objects)
+                .unwrap_or(0);
+            if objects_after_bucket > objects_before_bucket {
+                tokio::select! {
+                    _ = rx.cancelled() => return Err(Error::OperationCanceled),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+            }
         }
 
         debug!(
@@ -1090,6 +1151,7 @@ mod tests {
 
     fn expired_delete_marker_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -1127,6 +1189,140 @@ mod tests {
             cached: Some(file_meta),
             reusable: false,
         }
+    }
+
+    #[test]
+    fn rebalance_moves_versioned_legacy_bucket_without_metadata_update() {
+        run_large_stack_async_test("rebalance-legacy-bucket-identity", async || {
+            use crate::bucket::metadata::{BUCKET_INCARNATION_FILE, BucketMetadata, load_bucket_incarnation};
+            use crate::config::com::{delete_config, read_config};
+            use crate::disk::BUCKET_META_PREFIX;
+
+            const BUCKET: &str = "rebalance-legacy-versioned";
+            const KEY: &str = "history.bin";
+            const RUN: &str = "rebalance-legacy-bucket-identity";
+            let (_dirs, store, peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+            Box::pin(store.make_bucket(
+                BUCKET,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("create a versioned bucket for the current fixture writer");
+            let source_set = store.pools[0].get_disks_by_key(KEY);
+            let mut versions = Vec::new();
+            for body in [
+                b"version written before upgrade".repeat(128),
+                b"newer legacy version".repeat(157),
+            ] {
+                let version = Box::pin(source_set.put_object(
+                    BUCKET,
+                    KEY,
+                    &mut PutObjReader::from_vec(body.clone()),
+                    &ObjectOptions {
+                        versioned: true,
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .expect("write a version to the source pool")
+                .version_id
+                .expect("version ID");
+                versions.push((version, body));
+            }
+
+            // The current writer requires an incarnation. Model the old disk
+            // state only after it has written the original object versions.
+            let mut legacy = BucketMetadata::new(BUCKET);
+            legacy.bucket_incarnation_id = uuid::Uuid::nil();
+            legacy.versioning_config_xml =
+                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec();
+            legacy
+                .save_with_store(store.clone())
+                .await
+                .expect("write legacy bucket configuration");
+            delete_config(store.clone(), &format!("{BUCKET_META_PREFIX}/{BUCKET}/{BUCKET_INCARNATION_FILE}"))
+                .await
+                .expect("remove the incarnation sidecar from the legacy fixture");
+            let metadata_path = legacy.save_file_path();
+            let old_metadata = read_config(store.clone(), &metadata_path)
+                .await
+                .expect("load the original bucket bytes");
+            assert_eq!(
+                load_bucket_incarnation(store.clone(), BUCKET).await.expect("inspect sidecar"),
+                None,
+                "the fixture must have persisted metadata without an incarnation sidecar"
+            );
+            assert!(
+                store.bucket_incarnation_id_from_disk(BUCKET).await.is_err(),
+                "the existing read-only entry must not fabricate the missing legacy identity"
+            );
+
+            let rebalance_meta = active_rebalance_meta(RUN);
+            rebalance_meta
+                .save(Arc::clone(&store.pools[0]))
+                .await
+                .expect("persist active run");
+            *store.rebalance_meta.write().await = Some(rebalance_meta);
+            let result = Box::pin(store.rebalance_bucket(CancellationToken::new(), BUCKET.to_owned(), 0, Arc::from(RUN)))
+                .await
+                .expect("rebalance must admit the legacy bucket without a preceding config write");
+            assert_eq!(result, RebalanceBucketOutcome::Completed);
+            let moved = store.pools[1]
+                .get_disks_by_key(KEY)
+                .load_file_info_versions_exact(BUCKET, KEY)
+                .await
+                .expect("read target versions")
+                .expect("versions must be present in the new pool");
+            assert_eq!(moved.versions.len(), versions.len());
+            for (id, expected) in versions {
+                let mut reader = store.pools[1]
+                    .get_object_reader(
+                        BUCKET,
+                        KEY,
+                        None,
+                        HeaderMap::new(),
+                        &ObjectOptions {
+                            version_id: Some(id.to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("read the same version ID from the target pool");
+                let mut actual = Vec::new();
+                reader
+                    .stream
+                    .read_to_end(&mut actual)
+                    .await
+                    .expect("read the migrated version in full");
+                assert_eq!(actual, expected, "version {id} body");
+            }
+            assert!(
+                source_set
+                    .load_file_info_versions_exact(BUCKET, KEY)
+                    .await
+                    .expect("check source cleanup")
+                    .is_none()
+            );
+            assert_eq!(
+                read_config(store.clone(), &metadata_path)
+                    .await
+                    .expect("read legacy configuration again"),
+                old_metadata
+            );
+            let incarnation = store
+                .bucket_incarnation_id_from_disk(BUCKET)
+                .await
+                .expect("sidecar was published");
+            assert_eq!(
+                peer.bucket_incarnation_id_from_disk(BUCKET)
+                    .await
+                    .expect("a peer reads the same sidecar"),
+                incarnation
+            );
+        });
     }
 
     fn spawn_real_rebalance_entry(
@@ -2126,6 +2322,7 @@ mod tests {
         .await
         .expect("seed the expired source version");
         let lifecycle = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -3176,6 +3373,7 @@ mod tests {
     /// A rule that expires every noncurrent version at once.
     fn noncurrent_expire_all_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),

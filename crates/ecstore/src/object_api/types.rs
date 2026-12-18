@@ -21,6 +21,7 @@ use crate::storage_api_contracts::{
     },
 };
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard};
@@ -338,6 +339,49 @@ impl ObjectLockConfigSnapshot {
 pub struct QuotaAdmission {
     current_usage: u64,
     quota_limit: u64,
+}
+
+/// The object identity and filter inputs observed by a queued expiration rule.
+/// Never serialized or logged. The worker compares these under the write lock.
+#[doc(hidden)]
+pub struct HourlyExpiryTarget {
+    version_id: Option<Uuid>,
+    data_dir: Option<Uuid>,
+    mod_time: Option<OffsetDateTime>,
+    etag: Option<String>,
+    user_tags: Arc<String>,
+    logical_size: Option<i64>,
+    tier: TransitionedObject,
+}
+
+impl From<&ObjectInfo> for HourlyExpiryTarget {
+    fn from(object: &ObjectInfo) -> Self {
+        Self {
+            version_id: object.version_id.filter(|id| !id.is_nil()),
+            data_dir: object.data_dir,
+            mod_time: object.mod_time,
+            etag: object.etag.clone(),
+            user_tags: Arc::clone(&object.user_tags),
+            logical_size: object.get_actual_size().ok(),
+            tier: object.transitioned_object.clone(),
+        }
+    }
+}
+
+impl HourlyExpiryTarget {
+    pub(crate) fn matches(&self, current: &ObjectInfo) -> bool {
+        !current.delete_marker
+            && current.version_id.filter(|id| !id.is_nil()) == self.version_id
+            && current.data_dir == self.data_dir
+            && current.mod_time == self.mod_time
+            && current.etag == self.etag
+            && current.user_tags == self.user_tags
+            && current.get_actual_size().ok() == self.logical_size
+            && current.transitioned_object.status == self.tier.status
+            && current.transitioned_object.tier == self.tier.tier
+            && current.transitioned_object.name == self.tier.name
+            && current.transitioned_object.version_id == self.tier.version_id
+    }
 }
 
 #[doc(hidden)]
@@ -1266,6 +1310,13 @@ impl std::fmt::Debug for GetObjectSink {
     }
 }
 
+/// In-process identity check for a tagged replica version. Never persisted or sent over RPC.
+#[derive(Clone)]
+pub struct ReplicaTagRepairCondition {
+    pub version_id: Uuid,
+    pub etag: String,
+}
+
 #[derive(Default, Clone)]
 pub struct ObjectOptions {
     /// Exclusive per-operation read resolver. Never persisted or sent over RPC.
@@ -1304,6 +1355,9 @@ pub struct ObjectOptions {
     /// transaction lock before logical deletion. Not persisted or sent over RPC.
     #[doc(hidden)]
     pub lifecycle_expiry_policy: Option<rustfs_lifecycle::ExpiryPolicySnapshot>,
+    /// Object and matching attributes observed when current-version expiry was scheduled.
+    #[doc(hidden)]
+    pub hourly_expiry_target: Option<Arc<HourlyExpiryTarget>>,
     #[doc(hidden)]
     pub lifecycle_delete_all_journal: Option<Arc<parking_lot::Mutex<LifecycleDeleteAllJournalState>>>,
     /// Whole-operation authorization created only by consuming a validated
@@ -1443,6 +1497,11 @@ pub struct ObjectOptions {
     /// request; None when the source never modified the category. Only the
     /// replication-authorized options builders may set these.
     pub replication_tagging_timestamp: Option<OffsetDateTime>,
+    /// Restricts the metadata-only repair operation to a confirmed replica.
+    /// Must come from the authorized replica tag repair handler.
+    pub replica_tag_repair: Option<ReplicaTagRepairCondition>,
+    /// In-process only. A matching target payload and bucket incarnation are required before mutation.
+    pub audited_replica_repair: Option<Arc<crate::bucket::replication::LegacyReplicaRepairEvidence>>,
     pub replication_retention_timestamp: Option<OffsetDateTime>,
     pub replication_legalhold_timestamp: Option<OffsetDateTime>,
     /// Authorized SSE-C replication passthrough: the body is already
@@ -1531,16 +1590,27 @@ impl ObjectOptions {
     }
 
     pub(crate) fn shard_integrity_write_enabled(&self) -> bool {
+        fn read_env() -> bool {
+            rustfs_utils::get_env_bool(rustfs_config::ENV_SHARD_INTEGRITY_WRITE, rustfs_config::DEFAULT_SHARD_INTEGRITY_WRITE)
+                && rustfs_utils::get_env_bool(
+                    rustfs_config::ENV_SHARD_INTEGRITY_FLEET_CONFIRMED,
+                    rustfs_config::DEFAULT_SHARD_INTEGRITY_FLEET_CONFIRMED,
+                )
+        }
         match self.shard_integrity_write_mode {
             Some(ShardIntegrityWriteMode::Protected) => true,
             Some(ShardIntegrityWriteMode::Legacy) => false,
             None if self.data_movement => false,
             None => {
-                rustfs_utils::get_env_bool(rustfs_config::ENV_SHARD_INTEGRITY_WRITE, rustfs_config::DEFAULT_SHARD_INTEGRITY_WRITE)
-                    && rustfs_utils::get_env_bool(
-                        rustfs_config::ENV_SHARD_INTEGRITY_FLEET_CONFIRMED,
-                        rustfs_config::DEFAULT_SHARD_INTEGRITY_FLEET_CONFIRMED,
-                    )
+                #[cfg(test)]
+                {
+                    read_env()
+                }
+                #[cfg(not(test))]
+                {
+                    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read_env);
+                    *ENABLED
+                }
             }
         }
     }
@@ -1811,24 +1881,28 @@ impl ObjectOptions {
     }
 
     pub fn put_replication_state(&self) -> ReplicationState {
-        if self
+        self.put_replication_state_ref().into_owned()
+    }
+
+    pub(crate) fn put_replication_state_ref(&self) -> Cow<'_, ReplicationState> {
+        if let Some(state) = self
             .delete_replication
             .as_ref()
-            .is_some_and(|state| !state.replica_status.is_empty())
+            .filter(|state| !state.replica_status.is_empty())
         {
-            return self.delete_replication.clone().unwrap_or_default();
+            return Cow::Borrowed(state);
         }
 
         let rs = match rustfs_utils::http::get_str(&self.user_defined, rustfs_utils::http::SUFFIX_REPLICATION_STATUS) {
             Some(v) => v,
-            None => return ReplicationState::default(),
+            None => return Cow::Owned(ReplicationState::default()),
         };
 
-        ReplicationState {
+        Cow::Owned(ReplicationState {
             replication_status_internal: Some(rs.to_string()),
             targets: replication_statuses_map(rs.as_str()),
             ..Default::default()
-        }
+        })
     }
 
     pub fn precondition_check(&self, obj_info: &ObjectInfo) -> Result<()> {
@@ -2055,6 +2129,11 @@ impl Clone for ObjectInfo {
 }
 
 impl ObjectInfo {
+    /// A pending replicated purge is a local deletion of the selected data version.
+    pub fn replication_purge_read_error(&self, explicit_version: bool) -> Option<crate::error::StorageError> {
+        (!self.version_purge_status.is_empty()).then_some(crate::error::StorageError::ObjectVersionPurged { explicit_version })
+    }
+
     /// Return the persisted EC block size exposed by the response-side
     /// projection.  Callers must not infer this value from request metadata.
     pub fn effective_ec_block_size(&self) -> Option<usize> {
@@ -2225,10 +2304,10 @@ impl ObjectInfo {
     }
 
     pub fn compression_read_plan(&self) -> Result<(CompressionAlgorithm, crate::io_support::rio::ReadCompressionBackend, bool)> {
-        let scheme = rustfs_utils::http::get_str(&self.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION);
+        let scheme = rustfs_utils::http::get_str_ref(&self.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION);
 
         if let Some(scheme) = scheme {
-            let (algorithm, backend) = crate::io_support::rio::compression_scheme_to_read_plan(&scheme)?;
+            let (algorithm, backend) = crate::io_support::rio::compression_scheme_to_read_plan(scheme)?;
             Ok((algorithm, backend, true))
         } else {
             Ok((CompressionAlgorithm::None, crate::io_support::rio::ReadCompressionBackend::Legacy, false))
@@ -2308,15 +2387,24 @@ impl ObjectInfo {
     }
 
     pub fn get_actual_size(&self) -> std::io::Result<i64> {
-        if self.actual_size < -1 || (self.actual_size == -1 && !self.is_compressed()) {
-            return Err(std::io::Error::other("invalid negative actual size"));
-        }
+        self.resolve_actual_size(false)
+    }
+
+    /// Resolve the plaintext size once the read plan has validated compression.
+    pub(super) fn compressed_actual_size(&self) -> std::io::Result<i64> {
+        self.resolve_actual_size(true)
+    }
+
+    fn resolve_actual_size(&self, known_compressed: bool) -> std::io::Result<i64> {
         if self.actual_size > 0 {
             return Ok(self.actual_size);
         }
+        if self.actual_size < -1 {
+            return Err(std::io::Error::other("invalid negative actual size"));
+        }
 
-        if self.is_compressed() {
-            if let Some(size_str) = rustfs_utils::http::get_str(&self.user_defined, rustfs_utils::http::SUFFIX_ACTUAL_SIZE)
+        if known_compressed || self.is_compressed() {
+            if let Some(size_str) = rustfs_utils::http::get_str_ref(&self.user_defined, rustfs_utils::http::SUFFIX_ACTUAL_SIZE)
                 && !size_str.is_empty()
             {
                 let size = size_str.parse::<i64>().map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -2348,6 +2436,9 @@ impl ObjectInfo {
             return Ok(actual_size);
         }
 
+        if self.actual_size == -1 {
+            return Err(std::io::Error::other("invalid negative actual size"));
+        }
         if let Some(size) = self.encryption_original_size()? {
             return Ok(size);
         }
@@ -2479,13 +2570,7 @@ impl ObjectInfo {
             .map(|v| v.replicate_decision_str.clone())
             .unwrap_or_default();
 
-        let mut replication_status = replication_status_from_filemeta(fi.replication_status());
-        if replication_status.is_empty()
-            && let Some(status) = metadata.get(metadata_keys::REPLICATION_STATUS)
-            && status == ReplicationStatusType::Replica.as_str()
-        {
-            replication_status = ReplicationStatusType::Replica;
-        }
+        let replication_status = object_replication_status(fi, &metadata);
 
         let version_purge_status = version_purge_status_from_filemeta(fi.version_purge_status());
 
@@ -2501,13 +2586,15 @@ impl ObjectInfo {
             tier: fi.transition_tier.clone(),
         };
 
-        clean_metadata(&mut metadata);
-        // The frame quantum is a storage-layout detail. Keep it in
-        // FileInfo for the reader, but never expose the internal marker as
-        // ordinary S3 metadata.
-        rustfs_utils::http::metadata_compat::remove_str(&mut metadata, crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX);
-        // Earlier metadata-only writes could persist the response projection.
-        rustfs_utils::http::metadata_compat::remove_str(&mut metadata, crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX);
+        // ETag, expiration, and tags have already been taken from the map.
+        metadata.retain(|key, value| match key.as_str() {
+            "md5Sum" | "last-modified" => false,
+            metadata_keys::STORAGE_CLASS => value != storageclass::STANDARD,
+            _ => rustfs_utils::http::metadata_compat::strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
+                !suffix.eq_ignore_ascii_case(crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX)
+                    && !suffix.eq_ignore_ascii_case(crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX)
+            }),
+        });
         let ec_block_size = (!fi.deleted && !is_remote && fi.erasure.block_size > 0).then_some(fi.erasure.block_size);
 
         let storage_class = Some(
@@ -2841,8 +2928,8 @@ impl ObjectInfo {
             replication_status_internal: self.replication_status_internal.clone(),
             version_purge_status_internal: self.version_purge_status_internal.clone(),
             replicate_decision_str: self.replication_decision.clone(),
-            targets: replication_statuses_map(self.replication_status_internal.clone().unwrap_or_default().as_str()),
-            purge_targets: version_purge_statuses_map(self.version_purge_status_internal.clone().unwrap_or_default().as_str()),
+            targets: replication_statuses_map(self.replication_status_internal.as_deref().unwrap_or_default()),
+            purge_targets: version_purge_statuses_map(self.version_purge_status_internal.as_deref().unwrap_or_default()),
             reset_statuses_map: self
                 .user_defined
                 .iter()
@@ -2872,6 +2959,21 @@ impl ObjectInfo {
             .unwrap_or_default()
     }
 
+    fn readable_checksum_record(&self) -> Option<&[u8]> {
+        let data = self.checksum.as_deref()?;
+        // Encrypted checksum bytes need decrypt material unless the writer explicitly
+        // marked the record as plaintext. Apply the same rule to listings and reads.
+        if self.is_encrypted() && get_consistent_str(&self.user_defined, SUFFIX_PLAINTEXT_CHECKSUM) != Some("true") {
+            return None;
+        }
+        Some(data)
+    }
+
+    /// Return readable algorithm names and the COMPOSITE flag without encoding digest values.
+    pub fn listed_checksum_algorithms(&self) -> (impl Iterator<Item = &'static str>, bool) {
+        rustfs_rio::read_checksum_algorithms(self.readable_checksum_record().unwrap_or_default())
+    }
+
     pub fn decrypt_checksums(&self, part: usize, _headers: &HeaderMap) -> Result<(HashMap<String, String>, bool)> {
         if part > 0
             && let Some(checksums) = self.parts.iter().find(|p| p.number == part).and_then(|p| p.checksums.clone())
@@ -2879,23 +2981,15 @@ impl ObjectInfo {
             return Ok((checksums, true));
         }
 
-        if let Some(data) = &self.checksum {
-            if self.is_encrypted() && get_consistent_str(&self.user_defined, SUFFIX_PLAINTEXT_CHECKSUM) != Some("true") {
-                // Object-level encrypted checksum bytes require SSE decrypt material,
-                // unless RustFS marked the stored bytes as plaintext. Do not expose
-                // unmarked bytes as checksum headers here. The
-                // `false` multipart flag feeds the response-path COMPOSITE
-                // fallback; callers that need accurate multipart routing must
-                // consult `is_multipart()` instead of this value.
-                return Ok((HashMap::new(), false));
-            }
-
+        if let Some(data) = self.readable_checksum_record() {
             if part == 0 {
-                return Ok(rustfs_rio::read_checksums(data.as_ref(), 0));
+                return Ok(rustfs_rio::read_checksums(data, 0));
             }
-            return Ok(self.part_checksum_from_record(data.as_ref(), part));
+            return Ok(self.part_checksum_from_record(data, part));
         }
 
+        // The response uses false to disable its COMPOSITE fallback. Check
+        // is_multipart() instead for routing when the record is unavailable.
         Ok((HashMap::new(), false))
     }
 
@@ -2988,6 +3082,20 @@ mod tests {
             assert!(independent.source_reads.try_acquire().is_ok());
             assert!(independent.journal_publications.try_acquire().is_ok());
         }
+    }
+
+    #[test]
+    fn hourly_expiry_recognizes_both_null_version_representations() {
+        let mut current = ObjectInfo {
+            mod_time: Some(OffsetDateTime::now_utc()),
+            version_id: Some(Uuid::nil()),
+            ..Default::default()
+        };
+        let expected = HourlyExpiryTarget::from(&current);
+        current.version_id = None;
+        assert!(expected.matches(&current));
+        current.version_id = Some(Uuid::new_v4());
+        assert!(!expected.matches(&current));
     }
 
     #[test]
@@ -3174,6 +3282,10 @@ mod tests {
         let state = opts.put_replication_state();
 
         assert_eq!(state.composite_replication_status(), ReplicationStatusType::Replica);
+        let borrowed = opts.put_replication_state_ref();
+        assert!(matches!(&borrowed, Cow::Borrowed(value) if std::ptr::eq(*value, opts.delete_replication.as_ref().unwrap())));
+        let filemeta = crate::bucket::replication::replication_state_to_filemeta(&borrowed);
+        assert_eq!(filemeta.replica_status.as_str(), ReplicationStatusType::Replica.as_str());
     }
 
     #[test]
@@ -3588,15 +3700,26 @@ mod tests {
             "1".into(),
         );
 
+        let quantum_keys = ["X-RustFS-Internal-EC-Read-Quantum", "x-minio-INTERNAL-ec-read-quantum"];
+        for key in quantum_keys {
+            fi.metadata.insert(key.to_owned(), "4096".into());
+        }
+        fi.metadata.insert("x-amz-meta-ec-read-quantum".into(), "public".into());
+
         let info = ObjectInfo::from_file_info(&fi, "bucket", "object", false);
 
         assert_eq!(info.effective_ec_block_size(), Some(64 * 1024));
-        for key in ["x-rustfs-internal-ec-block-size", "x-minio-internal-ec-block-size"] {
+        for key in ["x-rustfs-internal-ec-block-size", "x-minio-internal-ec-block-size"]
+            .into_iter()
+            .chain(quantum_keys)
+        {
             assert!(
                 !info.user_defined.contains_key(key),
                 "the projection must not enter metadata that writers persist: {key}"
             );
         }
+
+        assert_eq!(info.user_defined.get("x-amz-meta-ec-read-quantum").map(String::as_str), Some("public"));
 
         fi.erasure.block_size = 131_072;
         let info = ObjectInfo::from_file_info(&fi, "bucket", "object", false);
@@ -3651,6 +3774,10 @@ mod tests {
                 Some(storageclass::STANDARD),
                 "{legacy_label} was only a label and must report the effective STANDARD layout"
             );
+            assert_eq!(
+                info.user_defined.get(metadata_keys::STORAGE_CLASS).map(String::as_str),
+                Some(legacy_label)
+            );
         }
     }
 
@@ -3691,7 +3818,7 @@ mod tests {
             map
         };
 
-        let info = ObjectInfo {
+        let mut info = ObjectInfo {
             size: 12,
             actual_size: 0,
             user_defined: Arc::new(user_defined),
@@ -3709,6 +3836,17 @@ mod tests {
         };
 
         assert_eq!(info.get_actual_size().unwrap(), 9);
+        assert_eq!(info.compressed_actual_size().unwrap(), 9);
+
+        info.actual_size = -1;
+        assert_eq!(info.get_actual_size().unwrap(), 9);
+        assert_eq!(info.compressed_actual_size().unwrap(), 9);
+
+        info.user_defined = Arc::default();
+        assert!(info.get_actual_size().is_err());
+
+        info.actual_size = -2;
+        assert!(info.compressed_actual_size().is_err());
     }
 
     #[test]
@@ -3963,6 +4101,9 @@ mod tests {
 
         assert!(!is_multipart);
         assert!(checksums.is_empty());
+        let (mut names, composite) = info.listed_checksum_algorithms();
+        assert!(names.next().is_none());
+        assert!(!composite);
     }
 
     #[test]
@@ -3988,6 +4129,9 @@ mod tests {
 
         assert!(!is_multipart);
         assert_eq!(checksums.get(&checksum_key), Some(&expected_checksum));
+        let (names, composite) = info.listed_checksum_algorithms();
+        assert!(names.eq([checksum_key.as_str()]));
+        assert!(!composite);
     }
 
     #[test]
@@ -4495,6 +4639,9 @@ mod tests {
             .expect("decode fileinfo");
         fi.metadata.insert("etag".to_string(), "etag-123".to_string());
         fi.metadata.insert("md5Sum".to_string(), "md5-123".to_string());
+        fi.metadata.insert("last-modified".to_string(), "ignored".to_string());
+        fi.metadata
+            .insert("x-amz-meta-last-modified".to_string(), "retained".to_string());
         fi.metadata.insert("expires".to_string(), "2024-01-16T10:30:00Z".to_string());
         fi.metadata
             .insert(AMZ_OBJECT_TAGGING.to_string(), "env=prod&team=storage".to_string());
@@ -4506,6 +4653,20 @@ mod tests {
         let owned = ObjectInfo::from_owned_file_info(fi, "bucket", "photos/a.jpg", true);
         assert!(owned.inlined);
         assert!(owned.transitioned_object.free_version);
+        assert_eq!(owned.etag.as_deref(), Some("etag-123"));
+        assert_eq!(owned.expires, Some(time::macros::datetime!(2024-01-16 10:30 UTC)));
+        assert_eq!(owned.user_tags.as_str(), "env=prod&team=storage");
+        for key in [
+            "etag",
+            "expires",
+            AMZ_OBJECT_TAGGING,
+            "md5Sum",
+            "last-modified",
+            metadata_keys::STORAGE_CLASS,
+        ] {
+            assert!(!owned.user_defined.contains_key(key), "projected metadata must omit {key}");
+        }
+        assert_eq!(owned.user_defined.get("x-amz-meta-last-modified").map(String::as_str), Some("retained"));
         assert_eq!(
             (
                 &owned.bucket,

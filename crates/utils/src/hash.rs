@@ -15,7 +15,6 @@
 use blake2::{Blake2b512, Digest};
 use highway::{HighwayHash, HighwayHasher, Key};
 use serde::{Deserialize, Serialize};
-use std::hint::black_box;
 
 const MD5_INITIAL_STATE: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
 
@@ -88,27 +87,26 @@ const MD5_RC: [u32; 64] = [
 
 #[inline(always)]
 fn md5_op_f(w: u32, x: u32, y: u32, z: u32, m: u32, c: u32, s: u32) -> u32 {
-    // Keep `w + m + c` off the `x` critical dependency path from the previous round.
-    let base = black_box(w.wrapping_add(m).wrapping_add(c));
+    let base = w.wrapping_add(m).wrapping_add(c);
     let f = z ^ (x & (y ^ z));
     base.wrapping_add(f).rotate_left(s).wrapping_add(x)
 }
 
 #[inline(always)]
 fn md5_op_g(w: u32, x: u32, y: u32, z: u32, m: u32, c: u32, s: u32) -> u32 {
-    let base = black_box(w.wrapping_add(m).wrapping_add(c)).wrapping_add(y & !z);
+    let base = w.wrapping_add(m).wrapping_add(c).wrapping_add(y & !z);
     base.wrapping_add(x & z).rotate_left(s).wrapping_add(x)
 }
 
 #[inline(always)]
 fn md5_op_h(w: u32, x: u32, y: u32, z: u32, m: u32, c: u32, s: u32) -> u32 {
-    let base = black_box(w.wrapping_add(m).wrapping_add(c));
+    let base = w.wrapping_add(m).wrapping_add(c);
     base.wrapping_add(x ^ (y ^ z)).rotate_left(s).wrapping_add(x)
 }
 
 #[inline(always)]
 fn md5_op_i(w: u32, x: u32, y: u32, z: u32, m: u32, c: u32, s: u32) -> u32 {
-    let base = black_box(w.wrapping_add(m).wrapping_add(c));
+    let base = w.wrapping_add(m).wrapping_add(c);
     base.wrapping_add(y ^ (x | !z)).rotate_left(s).wrapping_add(x)
 }
 

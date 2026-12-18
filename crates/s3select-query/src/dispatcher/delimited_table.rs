@@ -134,7 +134,7 @@ impl TableProvider for DelimitedSelectTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&[usize]>,
+        projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {

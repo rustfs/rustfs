@@ -183,6 +183,10 @@ fn to_madmin_scanner_metrics(metrics: rustfs_scanner_metrics::metrics::ScannerMe
         partial_cycles_runtime: metrics.partial_cycles_runtime,
         partial_cycles_objects: metrics.partial_cycles_objects,
         partial_cycles_directories: metrics.partial_cycles_directories,
+        partial_cycles_cache_cycle_ahead: metrics.partial_cycles_cache_cycle_ahead,
+        partial_cycles_activity_unverified: metrics.partial_cycles_activity_unverified,
+        partial_cycles_incomplete_coverage: metrics.partial_cycles_incomplete_coverage,
+        partial_cycles_cancelled: metrics.partial_cycles_cancelled,
         pacing_pressure: MadminScannerPacingPressureSnapshot {
             primary_pressure: metrics.pacing_pressure.primary_pressure,
             current_queued_scans: metrics.pacing_pressure.current_queued_scans,
@@ -1025,6 +1029,10 @@ mod test {
             partial_cycles_runtime: 31,
             partial_cycles_objects: 32,
             partial_cycles_directories: 33,
+            partial_cycles_cache_cycle_ahead: 34,
+            partial_cycles_activity_unverified: 35,
+            partial_cycles_incomplete_coverage: 36,
+            partial_cycles_cancelled: 37,
             throttle_idle_mode_enabled: true,
             throttle_sleep_factor: 2.0,
             throttle_max_sleep_seconds: 3.0,
@@ -1157,6 +1165,10 @@ mod test {
         assert_eq!(scanner.partial_cycles_runtime, 31);
         assert_eq!(scanner.partial_cycles_objects, 32);
         assert_eq!(scanner.partial_cycles_directories, 33);
+        assert_eq!(scanner.partial_cycles_cache_cycle_ahead, 34);
+        assert_eq!(scanner.partial_cycles_activity_unverified, 35);
+        assert_eq!(scanner.partial_cycles_incomplete_coverage, 36);
+        assert_eq!(scanner.partial_cycles_cancelled, 37);
         assert!(scanner.throttle_idle_mode_enabled);
         assert_eq!(scanner.throttle_sleep_factor, 2.0);
         assert_eq!(scanner.throttle_max_sleep_seconds, 3.0);

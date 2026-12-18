@@ -46,12 +46,13 @@ hotpath-cpu = [
 
 [dependencies]
 metrics = { workspace = true }
+pin-project-lite = { workspace = true }
 rustfs-s3-ops = { workspace = true }
 num_cpus = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "fs", "rt-multi-thread"] }
 tracing = { workspace = true }
-sysinfo = { workspace = true }
+sysinfo = { workspace = true, features = ["system"] }
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["html_reports"] }

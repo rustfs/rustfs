@@ -31,7 +31,7 @@ pub use rustfs_replication::{MrfOpKind, MrfReplicateEntry};
 pub(crate) use rustfs_replication::{
     REPLICATE_EXISTING, REPLICATE_HEAL_DELETE, ReplicateTargetDecision, ReplicatedInfos, ReplicatedTargetInfo, ReplicationAction,
     ReplicationGenerationSnapshot, ReplicationWorkerOperation, ResyncDecision, get_replication_state, parse_replicate_decision,
-    replicate_decision_for_admitted_targets, target_reset_header, version_purge_statuses_map,
+    replicate_decision_for_admitted_targets, version_purge_statuses_map,
 };
 pub use rustfs_replication::{
     REPLICATE_INCOMING_DELETE, ReplicateDecision, ReplicateObjectInfo, ReplicationState, ReplicationStatusType, ReplicationType,
@@ -40,6 +40,22 @@ pub use rustfs_replication::{
 
 pub(crate) fn replication_status_from_filemeta(status: rustfs_filemeta::ReplicationStatusType) -> ReplicationStatusType {
     ReplicationStatusType::from(status.as_str())
+}
+
+/// Resolve the legacy metadata marker only when the structured state has no status.
+pub(crate) fn object_replication_status(
+    info: &rustfs_filemeta::FileInfo,
+    metadata: &std::collections::HashMap<String, String>,
+) -> ReplicationStatusType {
+    let status = replication_status_from_filemeta(info.replication_status());
+    if status.is_empty()
+        && metadata
+            .get(metadata_keys::REPLICATION_STATUS)
+            .is_some_and(|value| value == ReplicationStatusType::Replica.as_str())
+    {
+        return ReplicationStatusType::Replica;
+    }
+    status
 }
 
 pub(crate) fn version_purge_status_from_filemeta(status: rustfs_filemeta::VersionPurgeStatusType) -> VersionPurgeStatusType {

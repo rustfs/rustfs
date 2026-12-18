@@ -52,9 +52,11 @@ tokio::task_local! {
 /// `InMemory` keeps the `Bytes` concrete instead of erasing it behind
 /// `dyn AsyncRead`, so `BitrotReader` can slice the `[hash][data]` block straight
 /// out of the page-cache copy rather than copying it into a scratch buffer first
-/// (rustfs/backlog#1159). Everything else is a stream and keeps the old path.
+/// (rustfs/backlog#1159). A deferred source can do the same after it opens
+/// an in-memory cursor. Other sources keep the streaming path.
 pub enum ShardReader {
     InMemory(Cursor<Bytes>),
+    Deferred(DeferredObjectReader),
     Chunked(ChunkReaderBox),
     Stream(Box<dyn AsyncRead + Send + Sync + Unpin>),
 }
@@ -64,7 +66,7 @@ impl ShardReader {
     pub(crate) fn inline_bytes(&self) -> Option<&Bytes> {
         match self {
             Self::InMemory(cursor) => Some(cursor.get_ref()),
-            Self::Chunked(_) | Self::Stream(_) => None,
+            Self::Chunked(_) | Self::Stream(_) | Self::Deferred(_) => None,
         }
     }
 }
@@ -75,6 +77,7 @@ impl AsyncRead for ShardReader {
             Self::InMemory(cursor) => Pin::new(cursor).poll_read(cx, buf),
             Self::Chunked(reader) => Pin::new(&mut **reader).poll_read(cx, buf),
             Self::Stream(reader) => Pin::new(reader).poll_read(cx, buf),
+            Self::Deferred(reader) => Pin::new(reader).poll_read(cx, buf),
         }
     }
 }
@@ -83,7 +86,14 @@ impl crate::erasure::coding::ShardSource for ShardReader {
     fn try_take_block(&mut self, n: usize) -> Option<Bytes> {
         match self {
             Self::InMemory(cursor) => cursor.try_take_block(n),
-            Self::Chunked(_) | Self::Stream(_) => None,
+            Self::Chunked(_) | Self::Stream(_) | Self::Deferred(_) => None,
+        }
+    }
+
+    fn poll_take_block(&mut self, cx: &mut Context<'_>, n: usize) -> Poll<io::Result<Option<Bytes>>> {
+        match self {
+            Self::Deferred(reader) => reader.poll_with(cx, |inner, _| Poll::Ready(Ok(inner.try_take_block(n)))),
+            _ => Poll::Ready(Ok(self.try_take_block(n))),
         }
     }
 
@@ -266,7 +276,8 @@ impl AsyncRead for FirstReadMetricsReader {
     }
 }
 
-struct DeferredObjectReader {
+/// A shard whose source opens on the first read, after any stripe advances.
+pub struct DeferredObjectReader {
     state: Arc<Mutex<DeferredObjectReaderState>>,
 }
 
@@ -354,6 +365,16 @@ impl DeferredReaderStripeHandle {
 
 impl AsyncRead for DeferredObjectReader {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        self.poll_with(cx, |reader, cx| Pin::new(reader).poll_read(cx, buf))
+    }
+}
+
+impl DeferredObjectReader {
+    fn poll_with<T>(
+        &self,
+        cx: &mut Context<'_>,
+        read: impl FnOnce(&mut ShardReader, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
         loop {
             let mut state = match self.state.lock() {
                 Ok(state) => state,
@@ -385,7 +406,7 @@ impl AsyncRead for DeferredObjectReader {
                         return Poll::Ready(Err(disk_error_to_io_error(err)));
                     }
                 },
-                DeferredObjectReaderState::Ready(reader) => return Pin::new(reader).poll_read(cx, buf),
+                DeferredObjectReaderState::Ready(reader) => return read(reader, cx),
                 DeferredObjectReaderState::Failed => {
                     return Poll::Ready(Err(io::Error::other("deferred bitrot reader already failed")));
                 }
@@ -453,8 +474,8 @@ async fn open_disk_reader(
     };
 
     if use_mmap_copy {
-        let start = stage_metrics_enabled.then(Instant::now);
-        let zero_copy_start = Instant::now();
+        let zero_copy_metrics_enabled = rustfs_io_metrics::metrics_enabled();
+        let started = (stage_metrics_enabled || zero_copy_metrics_enabled).then(Instant::now);
         let mmap_metrics = metrics_path.map(|metrics_path| MmapCopyStageMetrics {
             path: metrics_path,
             access_check_stage: GET_STAGE_READER_MMAP_ACCESS_CHECK,
@@ -490,11 +511,18 @@ async fn open_disk_reader(
         };
         match mmap_result {
             Ok(bytes) => {
-                let duration_ms = zero_copy_start.elapsed().as_secs_f64() * 1000.0;
-
-                rustfs_io_metrics::record_zero_copy_read(bytes.len(), duration_ms);
-                if let Some(metrics_path) = metrics_path {
-                    record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READER_OPEN_MMAP_COPY_SUCCESS, start);
+                if let Some(started) = started {
+                    let elapsed_secs = started.elapsed().as_secs_f64();
+                    if zero_copy_metrics_enabled {
+                        rustfs_io_metrics::record_zero_copy_read(bytes.len(), elapsed_secs * 1000.0);
+                    }
+                    if let Some(metrics_path) = metrics_path {
+                        rustfs_io_metrics::record_get_object_stage_duration(
+                            metrics_path,
+                            GET_STAGE_READER_OPEN_MMAP_COPY_SUCCESS,
+                            elapsed_secs,
+                        );
+                    }
                 }
                 debug!(
                     size = bytes.len(),
@@ -506,7 +534,7 @@ async fn open_disk_reader(
             }
             Err(err) => {
                 if let Some(metrics_path) = metrics_path {
-                    record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READER_OPEN_MMAP_COPY_FALLBACK, start);
+                    record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READER_OPEN_MMAP_COPY_FALLBACK, started);
                 }
                 let reason = format!("{err:?}");
                 rustfs_io_metrics::record_zero_copy_fallback(&reason);
@@ -909,16 +937,10 @@ pub(crate) fn create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
 
     let deferred = DeferredObjectReader::new(source);
     let handle = deferred.stripe_handle(stripe_stride);
-    // The deferred parity reader opens its source lazily, so it cannot hand out an
-    // in-memory block up front; it stays on the streaming path. Parity shards are
-    // only read when a data shard fails, so the fast path is not needed here.
-    let reader = BitrotReader::new_with_frame_size(
-        ShardReader::Stream(Box::new(deferred)),
-        shard_size,
-        frame_size,
-        checksum_algo,
-        skip_verify,
-    );
+    // A healthy read may still need a verification parity shard. Keep its
+    // concrete source available for frame handoff without opening it early.
+    let reader =
+        BitrotReader::new_with_frame_size(ShardReader::Deferred(deferred), shard_size, frame_size, checksum_algo, skip_verify);
     (reader, handle)
 }
 
@@ -984,6 +1006,32 @@ pub async fn create_bitrot_writer_with_orig_volume(
     shard_size: usize,
     checksum_algo: HashAlgorithm,
 ) -> disk::error::Result<BitrotWriterWrapper> {
+    create_bitrot_writer_with_orig_volume_and_cache_reclaim(
+        is_inline_buffer,
+        disk,
+        origvolume,
+        volume,
+        path,
+        length,
+        shard_size,
+        checksum_algo,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_bitrot_writer_with_orig_volume_and_cache_reclaim(
+    is_inline_buffer: bool,
+    disk: Option<&DiskStore>,
+    origvolume: &str,
+    volume: &str,
+    path: &str,
+    length: i64,
+    shard_size: usize,
+    checksum_algo: HashAlgorithm,
+    reclaim_cache_on_close: bool,
+) -> disk::error::Result<BitrotWriterWrapper> {
     let framed_length = bitrot_create_file_size(length, shard_size, &checksum_algo)?;
     let writer = if is_inline_buffer {
         if framed_length < 0 {
@@ -993,7 +1041,12 @@ pub async fn create_bitrot_writer_with_orig_volume(
             CustomWriter::new_bounded_inline_buffer(limit)
         }
     } else if let Some(disk) = disk {
-        let file = disk.create_file(origvolume, volume, path, framed_length).await?;
+        let file = if reclaim_cache_on_close {
+            disk.create_file_with_cache_reclaim(origvolume, volume, path, framed_length, true)
+                .await?
+        } else {
+            disk.create_file(origvolume, volume, path, framed_length).await?
+        };
         #[cfg(feature = "hotpath")]
         let file = instrument_raw_shard_writer(file, disk.is_local());
         CustomWriter::from_file_writer(file)
@@ -1786,6 +1839,48 @@ mod tests {
         });
     }
 
+    #[test]
+    fn open_disk_reader_mmap_copy_records_only_enabled_metrics() {
+        use crate::test_metrics::CapturingRecorder;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("mmap-copy metrics runtime");
+        let (disk, _dir) = runtime.block_on(local_test_disk());
+        runtime.block_on(async {
+            disk.make_volume("test-bucket").await.expect("create test volume");
+            disk.write_all("test-bucket", "obj/part.1", Bytes::from_static(b"payload"))
+                .await
+                .expect("write test shard");
+        });
+
+        let previous_metrics = rustfs_io_metrics::metrics_enabled();
+        let previous_stage = rustfs_io_metrics::get_stage_metrics_enabled();
+        let previous_summary = rustfs_io_metrics::get_stage_local_summary_enabled();
+        for (metrics, stage) in [(false, false), (false, true), (true, false), (true, true)] {
+            let recorder = CapturingRecorder::default();
+            rustfs_io_metrics::set_metrics_enabled(metrics);
+            rustfs_io_metrics::set_get_stage_metrics_enabled(stage);
+            rustfs_io_metrics::set_get_stage_local_summary_enabled(false);
+            let reader = metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(open_disk_reader(&disk, "test-bucket", "obj/part.1", 0, 7, true, Some("test_mmap")))
+            });
+            rustfs_io_metrics::set_get_stage_local_summary_enabled(previous_summary);
+            rustfs_io_metrics::set_get_stage_metrics_enabled(previous_stage);
+            rustfs_io_metrics::set_metrics_enabled(previous_metrics);
+
+            assert!(matches!(reader.expect("open test shard"), ShardReader::InMemory(_)));
+            let general = recorder.histogram_values("rustfs_zero_copy_read_duration_ms", &[]);
+            assert_eq!(general.len(), usize::from(metrics) * if cfg!(unix) { 2 } else { 1 });
+            let stages = recorder.histogram_values(
+                "rustfs_io_get_object_stage_duration_seconds",
+                &[("path", "test_mmap"), ("stage", GET_STAGE_READER_OPEN_MMAP_COPY_SUCCESS)],
+            );
+            assert_eq!(stages.len(), usize::from(stage));
+        }
+    }
+
     // rustfs#5123: whole-part shard reads of large single-part objects must not
     // be materialized in memory by the mmap-copy path; over-cap reads stream.
     #[tokio::test]
@@ -2086,6 +2181,76 @@ mod tests {
 
         assert_eq!(n, shard_size);
         assert_eq!(&out[..n], b"efgh");
+    }
+
+    #[tokio::test]
+    async fn deferred_verified_frame_shares_only_the_requested_stripe() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        let mut wire = Vec::new();
+        for data in [b"aaaa", b"bbbb", b"cccc"] {
+            wire.extend_from_slice(algo.hash_encode(data).as_ref());
+            wire.extend_from_slice(data);
+        }
+        let wire = Bytes::from(wire);
+        let start = 4 + 2 * algo.size();
+        let (mut reader, handle) = create_deferred_bitrot_reader_with_stripe_handle(
+            Some(wire.clone()),
+            None,
+            "bucket",
+            "part",
+            0,
+            12,
+            4,
+            algo,
+            false,
+            false,
+        );
+        assert!(handle.advance_stripes(1));
+        let frame = reader.read_verified_shard(4).await.expect("read the second stripe");
+        assert_eq!(frame.as_ref(), b"bbbb");
+        assert_eq!(frame.as_ptr(), wire[start..].as_ptr());
+        assert!(!handle.advance_stripes(1));
+        let mut last = [0; 4];
+        assert_eq!(reader.read(&mut last).await.expect("stream the next stripe"), 4);
+        assert_eq!(&last, b"cccc");
+    }
+
+    #[tokio::test]
+    async fn deferred_verified_frame_rejects_corrupt_and_short_reads() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        let mut wire = algo.hash_encode(b"data").as_ref().to_vec();
+        wire.extend_from_slice(b"DATA");
+        for size in [wire.len(), wire.len() - 1] {
+            let mut reader = create_deferred_bitrot_reader(
+                Some(Bytes::copy_from_slice(&wire[..size])),
+                None,
+                "bucket",
+                "part",
+                0,
+                4,
+                4,
+                algo.clone(),
+                false,
+                false,
+            );
+            assert!(reader.read_verified_shard(4).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_verified_frame_falls_back_after_a_pending_stream_open() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        let mut wire = algo.hash_encode(b"data").as_ref().to_vec();
+        wire.extend_from_slice(b"data");
+        let deferred = DeferredObjectReader {
+            state: Arc::new(Mutex::new(DeferredObjectReaderState::Opening(Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(Some(ShardReader::Stream(Box::new(Cursor::new(wire)))))
+            })))),
+        };
+        let mut reader = BitrotReader::new(ShardReader::Deferred(deferred), 4, algo, false);
+        let bytes = reader.read_verified_shard(4).await.expect("read the complete streamed frame");
+        assert_eq!(bytes.as_ref(), b"data");
     }
 
     #[tokio::test]

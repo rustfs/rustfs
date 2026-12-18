@@ -44,11 +44,11 @@ use super::worker::{
     resolve_load_rebalance_stats_update_result, resolve_rebalance_bucket_error, resolve_rebalance_bucket_result,
     resolve_rebalance_deferred_last_error, resolve_rebalance_entry_cleanup_delete_result,
     resolve_rebalance_file_info_versions_result, resolve_rebalance_meta_load_result, resolve_rebalance_meta_save_result,
-    resolve_rebalance_migrate_result_error, resolve_rebalance_optional_bucket_config_result, resolve_rebalance_save_task_result,
-    resolve_rebalance_stats_update_result, resolve_rebalance_terminal_error, resolve_rebalance_worker_result,
-    run_rebalance_listing_with_retry, send_rebalance_done_signal, should_cleanup_rebalance_source_entry,
-    should_count_rebalance_version_complete, should_defer_rebalance_entry_failure, should_retry_rebalance_listing,
-    should_skip_rebalance_delete_marker, wait_rebalance_entry_tasks, wait_rebalance_listing_retry, with_rebalance_entry_context,
+    resolve_rebalance_migrate_result_error, resolve_rebalance_save_task_result, resolve_rebalance_stats_update_result,
+    resolve_rebalance_terminal_error, resolve_rebalance_worker_result, run_rebalance_listing_with_retry,
+    send_rebalance_done_signal, should_cleanup_rebalance_source_entry, should_count_rebalance_version_complete,
+    should_defer_rebalance_entry_failure, should_retry_rebalance_listing, should_skip_rebalance_delete_marker,
+    wait_rebalance_entry_tasks, wait_rebalance_listing_retry, with_rebalance_entry_context,
 };
 use super::{
     DiskStat, GetObjectReader, ObjectInfo, ObjectOptions, RebalSaveOpt, RebalStatus, RebalanceBucketConfigs,
@@ -68,7 +68,6 @@ use crate::error::{Error, Result};
 use crate::storage_api_contracts::range::HTTPRangeSpec;
 use rustfs_filemeta::TRANSITION_COMPLETE;
 use rustfs_filemeta::{FileInfo, MetaCacheEntry};
-use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use rustfs_rio::Index;
 use serde::Serialize;
 use std::io::Cursor;
@@ -1889,6 +1888,48 @@ fn test_resolve_rebalance_entry_cleanup_delete_result_defers_stage_wrapped_lock_
 }
 
 #[test]
+fn test_resolve_rebalance_entry_cleanup_delete_result_defers_stage_wrapped_preflight_timeout() {
+    for transient in [
+        Error::Timeout,
+        Error::ErasureReadQuorum,
+        Error::InsufficientReadQuorum("bkt-logs".to_string(), "prod/image/000109.jpg".to_string()),
+        Error::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+    ] {
+        let err = data_movement::data_movement_stage_error_for_test(
+            "rebalance",
+            "source cleanup preflight",
+            "bkt-logs",
+            "prod/image/000109.jpg",
+            transient,
+        );
+        match resolve_rebalance_entry_cleanup_delete_result(Err(err.into()), "bkt-logs", "prod/image/000109.jpg") {
+            RebalanceEntryCleanupResult::Deferred { last_error } => {
+                assert!(
+                    last_error.starts_with(REBALANCE_SOURCE_CLEANUP_DEFERRED_ERROR_PREFIX),
+                    "preflight transient failure must use source-cleanup defer prefix: {last_error}"
+                );
+            }
+            RebalanceEntryCleanupResult::Completed { warning } => {
+                panic!("stage-wrapped preflight transient error must defer instead of warning: {warning:?}");
+            }
+        }
+    }
+
+    let permanent = data_movement::data_movement_stage_error_for_test(
+        "rebalance",
+        "source cleanup preflight",
+        "bkt-logs",
+        "prod/image/000109.jpg",
+        Error::FileAccessDenied,
+    );
+    assert!(matches!(
+        resolve_rebalance_entry_cleanup_delete_result(Err(permanent.into()), "bkt-logs", "prod/image/000109.jpg"),
+        RebalanceEntryCleanupResult::Completed { warning: Some(ref message) }
+            if message.contains("source cleanup preflight failed for bkt-logs/prod/image/000109.jpg")
+    ));
+}
+
+#[test]
 fn test_resolve_rebalance_entry_cleanup_delete_result_ignores_stage_wrapped_not_found() {
     let err = data_movement::data_movement_stage_error_for_test(
         "rebalance",
@@ -2670,34 +2711,6 @@ fn test_should_cleanup_rebalance_source_entry_rejects_unmigrated_version() {
 #[test]
 fn test_should_cleanup_rebalance_source_entry_rejects_counter_overrun() {
     assert!(!should_cleanup_rebalance_source_entry(2, 2, 1));
-}
-
-#[test]
-fn test_resolve_rebalance_optional_bucket_config_result_passthrough() {
-    let result = resolve_rebalance_optional_bucket_config_result(
-        "bucket-a",
-        "replication",
-        Ok((PersistedReplicationConfiguration::default(), OffsetDateTime::UNIX_EPOCH)),
-    )
-    .expect("bucket config should pass through");
-    assert!(result.is_some());
-}
-
-#[test]
-fn test_resolve_rebalance_optional_bucket_config_result_returns_none_for_missing_config() {
-    let result = resolve_rebalance_optional_bucket_config_result::<()>("bucket-a", "versioning", Err(Error::ConfigNotFound))
-        .expect("missing bucket config should map to None");
-    assert!(result.is_none());
-}
-
-#[test]
-fn test_resolve_rebalance_optional_bucket_config_result_wraps_other_errors() {
-    let err = resolve_rebalance_optional_bucket_config_result::<()>("bucket-a", "replication", Err(Error::SlowDown))
-        .expect_err("unexpected bucket config errors should be wrapped with context");
-    assert!(
-        err.to_string()
-            .contains("rebalance replication config load failed for bucket bucket-a")
-    );
 }
 
 #[test]

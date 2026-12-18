@@ -632,10 +632,11 @@ mod tests {
     #[test]
     fn validate_pulsar_rejects_tls_ca_on_plaintext_broker() {
         let args = PulsarArgs {
-            tls_ca: "/etc/ssl/certs/ca.pem".to_string(),
+            tls_ca: std::env::temp_dir().join("ca.pem").to_string_lossy().into_owned(),
             ..base_args()
         };
-        assert!(args.validate().is_err());
+        let err = args.validate().expect_err("a CA bundle should require pulsar+ssl");
+        assert!(err.to_string().contains("only allowed with pulsar+ssl"));
     }
 
     #[test]

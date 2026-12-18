@@ -46,6 +46,12 @@ pub trait StorageAdminApi: Send + Sync + Debug {
 
     async fn disk_set_inventory(&self, selector: DiskSetSelector) -> Result<Vec<Option<Self::Disk>>, Self::Error>;
     fn set_drive_counts(&self) -> Vec<usize>;
+
+    /// Returns the cluster's startup-locked immutable erasure policy
+    /// `(stripe_width, standard_parity, rrs_parity)` once established.
+    fn locked_erasure_policy(&self) -> Option<(usize, usize, usize)> {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -21,59 +21,82 @@ use super::{
 };
 use crate::app::RequestEnvelope;
 use crate::app::storage_api::bucket_usecase::validate_website_configuration;
+use futures::{FutureExt as _, future::BoxFuture};
 use rustfs_gateway_types::persistence::PersistedWebsiteConfiguration;
 use rustfs_s3_types::S3Result;
 
 impl DefaultBucketUsecase {
-    pub(crate) async fn execute_get_bucket_website(&self, bucket: &str) -> S3Result<PersistedWebsiteConfiguration> {
-        self.ensure_config_bucket(bucket).await?;
-        match metadata_sys::get_website_config(bucket).await {
-            Ok((config, _)) => Ok(config),
-            Err(StorageError::ConfigNotFound) => Err(rustfs_s3_types::s3_error!(
-                NoSuchWebsiteConfiguration,
-                "The specified bucket does not have a website configuration."
-            )),
-            Err(err) => Err(ApiError::from(err).into()),
-        }
-    }
-
-    pub(crate) async fn execute_put_bucket_website(
-        &self,
-        envelope: RequestEnvelope,
-        bucket: &str,
-        configuration: impl FnOnce() -> S3Result<PersistedWebsiteConfiguration> + Send,
-    ) -> S3Result<()> {
-        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketWebsite, StatusCode::OK, |envelope| async move {
-            let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+    pub(crate) fn execute_get_bucket_website<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> BoxFuture<'a, S3Result<PersistedWebsiteConfiguration>> {
+        async move {
             self.ensure_config_bucket(bucket).await?;
-
-            let config = configuration()?;
-            validate_website_configuration(&config)?;
-            let data = serialize(&config).map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
-            update_bucket_config_for_incarnation(bucket, BUCKET_WEBSITE_CONFIG, data, expected_incarnation_id)
-                .await
-                .map_err(ApiError::from)?;
-            Ok(())
-        })
-        .await
+            match metadata_sys::get_website_config(bucket).await {
+                Ok((config, _)) => Ok(config),
+                Err(StorageError::ConfigNotFound) => Err(rustfs_s3_types::s3_error!(
+                    NoSuchWebsiteConfiguration,
+                    "The specified bucket does not have a website configuration."
+                )),
+                Err(err) => Err(ApiError::from(err).into()),
+            }
+        }
+        .boxed()
     }
 
-    pub(crate) async fn execute_delete_bucket_website(&self, envelope: RequestEnvelope, bucket: &str) -> S3Result<()> {
-        RequestEnvelope::audit_only_operation(
-            envelope,
-            S3Operation::DeleteBucketWebsite,
-            StatusCode::NO_CONTENT,
-            |envelope| async move {
-                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                self.ensure_config_bucket(bucket).await?;
+    pub(crate) fn execute_put_bucket_website<'a>(
+        &'a self,
+        envelope: RequestEnvelope,
+        bucket: &'a str,
+        configuration: impl FnOnce() -> S3Result<PersistedWebsiteConfiguration> + Send + 'a,
+    ) -> BoxFuture<'a, S3Result<()>> {
+        async move {
+            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketWebsite, StatusCode::OK, |envelope| {
+                async move {
+                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                    self.ensure_config_bucket(bucket).await?;
 
-                delete_bucket_config_for_incarnation(bucket, BUCKET_WEBSITE_CONFIG, expected_incarnation_id)
-                    .await
-                    .map_err(ApiError::from)?;
-                Ok(())
-            },
-        )
-        .await
+                    let config = configuration()?;
+                    validate_website_configuration(&config)?;
+                    let data = serialize(&config).map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
+                    update_bucket_config_for_incarnation(bucket, BUCKET_WEBSITE_CONFIG, data, expected_incarnation_id)
+                        .await
+                        .map_err(ApiError::from)?;
+                    Ok(())
+                }
+                .boxed()
+            })
+            .await
+        }
+        .boxed()
+    }
+
+    pub(crate) fn execute_delete_bucket_website<'a>(
+        &'a self,
+        envelope: RequestEnvelope,
+        bucket: &'a str,
+    ) -> BoxFuture<'a, S3Result<()>> {
+        async move {
+            RequestEnvelope::audit_only_operation(
+                envelope,
+                S3Operation::DeleteBucketWebsite,
+                StatusCode::NO_CONTENT,
+                |envelope| {
+                    async move {
+                        let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                        self.ensure_config_bucket(bucket).await?;
+
+                        delete_bucket_config_for_incarnation(bucket, BUCKET_WEBSITE_CONFIG, expected_incarnation_id)
+                            .await
+                            .map_err(ApiError::from)?;
+                        Ok(())
+                    }
+                    .boxed()
+                },
+            )
+            .await
+        }
+        .boxed()
     }
 }
 

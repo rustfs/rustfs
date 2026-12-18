@@ -15,7 +15,9 @@
 use crate::admin::operation::AdminRequest;
 use crate::admin::runtime_sources::AppContext;
 use crate::app::{RequestCredentials, RequestEnvelope};
-use crate::auth::get_condition_values_with_client_info;
+use crate::auth::{check_key_valid_with_context, get_condition_values_with_client_info, get_scoped_admin_condition_values};
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use http::HeaderMap;
 use rustfs_credentials::Credentials;
 use rustfs_iam::store::Store;
@@ -37,6 +39,7 @@ struct AuthContext<'a> {
     deny_only: bool,
     remote_addr: Option<std::net::SocketAddr>,
     client_info: Option<&'a ClientInfo>,
+    scoped_root_key: Option<String>,
 }
 
 /// Network and optional per-server context facts for an admin authorization check.
@@ -152,26 +155,56 @@ impl<'a> AdminResourceScope<'a> {
     }
 }
 
-pub async fn validate_admin_request<'a>(
-    headers: &HeaderMap,
-    cred: &Credentials,
+fn validate_admin_request_boxed<'a>(
+    headers: &'a HeaderMap,
+    cred: &'a Credentials,
     is_owner: bool,
     deny_only: bool,
     actions: Vec<Action>,
-    origin: impl Into<AdminRequestOrigin<'a>>,
-) -> S3Result<()> {
+    origin: AdminRequestOrigin<'a>,
+    resource: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        let iam_store = ready_iam_handle_from_envelope(origin.server_context_envelope)?;
+        let ctx = AuthContext {
+            headers,
+            cred,
+            is_owner,
+            deny_only,
+            remote_addr: origin.remote_addr,
+            client_info: origin.client_info,
+            scoped_root_key: origin.server_context_envelope.and_then(|envelope| {
+                envelope.server_context().map(|_| {
+                    action_credentials_from_envelope(envelope)
+                        .map(|credentials| credentials.access_key)
+                        .unwrap_or_default()
+                })
+            }),
+        };
+
+        evaluate_admin_actions(iam_store, &ctx, &actions, resource.bucket, resource.object).await
+    }
+    .boxed()
+}
+
+pub fn validate_admin_request<'a, 'o: 'a>(
+    headers: &'a HeaderMap,
+    cred: &'a Credentials,
+    is_owner: bool,
+    deny_only: bool,
+    actions: Vec<Action>,
+    origin: impl Into<AdminRequestOrigin<'o>>,
+) -> BoxFuture<'a, S3Result<()>> {
     let origin = origin.into();
-    let iam_store = ready_iam_handle_from_envelope(origin.server_context_envelope)?;
-    let ctx = AuthContext {
+    validate_admin_request_boxed(
         headers,
         cred,
         is_owner,
         deny_only,
-        remote_addr: origin.remote_addr,
-        client_info: origin.client_info,
-    };
-
-    evaluate_admin_actions(iam_store, &ctx, &actions, "", "").await
+        actions,
+        origin,
+        AdminResourceScope::bucket_object("", ""),
+    )
 }
 
 pub(crate) enum SelfServiceMutation {
@@ -180,23 +213,31 @@ pub(crate) enum SelfServiceMutation {
 }
 
 impl SelfServiceMutation {
-    pub(crate) async fn check(&self, req: &AdminRequest, cred: &Credentials, is_owner: bool) -> S3Result<()> {
-        let iam = match self {
-            // Password self-service handlers (`account.rs`, `user.rs::AddUser`)
-            // authenticate and mutate against the process-ambient IAM domain.
-            Self::Password => crate::admin::runtime_sources::current_ready_iam_handle()
-                .map_err(|_| s3_error!(ServiceUnavailable, "iam unavailable"))?,
-            // MFA self-service handlers (`mfa.rs`) resolve auth, IAM, and store
-            // strictly from the request envelope's `ServerContextSlot`.
-            Self::Mfa => ready_iam_handle_from_envelope(Some(req.envelope())).map_err(|err| {
-                if err.code() == &rustfs_s3_types::S3ErrorCode::ServiceUnavailable {
-                    err
-                } else {
-                    s3_error!(ServiceUnavailable, "iam unavailable")
-                }
-            })?,
-        };
-        self.check_for_iam(iam, req, cred, is_owner).await
+    pub(crate) fn check<'a>(
+        &'a self,
+        req: &'a AdminRequest,
+        cred: &'a Credentials,
+        is_owner: bool,
+    ) -> BoxFuture<'a, S3Result<()>> {
+        async move {
+            let iam = match self {
+                // Password self-service handlers (`account.rs`, `user.rs::AddUser`)
+                // authenticate and mutate against the process-ambient IAM domain.
+                Self::Password => crate::admin::runtime_sources::current_ready_iam_handle()
+                    .map_err(|_| s3_error!(ServiceUnavailable, "iam unavailable"))?,
+                // MFA self-service handlers (`mfa.rs`) resolve auth, IAM, and store
+                // strictly from the request envelope's `ServerContextSlot`.
+                Self::Mfa => ready_iam_handle_from_envelope(Some(req.envelope())).map_err(|err| {
+                    if err.code() == &rustfs_s3_types::S3ErrorCode::ServiceUnavailable {
+                        err
+                    } else {
+                        s3_error!(ServiceUnavailable, "iam unavailable")
+                    }
+                })?,
+            };
+            self.check_for_iam(iam, req, cred, is_owner).await
+        }
+        .boxed()
     }
 
     async fn check_for_iam<S: Store>(
@@ -214,6 +255,7 @@ impl SelfServiceMutation {
             deny_only: true,
             remote_addr: req.policy_source_addr(),
             client_info: req.client_info(),
+            scoped_root_key: None,
         };
         // Password rotation also honors the existing add-user self-rotation deny.
         // The ordinary multi-action admin gate is any-of; here every check must pass.
@@ -257,7 +299,10 @@ async fn check_admin_request_auth<S: Store>(
     bucket: &str,
     object: &str,
 ) -> S3Result<()> {
-    let conditions = get_condition_values_with_client_info(ctx.headers, ctx.cred, None, None, ctx.remote_addr, ctx.client_info);
+    let conditions = match ctx.scoped_root_key.as_deref() {
+        Some(root_key) => get_scoped_admin_condition_values(ctx.headers, ctx.cred, ctx.remote_addr, ctx.client_info, root_key),
+        None => get_condition_values_with_client_info(ctx.headers, ctx.cred, None, None, ctx.remote_addr, ctx.client_info),
+    };
 
     let allowed = iam_store
         .is_allowed(&Args {
@@ -288,69 +333,67 @@ async fn check_admin_request_auth<S: Store>(
     Ok(())
 }
 
-pub async fn validate_admin_request_with_bucket<'a>(
-    headers: &HeaderMap,
-    cred: &Credentials,
+pub fn validate_admin_request_with_bucket<'a, 'o: 'a>(
+    headers: &'a HeaderMap,
+    cred: &'a Credentials,
     is_owner: bool,
     deny_only: bool,
     actions: Vec<Action>,
-    origin: impl Into<AdminRequestOrigin<'a>>,
-    bucket: &str,
-) -> S3Result<()> {
-    validate_admin_request_with_bucket_object(
-        headers,
-        cred,
-        is_owner,
-        deny_only,
-        actions,
-        origin,
-        AdminResourceScope::bucket(bucket),
-    )
-    .await
-}
-
-pub async fn validate_admin_request_with_bucket_object<'a>(
-    headers: &HeaderMap,
-    cred: &Credentials,
-    is_owner: bool,
-    deny_only: bool,
-    actions: Vec<Action>,
-    origin: impl Into<AdminRequestOrigin<'a>>,
-    resource: AdminResourceScope<'_>,
-) -> S3Result<()> {
+    origin: impl Into<AdminRequestOrigin<'o>>,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
     let origin = origin.into();
-    let iam_store = ready_iam_handle_from_envelope(origin.server_context_envelope)?;
-    let ctx = AuthContext {
-        headers,
-        cred,
-        is_owner,
-        deny_only,
-        remote_addr: origin.remote_addr,
-        client_info: origin.client_info,
-    };
-
-    evaluate_admin_actions(iam_store, &ctx, &actions, resource.bucket, resource.object).await
+    validate_admin_request_boxed(headers, cred, is_owner, deny_only, actions, origin, AdminResourceScope::bucket(bucket))
 }
 
-pub(crate) async fn validate_admin_action_with_bucket_object_for_iam<'a, S: Store>(
+pub fn validate_admin_request_with_bucket_object<'a, 'o: 'a>(
+    headers: &'a HeaderMap,
+    cred: &'a Credentials,
+    is_owner: bool,
+    deny_only: bool,
+    actions: Vec<Action>,
+    origin: impl Into<AdminRequestOrigin<'o>>,
+    resource: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<()>> {
+    let origin = origin.into();
+    validate_admin_request_boxed(headers, cred, is_owner, deny_only, actions, origin, resource)
+}
+
+fn validate_admin_action_with_bucket_object_for_iam_boxed<'a, S: Store>(
     iam_store: Arc<IamSys<S>>,
-    headers: &HeaderMap,
-    cred: &Credentials,
+    headers: &'a HeaderMap,
+    cred: &'a Credentials,
     is_owner: bool,
     action: Action,
-    origin: impl Into<AdminRequestOrigin<'a>>,
-    resource: AdminResourceScope<'_>,
-) -> S3Result<()> {
+    origin: AdminRequestOrigin<'a>,
+    resource: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        let ctx = AuthContext {
+            headers,
+            cred,
+            is_owner,
+            deny_only: false,
+            remote_addr: origin.remote_addr,
+            client_info: origin.client_info,
+            scoped_root_key: None,
+        };
+        evaluate_admin_actions(iam_store, &ctx, &[action], resource.bucket, resource.object).await
+    }
+    .boxed()
+}
+
+pub(crate) fn validate_admin_action_with_bucket_object_for_iam<'a, 'o: 'a, S: Store>(
+    iam_store: Arc<IamSys<S>>,
+    headers: &'a HeaderMap,
+    cred: &'a Credentials,
+    is_owner: bool,
+    action: Action,
+    origin: impl Into<AdminRequestOrigin<'o>>,
+    resource: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<()>> {
     let origin = origin.into();
-    let ctx = AuthContext {
-        headers,
-        cred,
-        is_owner,
-        deny_only: false,
-        remote_addr: origin.remote_addr,
-        client_info: origin.client_info,
-    };
-    evaluate_admin_actions(iam_store, &ctx, &[action], resource.bucket, resource.object).await
+    validate_admin_action_with_bucket_object_for_iam_boxed(iam_store, headers, cred, is_owner, action, origin, resource)
 }
 
 /// Admin gate for KMS endpoints that act on one key.
@@ -360,100 +403,99 @@ pub(crate) async fn validate_admin_action_with_bucket_object_for_iam<'a, S: Stor
 /// without a target key pass `""` and stay unscoped, which is also what a
 /// malformed request resolves to: the request is rejected on its own parse error
 /// right after the gate, so no key is ever touched under an unscoped decision.
-pub async fn validate_admin_request_with_kms_key<'a>(
-    headers: &HeaderMap,
-    cred: &Credentials,
+pub fn validate_admin_request_with_kms_key<'a, 'o: 'a>(
+    headers: &'a HeaderMap,
+    cred: &'a Credentials,
     is_owner: bool,
     deny_only: bool,
     actions: Vec<Action>,
-    origin: impl Into<AdminRequestOrigin<'a>>,
-    key_id: &str,
-) -> S3Result<()> {
-    validate_admin_request_with_bucket_object(
-        headers,
-        cred,
-        is_owner,
-        deny_only,
-        actions,
-        origin,
-        AdminResourceScope::kms_key(key_id),
-    )
-    .await
+    origin: impl Into<AdminRequestOrigin<'o>>,
+    key_id: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    let origin = origin.into();
+    validate_admin_request_boxed(headers, cred, is_owner, deny_only, actions, origin, AdminResourceScope::kms_key(key_id))
 }
 
 /// Authenticate the caller of an owned admin request from the facts its
 /// envelope carries: the presented access key and the session token the edge
 /// decoded.
-pub(crate) async fn authenticate_envelope_credentials(credentials: &RequestCredentials) -> S3Result<(Credentials, bool)> {
-    authenticate_request_facts_with_context(credentials.access_key(), credentials.session_token().unwrap_or_default(), None).await
+pub(crate) fn authenticate_envelope_credentials<'a>(
+    credentials: &'a RequestCredentials,
+) -> BoxFuture<'a, S3Result<(Credentials, bool)>> {
+    authenticate_request_facts_with_context(credentials.access_key(), credentials.session_token().unwrap_or_default(), None)
 }
 
 /// Authenticate the caller of an owned admin request against the request's
 /// server context slot when present, falling back to the ambient process
 /// context only when no slot was attached.
-pub(crate) async fn authenticate_envelope_credentials_with_context(
-    credentials: &RequestCredentials,
-    envelope: &RequestEnvelope,
-) -> S3Result<(Credentials, bool)> {
-    let context = scoped_app_context_for_auth(envelope)?;
-    authenticate_request_facts_with_context(
-        credentials.access_key(),
-        credentials.session_token().unwrap_or_default(),
-        context.as_deref(),
-    )
-    .await
+pub(crate) fn authenticate_envelope_credentials_with_context<'a>(
+    credentials: &'a RequestCredentials,
+    envelope: &'a RequestEnvelope,
+) -> BoxFuture<'a, S3Result<(Credentials, bool)>> {
+    async move {
+        let context = scoped_app_context_for_auth(envelope)?;
+        with_admin_root_credentials(
+            context.as_deref(),
+            authenticate_request_facts_with_context(
+                credentials.access_key(),
+                credentials.session_token().unwrap_or_default(),
+                context.as_deref(),
+            ),
+        )
+        .await
+    }
+    .boxed()
+}
+
+async fn with_admin_root_credentials<F: std::future::Future>(context: Option<&AppContext>, operation: F) -> F::Output {
+    match context {
+        Some(context) => rustfs_iam::sys::with_scoped_root_credentials(context.action_credentials().get(), operation).await,
+        None => operation.await,
+    }
 }
 
 /// Validate an access key against an explicit application context while also
 /// scoping IAM root-credential lookup to that context's own root credentials
 /// so another embedded server's process-ambient root key cannot leak through
 /// `IamSys::check_key` (rustfs/backlog#1469).
-pub(crate) async fn check_admin_key_valid_with_context(
-    session_token: &str,
-    access_key: &str,
-    ctx: Option<&AppContext>,
-) -> S3Result<(Credentials, bool)> {
-    use crate::auth::check_key_valid_with_context;
-
-    match ctx {
-        Some(context) => {
-            rustfs_iam::sys::with_scoped_root_credentials(
-                context.action_credentials().get(),
-                check_key_valid_with_context(session_token, access_key, Some(context)),
-            )
-            .await
-        }
-        None => check_key_valid_with_context(session_token, access_key, None).await,
-    }
+pub(crate) fn check_admin_key_valid_with_context<'a>(
+    session_token: &'a str,
+    access_key: &'a str,
+    ctx: Option<&'a AppContext>,
+) -> BoxFuture<'a, S3Result<(Credentials, bool)>> {
+    with_admin_root_credentials(ctx, check_key_valid_with_context(session_token, access_key, ctx)).boxed()
 }
 
-async fn authenticate_request_facts_with_context(
-    access_key: &str,
-    session_token: &str,
-    ctx: Option<&AppContext>,
-) -> S3Result<(Credentials, bool)> {
-    // Log authentication attempt for debugging
-    debug!(
-        "authenticate_request: processing authentication - access_key={}, has_session_token={}",
-        access_key,
-        !session_token.is_empty()
-    );
+fn authenticate_request_facts_with_context<'a>(
+    access_key: &'a str,
+    session_token: &'a str,
+    ctx: Option<&'a AppContext>,
+) -> BoxFuture<'a, S3Result<(Credentials, bool)>> {
+    async move {
+        // Log authentication attempt for debugging
+        debug!(
+            "authenticate_request: processing authentication - access_key={}, has_session_token={}",
+            access_key,
+            !session_token.is_empty()
+        );
 
-    let result = check_admin_key_valid_with_context(session_token, access_key, ctx).await;
+        let result = check_key_valid_with_context(session_token, access_key, ctx).await;
 
-    match &result {
-        Ok((cred, is_owner)) => {
-            debug!(
-                "authenticate_request: authentication successful - access_key={}, is_owner={}",
-                cred.access_key, is_owner
-            );
+        match &result {
+            Ok((cred, is_owner)) => {
+                debug!(
+                    "authenticate_request: authentication successful - access_key={}, is_owner={}",
+                    cred.access_key, is_owner
+                );
+            }
+            Err(e) => {
+                tracing::warn!("authenticate_request: authentication failed - access_key={}, error={}", access_key, e);
+            }
         }
-        Err(e) => {
-            tracing::warn!("authenticate_request: authentication failed - access_key={}, error={}", access_key, e);
-        }
+
+        result
     }
-
-    result
+    .boxed()
 }
 
 /// Full admin gate over RustFS-owned request facts: authenticate the
@@ -463,8 +505,8 @@ async fn authenticate_request_facts_with_context(
 /// `ClientInfo`. Returns the authenticated credentials for handlers that need
 /// the caller identity. `deny_only` stays `false`: every caller performs a full
 /// allow check.
-pub async fn authorize_admin_envelope(req: &RequestEnvelope, actions: Vec<Action>) -> S3Result<Credentials> {
-    authorize_admin_envelope_with_scope(req, actions, AdminResourceScope::bucket_object("", "")).await
+pub fn authorize_admin_envelope<'a>(req: &'a RequestEnvelope, actions: Vec<Action>) -> BoxFuture<'a, S3Result<Credentials>> {
+    authorize_admin_envelope_with_scope(req, actions, AdminResourceScope::bucket_object("", ""))
 }
 
 pub(crate) const DATA_USAGE_INFO_ACTIONS: [Action; 2] = [
@@ -508,69 +550,101 @@ impl<S: Store> UsageSnapshotAccess<S> {
         .await
     }
 
-    pub(crate) async fn allows(&self, req: &AdminRequest, bucket: &str) -> bool {
-        self.global || self.check(req, DATA_USAGE_INFO_ACTIONS[1], bucket).await.is_ok()
+    pub(crate) fn allows<'a>(&'a self, req: &'a AdminRequest, bucket: &'a str) -> BoxFuture<'a, bool> {
+        async move {
+            self.global
+                || (!crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(bucket)
+                    && self.check(req, DATA_USAGE_INFO_ACTIONS[1], bucket).await.is_ok())
+        }
+        .boxed()
     }
 }
 
 /// Authenticate the inventory in the same server domain as its storage.
-pub(crate) async fn usage_snapshot_access(
-    req: &AdminRequest,
-) -> S3Result<UsageSnapshotAccess<rustfs_iam::store::object::ObjectStore>> {
-    let input = req
-        .credentials()
-        .ok_or_else(|| s3_error!(InvalidRequest, "get cred failed"))?;
-    let (cred, owner) = authenticate_envelope_credentials_with_context(input, req.envelope()).await?;
-    let iam = ready_iam_handle_from_envelope(Some(req.envelope()))?;
-    UsageSnapshotAccess::for_iam(req, iam, cred, owner).await
+pub(crate) fn usage_snapshot_access<'a>(
+    req: &'a AdminRequest,
+) -> BoxFuture<'a, S3Result<UsageSnapshotAccess<rustfs_iam::store::object::ObjectStore>>> {
+    async move {
+        let input = req
+            .credentials()
+            .ok_or_else(|| s3_error!(InvalidRequest, "get cred failed"))?;
+        let (cred, owner) = authenticate_envelope_credentials_with_context(input, req.envelope()).await?;
+        let iam = ready_iam_handle_from_envelope(Some(req.envelope()))?;
+        UsageSnapshotAccess::for_iam(req, iam, cred, owner).await
+    }
+    .boxed()
 }
 
 /// Full admin gate over RustFS-owned request facts scoped to a bucket/object
 /// resource against the process-ambient IAM domain (matching ambient-store
 /// admin handlers).
-pub(crate) async fn authorize_admin_envelope_with_scope(
-    req: &RequestEnvelope,
+pub(crate) fn authorize_admin_envelope_with_scope<'a>(
+    req: &'a RequestEnvelope,
     actions: Vec<Action>,
-    resource: AdminResourceScope<'_>,
-) -> S3Result<Credentials> {
-    let Some(input_cred) = req.credentials() else {
-        return Err(s3_error!(InvalidRequest, "get cred failed"));
-    };
+    resource: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<Credentials>> {
+    async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "get cred failed"));
+        };
 
-    let (cred, owner) = authenticate_envelope_credentials(input_cred).await?;
-    // Policy conditions see the verified proxy client, never the raw peer.
-    validate_admin_request_with_bucket_object(req.headers(), &cred, owner, false, actions, req, resource).await?;
+        let (cred, owner) = authenticate_envelope_credentials(input_cred).await?;
+        // Policy conditions see the verified proxy client, never the raw peer.
+        validate_admin_request_with_bucket_object(req.headers(), &cred, owner, false, actions, req, resource).await?;
 
-    Ok(cred)
+        Ok(cred)
+    }
+    .boxed()
 }
 
 /// Full admin gate over RustFS-owned request facts scoped to both the request's
 /// `ServerContextSlot` (when present) and a bucket/object resource. Use this
 /// ONLY for handlers whose downstream execution also resolves from
 /// `req.envelope()`.
-pub(crate) async fn authorize_admin_envelope_with_context_and_scope(
-    req: &RequestEnvelope,
+pub(crate) fn authorize_admin_envelope_with_context_and_scope<'a>(
+    req: &'a RequestEnvelope,
     actions: Vec<Action>,
-    resource: AdminResourceScope<'_>,
-) -> S3Result<Credentials> {
-    let Some(input_cred) = req.credentials() else {
-        return Err(s3_error!(InvalidRequest, "get cred failed"));
-    };
+    resource: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<Credentials>> {
+    async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "get cred failed"));
+        };
+        let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req).await?;
+        authorize_authenticated_admin_envelope_with_context_and_scope(req, &cred, owner, actions, resource).await?;
+        Ok(cred)
+    }
+    .boxed()
+}
 
-    let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req).await?;
-    // Policy conditions see the verified proxy client, never the raw peer.
-    validate_admin_request_with_bucket_object(
-        req.headers(),
-        &cred,
-        owner,
-        false,
-        actions,
-        AdminRequestOrigin::with_server_context(req),
-        resource,
-    )
-    .await?;
-
-    Ok(cred)
+/// Evaluate a scoped policy for the caller already authenticated from this same
+/// envelope. In particular, an optional capability must not reinterpret a failure
+/// to authenticate as a policy denial or authenticate a second time.
+pub(crate) fn authorize_authenticated_admin_envelope_with_context_and_scope<'a>(
+    req: &'a RequestEnvelope,
+    cred: &'a Credentials,
+    owner: bool,
+    actions: Vec<Action>,
+    resource: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        let context = scoped_app_context_for_auth(req)?;
+        // Policy conditions see the verified proxy client, never the raw peer.
+        with_admin_root_credentials(
+            context.as_deref(),
+            validate_admin_request_with_bucket_object(
+                req.headers(),
+                cred,
+                owner,
+                false,
+                actions,
+                AdminRequestOrigin::with_server_context(req),
+                resource,
+            ),
+        )
+        .await
+    }
+    .boxed()
 }
 
 /// Resolve an [`SseKmsPrincipal`](crate::admin::storage_api::sse::SseKmsPrincipal)
@@ -580,26 +654,29 @@ pub(crate) async fn authorize_admin_envelope_with_context_and_scope(
 /// on `req` — matching the S3 read boundary — and extracts the KMS principal from
 /// it, failing closed with `AccessDenied` if the principal cannot be resolved so
 /// `None` (the SSE layer's internal-caller sentinel) is never passed through.
-pub(crate) async fn resolve_admin_object_read_sse_kms_principal(
-    req: &mut RequestEnvelope,
-) -> S3Result<crate::admin::storage_api::sse::SseKmsPrincipal> {
-    use crate::admin::runtime_sources::current_region;
-    use crate::admin::storage_api::access::ReqInfo;
-    use crate::admin::storage_api::sse::{SseKmsPrincipal, SseKmsPrincipalExt as _};
+pub(crate) fn resolve_admin_object_read_sse_kms_principal<'a>(
+    req: &'a mut RequestEnvelope,
+) -> BoxFuture<'a, S3Result<crate::admin::storage_api::sse::SseKmsPrincipal>> {
+    async move {
+        use crate::admin::runtime_sources::current_region;
+        use crate::admin::storage_api::access::ReqInfo;
+        use crate::admin::storage_api::sse::{SseKmsPrincipal, SseKmsPrincipalExt as _};
 
-    let Some(input_cred) = req.credentials() else {
-        return Err(s3_error!(AccessDenied, "Access Denied"));
-    };
-    let (cred, is_owner) = authenticate_envelope_credentials_with_context(input_cred, req).await?;
-    let request_context = req.request_context().cloned();
-    req.install_req_info(ReqInfo {
-        cred: Some(cred),
-        is_owner,
-        region: current_region(),
-        request_context,
-        ..Default::default()
-    });
-    SseKmsPrincipal::from_request(req).ok_or_else(|| s3_error!(AccessDenied, "Access Denied"))
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(AccessDenied, "Access Denied"));
+        };
+        let (cred, is_owner) = authenticate_envelope_credentials_with_context(input_cred, req).await?;
+        let request_context = req.request_context().cloned();
+        req.install_req_info(ReqInfo {
+            cred: Some(cred),
+            is_owner,
+            region: current_region(),
+            request_context,
+            ..Default::default()
+        });
+        SseKmsPrincipal::from_request(req).ok_or_else(|| s3_error!(AccessDenied, "Access Denied"))
+    }
+    .boxed()
 }
 
 #[cfg(test)]
@@ -827,11 +904,33 @@ mod tests {
             deny_only: false,
             remote_addr: None,
             client_info: None,
+            scoped_root_key: None,
         }
     }
 
     fn admin_action() -> Action {
         Action::AdminAction(AdminAction::ServerInfoAdminAction)
+    }
+
+    #[tokio::test]
+    async fn scoped_config_update_policy_uses_the_serving_root_for_principal_type() {
+        let headers = HeaderMap::new();
+        let cred = Credentials {
+            access_key: "other-server-root-key".to_owned(),
+            secret_key: "serving-instance-user-secret".to_owned(),
+            status: "on".to_owned(),
+            ..Default::default()
+        };
+        let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:ConfigUpdate","Condition":{"StringEquals":{"aws:principaltype":"Account"}}}]}"#;
+        let iam = iam_sys_with_policy(&cred.access_key, policy);
+        let action = [Action::AdminAction(AdminAction::ConfigUpdateAdminAction)];
+        let mut context = ctx_for(&headers, &cred, false);
+        context.scoped_root_key = Some(cred.access_key.clone());
+        evaluate_admin_actions(iam.clone(), &context, &action, "", "")
+            .await
+            .expect("Account control");
+        context.scoped_root_key = Some("serving-instance-root".to_owned());
+        assert_access_denied(evaluate_admin_actions(iam, &context, &action, "", "").await);
     }
 
     fn assert_access_denied(res: S3Result<()>) {
@@ -1314,7 +1413,13 @@ mod tests {
             if let Some(see_private) = expected {
                 let filter = result.expect("global inventory grant");
                 assert!(filter.allows(&req, "public").await);
+                assert!(filter.allows(&req, "rustfs-v-legacy-general").await);
                 assert_eq!(filter.allows(&req, "private").await, see_private);
+                assert_eq!(
+                    filter.allows(&req, "rustfs-v-0123456789abcdef0123456789abcdef").await,
+                    see_private,
+                    "list-only S3 callers must not discover canonical vector storage buckets"
+                );
             } else {
                 assert!(matches!(result, Err(err) if err.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied));
             }

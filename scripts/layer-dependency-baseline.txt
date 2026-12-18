@@ -25,7 +25,6 @@ dep|rustfs/src/app/admin_usecase.rs|app->interface|crate::server::collect_depend
 dep|rustfs/src/app/storage_api.rs|app->interface|crate::server::cors::CorsRequest::from_headers
 dep|rustfs/src/cluster_snapshot.rs|infra->interface|crate::server::snapshot_dependency_readiness_report
 dep|rustfs/src/runtime_sources.rs|infra->app|crate::app::context
-dep|rustfs/src/site_replication/hooks.rs|infra->interface|crate::admin::runtime_sources::current_notification_system
 dep|rustfs/src/storage/access_owned/bucket_replication_lifecycle.rs|infra->interface|crate::admin::handlers::site_replication::site_replication_edit_context
 dep|rustfs/src/storage/access_owned/bucket_replication_lifecycle.rs|infra->interface|crate::admin::handlers::site_replication::site_replication_enabled
 dep|rustfs/src/storage/access_owned/object_commit.rs|infra->interface|crate::storage::s3_api::common::RUSTFS_OWNER_ID

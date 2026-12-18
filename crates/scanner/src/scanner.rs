@@ -39,6 +39,7 @@ use crate::scanner_io::{
     scanner_maintenance_generation,
 };
 use crate::sleeper::{SCANNER_SLEEPER, set_scanner_default_speed};
+use crate::sys::{ScannerClock as _, ScannerRuntime};
 use crate::{DataUsageInfo, ScannerActivityGuard, ScannerError, ScannerRuntimeGuard};
 use crate::{ScannerConfigObjectDelete, ScannerObjectIO, ScannerObjectOptions};
 use bytes::Bytes;
@@ -294,12 +295,269 @@ static SCANNER_CYCLE_STATE_PERSIST_TEST_HOOK: LazyLock<StdMutex<Option<ScannerCy
 
 static SCANNER_CYCLE_RECOVERY_WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
 
+const SCANNER_RESET_YIELD_LEASE_TTL: Duration = Duration::from_secs(30);
+const MAX_SCANNER_RESET_YIELD_TTL: Duration = Duration::from_secs(60);
+pub(super) const SCANNER_RESET_LEADER_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct ScannerResetYieldState {
+    next_leader_id: u64,
+    /// `(store_id, token) -> expiry`. A `Uuid::nil()` store_id matches any store in this process.
+    leases: std::collections::HashMap<(uuid::Uuid, uuid::Uuid), Instant>,
+    /// Active local scanner leader cancellation tokens keyed by monotonic leader id.
+    leaders: Vec<(u64, uuid::Uuid, CancellationToken)>,
+}
+
+impl ScannerResetYieldState {
+    fn store_matches(lease_store_id: uuid::Uuid, target_store_id: uuid::Uuid) -> bool {
+        lease_store_id.is_nil() || target_store_id.is_nil() || lease_store_id == target_store_id
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.leases.retain(|_, expiry| *expiry > now);
+    }
+
+    fn remaining_for_store(&mut self, store_id: uuid::Uuid, now: Instant) -> Option<Duration> {
+        self.prune_expired(now);
+        self.leases
+            .iter()
+            .filter(|((lease_store_id, _), _)| Self::store_matches(*lease_store_id, store_id))
+            .map(|(_, expiry)| expiry.saturating_duration_since(now))
+            .max()
+    }
+}
+
+struct ScannerResetYieldGate {
+    state: StdMutex<ScannerResetYieldState>,
+    changed: Notify,
+}
+
+impl ScannerResetYieldGate {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new(ScannerResetYieldState::default()),
+            changed: Notify::new(),
+        }
+    }
+
+    fn acquire(&self, store_id: uuid::Uuid, token: uuid::Uuid, ttl: Duration) {
+        let bounded_ttl = ttl.clamp(Duration::from_millis(100), MAX_SCANNER_RESET_YIELD_TTL);
+        let now = Instant::now();
+        let expiry = now + bounded_ttl;
+        let to_cancel: Vec<CancellationToken> = {
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.prune_expired(now);
+            state.leases.insert((store_id, token), expiry);
+            state
+                .leaders
+                .iter()
+                .filter(|(_, leader_store_id, _)| ScannerResetYieldState::store_matches(store_id, *leader_store_id))
+                .map(|(_, _, cancel)| cancel.clone())
+                .collect()
+        };
+        for cancel in to_cancel {
+            cancel.cancel();
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn release(&self, store_id: uuid::Uuid, token: uuid::Uuid) {
+        let now = Instant::now();
+        let now_empty = {
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.leases.remove(&(store_id, token));
+            state.prune_expired(now);
+            state.remaining_for_store(store_id, now).is_none()
+        };
+        self.changed.notify_waiters();
+        if now_empty {
+            notify_scanner_cycle_recovery_wake();
+        }
+    }
+
+    fn remaining(&self, store_id: uuid::Uuid) -> Option<Duration> {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.remaining_for_store(store_id, now)
+    }
+
+    fn register_leader(
+        &self,
+        store_id: uuid::Uuid,
+        parent_ctx: &CancellationToken,
+    ) -> (CancellationToken, ScannerLeaderYieldGuard) {
+        let leader_ctx = parent_ctx.child_token();
+        let now = Instant::now();
+        let leader_id = {
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let yield_active = state.remaining_for_store(store_id, now).is_some();
+            if yield_active {
+                leader_ctx.cancel();
+                0
+            } else {
+                state.next_leader_id = state.next_leader_id.wrapping_add(1).max(1);
+                let id = state.next_leader_id;
+                state.leaders.push((id, store_id, leader_ctx.clone()));
+                id
+            }
+        };
+        (leader_ctx, ScannerLeaderYieldGuard { leader_id })
+    }
+
+    fn unregister_leader(&self, leader_id: u64) {
+        if leader_id == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.leaders.retain(|(id, _, _)| *id != leader_id);
+    }
+}
+
+static SCANNER_RESET_YIELD_GATE: LazyLock<ScannerResetYieldGate> = LazyLock::new(ScannerResetYieldGate::new);
+
+struct ScannerLeaderYieldGuard {
+    leader_id: u64,
+}
+
+impl Drop for ScannerLeaderYieldGuard {
+    fn drop(&mut self) {
+        SCANNER_RESET_YIELD_GATE.unregister_leader(self.leader_id);
+    }
+}
+
+/// Request a bounded cooperative yield of local scanner leadership and leader-lock
+/// acquisition for `store_id`. Used both by local admin resets and by peer RPCs
+/// received over `SignalService` (`scanner_reset_yield`).
+pub fn acquire_scanner_reset_yield(store_id: uuid::Uuid, token: uuid::Uuid, ttl: Duration) {
+    SCANNER_RESET_YIELD_GATE.acquire(store_id, token, ttl);
+}
+
+/// Release a previously acquired cooperative scanner reset yield lease.
+pub fn release_scanner_reset_yield(store_id: uuid::Uuid, token: uuid::Uuid) {
+    SCANNER_RESET_YIELD_GATE.release(store_id, token);
+}
+
+fn scanner_reset_yield_remaining(store_id: uuid::Uuid) -> Option<Duration> {
+    SCANNER_RESET_YIELD_GATE.remaining(store_id)
+}
+
+fn register_scanner_leader_yield(
+    store_id: uuid::Uuid,
+    parent_ctx: &CancellationToken,
+) -> (CancellationToken, ScannerLeaderYieldGuard) {
+    SCANNER_RESET_YIELD_GATE.register_leader(store_id, parent_ctx)
+}
+
+async fn wait_for_scanner_reset_yield_release(ctx: &CancellationToken, store_id: uuid::Uuid) {
+    while let Some(remaining) = scanner_reset_yield_remaining(store_id) {
+        let notified = SCANNER_RESET_YIELD_GATE.changed.notified();
+        // Re-check after registering the waiter so a release racing registration cannot be missed.
+        if scanner_reset_yield_remaining(store_id).is_none() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = ctx.cancelled() => break,
+            _ = notified => {},
+            _ = tokio::time::sleep(remaining) => {},
+        }
+    }
+}
+
+pub(super) struct ScannerResetYieldLeaseGuard {
+    store_id: uuid::Uuid,
+    token: uuid::Uuid,
+    notification_system: Option<Arc<crate::storage_api::ScannerNotificationSys>>,
+    released: bool,
+}
+
+impl ScannerResetYieldLeaseGuard {
+    pub(super) async fn release(mut self) {
+        self.released = true;
+        release_scanner_reset_yield(self.store_id, self.token);
+        if let Some(notification_system) = self.notification_system.take() {
+            let errs = notification_system
+                .signal_scanner_reset_yield("release", self.token, 0, self.store_id)
+                .await;
+            for peer_err in errs {
+                if let Some(err) = peer_err.err {
+                    debug!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_LOCK_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        host = %peer_err.host,
+                        error = %err,
+                        "Peer scanner reset yield release returned non-fatal error"
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ScannerResetYieldLeaseGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        release_scanner_reset_yield(self.store_id, self.token);
+        if let Some(notification_system) = self.notification_system.take() {
+            let token = self.token;
+            let store_id = self.store_id;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = notification_system
+                        .signal_scanner_reset_yield("release", token, 0, store_id)
+                        .await;
+                });
+            }
+        }
+    }
+}
+
+pub(super) async fn coordinate_scanner_reset_yield(storeapi: &Arc<ECStore>) -> ScannerResetYieldLeaseGuard {
+    let token = uuid::Uuid::new_v4();
+    let store_id = storeapi.id;
+    let ttl = SCANNER_RESET_YIELD_LEASE_TTL;
+    acquire_scanner_reset_yield(store_id, token, ttl);
+    let notification_system = storeapi.scanner_notification_system();
+    if let Some(ns) = notification_system.as_ref() {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let errs = ns.signal_scanner_reset_yield("acquire", token, ttl_ms, store_id).await;
+        for peer_err in errs {
+            if let Some(err) = peer_err.err {
+                debug!(
+                    target: "rustfs::scanner",
+                    event = EVENT_SCANNER_LOCK_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_RUNTIME,
+                    host = %peer_err.host,
+                    error = %err,
+                    "Peer scanner reset yield acquire returned non-fatal error"
+                );
+            }
+        }
+    }
+    ScannerResetYieldLeaseGuard {
+        store_id,
+        token,
+        notification_system,
+        released: false,
+    }
+}
+
 fn remote_publication_lease_fence_targets_are_required(target_count: usize, grants_present: bool, fence_present: bool) -> bool {
     target_count > 0 && (!grants_present || !fence_present)
 }
 
 pub(super) fn notify_scanner_cycle_recovery_wake() {
     SCANNER_CYCLE_RECOVERY_WAKE.notify_one();
+}
+
+fn register_scanner_recovery_wake() {
+    let _ = crate::storage_api::ecstore_register_scanner_recovery_wake_hook(Some(Arc::new(notify_scanner_cycle_recovery_wake)));
 }
 
 #[cfg(test)]
@@ -519,9 +777,15 @@ fn randomized_cycle_delay() -> Duration {
 }
 
 fn randomized_cycle_delay_for(interval: Duration) -> Duration {
+    randomized_cycle_delay_with_runtime(interval, &ScannerRuntime::prod())
+}
+
+/// Compute a randomized inter-cycle sleep (`interval ± 10%`, clamped to
+/// `[1s, MAX_SCANNER_SCHEDULE_DELAY]`) using the provided [`ScannerRuntime`].
+pub fn randomized_cycle_delay_with_runtime(interval: Duration, runtime: &ScannerRuntime) -> Duration {
     let interval = interval.max(Duration::from_secs(1)).min(MAX_SCANNER_SCHEDULE_DELAY);
     // Uniform in [-0.1, 0.1), keeping actual delay within 10% of interval.
-    let jitter_factor = (rand::random::<f64>() * 0.2) - 0.1;
+    let jitter_factor = (runtime.next_f64() * 0.2) - 0.1;
     let delay = interval.mul_f64(1.0 + jitter_factor);
     delay.max(Duration::from_secs(1)).min(MAX_SCANNER_SCHEDULE_DELAY)
 }
@@ -562,11 +826,22 @@ fn scanner_startup_delay_policy(
     )
 }
 
+#[cfg(test)]
 async fn wait_for_scanner_runtime_wake(
     ctx: &CancellationToken,
     deadline: Instant,
     runtime_generation: u64,
     maintenance_generation: u64,
+) -> ScannerCycleWakeReason {
+    wait_for_scanner_runtime_wake_with_topology(ctx, deadline, runtime_generation, maintenance_generation, None).await
+}
+
+async fn wait_for_scanner_runtime_wake_with_topology(
+    ctx: &CancellationToken,
+    deadline: Instant,
+    runtime_generation: u64,
+    maintenance_generation: u64,
+    mut topology_watch: Option<(u64, tokio::sync::watch::Receiver<u64>)>,
 ) -> ScannerCycleWakeReason {
     let timer = tokio::time::sleep_until(deadline);
     tokio::pin!(timer);
@@ -580,10 +855,26 @@ async fn wait_for_scanner_runtime_wake(
         if scanner_maintenance_generation() != maintenance_generation {
             return ScannerCycleWakeReason::MaintenanceConfig;
         }
+        if let Some((expected_generation, rx)) = topology_watch.as_ref()
+            && *rx.borrow() > *expected_generation
+        {
+            return ScannerCycleWakeReason::Timer;
+        }
+        let topology_changed = async {
+            match topology_watch.as_mut() {
+                Some((expected_generation, rx)) => {
+                    if rx.wait_for(|&generation| generation > *expected_generation).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = ctx.cancelled() => return ScannerCycleWakeReason::Cancelled,
             _ = &mut timer => return ScannerCycleWakeReason::Timer,
+            _ = topology_changed => return ScannerCycleWakeReason::Timer,
             _ = SCANNER_CYCLE_RECOVERY_WAKE.notified() => return ScannerCycleWakeReason::Recovery,
             _ = scanner_runtime_config_changed() => {},
             _ = scanner_maintenance_changed() => {},
@@ -591,13 +882,39 @@ async fn wait_for_scanner_runtime_wake(
     }
 }
 
+#[cfg(test)]
 async fn wait_for_scanner_startup<F, J>(
     startup: ScannerStartupToken,
     ctx: &CancellationToken,
     inspection: F,
     replication_active: bool,
     maintenance_generation: u64,
+    sample_delay: J,
+) -> bool
+where
+    F: Future<Output = (bool, bool)>,
+    J: FnMut(Duration) -> Duration,
+{
+    wait_for_scanner_startup_with_topology(
+        startup,
+        ctx,
+        inspection,
+        replication_active,
+        maintenance_generation,
+        sample_delay,
+        None,
+    )
+    .await
+}
+
+async fn wait_for_scanner_startup_with_topology<F, J>(
+    startup: ScannerStartupToken,
+    ctx: &CancellationToken,
+    inspection: F,
+    replication_active: bool,
+    maintenance_generation: u64,
     mut sample_delay: J,
+    topology_watch: Option<(u64, tokio::sync::watch::Receiver<u64>)>,
 ) -> bool
 where
     F: Future<Output = (bool, bool)>,
@@ -608,6 +925,11 @@ where
         return false;
     }
     if scanner_maintenance_generation() != maintenance_generation {
+        return true;
+    }
+    if let Some((expected_generation, rx)) = topology_watch.as_ref()
+        && *rx.borrow() > *expected_generation
+    {
         return true;
     }
     global_metrics().startup().record_usage_inspection(startup);
@@ -653,7 +975,14 @@ where
         global_metrics().startup().record_wait(startup, deadline);
     }
     loop {
-        let wake = wait_for_scanner_runtime_wake(ctx, deadline, runtime_generation, maintenance_generation).await;
+        let wake = wait_for_scanner_runtime_wake_with_topology(
+            ctx,
+            deadline,
+            runtime_generation,
+            maintenance_generation,
+            topology_watch.clone(),
+        )
+        .await;
         if wake != ScannerCycleWakeReason::RuntimeConfig {
             return wake != ScannerCycleWakeReason::Cancelled;
         }
@@ -1193,8 +1522,8 @@ pub async fn init_scanner_with_recovery(
             init_data_scanner_task_with_store_provider(
                 ctx,
                 move || {
+                    let generation = dynamic_store.topology_generation();
                     let current = dynamic_store.current();
-                    let generation = current.topology_generation();
                     (current, generation)
                 },
                 runtime_guard,
@@ -1266,6 +1595,7 @@ where
     let (startup_features, startup_maintenance_generation) = configure_scanner_defaults(&ctx, &startup_store).await;
     // Force init global sleeper so config is read once at startup.
     let _ = &*SCANNER_SLEEPER;
+    register_scanner_recovery_wake();
     if let Err(err) = refresh_scanner_runtime_config_from_global() {
         warn!(
             target: "rustfs::scanner",
@@ -1284,21 +1614,55 @@ where
     let ctx_clone = ctx;
     tokio::spawn(async move {
         let _runtime_guard = runtime_guard;
-        let initial_usage_state = {
-            let (startup_probe_store, _) = store_provider();
-            async move { initial_scanner_startup_usage_state(&startup_probe_store, replication_active).await }
-        };
-        if !wait_for_scanner_startup(
+        let (startup_probe_store, startup_topology_generation) = store_provider();
+        let startup_total_drives: usize = startup_probe_store
+            .all_set_disks()
+            .iter()
+            .map(|set| set.set_drive_count)
+            .sum();
+        let startup_topology_watch = startup_probe_store
+            .scanner_topology_generation_watcher()
+            .map(|rx| (startup_topology_generation, rx));
+        let initial_usage_state =
+            async move { initial_scanner_startup_usage_state(&startup_probe_store, replication_active).await };
+        let startup_wait_started = Instant::now();
+        if !wait_for_scanner_startup_with_topology(
             startup,
             &ctx_clone,
             initial_usage_state,
             replication_active,
             startup_maintenance_generation.unwrap_or_else(scanner_maintenance_generation),
             randomized_cycle_delay_for,
+            startup_topology_watch,
         )
         .await
         {
             return;
+        }
+        // On large clusters (>=256 drives), when cold-usage-cache startup skipped the
+        // initial delay, honor any operator-configured `RUSTFS_SCANNER_START_DELAY_SECS`
+        // (or apply a 30-90s cluster stagger) so 256 nodes do not stampede full-cluster
+        // scanner sweeps while peers are still finishing cold boot.
+        if startup_total_drives >= 256 && startup_wait_started.elapsed() < Duration::from_secs(5) {
+            let stagger = crate::runtime_config::current_scanner_runtime_config()
+                .start_delay
+                .map(randomized_cycle_delay_for)
+                .unwrap_or_else(|| Duration::from_secs(30 + (rand::random::<u64>() % 60)));
+            info!(
+                target: "rustfs::scanner",
+                event = EVENT_SCANNER_CYCLE_STATE,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_RUNTIME,
+                state = "large_cluster_startup_stagger",
+                total_drives = startup_total_drives,
+                delay_secs = stagger.as_secs(),
+                "Staggering cold-start scanner entry on large cluster"
+            );
+            tokio::select! {
+                biased;
+                _ = ctx_clone.cancelled() => return,
+                _ = tokio::time::sleep(stagger) => {}
+            }
         }
 
         let mut transient_backoff = ScannerRetryBackoff::default();
@@ -1311,21 +1675,55 @@ where
             }
 
             let (cycle_store, topology_generation) = store_provider();
+            let store_id = cycle_store.scanner_store_id();
+            if scanner_reset_yield_remaining(store_id).is_some() {
+                wait_for_scanner_reset_yield_release(&ctx_clone, store_id).await;
+                continue;
+            }
             if topology_generation != last_topology_generation {
                 last_topology_generation = topology_generation;
                 service_continuation = None;
             }
+            let topology_watch = cycle_store
+                .scanner_topology_generation_watcher()
+                .map(|rx| (topology_generation, rx));
             let runtime_generation = scanner_runtime_config_generation();
             let maintenance_generation = scanner_maintenance_generation();
-            let run_result = run_data_scanner_with_maintenance_state(
+            let run_result = run_data_scanner_with_maintenance_state_for_generation(
                 ctx_clone.clone(),
                 cycle_store,
                 startup_features,
                 startup_maintenance_generation,
                 startup,
                 &mut service_continuation,
+                Some(topology_generation),
             )
             .await;
+            if scanner_reset_yield_remaining(store_id).is_some() {
+                wait_for_scanner_reset_yield_release(&ctx_clone, store_id).await;
+                continue;
+            }
+            let (_, post_run_topology_generation) = store_provider();
+            if post_run_topology_generation != topology_generation {
+                last_topology_generation = post_run_topology_generation;
+                service_continuation = None;
+                transient_backoff.record_retryable_cycle(false);
+                recovery_retry_count = 0;
+                if let Err(e) = &run_result {
+                    debug!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_CYCLE_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        previous_generation = topology_generation,
+                        new_generation = post_run_topology_generation,
+                        state = "superseded_by_topology_reload",
+                        error = %e,
+                        "Scanner iteration ended during topology hot-reload; rebinding immediately"
+                    );
+                }
+                continue;
+            }
             if let Err(e) = &run_result {
                 error!(
                     target: "rustfs::scanner",
@@ -1354,8 +1752,20 @@ where
                 && matches!(recovery_status.state.as_str(), "blocked" | "recovery-required" | "cleanup-pending")
             {
                 transient_backoff.record_retryable_cycle(false);
+                let mut blocked_topology_watch = topology_watch;
+                let topology_changed = async {
+                    match blocked_topology_watch.as_mut() {
+                        Some((expected_generation, rx)) => {
+                            if rx.wait_for(|&generation| generation > *expected_generation).await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     _ = ctx_clone.cancelled() => break,
+                    _ = topology_changed => {},
                     _ = SCANNER_CYCLE_RECOVERY_WAKE.notified() => {},
                     _ = tokio::time::sleep(SCANNER_CYCLE_RECOVERY_BLOCKED_PROBE_INTERVAL) => {},
                 }
@@ -1381,8 +1791,14 @@ where
                     randomized_cycle_delay()
                 }
             };
-            if wait_for_scanner_runtime_wake(&ctx_clone, Instant::now() + retry_delay, runtime_generation, maintenance_generation)
-                .await
+            if wait_for_scanner_runtime_wake_with_topology(
+                &ctx_clone,
+                Instant::now() + retry_delay,
+                runtime_generation,
+                maintenance_generation,
+                topology_watch,
+            )
+            .await
                 == ScannerCycleWakeReason::Cancelled
             {
                 break;
@@ -1574,6 +1990,12 @@ where
             }
         }
 
+        if !features.lifecycle {
+            match metadata.get_hourly_lifecycle_config(&bucket.name).await {
+                Ok(config) => features.lifecycle = config.has_active_rules(""),
+                Err(_) => features.inspection_failed = true,
+            }
+        }
         if !features.replication {
             match metadata.get_replication_config(&bucket.name).await {
                 Ok((replication, _)) => {
@@ -1876,27 +2298,33 @@ where
     LockLost: Future<Output = ()>,
 {
     let fence_ctx = ctx.child_token();
-    let claim = claim_scanner_leadership(
-        &fence_ctx,
-        storeapi,
-        cycle_info,
-        cycle_revision,
-        leader_epoch,
-        allow_bootstrap_pending,
-        ScannerCycleResetPolicy::None,
-    );
-    tokio::pin!(claim);
-    tokio::pin!(lock_lost);
-    tokio::select! {
-        biased;
-        _ = &mut lock_lost => {
-            fence_ctx.cancel();
-            false
+    let claimed = {
+        let claim = claim_scanner_leadership(
+            &fence_ctx,
+            storeapi,
+            cycle_info,
+            cycle_revision,
+            leader_epoch,
+            allow_bootstrap_pending,
+            ScannerCycleResetPolicy::None,
+        );
+        tokio::pin!(claim);
+        tokio::pin!(lock_lost);
+        tokio::select! {
+            biased;
+            _ = &mut lock_lost => {
+                fence_ctx.cancel();
+                false
+            }
+            result = tokio::time::timeout(SCANNER_CYCLE_EPOCH_FENCE_TIMEOUT, &mut claim) => {
+                result.unwrap_or(false) && !fence_ctx.is_cancelled()
+            }
         }
-        result = tokio::time::timeout(SCANNER_CYCLE_EPOCH_FENCE_TIMEOUT, &mut claim) => {
-            result.unwrap_or(false) && !fence_ctx.is_cancelled()
-        }
+    };
+    if claimed {
+        record_scanner_leader_epoch_healthy(*leader_epoch);
     }
+    claimed
 }
 
 /// Scheduling and mutation witnesses retained across a clean local deadline.
@@ -1961,6 +2389,15 @@ where
         "Scanner cycle deadline expired; durable cursor/generation fencing completed when possible"
     );
     global_metrics().record_scanner_cycle_timeout(recovery_required, state.cycle_budget.progress_age());
+    if !worker_stopped {
+        let partial = emit_scan_cycle_partial_with_stage(
+            state.cycle_budget.elapsed(),
+            ScanCyclePartialReason::Runtime,
+            None,
+            Some("runtime_budget"),
+        );
+        partial.observe_state_write(cycle_state_persisted);
+    }
     // Stop renewing before releasing the lease. A new leader can then claim the
     // higher persisted generation instead of inheriting the expired worker.
     let may_resume = !recovery_required && !guard.is_lock_lost() && !ctx.is_cancelled();
@@ -2071,7 +2508,13 @@ async fn await_observed_scanner_cycle(
         outcome
     };
     let wait = await_scanner_cycle_with_budget_fence(ctx, budget, worker, lock_lost).await;
-    let partial = || ("partial", budget.reason().map(|reason| scan_cycle_partial_reason(Some(reason)).as_str()));
+    let partial = || {
+        let reason = budget
+            .reason()
+            .map(|reason| scan_cycle_partial_reason(Some(reason)).as_str())
+            .or_else(|| metrics.last_cycle_partial_reason_if_partial());
+        ("partial", reason)
+    };
     let (result, partial_reason) = match (&wait, completed.as_ref()) {
         (ScannerCycleWaitOutcome::Completed(outcome), _) | (_, Some(outcome)) => match outcome {
             ScannerCycleOutcome::Completed | ScannerCycleOutcome::CompletedWithPendingMaintenance => ("success", None),
@@ -2092,6 +2535,17 @@ async fn await_observed_scanner_cycle(
         duration: started.elapsed(),
     });
     wait
+}
+
+// Keep the large scanner-cycle state machine out of leader-loop polling frames in debug builds.
+#[inline(never)]
+fn box_scanner_cycle_future<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn Future<Output = F::Output> + Send + 'a>>
+where
+    F: Future + Send + 'a,
+{
+    Box::pin(make_future())
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -2336,13 +2790,18 @@ where
         // fence remains enforced by the usage store and the cycle is advanced
         // as partial without acknowledging dirty usage.
         Ok(result)
-            if publication_plan.is_observational()
+            if (publication_plan.is_observational()
+                || (result.has_partial_bucket_progress() && !publication_plan.has_usage_update()))
                 && matches!(
                     result.status,
                     ScannerCycleStatus::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable)
                 ) =>
         {
-            None
+            if publication_plan.is_observational() {
+                None
+            } else {
+                scanner_local_publication_defer_reason(storeapi.as_ref(), true).await
+            }
         }
         Ok(result) => {
             final_data_usage_publication_defer_reason(storeapi.as_ref(), result.status, publication_plan.is_observational()).await
@@ -2515,7 +2974,7 @@ where
                         let usage_watch_proofs = usage_watch_proofs.clone();
                         let observational_only = route_probe_observational_only;
                         async move {
-                            if !storeapi.scanner_verify_usage_watches(&usage_watch_proofs).await {
+                            if !observational_only && !storeapi.scanner_verify_usage_watches(&usage_watch_proofs).await {
                                 return Some(ScannerCycleDeferReason::ActivityBaselineUnavailable);
                             }
                             if let Some((notification_system, grants)) = remote_lease_probe.as_ref()
@@ -2692,8 +3151,8 @@ where
             );
             let partial = emit_scan_cycle_partial_with_stage(
                 cycle_start.elapsed(),
-                ScanCyclePartialReason::Unknown,
-                None,
+                ScanCyclePartialReason::CacheCycleAhead,
+                Some(ScannerWorkSource::Usage),
                 Some("cache_cycle_ahead"),
             );
             let persisted = persist_required_scanner_cycle_floor_for_epoch(
@@ -2962,12 +3421,15 @@ where
                     "Scanner cycle could not certify complete usage"
                 );
             }
-            let partial = emit_scan_cycle_partial_with_stage(
-                cycle_start.elapsed(),
-                ScanCyclePartialReason::Unknown,
-                None,
-                Some(partial_stage),
-            );
+            let (partial_reason, partial_source) = if owner_cancelled {
+                (ScanCyclePartialReason::Cancelled, None)
+            } else if partial_cause == "activity_unverified_observation" {
+                (ScanCyclePartialReason::ActivityUnverified, Some(ScannerWorkSource::Usage))
+            } else {
+                (ScanCyclePartialReason::IncompleteCoverage, Some(ScannerWorkSource::Usage))
+            };
+            let partial =
+                emit_scan_cycle_partial_with_stage(cycle_start.elapsed(), partial_reason, partial_source, Some(partial_stage));
             let persisted = finalize_partial_scan_cycle_for_epoch(
                 ctx,
                 storeapi.clone(),
@@ -3108,7 +3570,7 @@ where
         event = EVENT_SCANNER_CYCLE_STATE,
         component = LOG_COMPONENT_SCANNER,
         subsystem = LOG_SUBSYSTEM_RUNTIME,
-        cycle = cycle_info.current,
+        cycle = previous_cycle_info.current,
         scan_mode = ?scan_mode,
         state = "completed",
         duration = ?now.elapsed(),
@@ -3169,6 +3631,7 @@ where
     S: ScannerStorage,
 {
     let runtime_guard = ScannerRuntimeGuard::new();
+    register_scanner_recovery_wake();
     let (maintenance_features, maintenance_generation) = configure_scanner_defaults(&ctx, &storeapi).await;
     run_data_scanner_with_maintenance_state(
         ctx,
@@ -3209,6 +3672,29 @@ where
     }
 }
 
+async fn wait_for_paused_scanner_movement(
+    ctx: &CancellationToken,
+    guard: &NamespaceLockGuard,
+    movement_changed: &Notify,
+    observed_generation: u64,
+    current_generation: impl FnOnce() -> u64,
+) -> bool {
+    let movement_notification = movement_changed.notified();
+    tokio::pin!(movement_notification);
+    movement_notification.as_mut().enable();
+    // Register before reading the generation so a concurrent broadcast cannot
+    // strand the scanner in the recovery poll after movement has finished.
+    if current_generation() != observed_generation {
+        return true;
+    }
+    tokio::select! {
+        _ = ctx.cancelled() => false,
+        _ = guard.lock_lost_notified() => false,
+        _ = &mut movement_notification => true,
+        _ = tokio::time::sleep(SCANNER_CYCLE_RECOVERY_PAUSED_INTERVAL) => true,
+    }
+}
+
 async fn wait_for_scanner_data_movement_resume<S>(
     ctx: &CancellationToken,
     storeapi: &Arc<S>,
@@ -3227,15 +3713,16 @@ where
             return !ctx.is_cancelled() && !guard.is_lock_lost();
         }
 
-        let movement_changed = storeapi.scanner_data_movement_changed();
-        if storeapi.scanner_data_movement_generation() != observation.movement_generation {
-            continue;
-        }
-        tokio::select! {
-            _ = ctx.cancelled() => return false,
-            _ = guard.lock_lost_notified() => return false,
-            _ = movement_changed.notified() => {},
-            _ = tokio::time::sleep(SCANNER_CYCLE_RECOVERY_PAUSED_INTERVAL) => {},
+        if !wait_for_paused_scanner_movement(
+            ctx,
+            guard,
+            &storeapi.scanner_data_movement_changed(),
+            observation.movement_generation,
+            || storeapi.scanner_data_movement_generation(),
+        )
+        .await
+        {
+            return false;
         }
     }
 }
@@ -3355,18 +3842,111 @@ async fn run_scanner_checkpoint_only<S: ScannerStorage>(
     ScannerIterationOutcome::CheckpointOnly
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn run_data_scanner_with_maintenance_state<S>(
     ctx: CancellationToken,
     storeapi: Arc<S>,
-    mut maintenance_features: ScannerMaintenanceFeatures,
-    mut maintenance_generation_seen: Option<u64>,
+    maintenance_features: ScannerMaintenanceFeatures,
+    maintenance_generation_seen: Option<u64>,
     startup: ScannerStartupToken,
     continuation: &mut Option<ScannerServiceContinuation>,
 ) -> Result<ScannerIterationOutcome, ScannerError>
 where
     S: ScannerStorage,
 {
+    run_data_scanner_with_maintenance_state_for_generation(
+        ctx,
+        storeapi,
+        maintenance_features,
+        maintenance_generation_seen,
+        startup,
+        continuation,
+        None,
+    )
+    .await
+}
+
+async fn run_data_scanner_with_maintenance_state_for_generation<S>(
+    ctx: CancellationToken,
+    storeapi: Arc<S>,
+    maintenance_features: ScannerMaintenanceFeatures,
+    maintenance_generation_seen: Option<u64>,
+    startup: ScannerStartupToken,
+    continuation: &mut Option<ScannerServiceContinuation>,
+    expected_topology_generation: Option<u64>,
+) -> Result<ScannerIterationOutcome, ScannerError>
+where
+    S: ScannerStorage,
+{
+    box_scanner_cycle_future(|| {
+        run_data_scanner_with_maintenance_state_for_generation_inner(
+            ctx,
+            storeapi,
+            maintenance_features,
+            maintenance_generation_seen,
+            startup,
+            continuation,
+            expected_topology_generation,
+        )
+    })
+    .await
+}
+
+async fn run_data_scanner_with_maintenance_state_for_generation_inner<S>(
+    ctx: CancellationToken,
+    storeapi: Arc<S>,
+    mut maintenance_features: ScannerMaintenanceFeatures,
+    mut maintenance_generation_seen: Option<u64>,
+    startup: ScannerStartupToken,
+    continuation: &mut Option<ScannerServiceContinuation>,
+    expected_topology_generation: Option<u64>,
+) -> Result<ScannerIterationOutcome, ScannerError>
+where
+    S: ScannerStorage,
+{
+    if storeapi.scanner_topology_retired() {
+        return Ok(ScannerIterationOutcome::Stopped);
+    }
+    let (ctx, _topology_watch_guard) = match (expected_topology_generation, storeapi.scanner_topology_generation_watcher()) {
+        (Some(expected_generation), Some(mut watcher)) => {
+            if *watcher.borrow() > expected_generation || storeapi.scanner_topology_retired() {
+                return Ok(ScannerIterationOutcome::Stopped);
+            }
+            let generation_ctx = ctx.child_token();
+            let cancel = generation_ctx.clone();
+            let handle = tokio::spawn(async move {
+                if watcher.wait_for(|&generation| generation > expected_generation).await.is_ok() {
+                    let observed_generation = *watcher.borrow();
+                    info!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_CYCLE_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        previous_generation = expected_generation,
+                        new_generation = observed_generation,
+                        state = "topology_reloaded",
+                        "Scanner detected live topology hot-reload; releasing stale store generation"
+                    );
+                    cancel.cancel();
+                }
+            });
+            (generation_ctx, Some(AbortOnDrop(handle)))
+        }
+        _ => (ctx, None),
+    };
+
     let previous = continuation.take();
+    let store_id = storeapi.scanner_store_id();
+    if scanner_reset_yield_remaining(store_id).is_some() {
+        return Ok(ScannerIterationOutcome::Stopped);
+    }
     reset_scanner_cycle_schedule();
     // Normal scanner entry is an attempt, not evidence of leadership, coverage, or publication.
     global_metrics().startup().record_attempt(startup);
@@ -3444,6 +4024,17 @@ where
             return Ok(ScannerIterationOutcome::Stopped);
         }
     };
+    if ctx.is_cancelled() {
+        global_metrics().set_cycle(None).await;
+        return Ok(ScannerIterationOutcome::Stopped);
+    }
+    let (ctx, _reset_yield_guard) = register_scanner_leader_yield(store_id, &ctx);
+    if ctx.is_cancelled() {
+        drop(guard);
+        global_metrics().set_cycle(None).await;
+        finish_scanner_leader_iteration(false, "yielded", String::new()).await;
+        return Ok(ScannerIterationOutcome::Stopped);
+    }
     let pause_backlog_now = scanner_pause_backlog_now();
     let mut pause_backlog = match ScannerPauseBacklogController::claim(storeapi.clone(), pause_backlog_now).await {
         Ok(controller) => controller,
@@ -3575,9 +4166,11 @@ where
             "Scanner usage floor is unreadable after recovery; attempting rebuild"
         );
         record_scanner_usage_floor_failure(error);
-        if rebuild_unreadable_usage_floor(storeapi.clone(), leader_epoch, || !ctx.is_cancelled() && !guard.is_lock_lost())
-            .await
-            .is_ok()
+        if Box::pin(rebuild_unreadable_usage_floor(storeapi.clone(), leader_epoch, || {
+            !ctx.is_cancelled() && !guard.is_lock_lost()
+        }))
+        .await
+        .is_ok()
         {
             rebuilt_unreadable_usage_floor = true;
             usage_floor_result = persisted_usage_floor_for_startup(storeapi.clone(), true).await;
@@ -3717,6 +4310,8 @@ where
         .unwrap_or_default();
     if rebuild_from_quarantine {
         record_scanner_cycle_state_rebuilt_from_quarantine(cycle_info.next, leader_epoch);
+    } else {
+        record_scanner_leader_epoch_healthy(leader_epoch);
     }
     if usage_floor_startup == PersistedUsageFloorStartup::RecoveredLegacyIncompleteFence
         && let Err(err) = complete_legacy_incomplete_usage_floor_recovery(storeapi.clone(), leader_epoch).await
@@ -3735,7 +4330,11 @@ where
         global_metrics().set_cycle(None).await;
         return Ok(finish_scanner_leader_iteration(false, "usage_floor_recovery_pending", error).await);
     }
+    if usage_floor_startup == PersistedUsageFloorStartup::RecoveredLegacyIncompleteFence {
+        record_scanner_leader_epoch_healthy(leader_epoch);
+    }
 
+    let mut cycle_state_reload_pending = false;
     let initial_pause_backlog_attempt = if usage_bootstrap_rebuild.pending() {
         pause_backlog
             .begin_usage_bootstrap_rebuild_attempt(scanner_pause_backlog_now())
@@ -3770,19 +4369,21 @@ where
             cycle_info.next,
             &cycle_ctx,
             &cycle_budget,
-            run_data_scanner_cycle_with_budget(
-                &cycle_ctx,
-                &storeapi,
-                &mut cycle_info,
-                &mut cycle_revision,
-                leader_epoch,
-                cycle_budget.clone(),
-                ScannerCycleScheduling {
-                    requires_full_scan: true,
-                    service_cohort: Some(service_cohort.clone()),
-                    scope_retry: None,
-                },
-            ),
+            box_scanner_cycle_future(|| {
+                run_data_scanner_cycle_with_budget(
+                    &cycle_ctx,
+                    &storeapi,
+                    &mut cycle_info,
+                    &mut cycle_revision,
+                    leader_epoch,
+                    cycle_budget.clone(),
+                    ScannerCycleScheduling {
+                        requires_full_scan: true,
+                        service_cohort: Some(service_cohort.clone()),
+                        scope_retry: None,
+                    },
+                )
+            }),
             guard.lock_lost_notified(),
         )
         .await
@@ -3817,14 +4418,52 @@ where
             }
         };
         finish_scanner_pause_backlog_cycle(&mut pause_backlog, &storeapi, initial_pause_backlog_attempt, initial_outcome).await;
-        if initial_outcome == ScannerCycleOutcome::StatePersistenceFailed
-            && let Err(reason) =
-                reload_cycle_state_under_same_epoch(&storeapi, &mut cycle_info, &mut cycle_revision, leader_epoch).await
-        {
-            global_metrics().set_cycle(None).await;
-            let error = format!("scanner cycle state persistence failed; {reason}; retrying from durable state");
-            finish_scanner_leader_iteration(false, "state_persist_failed", error.clone()).await;
-            return Err(ScannerError::Other(error));
+        if initial_outcome == ScannerCycleOutcome::StatePersistenceFailed {
+            match reload_cycle_state_under_same_epoch(
+                &ctx,
+                &storeapi,
+                &mut cycle_info,
+                &mut cycle_revision,
+                leader_epoch,
+                guard.lock_lost_notified(),
+            )
+            .await
+            {
+                ReloadCycleStateOutcome::Reloaded => {
+                    cycle_state_reload_pending = false;
+                }
+                ReloadCycleStateOutcome::TransientUnavailable(reason) => {
+                    cycle_state_reload_pending = true;
+                    warn!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_PERSIST_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        path = %&*DATA_USAGE_BLOOM_NAME_PATH,
+                        state = "state_persist_reload_deferred",
+                        leader_epoch,
+                        error = %reason,
+                        "Scanner cycle state reload deferred after transient storage error; keeping leadership epoch"
+                    );
+                }
+                ReloadCycleStateOutcome::FenceLost(reason) => {
+                    global_metrics().set_cycle(None).await;
+                    let error = format!("scanner cycle state persistence failed; {reason}; retrying from durable state");
+                    finish_scanner_leader_iteration(false, "state_persist_failed", error.clone()).await;
+                    return Err(ScannerError::Other(error));
+                }
+                ReloadCycleStateOutcome::LockLost => {
+                    record_scanner_leader_lock_lost("Scanner leader lock lost while reloading cycle state").await;
+                    global_metrics().set_cycle(None).await;
+                    finish_scanner_leader_iteration(true, "lost", String::new()).await;
+                    return Ok(ScannerIterationOutcome::Stopped);
+                }
+                ReloadCycleStateOutcome::Cancelled => {
+                    global_metrics().set_cycle(None).await;
+                    finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
+                    return Ok(ScannerIterationOutcome::Stopped);
+                }
+            }
         }
         if usage_bootstrap_rebuild.record_cycle(initial_outcome) {
             clean_idle_backoff.reset();
@@ -3924,7 +4563,7 @@ where
         let mut wait_plan =
             scanner_cycle_wait_plan(&runtime_config, clean_idle_backoff, backoff_enabled, randomized_cycle_delay_for);
         let superseded_retry_interval = scanner_superseded_retry_interval(superseded_backoff, &runtime_config);
-        let deferred_retry_interval = deferred_backoff.retry_interval(runtime_config.cycle_interval);
+        let deferred_retry_interval = scanner_deferred_retry_interval(deferred_backoff, &runtime_config);
         let scope_fallback_retry_interval = scanner_scope_fallback_retry_interval(scope_fallback_backoff, &runtime_config);
         let pending_maintenance_retry_interval =
             scanner_pending_maintenance_retry_interval(pending_maintenance_backoff, &runtime_config);
@@ -4082,6 +4721,54 @@ where
             record_scanner_leader_lock_lost("Scanner leader lock lost before starting the next cycle").await;
             break;
         }
+        if cycle_state_reload_pending {
+            match reload_cycle_state_under_same_epoch(
+                &ctx,
+                &storeapi,
+                &mut cycle_info,
+                &mut cycle_revision,
+                leader_epoch,
+                guard.lock_lost_notified(),
+            )
+            .await
+            {
+                ReloadCycleStateOutcome::Reloaded => {
+                    cycle_state_reload_pending = false;
+                }
+                ReloadCycleStateOutcome::TransientUnavailable(reason) => {
+                    deferred_backoff.record_retryable_cycle(true);
+                    warn!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_PERSIST_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        path = %&*DATA_USAGE_BLOOM_NAME_PATH,
+                        state = "state_persist_reload_deferred",
+                        leader_epoch,
+                        error = %reason,
+                        "Scanner cycle state reload still deferred after transient storage error; keeping leadership epoch"
+                    );
+                    continue;
+                }
+                ReloadCycleStateOutcome::FenceLost(reason) => {
+                    global_metrics().set_cycle(None).await;
+                    let error = format!("scanner cycle state persistence failed; {reason}; retrying from durable state");
+                    finish_scanner_leader_iteration(false, "state_persist_failed", error.clone()).await;
+                    return Err(ScannerError::Other(error));
+                }
+                ReloadCycleStateOutcome::LockLost => {
+                    record_scanner_leader_lock_lost("Scanner leader lock lost while reloading cycle state").await;
+                    global_metrics().set_cycle(None).await;
+                    finish_scanner_leader_iteration(true, "lost", String::new()).await;
+                    return Ok(ScannerIterationOutcome::Stopped);
+                }
+                ReloadCycleStateOutcome::Cancelled => {
+                    global_metrics().set_cycle(None).await;
+                    finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
+                    return Ok(ScannerIterationOutcome::Stopped);
+                }
+            }
+        }
         let pause_backlog_observation = current_scanner_pause_backlog_observation(&storeapi).await;
         pause_backlog.observe(pause_backlog_observation).await;
         #[cfg(test)]
@@ -4110,28 +4797,30 @@ where
             cycle_info.next,
             &cycle_ctx,
             &cycle_budget,
-            run_data_scanner_cycle_with_budget(
-                &cycle_ctx,
-                &storeapi,
-                &mut cycle_info,
-                &mut cycle_revision,
-                leader_epoch,
-                cycle_budget.clone(),
-                ScannerCycleScheduling {
-                    // Cache reuse is admitted by the persisted coverage proof in ScannerIO.
-                    // Bootstrap remains pending until authoritative publication succeeds.
-                    requires_full_scan: maintenance_features.requires_full_scan(
-                        maintenance_generation_seen,
-                        scanner_maintenance_generation(),
-                        wake_reason,
-                        superseded_retry_interval.is_some()
-                            || scope_fallback_retry_interval.is_some()
-                            || retry_retained_peer_usage,
-                    ),
-                    service_cohort: Some(service_cohort.clone()),
-                    scope_retry: Some(scope_retry_slot.clone()),
-                },
-            ),
+            box_scanner_cycle_future(|| {
+                run_data_scanner_cycle_with_budget(
+                    &cycle_ctx,
+                    &storeapi,
+                    &mut cycle_info,
+                    &mut cycle_revision,
+                    leader_epoch,
+                    cycle_budget.clone(),
+                    ScannerCycleScheduling {
+                        // Cache reuse is admitted by the persisted coverage proof in ScannerIO.
+                        // Bootstrap remains pending until authoritative publication succeeds.
+                        requires_full_scan: maintenance_features.requires_full_scan(
+                            maintenance_generation_seen,
+                            scanner_maintenance_generation(),
+                            wake_reason,
+                            superseded_retry_interval.is_some()
+                                || scope_fallback_retry_interval.is_some()
+                                || retry_retained_peer_usage,
+                        ),
+                        service_cohort: Some(service_cohort.clone()),
+                        scope_retry: Some(scope_retry_slot.clone()),
+                    },
+                )
+            }),
             guard.lock_lost_notified(),
         )
         .await
@@ -4166,14 +4855,52 @@ where
             }
         };
         finish_scanner_pause_backlog_cycle(&mut pause_backlog, &storeapi, pause_backlog_attempt, outcome).await;
-        if outcome == ScannerCycleOutcome::StatePersistenceFailed
-            && let Err(reason) =
-                reload_cycle_state_under_same_epoch(&storeapi, &mut cycle_info, &mut cycle_revision, leader_epoch).await
-        {
-            global_metrics().set_cycle(None).await;
-            let error = format!("scanner cycle state persistence failed; {reason}; retrying from durable state");
-            finish_scanner_leader_iteration(false, "state_persist_failed", error.clone()).await;
-            return Err(ScannerError::Other(error));
+        if outcome == ScannerCycleOutcome::StatePersistenceFailed {
+            match reload_cycle_state_under_same_epoch(
+                &ctx,
+                &storeapi,
+                &mut cycle_info,
+                &mut cycle_revision,
+                leader_epoch,
+                guard.lock_lost_notified(),
+            )
+            .await
+            {
+                ReloadCycleStateOutcome::Reloaded => {
+                    cycle_state_reload_pending = false;
+                }
+                ReloadCycleStateOutcome::TransientUnavailable(reason) => {
+                    cycle_state_reload_pending = true;
+                    warn!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_PERSIST_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        path = %&*DATA_USAGE_BLOOM_NAME_PATH,
+                        state = "state_persist_reload_deferred",
+                        leader_epoch,
+                        error = %reason,
+                        "Scanner cycle state reload deferred after transient storage error; keeping leadership epoch"
+                    );
+                }
+                ReloadCycleStateOutcome::FenceLost(reason) => {
+                    global_metrics().set_cycle(None).await;
+                    let error = format!("scanner cycle state persistence failed; {reason}; retrying from durable state");
+                    finish_scanner_leader_iteration(false, "state_persist_failed", error.clone()).await;
+                    return Err(ScannerError::Other(error));
+                }
+                ReloadCycleStateOutcome::LockLost => {
+                    record_scanner_leader_lock_lost("Scanner leader lock lost while reloading cycle state").await;
+                    global_metrics().set_cycle(None).await;
+                    finish_scanner_leader_iteration(true, "lost", String::new()).await;
+                    return Ok(ScannerIterationOutcome::Stopped);
+                }
+                ReloadCycleStateOutcome::Cancelled => {
+                    global_metrics().set_cycle(None).await;
+                    finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
+                    return Ok(ScannerIterationOutcome::Stopped);
+                }
+            }
         }
         if usage_bootstrap_rebuild.record_cycle(outcome) {
             clean_idle_backoff.reset();
@@ -4290,46 +5017,117 @@ where
     Ok(outcome)
 }
 
+const SCANNER_CYCLE_STATE_RELOAD_MAX_ATTEMPTS: usize = 4;
+#[cfg(not(test))]
+const SCANNER_CYCLE_STATE_RELOAD_BASE_DELAY: Duration = Duration::from_millis(150);
+#[cfg(test)]
+const SCANNER_CYCLE_STATE_RELOAD_BASE_DELAY: Duration = Duration::from_millis(10);
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReloadCycleStateOutcome {
+    Reloaded,
+    TransientUnavailable(String),
+    FenceLost(String),
+    Cancelled,
+    LockLost,
+}
+
 /// Re-read durable cycle state after a save that could not be confirmed.
-/// The leader keeps its epoch only while storage still names that epoch; a
-/// newer owner or an unreadable primary ends the iteration so the next claim
-/// re-fences (rustfs/rustfs#8141: a non-fence failure must not change the
-/// `(cycle, epoch)` fence peers validate).
-async fn reload_cycle_state_under_same_epoch<S>(
+/// The leader keeps its epoch while storage still names that epoch, retrying
+/// transient peer-rejoin I/O errors before deferring under the same epoch. A
+/// newer owner, missing state, or corrupt primary ends the iteration so the
+/// next claim re-fences (rustfs/rustfs#8141: a non-fence failure must not
+/// change the `(cycle, epoch)` fence peers validate).
+async fn reload_cycle_state_under_same_epoch<S, LockLost>(
+    ctx: &CancellationToken,
     storeapi: &Arc<S>,
     cycle_info: &mut CurrentCycle,
     cycle_revision: &mut DataUsageCacheRevision,
     leader_epoch: u64,
-) -> Result<(), String>
+    lock_lost: LockLost,
+) -> ReloadCycleStateOutcome
 where
     S: ScannerObjectIO,
+    LockLost: Future<Output = ()>,
 {
-    let (persisted, revision) = read_config_with_revision(storeapi.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str())
-        .await
-        .map_err(|err| format!("durable cycle state could not be read: {err}"))?;
-    let persisted = persisted.ok_or_else(|| "durable cycle state is missing".to_string())?;
-    let (persisted_cycle, persisted_epoch) =
-        decode_scanner_cycle_state(&persisted).map_err(|err| format!("durable cycle state is invalid: {err}"))?;
-    if persisted_epoch != leader_epoch {
-        return Err(format!(
-            "durable cycle state is owned by leadership epoch {persisted_epoch}, this leader holds {leader_epoch}"
-        ));
+    tokio::pin!(lock_lost);
+    let mut last_transient_error = None;
+    for attempt in 0..SCANNER_CYCLE_STATE_RELOAD_MAX_ATTEMPTS {
+        if ctx.is_cancelled() {
+            return ReloadCycleStateOutcome::Cancelled;
+        }
+        if attempt > 0 {
+            let delay = SCANNER_CYCLE_STATE_RELOAD_BASE_DELAY.saturating_mul(1_u32 << (attempt - 1));
+            tokio::select! {
+                biased;
+                _ = &mut lock_lost => return ReloadCycleStateOutcome::LockLost,
+                _ = ctx.cancelled() => return ReloadCycleStateOutcome::Cancelled,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+        let read_result = tokio::select! {
+            biased;
+            _ = &mut lock_lost => return ReloadCycleStateOutcome::LockLost,
+            _ = ctx.cancelled() => return ReloadCycleStateOutcome::Cancelled,
+            result = read_config_with_revision(storeapi.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str()) => result,
+        };
+        let (persisted, revision) = match read_result {
+            Ok(result) => result,
+            Err(err) if crate::data_usage_define::usage_floor_primary_read_error_allows_backup(&err) => {
+                return ReloadCycleStateOutcome::FenceLost(format!("durable cycle state could not be read: {err}"));
+            }
+            Err(err) => {
+                warn!(
+                    target: "rustfs::scanner",
+                    event = EVENT_SCANNER_PERSIST_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_RUNTIME,
+                    path = %&*DATA_USAGE_BLOOM_NAME_PATH,
+                    state = "state_persist_reload_retry",
+                    leader_epoch,
+                    attempt = attempt + 1,
+                    max_attempts = SCANNER_CYCLE_STATE_RELOAD_MAX_ATTEMPTS,
+                    error = %err,
+                    "Scanner cycle state reload hit a transient storage error; retrying under the same leadership epoch"
+                );
+                last_transient_error = Some(format!("durable cycle state could not be read: {err}"));
+                continue;
+            }
+        };
+        let Some(persisted) = persisted else {
+            return ReloadCycleStateOutcome::FenceLost("durable cycle state is missing".to_string());
+        };
+        let (persisted_cycle, persisted_epoch) = match decode_scanner_cycle_state(&persisted) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                return ReloadCycleStateOutcome::FenceLost(format!("durable cycle state is invalid: {err}"));
+            }
+        };
+        if persisted_epoch != leader_epoch {
+            return ReloadCycleStateOutcome::FenceLost(format!(
+                "durable cycle state is owned by leadership epoch {persisted_epoch}, this leader holds {leader_epoch}"
+            ));
+        }
+        warn!(
+            target: "rustfs::scanner",
+            event = EVENT_SCANNER_PERSIST_STATE,
+            component = LOG_COMPONENT_SCANNER,
+            subsystem = LOG_SUBSYSTEM_RUNTIME,
+            path = %&*DATA_USAGE_BLOOM_NAME_PATH,
+            state = "state_persist_reloaded",
+            leader_epoch,
+            durable_next_cycle = persisted_cycle.next,
+            in_memory_next_cycle = cycle_info.next,
+            "Scanner cycle state reloaded under the same leadership epoch after an unconfirmed save"
+        );
+        *cycle_info = persisted_cycle;
+        *cycle_revision = revision;
+        return ReloadCycleStateOutcome::Reloaded;
     }
-    warn!(
-        target: "rustfs::scanner",
-        event = EVENT_SCANNER_PERSIST_STATE,
-        component = LOG_COMPONENT_SCANNER,
-        subsystem = LOG_SUBSYSTEM_RUNTIME,
-        path = %&*DATA_USAGE_BLOOM_NAME_PATH,
-        state = "state_persist_reloaded",
-        leader_epoch,
-        durable_next_cycle = persisted_cycle.next,
-        in_memory_next_cycle = cycle_info.next,
-        "Scanner cycle state reloaded under the same leadership epoch after an unconfirmed save"
-    );
-    *cycle_info = persisted_cycle;
-    *cycle_revision = revision;
-    Ok(())
+
+    ReloadCycleStateOutcome::TransientUnavailable(
+        last_transient_error.unwrap_or_else(|| "durable cycle state temporarily unavailable".to_string()),
+    )
 }
 
 struct ScannerScanModeGuard;
@@ -4763,8 +5561,10 @@ fn scanner_cycle_completion_outcome_for_result(
 ) -> ScannerCycleOutcome {
     let has_dirty_usage = scan_cycle_result.has_dirty_usage_to_acknowledge();
     let has_failed_dirty_usage = scan_cycle_result.has_failed_dirty_usage();
-    if scan_cycle_result.status == ScannerCycleStatus::Incomplete
-        && scan_cycle_result.has_partial_bucket_progress()
+    if matches!(
+        scan_cycle_result.status,
+        ScannerCycleStatus::Incomplete | ScannerCycleStatus::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable)
+    ) && scan_cycle_result.has_partial_bucket_progress()
         && !scan_cycle_result.has_usage_update()
         && !has_failed_dirty_usage
         && usage_persist_outcome == DataUsagePersistOutcome::NoUpdate
@@ -4886,6 +5686,34 @@ pub use backlog::{
 };
 #[cfg(test)]
 pub(crate) use cycle_state::encode_scanner_cycle_fence_for_test;
+/// Read the persisted nonconverged observational usage snapshot if present and valid.
+///
+/// This is a read-only helper for status/observability callers; it never mutates or
+/// repairs persisted scanner state.
+///
+/// # Errors
+/// Returns an error if the observed snapshot could not be read from storage.
+pub async fn read_scanner_observed_data_usage<S: ScannerObjectIO>(store: Arc<S>) -> Result<Option<DataUsageInfo>, ScannerError> {
+    let data = match read_config(store, DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str()).await {
+        Ok(data) => data,
+        Err(EcstoreError::ConfigNotFound) => return Ok(None),
+        Err(err) => {
+            return Err(ScannerError::Other(format!(
+                "failed to read persisted observed data usage snapshot: {err}"
+            )));
+        }
+    };
+    match serde_json::from_slice::<DataUsageInfo>(&data) {
+        Ok(info)
+            if info.usage_snapshot_converged == Some(false)
+                && (info.is_complete_bucket_usage_snapshot() || info.is_valid_partial_snapshot()) =>
+        {
+            Ok(Some(info))
+        }
+        Ok(_) | Err(_) => Ok(None),
+    }
+}
+
 pub use cycle_state::read_scanner_status_fence;
 pub use cycle_state::{
     SCANNER_RECOVERY_INTENT_ACTION_USAGE_FULL_REBUILD, ScannerCycleRecoveryMarker, ScannerCycleRecoveryStatus,

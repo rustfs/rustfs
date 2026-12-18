@@ -436,15 +436,15 @@
         "push",
         "workflow_dispatch"
       ],
-      "cadence": "hourly",
+      "cadence": "nightly",
       "timezone": "UTC",
       "schedule": [
-        "41 4,10,16,22 * * *"
+        "41 22 * * *"
       ],
       "owner": "@overtrue",
       "policy": "active",
       "monitor": "workflow",
-      "max_age_hours": 12,
+      "max_age_hours": 36,
       "result_owner": "cache-warm.yml",
       "disposition": "retained independent entry",
       "failure_owner": "watchdog",
@@ -788,6 +788,31 @@
       "disposition": "retained independent entry",
       "monitor_reason": "Event-driven or operator-requested work has no periodic freshness obligation.",
       "origin": "baseline"
+    },
+    {
+      "workflow": ".github/workflows/console-e2e.yml",
+      "name": "Console E2E",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "19 3 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "result_owner": "console-e2e.yml",
+      "disposition": "nightly black-box Playwright Console UI E2E suite (buckets, upload, IAM, KMS) on ubuntu-latest via docker-compose-simple.yml",
+      "failure_owner": "watchdog",
+      "origin": "added"
     },
     {
       "workflow": ".github/workflows/coverage.yml",
@@ -1232,6 +1257,55 @@
       "failure_owner": "workflow",
       "origin": "baseline",
       "alert_contract": "scheduled-validation"
+    },
+    {
+      "workflow": ".github/workflows/nightly-jepsen.yml",
+      "name": "Nightly Jepsen Gate",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "workflow_run",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "none",
+      "monitor_reason": "The watchdog checks Nightly GNU Build freshness. This downstream workflow reports its own failures.",
+      "result_owner": "nightly-jepsen.yml",
+      "disposition": "parallel nightly Jepsen expansion gate triggered by Nightly GNU Build on GitHub-hosted ubuntu-24.04",
+      "failure_owner": "workflow",
+      "origin": "added"
+    },
+    {
+      "workflow": ".github/workflows/nightly-kani-mcdc.yml",
+      "name": "Nightly Kani and MC/DC Verification",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "27 8 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "never_ran_grace_until": "2026-12-16T00:00:00Z",
+      "result_owner": "nightly-kani-mcdc.yml",
+      "disposition": "nightly Kani bounded model checking harnesses across rustfs-utils, rustfs-filemeta, and rustfs-ecstore plus nightly condition/MC/DC coverage on core pure-Rust suites on ubuntu-latest",
+      "failure_owner": "watchdog",
+      "origin": "added"
     },
     {
       "workflow": ".github/workflows/nightly-rdma.yml",
@@ -1999,6 +2073,32 @@
       "disposition": "Explicit immutable candidate stage",
       "monitor_reason": "Operator-requested release stage has no periodic freshness obligation.",
       "origin": "release-candidate-migration"
+    },
+    {
+      "workflow": ".github/workflows/hotpath-recurring-benchmark.yml",
+      "name": "hotpath-cloud recurring benchmark",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "37 4 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "never_ran_grace_until": "2026-12-31T00:00:00Z",
+      "result_owner": "hotpath-recurring-benchmark.yml",
+      "disposition": "daily hotpath-cloud regression checks of the rustfs-ecstore erasure encode and decode Criterion benchmarks on ubuntu-24.04",
+      "failure_owner": "watchdog",
+      "origin": "added"
     }
   ]
 }

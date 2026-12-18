@@ -35,16 +35,30 @@ mod save_metrics;
 
 #[test]
 fn quota_exempt_pagination_keeps_physical_bytes_in_scanner_accounting() {
+    let key = format!(".rustfs-table/{}/query-results/{}.session", uuid::Uuid::new_v4(), "a".repeat(64));
     let mut summary = SizeSummary::default();
     let info = ObjectInfo {
-        bucket: "rustfs-v-example".into(),
-        name: format!(".rustfs-table/{}/query-results/{}.session", uuid::Uuid::new_v4(), "a".repeat(64)),
+        bucket: "rustfs-v-0123456789abcdef0123456789abcdef".into(),
+        name: key.clone(),
         size: 79,
         ..Default::default()
     };
     summary.actions_accounting(&info, 64, 64);
     assert_eq!(summary.total_size, 0);
+    assert_eq!(summary.tier_accounting_proof.logical_total, 0);
     assert_eq!(summary.tier_accounting_proof.physical_total, 79);
+
+    let mut legacy_general = SizeSummary::default();
+    let legacy_info = ObjectInfo {
+        bucket: "rustfs-v-example".into(),
+        name: key,
+        size: 79,
+        ..Default::default()
+    };
+    legacy_general.actions_accounting(&legacy_info, 64, 64);
+    assert_eq!(legacy_general.total_size, 64);
+    assert_eq!(legacy_general.tier_accounting_proof.logical_total, 64);
+    assert_eq!(legacy_general.tier_accounting_proof.physical_total, 79);
 }
 
 #[test]
@@ -3786,6 +3800,7 @@ fn lifecycle_cache_oracle_cases() -> Vec<LifecycleCacheOracleCase> {
     });
     // Cached values must survive independently of lifecycle policy validation.
     let domain_complete = persisted::PersistedLifecycleConfiguration {
+        transition_default_minimum_object_size: None,
         expiry_updated_at: Some(
             expiry_updated_at
                 .format(&time::format_description::well_known::Rfc3339)
@@ -3894,6 +3909,7 @@ fn lifecycle_cache_oracle_cases() -> Vec<LifecycleCacheOracleCase> {
             "empty",
             Some(Arc::new(persisted::PersistedLifecycleConfiguration {
                 rules: Vec::new(),
+                transition_default_minimum_object_size: None,
                 expiry_updated_at: None,
             })),
             LEGACY_LIFECYCLE_EMPTY_TUPLE,
@@ -4003,6 +4019,26 @@ fn test_lifecycle_cache_legacy_carrier_round_trips() {
             [old_tuple, old_tuple],
             "both cache directions must preserve the full old carrier for {label}"
         );
+    }
+}
+
+#[test]
+fn test_lifecycle_cache_keeps_transition_minimum_on_restart() {
+    use rustfs_gateway_types::persistence::{parse_lifecycle_legacy_dates, serialize_lifecycle_legacy_dates};
+    for minimum in ["all_storage_classes_128K", "varies_by_storage_class"] {
+        let xml = format!(
+            "<LifecycleConfiguration><TransitionDefaultMinimumObjectSize>{minimum}</TransitionDefaultMinimumObjectSize>\
+             <Rule><Status>Enabled</Status><Transition><Days>1</Days><StorageClass>WARM</StorageClass></Transition></Rule></LifecycleConfiguration>"
+        );
+        let policy = parse_lifecycle_legacy_dates(xml.as_bytes()).expect("parse stored policy");
+        let info = DataUsageCacheInfo {
+            lifecycle: Some(std::sync::Arc::new(policy)),
+            ..Default::default()
+        };
+        let bytes = rmp_serde::to_vec(&info).expect("write scanner cache");
+        let restored: DataUsageCacheInfo = rmp_serde::from_slice(&bytes).expect("restore scanner cache");
+        let policy = restored.lifecycle.as_deref().expect("cached lifecycle");
+        assert_eq!(serialize_lifecycle_legacy_dates(policy).expect("persist cached policy"), xml.as_bytes());
     }
 }
 

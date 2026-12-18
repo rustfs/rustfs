@@ -80,6 +80,7 @@ pub mod scanner_io;
 pub mod segment_invalidation;
 pub mod sleeper;
 pub(crate) mod storage_api;
+pub mod sys;
 mod workload_admission;
 
 pub use data_usage_define::*;
@@ -188,7 +189,10 @@ pub fn scanner_runtime_initialized() -> bool {
 
 pub fn set_foreground_read_activity(active: usize) {
     let active = u64::try_from(active).unwrap_or(u64::MAX);
-    SCANNER_FOREGROUND_READ_ACTIVITY.store(active, Ordering::Relaxed);
+    let previous = SCANNER_FOREGROUND_READ_ACTIVITY.swap(active, Ordering::Relaxed);
+    if active > 0 || previous > 0 {
+        crate::workload_admission::record_foreground_activity_observed();
+    }
 }
 
 pub fn current_foreground_read_activity() -> u64 {
@@ -203,6 +207,7 @@ pub struct ForegroundReadGuard;
 impl ForegroundReadGuard {
     pub fn new() -> Self {
         SCANNER_FOREGROUND_STREAM_READS.fetch_add(1, Ordering::Relaxed);
+        crate::workload_admission::record_foreground_activity_observed();
         Self
     }
 }
@@ -215,8 +220,12 @@ impl Default for ForegroundReadGuard {
 
 impl Drop for ForegroundReadGuard {
     fn drop(&mut self) {
-        let _ =
-            SCANNER_FOREGROUND_STREAM_READS.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| current.checked_sub(1));
+        if SCANNER_FOREGROUND_STREAM_READS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| current.checked_sub(1))
+            .is_ok()
+        {
+            crate::workload_admission::record_foreground_activity_observed();
+        }
     }
 }
 
@@ -224,6 +233,7 @@ impl Drop for ForegroundReadGuard {
 pub(crate) fn reset_foreground_read_activity_for_test() {
     SCANNER_FOREGROUND_READ_ACTIVITY.store(0, Ordering::Relaxed);
     SCANNER_FOREGROUND_STREAM_READS.store(0, Ordering::Relaxed);
+    crate::workload_admission::reset_recent_foreground_activity_for_test();
 }
 
 pub(crate) struct ScannerActivityGuard;
@@ -423,6 +433,8 @@ impl ScannerVersioningConfigExt for rustfs_gateway_types::persistence::Persisted
 pub(crate) trait ScannerDiskExt {
     async fn disk_info(&self, opts: &DiskInfoOptions) -> DiskResult<DiskInfo>;
     async fn read_metadata(&self, volume: &str, path: &str) -> DiskResult<DiskBytes>;
+    async fn list_dir(&self, orig_volume: &str, volume: &str, dir_path: &str, count: i32) -> DiskResult<Vec<String>>;
+    async fn list_volume_names(&self) -> DiskResult<Vec<String>>;
     fn is_local(&self) -> bool;
     fn host_name(&self) -> String;
     fn path(&self) -> PathBuf;
@@ -440,6 +452,16 @@ where
 
     async fn read_metadata(&self, volume: &str, path: &str) -> DiskResult<DiskBytes> {
         EcstoreDiskAPI::read_metadata(self, volume, path).await
+    }
+
+    async fn list_dir(&self, orig_volume: &str, volume: &str, dir_path: &str, count: i32) -> DiskResult<Vec<String>> {
+        EcstoreDiskAPI::list_dir(self, orig_volume, volume, dir_path, count).await
+    }
+
+    async fn list_volume_names(&self) -> DiskResult<Vec<String>> {
+        EcstoreDiskAPI::list_volumes(self)
+            .await
+            .map(|volumes| volumes.into_iter().map(|volume| volume.name).collect())
     }
 
     fn is_local(&self) -> bool {
@@ -461,6 +483,14 @@ where
     fn start_scan(&self) -> ScanGuard {
         EcstoreDiskAPI::start_scan(self)
     }
+}
+
+/// Returns `true` when `disk` is not a host-local filesystem disk (for example
+/// a remote disk or a DST virtual `Disk::Sim` drive) and must enumerate via
+/// `DiskAPI` instead of direct `std::fs` calls on host paths.
+#[inline(always)]
+pub(crate) fn is_virtual_or_non_local_disk(disk: &Disk) -> bool {
+    !matches!(disk, Disk::Local(_))
 }
 
 pub(crate) async fn apply_transition_rule(

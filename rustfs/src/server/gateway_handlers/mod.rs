@@ -31,8 +31,10 @@ mod envelope;
 mod error;
 
 mod bucket_access;
+pub(crate) mod bucket_engine;
 #[cfg(test)]
 pub(crate) use bucket_access::prepare_notification_configuration;
+pub(crate) mod bucket_config_delete;
 mod bucket_configs;
 mod bucket_core;
 mod bucket_replication_lifecycle;
@@ -57,6 +59,7 @@ pub(super) use self::access::verified_signature;
 pub(crate) use self::error::handler_error;
 use crate::app::{Answered, RequestEnvelope};
 use crate::runtime_sources::{AppContext, ServerContextSlot};
+use futures::future::BoxFuture;
 use rustfs_gateway::{Handler, HandlerError, HandlerResult, OperationCodec, Req, Resp, ServiceBuilder};
 use rustfs_io_metrics::record_s3_op;
 use rustfs_s3_ops::S3Operation;
@@ -75,22 +78,30 @@ impl GatewayBackend {
     }
 
     /// The fixed sequence: the shared access phase, the operation's own authorization, the SSE
-    /// refusal the gateway deferred, the count, the use case. Nothing is skipped and nothing is
+    /// refusal the gateway deferred, the count, the bucket engine gate, the use case. Nothing is skipped and nothing is
     /// reordered per operation.
-    async fn serve<O: Served>(&self, request: Req<O>) -> HandlerResult<O> {
-        let mut envelope = access::admit(&self.server_ctx, request.context())
+    fn serve<'a, O: Served>(&'a self, request: Req<O>) -> BoxFuture<'a, HandlerResult<O>> {
+        Box::pin(async move {
+            let mut envelope = access::admit(&self.server_ctx, request.context())
+                .await
+                .map_err(handler_error)?;
+            let authorized = O::authorize(&mut envelope, &request).await;
+            let deferred = request.sse().deferred_refusal().map(|refusal| refusal.error().clone());
+            let extracts_archive = matches!(O::METRIC, S3Operation::PutObject)
+                && crate::app::object::is_put_object_extract_requested(envelope.headers());
+            authorized_then(authorized, deferred, || {
+                record_s3_op(O::METRIC);
+                // An engine-bound bucket never reaches a use case of the object layer it does not serve.
+                let admitted = bucket_engine::admit(O::NAME, request.context().bucket().map(|bucket| bucket.as_str()));
+                let app_context = self.server_ctx.app_context();
+                async move {
+                    admitted?;
+                    O::execute(app_context, envelope, request).await
+                }
+            })
             .await
-            .map_err(handler_error)?;
-        let authorized = O::authorize(&mut envelope, &request).await;
-        let deferred = request.sse().deferred_refusal().map(|refusal| refusal.error().clone());
-        let extracts_archive = matches!(O::METRIC, S3Operation::PutObject)
-            && crate::app::object::is_put_object_extract_requested(envelope.headers());
-        authorized_then(authorized, deferred, || {
-            record_s3_op(O::METRIC);
-            O::execute(self.server_ctx.app_context(), envelope, request)
+            .map_err(|error| preserve_partial_extract_refusal(extracts_archive, error))
         })
-        .await
-        .map_err(|error| preserve_partial_extract_refusal(extracts_archive, error))
     }
 }
 
@@ -106,11 +117,14 @@ fn preserve_partial_extract_refusal(extracts_archive: bool, error: HandlerError)
 /// Runs `execute` only when `authorized` succeeded and the gateway deferred no refusal: a denial
 /// is answered before a refused SSE header, as on legacy RustFS, and a refused request executes
 /// nothing.
-async fn authorized_then<T, Fut: Future<Output = S3Result<T>>>(
+async fn authorized_then<T, Fut>(
     authorized: S3Result<()>,
     deferred: Option<HandlerError>,
     execute: impl FnOnce() -> Fut,
-) -> Result<T, HandlerError> {
+) -> Result<T, HandlerError>
+where
+    Fut: Future<Output = S3Result<T>>,
+{
     authorized.map_err(handler_error)?;
     if let Some(refusal) = deferred {
         return Err(refusal);
@@ -119,21 +133,21 @@ async fn authorized_then<T, Fut: Future<Output = S3Result<T>>>(
 }
 
 /// One S3 operation the gateway stack serves.
-pub(crate) trait Served: OperationCodec + Sized {
+pub(crate) trait Served: OperationCodec + Sized + 'static {
     /// The label the S3 request counter counts the operation under, the legacy stack's.
     const METRIC: S3Operation;
 
     /// The operation's own authorization, after the shared access phase installed the caller: the
     /// owned form of its legacy access hook, calling the function that hook calls. There is no
     /// default, so an operation cannot be served without stating what it authorizes.
-    fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> impl Future<Output = S3Result<()>> + Send;
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>>;
 
     /// The use case, with the envelope the access phase completed.
     fn execute(
         context: Option<Arc<AppContext>>,
         envelope: RequestEnvelope,
         request: Req<Self>,
-    ) -> impl Future<Output = S3Result<Resp<Self>>> + Send;
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>>;
 }
 
 /// The gateway's answer for a use case's [`Answered`]: its status when it set one, and the headers
@@ -160,8 +174,8 @@ fn preserve_opaque_header(headers: &mut http::HeaderMap, name: impl http::header
 }
 
 impl<O: Served> Handler<O> for GatewayBackend {
-    async fn call(&self, request: Req<O>) -> HandlerResult<O> {
-        self.serve(request).await
+    fn call(&self, request: Req<O>) -> impl Future<Output = HandlerResult<O>> + Send {
+        self.serve(request)
     }
 }
 
@@ -185,8 +199,7 @@ fn register_one<O: Served>(builder: ServiceBuilder, backend: &Arc<GatewayBackend
 /// A table of served operations, one slice per family.
 pub(crate) type OperationTable = &'static [&'static [OpRow]];
 
-/// Every operation the gateway stack serves, in the order of the migration batches. A batch
-/// appends to its own family's `ROWS`; this list does not change.
+/// The standard S3 operations the gateway stack serves, grouped by family.
 pub(crate) static OPERATIONS: OperationTable = &[
     bucket_core::ROWS,
     bucket_configs::ROWS,
@@ -220,6 +233,26 @@ mod tests {
     use super::*;
     use rustfs_gateway::OperationSet;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn object_reads_return_the_backend_future_without_an_extra_request_frame() {
+        use rustfs_gateway::dto::{GetObject, HeadObject};
+
+        // Measure the unpolled future without constructing a request or a server.
+        fn sizes<O: Served>() -> (usize, usize) {
+            fn bytes<O: Served, F>(_: fn(&'static GatewayBackend, Req<O>) -> F) -> usize {
+                size_of::<F>()
+            }
+
+            (
+                bytes::<O, _>(<GatewayBackend as Handler<O>>::call),
+                bytes::<O, _>(GatewayBackend::serve::<O>),
+            )
+        }
+
+        let reads = [sizes::<GetObject>(), sizes::<HeadObject>()];
+        assert_eq!(reads.map(|(call, _)| call), reads.map(|(_, serve)| serve));
+    }
 
     /// Every operation is served by exactly one row, and the gateway knows each one; every other
     /// operation the gateway knows has no row, so the early gate refuses it and dispatch has no

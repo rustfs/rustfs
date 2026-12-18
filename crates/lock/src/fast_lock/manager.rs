@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tokio::time::{Instant, interval};
 use tracing::warn;
 
 use crate::LockError;
@@ -25,6 +24,7 @@ use crate::fast_lock::{
     shard::LockShard,
     types::{BatchLockRequest, BatchLockResult, LockConfig, LockResult, ObjectKey, ObjectLockInfo, ObjectLockRequest},
 };
+use crate::sys::{LockClock as _, LockRuntime};
 
 /// High-performance object lock manager
 #[derive(Debug)]
@@ -32,6 +32,7 @@ pub struct FastObjectLockManager {
     pub shards: Vec<Arc<LockShard>>,
     shard_mask: usize,
     config: LockConfig,
+    runtime: LockRuntime,
     metrics: Arc<GlobalMetrics>,
     cleanup_handle: RwLock<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -44,6 +45,28 @@ impl FastObjectLockManager {
 
     /// Create new lock manager with custom config
     pub fn with_config(config: LockConfig) -> Self {
+        Self::with_config_and_runtime(config, LockRuntime::default())
+    }
+
+    /// Create new lock manager with custom config, returning an explicit error for invalid input.
+    pub fn try_with_config(config: LockConfig) -> crate::Result<Self> {
+        Self::validate_config(&config)?;
+        Ok(Self::build(config, LockRuntime::default()))
+    }
+
+    /// Create a lock manager bound to a deterministic simulation clock.
+    #[cfg(feature = "dst")]
+    pub fn with_dst_clock(clock: crate::sys::DstLockClock) -> Self {
+        Self::with_config_and_dst_clock(LockConfig::default(), clock)
+    }
+
+    /// Create a lock manager with custom config and a deterministic simulation clock.
+    #[cfg(feature = "dst")]
+    pub fn with_config_and_dst_clock(config: LockConfig, clock: crate::sys::DstLockClock) -> Self {
+        Self::with_config_and_runtime(config, LockRuntime::from_dst(clock))
+    }
+
+    pub(crate) fn with_config_and_runtime(config: LockConfig, runtime: LockRuntime) -> Self {
         if let Err(err) = Self::validate_config(&config) {
             warn!(
                 error = %err,
@@ -51,16 +74,14 @@ impl FastObjectLockManager {
                 fallback_shard_count = crate::fast_lock::DEFAULT_SHARD_COUNT,
                 "Invalid lock manager configuration, falling back to defaults"
             );
-            return Self::build(LockConfig::default());
+            return Self::build(LockConfig::default(), runtime);
         }
 
-        Self::build(config)
+        Self::build(config, runtime)
     }
 
-    /// Create new lock manager with custom config, returning an explicit error for invalid input.
-    pub fn try_with_config(config: LockConfig) -> crate::Result<Self> {
-        Self::validate_config(&config)?;
-        Ok(Self::build(config))
+    pub(crate) fn runtime(&self) -> &LockRuntime {
+        &self.runtime
     }
 
     fn validate_config(config: &LockConfig) -> crate::Result<()> {
@@ -73,17 +94,20 @@ impl FastObjectLockManager {
         Ok(())
     }
 
-    fn build(config: LockConfig) -> Self {
+    fn build(config: LockConfig, runtime: LockRuntime) -> Self {
         let shard_count = config.shard_count;
 
-        let shards: Vec<Arc<LockShard>> = (0..shard_count).map(|i| Arc::new(LockShard::new(i))).collect();
+        let shards: Vec<Arc<LockShard>> = (0..shard_count)
+            .map(|i| Arc::new(LockShard::with_runtime(i, runtime.clone())))
+            .collect();
 
-        let metrics = Arc::new(GlobalMetrics::new(shard_count));
+        let metrics = Arc::new(GlobalMetrics::with_runtime(shard_count, runtime.clone()));
 
         let manager = Self {
             shards,
             shard_mask: shard_count - 1,
             config,
+            runtime,
             metrics,
             cleanup_handle: RwLock::new(None),
         };
@@ -95,16 +119,7 @@ impl FastObjectLockManager {
 
     /// Acquire object lock
     pub async fn acquire_lock(&self, request: ObjectLockRequest) -> Result<FastLockGuard, LockResult> {
-        let shard = self.get_shard(&request.key);
-        match shard.acquire_lock_with_contended(&request).await {
-            Ok(contended) => {
-                let guard = FastLockGuard::new_with_contended(request.key, request.mode, request.owner, shard.clone(), contended);
-                // Register guard to prevent premature cleanup
-                shard.register_guard_with_info(guard.guard_id(), guard.key(), guard.mode(), guard.owner());
-                Ok(guard)
-            }
-            Err(err) => Err(err),
-        }
+        self.get_shard(&request.key).acquire_guard(request, false).await
     }
 
     /// Acquire shared (read) lock
@@ -161,16 +176,25 @@ impl FastObjectLockManager {
 
     /// Acquire multiple locks atomically - optimized version
     pub async fn acquire_locks_batch(&self, batch_request: BatchLockRequest) -> BatchLockResult {
-        // Pre-sort requests by (shard_id, key) to avoid deadlocks
+        // Pre-sort requests by (shard_id, key, owner) to avoid cross-owner deadlocks
+        // and place same-owner duplicate-key requests adjacent for coalescing.
         let mut sorted_requests = batch_request.requests;
         sorted_requests.sort_unstable_by(|a, b| {
             let shard_a = a.key.shard_index(self.shard_mask);
             let shard_b = b.key.shard_index(self.shard_mask);
-            shard_a.cmp(&shard_b).then_with(|| a.key.cmp(&b.key))
+            shard_a
+                .cmp(&shard_b)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.owner.cmp(&b.owner))
         });
 
+        // Coalesce duplicate requests targeting the same (key, owner) within the batch
+        // (upgrading Shared + Exclusive -> Exclusive and preserving max priority/timeouts)
+        // so a single owner never self-deadlocks against its own earlier guard.
+        let coalesced_requests = Self::coalesce_same_owner_requests(sorted_requests);
+
         // Preserve shard order so every concurrent batch acquires locks in the same global order.
-        let shard_groups = self.group_requests_by_shard(sorted_requests);
+        let shard_groups = self.group_requests_by_shard(coalesced_requests);
 
         // Choose strategy based on request type
         if batch_request.all_or_nothing {
@@ -178,6 +202,33 @@ impl FastObjectLockManager {
         } else {
             self.acquire_locks_best_effort(&shard_groups).await
         }
+    }
+
+    /// Coalesce adjacent requests that share the same `(key, owner)` into one strongest request.
+    fn coalesce_same_owner_requests(sorted_requests: Vec<ObjectLockRequest>) -> Vec<ObjectLockRequest> {
+        let mut coalesced: Vec<ObjectLockRequest> = Vec::with_capacity(sorted_requests.len());
+        for req in sorted_requests {
+            if let Some(prev) = coalesced.last_mut()
+                && prev.key == req.key
+                && prev.owner == req.owner
+            {
+                if req.mode == crate::fast_lock::types::LockMode::Exclusive {
+                    prev.mode = crate::fast_lock::types::LockMode::Exclusive;
+                }
+                if req.priority > prev.priority {
+                    prev.priority = req.priority;
+                }
+                if req.acquire_timeout > prev.acquire_timeout {
+                    prev.acquire_timeout = req.acquire_timeout;
+                }
+                if req.lock_timeout > prev.lock_timeout {
+                    prev.lock_timeout = req.lock_timeout;
+                }
+                continue;
+            }
+            coalesced.push(req);
+        }
+        coalesced
     }
 
     /// Group requests by shard with proper fallback handling
@@ -205,27 +256,12 @@ impl FastObjectLockManager {
             let shard = self.shards[*shard_id].clone();
 
             for request in requests {
-                let key = request.key.clone();
-                let owner = request.owner.clone();
-                let mode = request.mode;
-
-                let acquired = if shard.try_fast_path_only(request) {
-                    true
-                } else {
-                    match shard.acquire_lock(request).await {
-                        Ok(()) => true,
-                        Err(err) => {
-                            all_failed.push((key.clone(), err));
-                            false
-                        }
+                match shard.acquire_guard(request.clone(), true).await {
+                    Ok(guard) => {
+                        all_successful.push(guard.key().clone());
+                        guards.push(guard);
                     }
-                };
-
-                if acquired {
-                    let guard = FastLockGuard::new(key.clone(), mode, owner.clone(), shard.clone());
-                    shard.register_guard_with_info(guard.guard_id(), guard.key(), guard.mode(), guard.owner());
-                    all_successful.push(key);
-                    guards.push(guard);
+                    Err(err) => all_failed.push((request.key.clone(), err)),
                 }
             }
         }
@@ -249,12 +285,8 @@ impl FastObjectLockManager {
             let shard = self.shards[*shard_id].clone();
 
             for request in requests {
-                match shard.acquire_lock(request).await {
-                    Ok(()) => {
-                        let guard = FastLockGuard::new(request.key.clone(), request.mode, request.owner.clone(), shard.clone());
-                        shard.register_guard_with_info(guard.guard_id(), guard.key(), guard.mode(), guard.owner());
-                        acquired_guards.push(guard);
-                    }
+                match shard.acquire_guard(request.clone(), false).await {
+                    Ok(guard) => acquired_guards.push(guard),
                     Err(err) => {
                         failed_locks.push((request.key.clone(), err));
                         break 'outer; // Stop on first failure
@@ -322,8 +354,8 @@ impl FastObjectLockManager {
     /// Force-release every holder of the lock on `key`.
     ///
     /// Returns the number of owners released (0 if the resource was not locked).
-    /// This bypasses guard tracking and is intended only for administrative
-    /// recovery of a stuck resource.
+    /// Revokes the registered grants before freeing the resource for another
+    /// acquisition. Intended for administrative recovery of a stuck resource.
     pub fn force_unlock(&self, key: &crate::fast_lock::types::ObjectKey) -> usize {
         let shard = self.get_shard(key);
         shard.force_release_all(key)
@@ -416,15 +448,16 @@ impl FastObjectLockManager {
         let shards = self.shards.clone();
         let metrics = self.metrics.clone();
         let cleanup_interval = self.config.cleanup_interval;
+        let runtime = self.runtime.clone();
         let _max_idle_time = self.config.max_idle_time;
 
         let handle = handle.spawn(async move {
-            let mut interval = interval(cleanup_interval);
+            let mut interval = runtime.interval_skip(cleanup_interval);
 
             loop {
                 interval.tick().await;
 
-                let start = Instant::now();
+                let start = runtime.now_instant();
                 let mut total_cleaned = 0;
 
                 // Use adaptive cleanup for better performance
@@ -434,7 +467,7 @@ impl FastObjectLockManager {
 
                 if total_cleaned > 0 {
                     metrics.record_cleanup_run(total_cleaned);
-                    tracing::debug!("Cleanup completed: {} objects cleaned in {:?}", total_cleaned, start.elapsed());
+                    tracing::debug!("Cleanup completed: {} objects cleaned in {:?}", total_cleaned, runtime.elapsed(start));
                 }
             }
         });
@@ -470,6 +503,7 @@ impl Clone for FastObjectLockManager {
             shards: self.shards.clone(),
             shard_mask: self.shard_mask,
             config: self.config.clone(),
+            runtime: self.runtime.clone(),
             metrics: self.metrics.clone(),
             cleanup_handle: RwLock::new(None), // Don't clone the cleanup task
         }
@@ -668,6 +702,124 @@ mod tests {
         // Force-unlocking an already-clear resource is a no-op.
         assert_eq!(manager.force_unlock(&key), 0);
 
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn force_unlock_revokes_all_shared_grants_for_one_owner() {
+        let manager = FastObjectLockManager::new();
+        let key = ObjectKey::new("bucket", "shared-object");
+        let old_first = manager
+            .acquire_read_lock(key.clone(), "shared-owner")
+            .await
+            .expect("first reader");
+        let old_second = manager
+            .acquire_read_lock(key.clone(), "shared-owner")
+            .await
+            .expect("second reader");
+        let preserved_key = ObjectKey::new("bucket", "preserved");
+        let preserved = manager
+            .acquire_read_lock(preserved_key, "shared-owner")
+            .await
+            .expect("unrelated reader");
+
+        assert_eq!(manager.force_unlock(&key), 1, "return values count distinct owners");
+        assert!(old_first.is_released());
+        assert!(old_second.is_released());
+        assert!(!preserved.is_released());
+
+        let mut successor = manager
+            .acquire_read_lock(key.clone(), "shared-owner")
+            .await
+            .expect("successor reader");
+        drop(old_first);
+        drop(old_second);
+        assert_eq!(
+            manager.get_lock_info(&key).expect("successor must still hold the key").mode,
+            LockMode::Shared
+        );
+        assert!(successor.release());
+        drop(preserved);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn force_unlock_notifies_the_revoked_grant_without_invalidating_its_successor() {
+        let manager = FastObjectLockManager::new();
+        let key = ObjectKey::new("bucket", "revoked-grant-signal");
+        let original = manager
+            .acquire_write_lock(key.clone(), "owner")
+            .await
+            .expect("original grant");
+        let signal = original.lock_lost_signal().expect("original signal");
+        assert!(Arc::ptr_eq(&signal, &original.lock_lost_signal().expect("same grant's signal")));
+        assert!(!signal.is_lost());
+        let notified = signal.notified();
+        tokio::pin!(notified);
+        assert!(futures::poll!(notified.as_mut()).is_pending());
+
+        assert_eq!(manager.force_unlock(&key), 1);
+        let mut successor = manager.acquire_write_lock(key, "owner").await.expect("successor grant");
+        let successor_signal = successor.lock_lost_signal().expect("successor signal");
+        assert!(!successor_signal.is_lost());
+        tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+            .await
+            .expect("a registered waiter wakes on force-unlock");
+        assert!(signal.is_lost());
+        assert!(original.lock_lost_signal().expect("late original signal").is_lost());
+        drop(original);
+
+        assert!(!successor_signal.is_lost());
+        assert!(successor.release());
+        assert!(successor_signal.is_lost(), "a forwarded fence is invalid after normal release as well");
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_acquire_locks_batch_coalesces_same_owner_duplicate_keys_without_self_deadlock() {
+        use std::time::Duration;
+        let manager = FastObjectLockManager::new();
+        let dup_key = ObjectKey::new("bkt", "k-1");
+        let other_key = ObjectKey::new("bkt", "k-2");
+
+        // Ephyra shrunk counterexample: Write(k-1) + Read(k-1) by the same owner.
+        let mut batch = BatchLockRequest::new("single-owner");
+        batch
+            .requests
+            .push(ObjectLockRequest::new_write(dup_key.clone(), "single-owner").with_acquire_timeout(Duration::from_millis(100)));
+        batch.requests.push(
+            ObjectLockRequest::new_read(dup_key.clone(), "single-owner")
+                .with_acquire_timeout(Duration::from_millis(250))
+                .with_priority(crate::fast_lock::types::LockPriority::High),
+        );
+        batch.requests.push(
+            ObjectLockRequest::new_read(other_key.clone(), "single-owner").with_acquire_timeout(Duration::from_millis(100)),
+        );
+
+        let started = std::time::Instant::now();
+        let result = manager.acquire_locks_batch(batch).await;
+        assert!(result.all_acquired, "same-owner duplicate-key batch must succeed atomically");
+        assert!(result.failed_locks.is_empty());
+        assert_eq!(result.guards.len(), 2);
+        assert!(
+            started.elapsed() < Duration::from_millis(90),
+            "coalesced batch must not wait for acquire_timeout"
+        );
+
+        let info = manager.get_lock_info(&dup_key).expect("coalesced key must be locked");
+        assert_eq!(info.mode, LockMode::Exclusive, "Read + Write must upgrade to Exclusive");
+        assert_eq!(info.owner.as_ref(), "single-owner");
+
+        // While held exclusively by single-owner, a distinct owner must still conflict/time out.
+        let mut contender = BatchLockRequest::new("other-owner");
+        contender
+            .requests
+            .push(ObjectLockRequest::new_read(dup_key.clone(), "other-owner").with_acquire_timeout(Duration::from_millis(30)));
+        let contender_res = manager.acquire_locks_batch(contender).await;
+        assert!(!contender_res.all_acquired, "distinct owner must still be blocked");
+
+        drop(result);
+        assert!(manager.get_lock_info(&dup_key).is_none());
         manager.shutdown().await;
     }
 }

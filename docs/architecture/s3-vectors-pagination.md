@@ -4,7 +4,7 @@
 
 ## Session ownership
 
-The first request selects a committed snapshot through ObjectBackedCatalog. QueryVectors computes the complete ranked candidate set once, stores row identifiers and exact f64 distance bits, and returns at most 100 matches per page. Metadata is read from the selected snapshot for each page. ListVectors resumes a scan offset in the selected snapshot, preserving segment membership and the processing limit. Writes, deletes and compaction after the first page cannot change those results. A request that fits one page creates no session object.
+The first request selects a committed snapshot through ObjectBackedCatalog. QueryVectors computes the complete ranked candidate set once, stores row identifiers, distance and fusion score bits, and per-field BM25 score bits when applicable, and returns at most 100 matches per page. Metadata is read from the selected snapshot for each page. ListVectors resumes a scan offset in the selected snapshot, preserving segment membership and the processing limit. Writes, deletes, compaction and text field changes after the first page cannot change those results. Continuations use the original manifest and its search configuration. New queries use the current field status. Vector-only requests keep the original digest encoding. A request that fits one page creates no session object.
 
 Each session generates a fresh 32-byte `session_signing_key` using the operating system random source. Its SHA-256 digest is the public session identifier. The key is used only for HMAC-SHA256 pagination signatures and stays in server-managed storage. The design requires no IAM master key configuration. SigV4 still authenticates every HTTP request, and current Vector IAM and optional KMS permissions are checked for every page.
 
@@ -20,7 +20,7 @@ The opaque `nextToken` contains base64url-encoded JSON claims followed by a base
 
 A session expires 900 seconds after the first request began. Later pages do not extend that deadline. Requests issued more than 60 seconds in the future relative to the serving node are rejected; cluster clocks must remain synchronized within that allowance. Final-page tokens remain retryable until expiry.
 
-Active Index maintenance retains all committed historical versions. That existing policy protects the snapshot between requests. Each page also holds the Catalog operation's lifecycle and GC guards while reading. Any future policy that retires Active Index history must account for outstanding sessions before shortening this protection.
+History GC retains the latest 16 distinct manifests and every snapshot superseded within the past hour. The time window covers the session lifetime and clock allowance even when a build publishes many batches between requests. Each page also holds the Catalog operation's lifecycle and GC guards while reading.
 
 Periodic OrphanGc discovers canonical session objects alongside Dataset candidates in bounded pages. It admits session retirement only when native object modification time is at least one hour old, allowing time beyond the token lifetime and clock allowance. The existing Catalog retirement proof, exclusive GC protection, exact body revision, current maintenance IAM/KMS checks and recovery machinery govern deletion. Query-results access stays scoped separately from Dataset access. The same collection handles abandoned first-page attempts and sessions whose Index was deleted. Collection is subject to the existing reference-proof and job budgets. Maintenance must be configured and running for physical cleanup; expiry rejects tokens independently of cleanup progress. A format reader that does not recognize query-results retirement targets rejects the plan.
 
@@ -36,7 +36,7 @@ Bucket listing retains the existing public-name ordering and full metadata scan.
 
 ## Verification
 
-`rustfs/src/vector/pagination/tests.rs` covers signatures, public identifier forgery, binding changes, expiry and persisted-state integrity. `rustfs/src/vector/lance/pagination_service_tests.rs` covers fixed snapshots, concurrent data changes, replay, segments and renewed authorization. `rustfs/src/app/vector_usecase/tests/sdk_acceptance/pagination.rs` exercises signed AWS SDK requests through separate Gateway instances sharing native storage. `rustfs/src/app/vector_usecase/maintenance/pagination_session_tests.rs` exercises native session writes and Catalog-authorized collection with observable modification-time injection.
+`rustfs/src/vector/pagination/tests.rs` covers signatures, public identifier forgery, binding changes, expiry and persisted-state integrity. `rustfs/src/vector/service/pagination_service_tests.rs` covers fixed snapshots, concurrent data changes, replay, segments and renewed authorization. `rustfs/src/app/vector_usecase/tests/sdk_acceptance/pagination.rs` exercises signed AWS SDK requests through separate Gateway instances sharing native storage. `rustfs/src/app/vector_usecase/maintenance/pagination_session_tests.rs` exercises native session writes and Catalog-authorized collection with observable modification-time injection.
 
 Resource-list coverage includes bounded parsing, Catalog ordering, exact last-item and parent identities, current authorization, SDK continuation across nodes and restart, and parent-bucket recreation after verified cleanup.
 

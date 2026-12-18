@@ -18,34 +18,59 @@
 
 use super::*;
 pub use crate::set_disk::HealWalkVersion;
+use tracing::Instrument as _;
+
+type HealWalkVersionsPage = (Vec<HealWalkVersion>, Option<String>, bool);
 
 impl ECStore {
     /// Walk a specific erasure set's disks and return one page of the cross-disk
     /// UNION of versions (see `SetDisks::heal_walk_versions_page`). `pool_idx` and
     /// `set_idx` are bounds-checked against the live pool topology.
-    #[instrument(level = "debug", skip(self))]
     #[allow(clippy::too_many_arguments)]
-    pub async fn heal_walk_versions_page(
-        &self,
+    pub fn heal_walk_versions_page<'a>(
+        &'a self,
         pool_idx: usize,
         set_idx: usize,
-        bucket: &str,
-        prefix: &str,
-        forward_to: Option<&str>,
+        bucket: &'a str,
+        prefix: &'a str,
+        forward_to: Option<&'a str>,
         batch_objects: usize,
         version_budget: usize,
         include_lifecycle_object_info: bool,
-    ) -> Result<(Vec<HealWalkVersion>, Option<String>, bool)> {
-        if pool_idx >= self.pools.len() || set_idx >= self.pools[pool_idx].disk_set.len() {
-            return Err(Error::other(format!(
-                "heal disk-walk: invalid erasure set (pool index {pool_idx}, set index {set_idx}, pool count {})",
-                self.pools.len()
-            )));
-        }
+    ) -> futures::future::BoxFuture<'a, Result<HealWalkVersionsPage>> {
+        let span = tracing::debug_span!(
+            "heal_walk_versions_page",
+            pool_idx,
+            set_idx,
+            bucket,
+            prefix,
+            ?forward_to,
+            batch_objects,
+            version_budget,
+            include_lifecycle_object_info,
+        );
+        Box::pin(
+            async move {
+                if pool_idx >= self.pools.len() || set_idx >= self.pools[pool_idx].disk_set.len() {
+                    return Err(Error::other(format!(
+                        "heal disk-walk: invalid erasure set (pool index {pool_idx}, set index {set_idx}, pool count {})",
+                        self.pools.len()
+                    )));
+                }
 
-        self.pools[pool_idx].disk_set[set_idx]
-            .heal_walk_versions_page(bucket, prefix, forward_to, batch_objects, version_budget, include_lifecycle_object_info)
-            .await
-            .map_err(Error::from)
+                self.pools[pool_idx].disk_set[set_idx]
+                    .heal_walk_versions_page(
+                        bucket,
+                        prefix,
+                        forward_to,
+                        batch_objects,
+                        version_budget,
+                        include_lifecycle_object_info,
+                    )
+                    .await
+                    .map_err(Error::from)
+            }
+            .instrument(span),
+        )
     }
 }

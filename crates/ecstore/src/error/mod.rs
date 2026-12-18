@@ -188,6 +188,8 @@ pub enum StorageError {
     FileAccessDenied,
     #[error("File is corrupted")]
     FileCorrupt,
+    #[error("Live object metadata and null delete markers disagree")]
+    MetadataGenerationSplit,
     #[error("Not a regular file")]
     IsNotRegular,
 
@@ -216,6 +218,8 @@ pub enum StorageError {
     ObjectExistsAsDirectory(String, String),
     #[error("Version not found: {0}/{1}-{2}")]
     VersionNotFound(String, String, String),
+    #[error("The selected object version was permanently deleted")]
+    ObjectVersionPurged { explicit_version: bool },
     #[error("Invalid version id: {0}/{1}-{2}")]
     InvalidVersionID(String, String, String),
     #[error("invalid data movement operation, source and destination pool are the same for : {0}/{1}-{2}")]
@@ -427,6 +431,7 @@ impl StorageError {
                 | StorageError::ObjectNotFound(_, _)
                 | StorageError::FileVersionNotFound
                 | StorageError::VersionNotFound(_, _, _)
+                | StorageError::ObjectVersionPurged { .. }
                 | StorageError::VolumeNotFound
                 | StorageError::DiskNotFound
                 | StorageError::BucketNotFound(_)
@@ -503,6 +508,7 @@ impl From<DiskError> for StorageError {
             DiskError::VolumeAccessDenied => StorageError::VolumeAccessDenied,
             DiskError::FileAccessDenied => StorageError::FileAccessDenied,
             DiskError::FileCorrupt => StorageError::FileCorrupt,
+            DiskError::MetadataGenerationSplit => StorageError::MetadataGenerationSplit,
             DiskError::BitrotHashAlgoInvalid => StorageError::BitrotHashAlgoInvalid,
             DiskError::CrossDeviceLink => StorageError::CrossDeviceLink,
             DiskError::LessData => StorageError::LessData,
@@ -544,6 +550,7 @@ impl StorageError {
             StorageError::FileNotFound => DiskError::FileNotFound,
             StorageError::FileVersionNotFound => DiskError::FileVersionNotFound,
             StorageError::FileCorrupt => DiskError::FileCorrupt,
+            StorageError::MetadataGenerationSplit => DiskError::MetadataGenerationSplit,
             StorageError::MethodNotAllowed => DiskError::MethodNotAllowed,
             StorageError::StorageFull => DiskError::DiskFull,
             StorageError::SlowDown => DiskError::TooManyOpenFiles,
@@ -711,6 +718,7 @@ impl Clone for StorageError {
             StorageError::FileNameTooLong => StorageError::FileNameTooLong,
             StorageError::FileAccessDenied => StorageError::FileAccessDenied,
             StorageError::FileCorrupt => StorageError::FileCorrupt,
+            StorageError::MetadataGenerationSplit => StorageError::MetadataGenerationSplit,
             StorageError::IsNotRegular => StorageError::IsNotRegular,
             StorageError::VolumeNotEmpty => StorageError::VolumeNotEmpty,
             StorageError::VolumeAccessDenied => StorageError::VolumeAccessDenied,
@@ -773,6 +781,9 @@ impl Clone for StorageError {
             StorageError::ObjectNamePrefixAsSlash(a, b) => StorageError::ObjectNamePrefixAsSlash(a.clone(), b.clone()),
             StorageError::ObjectNotFound(a, b) => StorageError::ObjectNotFound(a.clone(), b.clone()),
             StorageError::VersionNotFound(a, b, c) => StorageError::VersionNotFound(a.clone(), b.clone(), c.clone()),
+            StorageError::ObjectVersionPurged { explicit_version } => StorageError::ObjectVersionPurged {
+                explicit_version: *explicit_version,
+            },
             StorageError::InvalidUploadID(a, b, c) => StorageError::InvalidUploadID(a.clone(), b.clone(), c.clone()),
             StorageError::InvalidVersionID(a, b, c) => StorageError::InvalidVersionID(a.clone(), b.clone(), c.clone()),
             StorageError::DataMovementOverwriteErr(a, b, c) => {
@@ -872,6 +883,7 @@ impl StorageError {
             StorageError::FileNameTooLong => StorageErrorCode::FileNameTooLong,
             StorageError::FileAccessDenied => StorageErrorCode::FileAccessDenied,
             StorageError::FileCorrupt => StorageErrorCode::FileCorrupt,
+            StorageError::MetadataGenerationSplit => StorageErrorCode::MetadataGenerationSplit,
             StorageError::IsNotRegular => StorageErrorCode::IsNotRegular,
             StorageError::VolumeNotEmpty => StorageErrorCode::VolumeNotEmpty,
             StorageError::VolumeAccessDenied => StorageErrorCode::VolumeAccessDenied,
@@ -922,6 +934,8 @@ impl StorageError {
             StorageError::ObjectNamePrefixAsSlash(_, _) => StorageErrorCode::ObjectNamePrefixAsSlash,
             StorageError::ObjectNotFound(_, _) => StorageErrorCode::ObjectNotFound,
             StorageError::VersionNotFound(_, _, _) => StorageErrorCode::VersionNotFound,
+            StorageError::ObjectVersionPurged { explicit_version: true } => StorageErrorCode::VersionNotFound,
+            StorageError::ObjectVersionPurged { explicit_version: false } => StorageErrorCode::ObjectNotFound,
             StorageError::InvalidUploadID(_, _, _) => StorageErrorCode::InvalidUploadID,
             StorageError::InvalidVersionID(_, _, _) => StorageErrorCode::InvalidVersionID,
             StorageError::DataMovementOverwriteErr(_, _, _) => StorageErrorCode::DataMovementOverwriteErr,
@@ -982,6 +996,7 @@ impl StorageError {
             StorageErrorCode::FileNameTooLong => Some(StorageError::FileNameTooLong),
             StorageErrorCode::FileAccessDenied => Some(StorageError::FileAccessDenied),
             StorageErrorCode::FileCorrupt => Some(StorageError::FileCorrupt),
+            StorageErrorCode::MetadataGenerationSplit => Some(StorageError::MetadataGenerationSplit),
             StorageErrorCode::IsNotRegular => Some(StorageError::IsNotRegular),
             StorageErrorCode::VolumeNotEmpty => Some(StorageError::VolumeNotEmpty),
             StorageErrorCode::VolumeAccessDenied => Some(StorageError::VolumeAccessDenied),
@@ -1180,11 +1195,17 @@ impl From<time::error::ComponentRange> for Error {
 }
 
 pub fn is_err_object_not_found(err: &Error) -> bool {
-    matches!(err, &Error::FileNotFound) || matches!(err, &Error::ObjectNotFound(_, _))
+    matches!(
+        err,
+        Error::FileNotFound | Error::ObjectNotFound(_, _) | Error::ObjectVersionPurged { explicit_version: false }
+    )
 }
 
 pub fn is_err_version_not_found(err: &Error) -> bool {
-    matches!(err, &Error::FileVersionNotFound) || matches!(err, &Error::VersionNotFound(_, _, _))
+    matches!(
+        err,
+        Error::FileVersionNotFound | Error::VersionNotFound(_, _, _) | Error::ObjectVersionPurged { explicit_version: true }
+    )
 }
 
 pub fn is_err_bucket_exists(err: &Error) -> bool {

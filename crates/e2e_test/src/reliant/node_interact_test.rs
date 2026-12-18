@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use crate::common::RustFSTestEnvironment;
+use crate::storage_api::Endpoint;
 use crate::storage_api::node_interact::{
     TonicInterceptor, VolumeInfo, WalkDirOptions, gen_tonic_signature_interceptor, node_service_time_out_client,
 };
@@ -41,6 +42,12 @@ fn signature_interceptor() -> TonicInterceptor {
 
 fn rpc_client_error(error: Box<dyn Error>) -> std::io::Error {
     std::io::Error::other(error.to_string())
+}
+
+// Disk RPCs use the configured endpoint string as the registry key. The
+// filesystem path can have different separators or resolve through a symlink.
+fn rpc_disk(env: &RustFSTestEnvironment) -> Result<String, Box<dyn Error + Send + Sync>> {
+    Ok(Endpoint::try_from(env.temp_dir.as_str())?.to_string())
 }
 
 async fn start_server() -> Result<RustFSTestEnvironment, Box<dyn Error + Send + Sync>> {
@@ -95,7 +102,7 @@ async fn make_volume() -> TestResult {
         .map_err(rpc_client_error)?;
     let response = client
         .make_volume(Request::new(MakeVolumeRequest {
-            disk: env.temp_dir.clone(),
+            disk: rpc_disk(&env)?,
             volume: "node-rpc-volume".to_string(),
         }))
         .await?
@@ -114,7 +121,7 @@ async fn list_volumes() -> TestResult {
         .map_err(rpc_client_error)?;
     let created = client
         .make_volume(Request::new(MakeVolumeRequest {
-            disk: env.temp_dir.clone(),
+            disk: rpc_disk(&env)?,
             volume: "node-rpc-listed-volume".to_string(),
         }))
         .await?
@@ -122,9 +129,7 @@ async fn list_volumes() -> TestResult {
     assert!(created.success, "make_volume failed: {:?}", created.error);
 
     let response = client
-        .list_volumes(Request::new(ListVolumesRequest {
-            disk: env.temp_dir.clone(),
-        }))
+        .list_volumes(Request::new(ListVolumesRequest { disk: rpc_disk(&env)? }))
         .await?
         .into_inner();
     assert!(response.success, "list_volumes failed: {:?}", response.error);
@@ -163,7 +168,7 @@ async fn walk_dir() -> TestResult {
         .map_err(rpc_client_error)?;
     let mut stream = client
         .walk_dir(Request::new(WalkDirRequest {
-            disk: env.temp_dir.clone(),
+            disk: rpc_disk(&env)?,
             walk_dir_options: encoded.into(),
         }))
         .await?
@@ -191,7 +196,7 @@ async fn read_all() -> TestResult {
     let volume = "node-rpc-read-volume";
     let created = client
         .make_volume(Request::new(MakeVolumeRequest {
-            disk: env.temp_dir.clone(),
+            disk: rpc_disk(&env)?,
             volume: volume.to_string(),
         }))
         .await?
@@ -201,7 +206,7 @@ async fn read_all() -> TestResult {
 
     let response = client
         .read_all(Request::new(ReadAllRequest {
-            disk: env.temp_dir.clone(),
+            disk: rpc_disk(&env)?,
             volume: volume.to_string(),
             path: "payload.bin".to_string(),
         }))
@@ -227,12 +232,13 @@ async fn storage_info() -> TestResult {
     let mut decoder = Deserializer::new(Cursor::new(response.storage_info));
     let storage_info: rustfs_madmin::StorageInfo = Deserialize::deserialize(&mut decoder)?;
     let expected_disk = std::fs::canonicalize(&env.temp_dir)?;
+    let expected_disk = rustfs_utils::non_verbatim(&expected_disk);
     assert!(!storage_info.disks.is_empty(), "local_storage_info returned no disks");
     assert!(
         storage_info
             .disks
             .iter()
-            .any(|disk| std::path::Path::new(&disk.drive_path) == expected_disk),
+            .any(|disk| std::path::Path::new(&disk.drive_path) == expected_disk.as_ref()),
         "local_storage_info did not include the configured disk: {:?}",
         storage_info.disks
     );

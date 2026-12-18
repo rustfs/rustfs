@@ -22,10 +22,10 @@ use crate::app::object::request_body::{BodyReadControl, ObservedBody};
 use crate::auth_keystone;
 use crate::config;
 use crate::server::gateway_stack::{GatewayAssembly, GatewayStack, keystone_provider_in_configuration};
-use crate::server::stack::S3StackService;
+use crate::server::stack::{DispatchFuture, S3StackService};
 use crate::server::{
     Http12ShutdownOutcome, ReadinessGateLayer, RemoteAddr, ShutdownHandle,
-    compress::{HttpCompressionConfig, PathAwareHttpCompressionPredicate, PathCategoryInjectionLayer},
+    compress::{HttpCompressionConfig, PathCategoryInjectionLayer, ResponseCompressionLayer},
     hybrid::hybrid,
     layer::{
         ConditionalCorsLayer, ExternalRequestContextLayer, PublicHealthEndpointLayer, RedirectLayer, RequestContextLayer,
@@ -89,6 +89,7 @@ use rustfs_protos::proto_gen::node_service::{
 use rustfs_trusted_proxies::ClientInfo;
 use rustfs_utils::net::parse_and_resolve_address;
 use socket2::{SockRef, TcpKeepalive};
+use std::collections::HashSet;
 use std::io::{Error, Result};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -106,7 +107,6 @@ use tower::{Service, ServiceBuilder};
 use tower_http::add_extension::AddExtensionLayer;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::classify::ServerErrorsFailureClass;
-use tower_http::compression::CompressionLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
 
@@ -125,7 +125,80 @@ type Http3ExternalService = tower::util::BoxCloneService<
     >,
     Box<dyn std::error::Error + Send + Sync>,
 >;
-use tracing::{Span, debug, error, info, instrument, trace, warn};
+
+#[derive(Debug)]
+struct TcpServiceError(EdgeError);
+
+impl std::fmt::Display for TcpServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for TcpServiceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+struct TcpExternalBody(super::layer::ForegroundResponseBody<tower_http::body::UnsyncBoxBody<Bytes, EdgeError>>);
+
+impl http_body::Body for TcpExternalBody {
+    type Data = Bytes;
+    type Error = TcpServiceError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.0)
+            .poll_frame(cx)
+            .map(|opt| opt.map(|res| res.map_err(TcpServiceError)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.0.size_hint()
+    }
+}
+
+struct TcpInternodeBody(tower_http::body::UnsyncBoxBody<Bytes, EdgeError>);
+
+impl http_body::Body for TcpInternodeBody {
+    type Data = Bytes;
+    type Error = TcpServiceError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.0)
+            .poll_frame(cx)
+            .map(|opt| opt.map(|res| res.map_err(TcpServiceError)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.0.size_hint()
+    }
+}
+
+type TcpCoreService = tower::util::BoxCloneService<
+    HttpRequest<Incoming>,
+    Response<super::hybrid::HybridBody<EdgeBody, RpcCompletionBody<tonic::body::Body>>>,
+    EdgeError,
+>;
+
+type TcpExternalService = tower::util::BoxCloneService<HttpRequest<Incoming>, Response<TcpExternalBody>, TcpServiceError>;
+
+type TcpInternodeService = tower::util::BoxCloneService<HttpRequest<Incoming>, Response<TcpInternodeBody>, TcpServiceError>;
+use tracing::{Instrument as _, Span, debug, error, info, trace, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 const LABEL_HTTP_METHOD: &str = "method";
@@ -305,26 +378,41 @@ struct RpcRequestTarget {
     method: Method,
 }
 
+#[derive(Clone, Debug)]
+struct RpcRequestAuthority(Option<String>);
+
 /// Set by `check_auth` once the caller's internode request HMAC has been verified.
 ///
 /// Boot-epoch and capability response proofs are HMACs keyed with the internode RPC secret over
 /// caller-known values, so `RpcRequestPathService` only emits them when this marker is raised.
 #[derive(Clone, Debug, Default)]
-struct RpcSignatureVerified(Arc<AtomicBool>);
+struct RpcSignatureVerified {
+    verified: Arc<AtomicBool>,
+    audience: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 impl RpcSignatureVerified {
-    fn mark_verified(&self) {
-        self.0.store(true, Ordering::Release);
+    fn mark_verified_with_audience(&self, audience: &str) {
+        if let Ok(mut guard) = self.audience.lock() {
+            *guard = Some(audience.to_string());
+        }
+        self.verified.store(true, Ordering::Release);
     }
 
     fn is_verified(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.verified.load(Ordering::Acquire)
+    }
+
+    fn verified_audience(&self) -> Option<String> {
+        self.audience.lock().ok().and_then(|guard| guard.clone())
     }
 }
 
 #[derive(Clone)]
 struct RpcRequestPathService<S> {
     inner: S,
+    #[cfg(test)]
+    test_topology_fingerprint: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -419,7 +507,19 @@ fn grpc_telemetry_status(headers: &HeaderMap) -> Option<TelemetryTraceStatus> {
 
 impl<S> RpcRequestPathService<S> {
     fn new(inner: S) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            #[cfg(test)]
+            test_topology_fingerprint: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_topology_fingerprint(inner: S, topology_fingerprint: impl Into<String>) -> Self {
+        Self {
+            inner,
+            test_topology_fingerprint: Some(topology_fingerprint.into()),
+        }
     }
 }
 
@@ -449,15 +549,28 @@ where
         if resource_context.is_some() {
             req.extensions_mut().insert(RpcBackgroundAdmissionReady);
         }
+        let request_authority = req
+            .uri()
+            .authority()
+            .map(|authority| authority.as_str().to_string())
+            .or_else(|| {
+                req.headers()
+                    .get(http::header::HOST)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string)
+            });
         let target = RpcRequestTarget {
             uri: req.uri().clone(),
             method: req.method().clone(),
         };
         req.extensions_mut().insert(target);
+        req.extensions_mut().insert(RpcRequestAuthority(request_authority));
         let signature_verified = RpcSignatureVerified::default();
         req.extensions_mut().insert(signature_verified.clone());
         let msgpack_manifest_capability_requested = storage::tonic_msgpack_manifest_capability_requested(req.headers());
         let challenge = tonic_boot_epoch_challenge(req.headers()).ok().flatten();
+        #[cfg(test)]
+        let test_topology_fingerprint = self.test_topology_fingerprint.clone();
         let future = self.inner.call(req);
         Box::pin(async move {
             let mut response = storage::with_remote_background_io(resource_context, async move {
@@ -474,10 +587,26 @@ where
             // Answer the challenge only after `check_auth` verified the caller's request HMAC.
             // Unauthenticated, forged, or unrouted requests must never receive secret-keyed proofs.
             let response_headers = challenge.filter(|_| signature_verified.is_verified()).and_then(|challenge| {
-                storage::try_current_local_node_name()
-                    .and_then(|node| normalize_tonic_rpc_audience(&node).ok())
+                signature_verified
+                    .verified_audience()
+                    .or_else(|| storage::try_current_local_node_name().and_then(|node| normalize_tonic_rpc_audience(&node).ok()))
                     .and_then(|audience| {
-                        storage::tonic_boot_epoch_response_headers_with_msgpack_capability(
+                        #[cfg(test)]
+                        if let Some(topology_fingerprint) = test_topology_fingerprint.as_deref() {
+                            return storage::tonic_boot_epoch_response_headers_with_capabilities(
+                                &audience,
+                                challenge,
+                                msgpack_manifest_capability_requested,
+                                Some(storage::CapabilityBitsetAdvertisement {
+                                    bitset_version: storage::RPC_CAPABILITY_BITSET_VERSION_V1,
+                                    supported_reader_bits: storage::FleetCapabilityRuntime::local_supported_reader_bits(),
+                                    active_writer_bits: storage::fleet_capability_runtime().load(),
+                                    topology_fingerprint,
+                                }),
+                            )
+                            .ok();
+                        }
+                        storage::tonic_boot_epoch_response_headers_with_local_fleet_capabilities(
                             &audience,
                             challenge,
                             msgpack_manifest_capability_requested,
@@ -737,31 +866,56 @@ struct InFlightService<S> {
     inner: S,
 }
 
+pin_project_lite::pin_project! {
+    struct InFlightFuture<F> {
+        #[pin]
+        inner: F,
+        guard: Option<InFlightGuard>,
+    }
+}
+
+impl<F: Future> Future for InFlightFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        struct ReleaseUnlessPending<'a>(&'a mut Option<InFlightGuard>, bool);
+
+        impl Drop for ReleaseUnlessPending<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    let _ = self.0.take();
+                }
+            }
+        }
+
+        let this = self.project();
+        let mut release = ReleaseUnlessPending(this.guard, false);
+        let poll = this.inner.poll(cx);
+        if poll.is_pending() {
+            release.1 = true;
+        }
+        poll
+    }
+}
+
 impl<S, B, ResBody> Service<HttpRequest<B>> for InFlightService<S>
 where
-    S: Service<HttpRequest<B>, Response = Response<ResBody>> + Clone + Send + 'static,
-    S::Future: Send + 'static,
-    B: Send + 'static,
+    S: Service<HttpRequest<B>, Response = Response<ResBody>>,
 {
     type Response = Response<ResBody>;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Future = InFlightFuture<S::Future>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, req: HttpRequest<B>) -> Self::Future {
-        // Clone-and-replace so the guard lives for exactly THIS request's
-        // future (the standard tower pattern for a `Clone` inner service). The
-        // guard is dropped when the future resolves to a response (any status)
-        // or a service error, or if the future is cancelled — decrementing the
-        // gauge exactly once in every case.
-        let mut inner = self.inner.clone();
-        Box::pin(async move {
-            let _guard = InFlightGuard::new();
-            inner.call(req).await
-        })
+        let guard = InFlightGuard::new();
+        InFlightFuture {
+            inner: self.inner.call(req),
+            guard: Some(guard),
+        }
     }
 }
 
@@ -770,11 +924,17 @@ struct HttpJoinState {
     handles: FuturesUnordered<tokio::task::JoinHandle<()>>,
     first_error: Option<Arc<tokio::task::JoinError>>,
     failures: u64,
+    aborted: Option<HashSet<tokio::task::Id>>,
 }
+
+const HTTP_FORCED_RETIREMENT_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl HttpJoinState {
     fn record(&mut self, result: std::result::Result<(), tokio::task::JoinError>) -> Option<tokio::task::JoinError> {
         if let Err(error) = result {
+            if error.is_cancelled() && self.aborted.as_ref().is_some_and(|aborted| aborted.contains(&error.id())) {
+                return None;
+            }
             self.failures = self.failures.saturating_add(1);
             if self.first_error.is_none() {
                 self.first_error = Some(Arc::new(error));
@@ -814,17 +974,37 @@ impl HttpTaskExecutor {
         self.0.control.lock().clone()
     }
 
-    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) -> tokio::task::Id {
-        let tracked = self.0.tracker.track_future(future);
+    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) -> Option<tokio::task::Id> {
         self.reap_ready();
         let joins = self.0.joins.lock();
+        if joins.aborted.is_some() {
+            return None;
+        }
+        let tracked = self.0.tracker.track_future(future);
         let handle = tokio::spawn(tracked);
         let id = handle.id();
         joins.handles.push(handle);
         drop(joins);
         // FuturesUnordered::push does not poll a newly registered JoinHandle.
         self.0.registered.notify_one();
-        id
+        Some(id)
+    }
+
+    fn abort_remaining(&self) {
+        let mut joins = self.0.joins.lock();
+        // Seal descendant registration under the same lock used to publish handles.
+        // Handles taken by join() have already dropped every tracked future.
+        joins.aborted = Some(
+            joins
+                .handles
+                .iter()
+                .filter(|handle| !handle.is_finished())
+                .map(|handle| {
+                    handle.abort();
+                    handle.id()
+                })
+                .collect(),
+        );
     }
 
     fn record_join(&self, result: std::result::Result<(), tokio::task::JoinError>) {
@@ -890,7 +1070,7 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     fn execute(&self, future: F) {
-        self.spawn(future);
+        let _ = self.spawn(future);
     }
 }
 
@@ -931,6 +1111,7 @@ async fn retire_http12_children(
     let observed = tokio::time::timeout_at(deadline, drain.as_mut()).await;
     let deadline_missed = observed.is_err() || tokio::time::Instant::now() >= deadline;
     if deadline_missed {
+        let budget = deadline.saturating_duration_since(started);
         warn!(
             event = EVENT_HTTP_CONNECTION_DRAIN,
             component = LOG_COMPONENT_SERVER,
@@ -944,29 +1125,47 @@ async fn retire_http12_children(
                 "graceful"
             },
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            budget_ms = deadline.saturating_duration_since(started).as_secs_f64() * 1000.0,
+            budget_ms = budget.as_secs_f64() * 1000.0,
             tracked_futures = tasks.0.tracker.len(),
             active_connections,
-            timeout_secs = 10,
+            timeout_secs = budget.as_secs() + u64::from(budget.subsec_nanos() != 0),
             "HTTP connection drain timed out"
         );
     }
-    let (first_child_error, child_failures) = match observed {
-        Ok(result) => result,
-        Err(_) => drain.as_mut().await,
+    let forced = observed.is_err();
+    let retirement = match observed {
+        Ok(result) => Some(result),
+        Err(_) => {
+            tasks.abort_remaining();
+            tokio::time::timeout(HTTP_FORCED_RETIREMENT_TIMEOUT, drain.as_mut())
+                .await
+                .ok()
+        }
+    };
+    let children_joined = retirement.is_some();
+    let (first_child_error, child_failures) = retirement.unwrap_or_else(|| {
+        let joins = tasks.0.joins.lock();
+        (joins.first_error.clone(), joins.failures)
+    });
+    let state = if children_joined {
+        "children_retired"
+    } else {
+        "children_unconfirmed"
     };
     debug!(
         event = EVENT_HTTP_CONNECTION_DRAIN,
         component = LOG_COMPONENT_SERVER,
         subsystem = LOG_SUBSYSTEM_TRANSPORT,
-        state = "children_retired",
+        state,
         deadline_missed,
+        forced,
         child_failures,
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "HTTP child tasks retired"
     );
     Http12ShutdownOutcome {
         deadline_missed,
+        children_joined,
         first_child_error,
         child_failures,
         unverified_h3,
@@ -1017,15 +1216,21 @@ pub(super) async fn retire_tls_reloader(
         );
     }
     outcome.unverified_tls_reloader = true;
-    outcome.tls_reloader = Some(match observed {
-        Ok(receipt) => receipt,
-        Err(_) => stop.as_mut().await,
-    });
+    outcome.tls_reloader = match observed {
+        Ok(receipt) => Some(receipt),
+        // The reload driver may own a blocking file read. Keep its original
+        // receipt unconfirmed if the shared read outlives this budget.
+        Err(_) => tokio::time::timeout(HTTP_FORCED_RETIREMENT_TIMEOUT, stop.as_mut()).await.ok(),
+    };
     debug!(
         event = EVENT_HTTP_CONNECTION_DRAIN,
         component = LOG_COMPONENT_SERVER,
         subsystem = LOG_SUBSYSTEM_TRANSPORT,
-        state = "tls_reloader_retired",
+        state = if outcome.tls_reloader.is_some() {
+            "tls_reloader_retired"
+        } else {
+            "tls_reloader_unconfirmed"
+        },
         deadline_missed,
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "TLS reloader retired"
@@ -1038,8 +1243,18 @@ pub(crate) async fn test_retire_http12_scope(
     deadline: tokio::time::Instant,
 ) -> Http12ShutdownOutcome {
     let tasks = HttpTaskExecutor::new();
-    tasks.spawn(future);
+    let _ = tasks.spawn(future);
     retire_http12_children(std::future::ready(()), tasks, deadline, false, false, 0).await
+}
+
+#[cfg(test)]
+pub(crate) async fn test_retire_http12_scope_with_panicked_child() -> Http12ShutdownOutcome {
+    let tasks = HttpTaskExecutor::new();
+    let _ = tasks.spawn(async { panic!("expected HTTP scoped child panic") });
+    tokio::time::timeout(Duration::from_secs(5), tasks.reap_one())
+        .await
+        .expect("record the real child panic before retiring");
+    retire_http12_children(std::future::ready(()), tasks, tokio::time::Instant::now(), false, false, 0).await
 }
 
 #[cfg(test)]
@@ -1120,9 +1335,9 @@ struct HttpLeafTestService<S> {
 }
 
 #[cfg(test)]
-impl<S, B, R> Service<HttpRequest<B>> for HttpLeafTestService<S>
+impl<S, B, R> hyper::service::Service<HttpRequest<B>> for HttpLeafTestService<S>
 where
-    S: Service<HttpRequest<B>, Response = Response<R>>,
+    S: hyper::service::Service<HttpRequest<B>, Response = Response<R>>,
     S::Future: Send + 'static,
     S::Error: Send + 'static,
     R: http_body::Body + Send + 'static,
@@ -1131,11 +1346,7 @@ where
     type Error = S::Error;
     type Future = Pin<Box<dyn std::future::Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
+    fn call(&self, request: HttpRequest<B>) -> Self::Future {
         let hold = request.uri().path() == "/__http_leaf_hold";
         let panic = request.uri().path() == "/__http_leaf_panic";
         let control = self.control.clone();
@@ -1187,12 +1398,14 @@ impl<S> EarlyResponseBodyService<S> {
 
 struct EarlyResponseBodyState<B> {
     abandoned: parking_lot::Mutex<Option<B>>,
+    body_polled: AtomicBool,
 }
 
 impl<B> Default for EarlyResponseBodyState<B> {
     fn default() -> Self {
         Self {
             abandoned: parking_lot::Mutex::new(None),
+            body_polled: AtomicBool::new(false),
         }
     }
 }
@@ -1205,6 +1418,14 @@ impl<B> EarlyResponseBodyState<B> {
 
     fn take_abandoned(&self) -> Option<B> {
         self.abandoned.lock().take()
+    }
+
+    fn mark_polled(&self) {
+        self.body_polled.store(true, Ordering::Release);
+    }
+
+    fn was_polled(&self) -> bool {
+        self.body_polled.load(Ordering::Acquire)
     }
 }
 
@@ -1221,7 +1442,7 @@ where
     B: http_body::Body<Data = Bytes> + Unpin,
 {
     inner: Option<B>,
-    state: Arc<EarlyResponseBodyState<B>>,
+    state: Option<Arc<EarlyResponseBodyState<B>>>,
     complete: bool,
 }
 
@@ -1229,7 +1450,7 @@ impl<B> EarlyResponseBody<B>
 where
     B: http_body::Body<Data = Bytes> + Unpin,
 {
-    fn new(body: B, state: Arc<EarlyResponseBodyState<B>>) -> Self {
+    fn new(body: B, state: Option<Arc<EarlyResponseBodyState<B>>>) -> Self {
         Self {
             inner: Some(body),
             state,
@@ -1253,6 +1474,9 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(state) = self.state.as_ref() {
+            state.mark_polled();
+        }
         let Some(body) = self.inner.as_mut() else {
             self.complete = true;
             return Poll::Ready(None);
@@ -1286,7 +1510,9 @@ where
         if self.complete {
             return;
         }
-
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
         let Some(body) = self.inner.take() else {
             return;
         };
@@ -1294,7 +1520,7 @@ where
             return;
         }
 
-        self.state.abandon(body);
+        state.abandon(body);
     }
 }
 
@@ -1448,10 +1674,18 @@ where
     }
 }
 
+fn has_expect_100_continue(headers: &HeaderMap) -> bool {
+    headers.get_all(http::header::EXPECT).iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|&b| b == b',')
+            .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"100-continue"))
+    })
+}
+
 impl<S, B, ResBody, ServiceError> Service<HttpRequest<B>> for EarlyResponseBodyService<S>
 where
     S: Service<HttpRequest<ObservedBody<EarlyResponseBody<B>>>, Response = Response<ResBody>, Error = ServiceError>
-        + Clone
         + Send
         + 'static,
     <S as Service<HttpRequest<ObservedBody<EarlyResponseBody<B>>>>>::Future: Send + 'static,
@@ -1462,56 +1696,85 @@ where
 {
     type Response = Response<ResBody>;
     type Error = ServiceError;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Future = DispatchFuture<S::Future, Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: HttpRequest<B>) -> Self::Future {
-        let task_owner = self.task_owner.clone();
+    fn call(&mut self, mut req: HttpRequest<B>) -> Self::Future {
         let version = req.version();
-        let preserve_on_drop = matches!(version, Version::HTTP_10 | Version::HTTP_11) && !req.body().is_end_stream();
-        let mut inner = self.inner.clone();
-        let mut req = req;
+        let is_http1 = matches!(version, Version::HTTP_10 | Version::HTTP_11);
+        let body_is_empty = req.body().is_end_stream();
+        let preserve_on_drop = is_http1 && !body_is_empty;
+        // hyper skips sending `100 Continue` on empty HTTP/1.x requests (`DecodedLength::ZERO`) or
+        // when a handler returns without polling the body. Older botocore clients (<= 1.42,
+        // boto/botocore#3755) still send `Expect: 100-continue` on 0-byte PUTs and leave pooled
+        // keep-alive sockets poisoned if the response stays open, deadlocking the next non-empty
+        // PUT until client read_timeout. Close the HTTP/1.x connection cleanly without affecting
+        // HTTP/2, HTTP/3, or normal non-empty uploads whose body is polled.
+        let expect_continue = is_http1 && has_expect_100_continue(req.headers());
         let control = BodyReadControl::default();
         req.extensions_mut().insert(control.clone());
 
-        let mut drain_context = EarlyResponseBodyDrainContext::from_request(&req, self.idle_timeout);
-        let state = Arc::new(EarlyResponseBodyState::default());
+        let (state, drain_context, task_owner) = if preserve_on_drop {
+            (
+                Some(Arc::new(EarlyResponseBodyState::default())),
+                Some(EarlyResponseBodyDrainContext::from_request(&req, self.idle_timeout)),
+                self.task_owner.clone(),
+            )
+        } else {
+            (None, None, None)
+        };
         let guarded_req = req.map({
-            let state = Arc::clone(&state);
+            let state = state.clone();
             move |body| ObservedBody::new(EarlyResponseBody::new(body, state), control)
         });
+        let inner_fut = self.inner.call(guarded_req);
+        if !preserve_on_drop && !expect_continue {
+            return DispatchFuture::Left(inner_fut);
+        }
 
-        Box::pin(async move {
-            let result = inner.call(guarded_req).await;
-            let Some(abandoned) = state.take_abandoned() else {
-                return result;
-            };
-            if !preserve_on_drop {
-                return result;
+        DispatchFuture::Right(Box::pin(async move {
+            let result = inner_fut.await;
+            if let Some(state) = state.as_ref()
+                && let Some(abandoned) = state.take_abandoned()
+            {
+                return match result {
+                    Ok(mut response) => {
+                        response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+                        if let Some(mut drain_context) = drain_context {
+                            drain_context.status_code = response.status().as_u16();
+                            spawn_early_response_body_drain(abandoned, drain_context, task_owner);
+                        }
+                        Ok(response)
+                    }
+                    Err(err) => Err(err),
+                };
             }
-
-            match result {
-                Ok(mut response) => {
+            if expect_continue && (body_is_empty || state.as_ref().is_some_and(|s| !s.was_polled())) {
+                return result.map(|mut response| {
                     response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
-                    drain_context.status_code = response.status().as_u16();
-                    spawn_early_response_body_drain(abandoned, drain_context, task_owner);
-                    Ok(response)
-                }
-                Err(err) => Err(err),
+                    response
+                });
             }
-        })
+            result
+        }))
     }
 }
 
 /// The error of the S3 service under the middleware.
 pub(crate) type EdgeError = Box<dyn std::error::Error + Send + Sync>;
 
+enum EdgeBodyInner {
+    Empty,
+    Gateway(rustfs_gateway::Body),
+    Boxed(http_body_util::combinators::UnsyncBoxBody<Bytes, EdgeError>),
+}
+
 /// The body of the S3 service under the middleware: whatever the gateway, the native console or a
 /// refusal written in this file answers, behind one type the middleware is written against.
-pub(crate) struct EdgeBody(http_body_util::combinators::UnsyncBoxBody<Bytes, EdgeError>);
+pub(crate) struct EdgeBody(EdgeBodyInner);
 
 impl EdgeBody {
     pub(super) fn new<B>(body: B) -> Self
@@ -1520,19 +1783,27 @@ impl EdgeBody {
         B::Error: Into<EdgeError>,
     {
         use http_body_util::BodyExt;
-        Self(body.map_err(Into::into).boxed_unsync())
+        Self(EdgeBodyInner::Boxed(body.map_err(Into::into).boxed_unsync()))
+    }
+
+    pub(super) fn from_gateway(body: rustfs_gateway::Body) -> Self {
+        Self(EdgeBodyInner::Gateway(body))
     }
 }
 
 impl Default for EdgeBody {
     fn default() -> Self {
-        Self::new(http_body_util::Empty::new())
+        Self(EdgeBodyInner::Empty)
     }
 }
 
 impl From<Bytes> for EdgeBody {
     fn from(bytes: Bytes) -> Self {
-        Self::new(http_body_util::Full::new(bytes))
+        if bytes.is_empty() {
+            Self(EdgeBodyInner::Empty)
+        } else {
+            Self::new(http_body_util::Full::new(bytes))
+        }
     }
 }
 
@@ -1550,15 +1821,29 @@ impl http_body::Body for EdgeBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.0).poll_frame(cx)
+        match &mut self.0 {
+            EdgeBodyInner::Empty => Poll::Ready(None),
+            EdgeBodyInner::Gateway(body) => Pin::new(body)
+                .poll_frame(cx)
+                .map(|opt| opt.map(|res| res.map_err(Into::into))),
+            EdgeBodyInner::Boxed(body) => Pin::new(body).poll_frame(cx),
+        }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.0.is_end_stream()
+        match &self.0 {
+            EdgeBodyInner::Empty => true,
+            EdgeBodyInner::Gateway(body) => body.is_end_stream(),
+            EdgeBodyInner::Boxed(body) => body.is_end_stream(),
+        }
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
-        self.0.size_hint()
+        match &self.0 {
+            EdgeBodyInner::Empty => http_body::SizeHint::with_exact(0),
+            EdgeBodyInner::Gateway(body) => body.size_hint(),
+            EdgeBodyInner::Boxed(body) => body.size_hint(),
+        }
     }
 }
 
@@ -1574,11 +1859,38 @@ type S3Gateway = GatewayEdgeService;
 /// The S3 service mounted under the middleware: the gateway stack with its claimed-route hosts
 /// (`server/stack.rs`).
 type GatewayS3Service = S3StackService<S3Gateway, NativeConsoleEdgeService, NativeWebsiteEdgeService>;
-type S3EdgeService = super::vector::VectorDispatch<GatewayS3Service>;
+type S3EdgeService =
+    TopologyCutoverWriteFenceService<super::s3tables::TablesDispatch<super::vector::VectorDispatch<GatewayS3Service>>>;
 
 /// The gateway stack under the middleware, answering in the middleware's body and error types.
 #[derive(Clone)]
 struct GatewayEdgeService(GatewayStack);
+
+#[cfg(not(feature = "corpus-record"))]
+impl crate::server::stack::StatelessReadyService for GatewayEdgeService {}
+
+pin_project_lite::pin_project! {
+    struct GatewayEdgeFuture<F> {
+        #[pin]
+        inner: F,
+    }
+}
+
+impl<F> Future for GatewayEdgeFuture<F>
+where
+    F: Future<Output = Response<rustfs_gateway::Body>>,
+{
+    type Output = std::result::Result<Response<EdgeBody>, EdgeError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.project()
+            .inner
+            .poll(cx)
+            .map(|response| Ok(response.map(EdgeBody::from_gateway)))
+    }
+}
+
+type GatewayStackFuture = Pin<Box<dyn Future<Output = Response<rustfs_gateway::Body>> + Send>>;
 
 impl<B> Service<HttpRequest<B>> for GatewayEdgeService
 where
@@ -1587,15 +1899,16 @@ where
 {
     type Response = Response<EdgeBody>;
     type Error = EdgeError;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Future = GatewayEdgeFuture<GatewayStackFuture>;
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
-        let answer = self.0.call(request);
-        Box::pin(async move { Ok(answer.await.map(EdgeBody::new)) })
+        GatewayEdgeFuture {
+            inner: Box::pin(self.0.call(request)),
+        }
     }
 }
 
@@ -1604,6 +1917,9 @@ struct NativeConsoleEdgeService {
     router: axum::Router,
     server_ctx: Arc<ServerContextSlot>,
 }
+
+#[cfg(not(feature = "corpus-record"))]
+impl crate::server::stack::StatelessReadyService for NativeConsoleEdgeService {}
 
 impl NativeConsoleEdgeService {
     fn for_config(config: &config::Config, server_ctx: Arc<ServerContextSlot>) -> Option<Self> {
@@ -1645,6 +1961,9 @@ where
 #[derive(Clone)]
 struct NativeWebsiteEdgeService(Arc<crate::app::website::WebsiteHost>);
 
+#[cfg(not(feature = "corpus-record"))]
+impl crate::server::stack::StatelessReadyService for NativeWebsiteEdgeService {}
+
 impl NativeWebsiteEdgeService {
     /// The website service and the requests it claims, when website domains are configured
     /// (`website_host_domains`, which the console turns off).
@@ -1685,8 +2004,9 @@ where
 fn assemble_s3_stack(
     config: &config::Config,
     website: Option<crate::app::website::WebsiteHost>,
-    assembly: GatewayAssembly,
+    mut assembly: GatewayAssembly,
 ) -> Result<GatewayS3Service> {
+    assembly.console_origin = config.console_enable;
     let server_ctx = Arc::clone(&assembly.server_ctx);
     let native_admin = GatewayEdgeService(GatewayStack::assemble_admin(assembly.clone()).map_err(Error::other)?);
     let router = admin::make_admin_router(config.console_enable, Arc::clone(&server_ctx))?;
@@ -1714,48 +2034,100 @@ fn assemble_s3_stack(
         .with_reserved_console(reserved_console)
         .with_native_website(NativeWebsiteEdgeService::claiming(website))
         .with_native_admin(Some(native_admin))
+        .with_production_ready_policy()
         .with_control_plane(Some(control_plane)))
 }
 
-/// Restricts dedicated console listeners to control-plane routes without reading or buffering any
-/// request body. S3 request integrity and digest checks are enforced post-auth by `rustfs-gateway`
-/// (and post-auth SigV2 `Content-MD5` admission in `gateway_handlers::access`).
+/// Gates S3 data-plane write requests (`PUT`, `POST`, `DELETE`) against the exact per-instance
+/// [`ServerContextSlot`] while a distributed pool topology cutover write fence is active.
+/// Read requests and control-plane/admin/console/STS routes are never fenced.
 #[derive(Clone)]
-struct ConsoleListenerRouteService<S> {
+struct TopologyCutoverWriteFenceService<S> {
     inner: S,
-    console_listener: bool,
+    server_ctx: Arc<ServerContextSlot>,
 }
 
-impl<S> ConsoleListenerRouteService<S> {
-    fn new(inner: S, console_listener: bool) -> Self {
-        Self { inner, console_listener }
+impl<S> TopologyCutoverWriteFenceService<S> {
+    fn new(inner: S, server_ctx: Arc<ServerContextSlot>) -> Self {
+        Self { inner, server_ctx }
     }
 }
 
-impl<S, B, R> Service<HttpRequest<B>> for ConsoleListenerRouteService<S>
+impl<S, B> Service<HttpRequest<B>> for TopologyCutoverWriteFenceService<S>
 where
-    S: Service<HttpRequest<B>, Response = Response<R>> + Clone + Send + 'static,
+    S: Service<HttpRequest<B>, Response = Response<EdgeBody>, Error = EdgeError> + Clone + Send + 'static,
     S::Future: Send + 'static,
-    S::Error: Send + 'static,
     B: Send + 'static,
-    R: Default + Send + 'static,
 {
-    type Response = Response<R>;
-    type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Response = Response<EdgeBody>;
+    type Error = EdgeError;
+    type Future = DispatchFuture<S::Future, Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
-        if self.console_listener && !admin::router::console_listener_route(request.method(), request.uri(), request.headers()) {
-            let mut response = Response::new(R::default());
-            *response.status_mut() = http::StatusCode::NOT_FOUND;
-            return Box::pin(async move { Ok(response) });
+        let is_s3_write = matches!(*request.method(), http::Method::PUT | http::Method::POST | http::Method::DELETE)
+            && !admin::router::claims_route(request.method(), request.uri(), request.headers())
+            && !admin::router::claims_native_console_route(request.method(), request.uri());
+        if !is_s3_write {
+            return DispatchFuture::Left(self.inner.call(request));
         }
-        Box::pin(self.inner.call(request))
+        let server_ctx = Arc::clone(&self.server_ctx);
+        let http1 = request.version() < http::Version::HTTP_2;
+        let request_id = request
+            .extensions()
+            .get::<crate::storage_api::server::http::request_context::RequestContext>()
+            .and_then(rustfs_gateway_adapter::host_request_id)
+            .map(|id| id.request_id().as_str().to_owned());
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        DispatchFuture::Right(Box::pin(async move {
+            if let Err(message) = crate::pool_reload::wait_or_fence_s3_write_during_cutover(Some(&server_ctx)).await {
+                let request_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+                return Ok(topology_cutover_write_fence_response(&message, &request_id, http1));
+            }
+            inner.call(request).await
+        }))
     }
+}
+
+fn escape_cutover_xml_text(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// Renders an S3 `503 ServiceUnavailable` response when data-plane writes are fenced during an
+/// unresolved distributed pool topology cutover.
+fn topology_cutover_write_fence_response(message: &str, request_id: &str, http1: bool) -> Response<EdgeBody> {
+    let message = escape_cutover_xml_text(message);
+    let request_id_xml = escape_cutover_xml_text(request_id);
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>ServiceUnavailable</Code><Message>{message}</Message><RequestId>{request_id_xml}</RequestId></Error>"
+    );
+    let content_length = xml.len();
+    let mut response = Response::new(EdgeBody::from(Bytes::from(xml)));
+    *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+    let headers = response.headers_mut();
+    headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/xml"));
+    headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(content_length));
+    headers.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("1"));
+    if let Ok(value) = http::HeaderValue::from_str(request_id) {
+        headers.insert(http::header::HeaderName::from_static("x-amz-request-id"), value);
+    }
+    if http1 {
+        headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+    }
+    response
 }
 
 fn trace_on_response<ResBody>(response: &Response<ResBody>, latency: Duration, span: &Span) {
@@ -1787,8 +2159,8 @@ fn make_http_trace_span<ReqBody>(request: &HttpRequest<ReqBody>) -> Span {
         span_id = %span_id,
         status_code = tracing::field::Empty,
         method = %request.method(),
-        peer_addr = %request_peer_addr(request),
-        uri = %redact_sensitive_uri_query(request.uri()),
+        peer_addr = tracing::field::Empty,
+        uri = tracing::field::Empty,
         version = ?request.version(),
         user_agent = tracing::field::Empty,
         content_type = tracing::field::Empty,
@@ -1797,20 +2169,26 @@ fn make_http_trace_span<ReqBody>(request: &HttpRequest<ReqBody>) -> Span {
     if span.is_disabled() {
         return span;
     }
-    let parent_context =
-        global::get_text_map_propagator(|propagator| propagator.extract(&HeaderMapCarrier::new(request.headers())));
-    if let Err(e) = span.set_parent(parent_context) {
-        debug!(component = LOG_COMPONENT_SERVER, subsystem = LOG_SUBSYSTEM_HTTP, error = ?e, "Failed to propagate tracing context");
-    }
-    for (header_name, header_value) in request.headers() {
-        let value = header_value.to_str().unwrap_or("invalid");
-        if header_name == "user-agent" {
-            span.record("user_agent", value);
-        } else if header_name == "content-type" {
-            span.record("content_type", value);
-        } else if header_name == "content-length" {
-            span.record("content_length", value);
+    span.record("peer_addr", tracing::field::display(request_peer_addr(request)));
+    span.record("uri", tracing::field::display(redact_sensitive_uri_query(request.uri())));
+    let headers = request.headers();
+    if headers.contains_key(http::header::HeaderName::from_static("traceparent"))
+        || headers.contains_key(http::header::HeaderName::from_static("tracestate"))
+        || headers.contains_key(http::header::HeaderName::from_static("baggage"))
+    {
+        let parent_context = global::get_text_map_propagator(|propagator| propagator.extract(&HeaderMapCarrier::new(headers)));
+        if let Err(e) = span.set_parent(parent_context) {
+            debug!(component = LOG_COMPONENT_SERVER, subsystem = LOG_SUBSYSTEM_HTTP, error = ?e, "Failed to propagate tracing context");
         }
+    }
+    if let Some(value) = headers.get(http::header::USER_AGENT) {
+        span.record("user_agent", value.to_str().unwrap_or("invalid"));
+    }
+    if let Some(value) = headers.get(http::header::CONTENT_TYPE) {
+        span.record("content_type", value.to_str().unwrap_or("invalid"));
+    }
+    if let Some(value) = headers.get(http::header::CONTENT_LENGTH) {
+        span.record("content_length", value.to_str().unwrap_or("invalid"));
     }
 
     span
@@ -1946,7 +2324,7 @@ macro_rules! external_service_stack {
                     }),
             )
             .layer(RequestLoggingLayer)
-            .layer(CompressionLayer::new().compress_when(PathAwareHttpCompressionPredicate::new(compression_config.clone())))
+            .layer(ResponseCompressionLayer::new(compression_config.clone()))
             .option_layer(compression_config.enabled.then_some(PathCategoryInjectionLayer))
             .layer(IcebergRestErrorCompatLayer)
             .layer(PostObjectLocationFixLayer::new(vh_domain_hosts.clone(), connection_is_tls))
@@ -2289,6 +2667,13 @@ async fn start_http_server_inner(
         rustfs_config::ENV_HTTP_REQUEST_BODY_READ_TIMEOUT,
         rustfs_config::DEFAULT_HTTP_REQUEST_BODY_READ_TIMEOUT,
     ));
+    let http_graceful_shutdown_timeout = Duration::from_secs(
+        rustfs_utils::get_env_u64(
+            rustfs_config::ENV_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT,
+            rustfs_config::DEFAULT_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT,
+        )
+        .min(rustfs_config::MAX_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT),
+    );
     let keystone_config = rustfs_keystone::KeystoneConfig::from_env().map_err(Error::other)?;
     if keystone_config.enable {
         crate::startup_auth::init_keystone_auth_once(keystone_config)
@@ -2305,6 +2690,7 @@ async fn start_http_server_inner(
             root_secret_key: config.secret_key.clone(),
             region: config.region.clone(),
             server_domains: vh_domain_hosts.to_vec(),
+            console_origin: false,
             body_read_timeout: http_request_body_read_timeout,
             keystone_auth: keystone_provider_in_configuration().map_err(Error::other)?,
         },
@@ -2324,6 +2710,15 @@ async fn start_http_server_inner(
         std::num::NonZeroUsize::new(3).expect("positive Vector write attempt limit"),
     );
     let s3_service = super::vector::VectorDispatch::new(s3_service, vector_service);
+    let tables_service = super::s3tables::assemble(super::s3tables::TablesAssembly {
+        server_ctx: Arc::clone(&server_ctx),
+        root_access_key: config.access_key.clone(),
+        root_secret_key: config.secret_key.clone(),
+        region: config.region.clone(),
+        body_read_timeout: http_request_body_read_timeout,
+    });
+    let s3_service = super::s3tables::TablesDispatch::new(s3_service, tables_service);
+    let s3_service = TopologyCutoverWriteFenceService::new(s3_service, Arc::clone(&server_ctx));
     #[cfg(feature = "http3")]
     let http3_server = if let Some(server_config) = http3_server_config {
         let h3_s3_service = s3_service.clone();
@@ -2522,7 +2917,7 @@ async fn start_http_server_inner(
             });
             #[cfg(test)]
             if let Some(control) = tasks.test_control() {
-                *control.peer_refresh_task.lock() = Some(peer_refresh_task);
+                *control.peer_refresh_task.lock() = peer_refresh_task;
             }
             #[cfg(not(test))]
             let _ = peer_refresh_task;
@@ -2537,6 +2932,7 @@ async fn start_http_server_inner(
         };
         let graceful = GracefulShutdown::new();
         let tls_handshake_stop = tokio_util::sync::CancellationToken::new();
+        let internode_rpc_shutdown = tokio_util::sync::CancellationToken::new();
         debug!(
             event = EVENT_HTTP_ACCEPT_LOOP_STATE,
             component = LOG_COMPONENT_SERVER,
@@ -2680,6 +3076,7 @@ async fn start_http_server_inner(
                 server_ctx: Arc::clone(&server_ctx),
                 tls_handshake_timeout: Duration::from_secs(http1_header_read_timeout),
                 tls_handshake_stop: tls_handshake_stop.clone(),
+                internode_rpc_shutdown: internode_rpc_shutdown.clone(),
                 request_body_idle_timeout: http_request_body_read_timeout,
             };
 
@@ -2692,14 +3089,14 @@ async fn start_http_server_inner(
             ));
             #[cfg(test)]
             if let Some(control) = tasks.test_control() {
-                *control.connection_task.lock() = Some(connection_task);
+                *control.connection_task.lock() = connection_task;
                 *control.connection_abort.lock() = tasks
                     .0
                     .joins
                     .lock()
                     .handles
                     .iter()
-                    .find(|handle| handle.id() == connection_task)
+                    .find(|handle| Some(handle.id()) == connection_task)
                     .map(tokio::task::JoinHandle::abort_handle);
             }
             #[cfg(not(test))]
@@ -2722,13 +3119,17 @@ async fn start_http_server_inner(
         // already hold a watcher. Retire only that pre-request phase immediately.
         tls_handshake_stop.cancel();
         peer_refresh_stop.cancel();
+        // Cancel long-lived background streaming internode RPCs (ns_scanner and
+        // background walk_dir) so they unwind cooperatively inside the HTTP drain
+        // window instead of pinning HTTP/2 connections past the grace deadline.
+        internode_rpc_shutdown.cancel();
         drop(http_server);
         drop(internode_http_server);
         #[cfg(feature = "http3")]
         let unverified_h3 = http3_server.is_some();
         #[cfg(not(feature = "http3"))]
         let unverified_h3 = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + http_graceful_shutdown_timeout;
         if let Some(task) = &tls_reload_task {
             task.request_stop();
         }
@@ -2846,20 +3247,28 @@ struct ConnectionContext {
     /// other transport parameters to avoid a per-connection env read.
     tls_handshake_timeout: Duration,
     tls_handshake_stop: tokio_util::sync::CancellationToken,
+    internode_rpc_shutdown: tokio_util::sync::CancellationToken,
     /// Inter-chunk timeout used while discarding a raw HTTP/1 request body
     /// after an S3 operation has already produced its response.
     request_body_idle_timeout: Duration,
 }
 
+type PathResponseFuture<S, ReqBody, Body, R> =
+    futures::future::MapOk<hyper_util::service::TowerToHyperServiceFuture<S, HttpRequest<ReqBody>>, fn(Response<Body>) -> R>;
+
+// Select the stack before Tower clones the service and waits for readiness.
 #[derive(Clone)]
 struct PathDispatchService<A, B> {
-    external: A,
-    internode: B,
+    external: TowerToHyperService<A>,
+    internode: TowerToHyperService<B>,
 }
 
 impl<A, B> PathDispatchService<A, B> {
     fn new(external: A, internode: B) -> Self {
-        Self { external, internode }
+        Self {
+            external: TowerToHyperService::new(external),
+            internode: TowerToHyperService::new(internode),
+        }
     }
 
     fn is_internode_path(path: &str) -> bool {
@@ -2867,39 +3276,32 @@ impl<A, B> PathDispatchService<A, B> {
     }
 }
 
-impl<A, B, ExternalBody, InternodeBody> Service<HttpRequest<Incoming>> for PathDispatchService<A, B>
+impl<A, B, ReqBody, ExternalBody, InternodeBody> hyper::service::Service<HttpRequest<ReqBody>> for PathDispatchService<A, B>
 where
-    A: Service<HttpRequest<Incoming>, Response = Response<ExternalBody>> + Clone + Send + 'static,
-    A::Future: Send + 'static,
-    B: Service<HttpRequest<Incoming>, Response = Response<InternodeBody>, Error = A::Error> + Clone + Send + 'static,
-    B::Future: Send + 'static,
-    ExternalBody: 'static,
-    InternodeBody: 'static,
+    A: Service<HttpRequest<ReqBody>, Response = Response<ExternalBody>> + Clone,
+    B: Service<HttpRequest<ReqBody>, Response = Response<InternodeBody>, Error = A::Error> + Clone,
 {
     type Response = Response<http_body_util::Either<ExternalBody, InternodeBody>>;
     type Error = A::Error;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Future = futures::future::Either<
+        PathResponseFuture<A, ReqBody, ExternalBody, Self::Response>,
+        PathResponseFuture<B, ReqBody, InternodeBody, Self::Response>,
+    >;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
-        match self.external.poll_ready(cx)? {
-            Poll::Ready(()) => self.internode.poll_ready(cx),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn call(&mut self, req: HttpRequest<Incoming>) -> Self::Future {
+    fn call(&self, req: HttpRequest<ReqBody>) -> Self::Future {
+        use futures::{TryFutureExt as _, future::Either};
         if Self::is_internode_path(req.uri().path()) {
-            let future = self.internode.call(req);
-            Box::pin(async move {
-                let (parts, body) = future.await?.into_parts();
-                Ok(Response::from_parts(parts, http_body_util::Either::Right(body)))
-            })
+            Either::Right(
+                self.internode
+                    .call(req)
+                    .map_ok(|response| response.map(http_body_util::Either::Right)),
+            )
         } else {
-            let future = self.external.call(req);
-            Box::pin(async move {
-                let (parts, body) = future.await?.into_parts();
-                Ok(Response::from_parts(parts, http_body_util::Either::Left(body)))
-            })
+            Either::Left(
+                self.external
+                    .call(req)
+                    .map_ok(|response| response.map(http_body_util::Either::Left)),
+            )
         }
     }
 }
@@ -2938,6 +3340,136 @@ impl<'a> opentelemetry::propagation::Extractor for HeaderMapCarrier<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_tcp_external_stack(
+    service: TcpCoreService,
+    remote_addr: Option<RemoteAddr>,
+    trusted_proxy_layer: Option<rustfs_trusted_proxies::TrustedProxyLayer>,
+    is_console: bool,
+    rate_limit_layer: Option<RateLimitLayer>,
+    connection_is_tls: bool,
+    readiness: Arc<GlobalReadiness>,
+    keystone_auth: Option<Arc<rustfs_keystone::KeystoneAuthProvider>>,
+    compression_config: HttpCompressionConfig,
+    server_ctx: Arc<ServerContextSlot>,
+    vh_domain_hosts: Arc<[String]>,
+) -> TcpExternalService {
+    TcpExternalService::new(
+        ServiceBuilder::new()
+            .map_response(|response: Response<_>| response.map(TcpExternalBody))
+            .map_err(TcpServiceError)
+            .service(external_service_stack!(
+                service,
+                remote_addr,
+                trusted_proxy_layer,
+                is_console,
+                rate_limit_layer,
+                connection_is_tls,
+                readiness,
+                keystone_auth,
+                compression_config,
+                server_ctx,
+                vh_domain_hosts
+            )),
+    )
+}
+
+fn build_tcp_internode_stack(
+    service: TcpCoreService,
+    remote_addr: Option<RemoteAddr>,
+    trusted_proxy_layer: Option<rustfs_trusted_proxies::TrustedProxyLayer>,
+    readiness: Arc<GlobalReadiness>,
+    keystone_auth: Option<Arc<rustfs_keystone::KeystoneAuthProvider>>,
+    compression_config: HttpCompressionConfig,
+) -> TcpInternodeService {
+    let compression_enabled = compression_config.enabled;
+    TcpInternodeService::new(
+        ServiceBuilder::new()
+            .map_response(|response: Response<_>| response.map(TcpInternodeBody))
+            .map_err(TcpServiceError)
+            .layer(AddExtensionLayer::new(remote_addr))
+            .option_layer(remote_addr.map(|ra| AddExtensionLayer::new(ra.0)))
+            .option_layer(trusted_proxy_layer)
+            .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+            .layer(RequestContextLayer)
+            .layer(EmptyBodyContentLengthCompatLayer)
+            .layer(CatchPanicLayer::new())
+            .layer(ReadinessGateLayer::new(readiness))
+            .layer(KeystoneAuthLayer::new(keystone_auth))
+            // Maintain the in-flight request gauge with an RAII guard so it is
+            // decremented exactly once per request (backlog#806-35). Placed just
+            // outside TraceLayer so the counting window matches the old on_request
+            // timing while avoiding the 5xx double-decrement.
+            .layer(InFlightLayer)
+            .layer(
+                TraceLayer::new_for_http()
+                    .make_span_with(make_http_trace_span)
+                    .on_request(|request: &HttpRequest<_>, span: &Span| {
+                        let _enter = span.enter();
+                        trace!("HTTP request started");
+                        let method_metrics = http_method_metrics(request.method());
+                        // In-flight counting is handled by InFlightLayer's RAII guard
+                        // (backlog#806-35); do not adjust the active-requests gauge here.
+                        method_metrics.requests.increment(1);
+
+                        if let Some(cl) = request.headers().get("content-length")
+                            && let Some(len) = cl.to_str().ok().and_then(|s| s.parse::<u64>().ok())
+                        {
+                            REQUEST_BODY_BYTES_COUNTER.increment(len);
+                            method_metrics.request_body_size.record(len as f64);
+                        }
+                    })
+                    .on_response(trace_on_response)
+                    .on_body_chunk(|chunk: &Bytes, latency: Duration, span: &Span| {
+                        RESP_BODY_BYTES_COUNTER.increment(usize_to_u64_saturating(chunk.len()));
+                        record_response_body_chunk_observation(chunk.len(), latency);
+                        #[cfg(feature = "tracing-chunk-debug")]
+                        {
+                            let _enter = span.enter();
+                            debug!(
+                                chunk_bytes = chunk.len(),
+                                duration_ms = duration_ms(latency),
+                                "HTTP response body chunk sent"
+                            );
+                        }
+                        #[cfg(not(feature = "tracing-chunk-debug"))]
+                        {
+                            let _ = (latency, span);
+                        }
+                    })
+                    .on_eos(|_trailers: Option<&HeaderMap>, stream_duration: Duration, span: &Span| {
+                        record_response_body_stream_duration(stream_duration);
+                        #[cfg(feature = "tracing-chunk-debug")]
+                        {
+                            let _enter = span.enter();
+                            debug!(duration_ms = duration_ms(stream_duration), "HTTP response stream closed");
+                        }
+                        #[cfg(not(feature = "tracing-chunk-debug"))]
+                        {
+                            let _ = (_trailers, stream_duration, span);
+                        }
+                    })
+                    .on_failure(|error, latency: Duration, span: &Span| {
+                        let _enter = span.enter();
+                        // In-flight counting is handled by InFlightLayer's RAII guard
+                        // (backlog#806-35). This hook previously also fired for 5xx
+                        // responses (which ALSO hit on_response), double-decrementing
+                        // the gauge; only the failure metric is recorded here now.
+                        HTTP_TRANSPORT_FAILURES_COUNTER.increment(1);
+                        record_http_transport_failure_if_body_error(&error);
+                        trace!(error = ?error, duration_ms = duration_ms(latency), "HTTP request failure captured by trace layer");
+                    }),
+            )
+            .layer(PropagateRequestIdLayer::x_request_id())
+            .layer(ResponseCompressionLayer::new(compression_config))
+            .option_layer(compression_enabled.then_some(PathCategoryInjectionLayer))
+            // The internode lane only serves `/rustfs/rpc/...` gRPC requests.
+            // Keep safety/observability layers above, but leave S3/REST
+            // compatibility rewrites on the external lane.
+            .service(service),
+    )
+}
+
 /// Process a single incoming TCP connection.
 ///
 /// This function is executed in a new Tokio task, and it will:
@@ -2945,329 +3477,260 @@ impl<'a> opentelemetry::propagation::Extractor for HeaderMapCarrier<'a> {
 /// 2. Build a complete service stack for this connection, including S3, RPC services, and all middleware.
 /// 3. Use Hyper to handle HTTP requests on this connection.
 /// 4. Incorporate connections into the management of elegant closures.
-#[instrument(skip_all, fields(peer_addr = %socket.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "unknown".to_string())
-))]
 fn process_connection(
     socket: TcpStream,
     tls_acceptor: Option<Arc<TlsAcceptorHolder>>,
     context: ConnectionContext,
     graceful: Watcher,
     connection_permit: Option<OwnedSemaphorePermit>,
-) -> impl std::future::Future<Output = ()> + Send + 'static {
-    async move {
-        // Hold the connection-cap permit for the lifetime of this task; RAII
-        // release covers TLS handshake failures and normal close alike.
-        let _connection_permit = connection_permit;
-        let ConnectionContext {
-            http_server,
-            internode_http_server,
-            cluster_peer_ips,
-            task_owner,
-            s3_service,
-            compression_config,
-            is_console,
-            vh_domain_hosts,
-            readiness,
-            keystone_auth,
-            trusted_proxy_layer,
-            rate_limit_layer,
-            server_ctx,
-            tls_handshake_timeout,
-            tls_handshake_stop,
-            request_body_idle_timeout,
-        } = context;
+) -> futures::future::BoxFuture<'static, ()> {
+    let span = tracing::info_span!(
+        "process_connection",
+        peer_addr = %socket.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "unknown".to_string())
+    );
+    Box::pin(
+        async move {
+            // Hold the connection-cap permit for the lifetime of this task; RAII
+            // release covers TLS handshake failures and normal close alike.
+            let _connection_permit = connection_permit;
+            let ConnectionContext {
+                http_server,
+                internode_http_server,
+                cluster_peer_ips,
+                task_owner,
+                s3_service,
+                compression_config,
+                is_console,
+                vh_domain_hosts,
+                readiness,
+                keystone_auth,
+                trusted_proxy_layer,
+                rate_limit_layer,
+                server_ctx,
+                tls_handshake_timeout,
+                tls_handshake_stop,
+                internode_rpc_shutdown,
+                request_body_idle_timeout,
+            } = context;
 
-        // Whether this listener terminated TLS for this connection; the SSE-C
-        // transport policy needs the connection's own answer, not a
-        // deployment-wide setting.
-        let connection_is_tls = tls_acceptor.is_some();
+            // Whether this listener terminated TLS for this connection; the SSE-C
+            // transport policy needs the connection's own answer, not a
+            // deployment-wide setting.
+            let connection_is_tls = tls_acceptor.is_some();
 
-        // Build the hybrid service per-connection.
-        // Note: NodeService is not Clone (holds LocalPeerS3Client), and the SwiftService
-        // type is feature-gated, so we cannot pre-build the full hybrid service.
-        // The construction cost is negligible (struct wrapping only, no I/O).
-        // Align the server codec limit with the client (both default to
-        // `DEFAULT_GRPC_SERVER_MESSAGE_LEN`, 100 MiB) so `bytes`-carrying unary RPCs are not
-        // capped by tonic's 4 MiB default. Env-overridable via RUSTFS_INTERNODE_RPC_MAX_MESSAGE_SIZE.
-        // Codec size limits live on the generated service servers, so set them before wrapping
-        // each service in the auth interceptor.
-        let rpc_max_message_size = rustfs_protos::internode_rpc_max_message_size();
-        let node_service = InterceptedService::new(
-            NodeServiceServer::new(make_server_for_slot(Arc::clone(&server_ctx)))
-                .max_decoding_message_size(rpc_max_message_size)
-                .max_encoding_message_size(rpc_max_message_size),
-            check_auth,
-        );
-        let heal_control_max_message_size = rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE;
-        let heal_control_service = InterceptedService::new(
-            HealControlServiceServer::new(storage::tonic_service::make_heal_control_server_with_cache(
-                server_ctx.heal_topology_fingerprint(),
-            ))
-            .max_decoding_message_size(heal_control_max_message_size)
-            .max_encoding_message_size(heal_control_max_message_size),
-            check_auth,
-        );
-        let tier_mutation_control_max_message_size = rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE;
-        let tier_mutation_control_service = InterceptedService::new(
-            TierMutationControlServiceServer::new(storage::tonic_service::make_tier_mutation_control_server_for_slot(
-                Arc::clone(&server_ctx),
-            ))
-            .max_decoding_message_size(tier_mutation_control_max_message_size)
-            .max_encoding_message_size(tier_mutation_control_max_message_size),
-            check_auth,
-        );
-        let rpc_service = RpcRequestPathService::new(
-            Routes::new(node_service)
-                .add_service(InterceptedService::new(
-                    storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
-                    check_auth,
+            // Build the hybrid service per-connection.
+            // Note: NodeService is not Clone (holds LocalPeerS3Client), and the SwiftService
+            // type is feature-gated, so we cannot pre-build the full hybrid service.
+            // The construction cost is negligible (struct wrapping only, no I/O).
+            // Align the server codec limit with the client (both default to
+            // `DEFAULT_GRPC_SERVER_MESSAGE_LEN`, 100 MiB) so `bytes`-carrying unary RPCs are not
+            // capped by tonic's 4 MiB default. Env-overridable via RUSTFS_INTERNODE_RPC_MAX_MESSAGE_SIZE.
+            // Codec size limits live on the generated service servers, so set them before wrapping
+            // each service in the auth interceptor.
+            let rpc_max_message_size = rustfs_protos::internode_rpc_max_message_size();
+            let node_service = InterceptedService::new(
+                NodeServiceServer::new(make_server_for_slot(Arc::clone(&server_ctx)))
+                    .max_decoding_message_size(rpc_max_message_size)
+                    .max_encoding_message_size(rpc_max_message_size),
+                check_auth,
+            );
+            let heal_control_max_message_size = rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE;
+            let heal_control_service = InterceptedService::new(
+                HealControlServiceServer::new(storage::tonic_service::make_heal_control_server_with_cache(
+                    server_ctx.heal_topology_fingerprint(),
                 ))
-                .add_service(heal_control_service)
-                .add_service(tier_mutation_control_service)
-                .prepare(),
-        );
+                .max_decoding_message_size(heal_control_max_message_size)
+                .max_encoding_message_size(heal_control_max_message_size),
+                check_auth,
+            );
+            let tier_mutation_control_max_message_size = rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE;
+            let tier_mutation_control_service = InterceptedService::new(
+                TierMutationControlServiceServer::new(storage::tonic_service::make_tier_mutation_control_server_for_slot(
+                    Arc::clone(&server_ctx),
+                ))
+                .max_decoding_message_size(tier_mutation_control_max_message_size)
+                .max_encoding_message_size(tier_mutation_control_max_message_size),
+                check_auth,
+            );
+            let rpc_service = RpcRequestPathService::new(
+                Routes::new(node_service)
+                    .add_service(InterceptedService::new(
+                        storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
+                        check_auth,
+                    ))
+                    .add_service(heal_control_service)
+                    .add_service(tier_mutation_control_service)
+                    .prepare(),
+            );
 
-        let http_service = ConsoleListenerRouteService::new(s3_service, is_console);
-        #[cfg(feature = "swift")]
-        let http_service = SwiftService::new(!is_console, None, http_service);
-        let http_service =
-            EarlyResponseBodyService::new(http_service, request_body_idle_timeout).with_task_owner(task_owner.clone());
-        #[cfg(not(feature = "internode-transport"))]
-        let http_service = InternodeRpcService::new(http_service);
-        #[cfg(feature = "internode-transport")]
-        let http_service =
-            InternodeRpcService::with_external_control(http_service, if is_console { None } else { server_ctx.peer_control() });
+            #[cfg(feature = "swift")]
+            let s3_service = SwiftService::new(!is_console, None, s3_service);
+            let http_service =
+                EarlyResponseBodyService::new(s3_service, request_body_idle_timeout).with_task_owner(task_owner.clone());
+            #[cfg(not(feature = "internode-transport"))]
+            let http_service = InternodeRpcService::new(http_service).with_shutdown(internode_rpc_shutdown);
+            #[cfg(feature = "internode-transport")]
+            let http_service = InternodeRpcService::with_external_control(
+                http_service,
+                if is_console { None } else { server_ctx.peer_control() },
+            )
+            .with_shutdown(internode_rpc_shutdown);
 
-        let external_service = hybrid(http_service.clone(), rpc_service.clone());
-        let internode_service = hybrid(http_service, rpc_service);
+            let core_service = TcpCoreService::new(hybrid(http_service, rpc_service));
 
-        let remote_addr = match socket.peer_addr() {
-            Ok(addr) => Some(RemoteAddr(addr)),
-            Err(e) => {
-                warn!(
-                    event = EVENT_PEER_ADDR_UNAVAILABLE,
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_HTTP,
-                    error = %e,
-                    "Failed to obtain peer address; policy evaluation may fall back to a default source IP"
-                );
-                None
-            }
-        };
-        // ── Canonical External Middleware Stack Order (outermost → innermost) ──
-        // This order MUST be preserved across refactorings.
-        // Only AddExtensionLayer (layers 1-2) are per-connection; layers 3-24 are stateless or conditional.
-        //
-        //  1. AddExtensionLayer<RemoteAddr>           — per-connection peer address
-        //  2. AddExtensionLayer<SocketAddr>           — per-connection raw socket addr (TrustedProxy)
-        //  3. TrustedProxyLayer                       — conditional, parses X-Forwarded-For
-        //  4. MapRequest                              — HTTP/3 forwarded-proto normalization
-        //  5. ExternalRequestContextLayer             — S3 canonical ID / control-plane propagated ID
-        //  6. StsQueryApiCompatLayer                  — route-scoped STS envelopes, including outer short-circuit errors
-        //  7. EmptyBodyContentLengthCompatLayer       — adds Content-Length: 0 for admin, console and internode routes (S3 half retired)
-        //  8. CatchPanicLayer                         — panic → 500
-        //  9. RateLimitLayer                          — conditional (external stack only), per-client 429 throttling
-        // 10. SsecTransportLayer                      — SSE-C plaintext transport check / RUSTFS_SSE_C_REQUIRE_TLS
-        // 11. ReadinessGateLayer                      — blocks until ready
-        // 12. KeystoneAuthLayer                       — X-Auth-Token validation
-        // 13. InFlightLayer                           — RAII in-flight request gauge guard
-        // 14. TraceLayer                              — request span creation + metrics
-        // 15. RequestLoggingLayer                     — single completion event per request
-        // 16. CompressionLayer                        — response compression predicate (whitelist, path-aware)
-        // 17. PathCategoryInjectionLayer              — conditional, injects path category when compression is enabled
-        // 18. IcebergRestErrorCompatLayer             — Iceberg REST JSON error compatibility
-        // 19. PostObjectLocationFixLayer              — absolute, encoded POST Object Location
-        // 20. ConditionalCorsLayer                    — S3 API CORS
-        // 21. RedirectLayer                           — console redirect (conditional)
-        // 22. BodylessStatusFixLayer                  — clears body for 1xx/204/205/304 responses across gateway/website/console
-        // 23. HeadRequestBodyFixLayer                 — strips actual body bytes from HEAD responses across gateway/website/console
-        // 24. PublicHealthEndpointLayer               — handles public health before the stack
-        // `tests::stack_census` and `tests::middleware_matrix_census` pin this 24-layer order
-        // against the real `external_service_stack!` expansion. Per T2.12 (rustfs/backlog#2771),
-        // the five S3-only s3s patch layers were deleted (SigV4HeaderGuard, S3ErrorMessageCompat,
-        // DoubleSlashListBucketsCompat, VirtualHostStyleHint, ObjectAttributesEtagFix), while
-        // layers 6, 7, 18, 22 and 23 in `server::legacy_compat` remain retained on the outer stack
-        // for their active non-S3 / shared outer-edge responsibilities.
-        // The internode lane below intentionally keeps only the shared
-        // transport/auth/observability subset needed by `/rustfs/rpc/...`.
-        // ─────────────────────────────────────────────────────────────
-        let build_external_stack = |service| {
-            external_service_stack!(
-                service,
+            let remote_addr = match socket.peer_addr() {
+                Ok(addr) => Some(RemoteAddr(addr)),
+                Err(e) => {
+                    warn!(
+                        event = EVENT_PEER_ADDR_UNAVAILABLE,
+                        component = LOG_COMPONENT_SERVER,
+                        subsystem = LOG_SUBSYSTEM_HTTP,
+                        error = %e,
+                        "Failed to obtain peer address; policy evaluation may fall back to a default source IP"
+                    );
+                    None
+                }
+            };
+            // ── Canonical External Middleware Stack Order (outermost → innermost) ──
+            // This order MUST be preserved across refactorings.
+            // Only AddExtensionLayer (layers 1-2) are per-connection; layers 3-24 are stateless or conditional.
+            //
+            //  1. AddExtensionLayer<RemoteAddr>           — per-connection peer address
+            //  2. AddExtensionLayer<SocketAddr>           — per-connection raw socket addr (TrustedProxy)
+            //  3. TrustedProxyLayer                       — conditional, parses X-Forwarded-For
+            //  4. MapRequest                              — HTTP/3 forwarded-proto normalization
+            //  5. ExternalRequestContextLayer             — S3 canonical ID / control-plane propagated ID
+            //  6. StsQueryApiCompatLayer                  — route-scoped STS envelopes, including outer short-circuit errors
+            //  7. EmptyBodyContentLengthCompatLayer       — adds Content-Length: 0 for admin, console and internode routes (S3 half retired)
+            //  8. CatchPanicLayer                         — panic → 500
+            //  9. RateLimitLayer                          — conditional (external stack only), per-client 429 throttling
+            // 10. SsecTransportLayer                      — SSE-C plaintext transport check / RUSTFS_SSE_C_REQUIRE_TLS
+            // 11. ReadinessGateLayer                      — blocks until ready
+            // 12. KeystoneAuthLayer                       — X-Auth-Token validation
+            // 13. InFlightLayer                           — RAII in-flight request gauge guard
+            // 14. TraceLayer                              — request span creation + metrics
+            // 15. RequestLoggingLayer                     — single completion event per request
+            // 16. ResponseCompressionLayer                — response compression predicate (whitelist, path-aware)
+            // 17. PathCategoryInjectionLayer              — conditional, injects path category when compression is enabled
+            // 18. IcebergRestErrorCompatLayer             — Iceberg REST JSON error compatibility
+            // 19. PostObjectLocationFixLayer              — absolute, encoded POST Object Location
+            // 20. ConditionalCorsLayer                    — S3 API CORS
+            // 21. RedirectLayer                           — console redirect (conditional)
+            // 22. BodylessStatusFixLayer                  — clears body for 1xx/204/205/304 responses across gateway/website/console
+            // 23. HeadRequestBodyFixLayer                 — strips actual body bytes from HEAD responses across gateway/website/console
+            // 24. PublicHealthEndpointLayer               — handles public health before the stack
+            // `tests::stack_census` and `tests::middleware_matrix_census` pin this 24-layer order
+            // against the real `external_service_stack!` expansion. Per T2.12 (rustfs/backlog#2771),
+            // the five S3-only s3s patch layers were deleted (SigV4HeaderGuard, S3ErrorMessageCompat,
+            // DoubleSlashListBucketsCompat, VirtualHostStyleHint, ObjectAttributesEtagFix), while
+            // layers 6, 7, 18, 22 and 23 in `server::legacy_compat` remain retained on the outer stack
+            // for their active non-S3 / shared outer-edge responsibilities.
+            // The internode lane below intentionally keeps only the shared
+            // transport/auth/observability subset needed by `/rustfs/rpc/...`.
+            // ─────────────────────────────────────────────────────────────
+            let external_stack_service = build_tcp_external_stack(
+                core_service.clone(),
                 remote_addr,
                 trusted_proxy_layer.clone(),
                 is_console,
-                rate_limit_layer.clone(),
+                rate_limit_layer,
                 connection_is_tls,
                 readiness.clone(),
                 keystone_auth.clone(),
                 compression_config.clone(),
-                server_ctx.clone(),
-                vh_domain_hosts.clone()
-            )
-        };
-        let build_internode_stack = |service| {
-            ServiceBuilder::new()
-                .layer(AddExtensionLayer::new(remote_addr))
-                .option_layer(remote_addr.map(|ra| AddExtensionLayer::new(ra.0)))
-                .option_layer(trusted_proxy_layer.clone())
-                .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-                .layer(RequestContextLayer)
-                .layer(EmptyBodyContentLengthCompatLayer)
-                .layer(CatchPanicLayer::new())
-                .layer(ReadinessGateLayer::new(readiness.clone()))
-                .layer(KeystoneAuthLayer::new(keystone_auth.clone()))
-                // Maintain the in-flight request gauge with an RAII guard so it is
-                // decremented exactly once per request (backlog#806-35). Placed just
-                // outside TraceLayer so the counting window matches the old on_request
-                // timing while avoiding the 5xx double-decrement.
-                .layer(InFlightLayer)
-                .layer(
-                    TraceLayer::new_for_http()
-                        .make_span_with(make_http_trace_span)
-                        .on_request(|request: &HttpRequest<_>, span: &Span| {
-                            let _enter = span.enter();
-                            trace!("HTTP request started");
-                            let method_metrics = http_method_metrics(request.method());
-                            // In-flight counting is handled by InFlightLayer's RAII guard
-                            // (backlog#806-35); do not adjust the active-requests gauge here.
-                            method_metrics.requests.increment(1);
+                server_ctx,
+                vh_domain_hosts,
+            );
+            let internode_stack_service = build_tcp_internode_stack(
+                core_service,
+                remote_addr,
+                trusted_proxy_layer,
+                readiness,
+                keystone_auth,
+                compression_config,
+            );
+            let hybrid_service = PathDispatchService::new(external_stack_service, internode_stack_service);
 
-                            if let Some(cl) = request.headers().get("content-length")
-                                && let Some(len) = cl.to_str().ok().and_then(|s| s.parse::<u64>().ok())
-                            {
-                                REQUEST_BODY_BYTES_COUNTER.increment(len);
-                                method_metrics.request_body_size.record(len as f64);
-                            }
-                        })
-                        .on_response(trace_on_response)
-                        .on_body_chunk(|chunk: &Bytes, latency: Duration, span: &Span| {
-                            RESP_BODY_BYTES_COUNTER.increment(usize_to_u64_saturating(chunk.len()));
-                            record_response_body_chunk_observation(chunk.len(), latency);
-                            #[cfg(feature = "tracing-chunk-debug")]
-                            {
-                                let _enter = span.enter();
-                                debug!(chunk_bytes = chunk.len(), duration_ms = duration_ms(latency), "HTTP response body chunk sent");
-                            }
-                            #[cfg(not(feature = "tracing-chunk-debug"))]
-                            {
-                                let _ = (latency, span);
-                            }
-                        })
-                        .on_eos(|_trailers: Option<&HeaderMap>, stream_duration: Duration, span: &Span| {
-                            record_response_body_stream_duration(stream_duration);
-                            #[cfg(feature = "tracing-chunk-debug")]
-                            {
-                                let _enter = span.enter();
-                                debug!(duration_ms = duration_ms(stream_duration), "HTTP response stream closed");
-                            }
-                            #[cfg(not(feature = "tracing-chunk-debug"))]
-                            {
-                                let _ = (_trailers, stream_duration, span);
-                            }
-                        })
-                        .on_failure(|error, latency: Duration, span: &Span| {
-                            let _enter = span.enter();
-                            // In-flight counting is handled by InFlightLayer's RAII guard
-                            // (backlog#806-35). This hook previously also fired for 5xx
-                            // responses (which ALSO hit on_response), double-decrementing
-                            // the gauge; only the failure metric is recorded here now.
-                            HTTP_TRANSPORT_FAILURES_COUNTER.increment(1);
-                            record_http_transport_failure_if_body_error(&error);
-                            trace!(error = ?error, duration_ms = duration_ms(latency), "HTTP request failure captured by trace layer");
-                        }),
-                )
-                .layer(PropagateRequestIdLayer::x_request_id())
-                .layer(CompressionLayer::new().compress_when(PathAwareHttpCompressionPredicate::new(compression_config.clone())))
-                .option_layer(compression_config.enabled.then_some(PathCategoryInjectionLayer))
-                // The internode lane only serves `/rustfs/rpc/...` gRPC requests.
-                // Keep safety/observability layers above, but leave S3/REST
-                // compatibility rewrites on the external lane.
-                .service(service)
-        };
-        let external_stack_service = build_external_stack(external_service);
-        let internode_stack_service = build_internode_stack(internode_service);
-        let hybrid_service = PathDispatchService::new(external_stack_service, internode_stack_service);
-
-        #[cfg(test)]
-        let hybrid_service = HttpLeafTestService {
-            inner: hybrid_service,
-            control: task_owner.test_control(),
-        };
-        let hybrid_service = TowerToHyperService::new(hybrid_service);
-
-        let conn_server = || {
-            if !is_console
-                && let Some(remote) = remote_addr
-                && cluster_peer_ips.contains(remote.0.ip())
-            {
-                &internode_http_server
-            } else {
-                &http_server
-            }
-        };
-
-        // Decide whether to handle HTTPS or HTTP connections based on the existence of TLS Acceptor
-        if let Some(holder) = tls_acceptor {
-            trace!("TLS handshake start");
-            let peer_addr = socket
-                .peer_addr()
-                .ok()
-                .map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
-            let acceptor = holder.get();
             #[cfg(test)]
-            if let Some(control) = task_owner.test_control() {
-                control.tls_handshake_started.cancel();
-            }
-            let accepted = tokio::select! {
-                biased;
-                () = tls_handshake_stop.cancelled() => return,
-                accepted = accept_tls_with_deadline(&acceptor, socket, tls_handshake_timeout) => accepted,
+            let hybrid_service = HttpLeafTestService {
+                inner: hybrid_service,
+                control: task_owner.test_control(),
             };
-            match accepted {
-                Ok(tls_socket) => {
-                    trace!("TLS handshake successful");
-                    let stream = TokioIo::new(tls_socket);
-                    let conn = conn_server().serve_connection(stream, hybrid_service);
-                    if let Err(err) = graceful.watch(conn).await {
-                        handle_connection_error(Some(peer_addr.as_str()), &*err);
+
+            let conn_server = || {
+                if !is_console
+                    && let Some(remote) = remote_addr
+                    && cluster_peer_ips.contains(remote.0.ip())
+                {
+                    &internode_http_server
+                } else {
+                    &http_server
+                }
+            };
+
+            // Decide whether to handle HTTPS or HTTP connections based on the existence of TLS Acceptor
+            if let Some(holder) = tls_acceptor {
+                trace!("TLS handshake start");
+                let peer_addr = socket
+                    .peer_addr()
+                    .ok()
+                    .map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
+                let acceptor = holder.get();
+                #[cfg(test)]
+                if let Some(control) = task_owner.test_control() {
+                    control.tls_handshake_started.cancel();
+                }
+                let accepted = tokio::select! {
+                    biased;
+                    () = tls_handshake_stop.cancelled() => return,
+                    accepted = accept_tls_with_deadline(&acceptor, socket, tls_handshake_timeout) => accepted,
+                };
+                match accepted {
+                    Ok(tls_socket) => {
+                        trace!("TLS handshake successful");
+                        let stream = TokioIo::new(tls_socket);
+                        let conn = conn_server().serve_connection(stream, hybrid_service);
+                        if let Err(err) = graceful.watch(conn).await {
+                            handle_connection_error(Some(peer_addr.as_str()), &*err);
+                        }
+                    }
+                    Err(TlsAcceptFailure::Timeout) => {
+                        let kind = TlsHandshakeFailureKind::Timeout;
+                        let err = format!("TLS handshake did not complete within {}s", tls_handshake_timeout.as_secs());
+                        log_tls_handshake_failure(&peer_addr, kind, &err);
+                        counter!("rustfs_tls_handshake_failures", &[("failure_type", kind.as_str())]).increment(1);
+
+                        return;
+                    }
+                    Err(TlsAcceptFailure::Handshake(err)) => {
+                        let err_str = err.to_string();
+                        let kind = TlsHandshakeFailureKind::classify(&err_str);
+                        log_tls_handshake_failure(&peer_addr, kind, &err);
+                        counter!("rustfs_tls_handshake_failures", &[("failure_type", kind.as_str())]).increment(1);
+                        trace!(
+                            peer_addr = %peer_addr,
+                            error_type = %std::any::type_name_of_val(&err),
+                            error_details = %err,
+                            "TLS handshake failure details"
+                        );
+
+                        return;
                     }
                 }
-                Err(TlsAcceptFailure::Timeout) => {
-                    let kind = TlsHandshakeFailureKind::Timeout;
-                    let err = format!("TLS handshake did not complete within {}s", tls_handshake_timeout.as_secs());
-                    log_tls_handshake_failure(&peer_addr, kind, &err);
-                    counter!("rustfs_tls_handshake_failures", &[("failure_type", kind.as_str())]).increment(1);
-
-                    return;
+                trace!("TLS handshake success");
+            } else {
+                trace!("HTTP connection handling start");
+                let peer_addr = socket.peer_addr().ok().map(|addr| addr.to_string());
+                let stream = TokioIo::new(socket);
+                let conn = conn_server().serve_connection(stream, hybrid_service);
+                if let Err(err) = graceful.watch(conn).await {
+                    handle_connection_error(peer_addr.as_deref(), &*err);
                 }
-                Err(TlsAcceptFailure::Handshake(err)) => {
-                    let err_str = err.to_string();
-                    let kind = TlsHandshakeFailureKind::classify(&err_str);
-                    log_tls_handshake_failure(&peer_addr, kind, &err);
-                    counter!("rustfs_tls_handshake_failures", &[("failure_type", kind.as_str())]).increment(1);
-                    trace!(
-                        peer_addr = %peer_addr,
-                        error_type = %std::any::type_name_of_val(&err),
-                        error_details = %err,
-                        "TLS handshake failure details"
-                    );
-
-                    return;
-                }
-            }
-            trace!("TLS handshake success");
-        } else {
-            trace!("HTTP connection handling start");
-            let peer_addr = socket.peer_addr().ok().map(|addr| addr.to_string());
-            let stream = TokioIo::new(socket);
-            let conn = conn_server().serve_connection(stream, hybrid_service);
-            if let Err(err) = graceful.watch(conn).await {
-                handle_connection_error(peer_addr.as_deref(), &*err);
-            }
-            trace!("HTTP connection handling finished");
-        };
-    }
+                trace!("HTTP connection handling finished");
+            };
+        }
+        .instrument(span),
+    )
 }
 
 /// Handles connection errors by logging them with appropriate severity
@@ -3379,10 +3842,60 @@ fn hyper_body_write_close_kind(debug: &str) -> Option<&'static str> {
     }
 }
 
-fn mark_rpc_signature_verified(req: &Request<()>) {
+fn mark_rpc_signature_verified(req: &Request<()>, audience: &str) {
     if let Some(verified) = req.extensions().get::<RpcSignatureVerified>() {
-        verified.mark_verified();
+        verified.mark_verified_with_audience(audience);
     }
+}
+
+fn parse_wildcard_bind_port(local_node_name: &str) -> Option<u16> {
+    if let Some(port_str) = local_node_name.strip_prefix(":::") {
+        return port_str.parse::<u16>().ok();
+    }
+    if let Ok(sock) = local_node_name.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_unspecified().then_some(sock.port());
+    }
+    None
+}
+
+#[allow(clippy::result_large_err)]
+fn resolve_incoming_rpc_audience(
+    local_node_name: &str,
+    req: &Request<()>,
+    target: &RpcRequestTarget,
+) -> std::result::Result<String, Status> {
+    if let Some(local_port) = parse_wildcard_bind_port(local_node_name) {
+        let incoming = req
+            .extensions()
+            .get::<RpcRequestAuthority>()
+            .and_then(|auth| auth.0.as_deref())
+            .or_else(|| target.uri.authority().map(|auth| auth.as_str()));
+        if let Some(raw_authority) = incoming {
+            let normalized = normalize_tonic_rpc_audience(raw_authority)
+                .map_err(|_| Status::unauthenticated("Invalid RPC request authority"))?;
+            let parsed = normalized
+                .parse::<http::uri::Authority>()
+                .map_err(|_| Status::unauthenticated("Invalid RPC request authority"))?;
+            let authority_port = match parsed.port_u16() {
+                Some(port) => port,
+                None => match target.uri.scheme_str() {
+                    Some(scheme) if scheme.eq_ignore_ascii_case("http") => 80,
+                    Some(scheme) if scheme.eq_ignore_ascii_case("https") => 443,
+                    _ => return Err(Status::unauthenticated("Missing RPC request authority port")),
+                },
+            };
+            if authority_port != local_port {
+                return Err(Status::unauthenticated("Mismatched RPC request authority port"));
+            }
+            if !crate::pool_reload::is_verified_local_rpc_authority(parsed.host(), authority_port, local_port) {
+                return Err(Status::unauthenticated("Untrusted RPC request authority"));
+            }
+            return Ok(normalized);
+        }
+        return normalize_tonic_rpc_audience(&format!("[::]:{local_port}"))
+            .map_err(|_| Status::unavailable("Invalid local RPC identity"));
+    }
+    normalize_tonic_rpc_audience(local_node_name).map_err(|_| Status::unavailable("Invalid local RPC identity"))
 }
 
 /// Whether an error from `verify_tonic_rpc_signature_with_bootstrap` was raised only after the
@@ -3421,12 +3934,11 @@ fn rpc_auth_failure_status(error: &std::io::Error) -> Status {
 fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
     let local_node_name =
         storage::try_current_local_node_name().ok_or_else(|| Status::unavailable("RPC identity unavailable"))?;
-    let audience =
-        normalize_tonic_rpc_audience(&local_node_name).map_err(|_| Status::unavailable("Invalid local RPC identity"))?;
     let target = req
         .extensions()
         .get::<RpcRequestTarget>()
         .ok_or_else(|| Status::unauthenticated("Missing RPC request target"))?;
+    let audience = resolve_incoming_rpc_audience(&local_node_name, &req, target)?;
     if target.method != Method::POST {
         return Err(Status::unauthenticated("Invalid RPC request method"));
     }
@@ -3472,7 +3984,7 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
             .unwrap_or_else(|| "unknown".to_string());
         let failure_reason = storage::tonic_rpc_auth_failure_reason(&e);
         if rpc_auth_failure_verified_signature(&e, failure_reason) {
-            mark_rpc_signature_verified(&req);
+            mark_rpc_signature_verified(&req, &audience);
         }
         let operation = match rpc_method {
             "ReadAll" => INTERNODE_OPERATION_GRPC_READ_ALL,
@@ -3488,8 +4000,30 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
         );
         let rejection = rpc_auth_failure_status(&e);
         if rejection.code() == tonic::Code::ResourceExhausted {
-            // Existing scoped counters describe overload without producing an
-            // authentication error log for every otherwise valid request.
+            // Rate-limit overload logs (max 1 per 10s process-wide) so operators can
+            // diagnose replay-cache admission pressure without flooding peer journals.
+            static LAST_REPLAY_EXHAUSTED_LOG_SECS: AtomicU64 = AtomicU64::new(0);
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let prev = LAST_REPLAY_EXHAUSTED_LOG_SECS.load(Ordering::Relaxed);
+            if now_secs.saturating_sub(prev) >= 10
+                && LAST_REPLAY_EXHAUSTED_LOG_SECS
+                    .compare_exchange(prev, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                warn!(
+                    event = EVENT_RPC_SIGNATURE_VERIFICATION_FAILED,
+                    component = LOG_COMPONENT_SERVER,
+                    subsystem = LOG_SUBSYSTEM_HTTP,
+                    result = "replay_admission_exhausted",
+                    failure_reason,
+                    rpc_path,
+                    rpc_service,
+                    rpc_method,
+                    "Internode RPC rejected by replay-cache admission control"
+                );
+            }
             return rejection;
         }
         if failure_reason == "stale_boot_epoch" {
@@ -3530,7 +4064,7 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
             rejection
         }
     })?;
-    mark_rpc_signature_verified(&req);
+    mark_rpc_signature_verified(&req, &audience);
 
     if storage::rpc_background_admission(req.metadata().as_ref())
         .map_err(|_| Status::unauthenticated("Invalid background admission request"))?
@@ -3684,7 +4218,10 @@ fn configure_listener_socket(socket: &socket2::Socket, recv_buffer_bytes: usize)
             "Socket option is unavailable"
         );
     }
-    if let Err(e) = socket.set_send_buffer_size(4 * rustfs_config::MI_B) {
+    let send_buffer_bytes = rustfs_utils::get_env_usize("RUSTFS_HTTP_SOCKET_SEND_BUFFER_BYTES", 4 * rustfs_config::MI_B);
+    if send_buffer_bytes > 0
+        && let Err(e) = socket.set_send_buffer_size(send_buffer_bytes)
+    {
         debug!(
             event = EVENT_SOCKET_OPTION_UNAVAILABLE,
             component = LOG_COMPONENT_SERVER,
@@ -3922,65 +4459,6 @@ mod tests {
     use tokio::sync::{Notify, mpsc};
     use tower::{Layer, Service, ServiceBuilder};
     use tracing::Level;
-
-    #[tokio::test]
-    async fn console_listener_isolates_object_routes() {
-        use tower::ServiceExt;
-        let inner =
-            tower::service_fn(|_: HttpRequest<Empty<Bytes>>| async { Ok::<_, Infallible>(Response::new(EdgeBody::default())) });
-        let data = ConsoleListenerRouteService::new(inner, false);
-        let console = ConsoleListenerRouteService::new(inner, true);
-        for (uri, expected) in [
-            ("/", StatusCode::NOT_FOUND),
-            ("/bucket/notes.txt", StatusCode::NOT_FOUND),
-            ("/bucket/notes.txt?response-content-type=text%2Fplain", StatusCode::NOT_FOUND),
-            ("/favicon.ico?events", StatusCode::NOT_FOUND),
-            ("/rustfs/admin/v3/info?lambdaArn=example", StatusCode::NOT_FOUND),
-            ("/favicon.ico", StatusCode::OK),
-            ("/rustfs/admin/v3/info", StatusCode::OK),
-        ] {
-            for signed in [false, true] {
-                let request = || {
-                    let mut req = HttpRequest::builder().uri(uri);
-                    if signed {
-                        req = req.header("authorization", "routing-test");
-                    }
-                    req.body(Empty::<Bytes>::new()).unwrap()
-                };
-                assert_eq!(console.clone().oneshot(request()).await.unwrap().status(), expected, "{uri}");
-                assert_eq!(data.clone().oneshot(request()).await.unwrap().status(), StatusCode::OK, "{uri}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn console_listener_forwards_delete_objects_without_pre_auth_body_buffering() {
-        use tower::ServiceExt;
-        let (_sender, receiver) = mpsc::unbounded_channel();
-        let polled = Arc::new(AtomicUsize::new(0));
-        let inner_polled = polled.clone();
-        let inner = tower::service_fn(move |_: HttpRequest<TrackedRequestBody>| {
-            assert_eq!(
-                inner_polled.load(Ordering::SeqCst),
-                0,
-                "POST /bucket?delete must reach the gateway stack without pre-auth buffering"
-            );
-            async { Ok::<_, Infallible>(Response::new(EdgeBody::default())) }
-        });
-        let request = HttpRequest::builder()
-            .method(Method::POST)
-            .uri("/bucket?delete")
-            .header("content-md5", "invalid")
-            .body(TrackedRequestBody {
-                receiver,
-                bytes_polled: polled.clone(),
-                dropped: Arc::default(),
-            })
-            .unwrap();
-        let response = ConsoleListenerRouteService::new(inner, false).oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(polled.load(Ordering::SeqCst), 0);
-    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -4465,6 +4943,521 @@ mod tests {
         });
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn production_http_server_serves_s3tables_control_plane() {
+        crate::app::gating_test_env::run_large_stack_test("production-http-s3tables-control-plane", || async {
+            use aws_sdk_s3::error::ProvideErrorMetadata as _;
+
+            const ROOT_AK: &str = "prodhttptablesroot";
+            const ROOT_SK: &str = "prod-http-tables-root-secret";
+
+            let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+            let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+            let context = Arc::new(crate::runtime_sources::AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
+            let region = context
+                .region()
+                .get()
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned());
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: ROOT_AK.to_owned(),
+                secret_key: ROOT_SK.to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(Arc::clone(&context)));
+
+            let mut cfg = config::Config::new("127.0.0.1:0", Vec::new());
+            cfg.console_enable = false;
+            cfg.access_key = ROOT_AK.to_owned();
+            cfg.secret_key = ROOT_SK.to_owned();
+            cfg.region = Some(region.clone());
+
+            let readiness = Arc::new(GlobalReadiness::new());
+            readiness.mark_stage(rustfs_common::SystemStage::FullReady);
+            let (mut shutdown, address) = start_http_server(&cfg, readiness, slot)
+                .await
+                .expect("start reconciled production HTTP listener");
+            let endpoint = format!("http://{address}");
+
+            let no_proxy_client = || {
+                aws_smithy_http_client::Builder::new().build_with_connector_fn(|settings, components| {
+                    let mut builder = aws_smithy_http_client::Connector::builder()
+                        .proxy_config(aws_smithy_http_client::proxy::ProxyConfig::disabled());
+                    builder.set_connector_settings(settings.cloned());
+                    builder.set_sleep_impl(components.and_then(|runtime| runtime.sleep_impl()));
+                    builder.build_http()
+                })
+            };
+
+            let s3_cfg = aws_sdk_s3::Config::builder()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3::config::Region::new(region.clone()))
+                .endpoint_url(&endpoint)
+                .force_path_style(true)
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    ROOT_AK,
+                    ROOT_SK,
+                    None,
+                    None,
+                    "prod-http-s3tables-s3",
+                ))
+                .http_client(no_proxy_client())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build();
+            let s3 = aws_sdk_s3::Client::from_conf(s3_cfg);
+
+            let tables_cfg = aws_sdk_s3tables::Config::builder()
+                .behavior_version(aws_sdk_s3tables::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3tables::config::Region::new(region.clone()))
+                .endpoint_url(&endpoint)
+                .credentials_provider(aws_sdk_s3tables::config::Credentials::new(
+                    ROOT_AK,
+                    ROOT_SK,
+                    None,
+                    None,
+                    "prod-http-s3tables",
+                ))
+                .http_client(no_proxy_client())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build();
+            let tables = aws_sdk_s3tables::Client::from_conf(tables_cfg);
+
+            let name = format!("prod-http-tables-{}", uuid::Uuid::new_v4().simple());
+            let expected_arn = format!("arn:aws:s3tables:{region}:123456789012:bucket/{name}");
+            let created = tables
+                .create_table_bucket()
+                .name(&name)
+                .send()
+                .await
+                .expect("CreateTableBucket over production HTTP stack");
+            assert_eq!(created.arn(), expected_arn.as_str());
+
+            let got = tables
+                .get_table_bucket()
+                .table_bucket_arn(&expected_arn)
+                .send()
+                .await
+                .expect("GetTableBucket reads the ARN CreateTableBucket returned");
+            assert_eq!(got.arn(), expected_arn.as_str());
+            assert_eq!(got.name(), name.as_str());
+            assert!(got.created_at().secs() > 0, "GetTableBucket must report a creation time");
+
+            let listed = tables
+                .list_table_buckets()
+                .prefix(&name)
+                .send()
+                .await
+                .expect("ListTableBuckets over production HTTP stack");
+            assert_eq!(listed.table_buckets().len(), 1);
+            assert_eq!(listed.table_buckets()[0].name(), name.as_str());
+
+            // Pagination: maxBuckets returns one page plus a continuation token.
+            let second = format!("{name}-b");
+            tables
+                .create_table_bucket()
+                .name(&second)
+                .send()
+                .await
+                .expect("create the pagination table bucket");
+            let first_page = tables
+                .list_table_buckets()
+                .prefix(&name)
+                .max_buckets(1)
+                .send()
+                .await
+                .expect("first ListTableBuckets page");
+            assert_eq!(first_page.table_buckets().len(), 1);
+            let token = first_page
+                .continuation_token()
+                .expect("a truncated listing must return a continuation token")
+                .to_owned();
+            let second_page = tables
+                .list_table_buckets()
+                .prefix(&name)
+                .max_buckets(1)
+                .continuation_token(&token)
+                .send()
+                .await
+                .expect("second ListTableBuckets page");
+            assert_eq!(second_page.table_buckets().len(), 1);
+            assert_ne!(
+                first_page.table_buckets()[0].name(),
+                second_page.table_buckets()[0].name(),
+                "the continuation token must advance to the next bucket"
+            );
+            tables
+                .delete_table_bucket()
+                .table_bucket_arn(format!("arn:aws:s3tables:{region}:123456789012:bucket/{second}"))
+                .send()
+                .await
+                .expect("cleanup the pagination table bucket");
+
+            // Dispatch follows the credential scope, not the path: a plain S3 bucket named
+            // `buckets` keeps serving S3 and is never reported as a table bucket.
+            s3.create_bucket()
+                .bucket("buckets")
+                .send()
+                .await
+                .expect("CreateBucket named buckets over the S3 stack");
+            let ordinary = tables
+                .list_table_buckets()
+                .prefix("buckets")
+                .send()
+                .await
+                .expect("ListTableBuckets must not claim an ordinary S3 bucket");
+            assert!(ordinary.table_buckets().is_empty());
+            s3.delete_bucket()
+                .bucket("buckets")
+                .send()
+                .await
+                .expect("delete ordinary buckets");
+
+            // Invalid and reserved names are client errors, not internal failures.
+            for invalid in ["-leading", "trailing-", "rustfs", "rustfs-v-1", "Upper"] {
+                let error = tables
+                    .create_table_bucket()
+                    .name(invalid)
+                    .send()
+                    .await
+                    .expect_err("an invalid table bucket name must be refused");
+                assert_eq!(error.code(), Some("BadRequestException"), "{invalid}");
+            }
+            let duplicate = tables
+                .create_table_bucket()
+                .name(&name)
+                .send()
+                .await
+                .expect_err("a duplicate create must conflict");
+            assert_eq!(duplicate.code(), Some("ConflictException"));
+
+            // Foreign accounts/partitions and traversal names must not resolve to a local bucket.
+            for arn in [
+                format!("arn:aws:s3tables:{region}:999999999999:bucket/{name}"),
+                format!("arn:aws-cn:s3tables:{region}:123456789012:bucket/{name}"),
+                format!("arn:aws:s3tables:{region}:123456789012:bucket/../escape"),
+                format!("arn:aws:s3tables:{region}:123456789012:bucket/rustfs-v-1"),
+            ] {
+                let error = tables
+                    .get_table_bucket()
+                    .table_bucket_arn(&arn)
+                    .send()
+                    .await
+                    .expect_err("an invalid table bucket ARN must be refused");
+                assert_eq!(error.code(), Some("BadRequestException"), "{arn}");
+            }
+            let foreign_delete = tables
+                .delete_table_bucket()
+                .table_bucket_arn(format!("arn:aws:s3tables:{region}:999999999999:bucket/{name}"))
+                .send()
+                .await
+                .expect_err("a foreign-account delete must be refused");
+            assert_eq!(foreign_delete.code(), Some("BadRequestException"));
+
+            // A non-empty delete must conflict and leave the table bucket usable: the retired
+            // marker and catalog entry are restored after the physical delete is refused.
+            let nonempty = format!("prod-http-tables-full-{}", uuid::Uuid::new_v4().simple());
+            let nonempty_arn = format!("arn:aws:s3tables:{region}:123456789012:bucket/{nonempty}");
+            tables
+                .create_table_bucket()
+                .name(&nonempty)
+                .send()
+                .await
+                .expect("create non-empty table bucket");
+            s3.put_object()
+                .bucket(&nonempty)
+                .key("object")
+                .body(aws_sdk_s3::primitives::ByteStream::from_static(b"residue"))
+                .send()
+                .await
+                .expect("put an object into the table bucket");
+            let full = tables
+                .delete_table_bucket()
+                .table_bucket_arn(&nonempty_arn)
+                .send()
+                .await
+                .expect_err("a non-empty delete must conflict");
+            assert_eq!(full.code(), Some("ConflictException"), "{}", full.message().unwrap_or_default());
+            let restored = tables
+                .get_table_bucket()
+                .table_bucket_arn(&nonempty_arn)
+                .send()
+                .await
+                .expect("a failed delete must restore the table bucket");
+            assert_eq!(restored.name(), nonempty.as_str());
+
+            // A delete marker is invisible to the object precheck but still blocks the physical
+            // delete; the rollback must keep the table bucket usable.
+            let versioned = format!("prod-http-tables-versioned-{}", uuid::Uuid::new_v4().simple());
+            let versioned_arn = format!("arn:aws:s3tables:{region}:123456789012:bucket/{versioned}");
+            tables
+                .create_table_bucket()
+                .name(&versioned)
+                .send()
+                .await
+                .expect("create versioned table bucket");
+            s3.put_bucket_versioning()
+                .bucket(&versioned)
+                .versioning_configuration(
+                    aws_sdk_s3::types::VersioningConfiguration::builder()
+                        .status(aws_sdk_s3::types::BucketVersioningStatus::Enabled)
+                        .build(),
+                )
+                .send()
+                .await
+                .expect("enable versioning on the table bucket");
+            let put_version = s3
+                .put_object()
+                .bucket(&versioned)
+                .key("object")
+                .body(aws_sdk_s3::primitives::ByteStream::from_static(b"versioned"))
+                .send()
+                .await
+                .expect("put a versioned object")
+                .version_id()
+                .map(str::to_owned);
+            let marker_version = s3
+                .delete_object()
+                .bucket(&versioned)
+                .key("object")
+                .send()
+                .await
+                .expect("leave a delete marker")
+                .version_id()
+                .map(str::to_owned);
+            let marked = tables
+                .delete_table_bucket()
+                .table_bucket_arn(&versioned_arn)
+                .send()
+                .await
+                .expect_err("a versioned delete must conflict");
+            assert_eq!(marked.code(), Some("ConflictException"), "{}", marked.message().unwrap_or_default());
+            tables
+                .get_table_bucket()
+                .table_bucket_arn(&versioned_arn)
+                .send()
+                .await
+                .expect("a failed versioned delete must restore the table bucket");
+
+            // A principal with no policy is denied at the HTTP boundary.
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            let limited_key = format!("ptlimited-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            let limited_secret = "prod-http-tables-limited-secret";
+            context
+                .iam()
+                .handle()
+                .create_user(
+                    &limited_key,
+                    &AddOrUpdateUserReq {
+                        secret_key: limited_secret.to_owned(),
+                        policy: None,
+                        status: AccountStatus::Enabled,
+                    },
+                )
+                .await
+                .expect("create limited IAM user");
+            let limited_cfg = aws_sdk_s3tables::Config::builder()
+                .behavior_version(aws_sdk_s3tables::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3tables::config::Region::new(region.clone()))
+                .endpoint_url(&endpoint)
+                .credentials_provider(aws_sdk_s3tables::config::Credentials::new(
+                    limited_key.clone(),
+                    limited_secret,
+                    None,
+                    None,
+                    "prod-http-s3tables-limited",
+                ))
+                .http_client(no_proxy_client())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build();
+            let limited_tables = aws_sdk_s3tables::Client::from_conf(limited_cfg);
+            let denied = limited_tables
+                .create_table_bucket()
+                .name("denied-table")
+                .send()
+                .await
+                .expect_err("a non-owner must be denied");
+            assert_eq!(denied.code(), Some("AccessDeniedException"));
+            let denied_get = limited_tables
+                .get_table_bucket()
+                .table_bucket_arn(&expected_arn)
+                .send()
+                .await
+                .expect_err("a non-owner GetTableBucket must be denied");
+            assert_eq!(denied_get.code(), Some("AccessDeniedException"));
+            let denied_list = limited_tables
+                .list_table_buckets()
+                .send()
+                .await
+                .expect_err("a non-owner ListTableBuckets must be denied");
+            assert_eq!(denied_list.code(), Some("AccessDeniedException"));
+            let denied_aws = limited_tables
+                .list_table_buckets()
+                .r#type(aws_sdk_s3tables::types::TableBucketType::Aws)
+                .send()
+                .await
+                .expect_err("the type=aws shortcut must still authorize");
+            assert_eq!(denied_aws.code(), Some("AccessDeniedException"));
+            let denied_delete = limited_tables
+                .delete_table_bucket()
+                .table_bucket_arn(&expected_arn)
+                .send()
+                .await
+                .expect_err("a non-owner DeleteTableBucket must be denied");
+            assert_eq!(denied_delete.code(), Some("AccessDeniedException"));
+            context
+                .iam()
+                .handle()
+                .delete_user(&limited_key, false)
+                .await
+                .expect("delete limited IAM user");
+
+            // A bucket-specific Deny removes only that bucket from ListTableBuckets.
+            use rustfs_policy::policy::Policy;
+            let denied_name = format!("prod-http-tables-denied-{}", uuid::Uuid::new_v4().simple());
+            let denied_arn = format!("arn:aws:s3tables:{region}:123456789012:bucket/{denied_name}");
+            tables
+                .create_table_bucket()
+                .name(&denied_name)
+                .send()
+                .await
+                .expect("create the denied-list table bucket");
+            let paged_key = format!("ptlist-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            let paged_secret = "prod-http-tables-list-secret";
+            context
+                .iam()
+                .handle()
+                .create_user(
+                    &paged_key,
+                    &AddOrUpdateUserReq {
+                        secret_key: paged_secret.to_owned(),
+                        policy: None,
+                        status: AccountStatus::Enabled,
+                    },
+                )
+                .await
+                .expect("create list IAM user");
+            let policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Allow", "Action": "admin:GetTableBucket"},
+                    {"Effect": "Allow", "Action": "admin:GetTableBucket", "Resource": "arn:aws:s3:::*"},
+                    {"Effect": "Deny", "Action": "admin:GetTableBucket", "Resource": format!("arn:aws:s3:::{denied_name}")}
+                ]
+            });
+            context
+                .iam()
+                .handle()
+                .set_policy(
+                    &paged_key,
+                    Policy::parse_config(&serde_json::to_vec(&policy).expect("serialize list policy"))
+                        .expect("parse list policy"),
+                )
+                .await
+                .expect("set list policy");
+            use rustfs_iam::store::UserType;
+            context
+                .iam()
+                .handle()
+                .policy_db_set(&paged_key, UserType::Reg, false, &paged_key)
+                .await
+                .expect("attach list policy");
+            let paged_cfg = aws_sdk_s3tables::Config::builder()
+                .behavior_version(aws_sdk_s3tables::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3tables::config::Region::new(region.clone()))
+                .endpoint_url(&endpoint)
+                .credentials_provider(aws_sdk_s3tables::config::Credentials::new(
+                    paged_key.clone(),
+                    paged_secret,
+                    None,
+                    None,
+                    "prod-http-s3tables-list",
+                ))
+                .http_client(no_proxy_client())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build();
+            let paged_tables = aws_sdk_s3tables::Client::from_conf(paged_cfg);
+            let visible = paged_tables
+                .list_table_buckets()
+                .prefix("prod-http-tables-")
+                .send()
+                .await
+                .expect("list as a bucket-scoped user");
+            assert!(
+                visible
+                    .table_buckets()
+                    .iter()
+                    .all(|bucket| bucket.name() != denied_name.as_str()),
+                "the Deny-scoped bucket must not be listed"
+            );
+            assert!(!visible.table_buckets().is_empty(), "the allowed buckets must remain listed");
+            tables
+                .delete_table_bucket()
+                .table_bucket_arn(&denied_arn)
+                .send()
+                .await
+                .expect("cleanup the denied-list table bucket");
+            context
+                .iam()
+                .handle()
+                .delete_user(&paged_key, false)
+                .await
+                .expect("delete list IAM user");
+
+            s3.delete_object()
+                .bucket(&nonempty)
+                .key("object")
+                .send()
+                .await
+                .expect("cleanup the non-empty object");
+            tables
+                .delete_table_bucket()
+                .table_bucket_arn(&nonempty_arn)
+                .send()
+                .await
+                .expect("cleanup the non-empty table bucket");
+            for (key, version) in [("object", put_version), ("object", marker_version)] {
+                if let Some(version) = version {
+                    s3.delete_object()
+                        .bucket(&versioned)
+                        .key(key)
+                        .version_id(version)
+                        .send()
+                        .await
+                        .expect("purge a versioned object");
+                }
+            }
+            tables
+                .delete_table_bucket()
+                .table_bucket_arn(&versioned_arn)
+                .send()
+                .await
+                .expect("cleanup the versioned table bucket");
+
+            tables
+                .delete_table_bucket()
+                .table_bucket_arn(&expected_arn)
+                .send()
+                .await
+                .expect("DeleteTableBucket over production HTTP stack");
+            let missing = tables
+                .get_table_bucket()
+                .table_bucket_arn(&expected_arn)
+                .send()
+                .await
+                .expect_err("a deleted table bucket must be missing");
+            assert_eq!(missing.code(), Some("NotFoundException"));
+
+            shutdown.signal();
+            tokio::time::timeout(Duration::from_secs(5), shutdown.wait_checked())
+                .await
+                .expect("production HTTP listener shutdown deadline")
+                .expect("production HTTP listener clean join");
+        });
+    }
+
     mod native_admin_tests {
         use super::*;
         use crate::runtime_sources::{AppContext, ServerContextSlot, publish_test_app_context};
@@ -4498,6 +5491,7 @@ mod tests {
                 root_secret_key: ROOT_SECRET.to_owned(),
                 region: Some("us-east-1".to_owned()),
                 server_domains: vec!["s3.example.test".to_owned()],
+                console_origin: false,
                 body_read_timeout: Duration::from_secs(300),
                 keystone_auth: None,
             }
@@ -6163,6 +7157,7 @@ mod tests {
                 root_secret_key: "rustfsadmin-secret".to_owned(),
                 region: Some("us-east-1".to_owned()),
                 server_domains: Vec::new(),
+                console_origin: false,
                 body_read_timeout: Duration::from_secs(30),
                 keystone_auth: None,
             };
@@ -6313,7 +7308,8 @@ mod tests {
                 rustls::pki_types::CertificateDer::from_pem_file(directory.path().join(rustfs_config::RUSTFS_TLS_CERT))
                     .map_err(Error::other)?;
             roots.add(certificate).map_err(Error::other)?;
-            let mut config = rustls::ClientConfig::builder()
+            let mut config = rustfs_tls_runtime::client_config_builder()
+                .expect("test TLS client provider")
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             config.alpn_protocols = vec![b"h2".to_vec()];
@@ -6701,11 +7697,11 @@ mod tests {
         assert!(client_timely && matches!(retired, Ok(crate::server::ShutdownReceipt::Http12ChildrenRetired(_))));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn http12_late_ready_observation_uses_original_deadline() {
         let tasks = HttpTaskExecutor::new();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        tasks.spawn(async move {
+        let _ = tasks.spawn(async move {
             let _ = release_rx.await;
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -6728,6 +7724,45 @@ mod tests {
         );
         assert_eq!(outcome.child_failures, 0);
         assert!(outcome.first_child_error.is_none());
+        assert!(!outcome.failed(), "a confirmed late join is not a runtime failure");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http12_grace_expiry_aborts_tracked_children_and_seals_registration() {
+        let tasks = HttpTaskExecutor::new();
+        let stopped = tokio_util::sync::CancellationToken::new();
+        let stop_guard = stopped.clone().drop_guard();
+        let _ = tasks.spawn(async move {
+            let _stop_guard = stop_guard;
+            std::future::pending::<()>().await;
+        });
+        let grace = Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + grace;
+        let outcome = tokio::time::timeout(
+            grace + HTTP_FORCED_RETIREMENT_TIMEOUT + Duration::from_secs(1),
+            retire_http12_children(stopped.cancelled(), tasks.clone(), deadline, false, false, 1),
+        )
+        .await
+        .expect("the listener must retire while its child is still waiting");
+        assert!(stopped.is_cancelled());
+        assert!(outcome.deadline_missed() && outcome.verified_scope_complete());
+        assert_eq!(outcome.child_failures, 0);
+        assert!(outcome.first_child_error.is_none());
+        assert!(tasks.spawn(std::future::ready(())).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http12_grace_expiry_bounds_unconfirmed_retirement() {
+        let tasks = HttpTaskExecutor::new();
+        let grace = Duration::from_secs(10);
+        let outcome = tokio::time::timeout(
+            grace + HTTP_FORCED_RETIREMENT_TIMEOUT + Duration::from_secs(1),
+            retire_http12_children(std::future::pending(), tasks, tokio::time::Instant::now() + grace, false, false, 1),
+        )
+        .await
+        .expect("an unconfirmed graceful owner must not wait forever");
+        assert!(outcome.deadline_missed() && outcome.retirement_timed_out());
+        assert!(!outcome.verified_scope_complete());
     }
 
     #[tokio::test]
@@ -6743,7 +7778,7 @@ mod tests {
                 }
             });
             if index == 0 {
-                first_id = Some(id);
+                first_id = id;
             }
             if tokio::time::timeout(Duration::from_secs(5), async {
                 while !tasks.0.joins.lock().handles.iter().all(tokio::task::JoinHandle::is_finished) {
@@ -7390,6 +8425,56 @@ mod tests {
         assert_eq!(bytes_polled.load(Ordering::Relaxed), 0);
     }
 
+    #[tokio::test]
+    async fn early_response_body_service_closes_http1_empty_expect_continue_request() {
+        for expect_header in ["100-continue", "100-CONTINUE", " foo , 100-continue "] {
+            let request = HttpRequest::builder()
+                .method(Method::PUT)
+                .uri("/bucket/empty")
+                .version(Version::HTTP_11)
+                .header(http::header::EXPECT, expect_header)
+                .body(http_body_util::Empty::<Bytes>::new())
+                .expect("request");
+            let mut service = EarlyResponseBodyService::new(RejectWithoutReadingBodyService, Duration::from_secs(1));
+
+            let response = service.call(request).await.expect("response");
+            assert_eq!(
+                response.headers().get(CONNECTION),
+                Some(&HeaderValue::from_static("close")),
+                "HTTP/1.1 empty-body Expect: 100-continue ({expect_header}) must close connection"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn early_response_body_service_keeps_http1_empty_request_without_expect_reusable() {
+        let request = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/bucket/empty")
+            .version(Version::HTTP_11)
+            .body(http_body_util::Empty::<Bytes>::new())
+            .expect("request");
+        let mut service = EarlyResponseBodyService::new(RejectWithoutReadingBodyService, Duration::from_secs(1));
+
+        let response = service.call(request).await.expect("response");
+        assert!(response.headers().get(CONNECTION).is_none());
+    }
+
+    #[tokio::test]
+    async fn early_response_body_service_keeps_http2_empty_expect_continue_without_connection_close() {
+        let request = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/bucket/empty")
+            .version(Version::HTTP_2)
+            .header(http::header::EXPECT, "100-continue")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .expect("request");
+        let mut service = EarlyResponseBodyService::new(RejectWithoutReadingBodyService, Duration::from_secs(1));
+
+        let response = service.call(request).await.expect("response");
+        assert!(response.headers().get(CONNECTION).is_none());
+    }
+
     mod conditional_object_http {
         use super::*;
         use crate::app::storage_api::object_usecase::{StorageObjectInfo, check_preconditions};
@@ -7717,6 +8802,7 @@ mod tests {
                 root_secret_key: "rustfs-gateway-root-secret".to_owned(),
                 region: None,
                 server_domains: Vec::new(),
+                console_origin: false,
                 body_read_timeout: timeout,
                 keystone_auth: None,
             },
@@ -7870,6 +8956,7 @@ mod tests {
                 root_secret_key: "rustfs-gateway-root-secret".to_owned(),
                 region: None,
                 server_domains: Vec::new(),
+                console_origin: false,
                 body_read_timeout: timeout,
                 keystone_auth: None,
             })
@@ -8070,6 +9157,166 @@ mod tests {
     #[tokio::test]
     async fn early_response_body_http1_transport_handles_expect_continue_upload() {
         assert_http1_early_response_accepts_streaming_body(true).await;
+    }
+
+    #[tokio::test]
+    async fn early_response_body_http1_expect_continue_empty_body_closes_connection() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("test listener should bind: {err}"),
+        };
+        let addr = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("server accept");
+            let service = EarlyResponseBodyService::new(ConsumeRequestBodyService, Duration::from_secs(5));
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), TowerToHyperService::new(service))
+                .await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.expect("client connect");
+        stream
+            .write_all(
+                format!("PUT /bucket/empty HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("send 0-byte expect-continue request");
+
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .expect("empty-body expect-continue response must close connection")
+            .expect("read response");
+        let response_text = String::from_utf8(response).expect("HTTP response is UTF-8");
+        let lower = response_text.to_ascii_lowercase();
+        assert!(lower.contains("http/1.1 200 ok"), "{response_text}");
+        assert!(!lower.contains("100 continue"), "{response_text}");
+        assert!(
+            lower.contains("connection: close"),
+            "0-byte HTTP/1.1 Expect: 100-continue response must set Connection: close to prevent botocore keep-alive poisoning: {response_text}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server connection must finish cleanly")
+            .expect("server task")
+            .expect("HTTP/1 connection should complete cleanly");
+    }
+
+    #[tokio::test]
+    async fn early_response_body_http1_expect_continue_non_empty_consumed_body_keeps_alive() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("test listener should bind: {err}"),
+        };
+        let addr = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("server accept");
+            let service = EarlyResponseBodyService::new(ConsumeRequestBodyService, Duration::from_secs(5));
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), TowerToHyperService::new(service))
+                .await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.expect("client connect");
+        stream
+            .write_all(
+                format!("PUT /bucket/obj1 HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("send req 1 headers");
+
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 512];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !String::from_utf8_lossy(&buf)
+                .to_ascii_lowercase()
+                .contains("100 continue\r\n\r\n")
+            {
+                let n = stream.read(&mut chunk).await.expect("read 100-continue");
+                assert!(n > 0, "unexpected EOF waiting for 100 Continue");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("server must send 100 Continue for non-empty upload");
+
+        stream.write_all(b"test").await.expect("send req 1 body");
+        buf.clear();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.expect("read req 1 response");
+                assert!(n > 0, "unexpected EOF waiting for req 1 200 OK");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("req 1 200 OK");
+        let resp1 = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+        assert!(resp1.contains("http/1.1 200 ok"), "{resp1}");
+        assert!(
+            !resp1.contains("connection: close"),
+            "normal consumed non-empty Expect: 100-continue upload must keep HTTP/1.1 keep-alive: {resp1}"
+        );
+
+        // Reuse the exact same keep-alive socket for a second Expect: 100-continue upload.
+        stream
+            .write_all(
+                format!(
+                    "PUT /bucket/obj2 HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("send req 2 headers");
+        buf.clear();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !String::from_utf8_lossy(&buf)
+                .to_ascii_lowercase()
+                .contains("100 continue\r\n\r\n")
+            {
+                let n = stream.read(&mut chunk).await.expect("read req 2 100-continue");
+                assert!(n > 0, "unexpected EOF waiting for req 2 100 Continue");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("req 2 100 Continue over reused keep-alive socket");
+        stream.write_all(b"hello").await.expect("send req 2 body");
+        let mut resp2 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut resp2))
+            .await
+            .expect("req 2 final response")
+            .expect("read req 2 response");
+        let resp2_text = String::from_utf8_lossy(&resp2).to_ascii_lowercase();
+        assert!(resp2_text.contains("http/1.1 200 ok"), "{resp2_text}");
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server finish")
+            .expect("server task")
+            .expect("HTTP/1 connection");
+    }
+
+    #[tokio::test]
+    async fn early_response_body_service_http2_expect_continue_empty_body_does_not_set_connection_close() {
+        let request = HttpRequest::builder()
+            .version(Version::HTTP_2)
+            .header(http::header::EXPECT, "100-continue")
+            .body(Empty::<Bytes>::new())
+            .expect("request");
+        let mut service = EarlyResponseBodyService::new(ConsumeRequestBodyService, Duration::from_secs(1));
+
+        let response = service.call(request).await.expect("response");
+
+        assert!(
+            response.headers().get(CONNECTION).is_none(),
+            "HTTP/2 responses must never carry hop-by-hop Connection: close"
+        );
     }
 
     fn test_config_with_domains(domains: &[&str]) -> config::Config {
@@ -9604,6 +10851,8 @@ mod tests {
                 "x-rustfs-rpc-replay-cache-capability-proof",
                 "x-rustfs-rpc-msgpack-manifest-capability",
                 "x-rustfs-rpc-msgpack-manifest-capability-proof",
+                storage::RPC_CAPABILITY_BITSET_HEADER,
+                storage::RPC_CAPABILITY_BITSET_PROOF_HEADER,
             ] {
                 assert!(
                     !response.headers().contains_key(name),
@@ -9611,6 +10860,72 @@ mod tests {
                 );
             }
         }
+
+        // Verify that a configured fleet topology emits a verifiable capability bitset proof
+        // only after request HMAC verification and leaves active_writer_bits at 0 in PR 1.
+        let topology_fingerprint = "rpc-http-test-topology-sha256";
+        let capability_node = InterceptedService::new(NodeServiceServer::new(make_server()), check_auth);
+        let mut capability_service =
+            RpcRequestPathService::with_test_topology_fingerprint(Routes::new(capability_node).prepare(), topology_fingerprint);
+        let signed_ping = storage::gen_tonic_signature_headers(audience, "node_service.NodeService", "Ping", None)
+            .expect("signed ping headers");
+        let cap_challenge = uuid::Uuid::new_v4();
+        let mut verified_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri(format!("http://{audience}{ping}"))
+            .header("content-type", "application/grpc")
+            .header("x-rustfs-rpc-boot-epoch-challenge", cap_challenge.to_string())
+            .body(Empty::<Bytes>::new())
+            .expect("verified capability request");
+        verified_req.headers_mut().extend(signed_ping);
+        let verified_resp = capability_service
+            .call(verified_req)
+            .await
+            .expect("verified capability response");
+        let observed = storage::verify_tonic_peer_capability_bitset_response(
+            audience,
+            cap_challenge,
+            topology_fingerprint,
+            verified_resp.headers(),
+        )
+        .expect("verified RPC response must carry a valid capability bitset proof");
+        assert_eq!(
+            observed,
+            storage::PeerCapabilityBitsetObservation::Supported(storage::AuthenticatedPeerCapabilityBitset {
+                boot_epoch: current_epoch,
+                bitset_version: storage::RPC_CAPABILITY_BITSET_VERSION_V1,
+                supported_reader_bits: storage::FleetCapabilityRuntime::local_supported_reader_bits(),
+                active_writer_bits: storage::CapabilityBits::EMPTY,
+            })
+        );
+        assert!(
+            storage::verify_tonic_peer_capability_bitset_response(
+                audience,
+                cap_challenge,
+                "mismatched-topology-sha256",
+                verified_resp.headers(),
+            )
+            .is_err(),
+            "capability bitset proof must reject mismatched topology fingerprint"
+        );
+
+        let unverified_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri(format!("http://{audience}{ping}"))
+            .header("content-type", "application/grpc")
+            .header("x-rustfs-rpc-boot-epoch-challenge", uuid::Uuid::new_v4().to_string())
+            .body(Empty::<Bytes>::new())
+            .expect("unverified capability request");
+        let unverified_resp = capability_service
+            .call(unverified_req)
+            .await
+            .expect("unverified capability response");
+        assert!(!unverified_resp.headers().contains_key(storage::RPC_CAPABILITY_BITSET_HEADER));
+        assert!(
+            !unverified_resp
+                .headers()
+                .contains_key(storage::RPC_CAPABILITY_BITSET_PROOF_HEADER)
+        );
 
         // Verify that a post-HMAC ResourceExhausted rejection from background admission still
         // raises `RpcSignatureVerified` so the peer does not falsely revoke capabilities.
@@ -9918,7 +11233,6 @@ mod tests {
         rustfs_common::set_global_local_node_name(&previous_node_name).await;
     }
 
-    #[derive(Clone)]
     struct MarkerService {
         name: &'static str,
         hits: Arc<Mutex<Vec<&'static str>>>,
@@ -9930,12 +11244,20 @@ mod tests {
         }
     }
 
+    impl Clone for MarkerService {
+        fn clone(&self) -> Self {
+            self.hits.lock().expect("hits").push("clone");
+            Self::new(self.name, Arc::clone(&self.hits))
+        }
+    }
+
     impl<ReqBody> Service<HttpRequest<ReqBody>> for MarkerService {
         type Response = Response<Full<Bytes>>;
         type Error = Infallible;
         type Future = Ready<std::result::Result<Response<Full<Bytes>>, Infallible>>;
 
         fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+            self.hits.lock().expect("hits").push("ready");
             Poll::Ready(Ok(()))
         }
 
@@ -9977,21 +11299,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn path_dispatch_service_identifies_rpc_prefix() {
+    #[tokio::test]
+    async fn path_dispatch_only_clones_and_polls_the_selected_stack() {
         let hits = Arc::new(Mutex::new(Vec::new()));
-        let service =
-            PathDispatchService::new(MarkerService::new("external", Arc::clone(&hits)), MarkerService::new("internode", hits));
-
-        assert!(PathDispatchService::<MarkerService, MarkerService>::is_internode_path(&format!(
-            "{}/put_file_stream",
-            crate::server::RPC_PREFIX
-        )));
-        assert!(!PathDispatchService::<MarkerService, MarkerService>::is_internode_path(
-            "/bucket/object.txt"
-        ));
-        assert!(!PathDispatchService::<MarkerService, MarkerService>::is_internode_path("/rustfs/rpcx"));
-        let _ = service;
+        let service = PathDispatchService::new(
+            MarkerService::new("external", Arc::clone(&hits)),
+            MarkerService::new("internode", Arc::clone(&hits)),
+        );
+        for (path, expected) in [
+            (crate::server::RPC_PREFIX, "internode"),
+            ("/rustfs/rpc/put_file_stream", "internode"),
+            ("/bucket/object.txt", "external"),
+            ("/rustfs/rpcx", "external"),
+        ] {
+            let request = HttpRequest::builder().uri(path).body(()).expect("request");
+            hyper::service::Service::call(&service, request).await.expect("response");
+            let mut hits = hits.lock().expect("hits");
+            assert_eq!(*hits, ["clone", "ready", expected], "{path}");
+            hits.clear();
+        }
     }
 
     #[tokio::test]
@@ -10021,10 +11347,7 @@ mod tests {
                     )
                 });
                 hyper::server::conn::http1::Builder::new()
-                    .serve_connection(
-                        TokioIo::new(stream),
-                        TowerToHyperService::new(PathDispatchService::new(external, internode)),
-                    )
+                    .serve_connection(TokioIo::new(stream), PathDispatchService::new(external, internode))
                     .await
                     .expect("route connection completion");
             }
@@ -10124,6 +11447,48 @@ mod tests {
         let result = futures::executor::block_on(svc.call(req));
         assert!(result.is_err(), "ErrService must return an error");
         assert_eq!(active_http_requests(), before, "gauge must net to zero on service error");
+
+        // Retaining a completed or panicked future without dropping it must still release the guard.
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        {
+            let before = active_http_requests();
+            let mut svc = InFlightLayer.layer(StatusService { status: StatusCode::OK });
+            let req = HttpRequest::builder().body(Empty::<Bytes>::new()).expect("request");
+            let mut fut = Box::pin(svc.call(req));
+            assert_eq!(active_http_requests(), before + 1, "guard must be active before poll");
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+            assert_eq!(active_http_requests(), before, "completed Ok future must release guard before drop");
+            drop(fut);
+            assert_eq!(active_http_requests(), before);
+        }
+        {
+            let before = active_http_requests();
+            let mut svc = InFlightLayer.layer(ErrService);
+            let req = HttpRequest::builder().body(Empty::<Bytes>::new()).expect("request");
+            let mut fut = Box::pin(svc.call(req));
+            assert_eq!(active_http_requests(), before + 1, "guard must be active before poll");
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+            assert_eq!(active_http_requests(), before, "completed Err future must release guard before drop");
+            drop(fut);
+            assert_eq!(active_http_requests(), before);
+        }
+        {
+            let before = active_http_requests();
+            let panic_svc = tower::service_fn(|_req: HttpRequest<Empty<Bytes>>| {
+                std::future::poll_fn(|_| -> Poll<std::result::Result<Response<Empty<Bytes>>, std::convert::Infallible>> {
+                    panic!("in-flight inner panic")
+                })
+            });
+            let mut svc = InFlightLayer.layer(panic_svc);
+            let req = HttpRequest::builder().body(Empty::<Bytes>::new()).expect("request");
+            let mut fut = Box::pin(svc.call(req));
+            assert_eq!(active_http_requests(), before + 1, "guard must be active before poll");
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(&mut cx)));
+            assert!(panicked.is_err());
+            assert_eq!(active_http_requests(), before, "unwinding poll must release guard before drop");
+            drop(fut);
+            assert_eq!(active_http_requests(), before);
+        }
     }
     #[cfg(feature = "http3")]
     #[tokio::test]
@@ -10374,7 +11739,7 @@ mod tests {
         "InFlightService",                     // in-flight gauge guard
         "Trace",                               //
         "RequestLoggingService",               //
-        "Compression",                         //
+        "ResponseCompressionService",          //
         "PathCategoryInjectionService",        // optional
         "IcebergRestErrorCompatService",       // legacy_compat
         "PostObjectLocationFixService",        // POST Object Location encoding
@@ -10483,7 +11848,7 @@ mod tests {
         ("InFlightService", MatrixVerdict::Keep),
         ("Trace", MatrixVerdict::Keep),
         ("RequestLoggingService", MatrixVerdict::Keep),
-        ("Compression", MatrixVerdict::Keep),
+        ("ResponseCompressionService", MatrixVerdict::Keep),
         ("PathCategoryInjectionService", MatrixVerdict::Keep),
         ("IcebergRestErrorCompatService", MatrixVerdict::KeepRetainedCompat),
         ("PostObjectLocationFixService", MatrixVerdict::Keep),
@@ -10751,5 +12116,205 @@ mod tests {
                 "accepted connection must receive 3 TCP keepalive retries"
             );
         }
+    }
+
+    #[test]
+    fn resolve_incoming_rpc_audience_rejects_missing_port_and_foreign_hosts_on_wildcard_bind() {
+        let make_req = |authority: Option<&str>, uri_str: &str| {
+            let mut req = Request::new(());
+            if let Some(auth) = authority {
+                req.extensions_mut().insert(RpcRequestAuthority(Some(auth.to_owned())));
+            }
+            let target = RpcRequestTarget {
+                method: Method::POST,
+                uri: uri_str.parse().expect("valid uri"),
+            };
+            (req, target)
+        };
+
+        // 1. Missing port on non-default local port 9000 must be rejected.
+        let (req, target) = make_req(Some("127.0.0.1"), "/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience(":::9000", &req, &target).is_err(),
+            "missing port without matching default scheme port must be rejected"
+        );
+        let (req, target) = make_req(Some("127.0.0.1"), "http://127.0.0.1/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience(":::9000", &req, &target).is_err(),
+            "http default port 80 must not match local port 9000"
+        );
+        let (req, target) = make_req(Some("127.0.0.1"), "http://127.0.0.1/node_service.NodeService/Ping");
+        assert_eq!(
+            resolve_incoming_rpc_audience(":::80", &req, &target).expect("http default port 80 matches local port 80"),
+            "127.0.0.1"
+        );
+
+        // 2. Arbitrary foreign peer host or non-local IP must be rejected on wildcard bind
+        // (blocks cross-node v2 HMAC replay).
+        let (req, target) = make_req(Some("peer-a.example:9000"), "/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).is_err(),
+            "foreign peer hostname must be rejected on wildcard bind"
+        );
+        let (req, target) = make_req(Some("198.51.100.7:9000"), "/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).is_err(),
+            "foreign non-local IP must be rejected on wildcard bind"
+        );
+
+        // 3. Verified local loopback alias is accepted on wildcard bind.
+        let (req, target) = make_req(Some("127.0.0.1:9000"), "/node_service.NodeService/Ping");
+        assert_eq!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).expect("loopback local IP must be accepted"),
+            "127.0.0.1:9000"
+        );
+
+        // 4. Explicitly staged promotion identity is accepted while staged and rejected once dropped.
+        let staged_ctx = crate::storage_api::pool_reload::current_ctx();
+        let staged_guard = staged_ctx.register_staged_local_identities(["promoted-node1.internal:9000".to_owned()]);
+        let (req, target) = make_req(Some("promoted-node1.internal:9000"), "/node_service.NodeService/Ping");
+        assert_eq!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target)
+                .expect("staged local promotion identity must be accepted"),
+            "promoted-node1.internal:9000"
+        );
+        drop(staged_guard);
+        let (req, target) = make_req(Some("promoted-node1.internal:9000"), "/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).is_err(),
+            "revoked staged promotion identity must be rejected again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn cutover_write_fence_is_isolated_per_server_context_slot_and_skips_control_plane() {
+        use http_body_util::BodyExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt as _;
+
+        let make_inner = |calls: Arc<AtomicUsize>| {
+            tower::service_fn(move |_req: HttpRequest<Empty<Bytes>>| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let mut resp = Response::new(EdgeBody::default());
+                    *resp.status_mut() = StatusCode::OK;
+                    Ok::<_, EdgeError>(resp)
+                }
+            })
+        };
+
+        let slot_a = ServerContextSlot::new();
+        let slot_b = ServerContextSlot::new();
+        let slot_unregistered = ServerContextSlot::new();
+        crate::pool_reload::register_test_runtime_for_cutover_fence(Arc::clone(&slot_a));
+        crate::pool_reload::register_test_runtime_for_cutover_fence(Arc::clone(&slot_b));
+
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let calls_u = Arc::new(AtomicUsize::new(0));
+        let svc_a = TopologyCutoverWriteFenceService::new(make_inner(Arc::clone(&calls_a)), Arc::clone(&slot_a));
+        let svc_b = TopologyCutoverWriteFenceService::new(make_inner(Arc::clone(&calls_b)), Arc::clone(&slot_b));
+        let svc_u = TopologyCutoverWriteFenceService::new(make_inner(Arc::clone(&calls_u)), Arc::clone(&slot_unregistered));
+
+        let make_req = |method: Method, uri: &str| {
+            HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .body(Empty::<Bytes>::new())
+                .expect("request")
+        };
+
+        // Fencing slot_a must fence S3 PUT on svc_a with 503 while leaving:
+        // - GET reads on svc_a unfenced (zero-downtime reads)
+        // - Admin control-plane POST on svc_a unfenced
+        // - S3 PUT on svc_b (registered most recently) unfenced
+        // - S3 PUT on svc_u (unregistered slot) unfenced
+        crate::pool_reload::set_cutover_write_fence_for_test(&slot_a, true);
+
+        let resp_a = svc_a
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_a put");
+        assert_eq!(resp_a.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp_a.headers().get(http::header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"));
+        assert_eq!(
+            resp_a.headers().get(http::header::CONNECTION).and_then(|v| v.to_str().ok()),
+            Some("close")
+        );
+        let body_a = resp_a.into_body().collect().await.expect("collect body").to_bytes();
+        let body_a = String::from_utf8_lossy(&body_a);
+        assert!(body_a.contains("ServiceUnavailable"), "expected ServiceUnavailable XML: {body_a}");
+        assert_eq!(calls_a.load(Ordering::SeqCst), 0, "fenced slot_a must not call inner S3 PUT");
+
+        let resp_a_get = svc_a
+            .clone()
+            .oneshot(make_req(Method::GET, "/bucket/key"))
+            .await
+            .expect("svc_a get");
+        assert_eq!(resp_a_get.status(), StatusCode::OK);
+        assert_eq!(calls_a.load(Ordering::SeqCst), 1, "GET must never be fenced");
+
+        let resp_a_admin = svc_a
+            .clone()
+            .oneshot(make_req(Method::POST, "/rustfs/admin/v3/pools/maintenance/exit"))
+            .await
+            .expect("svc_a admin post");
+        assert_eq!(resp_a_admin.status(), StatusCode::OK);
+        assert_eq!(calls_a.load(Ordering::SeqCst), 2, "control-plane admin POST must never be fenced");
+
+        let resp_b = svc_b
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_b put");
+        assert_eq!(resp_b.status(), StatusCode::OK, "unfenced slot_b must not be fenced by slot_a");
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+
+        let resp_u = svc_u
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_u put");
+        assert_eq!(
+            resp_u.status(),
+            StatusCode::OK,
+            "unregistered slot must not fall back to another instance's fence"
+        );
+        assert_eq!(calls_u.load(Ordering::SeqCst), 1);
+
+        // Conversely, fencing slot_b must fence svc_b while leaving unfenced slot_a
+        // and unregistered slot unaffected.
+        crate::pool_reload::set_cutover_write_fence_for_test(&slot_a, false);
+        crate::pool_reload::set_cutover_write_fence_for_test(&slot_b, true);
+
+        let resp_a2 = svc_a
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_a2 put");
+        assert_eq!(resp_a2.status(), StatusCode::OK, "unfenced slot_a must not be fenced by slot_b");
+        assert_eq!(calls_a.load(Ordering::SeqCst), 3);
+
+        let resp_b2 = svc_b
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_b2 put");
+        assert_eq!(resp_b2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1, "fenced slot_b must not invoke inner S3 PUT");
+
+        let resp_u2 = svc_u
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_u2 put");
+        assert_eq!(resp_u2.status(), StatusCode::OK);
+        assert_eq!(calls_u.load(Ordering::SeqCst), 2);
+
+        crate::pool_reload::unregister_runtime(&slot_a);
+        crate::pool_reload::unregister_runtime(&slot_b);
     }
 }

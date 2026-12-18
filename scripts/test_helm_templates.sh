@@ -206,6 +206,13 @@ grep -q 'RUSTFS_SCANNER_ALERT_EXCESS_VERSIONS: "100"' <<<"$scanner_config_output
 grep -q 'RUSTFS_SCANNER_ALERT_EXCESS_VERSION_SIZE: "1099511627776"' <<<"$scanner_config_output"
 grep -q 'RUSTFS_SCANNER_ALERT_EXCESS_FOLDERS: "65538"' <<<"$scanner_config_output"
 
+replication_upload_output=$(render_chart --set-string config.rustfs.replication.max_uploads_per_endpoint=4)
+grep -q 'RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT: "4"' <<<"$replication_upload_output"
+if grep -q 'RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT' <<<"$(render_chart)"; then
+  echo "RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT must not be rendered by default" >&2
+  exit 1
+fi
+
 target_store_output=$(render_chart --set config.rustfs.target_store_dir=/data/rustfs0/.rustfs)
 grep -q 'RUSTFS_TARGET_STORE_DIR: "/data/rustfs0/.rustfs"' <<<"$target_store_output"
 if grep -q 'RUSTFS_TARGET_STORE_DIR' <<<"$(render_chart)"; then
@@ -260,6 +267,86 @@ existing_output=$(helm template rustfs "$CHART_DIR" \
   --set secret.existingSecret=my-existing-secret)
 if grep -q "RUSTFS_ACCESS_KEY:" <<<"$existing_output"; then
   echo "existingSecret must suppress chart-managed Secret rendering" >&2
+  exit 1
+fi
+
+# Issue #16: rotating the credentials Secret must change the pod template
+# checksum in both workload modes so Helm triggers a rollout.
+standalone_checksum=$(render_standalone_deployment |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+standalone_rotated_access=$(render_standalone_deployment \
+  --set secret.rustfs.access_key=rotated-access-key |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+standalone_rotated_secret=$(render_standalone_deployment \
+  --set secret.rustfs.secret_key=rotated-secret-key |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+if [[ -z "$standalone_checksum" || "$standalone_checksum" == "null" ]]; then
+  echo "Standalone pods must carry a checksum/secret annotation" >&2
+  exit 1
+fi
+if [[ "$standalone_checksum" == "$standalone_rotated_access" ||
+      "$standalone_checksum" == "$standalone_rotated_secret" ]]; then
+  echo "Standalone checksum/secret must change when credentials rotate" >&2
+  exit 1
+fi
+
+distributed_checksum=$(render_distributed_statefulset |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+distributed_rotated_access=$(render_distributed_statefulset \
+  --set secret.rustfs.access_key=rotated-access-key |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+distributed_rotated_secret=$(render_distributed_statefulset \
+  --set secret.rustfs.secret_key=rotated-secret-key |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+if [[ -z "$distributed_checksum" || "$distributed_checksum" == "null" ]]; then
+  echo "Distributed pods must carry a checksum/secret annotation" >&2
+  exit 1
+fi
+if [[ "$distributed_checksum" == "$distributed_rotated_access" ||
+      "$distributed_checksum" == "$distributed_rotated_secret" ]]; then
+  echo "Distributed checksum/secret must change when credentials rotate" >&2
+  exit 1
+fi
+
+standalone_annotated=$(render_standalone_deployment \
+  --set-json 'podAnnotations={"storage.example.com/team":"platform"}')
+standalone_custom_annotation=$(
+  yq eval '.spec.template.metadata.annotations["storage.example.com/team"]' - <<<"$standalone_annotated"
+)
+standalone_annotated_checksum=$(
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' - <<<"$standalone_annotated"
+)
+if [[ "$standalone_custom_annotation" != "platform" ||
+      -z "$standalone_annotated_checksum" ||
+      "$standalone_annotated_checksum" == "null" ]]; then
+  echo "Standalone podAnnotations must be preserved alongside checksum/secret" >&2
+  exit 1
+fi
+
+distributed_annotated=$(render_distributed_statefulset \
+  --set-json 'podAnnotations={"storage.example.com/team":"platform"}')
+distributed_custom_annotation=$(
+  yq eval '.spec.template.metadata.annotations["storage.example.com/team"]' - <<<"$distributed_annotated"
+)
+distributed_annotated_checksum=$(
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' - <<<"$distributed_annotated"
+)
+if [[ "$distributed_custom_annotation" != "platform" ||
+      -z "$distributed_annotated_checksum" ||
+      "$distributed_annotated_checksum" == "null" ]]; then
+  echo "Distributed podAnnotations must be preserved alongside checksum/secret" >&2
+  exit 1
+fi
+
+existing_checksum=$(render_standalone_deployment \
+  --set secret.existingSecret=my-existing-secret |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+existing_other_checksum=$(render_standalone_deployment \
+  --set secret.existingSecret=other-existing-secret |
+  yq eval '.spec.template.metadata.annotations["checksum/secret"]' -)
+if [[ -z "$existing_checksum" || "$existing_checksum" == "null" ||
+      "$existing_checksum" == "$existing_other_checksum" ]]; then
+  echo "existingSecret pods must carry a checksum tied to the selected Secret" >&2
   exit 1
 fi
 
@@ -989,5 +1076,53 @@ external_ips_output=$(helm template rustfs "$CHART_DIR" \
   --set 'service.externalIPs[0]=203.0.113.1')
 if ! grep -A2 'externalIPs:' <<<"$external_ips_output" | grep -q '203.0.113.1'; then
   echo "service.externalIPs must contain 203.0.113.1" >&2
+  exit 1
+fi
+
+# extraContainers + service.extraPorts + ingress servicePort put a sidecar (e.g. an
+# oauth2-proxy gatekeeper) in front of the console.
+sidecar_args=(
+  --set 'extraContainers[0].name=gatekeeper'
+  --set 'extraContainers[0].image=quay.io/oauth2-proxy/oauth2-proxy:v7.15.6'
+  --set 'extraContainers[0].ports[0].name=oauth2-proxy'
+  --set 'extraContainers[0].ports[0].containerPort=4180'
+  --set 'service.extraPorts[0].name=gatekeeper'
+  --set 'service.extraPorts[0].port=4180'
+  --set 'service.extraPorts[0].targetPort=oauth2-proxy'
+  --set 'ingress.hosts[0].host=console.example.test'
+  --set 'ingress.hosts[0].paths[0].path=/'
+  --set 'ingress.hosts[0].paths[0].pathType=Prefix'
+  --set 'ingress.hosts[0].paths[0].servicePort=gatekeeper'
+)
+
+assert_sidecar_container() {
+  local output="$1" label="$2" names
+  names=$(yq eval '[.spec.template.spec.containers[].name] | join(" ")' - <<<"$output")
+  if [[ "$names" != "rustfs gatekeeper" ]]; then
+    echo "extraContainers must follow the rustfs container in $label, got '$names'" >&2
+    exit 1
+  fi
+}
+
+assert_sidecar_container "$(render_standalone_deployment "${sidecar_args[@]}")" "standalone Deployment"
+assert_sidecar_container "$(render_distributed_statefulset "${sidecar_args[@]}")" "distributed StatefulSet"
+
+sidecar_output=$(render_chart "${sidecar_args[@]}")
+sidecar_service_ports=$(yq eval 'select(.kind == "Service" and .metadata.name == "rustfs-svc") | [.spec.ports[] | .name + ":" + (.targetPort | tostring)] | join(" ")' - <<<"$sidecar_output" | sed '/^$/d')
+if [[ "$sidecar_service_ports" != "endpoint:9000 console:9001 gatekeeper:oauth2-proxy" ]]; then
+  echo "service.extraPorts must be appended to rustfs-svc, got '$sidecar_service_ports'" >&2
+  exit 1
+fi
+sidecar_ingress_port=$(yq eval 'select(.kind == "Ingress") | .spec.rules[0].http.paths[0].backend.service.port.name' - <<<"$sidecar_output" | sed '/^$/d')
+if [[ "$sidecar_ingress_port" != "gatekeeper" ]]; then
+  echo "ingress servicePort must select the extra Service port, got '$sidecar_ingress_port'" >&2
+  exit 1
+fi
+
+default_output=$(render_chart)
+default_containers=$(yq eval 'select(.kind == "Deployment") | [.spec.template.spec.containers[].name] | join(" ")' - <<<"$default_output" | sed '/^$/d')
+default_service_ports=$(yq eval 'select(.kind == "Service" and .metadata.name == "rustfs-svc") | [.spec.ports[].name] | join(" ")' - <<<"$default_output" | sed '/^$/d')
+if [[ "$default_containers" != "rustfs" || "$default_service_ports" != "endpoint console" ]]; then
+  echo "Without extraContainers/extraPorts the pod must keep only rustfs and rustfs-svc only endpoint/console" >&2
   exit 1
 fi

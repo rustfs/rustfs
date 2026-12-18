@@ -39,7 +39,6 @@ use rustfs_config::{
     EnableState, MQTT_TLS_CA, MQTT_TLS_CLIENT_CERT, MQTT_TLS_CLIENT_KEY, MQTT_TLS_TRUST_LEAF_AS_CA, MQTT_WS_PATH_ALLOWLIST,
 };
 use rustfs_tls_runtime::{load_certs, load_private_key};
-use rustls::ClientConfig;
 use std::fmt;
 use std::sync::Arc;
 use std::{
@@ -241,14 +240,14 @@ fn build_root_store(ca_path: &str, trust_leaf_as_ca: bool) -> Result<rustls::Roo
 }
 
 fn build_mqtt_tls_transport(broker: &Url, tls: &MQTTTlsConfig) -> Result<Transport, TargetError> {
-    super::ensure_rustls_provider_installed()?;
+    let builder = rustfs_tls_runtime::client_config_builder().map_err(|error| TargetError::Configuration(error.to_string()))?;
 
     let client_config = match tls
         .policy
         .ok_or_else(|| TargetError::Configuration("Secure MQTT schemes require an explicit tls_policy".to_string()))?
     {
         MQTTTlsPolicy::SystemCa => {
-            let builder = ClientConfig::builder()
+            let builder = builder
                 .with_native_roots()
                 .map_err(|e| TargetError::Configuration(format!("Failed to load native root certificates: {e}")))?;
 
@@ -265,7 +264,7 @@ fn build_mqtt_tls_transport(broker: &Url, tls: &MQTTTlsConfig) -> Result<Transpo
             }
         }
         MQTTTlsPolicy::CustomCa => {
-            let builder = ClientConfig::builder().with_root_certificates(build_root_store(&tls.ca_path, tls.trust_leaf_as_ca)?);
+            let builder = builder.with_root_certificates(build_root_store(&tls.ca_path, tls.trust_leaf_as_ca)?);
 
             if tls.client_cert_path.is_empty() {
                 builder.with_no_client_auth()

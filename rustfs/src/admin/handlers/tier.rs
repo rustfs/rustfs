@@ -26,11 +26,12 @@ use crate::admin::storage_api::tier::{
 use crate::{
     admin::runtime_sources::{current_daily_tier_stats, current_notification_system, current_tier_config_handle},
     admin::{
-        auth::authorize_admin_envelope,
+        auth::{AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_context_and_scope},
         router::{AdminOperation, S3Router},
     },
     server::ADMIN_PREFIX,
 };
+use futures::future::BoxFuture;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, StatusCode, Uri};
 use hyper::Method;
@@ -45,6 +46,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 const LOG_COMPONENT_ADMIN: &str = "admin";
 const LOG_SUBSYSTEM_TIER: &str = "tier";
@@ -234,8 +236,18 @@ fn tier_admin_custom_error_response(err: &AdminError) -> S3Error {
     response
 }
 
+fn tier_proof_error_response(err: &AdminError) -> Option<S3Error> {
+    matches!(
+        err.code.as_str(),
+        "TierMutationCancelled" | "TierProofStalled" | "TierMutationCleanupPending"
+    )
+    .then(|| tier_admin_custom_error_response(err))
+}
+
 fn clear_tier_error_response(err: &AdminError) -> S3Error {
-    S3Error::with_message(S3ErrorCode::Custom("TierClearFailed".into()), format!("tier clear failed. {err}"))
+    tier_proof_error_response(err).unwrap_or_else(|| {
+        S3Error::with_message(S3ErrorCode::Custom("TierClearFailed".into()), format!("tier clear failed. {err}"))
+    })
 }
 
 fn decode_mutation_tier_name(params: &Params<'_, '_>) -> S3Result<String> {
@@ -298,6 +310,24 @@ pub fn register_tier_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
         Method::POST,
         format!("{}{}", ADMIN_PREFIX, "/v3/tier/{tier}/cleanup-retry").as_str(),
         AdminOperation(&RetryTierCleanup {}),
+    )?;
+
+    r.insert(
+        Method::GET,
+        format!("{ADMIN_PREFIX}/v3/tier/{{tier}}/mutation").as_str(),
+        AdminOperation(&GetTierMutation {}),
+    )?;
+
+    r.insert(
+        Method::GET,
+        format!("{ADMIN_PREFIX}/v3/tier/{{tier}}/mutations/{{mutation_id}}").as_str(),
+        AdminOperation(&GetTierMutation {}),
+    )?;
+
+    r.insert(
+        Method::DELETE,
+        format!("{ADMIN_PREFIX}/v3/tier/{{tier}}/mutations/{{mutation_id}}").as_str(),
+        AdminOperation(&CancelTierMutation {}),
     )?;
 
     r.insert(
@@ -519,7 +549,9 @@ impl Operation for EditTier {
         let tier_config_mgr_handle = current_tier_config_handle();
         if let Err(update_err) = TierConfigMgr::edit_and_save(&tier_config_mgr_handle, store, &tier_name, creds).await {
             let err = tier_mutation_error(update_err, "edit_tier", "TierEditFailed")?;
-            return if err.code == ERR_TIER_NOT_FOUND.code {
+            return if let Some(response) = tier_proof_error_response(&err) {
+                Err(response)
+            } else if err.code == ERR_TIER_NOT_FOUND.code {
                 Err(S3Error::with_message(S3ErrorCode::Custom("TierNotFound".into()), "tier not found"))
             } else if err.code == ERR_TIER_MISSING_CREDENTIALS.code {
                 Err(S3Error::with_message(
@@ -637,7 +669,9 @@ impl Operation for RemoveTier {
         let tier_config_mgr_handle = current_tier_config_handle();
         if let Err(update_err) = TierConfigMgr::remove_and_save(&tier_config_mgr_handle, store, &tier_name, force).await {
             let err = tier_mutation_error(update_err, "remove_tier", "TierRemoveFailed")?;
-            return if err.code == ERR_TIER_NOT_FOUND.code {
+            return if let Some(response) = tier_proof_error_response(&err) {
+                Err(response)
+            } else if err.code == ERR_TIER_NOT_FOUND.code {
                 Err(S3Error::with_message(S3ErrorCode::Custom("TierNotFound".into()), "tier not found"))
             } else if let Some(response) = tier_backend_error_response(&err) {
                 warn!(
@@ -675,6 +709,97 @@ impl Operation for RemoveTier {
         header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
         Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
     }
+}
+
+pub struct GetTierMutation {}
+
+#[async_trait::async_trait]
+impl Operation for GetTierMutation {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
+        authorize_admin_envelope_with_context_and_scope(
+            req.envelope(),
+            vec![Action::AdminAction(AdminAction::ListTierAction)],
+            AdminResourceScope::bucket_object("", ""),
+        )
+        .await?;
+        let tier = tier_mutation_name(&params)?;
+        let id = params.get("mutation_id").map(parse_tier_mutation_id).transpose()?;
+        let store = object_store_from_envelope(req.envelope())
+            .ok_or_else(|| s3_error!(InternalError, "object store is not initialized"))?;
+        let status = TierConfigMgr::proof_mutation(store, &tier, id, false)
+            .await
+            .map_err(|error| tier_admin_custom_error_response(&error))?;
+        tier_diagnostic_response(StatusCode::OK, &status)
+    }
+}
+
+pub struct CancelTierMutation {}
+
+#[async_trait::async_trait]
+impl Operation for CancelTierMutation {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
+        authorize_admin_envelope_with_context_and_scope(
+            req.envelope(),
+            vec![Action::AdminAction(AdminAction::SetTierAction)],
+            AdminResourceScope::bucket_object("", ""),
+        )
+        .await?;
+        let tier = tier_mutation_name(&params)?;
+        let id = parse_tier_mutation_id(params.get("mutation_id").unwrap_or_default())?;
+        let store = object_store_from_envelope(req.envelope())
+            .ok_or_else(|| s3_error!(InternalError, "object store is not initialized"))?;
+        let status = TierConfigMgr::proof_mutation(store, &tier, Some(id), true)
+            .await
+            .map_err(|error| tier_admin_custom_error_response(&error))?;
+        let response_status = if status.is_cancelling() {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::OK
+        };
+        tier_diagnostic_response(response_status, &status)
+    }
+}
+
+fn tier_mutation_name(params: &Params<'_, '_>) -> S3Result<String> {
+    let encoded = params
+        .get("tier")
+        .ok_or_else(|| s3_error!(InvalidArgument, "missing tier path parameter"))?;
+    // The byte decoder preserves incomplete or malformed escapes literally.
+    // Reject them before resolving the name of an installed tier.
+    let mut bytes = encoded.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%'
+            && !(bytes.next().is_some_and(|byte| byte.is_ascii_hexdigit())
+                && bytes.next().is_some_and(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Err(s3_error!(InvalidArgument, "invalid tier path parameter"));
+        }
+    }
+    let tier = percent_decode_str(encoded)
+        .decode_utf8()
+        .map_err(|_| s3_error!(InvalidArgument, "invalid tier path parameter"))?;
+    if tier.trim().is_empty() {
+        return Err(s3_error!(InvalidArgument, "empty tier path parameter"));
+    }
+    Ok(tier.into_owned())
+}
+
+fn parse_tier_mutation_id(raw_id: &str) -> S3Result<Uuid> {
+    let invalid_id = || s3_error!(InvalidArgument, "invalid tier mutation ID");
+    if raw_id.len() != uuid::fmt::Hyphenated::LENGTH {
+        return Err(invalid_id());
+    }
+    let id = Uuid::parse_str(raw_id).map_err(|_| invalid_id())?;
+    if id.is_nil() {
+        return Err(invalid_id());
+    }
+    Ok(id)
 }
 
 pub struct CheckTierDeletion {}
@@ -740,10 +865,19 @@ impl Operation for VerifyTier {
             .await
             .map_err(map_tier_verify_error)?;
 
+        let tier_config = {
+            let tier_config_mgr = tier_config_mgr_handle.read().await;
+            tier_config_mgr
+                .get(&tier)
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::Custom("TierNotFound".into()), "tier not found!"))?
+        };
+        let data = serde_json::to_vec(&tier_config)
+            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("marshal tier err {e}")))?;
+
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        header.insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 
@@ -896,20 +1030,22 @@ impl Operation for GetTierInfo {
 /// the members that answer. Neither source can stand in for the other, so a
 /// failure in one leaves the other's fields populated and says so in its own
 /// status.
-async fn tier_stats_body(store: Option<Arc<ECStore>>, tier_name: Option<&str>) -> TierStatsBodyV2 {
-    let (inventory_status, inventory) = tier_inventory(store).await;
-    let activity = cluster_tier_daily_stats().await;
-    let tier_types = {
-        let tier_config_mgr_handle = current_tier_config_handle();
-        let tier_config_mgr = tier_config_mgr_handle.read().await;
-        tier_config_mgr
-            .list_tiers()
-            .into_iter()
-            .map(|tier| (tier.name, tier.tier_type))
-            .collect()
-    };
+fn tier_stats_body<'a>(store: Option<Arc<ECStore>>, tier_name: Option<&'a str>) -> BoxFuture<'a, TierStatsBodyV2> {
+    Box::pin(async move {
+        let (inventory_status, inventory) = tier_inventory(store).await;
+        let activity = cluster_tier_daily_stats().await;
+        let tier_types = {
+            let tier_config_mgr_handle = current_tier_config_handle();
+            let tier_config_mgr = tier_config_mgr_handle.read().await;
+            tier_config_mgr
+                .list_tiers()
+                .into_iter()
+                .map(|tier| (tier.name, tier.tier_type))
+                .collect()
+        };
 
-    assemble_tier_stats_body(tier_types, inventory_status, inventory, activity, tier_name)
+        assemble_tier_stats_body(tier_types, inventory_status, inventory, activity, tier_name)
+    })
 }
 
 /// Join the configured tiers, the stored inventory and the rolling activity
@@ -975,66 +1111,70 @@ fn tier_stats_wants_legacy_format(query: &TierStatsQuery) -> S3Result<bool> {
 /// Without a notification system this process is the whole cluster it can
 /// speak for, so its own ring is reported as a complete single-member result
 /// rather than as a cluster total it cannot prove.
-async fn cluster_tier_daily_stats() -> ClusterTierDailyStats {
-    let local = current_daily_tier_stats();
-    match current_notification_system() {
-        Some(notification_sys) => notification_sys.tier_daily_stats(local).await,
-        None => ClusterTierDailyStats {
-            stats: local,
-            nodes_reporting: 1,
-            nodes_expected: 1,
-            unavailable_nodes: Vec::new(),
-        },
-    }
+fn cluster_tier_daily_stats() -> BoxFuture<'static, ClusterTierDailyStats> {
+    Box::pin(async move {
+        let local = current_daily_tier_stats();
+        match current_notification_system() {
+            Some(notification_sys) => notification_sys.tier_daily_stats(local).await,
+            None => ClusterTierDailyStats {
+                stats: local,
+                nodes_reporting: 1,
+                nodes_expected: 1,
+                unavailable_nodes: Vec::new(),
+            },
+        }
+    })
 }
 
-async fn tier_inventory(store: Option<Arc<ECStore>>) -> (TierInventoryStatusBody, HashMap<String, TierStats>) {
-    let Some(store) = store else {
-        return (
-            TierInventoryStatusBody {
-                status: "unavailable",
-                updated_at: None,
-                detail: Some("object store is not initialized".to_string()),
-            },
-            HashMap::new(),
-        );
-    };
+fn tier_inventory(store: Option<Arc<ECStore>>) -> BoxFuture<'static, (TierInventoryStatusBody, HashMap<String, TierStats>)> {
+    Box::pin(async move {
+        let Some(store) = store else {
+            return (
+                TierInventoryStatusBody {
+                    status: "unavailable",
+                    updated_at: None,
+                    detail: Some("object store is not initialized".to_string()),
+                },
+                HashMap::new(),
+            );
+        };
 
-    match crate::admin::storage_api::data_usage::load_admin_data_usage_from_backend_cached(store).await {
-        Err(err) => (
-            TierInventoryStatusBody {
-                status: "unavailable",
-                updated_at: None,
-                detail: Some(format!("usage snapshot could not be read: {err}")),
-            },
-            HashMap::new(),
-        ),
-        Ok(usage) => {
-            let updated_at = usage.last_update.and_then(|updated| {
-                OffsetDateTime::from(updated)
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .ok()
-            });
-            match usage.tier_stats {
-                Some(tier_stats) => (
-                    TierInventoryStatusBody {
-                        status: "accounted",
-                        updated_at,
-                        detail: None,
-                    },
-                    tier_stats.tiers,
-                ),
-                None => (
-                    TierInventoryStatusBody {
-                        status: "not-accounted",
-                        updated_at,
-                        detail: Some("the persisted usage snapshot carries no per-tier accounting".to_string()),
-                    },
-                    HashMap::new(),
-                ),
+        match crate::admin::storage_api::data_usage::load_admin_data_usage_from_backend_cached(store).await {
+            Err(err) => (
+                TierInventoryStatusBody {
+                    status: "unavailable",
+                    updated_at: None,
+                    detail: Some(format!("usage snapshot could not be read: {err}")),
+                },
+                HashMap::new(),
+            ),
+            Ok(usage) => {
+                let updated_at = usage.last_update.and_then(|updated| {
+                    OffsetDateTime::from(updated)
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .ok()
+                });
+                match usage.tier_stats {
+                    Some(tier_stats) => (
+                        TierInventoryStatusBody {
+                            status: "accounted",
+                            updated_at,
+                            detail: None,
+                        },
+                        tier_stats.tiers,
+                    ),
+                    None => (
+                        TierInventoryStatusBody {
+                            status: "not-accounted",
+                            updated_at,
+                            detail: Some("the persisted usage snapshot carries no per-tier accounting".to_string()),
+                        },
+                        HashMap::new(),
+                    ),
+                }
             }
         }
-    }
+    })
 }
 
 fn format_rfc3339(at: OffsetDateTime) -> Option<String> {
@@ -1227,6 +1367,7 @@ mod tests {
     use crate::admin::storage_api::bucket::lifecycle::tier_last_day_stats::LastDayTierStats;
     use http::Uri;
     use matchit::Router;
+    use proptest::prelude::*;
 
     #[test]
     fn wasabi_payload_name_requires_nested_configuration() {
@@ -1461,11 +1602,108 @@ mod tests {
     }
 
     #[test]
+    fn tier_mutation_id_rejects_malformed_nil_and_non_hyphenated_ids() {
+        let valid = "ea11f9c5-a96d-41ed-aca2-f3860dfb8e48";
+        assert_eq!(parse_tier_mutation_id(valid).expect("valid UUID").to_string(), valid);
+        for invalid in [
+            "",
+            "00000000-0000-0000-0000-000000000000",
+            "ea11f9c5a96d41edaca2f3860dfb8e48",
+            "ea11f9c5-a96d-41ed-aca2-f3860dfb8e4x",
+            "%2e%2e",
+        ] {
+            assert_eq!(parse_tier_mutation_id(invalid).unwrap_err().code(), &S3ErrorCode::InvalidArgument);
+        }
+    }
+
+    fn mutation_tier_from_segment(segment: &str) -> S3Result<String> {
+        let mut router = Router::new();
+        router.insert("/{tier}", ()).expect("test tier route");
+        let path = format!("/{segment}");
+        tier_mutation_name(&router.at(&path).expect("test tier path").params)
+    }
+
+    #[test]
+    fn tier_mutation_name_rejects_incomplete_escapes_and_missing_parameters() {
+        for segment in ["COLD%", "COLD%0", "COLD%%41", "COLD%C3%28", "%20%09%0A", "%E3%80%80"] {
+            assert_eq!(mutation_tier_from_segment(segment).unwrap_err().code(), &S3ErrorCode::InvalidArgument);
+        }
+        assert_eq!(tier_mutation_name(&Params::new()).unwrap_err().code(), &S3ErrorCode::InvalidArgument);
+    }
+
+    proptest! {
+        #[test]
+        fn tier_mutation_ids_require_exact_hyphenated_length(
+            raw in prop_oneof!["[a-f0-9-]{0,35}", "[a-f0-9-]{37,128}"],
+        ) {
+            let result = parse_tier_mutation_id(&raw).map_err(|err| err.code().clone());
+            prop_assert_eq!(result, Err(S3ErrorCode::InvalidArgument));
+        }
+
+        #[test]
+        fn tier_mutation_ids_round_trip_and_reject_malformed_equal_lengths(bytes in any::<[u8; 16]>(), index in 0..36usize) {
+            let id = Uuid::from_bytes(bytes);
+            prop_assume!(!id.is_nil());
+            let mut path = id.hyphenated().to_string();
+            let result = parse_tier_mutation_id(&path).map_err(|err| err.code().clone());
+            prop_assert_eq!(result, Ok(id));
+            path.replace_range(index..index + 1, "g");
+            let result = parse_tier_mutation_id(&path).map_err(|err| err.code().clone());
+            prop_assert_eq!(result, Err(S3ErrorCode::InvalidArgument));
+        }
+
+        #[test]
+        fn tier_mutation_names_round_trip_percent_encoded_utf8(name in prop::collection::vec(any::<char>(), 1..32)) {
+            let name: String = name.into_iter().collect();
+            prop_assume!(!name.trim().is_empty());
+            let encoded: String = name.bytes().map(|byte| format!("%{byte:02X}")).collect();
+            let result = mutation_tier_from_segment(&encoded).map_err(|err| err.code().clone());
+            prop_assert_eq!(result, Ok(name));
+        }
+
+        #[test]
+        fn tier_mutation_names_reject_invalid_escapes_utf8_and_blank_segments(
+            suffix in "[g-zG-Z]{1,12}",
+            invalid_byte in prop_oneof![0x80u8..=0xBF, 0xC0u8..=0xC1, 0xF5u8..=0xFF],
+            spaces in prop::collection::vec(prop::sample::select(vec!["%20", "%09", "%0A", "%0D"]), 1..32),
+        ) {
+            for segment in [format!("COLD%{suffix}"), format!("COLD%{invalid_byte:02X}"), spaces.concat()] {
+                let result = mutation_tier_from_segment(&segment).map_err(|err| err.code().clone());
+                prop_assert_eq!(result, Err(S3ErrorCode::InvalidArgument));
+            }
+        }
+    }
+
+    #[test]
+    fn tier_mutation_exit_errors_preserve_the_wire_contract() {
+        for (code, status) in [
+            ("TierMutationCancelled", StatusCode::CONFLICT),
+            ("TierProofStalled", StatusCode::GATEWAY_TIMEOUT),
+            ("TierMutationCleanupPending", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let err = AdminError::new(code, "reference proof stopped", status);
+            for response in [
+                tier_proof_error_response(&err).expect("proof exit must preserve the error code"),
+                clear_tier_error_response(&err),
+            ] {
+                assert_eq!(response.code(), &S3ErrorCode::Custom(code.into()));
+                assert_eq!(response.status_code(), Some(status));
+            }
+        }
+        assert!(tier_proof_error_response(&ERR_TIER_BACKEND_IN_USE).is_none());
+    }
+
+    #[test]
     fn tier_deletion_routes_register_with_existing_tier_routes() {
         let mut router = S3Router::default();
         register_tier_route(&mut router).expect("diagnostics must coexist with legacy verify, edit and remove routes");
         assert!(router.contains_route(Method::GET, &format!("{ADMIN_PREFIX}/v3/tier/WARM/deletion-check")));
         assert!(router.contains_route(Method::POST, &format!("{ADMIN_PREFIX}/v3/tier/WARM/cleanup-retry")));
+        assert!(router.contains_route(Method::GET, &format!("{ADMIN_PREFIX}/v3/tier/WARM/mutation")));
+        assert!(!router.contains_route(Method::DELETE, &format!("{ADMIN_PREFIX}/v3/tier/WARM/mutation")));
+        let mutation = format!("{ADMIN_PREFIX}/v3/tier/WARM/mutations/ea11f9c5-a96d-41ed-aca2-f3860dfb8e48");
+        assert!(router.contains_route(Method::GET, &mutation));
+        assert!(router.contains_route(Method::DELETE, &mutation));
         assert!(router.contains_route(Method::GET, &format!("{ADMIN_PREFIX}/v3/tier/WARM")));
         assert!(router.contains_route(Method::DELETE, &format!("{ADMIN_PREFIX}/v3/tier/WARM")));
     }
@@ -1865,6 +2103,20 @@ mod tests {
         assert_missing_credentials(&VerifyTier {}, Method::GET, "/rustfs/admin/v3/tier/WARM", "authentication required").await;
         assert_missing_credentials(&GetTierInfo {}, Method::GET, "/rustfs/admin/v3/tier-stats", "get cred failed").await;
         assert_missing_credentials(&ClearTier {}, Method::DELETE, "/rustfs/admin/v3/tiers", "authentication required").await;
+        assert_missing_credentials(
+            &GetTierMutation {},
+            Method::GET,
+            "/rustfs/admin/v3/tier/WARM/mutation",
+            "authentication required",
+        )
+        .await;
+        assert_missing_credentials(
+            &CancelTierMutation {},
+            Method::DELETE,
+            "/rustfs/admin/v3/tier/WARM/mutations/invalid",
+            "authentication required",
+        )
+        .await;
     }
 
     fn source_block<'a>(production: &'a str, marker: &str) -> &'a str {
@@ -1882,7 +2134,8 @@ mod tests {
 
     fn assert_shared_gate_wiring(block: &str, item: &str, actions: &[&str], binds_credentials: bool) {
         assert_eq!(
-            block.matches("authorize_admin_envelope(").count(),
+            block.matches("authorize_admin_envelope(").count()
+                + block.matches("authorize_admin_envelope_with_context_and_scope(").count(),
             1,
             "{item} must use exactly one shared gate"
         );
@@ -1916,11 +2169,19 @@ mod tests {
             ("VerifyTier", "ListTierAction"),
             ("CheckTierDeletion", "ListTierAction"),
             ("RetryTierCleanup", "SetTierAction"),
+            ("GetTierMutation", "ListTierAction"),
+            ("CancelTierMutation", "SetTierAction"),
             ("GetTierInfo", "ListTierAction"),
             ("ClearTier", "SetTierAction"),
         ] {
             let block = source_block(production, &format!("impl Operation for {handler}"));
             assert_shared_gate_wiring(block, handler, &[action], false);
+        }
+
+        for handler in ["GetTierMutation", "CancelTierMutation"] {
+            let block = source_block(production, &format!("impl Operation for {handler}"));
+            assert!(block.contains("authorize_admin_envelope_with_context_and_scope("));
+            assert!(block.contains("object_store_from_envelope(req.envelope())"));
         }
 
         assert!(!production.contains("check_key_valid(get_session_token"));

@@ -53,11 +53,10 @@ use super::storage_api::object_usecase::bucket::{
     replication::{
         DeleteReplicationConfigSnapshot, REPLICATE_INCOMING_DELETE, ReplicationStatusType, commit_force_delete_intent,
         delete_replication_state_from_config, delete_replication_version_id, deleted_object_has_pending_replication_delete,
-        force_delete_target_set, get_read_proxy_targets, has_active_delete_rule, has_site_replication_shaped_rule,
-        load_delete_config_snapshot, must_replicate_object, persist_force_delete_intent, record_replication_proxy,
-        replica_delete_fanout_state_from_config, schedule_object_replication, schedule_replication_delete,
-        schedule_replication_deletes, set_deleted_object_replication_state, should_schedule_delete_replication,
-        should_use_existing_delete_replication_info,
+        force_delete_target_set, has_active_delete_rule, has_site_replication_shaped_rule, load_delete_config_snapshot,
+        must_replicate_object, persist_force_delete_intent, record_replication_proxy, replica_delete_fanout_state_from_config,
+        schedule_object_replication, schedule_replication_delete, schedule_replication_deletes,
+        set_deleted_object_replication_state, should_schedule_delete_replication, should_use_existing_delete_replication_info,
     },
     tagging::decode_tags,
     validate_restore_request,
@@ -94,9 +93,11 @@ use super::storage_api::object_usecase::object_cache::GetObjectBodySource;
 #[cfg(test)]
 use super::storage_api::object_usecase::object_cache::lookup_get_object_body_cache_hook;
 use super::storage_api::object_usecase::object_cache::{GetObjectBodyCacheHookLookup, get_object_body_cache_plaintext_len};
+#[cfg(test)]
+use super::storage_api::object_usecase::options::filter_object_metadata;
 use super::storage_api::object_usecase::options::{
-    copy_dst_opts_with_replication_authorization, copy_src_opts, del_opts_with_versioning, extract_metadata,
-    extract_metadata_from_mime_with_object_name, filter_object_metadata, get_content_sha256_with_query, get_opts,
+    collect_object_metadata_btree, copy_dst_opts_with_replication_authorization, copy_src_opts, del_opts_with_versioning,
+    extract_metadata, extract_metadata_from_mime_with_object_name, get_content_sha256_with_query, get_opts,
     has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
     preserve_unclassified_user_metadata, put_opts_with_replication_authorization, validate_archive_content_encoding,
 };
@@ -141,7 +142,7 @@ use crate::error::ApiError;
 use crate::shared_types::convert_ecstore_object_info;
 use crate::table_catalog;
 use bytes::{BufMut as _, Bytes, BytesMut};
-use futures::{Stream, StreamExt};
+use futures::{FutureExt as _, Stream, StreamExt};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use md5::{Digest as Md5Digest, Md5};
 use metrics::{counter, histogram};
@@ -384,6 +385,28 @@ impl DefaultObjectUsecase {
             .unwrap_or_else(|| RustFSBufferConfig::default().base_config.default_unknown)
     }
 
+    async fn recover_quota_before_copy_locks(&self, bucket: &str) -> rustfs_s3_types::S3Result<()> {
+        if let Some(metadata_sys) = self.bucket_metadata_sys()
+            && let Err(err) = QuotaChecker::new(metadata_sys).recover_quota_before_copy(bucket).await
+        {
+            map_quota_check_outcome(bucket, Err(err))?;
+        }
+        Ok(())
+    }
+
+    async fn check_bucket_quota_at_write_ingress(
+        &self,
+        bucket: &str,
+        op: QuotaOperation,
+        size: u64,
+    ) -> rustfs_s3_types::S3Result<Option<QuotaCheckResult>> {
+        let Some(metadata_sys) = self.bucket_metadata_sys() else {
+            return Ok(None);
+        };
+        let checker = QuotaChecker::new(metadata_sys);
+        map_quota_check_outcome(bucket, checker.check_quota_at_write_ingress(bucket, op, size).await).map(Some)
+    }
+
     async fn check_bucket_quota(
         &self,
         bucket: &str,
@@ -404,10 +427,8 @@ impl DefaultObjectUsecase {
         envelope: crate::app::RequestEnvelope,
         input: SelectObjectContentInput,
     ) -> rustfs_s3_types::S3Result<crate::app::Answered<SelectObjectContentOutput>> {
-        if let Some(context) = &self.context {
-            let _ = context.object_store();
-        }
-
-        Box::pin(crate::app::select_object::execute_select_object_content(envelope, input)).await
+        crate::app::select_object::execute_select_object_content(envelope, input)
+            .boxed()
+            .await
     }
 }

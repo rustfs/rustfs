@@ -169,10 +169,13 @@ impl ObjectDataCacheAdapter {
     /// Executes an engine-level object invalidation.
     pub(crate) async fn invalidate_object(
         &self,
-        identity: ObjectDataCacheIdentity,
+        bucket: &str,
+        object: &str,
         reason: ObjectDataCacheInvalidationReason,
     ) -> ObjectDataCacheInvalidationResult {
-        self.cache.invalidate_object(identity, reason).await
+        self.cache
+            .invalidate_object_with(|| ObjectDataCacheIdentity::new(bucket, object), reason)
+            .await
     }
 
     /// Executes an engine-level prefix invalidation (ODC-27).
@@ -202,6 +205,11 @@ impl ObjectDataCacheAdapter {
     /// Current cache statistics snapshot (ODC-C2 admin stats).
     pub(crate) fn stats(&self) -> ObjectDataCacheStatsSnapshot {
         self.cache.stats()
+    }
+
+    /// Upper bound on cached entries derived from configured weighted capacity.
+    pub(crate) fn max_entries(&self) -> u64 {
+        self.cache.max_entries()
     }
 
     /// Configured runtime mode (ODC-C2 admin stats).

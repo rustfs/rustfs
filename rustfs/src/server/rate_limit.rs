@@ -606,7 +606,9 @@ where
     }
 
     fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
-        if is_rate_limit_exempt_path(req.uri().path()) {
+        if is_rate_limit_exempt_path(req.uri().path())
+            && !super::layer::is_health_bucket_request(req.method(), req.uri(), req.headers())
+        {
             return Either::Left(self.inner.call(req));
         }
 
@@ -1036,6 +1038,11 @@ mod tests {
         for _ in 0..5 {
             let resp = service.call(request_from(ip(1), "/health/ready")).await.expect("ok");
             assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        for expected in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+            let listing = request_from(ip(1), "/health?list-type=2");
+            assert_eq!(service.call(listing).await.expect("listing").status(), expected);
         }
     }
 

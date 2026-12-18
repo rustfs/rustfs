@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use futures::future::BoxFuture;
 use rustfs_credentials::Credentials;
 use rustfs_iam::{store::Store, sys::IamSys};
 use rustfs_policy::policy::{
@@ -145,13 +146,16 @@ pub(crate) fn primary_action(operation: Operation) -> S3VectorsAction {
         Operation::TagResource => A::TagResourceAction,
         Operation::UntagResource => A::UntagResourceAction,
         Operation::UpdateIndexMode => A::UpdateIndexModeAction,
+        Operation::UpdateMetadataConfiguration => A::UpdateMetadataConfigurationAction,
     }
 }
 
 pub(crate) fn required_actions(request: &Request) -> Vec<S3VectorsAction> {
     let mut actions = vec![primary_action(request.operation())];
     let additional = match request {
-        Request::QueryVectors(input) if input.filter.is_some() || input.return_metadata == Some(true) => {
+        Request::QueryVectors(input)
+            if input.query_texts.is_some() || input.filter.is_some() || input.return_metadata == Some(true) =>
+        {
             Some(S3VectorsAction::GetVectorsAction)
         }
         Request::ListVectors(input) if input.return_data == Some(true) || input.return_metadata == Some(true) => {
@@ -238,6 +242,7 @@ pub(crate) fn validate_target(request: &Request, target: &VectorTarget<'_>, regi
         Request::PutVectors(input) => index_input!(input),
         Request::QueryVectors(input) => index_input!(input),
         Request::UpdateIndexMode(input) => index_input!(input),
+        Request::UpdateMetadataConfiguration(input) => index_input!(input),
         Request::ListTagsForResource(input) => {
             matches!(target, VectorTarget::Bucket(_) | VectorTarget::Index { .. })
                 && input.resource_arn == resource_arn(region, bucket, index)
@@ -356,49 +361,51 @@ pub(crate) fn validate_private_bucket_policy(policy: &BucketPolicy) -> Result<()
 /// This function must be called again after every guard reacquisition, and on every page.
 /// Success proves the complete IAM/resource-policy decision. KMS preflight and the Managed
 /// capability must still be completed before any Dataset/cache/file access.
-pub(crate) async fn authorize_with_iam<T: Store>(
-    iam: &IamSys<T>,
-    credentials: &Credentials,
+pub(crate) fn authorize_with_iam<'a, T: Store>(
+    iam: &'a IamSys<T>,
+    credentials: &'a Credentials,
     root_identity_or_parent: bool,
-    request: &Request,
-    target: &VectorTarget<'_>,
-    region: &str,
+    request: &'a Request,
+    target: &'a VectorTarget<'a>,
+    region: &'a str,
     common_conditions: HashMap<String, Vec<String>>,
-) -> Result<(), VectorAccessError> {
-    if !credentials.is_valid() || credentials.access_key.is_empty() {
-        return Err(VectorAccessError::Denied);
-    }
-    if (credentials.is_temp() || credentials.is_service_account() || !credentials.parent_user.is_empty())
-        && credentials
-            .claims
-            .as_ref()
-            .and_then(|claims| claims.get("parent"))
-            .and_then(serde_json::Value::as_str)
-            != Some(credentials.parent_user.as_str())
-    {
-        return Err(VectorAccessError::Denied);
-    }
-    let conditions = vector_conditions(common_conditions, request, target, region)?;
-    let (bucket, object) = target.names();
-    let empty_claims = HashMap::new();
-    for action in required_actions(request) {
-        let args = Args {
-            account: &credentials.access_key,
-            groups: &credentials.groups,
-            action: Action::S3VectorsAction(action),
-            bucket,
-            object,
-            conditions: &conditions,
-            is_owner: root_identity_or_parent,
-            claims: credentials.claims.as_ref().unwrap_or(&empty_claims),
-            deny_only: false,
-        };
-        let policy = target.bucket().and_then(|bucket| bucket.policy.as_ref());
-        if !iam.is_allowed_with_resource_policy(&args, policy).await? {
+) -> BoxFuture<'a, Result<(), VectorAccessError>> {
+    Box::pin(async move {
+        if !credentials.is_valid() || credentials.access_key.is_empty() {
             return Err(VectorAccessError::Denied);
         }
-    }
-    Ok(())
+        if (credentials.is_temp() || credentials.is_service_account() || !credentials.parent_user.is_empty())
+            && credentials
+                .claims
+                .as_ref()
+                .and_then(|claims| claims.get("parent"))
+                .and_then(serde_json::Value::as_str)
+                != Some(credentials.parent_user.as_str())
+        {
+            return Err(VectorAccessError::Denied);
+        }
+        let conditions = vector_conditions(common_conditions, request, target, region)?;
+        let (bucket, object) = target.names();
+        let empty_claims = HashMap::new();
+        for action in required_actions(request) {
+            let args = Args {
+                account: &credentials.access_key,
+                groups: &credentials.groups,
+                action: Action::S3VectorsAction(action),
+                bucket,
+                object,
+                conditions: &conditions,
+                is_owner: root_identity_or_parent,
+                claims: credentials.claims.as_ref().unwrap_or(&empty_claims),
+                deny_only: false,
+            };
+            let policy = target.bucket().and_then(|bucket| bucket.policy.as_ref());
+            if !iam.is_allowed_with_resource_policy(&args, policy).await? {
+                return Err(VectorAccessError::Denied);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Keeps the exact DTO and Catalog identity across the authorization/use boundary.

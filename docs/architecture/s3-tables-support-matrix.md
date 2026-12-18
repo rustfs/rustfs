@@ -3,7 +3,7 @@
 **Use this when:** writing a release note, README claim, or client-compatibility statement about RustFS S3 Tables / Iceberg REST Catalog, or deciding whether a feature is supported, preview, or not claimed.
 **Source of truth:** the table-catalog handlers under `rustfs/src/admin/handlers/table_catalog/`; the conformance scripts and their README in `scripts/table-catalog/`; and the object catalog backup/restore contracts exercised by the focused server tests.
 
-RustFS S3 Tables is an Iceberg REST Catalog and table-bucket implementation on top of the RustFS S3 data plane. It does not claim parity with the AWS S3 Tables control-plane API or with vendor-specific Iceberg catalog extensions.
+RustFS S3 Tables is an Iceberg REST Catalog and table-bucket implementation on top of the RustFS S3 data plane. It claims only the table-bucket operations listed below from the AWS S3 Tables control-plane API, not its remaining operations or vendor-specific Iceberg catalog extensions.
 
 ## Status Labels
 
@@ -24,10 +24,12 @@ RustFS S3 Tables is an Iceberg REST Catalog and table-bucket implementation on t
 |---|---|---|
 | `/iceberg/v1` | Supported | Canonical REST Catalog prefix; default REST signing name `s3`. |
 | `/_iceberg/v1` | Supported compatibility alias | MinIO AIStor-style alias; smoke profile defaults to signing name `s3tables`. |
+| Catalog authentication errors | Supported on both prefixes | An expired STS session or an unknown access key returns HTTP `401` with a SigV4 challenge. JSON error responses use `NotAuthorizedException`. Clients using temporary credentials can request a new session and retry. |
 | S3 object data plane | Supported | Data, metadata, manifest, and delete files are ordinary S3 objects with table-aware policy checks on warehouse paths. |
 | S3 table-bucket listings | Supported | `ListObjects`, `ListObjectsV2`, `ListObjectVersions`, metadata-list extensions, and multipart-upload listings omit warehouse objects unless the caller has `admin:GetTableMetadata` for that table, and always omit internal `.rustfs-table` keys. Protected cursors are encrypted with a key derived from the cluster root credentials, so rotating those credentials invalidates cursors already issued. |
 | Object-backed warehouse-index recovery | Supported with bounded request fallback | Data-plane requests repair or verify a missing warehouse-prefix index using authoritative table-entry pages. The scan selects `table-entry.json` below identifier-like directory components at any depth; namespace components named `tables` or `maintenance` remain valid. Noncandidate report names are filtered in directory batches before inventory retention and metadata reads, so report history does not consume ownership pages. Selected entries retain GET-equivalent quorum and corruption checks. More than 4,096 table entries fails closed with a retryable service error and requires operator backfill. An optional table-entry directory (see Maintenance Matrix) answers these lookups without the prefix listing. |
 | Table bucket enablement | Supported | A regular bucket is enabled for catalog use and addressed as the REST catalog warehouse. |
+| AWS S3 Tables control plane (table buckets) | Supported | `s3tables`-scoped SigV4 `CreateTableBucket`, `GetTableBucket`, `ListTableBuckets` and `DeleteTableBucket` over the same catalog entries. Namespaces, tables and the remaining control-plane operations are not claimed. |
 | Catalog-vended table credentials | Automated when enabled | Disabled by default. LoadTable vends credentials only when `X-Iceberg-Access-Delegation` contains the exact `vended-credentials` token; the dedicated credentials endpoint uses the same issuer path. |
 | AWS S3 Tables endpoint shape | Profile generator | Generates the AWS catalog URI and warehouse ARN shape for migration docs. API parity not claimed. |
 | MinIO AIStor Tables profile | Profile generator plus alias smoke | Alias shape only; AIStor private extensions not claimed. |
@@ -40,20 +42,22 @@ RustFS S3 Tables is an Iceberg REST Catalog and table-bucket implementation on t
 |---|---|---|
 | PyIceberg | Automated | Namespace and table create, append, exact-row reload/scan, metadata-location, refs, views, namespace properties, rename identity, maintenance, diagnostics, export, and credential negotiation against the object catalog. Optional vended credentials include an exact-prefix data-plane scope check. |
 | Spark Iceberg REST catalog | Manual/live harness | Pinned package inputs, catalog properties, atomic CTAS SQL through staged create, expected `row_count=2`, and a CI opt-in gate for create/refresh/count/cleanup. Live execution and commit-conflict probing remain manual unless enabled in the runner. |
-| Trino Iceberg REST catalog | Manual/live harness | Catalog properties and a read-only `SELECT COUNT(*)` against a PyIceberg- or Spark-created table. Write compatibility not claimed. |
+| Trino Iceberg REST catalog | Read-only by default, opt-in write smoke | Trino 477 with Iceberg v2 and Parquet on the object catalog. The write smoke covers single-table CREATE, INSERT, SELECT/reload, ADD COLUMN, concurrent appends, stale commits, write denials and PyIceberg cross-read on the selected REST prefix. Trino SQL DROP TABLE requests purge and returns HTTP 406. |
 | DuckDB Iceberg 1.5.5 | Automated | `duckdb_smoke.py` covers metadata-location read, single-table create/insert/update/delete/merge, schema evolution, snapshots, concurrent writers, drop, PyIceberg cross-read, and both signing profiles. Purge-on-drop and format v3 are verified fail-closed. Two-table mode runs without claiming cross-table atomicity. AWS `ENDPOINT_TYPE S3_TABLES`, staged-create client integration, and vended-credential integration are not claimed. |
 | StarRocks Iceberg REST catalog | Documented, not automated | External catalog read-path reference only. |
 | Databend | Manual/live harness | S3 stage read probe for table data files only; Iceberg REST integration not claimed. |
 | Snowflake Open Catalog / Iceberg integrations | Generated harness | Operator-adapted external volume/catalog SQL template only; live interop not claimed. |
 
+A separate Trino 477 live run against RustFS `9687da932` exercised single-table UPDATE, DELETE and MERGE on both REST prefixes. One MERGE matched an update and a delete and inserted an unmatched row. Trino and PyIceberg both returned the three expected rows. The repeatable Trino smoke covers the operations in the table above.
+
 ## Live Evidence And Operations Matrix
 
 | Area | Status | Claim |
 |---|---|---|
-| Live conformance evidence | Automated for PyIceberg and DuckDB | `engine_compatibility.py --print-live-evidence-schema` defines the evidence schema and promotion boundaries; both smoke scripts write validated evidence records via `--live-evidence-output`. |
+| Live conformance evidence | Automated for PyIceberg, DuckDB and the Trino write profile | `engine_compatibility.py --print-live-evidence-schema` defines the evidence schema and promotion boundaries; the smoke scripts write validated evidence records via `--live-evidence-output`. |
 | Production operations guide | Generated harness | `engine_compatibility.py --print-operations-guide` records commands, evidence, pass criteria, and fail-closed signals for conformance, object catalog backup/restore, maintenance, recovery, permissions, credential vending, and claim governance. |
 | Vendor compatibility gap audit | Generated harness | `engine_compatibility.py --print-vendor-audit` records provider URLs, path and warehouse shapes, auth models, validation categories, and not-claimed boundaries for the four vendor profiles. |
-| Client claim promotion | Automated for scoped clients | PyIceberg and DuckDB claims are bounded by their smoke entrypoints and recorded versions; Spark needs recorded live evidence; Trino stays read-only; Snowflake and vendor profiles stay reference-only. |
+| Client claim promotion | Automated for scoped clients | Trino read and write evidence have distinct claims. A write record covers its verified operations, version and REST prefix. PyIceberg and DuckDB claims follow their smoke entrypoints and recorded versions. Spark requires recorded live evidence. Snowflake and vendor profiles remain reference-only. |
 
 ## Catalog API Matrix
 
@@ -126,6 +130,10 @@ Object-backed create, register, and commit publication share one preparation dea
 
 Compaction commits hold inputs to a 512 MiB stored and decoded budget per rewrite group, validate the footer (including the row-group count the decoder would reserve for) and every page header before decoding a page (a recursive or over-deep Iceberg manifest Avro schema and a Parquet page that exceeds its budget are refused with HTTP 400), and run one compaction per node at a time; a concurrent request receives HTTP 503. The planner packs each rewrite group to the smaller of `max-rewrite-bytes-per-job` and that 512 MiB stored-input ceiling, so a larger configured value is accepted but yields several groups; a group whose stored inputs still exceed the ceiling at commit time (for example a plan produced by an older release) is refused with HTTP 400 naming the ceiling before any group's output is written (every group of the plan is checked first).
 
+For a snapshot with live delete files, the object catalog accepts Iceberg v2 manifests and unencrypted Parquet in the table warehouse. Position deletes match full file URIs and zero-based positions. Equality deletes match top-level boolean, int, long, or string fields by Iceberg field ID, including composite keys and nulls. Before applying deletes, the worker projects each input to the current table schema by field ID. A missing identity partition source takes its value from the data file's partition tuple. Other missing optional fields with no initial default project as null. Supported data columns are top-level boolean, int, long, float, double, string and binary. The worker accepts Arrow dictionary and large-offset representations of compatible Parquet columns and preserves the table's field names, order and nullability in the replacement. Inputs in a group share one partition spec and tuple and have no declared sort order. Unsupported inputs fail before publication. The planner counts each applicable delete file once per group against the same stored-input budget as the data files. A request is limited to 65,536 delete scope checks and 8 MiB of matched URI bytes.
+
+The maintenance commit publishes a child snapshot with operation `replace`, retaining the original snapshots, refs and their files. Its output data inherits the starting snapshot's data sequence number. If another catalog commit wins first, this request returns a conflict. If the response is lost, reload the table and look for the child of the starting snapshot with `rustfs.maintenance=compaction` in its summary. A repeated maintenance request plans against the then-current table state.
+
 Object-backed commit publication identifies every catalog object it validated by the storage layer's write-unique body revision and rechecks only that identity under the bucket publication fence. Objects without such a revision (bytes the publication itself wrote before the fence, existence-only observations, and objects whose storage metadata reports no body revision) are "legacy" bytes: they are re-read and compared by SHA-256 under the fence, within a total budget of twice the maximum admin request body size (2 MiB) per publication. A publication whose legacy bytes exceed that budget fails with HTTP 503 and the message `legacy catalog objects exceed the publication validation budget; rewrite the referenced objects and retry`; rewriting the referenced metadata, manifest-list and manifest objects on the current release gives them a body revision, after which the same commit can be retried.
 
 ### Table-entry directory
@@ -150,10 +158,10 @@ Fallback ownership scans, including the check before metadata cleanup, use the o
 | Maintenance audit events | Preview / controlled | Structured events for planning, worker transitions, heartbeats, lease recovery, quarantine mutations. |
 | Maintenance quarantine operations | Preview / controlled | Inspect, release, retry, or abandon the quarantined job without moving the pointer. |
 | Compaction planning | Preview / controlled | Partition-local and sort-order-local binpack candidates for Parquet; never mixes partitions or sort orders in one group. |
-| Delete-file or row-level compaction planning | Preview / controlled | Position or equality delete files force machine-readable planning into manual review. |
+| Delete-file or row-level compaction planning | Preview / controlled | The plan counts position and equality deletes. Eligible v2 Parquet groups appear as rewrite candidates. The row-level subreport retains its manual-review status until the explicit commit reads the delete payloads. |
 | Compaction commit | Preview / controlled | Commits a safe partition-local Parquet rewrite preserving sort order IDs. |
 | Built-in periodic scheduler | Preview / queue-only | Default off; allowlisted, paged admission with jitter, per-pass quotas, current-job checks, and cooperative drain. Workers and failed/expired-job recovery remain operator-triggered; no automatic execution or hard per-table I/O deadline. |
-| Delete-file or row-level compaction execution | Not claimed | Manual-review maintenance item. |
+| Delete-file or row-level compaction execution | Preview / controlled | Explicit v2 Parquet compaction applies position and equality deletes to selected unsorted data files. The new snapshot retains delete manifests for readers of untouched files. |
 
 ## Recovery And Object Backing Matrix
 
@@ -177,7 +185,7 @@ Do not promote a failure case from live probe or load test to an automated claim
 
 ## Unsupported Or Not Claimed
 
-Full AWS S3 Tables control-plane parity; full MinIO AIStor private extensions; full Cloudflare R2 Data Catalog or Alibaba OSS Tables interoperability; automatic maintenance execution and failed/expired-job recovery; active-active multi-region writes; multi-table transactions; no-long-term-data-credential bootstrap; online vendor SDK polling; external catalog policy mirroring; delete-file rewrite or row-level compaction execution; built-in SQL execution; Delta Lake or Hudi; end-to-end SQL row-level DML validation through Spark or Trino. DuckDB single-table UPDATE/DELETE/MERGE has its own automated smoke coverage as listed above; this does not establish other engines' DML compatibility.
+Full AWS S3 Tables control-plane parity; full MinIO AIStor private extensions; full Cloudflare R2 Data Catalog or Alibaba OSS Tables interoperability; automatic maintenance execution and failed/expired-job recovery; active-active multi-region writes; multi-table transactions; no-long-term-data-credential bootstrap; online vendor SDK polling; external catalog policy mirroring; rewrite of delete files themselves; built-in SQL execution; Delta Lake or Hudi; automated UPDATE/DELETE/MERGE coverage through Spark or Trino. DuckDB single-table UPDATE/DELETE/MERGE has its own automated smoke coverage as listed above; this does not establish other engines' DML compatibility.
 
 ## Verification
 
@@ -185,7 +193,7 @@ Commands for updating this matrix, release notes, or client claims are maintaine
 
 ## Release Claim Guidance
 
-Acceptable: "RustFS includes a core Iceberg REST Catalog-based S3 Tables implementation with PyIceberg and DuckDB smoke coverage, table-aware S3 data-plane policy checks, controlled maintenance, catalog recovery diagnostics, manual conformance input for Spark, Trino, Databend, and Snowflake, production-failure probe harnesses, disaster-recovery and scale/fault rehearsal probes, and a machine-readable operations evidence guide."
+Acceptable: "RustFS includes a core Iceberg REST Catalog-based S3 Tables implementation with PyIceberg, DuckDB and opt-in Trino smoke coverage, table-aware S3 data-plane policy checks, controlled maintenance, catalog recovery diagnostics, manual conformance input for Spark, Databend, and Snowflake, production-failure probe harnesses, disaster-recovery and scale/fault rehearsal probes, and a machine-readable operations evidence guide."
 
 Do not claim: "RustFS is fully compatible with AWS S3 Tables."
 

@@ -74,6 +74,7 @@ pub(super) fn create_multipart_input(
         sse_customer_key: nonempty(input.sse_customer_key.map(|value| value.expose_secret().to_owned())),
         sse_customer_key_md5: nonempty(input.sse_customer_key_md5),
         ssekms_key_id: nonempty(input.ssekms_key_id),
+        bucket_key_enabled: input.bucket_key_enabled,
         object_lock_legal_hold_status: nonempty(input.object_lock_legal_hold_status.map(|value| value.as_str().to_owned())),
         object_lock_mode: nonempty(input.object_lock_mode.map(|value| value.as_str().to_owned())),
         object_lock_retain_until_date: input

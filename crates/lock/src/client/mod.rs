@@ -12,15 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "dst")]
+pub mod dst_sim;
 pub mod local;
 // pub mod remote;
 
-use crate::{LockError, LockId, LockInfo, LockLeaseInfo, LockRequest, LockResponse, LockStats, Result};
+use crate::{
+    LockError, LockId, LockInfo, LockLeaseInfo, LockRequest, LockResponse, LockStats, ObjectKey, ObjectLockInfo, Result,
+};
 use async_trait::async_trait;
 use futures::future::join_all;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
+
+/// Format a best-effort local lock holder snapshot relative to `now`.
+pub(crate) fn format_lock_holder_diagnostic_at(info: Option<&ObjectLockInfo>, now: SystemTime) -> String {
+    let Some(info) = info else {
+        return "none".to_string();
+    };
+    let held_ms = now
+        .duration_since(info.acquired_at)
+        .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+    format!("mode={:?} owner={} held_ms={}", info.mode, info.owner, held_ms)
+}
 
 /// A batch peer's result for one request, in the original request order.
 #[derive(Clone, Debug)]
@@ -125,6 +140,43 @@ pub trait LockClient: Send + Sync + std::fmt::Debug {
         }
     }
 
+    /// Acquire a batch within a caller's absolute [`crate::sys::LockInstant`] deadline.
+    ///
+    /// Additive DST extension preserving the production [`Self::acquire_locks_batch_until`]
+    /// signature unchanged for downstream crates (including `rustfs-ecstore`).
+    #[cfg(feature = "dst")]
+    async fn acquire_locks_batch_until_sim(
+        &self,
+        requests: &[LockRequest],
+        deadline: crate::sys::LockInstant,
+    ) -> Vec<BatchAcquireOutcome> {
+        match deadline {
+            crate::sys::LockInstant::Prod(inst) => self.acquire_locks_batch_until(requests, inst).await,
+            crate::sys::LockInstant::Sim(_) => match self.acquire_locks_batch(requests).await {
+                Ok(responses) => {
+                    let mut responses = responses.into_iter();
+                    requests
+                        .iter()
+                        .map(|_| match responses.next() {
+                            Some(response) => BatchAcquireOutcome::from_legacy_response(response),
+                            None => BatchAcquireOutcome::Ambiguous {
+                                error: LockError::internal("Legacy peer returned an incomplete batch response"),
+                                cleanup_owned_by_client: false,
+                            },
+                        })
+                        .collect()
+                }
+                Err(error) => requests
+                    .iter()
+                    .map(|_| BatchAcquireOutcome::Ambiguous {
+                        error: error.clone(),
+                        cleanup_owned_by_client: false,
+                    })
+                    .collect(),
+            },
+        }
+    }
+
     /// Release lock
     async fn release(&self, lock_id: &LockId) -> Result<bool>;
 
@@ -186,6 +238,13 @@ pub trait LockClient: Send + Sync + std::fmt::Debug {
 
     /// Check if client is local
     async fn is_local(&self) -> bool;
+
+    /// Return a best-effort local snapshot of the current lock holder for timeout diagnostics.
+    ///
+    /// Implementations must never perform network I/O; remote clients inherit the default `None`.
+    fn local_holder_snapshot(&self, _resource: &ObjectKey) -> Option<ObjectLockInfo> {
+        None
+    }
 }
 
 /// Client factory

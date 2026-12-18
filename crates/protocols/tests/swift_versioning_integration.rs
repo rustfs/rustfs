@@ -322,13 +322,11 @@ fn test_version_high_count_performance() {
     let mut versions = Vec::new();
     for _ in 0..1000 {
         versions.push(generate_version_name("container", "object"));
-        // Small delay to prevent excessive collisions on low-precision systems
-        std::thread::sleep(std::time::Duration::from_micros(10));
     }
 
     let duration = start.elapsed();
 
-    // Should complete in reasonable time (< 200ms with delays)
+    // Should complete in reasonable time without artificial delays (< 200ms).
     assert!(
         duration.as_millis() < 200,
         "Generating 1000 versions took {}ms (expected < 200ms)",

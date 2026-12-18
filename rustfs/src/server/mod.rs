@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod audit;
+pub(crate) mod audit;
 mod compress;
+mod console_response;
 pub mod cors;
 mod event;
 mod gateway_authorizer;
@@ -24,6 +25,7 @@ pub(crate) mod gateway_stack;
 mod gateway_stack;
 mod health;
 mod http;
+pub(crate) mod s3tables;
 pub(crate) mod vector;
 #[cfg(test)]
 pub(crate) use http::{EdgeBody, EdgeError, IAMAuth, iam_lookup_error_to_s3_error, legacy_s3_code_name};
@@ -62,7 +64,7 @@ pub use event::{init_event_notifier, is_notify_module_enabled, refresh_notify_mo
 pub(crate) use gateway_handlers::test_support::{Signed, signed_request_with_headers};
 pub use http::start_http_server;
 #[cfg(test)]
-pub(crate) use http::test_retire_http12_scope;
+pub(crate) use http::{test_retire_http12_scope, test_retire_http12_scope_with_panicked_child};
 #[cfg(test)]
 pub(crate) use layer::ExternalRequestContextLayer;
 pub use prefix::LOGO;
@@ -141,6 +143,7 @@ pub(crate) fn strip_valid_port_suffix(host: &str) -> &str {
 #[derive(Debug, Clone)]
 pub(crate) struct Http12ShutdownOutcome {
     deadline_missed: bool,
+    children_joined: bool,
     first_child_error: Option<std::sync::Arc<tokio::task::JoinError>>,
     child_failures: u64,
     unverified_h3: bool,
@@ -161,8 +164,14 @@ impl Http12ShutdownOutcome {
     }
 
     pub(crate) fn verified_scope_complete(&self) -> bool {
-        !self.unverified_h3
+        self.children_joined
+            && !self.unverified_h3
             && (!self.unverified_tls_reloader || self.tls_reloader.as_ref().is_some_and(|receipt| receipt.group_joined()))
+    }
+
+    pub(crate) fn allows_marker_clear(&self) -> bool {
+        // Late joins can complete teardown, but the next startup must still audit it.
+        !self.deadline_missed && self.verified_scope_complete()
     }
 
     fn tls_reload_error(&self) -> Option<&std::sync::Arc<tokio::task::JoinError>> {
@@ -174,7 +183,11 @@ impl Http12ShutdownOutcome {
     }
 
     fn failed(&self) -> bool {
-        self.deadline_missed || self.child_failures != 0 || self.tls_reload_error().is_some()
+        self.retirement_timed_out() || self.child_failures != 0 || self.tls_reload_error().is_some()
+    }
+
+    fn retirement_timed_out(&self) -> bool {
+        !self.children_joined || (self.unverified_tls_reloader && self.tls_reloader.is_none())
     }
 }
 
@@ -218,6 +231,10 @@ impl ShutdownWaitError {
             Self::Http12(outcome) => Some(outcome),
             _ => None,
         }
+    }
+
+    pub(crate) fn http12_retirement_timed_out(&self) -> bool {
+        self.http12_outcome().is_some_and(Http12ShutdownOutcome::retirement_timed_out)
     }
 }
 

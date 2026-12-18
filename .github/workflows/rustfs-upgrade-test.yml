@@ -212,7 +212,7 @@ jobs:
             tag="${version#v}"
             asset="rustfs-linux-x86_64-gnu-v${tag}.deb"
             url="https://github.com/rustfs/rustfs/releases/download/${tag}/${asset}"
-            if ! gh api "repos/rustfs/rustfs/releases/tags/${tag}" --jq '.assets[].name' 2>/dev/null | grep -qxF "${asset}"; then
+            if ! gh api "repos/rustfs/rustfs/releases/tags/${tag}" --jq '.assets[].name' 2>/dev/null | grep -xF "${asset}" >/dev/null; then
               echo "ERROR: release ${tag} has no downloadable asset ${asset}:" >&2
               echo "       ${url}" >&2
               echo "Pick a tag whose release ships a .deb (check its release assets)." >&2

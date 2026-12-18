@@ -31,6 +31,7 @@ fn exercise_prefix(payload: &[u8]) {
 }
 
 fuzz_target!(|data: &[u8]| {
+    rustfs_fuzz::fuzz_bucket_config_clear(data);
     let algorithm = pick_algorithm(data.first().copied().unwrap_or_default());
 
     // Full exercise on the complete input.
@@ -43,14 +44,14 @@ fuzz_target!(|data: &[u8]| {
     //   12 = magic + version + bin32 length (4 bytes) + CRC start
     //   len-1 = truncated-at-end
     //
-    // Only test prefixes that are strictly smaller than the full input
-    // (the full input is already tested above).
-    for prefix_len in [4usize, 5, 8, 12] {
-        if prefix_len < data.len() {
-            exercise_prefix(&data[..prefix_len]);
-        }
-    }
+    // Probe the last proper prefix once, even if it is a layout boundary.
     if data.len() > 1 {
-        exercise_prefix(&data[..data.len() - 1]);
+        let last_prefix = data.len() - 1;
+        for prefix_len in [4usize, 5, 8, 12] {
+            if prefix_len < last_prefix {
+                exercise_prefix(&data[..prefix_len]);
+            }
+        }
+        exercise_prefix(&data[..last_prefix]);
     }
 });

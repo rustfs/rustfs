@@ -274,10 +274,38 @@ pub struct SRIAMUser {
     pub access_key: String,
     #[serde(rename = "isDeleteReq", default)]
     pub is_delete_req: bool,
-    #[serde(rename = "userReq", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "userReq",
+        default,
+        deserialize_with = "deserialize_peer_user_req",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub user_req: Option<crate::AddOrUpdateUserReq>,
     #[serde(rename = "apiVersion", skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
+}
+
+/// Reads the user request of a peer's user item. MinIO omits an empty `secretKey`, which is how
+/// it replicates a status-only change; the `add-user` request body keeps requiring the key.
+fn deserialize_peer_user_req<'de, D>(deserializer: D) -> Result<Option<crate::AddOrUpdateUserReq>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct PeerUserReq {
+        #[serde(rename = "secretKey", default)]
+        secret_key: String,
+        #[serde(default)]
+        policy: Option<String>,
+        status: crate::AccountStatus,
+    }
+
+    let user_req = Option::<PeerUserReq>::deserialize(deserializer)?;
+    Ok(user_req.map(|req| crate::AddOrUpdateUserReq {
+        secret_key: req.secret_key,
+        policy: req.policy,
+        status: req.status,
+    }))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -571,7 +599,14 @@ pub struct OpenIDSettings {
     pub enabled: bool,
     #[serde(rename = "Region", default, skip_serializing_if = "String::is_empty")]
     pub region: String,
-    #[serde(rename = "Roles", default, skip_serializing_if = "BTreeMap::is_empty")]
+    // madmin-go leaves this map nil when no role-policy provider is
+    // configured, so MinIO reports it as null.
+    #[serde(
+        rename = "Roles",
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub roles: BTreeMap<String, OpenIDProviderSettings>,
     #[serde(rename = "ClaimProvider", default)]
     pub claim_provider: OpenIDProviderSettings,
@@ -1453,7 +1488,7 @@ pub struct SiteNetPerfResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{PeerInfo, PeerSite, SRCredInfo, SRInfo, SRPolicyMapping, SRResyncOpStatus};
+    use super::{IDPSettings, PeerInfo, PeerSite, SRCredInfo, SRIAMItem, SRInfo, SRPolicyMapping, SRResyncOpStatus};
     use serde_json::{Value, json};
 
     const TEST_CA_CERT: &str = "-----BEGIN CERTIFICATE-----\ntest-ca\n-----END CERTIFICATE-----";
@@ -1581,6 +1616,101 @@ mod tests {
         .expect("SRCredInfo with iamUserType -1 must deserialize");
         assert_eq!(cred.iam_user_type, -1);
         assert_eq!(cred.access_key, "replicated-user");
+    }
+
+    /// MinIO replays an existing user to a peer joining the group with the status its credential
+    /// store holds, `on` or `off`, where a fresh `add-user` carries `enabled` or `disabled`.
+    #[test]
+    fn sr_iam_user_accepts_minio_stored_account_status() {
+        for (stored, expected) in [("on", crate::AccountStatus::Enabled), ("off", crate::AccountStatus::Disabled)] {
+            let item: SRIAMItem = serde_json::from_value(json!({
+                "type": "iam-user",
+                "name": "",
+                "policy": null,
+                "policyMapping": null,
+                "groupInfo": null,
+                "credentialChange": null,
+                "serviceAccountChange": null,
+                "stsCredential": null,
+                "iamUser": {
+                    "accessKey": "existing-user",
+                    "isDeleteReq": false,
+                    "userReq": { "secretKey": "existing-user-secret", "status": stored }
+                },
+                "externalUser": null,
+                "updatedAt": "2026-12-13T19:26:55.123456Z"
+            }))
+            .unwrap_or_else(|err| panic!("an existing user replayed as `{stored}` must deserialize: {err}"));
+            let user_req = item.iam_user.and_then(|user| user.user_req).expect("the user request");
+            assert_eq!(user_req.status, expected, "{stored}");
+            assert_eq!(
+                serde_json::to_value(&user_req.status).expect("status serializes"),
+                json!(expected.as_ref()),
+                "{stored}"
+            );
+        }
+    }
+
+    /// MinIO marshals the user request with `secretKey,omitempty`, so the status change that
+    /// `set-user-status` replicates carries the status alone, and a delete carries a null request.
+    #[test]
+    fn sr_iam_user_accepts_minio_status_only_user_request() {
+        let minio_user_item = |user: Value| {
+            json!({
+                "type": "iam-user",
+                "name": "",
+                "policy": null,
+                "policyMapping": null,
+                "groupInfo": null,
+                "credentialChange": null,
+                "serviceAccountChange": null,
+                "stsCredential": null,
+                "iamUser": user,
+                "externalUser": null,
+                "updatedAt": "2026-12-13T19:26:55.123456Z"
+            })
+        };
+        for (status, expected) in [
+            ("disabled", crate::AccountStatus::Disabled),
+            ("enabled", crate::AccountStatus::Enabled),
+        ] {
+            let item: SRIAMItem = serde_json::from_value(minio_user_item(json!({
+                "accessKey": "existing-user",
+                "isDeleteReq": false,
+                "userReq": { "status": status }
+            })))
+            .unwrap_or_else(|err| panic!("a status-only `{status}` change must deserialize: {err}"));
+            let user_req = item.iam_user.and_then(|user| user.user_req).expect("the user request");
+            assert_eq!(user_req.status, expected, "{status}");
+            assert!(user_req.secret_key.is_empty(), "{status}");
+            assert_eq!(user_req.policy, None, "{status}");
+        }
+
+        let delete: SRIAMItem = serde_json::from_value(minio_user_item(json!({
+            "accessKey": "existing-user",
+            "isDeleteReq": true,
+            "userReq": null
+        })))
+        .expect("a delete must deserialize");
+        let user = delete.iam_user.expect("the user change");
+        assert!(user.is_delete_req);
+        assert!(user.user_req.is_none());
+
+        let missing: super::SRIAMUser =
+            serde_json::from_value(json!({ "accessKey": "existing-user", "isDeleteReq": true })).expect("no request at all");
+        assert!(missing.user_req.is_none());
+
+        let err = serde_json::from_value::<super::SRIAMUser>(json!({ "accessKey": "existing-user", "userReq": {} }))
+            .expect_err("a user request without a status is malformed");
+        assert!(err.to_string().contains("status"), "{err}");
+    }
+
+    /// The tolerance is the peer item's alone: an `add-user` body without a secret key stays malformed.
+    #[test]
+    fn add_user_request_body_still_requires_a_secret_key() {
+        let err = serde_json::from_value::<crate::AddOrUpdateUserReq>(json!({ "status": "enabled" }))
+            .expect_err("an add-user body without a secret key is malformed");
+        assert!(err.to_string().contains("secretKey"), "{err}");
     }
 
     #[test]
@@ -1820,6 +1950,63 @@ mod tests {
 
         assert_eq!(info.deployment_id, "minio-deploy-1");
         assert!(info.state.peers.is_empty());
+    }
+
+    // Captured verbatim from the site-replication peer IDP settings endpoint
+    // of a MinIO RELEASE.2025-09-07T16-13-09Z site with no identity provider
+    // configured.
+    const MINIO_IDP_SETTINGS_WITHOUT_PROVIDERS: &str = r#"{"LDAP":{"IsLDAPEnabled":false,"LDAPUserDNSearchBase":"","LDAPUserDNSearchFilter":"","LDAPGroupSearchBase":"","LDAPGroupSearchFilter":""},"OpenID":{"Enabled":false,"Region":"","Roles":null,"ClaimProvider":{"ClaimName":"","ClaimUserinfoEnabled":false,"RolePolicy":"","ClientID":"","HashedClientSecret":""}}}"#;
+
+    #[test]
+    fn idp_settings_deserialize_minio_nil_roles_as_empty() {
+        // Go json.Marshal emits the nil OpenID role map as null.
+        let settings: IDPSettings =
+            serde_json::from_str(MINIO_IDP_SETTINGS_WITHOUT_PROVIDERS).expect("MinIO IDP settings JSON should deserialize");
+
+        assert!(!settings.ldap.is_ldap_enabled);
+        assert!(!settings.open_id.enabled);
+        assert!(settings.open_id.roles.is_empty());
+        assert_eq!(
+            serde_json::to_value(&settings).expect("IDP settings should serialize"),
+            serde_json::to_value(IDPSettings::default()).expect("default IDP settings should serialize"),
+            "a MinIO site without providers must report the same settings as a RustFS site without providers"
+        );
+    }
+
+    #[test]
+    fn idp_settings_keep_minio_role_providers() {
+        let settings: IDPSettings = serde_json::from_value(json!({
+            "LDAP": {"IsLDAPEnabled": false},
+            "OpenID": {
+                "Enabled": true,
+                "Region": "us-east-1",
+                "Roles": {
+                    "arn:minio:iam:::role/corp": {
+                        "ClaimName": "",
+                        "ClaimUserinfoEnabled": false,
+                        "RolePolicy": "readwrite",
+                        "ClientID": "client-b",
+                        "HashedClientSecret": "hash-b"
+                    }
+                },
+                "ClaimProvider": {
+                    "ClaimName": "",
+                    "ClaimUserinfoEnabled": false,
+                    "RolePolicy": "",
+                    "ClientID": "",
+                    "HashedClientSecret": ""
+                }
+            }
+        }))
+        .expect("MinIO IDP settings JSON with a role provider should deserialize");
+
+        let provider = settings
+            .open_id
+            .roles
+            .get("arn:minio:iam:::role/corp")
+            .expect("role provider must survive deserialization");
+        assert_eq!(provider.client_id, "client-b");
+        assert_eq!(provider.role_policy, "readwrite");
     }
 
     #[test]

@@ -29,7 +29,7 @@ use prost::Message as _;
 use rustfs_protos::proto_gen::node_service::{
     BatchGenerallyLockRequest, DeleteRequest, GenerallyLockRequest, PreparePartTransactionResponse, ReadVersionRequest,
     RecoverMultipartSourceRequest, RenameDataResponse, ScannerScopedDirtyUsageAckRequest, SettlePartTransactionRequest,
-    SettlePartTransactionResponse,
+    SettlePartTransactionResponse, WriteAllRequest,
 };
 use std::{
     collections::HashSet,
@@ -107,6 +107,7 @@ struct PauseState {
     settle_rollbacks: AtomicUsize,
     responses: AtomicUsize,
     matched: AtomicUsize,
+    abort_marker_writes: AtomicUsize,
     blocked: AtomicUsize,
     forwarded: AtomicUsize,
     forwarded_routes: Mutex<HashSet<String>>,
@@ -469,6 +470,7 @@ impl RpcFaultProxy {
             settle_rollbacks: AtomicUsize::new(0),
             responses: AtomicUsize::new(0),
             matched: AtomicUsize::new(0),
+            abort_marker_writes: AtomicUsize::new(0),
             blocked: AtomicUsize::new(0),
             forwarded: AtomicUsize::new(0),
             forwarded_routes: Mutex::new(HashSet::new()),
@@ -495,7 +497,19 @@ fn unary_payload(body: &[u8]) -> io::Result<&[u8]> {
     Ok(&body[5..])
 }
 
+fn abort_marker_matches(body: &[u8], scope: Option<&[u8]>) -> io::Result<bool> {
+    let request = WriteAllRequest::decode(unary_payload(body)?).map_err(io::Error::other)?;
+    Ok(request.volume == ".rustfs.sys"
+        && request
+            .path
+            .strip_prefix("multipart-aborted/")
+            .is_some_and(|path| !path.is_empty() && scope.is_none_or(|scope| path.as_bytes() == scope)))
+}
+
 fn scope_matches(method: &str, body: &[u8], scope: &[u8]) -> io::Result<bool> {
+    if method == "WriteAll" {
+        return abort_marker_matches(body, Some(scope));
+    }
     if method == "ScannerScopedDirtyUsageAck" {
         return scoped_ack_matches(body, Some(scope));
     }
@@ -658,11 +672,15 @@ async fn forward_request(
                     .with_trailers(async move { trailers.map(Ok::<_, io::Error>) })
                     .boxed();
                 matches
-            } else if method == "ScannerScopedDirtyUsageAck" {
+            } else if matches!(method, "ScannerScopedDirtyUsageAck" | "WriteAll") {
                 let collected = Limited::new(body, 1024 * 1024).collect().await.map_err(io::Error::other)?;
                 let trailers = collected.trailers().cloned();
                 let bytes = collected.to_bytes();
-                let matches = scoped_ack_matches(&bytes, None)?;
+                let matches = if method == "WriteAll" {
+                    abort_marker_matches(&bytes, None)?
+                } else {
+                    scoped_ack_matches(&bytes, None)?
+                };
                 body = Full::new(bytes)
                     .map_err(|never| match never {})
                     .with_trailers(async move { trailers.map(Ok::<_, io::Error>) })
@@ -671,7 +689,14 @@ async fn forward_request(
             } else {
                 true
             };
-            if matches && pause.matched.fetch_add(1, Ordering::SeqCst) < pause.limit {
+            // A native delete and the fallback marker each need a write quorum.
+            // Gating the last vote in one round must not exhaust the other round's limit.
+            let counter = if method == "WriteAll" {
+                &pause.abort_marker_writes
+            } else {
+                &pause.matched
+            };
+            if matches && counter.fetch_add(1, Ordering::SeqCst) < pause.limit {
                 if let Some(rollback) = settle_action {
                     let counter = if rollback {
                         &pause.settle_rollbacks
@@ -1356,6 +1381,15 @@ mod tests {
         let root = b"hash/upload";
         let request = native_abort_request("hash/upload");
         assert!(scope_matches("RecoverMultipartSource", &unary_frame(&request), root).expect("native deletion"));
+        let mut marker = WriteAllRequest {
+            volume: ".rustfs.sys".to_owned(),
+            path: "multipart-aborted/hash/upload".to_owned(),
+            ..Default::default()
+        };
+        assert!(scope_matches("WriteAll", &unary_frame(&marker), root).expect("abort marker"));
+        assert!(!scope_matches("WriteAll", &unary_frame(&marker), b"hash/other").expect("other marker"));
+        marker.volume = "bucket".to_owned();
+        assert!(!abort_marker_matches(&unary_frame(&marker), None).expect("ordinary data"));
         for path in [
             "hash/upload/",
             "hash/upload/part.1",

@@ -4,6 +4,7 @@
 //! Independent S3 Vectors Gateway assembly and live application readiness.
 
 use super::gateway_stack::{ServerIam, attach_host_facts, live_root, service_config};
+use super::stack::DispatchFuture;
 use crate::app::vector_usecase::{AuthorizedVectorRequest, DefaultVectorUsecase, s3vectors_enabled_from_env};
 use crate::runtime_sources::ServerContextSlot;
 use crate::vector::{
@@ -173,40 +174,6 @@ impl VectorGatewayService for LiveVectorUsecase {
     }
 }
 
-pin_project_lite::pin_project! {
-    #[project = VectorDispatchFutureProj]
-    pub(crate) enum VectorDispatchFuture<F, R, E> {
-        S3 {
-            #[pin]
-            future: F,
-        },
-        Ready {
-            response: Option<Result<R, E>>,
-        },
-        Vector {
-            #[pin]
-            future: std::pin::Pin<Box<dyn Future<Output = Result<R, E>> + Send>>,
-        },
-    }
-}
-
-impl<F, R, E> Future for VectorDispatchFuture<F, R, E>
-where
-    F: Future<Output = Result<R, E>>,
-{
-    type Output = Result<R, E>;
-
-    fn poll(self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
-        match self.project() {
-            VectorDispatchFutureProj::S3 { future } => future.poll(context),
-            VectorDispatchFutureProj::Ready { response } => {
-                std::task::Poll::Ready(response.take().expect("ready response polled after completion"))
-            }
-            VectorDispatchFutureProj::Vector { future } => future.poll(context),
-        }
-    }
-}
-
 /// Dispatches `s3vectors`-scoped requests to [`VectorGateway`] while preserving the
 /// ordinary S3 service and its readiness/backpressure behavior. Assembly failures fail
 /// closed for Vector requests without preventing ordinary S3 startup.
@@ -248,7 +215,7 @@ where
 {
     type Response = http::Response<super::http::EdgeBody>;
     type Error = super::http::EdgeError;
-    type Future = VectorDispatchFuture<S::Future, Self::Response, Self::Error>;
+    type Future = DispatchFuture<S::Future, Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
         self.s3.poll_ready(context)
@@ -256,34 +223,29 @@ where
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         if !claims_vector_service(&request) {
-            return VectorDispatchFuture::S3 {
-                future: self.s3.call(request),
-            };
+            return DispatchFuture::Left(self.s3.call(request));
         }
-        if !self.enabled {
-            return VectorDispatchFuture::Ready {
-                response: Some(Ok(vector_service_unavailable_response())),
-            };
-        }
-        let vector = match &self.vector {
-            Ok(vector) => vector,
-            Err(_) => {
-                return VectorDispatchFuture::Ready {
-                    response: Some(Ok(vector_service_unavailable_response())),
-                };
-            }
+        let Some(vector) = self.vector.as_ref().ok().filter(|_| self.enabled) else {
+            return DispatchFuture::Right(Box::pin(std::future::poll_fn(|_| {
+                std::task::Poll::Ready(Ok(vector_service_unavailable_response()))
+            })));
         };
         let response = vector.clone().call(request);
-        VectorDispatchFuture::Vector {
-            future: Box::pin(async move { Ok(response.await.map(super::http::EdgeBody::new)) }),
-        }
+        DispatchFuture::Right(Box::pin(async move { Ok(response.await.map(super::http::EdgeBody::new)) }))
     }
 }
 
 /// The credential scope is an untrusted routing hint; Gateway verifies it before dispatch.
 /// Tag paths alone cannot identify the service because `tags` is a valid S3 bucket name.
 fn claims_vector_service<B>(request: &http::Request<B>) -> bool {
-    fn vector_scope(credential: &str) -> bool {
+    claims_scope_service(request, "s3vectors")
+}
+
+/// Whether the request's credential scope names `service`, as the header or presigned form spells
+/// it. The dispatchers for the independent non-S3 services route on this hint and let the gateway
+/// verify the signature before any handler runs.
+pub(crate) fn claims_scope_service<B>(request: &http::Request<B>, service: &str) -> bool {
+    fn names_service(credential: &str, service: &str) -> bool {
         let mut components = credential.split('/');
         matches!(
             (
@@ -294,33 +256,56 @@ fn claims_vector_service<B>(request: &http::Request<B>) -> bool {
                 components.next(),
                 components.next()
             ),
-            (Some(_), Some(_), Some(_), Some("s3vectors"), Some("aws4_request"), None)
+            (Some(_), Some(_), Some(_), Some(found), Some("aws4_request"), None) if found == service
         )
     }
-    if request.headers().contains_key(http::header::AUTHORIZATION) {
-        return request.headers().get_all(http::header::AUTHORIZATION).iter().any(|value| {
-            value
-                .to_str()
-                .ok()
-                .and_then(|value| value.strip_prefix("AWS4-HMAC-SHA256 "))
-                .is_some_and(|value| {
-                    value
-                        .split(',')
-                        .any(|field| field.trim().strip_prefix("Credential=").is_some_and(vector_scope))
-                })
-        });
+
+    fn names_service_bytes(credential: &[u8], service: &[u8]) -> bool {
+        let mut components = credential.split(|&b| b == b'/');
+        matches!(
+            (
+                components.next(),
+                components.next(),
+                components.next(),
+                components.next(),
+                components.next(),
+                components.next()
+            ),
+            (Some(_), Some(_), Some(_), Some(found), Some(b"aws4_request"), None) if found == service
+        )
+    }
+
+    fn header_claims_service(value: &http::HeaderValue, service: &str) -> bool {
+        let Some(rest) = value.as_bytes().strip_prefix(b"AWS4-HMAC-SHA256 ") else {
+            return false;
+        };
+        let service_bytes = service.as_bytes();
+        for field in rest.split(|&b| b == b',') {
+            if let Some(credential) = field.trim_ascii().strip_prefix(b"Credential=")
+                && names_service_bytes(credential, service_bytes)
+            {
+                return value.to_str().is_ok();
+            }
+        }
+        false
+    }
+
+    let mut auth_headers = request.headers().get_all(http::header::AUTHORIZATION).iter();
+    if let Some(first) = auth_headers.next() {
+        return header_claims_service(first, service) || auth_headers.any(|value| header_claims_service(value, service));
     }
     request.uri().query().is_some_and(|query| {
-        query.split('&').any(|pair| {
-            let Some((key, _)) = pair.split_once('=') else { return false };
-            (key == "X-Amz-Credential" || key.contains('%'))
-                && rustfs_gateway::sig::RawQuery::new(pair)
-                    .decoded_value("X-Amz-Credential")
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    .is_some_and(vector_scope)
-        })
+        (query.contains("X-Amz-Credential") || query.contains('%'))
+            && query.split('&').any(|pair| {
+                let Some((key, _)) = pair.split_once('=') else { return false };
+                (key == "X-Amz-Credential" || key.contains('%'))
+                    && rustfs_gateway::sig::RawQuery::new(pair)
+                        .decoded_value("X-Amz-Credential")
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        .is_some_and(|credential| names_service(credential, service))
+            })
     })
 }
 

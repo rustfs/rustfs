@@ -88,10 +88,8 @@ spec:
         {{- with $.Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with $.Values.podAnnotations }}
       annotations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "rustfs.podAnnotations" $ | nindent 8 }}
     spec:
       serviceAccountName: {{ include "rustfs.serviceAccountName" $ }}
       enableServiceLinks: {{ $.Values.enableServiceLinks }}
@@ -270,6 +268,9 @@ spec:
               mountPath: /data
             {{- end }}
             {{- end }}
+        {{- with $.Values.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- if or $tmpVolumeName $.Values.mtls.enabled $tlsEnabled $.Values.extraVolumes }}
       volumes:
         {{- with $tmpVolumeName }}

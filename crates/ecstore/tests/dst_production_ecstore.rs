@@ -31,8 +31,9 @@ use sha2::{Digest, Sha256};
 use storage_api::dst_production_ecstore::{
     BLOCK_SIZE_V2, BucketOperations, CHECK_PART_FILE_CORRUPT, CHECK_PART_SUCCESS, CompletePart, CrashPoint, CrashSemantics,
     DiskAPI, DstSimSetFixture, EcstoreResult, Error as EcstoreError, HealOperations, HealOpts, HealScanMode, MakeBucketOptions,
-    MultipartOperations, ObjectIO, ObjectOperations, ObjectOptions, PutObjReader, ReadOptions, RngSource, STORAGE_FORMAT_FILE,
-    SimDiskIoTrait, SimRng, dst_object_options, is_err_object_not_found, load_format_erasure, make_dst_sim_set_disks,
+    MultipartOperations, ObjectIO, ObjectOperations, ObjectOptions, ObjectToDelete, PutObjReader, ReadOptions, RngSource,
+    STORAGE_FORMAT_FILE, SimDiskIoTrait, SimRng, dst_object_options, is_err_object_not_found, is_err_version_not_found,
+    load_format_erasure, make_dst_sim_set_disks,
 };
 use tokio::io::AsyncReadExt;
 
@@ -1022,4 +1023,663 @@ async fn dst_prod_test5_multipart_commit_crash_cutpoints_before_rename_and_befor
         before_cleanup_hits, 4,
         "fault.multipart_crashed_before_cleanup must hit across all 4 seeds"
     );
+}
+
+// ============================================================================
+// Test 6: 4-drive EC:2 2+2 split generation resolution + versioned PUTs with
+//         `x-amz-tagging` metadata surviving `crash_and_reboot_all()`
+//         (PR #9892 Items 6 & 7)
+// ============================================================================
+#[tokio::test]
+async fn dst_prod_test6_ec2_split_generation_and_versioned_tagging_across_reboot() {
+    use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
+    use std::collections::HashMap;
+
+    for &seed in &[0xEC20_0001_u64, 0xEC20_0002_u64, 0xEC20_0003_u64] {
+        let fixture = make_dst_sim_set_disks(seed, 4, 2, None)
+            .await
+            .expect("dst sim 4-drive EC:2 SetDisks should initialize");
+        for sim in &fixture.sim_disks {
+            sim.set_crash_semantics(CrashSemantics::DirtySubsetAndSectorTear);
+        }
+
+        let bucket = "dst-ec2-split-tagging";
+        fixture
+            .set_disks
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("make_bucket");
+
+        // Part A: 4-drive EC:2 2+2 split generation (`drives 0,1 = V1`, `drives 2,3 = V2`)
+        // across both inline and multi-block non-inline objects.
+        for (label, key, v1_len, v2_len) in [
+            ("inline", "split/inline.bin", 6144usize, 6201usize),
+            ("non-inline", "split/erasure.bin", BLOCK_SIZE_V2 + 16_384, BLOCK_SIZE_V2 + 24_576),
+        ] {
+            let v1 = deterministic_payload(seed ^ 0x101, key, v1_len);
+            let v2 = deterministic_payload(seed ^ 0x202, key, v2_len);
+
+            put_bytes(&fixture, bucket, key, &v1).await.expect("put V1");
+            let xl_rel = format!("{bucket}/{key}/{STORAGE_FORMAT_FILE}");
+            let mut v1_snapshots = Vec::with_capacity(2);
+            for slot in 0..2 {
+                let xl = SimDiskIoTrait::read_file(fixture.sim_disks[slot].sim(), &xl_rel)
+                    .await
+                    .expect("read V1 xl.meta");
+                let part = if let Some(part_rel) = find_part1_rel_path(&fixture, slot, bucket, key) {
+                    let bytes = SimDiskIoTrait::read_file(fixture.sim_disks[slot].sim(), &part_rel)
+                        .await
+                        .expect("read V1 part.1");
+                    Some((part_rel, bytes))
+                } else {
+                    None
+                };
+                v1_snapshots.push((xl, part));
+            }
+
+            // Ensure strictly newer modification timestamp for V2.
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            put_bytes(&fixture, bucket, key, &v2).await.expect("put V2");
+
+            // Restore V1 on drives 0..2 while keeping V2 on drives 2..4 (exact 2+2 split).
+            for (slot, (xl, part)) in v1_snapshots.into_iter().enumerate() {
+                let sim = fixture.sim_disks[slot].sim();
+                SimDiskIoTrait::write_file(sim, &xl_rel, xl)
+                    .await
+                    .expect("restore V1 xl.meta");
+                SimDiskIoTrait::fsync_file(sim, &xl_rel).await.expect("fsync V1 xl.meta");
+                if let Some((part_rel, part_bytes)) = part {
+                    if let Some((parent, _)) = part_rel.rsplit_once('/') {
+                        SimDiskIoTrait::create_dir_all(sim, parent)
+                            .await
+                            .expect("recreate V1 part dir");
+                    }
+                    SimDiskIoTrait::write_file(sim, &part_rel, part_bytes)
+                        .await
+                        .expect("restore V1 part.1");
+                    SimDiskIoTrait::fsync_file(sim, &part_rel).await.expect("fsync V1 part.1");
+                }
+                let obj_dir = format!("{bucket}/{key}");
+                SimDiskIoTrait::fsync_dir(sim, &obj_dir).await.expect("fsync obj dir");
+            }
+
+            // Full ALICE power-loss reboot clears caches and exercises cold 2+2 quorum resolution.
+            fixture.crash_and_reboot_all();
+
+            let observed = get_bytes(&fixture, bucket, key)
+                .await
+                .unwrap_or_else(|e| panic!("seed={seed:#x} {label}: 2+2 split GET failed: {e:?}"));
+            assert_eq!(
+                observed, v2,
+                "seed={seed:#x} {label}: EC:2 2+2 split must serve newer generation V2, not stale V1"
+            );
+            let info = fixture
+                .set_disks
+                .get_object_info(bucket, key, &ObjectOptions::default())
+                .await
+                .expect("HEAD on 2+2 split");
+            assert_eq!(info.size as usize, v2.len());
+
+            // Heal converges drives 0..2 to V2 so taking drives 2..4 offline still serves V2.
+            let (_, heal_err) = fixture
+                .set_disks
+                .heal_object(
+                    bucket,
+                    key,
+                    "",
+                    &HealOpts {
+                        scan_mode: HealScanMode::Deep,
+                        remove: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("heal 2+2 split");
+            assert!(heal_err.is_none(), "heal 2+2 split error: {heal_err:?}");
+
+            fixture.sim_disks[2].set_online(false);
+            fixture.sim_disks[3].set_online(false);
+            fixture.invalidate_set_caches();
+            assert_eq!(
+                get_bytes(&fixture, bucket, key)
+                    .await
+                    .expect("degraded read from healed drives 0..2"),
+                v2
+            );
+            fixture.sim_disks[2].set_online(true);
+            fixture.sim_disks[3].set_online(true);
+            fixture.invalidate_set_caches();
+        }
+
+        // Part B: Versioned PUTs carrying `X-Amz-Tagging` metadata survive `crash_and_reboot_all()`.
+        let tagged_key = "tagged/versioned-report.bin";
+        let v1_body = deterministic_payload(seed ^ 0x303, "tagged-v1", 8192);
+        let v2_body = deterministic_payload(seed ^ 0x404, "tagged-v2", BLOCK_SIZE_V2 + 8192);
+        let v1_tags = "env=prod&tier=gold";
+        let v2_tags = "env=staging";
+
+        let mut v1_opts = tail_drained_opts();
+        v1_opts.versioned = true;
+        v1_opts.user_defined = HashMap::from([(AMZ_OBJECT_TAGGING.to_string(), v1_tags.to_string())]);
+        let mut r1 = PutObjReader::from_vec(v1_body.clone());
+        let v1_info = fixture
+            .set_disks
+            .put_object(bucket, tagged_key, &mut r1, &v1_opts)
+            .await
+            .expect("put tagged v1");
+        let v1_id = v1_info.version_id.expect("versioned v1 must have a UUID").to_string();
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let mut v2_opts = tail_drained_opts();
+        v2_opts.versioned = true;
+        v2_opts.user_defined = HashMap::from([(AMZ_OBJECT_TAGGING.to_string(), v2_tags.to_string())]);
+        let mut r2 = PutObjReader::from_vec(v2_body.clone());
+        let v2_info = fixture
+            .set_disks
+            .put_object(bucket, tagged_key, &mut r2, &v2_opts)
+            .await
+            .expect("put tagged v2");
+        let v2_id = v2_info.version_id.expect("versioned v2 must have a UUID").to_string();
+        assert_ne!(v1_id, v2_id);
+
+        // Trigger full-cluster ALICE power-loss reboot!
+        fixture.crash_and_reboot_all();
+
+        for (phase, offline_pair) in [
+            ("post-reboot-all-online", None),
+            ("post-reboot-degraded-ec2", Some((0usize, 2usize))),
+        ] {
+            if let Some((d0, d1)) = offline_pair {
+                fixture.sim_disks[d0].set_online(false);
+                fixture.sim_disks[d1].set_online(false);
+                fixture.invalidate_set_caches();
+            }
+
+            for (vid, expected_tags, expected_body) in [
+                (Some(v1_id.as_str()), v1_tags, &v1_body),
+                (Some(v2_id.as_str()), v2_tags, &v2_body),
+                (None, v2_tags, &v2_body),
+            ] {
+                let read_opts = ObjectOptions {
+                    version_id: vid.map(str::to_string),
+                    versioned: true,
+                    ..Default::default()
+                };
+                let mut reader = fixture
+                    .set_disks
+                    .get_object_reader(bucket, tagged_key, None, HeaderMap::new(), &read_opts)
+                    .await
+                    .unwrap_or_else(|e| panic!("seed={seed:#x} {phase} vid={vid:?}: get_object_reader failed: {e:?}"));
+                assert_eq!(
+                    reader.object_info.user_tags.as_str(),
+                    expected_tags,
+                    "seed={seed:#x} {phase} vid={vid:?}: GET reader lost x-amz-tagging metadata after reboot"
+                );
+                let mut got_body = Vec::new();
+                reader.stream.read_to_end(&mut got_body).await.expect("read tagged stream");
+                assert_eq!(&got_body, expected_body);
+
+                let head = fixture
+                    .set_disks
+                    .get_object_info(bucket, tagged_key, &read_opts)
+                    .await
+                    .expect("versioned HEAD after reboot");
+                assert_eq!(
+                    head.user_tags.as_str(),
+                    expected_tags,
+                    "seed={seed:#x} {phase} vid={vid:?}: HEAD lost x-amz-tagging metadata after reboot"
+                );
+
+                let fetched_tags = fixture
+                    .set_disks
+                    .get_object_tags(bucket, tagged_key, &read_opts)
+                    .await
+                    .expect("get_object_tags after reboot");
+                assert_eq!(fetched_tags, expected_tags);
+            }
+
+            if let Some((d0, d1)) = offline_pair {
+                fixture.sim_disks[d0].set_online(true);
+                fixture.sim_disks[d1].set_online(true);
+                fixture.invalidate_set_caches();
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 7: Deterministic multi-seed `SetDisks::delete_objects` exercising
+//         duplicate keys, Object-Lock / degraded `< W` error preservation,
+//         warm metadata cache coherence, and post-reboot consistency
+//         (PRs #9892-B4, #9707-B5, #9893-B2)
+// ============================================================================
+#[tokio::test]
+async fn dst_prod_test7_degraded_bulk_delete_duplicate_keys_and_cache_coherence() {
+    use rustfs_filemeta::metadata_keys;
+    use std::collections::HashMap;
+    use time::OffsetDateTime;
+
+    for &seed in &[0xDE1E_0001_u64, 0xDE1E_0002_u64, 0xDE1E_0003_u64] {
+        let fixture = make_dst_sim_set_disks(seed, 4, 2, None)
+            .await
+            .expect("dst sim 4-drive SetDisks should initialize");
+        for sim in &fixture.sim_disks {
+            sim.set_crash_semantics(CrashSemantics::DirtySubsetAndSectorTear);
+        }
+
+        let bucket = "dst-bulk-delete-coherence";
+        fixture
+            .set_disks
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("make_bucket");
+
+        let retain_until = (OffsetDateTime::now_utc() + time::Duration::days(30))
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("format future retain-until");
+        let compliance_meta = || {
+            HashMap::from([
+                (metadata_keys::OBJECT_LOCK_MODE.to_string(), "COMPLIANCE".to_string()),
+                (metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), retain_until.clone()),
+            ])
+        };
+
+        // Seed COMPLIANCE-retained + unlocked objects across versioned and unversioned shapes.
+        let locked_key = "lock/compliance.bin";
+        let locked_body = deterministic_payload(seed ^ 0x11, locked_key, 4096);
+        let mut locked_put_opts = tail_drained_opts();
+        locked_put_opts.versioned = true;
+        locked_put_opts.user_defined = compliance_meta();
+        let locked_vid = fixture
+            .set_disks
+            .put_object(bucket, locked_key, &mut PutObjReader::from_vec(locked_body.clone()), &locked_put_opts)
+            .await
+            .expect("put locked object")
+            .version_id
+            .expect("versioned locked object must have a UUID");
+
+        let plain_key = "lock/plain.bin";
+        let plain_body = deterministic_payload(seed ^ 0x22, plain_key, 4096);
+        let mut ver_put_opts = tail_drained_opts();
+        ver_put_opts.versioned = true;
+        let plain_vid = fixture
+            .set_disks
+            .put_object(bucket, plain_key, &mut PutObjReader::from_vec(plain_body.clone()), &ver_put_opts)
+            .await
+            .expect("put plain object")
+            .version_id
+            .expect("versioned plain object must have a UUID");
+
+        let mixed_key = "lock/mixed.bin";
+        let mixed_v1_body = deterministic_payload(seed ^ 0x33, "mixed-v1", 6144);
+        let mixed_v2_body = deterministic_payload(seed ^ 0x44, "mixed-v2", 6144);
+        let mixed_locked_v1 = fixture
+            .set_disks
+            .put_object(bucket, mixed_key, &mut PutObjReader::from_vec(mixed_v1_body.clone()), &locked_put_opts)
+            .await
+            .expect("put mixed locked v1")
+            .version_id
+            .expect("mixed locked v1 UUID");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let mixed_unlocked_v2 = fixture
+            .set_disks
+            .put_object(bucket, mixed_key, &mut PutObjReader::from_vec(mixed_v2_body.clone()), &ver_put_opts)
+            .await
+            .expect("put mixed unlocked v2")
+            .version_id
+            .expect("mixed unlocked v2 UUID");
+
+        let batch_delete_opts = dst_object_options;
+
+        // Phase A: Take 2 of 4 drives offline (`2 online >= R=2, < W=3`).
+        // Object-Lock COMPLIANCE rejection MUST remain `PrefixAccessDenied` and NEVER be clobbered
+        // to `ErasureWriteQuorum` / `InsufficientWriteQuorum`.
+        fixture.sim_disks[0].set_online(false);
+        fixture.sim_disks[1].set_online(false);
+        fixture.invalidate_set_caches();
+
+        let degraded_targets = vec![
+            ObjectToDelete {
+                object_name: locked_key.to_string(),
+                version_id: Some(locked_vid),
+                ..Default::default()
+            },
+            ObjectToDelete {
+                object_name: plain_key.to_string(),
+                version_id: Some(plain_vid),
+                ..Default::default()
+            },
+            ObjectToDelete {
+                object_name: mixed_key.to_string(),
+                version_id: Some(mixed_locked_v1),
+                ..Default::default()
+            },
+            ObjectToDelete {
+                object_name: mixed_key.to_string(),
+                version_id: Some(mixed_unlocked_v2),
+                ..Default::default()
+            },
+            ObjectToDelete {
+                object_name: mixed_key.to_string(),
+                version_id: Some(mixed_locked_v1),
+                ..Default::default()
+            },
+        ];
+        let (_deleted_degraded, degraded_errs) = fixture
+            .set_disks
+            .delete_objects(bucket, degraded_targets, batch_delete_opts())
+            .await;
+
+        for locked_slot in [0usize, 2, 4] {
+            assert!(
+                matches!(degraded_errs[locked_slot], Some(EcstoreError::PrefixAccessDenied(_, _))),
+                "seed={seed:#x} slot {locked_slot}: COMPLIANCE-retained object below write quorum must preserve PrefixAccessDenied, got: {:?}",
+                degraded_errs[locked_slot]
+            );
+        }
+        for unlocked_slot in [1usize, 3] {
+            let err = degraded_errs[unlocked_slot]
+                .as_ref()
+                .expect("unlocked entry cannot commit below write quorum (2/4 online)");
+            assert!(
+                !matches!(err, EcstoreError::PrefixAccessDenied(_, _)),
+                "seed={seed:#x} slot {unlocked_slot}: unlocked entry must report quorum error, not PrefixAccessDenied: {err:?}"
+            );
+        }
+
+        // All objects remain readable at degraded read quorum R=2.
+        let mut locked_reader = fixture
+            .set_disks
+            .get_object_reader(
+                bucket,
+                locked_key,
+                None,
+                HeaderMap::new(),
+                &ObjectOptions {
+                    version_id: Some(locked_vid.to_string()),
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("locked object must stay readable at R=2");
+        let mut got_locked = Vec::new();
+        locked_reader.stream.read_to_end(&mut got_locked).await.expect("read locked");
+        assert_eq!(got_locked, locked_body);
+
+        // Phase B: Bring drives back online; verify mixed locked/unlocked batch on a fresh key
+        // deletes ONLY unlocked v2 while preserving locked v1, AND verify duplicate-key bulk
+        // delete invalidates warm metadata caches immediately.
+        fixture.sim_disks[0].set_online(true);
+        fixture.sim_disks[1].set_online(true);
+        fixture.invalidate_set_caches();
+
+        let mixed_healthy_key = "lock/mixed-healthy.bin";
+        let healthy_v1_body = deterministic_payload(seed ^ 0x35, "healthy-mixed-v1", 6144);
+        let healthy_v2_body = deterministic_payload(seed ^ 0x45, "healthy-mixed-v2", 6144);
+        let healthy_locked_v1 = fixture
+            .set_disks
+            .put_object(
+                bucket,
+                mixed_healthy_key,
+                &mut PutObjReader::from_vec(healthy_v1_body.clone()),
+                &locked_put_opts,
+            )
+            .await
+            .expect("put healthy mixed locked v1")
+            .version_id
+            .expect("healthy mixed locked v1 UUID");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let healthy_unlocked_v2 = fixture
+            .set_disks
+            .put_object(bucket, mixed_healthy_key, &mut PutObjReader::from_vec(healthy_v2_body), &ver_put_opts)
+            .await
+            .expect("put healthy mixed unlocked v2")
+            .version_id
+            .expect("healthy mixed unlocked v2 UUID");
+
+        let mixed_targets = vec![
+            ObjectToDelete {
+                object_name: mixed_healthy_key.to_string(),
+                version_id: Some(healthy_locked_v1),
+                ..Default::default()
+            },
+            ObjectToDelete {
+                object_name: mixed_healthy_key.to_string(),
+                version_id: Some(healthy_unlocked_v2),
+                ..Default::default()
+            },
+            ObjectToDelete {
+                object_name: mixed_healthy_key.to_string(),
+                version_id: Some(healthy_locked_v1),
+                ..Default::default()
+            },
+        ];
+        let (_mixed_deleted, mixed_errs) = fixture
+            .set_disks
+            .delete_objects(bucket, mixed_targets, batch_delete_opts())
+            .await;
+        assert!(matches!(mixed_errs[0], Some(EcstoreError::PrefixAccessDenied(_, _))));
+        assert!(mixed_errs[1].is_none(), "unlocked v2 must delete cleanly: {:?}", mixed_errs[1]);
+        assert!(matches!(mixed_errs[2], Some(EcstoreError::PrefixAccessDenied(_, _))));
+
+        let v2_after = fixture
+            .set_disks
+            .get_object_info(
+                bucket,
+                mixed_healthy_key,
+                &ObjectOptions {
+                    version_id: Some(healthy_unlocked_v2.to_string()),
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            v2_after.is_err()
+                && (is_err_object_not_found(v2_after.as_ref().unwrap_err())
+                    || is_err_version_not_found(v2_after.as_ref().unwrap_err())),
+            "deleted unlocked v2 must be immediately absent: {v2_after:?}"
+        );
+        let mut healthy_v1_reader = fixture
+            .set_disks
+            .get_object_reader(
+                bucket,
+                mixed_healthy_key,
+                None,
+                HeaderMap::new(),
+                &ObjectOptions {
+                    version_id: Some(healthy_locked_v1.to_string()),
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("COMPLIANCE-locked v1 must survive sibling unlocked v2 deletion");
+        let mut got_healthy_v1 = Vec::new();
+        healthy_v1_reader
+            .stream
+            .read_to_end(&mut got_healthy_v1)
+            .await
+            .expect("read healthy locked v1");
+        assert_eq!(got_healthy_v1, healthy_v1_body);
+
+        // Warm metadata cache for duplicate-key bulk delete targets (inline + erasure-coded + versioned).
+        let dup_inline_key = "dup/inline-hotkey.bin";
+        let dup_erasure_key = "dup/erasure-hotkey.bin";
+        put_bytes(
+            &fixture,
+            bucket,
+            dup_inline_key,
+            &deterministic_payload(seed ^ 0x55, dup_inline_key, 4096),
+        )
+        .await
+        .expect("put dup inline");
+        put_bytes(
+            &fixture,
+            bucket,
+            dup_erasure_key,
+            &deterministic_payload(seed ^ 0x66, dup_erasure_key, BLOCK_SIZE_V2 + 8192),
+        )
+        .await
+        .expect("put dup erasure");
+        assert!(get_bytes(&fixture, bucket, dup_inline_key).await.is_ok());
+        assert!(get_bytes(&fixture, bucket, dup_erasure_key).await.is_ok());
+
+        let mut dup_targets = Vec::with_capacity(12);
+        for _ in 0..8 {
+            dup_targets.push(ObjectToDelete {
+                object_name: dup_inline_key.to_string(),
+                ..Default::default()
+            });
+        }
+        for _ in 0..4 {
+            dup_targets.push(ObjectToDelete {
+                object_name: dup_erasure_key.to_string(),
+                ..Default::default()
+            });
+        }
+        let (_dup_deleted, dup_errs) = fixture
+            .set_disks
+            .delete_objects(bucket, dup_targets, batch_delete_opts())
+            .await;
+        assert!(
+            dup_errs.iter().all(Option::is_none),
+            "duplicate-key bulk delete must succeed cleanly: {dup_errs:?}"
+        );
+
+        // Immediate cache coherence WITHOUT calling `invalidate_set_caches()`!
+        for deleted_key in [dup_inline_key, dup_erasure_key] {
+            let res = get_bytes(&fixture, bucket, deleted_key).await;
+            assert!(
+                res.is_err() && is_err_object_not_found(res.as_ref().unwrap_err()),
+                "seed={seed:#x}: warm metadata cache must be invalidated immediately after duplicate bulk delete for {deleted_key}, got: {res:?}"
+            );
+        }
+
+        // Versioned duplicate explicit-version + delete-marker removal cache coherence.
+        let ver_key = "dup/versioned-hotkey.bin";
+        let ver_v1_body = deterministic_payload(seed ^ 0x77, "ver-v1", 4096);
+        let ver_v2_body = deterministic_payload(seed ^ 0x88, "ver-v2", BLOCK_SIZE_V2 + 4096);
+        let ver_v1 = fixture
+            .set_disks
+            .put_object(bucket, ver_key, &mut PutObjReader::from_vec(ver_v1_body), &ver_put_opts)
+            .await
+            .expect("put ver v1")
+            .version_id
+            .expect("ver v1 UUID");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let ver_v2 = fixture
+            .set_disks
+            .put_object(bucket, ver_key, &mut PutObjReader::from_vec(ver_v2_body.clone()), &ver_put_opts)
+            .await
+            .expect("put ver v2")
+            .version_id
+            .expect("ver v2 UUID");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let mut marker_del_opts = dst_object_options();
+        marker_del_opts.versioned = true;
+        let marker_info = fixture
+            .set_disks
+            .delete_object(bucket, ver_key, marker_del_opts)
+            .await
+            .expect("create delete marker");
+        assert!(marker_info.delete_marker);
+        let marker_vid = marker_info.version_id.expect("delete marker UUID");
+
+        let ver_batch = vec![
+            ObjectToDelete {
+                object_name: ver_key.to_string(),
+                version_id: Some(ver_v1),
+                ..Default::default()
+            },
+            ObjectToDelete {
+                object_name: ver_key.to_string(),
+                version_id: Some(marker_vid),
+                ..Default::default()
+            },
+        ];
+        let (_ver_deleted, ver_errs) = fixture.set_disks.delete_objects(bucket, ver_batch, batch_delete_opts()).await;
+        assert!(
+            ver_errs.iter().all(Option::is_none),
+            "version + delete-marker batch delete must succeed: {ver_errs:?}"
+        );
+        // Immediate visibility WITHOUT cache invalidation: removing marker exposes v2 as latest.
+        assert_eq!(get_bytes(&fixture, bucket, ver_key).await.expect("v2 exposed immediately"), ver_v2_body);
+
+        // Phase C: Full ALICE power-loss reboot & post-reboot physical integrity audit!
+        fixture.crash_and_reboot_all();
+
+        let post_locked = fixture
+            .set_disks
+            .get_object_reader(
+                bucket,
+                locked_key,
+                None,
+                HeaderMap::new(),
+                &ObjectOptions {
+                    version_id: Some(locked_vid.to_string()),
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("locked object must survive ALICE reboot");
+        let mut post_locked_buf = Vec::new();
+        post_locked
+            .stream
+            .take(u64::MAX)
+            .read_to_end(&mut post_locked_buf)
+            .await
+            .expect("read post-reboot locked object");
+        assert_eq!(post_locked_buf, locked_body);
+
+        assert_eq!(
+            get_bytes(&fixture, bucket, ver_key)
+                .await
+                .expect("surviving v2 must remain bit-exact after ALICE reboot"),
+            ver_v2_body
+        );
+        let post_v1 = fixture
+            .set_disks
+            .get_object_info(
+                bucket,
+                ver_key,
+                &ObjectOptions {
+                    version_id: Some(ver_v1.to_string()),
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            post_v1.is_err()
+                && (is_err_object_not_found(post_v1.as_ref().unwrap_err())
+                    || is_err_version_not_found(post_v1.as_ref().unwrap_err())),
+            "purged v1 must remain absent after ALICE reboot"
+        );
+        for deleted_key in [dup_inline_key, dup_erasure_key] {
+            let res = get_bytes(&fixture, bucket, deleted_key).await;
+            assert!(
+                res.is_err() && is_err_object_not_found(res.as_ref().unwrap_err()),
+                "deleted key {deleted_key} must stay absent after ALICE reboot"
+            );
+        }
+
+        // Audit every drive's `xl.meta` and physical shards for surviving objects.
+        for (slot, disk) in fixture.disks.iter().enumerate() {
+            let xl_rel = format!("{bucket}/{ver_key}/{STORAGE_FORMAT_FILE}");
+            let raw = SimDiskIoTrait::read_file(fixture.sim_disks[slot].sim(), &xl_rel)
+                .await
+                .expect("xl.meta must exist on every drive for surviving ver_key");
+            assert!(FileMeta::load(&raw).is_ok(), "corrupt xl.meta on drive {slot}");
+
+            let fi = disk
+                .read_version("", bucket, ver_key, &ver_v2.to_string(), &ReadOptions::default())
+                .await
+                .expect("read_version for surviving v2");
+            let check = disk.verify_file(bucket, ver_key, &fi).await.expect("verify_file");
+            assert_eq!(check.results, vec![CHECK_PART_SUCCESS]);
+        }
+    }
 }

@@ -86,10 +86,7 @@ pub struct ListVersionsResult {
     pub next_version_id_marker: String,
 }
 
-#[allow(
-    dead_code,
-    reason = "fields of a MinIO-parity list result that this port builds but never reads back (backlog#1823)"
-)]
+#[allow(dead_code, reason = "models all fields in a bucket listing response (backlog#1823)")]
 pub struct ListBucketResult {
     common_prefixes: Vec<CommonPrefix>,
     contents: Vec<transition_api::ObjectInfo>,
@@ -105,7 +102,7 @@ pub struct ListBucketResult {
 
 #[allow(
     dead_code,
-    reason = "fields of a MinIO-parity list result that this port builds but never reads back (backlog#1823)"
+    reason = "models all fields in a multipart upload listing response (backlog#1823)"
 )]
 pub struct ListMultipartUploadsResult {
     bucket: String,
@@ -122,10 +119,7 @@ pub struct ListMultipartUploadsResult {
     common_prefixes: Vec<CommonPrefix>,
 }
 
-#[allow(
-    dead_code,
-    reason = "fields of a MinIO-parity list result that this port builds but never reads back (backlog#1823)"
-)]
+#[allow(dead_code, reason = "models the initiator in multipart upload listings (backlog#1823)")]
 pub struct Initiator {
     id: String,
     display_name: String,
@@ -361,7 +355,7 @@ impl DeleteMultiObjects {
         Ok(buf)
     }
 
-    #[allow(dead_code, reason = "MinIO-parity XML helper with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "decoder for multi-object delete request XML (backlog#1823)")]
     pub fn unmarshal(buf: &[u8]) -> Result<Self, std::io::Error> {
         #[derive(Debug, Deserialize)]
         struct WireDeleteObject {

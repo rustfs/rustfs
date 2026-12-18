@@ -38,7 +38,7 @@ fn mutating_operations_without_a_notification_event_are_audited_once() {
         .collect();
     // AbortMultipartUpload has an internal event but no handler-built helper.
     expected.push(S3Operation::AbortMultipartUpload);
-    assert_eq!(expected.len(), 26, "an operation was added or removed: {expected:?}");
+    assert_eq!(expected.len(), 28, "an operation was added or removed: {expected:?}");
 
     let use_cases = SourceSet::production("src/app/mod.rs", "src/app");
     for op in expected {

@@ -1326,7 +1326,7 @@ async fn backup_restore_corrupt_controls_reject_recovery_without_writes() {
 #[serial_test::serial]
 async fn backup_restore_reads_fixed_v1_artifact_without_reencoding() {
     object_mode(async {
-        let artifact = include_bytes!("../../../../table_catalog/tests/fixtures/object-catalog-backup-v1.json");
+        let artifact = include_bytes!("../../../../../../crates/table-catalog/src/tests/fixtures/object-catalog-backup-v1.json");
         let backup_id = "83e3024f278b0abeecdbde378068980c3d5c9a2a5ddaa915495d5b398d1d05c2";
         assert_eq!(
             hex_simd::encode_to_string(Sha256::digest(artifact), hex_simd::AsciiCase::Lower),

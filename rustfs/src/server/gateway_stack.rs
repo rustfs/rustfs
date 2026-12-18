@@ -58,7 +58,9 @@ pub(crate) static CONFIG_HANDLER_CALLS: std::sync::atomic::AtomicUsize = std::sy
 
 use crate::app::dto_values::owner;
 use crate::runtime_sources::ServerContextSlot;
-use crate::server::gateway_handlers::{GatewayBackend, OPERATIONS, OperationTable, metadata_listing, register};
+use crate::server::gateway_handlers::{
+    GatewayBackend, OPERATIONS, OperationTable, bucket_config_delete, bucket_engine, metadata_listing, register,
+};
 use crate::server::ssec_transport::{carries_ssec_headers, is_secure_transport, report_plaintext_ssec, require_tls};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::request_context::RequestContext;
@@ -77,8 +79,6 @@ use rustfs_gateway_adapter::{
     RootSource, establish_keystone_identity, host_request_id, keystone_header_token_claim, rustfs_host_resolver,
 };
 use rustfs_iam::error::Error as IamError;
-use rustfs_iam::store::object::ObjectStore;
-use rustfs_iam::sys::IamSys;
 use rustfs_policy::auth::UserIdentity;
 use rustfs_trusted_proxies::ClientInfo;
 use std::future::Future;
@@ -96,6 +96,8 @@ pub(crate) struct GatewayAssembly {
     pub(crate) region: Option<String>,
     /// The virtual-hosted-style base domains of the S3 listener, as the legacy stack reads them.
     pub(crate) server_domains: Vec<String>,
+    /// Whether this listener shares its origin with the browser Console.
+    pub(crate) console_origin: bool,
     /// `RUSTFS_HTTP_REQUEST_BODY_READ_TIMEOUT`: the longest silence between two body reads. Zero
     /// disables the bound, as it does on the legacy stack.
     pub(crate) body_read_timeout: Duration,
@@ -151,6 +153,10 @@ pub(crate) enum GatewayAssemblyError {
     AdminDialect(Vec<rustfs_gateway_core::dialect::DialectError>),
     #[error("the metadata listing dialect refused its assembly: {0:?}")]
     MetadataListingDialect(Vec<rustfs_gateway_core::dialect::DialectError>),
+    #[error("the bucket configuration delete dialect refused its assembly: {0:?}")]
+    BucketConfigurationDeleteDialect(Vec<rustfs_gateway_core::dialect::DialectError>),
+    #[error("the bucket engine operation dialect refused its assembly: {0:?}")]
+    BucketEngineOperationDialect(Vec<rustfs_gateway_core::dialect::DialectError>),
     #[error("RUSTFS_KEYSTONE_ENABLE configuration is invalid: {0}")]
     KeystoneConfig(rustfs_keystone::KeystoneError),
     #[error("RUSTFS_KEYSTONE_ENABLE requires an initialized Keystone provider before the gateway stack is assembled")]
@@ -249,11 +255,18 @@ impl GatewayStack {
         authorizer: impl Authorizer,
     ) -> Result<Self, GatewayAssemblyError> {
         let listings = metadata_listing::dialect().map_err(GatewayAssemblyError::MetadataListingDialect)?;
+        let config_deletes = bucket_config_delete::dialect().map_err(GatewayAssemblyError::BucketConfigurationDeleteDialect)?;
+        let engine_operations = bucket_engine::dialect().map_err(GatewayAssemblyError::BucketEngineOperationDialect)?;
         let builder = Self::configured_builder(&assembly, iam, root, authorizer, std::convert::identity)?
             .answer_nul_torrent_keys_as_missing()
-            .dialect(&listings);
+            .dialect(&listings)
+            .dialect(&config_deletes)
+            .dialect(&engine_operations);
         let backend = Arc::new(GatewayBackend::new(Arc::clone(&assembly.server_ctx)));
-        let builder = metadata_listing::register(register(OPERATIONS, builder, &backend), &assembly.server_ctx);
+        let builder = register(OPERATIONS, builder, &backend);
+        let builder = bucket_config_delete::register(builder, &backend);
+        let builder = bucket_engine::register(builder, &assembly.server_ctx);
+        let builder = metadata_listing::register(builder, &assembly.server_ctx);
         let service = builder.build().map_err(GatewayAssemblyError::Service)?;
         Ok(Self {
             service,
@@ -270,7 +283,13 @@ impl GatewayStack {
         authorizer: impl Authorizer,
         authenticator: impl FnOnce(SigV4Authenticator) -> SigV4Authenticator,
     ) -> Result<ServiceBuilder, GatewayAssemblyError> {
-        Self::configured_builder_on(ServiceBuilder::new(), assembly, iam, root, authorizer, authenticator)
+        let builder = ServiceBuilder::new();
+        let builder = if assembly.console_origin {
+            builder.stage_filter(rustfs_gateway::response_filter(super::console_response::filter_s3))
+        } else {
+            builder
+        };
+        Self::configured_builder_on(builder, assembly, iam, root, authorizer, authenticator)
     }
 
     fn configured_builder_on(
@@ -344,9 +363,12 @@ impl GatewayStack {
             crate::auth::reject_unsigned_extension_headers_on_signed_request(request.headers(), request.uri().query())
                 .err()
                 .map(|err| err.message().unwrap_or(crate::auth::UNSIGNED_HEADERS_MESSAGE).to_owned());
+        let missing_content_length_chunked_put = !self.control_plane && is_missing_content_length_chunked_object_put(&request);
         if self.control_plane {
             control_plane::attach_head(&mut request);
         }
+        // Read after `attach_head`, which leaves a repeated `Authorization` anonymous.
+        let signed_empty_payload = self.control_plane && control_plane::signs_the_empty_payload_without_a_length(&request);
         let extensions = request.extensions_mut();
         extensions.remove::<KeystoneEstablished>();
         extensions.remove::<OwnedKeystoneIdentity>();
@@ -373,7 +395,7 @@ impl GatewayStack {
         };
         extensions.insert(EarlyAuthHandoff::new());
         let secure_transport = attach_host_facts(extensions);
-        let refusal_request_id = unsigned_extension_refusal.as_ref().map(|_| {
+        let refusal_request_id = (unsigned_extension_refusal.is_some() || missing_content_length_chunked_put).then(|| {
             extensions
                 .get::<RequestContext>()
                 .and_then(host_request_id)
@@ -401,11 +423,19 @@ impl GatewayStack {
                 let request_id = refusal_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
                 return unsigned_extension_header_response(&message, &request_id, is_head, http1);
             }
+            if missing_content_length_chunked_put {
+                let request_id = refusal_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+                return missing_content_length_response(&request_id, is_head, http1);
+            }
             // The service's own entry, not its tower adapter: the adapter reads a body the handler
             // left unread in a detached task of its own, which takes the body away from
             // `EarlyResponseBodyService`, the drain the HTTP/1-2 shutdown accounting owns. The
             // adapter's connection verdict is kept.
-            let mut response = service.call(request).await;
+            let mut response = if signed_empty_payload {
+                service.call(request.map(control_plane::SignedEmptyBody::new)).await
+            } else {
+                service.call(request).await
+            };
             if track_plaintext_post_ssec && is_plaintext_ssec_refusal_response(&response) {
                 report_plaintext_ssec();
             }
@@ -417,6 +447,70 @@ impl GatewayStack {
             response
         }
     }
+}
+
+/// Returns true for HTTP/1.x S3 data-plane `PUT /{bucket}/{key}` requests carrying
+/// `Transfer-Encoding: chunked` without `Content-Length` and without AWS streaming headers
+/// (`x-amz-decoded-content-length` or `Content-Encoding: aws-chunked`).
+fn is_missing_content_length_chunked_object_put<B>(request: &Request<B>) -> bool {
+    if request.version() >= http::Version::HTTP_2 || *request.method() != http::Method::PUT {
+        return false;
+    }
+    let is_object_path = request
+        .uri()
+        .path()
+        .strip_prefix('/')
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(bucket, key)| !bucket.is_empty() && !key.is_empty());
+    if !is_object_path {
+        return false;
+    }
+    let headers = request.headers();
+    let has_chunked_transfer_encoding = headers
+        .get_all(http::header::TRANSFER_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("chunked"));
+    if !has_chunked_transfer_encoding {
+        return false;
+    }
+    if headers.contains_key(http::header::CONTENT_LENGTH) || headers.contains_key("x-amz-decoded-content-length") {
+        return false;
+    }
+    let has_aws_chunked_encoding = headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("aws-chunked"));
+    !has_aws_chunked_encoding
+}
+
+/// Renders an S3 `411 Length Required` (`MissingContentLength`) refusal before authentication when
+/// an HTTP/1.1 data-plane object `PUT` uses `Transfer-Encoding: chunked` without a declared length.
+fn missing_content_length_response(request_id: &str, is_head: bool, http1: bool) -> Response<rustfs_gateway::Body> {
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MissingContentLength</Code><Message>You must provide the Content-Length HTTP header.</Message><RequestId>{request_id}</RequestId></Error>"
+    );
+    let content_length = xml.len();
+    let body = if is_head {
+        rustfs_gateway::Body::empty()
+    } else {
+        rustfs_gateway::Body::from_bytes(bytes::Bytes::from(xml))
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = http::StatusCode::LENGTH_REQUIRED;
+    let headers = response.headers_mut();
+    headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/xml"));
+    headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(content_length));
+    if let Ok(value) = http::HeaderValue::from_str(request_id) {
+        headers.insert(http::header::HeaderName::from_static("x-amz-request-id"), value);
+    }
+    if http1 {
+        headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+    }
+    response
 }
 
 /// Renders an S3 `403 AccessDenied` refusal matching the gateway's header guard format when a
@@ -482,6 +576,7 @@ impl TestGateway {
             root_secret_key: Self::SECRET_KEY.to_owned(),
             region: None,
             server_domains: Vec::new(),
+            console_origin: false,
             body_read_timeout: Duration::from_secs(300),
             keystone_auth: None,
         })
@@ -553,6 +648,10 @@ pub(super) fn service_config(body_read_timeout: Duration, max_buffered_body_byte
         .without_deadline(HandlerDeadlineClass::Extended)
         .without_commit_progress_deadline();
     ServiceConfig::new(max_buffered_body_bytes)
+        .with_implicit_sigv4_payload_under(
+            rustfs_gateway_dialect_rustfs_admin::TABLE_CATALOG_PREFIXES,
+            &[rustfs_gateway::sig::SigService::S3, rustfs_gateway::sig::SigService::S3Tables],
+        )
         .with_upload_object_ceiling(MAX_SINGLE_PUT_OBJECT_SIZE)
         .with_handler_deadlines(handlers)
         .with_request_body_deadlines(body_deadlines(body_read_timeout))
@@ -642,8 +741,16 @@ struct EarlyAuthHandoffState {
     access_key: Option<String>,
     session_token: Option<String>,
     req_info: Option<crate::storage_api::server::http::access::ReqInfo>,
-    headers: Option<http::HeaderMap>,
+    envelope_parts: Option<EarlyEnvelopeParts>,
     authorized_read: Option<AuthorizedReadProof>,
+}
+
+#[derive(Default)]
+pub(in crate::server) struct EarlyEnvelopeParts {
+    pub(in crate::server) headers: Option<http::HeaderMap>,
+    pub(in crate::server) request_context: Option<RequestContext>,
+    pub(in crate::server) region: Option<String>,
+    pub(in crate::server) service: Option<String>,
 }
 
 pub(in crate::server) struct AuthorizedReadProof {
@@ -667,7 +774,7 @@ impl EarlyAuthHandoff {
         access_key: Option<String>,
         session_token: Option<String>,
         req_info: crate::storage_api::server::http::access::ReqInfo,
-        headers: Option<http::HeaderMap>,
+        envelope_parts: EarlyEnvelopeParts,
         authorized_read: Option<AuthorizedReadProof>,
     ) {
         *self.slot.lock() = Some(EarlyAuthHandoffState {
@@ -675,18 +782,22 @@ impl EarlyAuthHandoff {
             access_key,
             session_token,
             req_info: Some(req_info),
-            headers,
+            envelope_parts: Some(envelope_parts),
             authorized_read,
         });
     }
 
-    pub(in crate::server) fn take_headers(&self, server_ctx_ptr: usize) -> Option<http::HeaderMap> {
+    pub(in crate::server) fn take_envelope_parts(
+        &self,
+        server_ctx_ptr: usize,
+        access_key: Option<&str>,
+    ) -> Option<EarlyEnvelopeParts> {
         let mut guard = self.slot.lock();
         let state = guard.as_mut()?;
-        if state.server_ctx_ptr != server_ctx_ptr {
+        if state.server_ctx_ptr != server_ctx_ptr || state.access_key.as_deref() != access_key {
             return None;
         }
-        state.headers.take()
+        state.envelope_parts.take()
     }
 
     pub(in crate::server) fn take_caller(
@@ -751,21 +862,25 @@ pub(super) fn control_plane_root(
     })
 }
 
-/// The root credentials of one server as they are now, read strictly from this server's installed
-/// `AppContext` (never falling back to process-global credentials or token-signing keys). `None`
-/// while this server context is uninstalled, lacks root credentials, or cannot verify a signature,
-/// which the adapters answer as unavailable.
+/// The root credentials of one server as they are now, read from this server's installed
+/// `AppContext` via [`ActionCredentialInterface::get_shared`] (which prefers context-published
+/// credentials and falls back to ambient process credentials only when the context has not
+/// published its own). `None` while this server context is uninstalled, lacks root credentials, or
+/// cannot verify a signature, which the adapters answer as unavailable.
 pub(super) fn live_root(server_ctx: Arc<ServerContextSlot>) -> impl Fn() -> Option<Arc<RootCredentials>> + Send + Sync + 'static {
-    let cached: parking_lot::RwLock<Option<(String, String, Arc<RootCredentials>)>> = parking_lot::RwLock::new(None);
+    struct CachedRoot {
+        source: Arc<rustfs_credentials::Credentials>,
+        credentials: Arc<RootCredentials>,
+    }
+    let cached: arc_swap::ArcSwapOption<CachedRoot> = arc_swap::ArcSwapOption::empty();
     move || {
-        let root = server_ctx.installed_app_context()?.action_credentials().get()?;
-        {
-            let guard = cached.read();
-            if let Some((ak, sk, creds)) = guard.as_ref()
-                && crate::auth::constant_time_eq(ak, &root.access_key)
-                && crate::auth::constant_time_eq(sk, &root.secret_key)
-            {
-                return Some(Arc::clone(creds));
+        let root = server_ctx.installed_app_context()?.action_credentials_ref().get_shared()?;
+        if let Some(entry) = cached.load().as_ref() {
+            let matches_current = Arc::ptr_eq(&entry.source, &root)
+                || (crate::auth::constant_time_eq(&entry.source.access_key, &root.access_key)
+                    && crate::auth::constant_time_eq(&entry.source.secret_key, &root.secret_key));
+            if matches_current {
+                return Some(Arc::clone(&entry.credentials));
             }
         }
         // Match `check_claims_from_token_with_context`: STS session tokens are signed with this
@@ -773,7 +888,10 @@ pub(super) fn live_root(server_ctx: Arc<ServerContextSlot>) -> impl Fn() -> Opti
         let built = RootCredentials::new(&root.access_key, &root.secret_key, &root.secret_key)
             .ok()
             .map(Arc::new)?;
-        *cached.write() = Some((root.access_key, root.secret_key, Arc::clone(&built)));
+        cached.store(Some(Arc::new(CachedRoot {
+            source: root,
+            credentials: Arc::clone(&built),
+        })));
         Some(built)
     }
 }
@@ -795,25 +913,25 @@ pub(super) struct ServerIam {
 }
 
 impl ServerIam {
-    fn ready(&self) -> Option<Arc<IamSys<ObjectStore>>> {
+    fn ready_context(&self) -> Option<Arc<crate::runtime_sources::AppContext>> {
         self.server_ctx
-            .app_context()
+            .installed_app_context()
             .filter(|context| context.iam().is_ready())
-            .map(|context| context.iam().handle())
     }
 }
 
 impl IamKeyLookup for ServerIam {
     fn is_ready(&self) -> bool {
-        self.ready().is_some()
+        self.ready_context().is_some()
     }
 
     fn check_key<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<(Option<UserIdentity>, bool), IamError>> {
         Box::pin(async move {
-            let Some(iam) = self.ready() else {
+            let Some(context) = self.ready_context() else {
                 return Err(IamError::IamSysNotInitialized);
             };
-            iam.check_key(access_key).await
+            let iam = context.iam().handle();
+            rustfs_iam::sys::with_scoped_root_credentials(context.action_credentials().get(), iam.check_key(access_key)).await
         })
     }
 }
@@ -1171,6 +1289,76 @@ mod plaintext_ssec_tests {
 
         let ok = response(StatusCode::NO_CONTENT, "");
         assert!(!is_plaintext_ssec_refusal_response(&ok));
+    }
+}
+
+#[cfg(test)]
+mod chunked_put_length_tests {
+    use super::{is_missing_content_length_chunked_object_put, missing_content_length_response};
+    use http::{Method, Request, StatusCode, Version, header};
+
+    #[test]
+    fn rejects_only_http1_chunked_object_puts_without_length_or_aws_chunked() {
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket/key")
+            .version(Version::HTTP_11)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(())
+            .unwrap();
+        assert!(is_missing_content_length_chunked_object_put(&req));
+
+        let with_len = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket/key")
+            .version(Version::HTTP_11)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .header(header::CONTENT_LENGTH, "5")
+            .body(())
+            .unwrap();
+        assert!(!is_missing_content_length_chunked_object_put(&with_len));
+
+        let with_decoded = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket/key")
+            .version(Version::HTTP_11)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .header("x-amz-decoded-content-length", "5")
+            .body(())
+            .unwrap();
+        assert!(!is_missing_content_length_chunked_object_put(&with_decoded));
+
+        let with_aws_chunked = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket/key")
+            .version(Version::HTTP_11)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .header(header::CONTENT_ENCODING, "aws-chunked")
+            .body(())
+            .unwrap();
+        assert!(!is_missing_content_length_chunked_object_put(&with_aws_chunked));
+
+        let bucket_only = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket")
+            .version(Version::HTTP_11)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(())
+            .unwrap();
+        assert!(!is_missing_content_length_chunked_object_put(&bucket_only));
+
+        let h2 = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket/key")
+            .version(Version::HTTP_2)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(())
+            .unwrap();
+        assert!(!is_missing_content_length_chunked_object_put(&h2));
+
+        let resp = missing_content_length_response("req-411", false, true);
+        assert_eq!(resp.status(), StatusCode::LENGTH_REQUIRED);
+        assert_eq!(resp.headers().get(header::CONNECTION).and_then(|v| v.to_str().ok()), Some("close"));
     }
 }
 

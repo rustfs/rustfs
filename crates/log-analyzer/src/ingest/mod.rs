@@ -96,7 +96,11 @@ pub fn ingest_path(path: &Path, opts: &IngestOptions, on_event: &mut dyn FnMut(L
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        for entry in walkdir::WalkDir::new(path).follow_links(false).sort_by_file_name() {
+        for entry in walkdir::WalkDir::new(path)
+            .max_open(10)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
             let entry = match entry {
                 Ok(e) => e,
                 Err(err) => {
@@ -536,6 +540,31 @@ mod tests {
             events[0].source.file
         );
         assert!(report.skipped.is_empty());
+    }
+
+    #[test]
+    fn zip_with_non_deflate_codecs_is_decoded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let payload = format!("{JSON_LINE}\n");
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, method) in [
+            ("node1/bzip2.log", zip::CompressionMethod::Bzip2),
+            ("node2/zstd.log", zip::CompressionMethod::Zstd),
+            ("node3/xz.log", zip::CompressionMethod::Xz),
+            ("node4/ppmd.log", zip::CompressionMethod::Ppmd),
+        ] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default().compression_method(method))
+                .expect("start_file with non-deflate codec");
+            writer.write_all(payload.as_bytes()).expect("write entry");
+        }
+        let archive = writer.finish().expect("finish zip").into_inner();
+        let path = write_file(dir.path(), "mixed-codecs.zip", &archive);
+
+        let (events, report) = collect(&path, &IngestOptions::default());
+        assert_eq!(events.len(), 4, "expected all non-Deflate ZIP entries to decode");
+        assert_eq!(report.files_parsed, 4);
+        assert!(report.skipped.is_empty(), "unexpected skipped entries: {:?}", report.skipped);
     }
 
     #[test]

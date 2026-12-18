@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::common::{RustFSTestClusterEnvironment, init_logging, local_http_client, signal_process};
+use crate::common::{RustFSTestClusterEnvironment, init_logging, local_http_client};
 use aws_sdk_s3::primitives::ByteStream;
 use http::header::HOST;
 use reqwest::StatusCode;
@@ -28,8 +28,8 @@ use uuid::Uuid;
 const BUCKET: &str = "issue-2525-admin-timeout";
 
 #[derive(Deserialize)]
-struct StorageInfoResponse {
-    info: StorageInfo,
+struct AdminInfoResponse<T> {
+    info: T,
 }
 
 async fn signed_admin_get(
@@ -58,13 +58,17 @@ async fn signed_admin_get(
 async fn fetch_info(cluster: &RustFSTestClusterEnvironment) -> Result<InfoMessage, Box<dyn Error + Send + Sync>> {
     let url = format!("{}/rustfs/admin/v3/info", cluster.nodes[0].url);
     let response = signed_admin_get(&url, &cluster.access_key, &cluster.secret_key).await?;
-    parse_json_response(response, "cluster info").await
+    let wrapper: AdminInfoResponse<InfoMessage> = parse_json_response(response, "cluster info").await?;
+    let servers = wrapper.info.servers.as_ref().ok_or("cluster info is missing servers")?;
+    assert_eq!(servers.len(), cluster.nodes.len(), "cluster info must account for every node");
+    assert!(wrapper.info.backend.is_some(), "cluster info is missing disk counts");
+    Ok(wrapper.info)
 }
 
 async fn fetch_storage_info(cluster: &RustFSTestClusterEnvironment) -> Result<StorageInfo, Box<dyn Error + Send + Sync>> {
     let url = format!("{}/rustfs/admin/v3/storageinfo", cluster.nodes[0].url);
     let response = signed_admin_get(&url, &cluster.access_key, &cluster.secret_key).await?;
-    let wrapper: StorageInfoResponse = parse_json_response(response, "storage info").await?;
+    let wrapper: AdminInfoResponse<StorageInfo> = parse_json_response(response, "storage info").await?;
     Ok(wrapper.info)
 }
 
@@ -114,22 +118,15 @@ async fn test_single_admin_timeout_does_not_immediately_mark_peer_offline() -> R
         "storage info should start with zero offline disks"
     );
 
-    let suspended_pid = cluster.nodes[1]
-        .process
-        .as_ref()
-        .ok_or("cluster node 1 process missing")?
-        .id();
-    signal_process(suspended_pid, "STOP")?;
-
-    let resume = tokio::spawn(async move {
-        sleep(Duration::from_secs(6)).await;
-        signal_process(suspended_pid, "CONT")
-    });
-
     let client = cluster.create_s3_client(0)?;
     let key = format!("issue-2525/{}", Uuid::new_v4().simple());
     let payload = b"admin timeout regression payload".to_vec();
 
+    let mut peer = cluster.nodes[1].suspend()?;
+    let resume = async move {
+        sleep(Duration::from_secs(6)).await;
+        peer.resume()
+    };
     let during = timeout(Duration::from_secs(20), async {
         tokio::join!(fetch_info(&cluster), fetch_storage_info(&cluster), async {
             client
@@ -141,10 +138,9 @@ async fn test_single_admin_timeout_does_not_immediately_mark_peer_offline() -> R
                 .await?;
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         })
-    })
-    .await;
-
-    resume.await??;
+    });
+    let (resumed, during) = tokio::join!(resume, during);
+    resumed?;
 
     let (info_during, storage_during, put_result) =
         during.map_err(|_| "timed out while waiting for admin queries during suspended peer")?;

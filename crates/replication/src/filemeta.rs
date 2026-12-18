@@ -266,6 +266,19 @@ impl ReplicationState {
         Self::default()
     }
 
+    /// Drops the replication status of every target `keep` rejects and
+    /// rebuilds the internal status string from what remains, so the
+    /// composite status stops counting those targets. Version purge statuses
+    /// are left alone: a purge owed to a removed target is settled by the
+    /// delete worker.
+    pub fn retain_replication_targets(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        let before = self.targets.len();
+        self.targets.retain(|arn, _| keep(arn));
+        if self.targets.len() != before {
+            self.replication_status_internal = replication_statuses_string(&self.targets);
+        }
+    }
+
     /// Returns true if replication state is identical for version purge statuses and replication statuses
     pub fn equal(&self, other: &ReplicationState) -> bool {
         self.replica_status == other.replica_status
@@ -435,6 +448,9 @@ pub struct ReplicatedTargetInfo {
     pub endpoint: String,
     pub secure: bool,
     pub error: Option<String>,
+    /// Source retention deadline the target refused, published with FAILED.
+    #[serde(skip)]
+    pub expired_retention_rejection: Option<String>,
     /// Version the target assigned to the delete marker it just created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_delete_marker_version_id: Option<String>,
@@ -1000,8 +1016,8 @@ impl ReplicateObjectInfo {
 
     /// Returns replication status of a target
     pub fn target_replication_status(&self, arn: &str) -> ReplicationStatusType {
-        let binding = self.replication_status_internal.clone().unwrap_or_default();
-        let captures = REPL_STATUS_REGEX.captures_iter(&binding);
+        let binding = self.replication_status_internal.as_deref().unwrap_or_default();
+        let captures = REPL_STATUS_REGEX.captures_iter(binding);
         for cap in captures {
             if cap.len() == 3 && &cap[1] == arn {
                 return ReplicationStatusType::from(&cap[2]);
@@ -1377,6 +1393,46 @@ mod tests {
         assert_eq!(
             replication_statuses_map(&state.replication_status_internal.unwrap_or_default()).get(&target_b),
             Some(&ReplicationStatusType::Completed)
+        );
+    }
+
+    /// rustfs#10476: a removed target's FAILED must stop deciding the
+    /// composite status once the version replicated to the current target.
+    #[test]
+    fn retain_replication_targets_drops_a_removed_targets_status() {
+        let removed = "arn:target:removed".to_string();
+        let current = "arn:target:current".to_string();
+        let mut prev_state = ReplicationState::default();
+        prev_state.targets.insert(removed.clone(), ReplicationStatusType::Failed);
+        prev_state
+            .purge_targets
+            .insert(removed.clone(), VersionPurgeStatusType::Pending);
+        let rinfos = ReplicatedInfos {
+            replication_timestamp: None,
+            targets: vec![ReplicatedTargetInfo {
+                arn: current.clone(),
+                replication_status: ReplicationStatusType::Completed,
+                ..Default::default()
+            }],
+        };
+        let mut state = get_replication_state(&rinfos, &prev_state, None);
+        assert_eq!(state.composite_replication_status(), ReplicationStatusType::Failed);
+
+        state.retain_replication_targets(|arn| arn == current);
+
+        assert_eq!(state.composite_replication_status(), ReplicationStatusType::Completed);
+        assert_eq!(state.replication_status_internal.as_deref(), Some("arn:target:current=COMPLETED;"));
+        assert_eq!(
+            state.purge_targets.get(&removed),
+            Some(&VersionPurgeStatusType::Pending),
+            "a purge owed to the removed target is the delete worker's to settle"
+        );
+        let (targets, internal) = (state.targets.clone(), state.replication_status_internal.clone());
+        state.retain_replication_targets(|arn| arn == current);
+        assert_eq!(
+            (state.targets, state.replication_status_internal),
+            (targets, internal),
+            "nothing left to drop"
         );
     }
 }

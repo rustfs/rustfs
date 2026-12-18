@@ -84,7 +84,24 @@ Explicit per-operation overrides always win over the profile, so you can select
 | `RUSTFS_GET_DISK_READ_IDLE_TIMEOUT_SECS` | `120` | `30` floor | How long a GET body may make no downstream progress before its disk-read admission is released and the stream fails; a client that resumes within the window is unaffected. The effective value is never below 30 seconds or twice `RUSTFS_OBJECT_DISK_READ_TIMEOUT`. |
 | `RUSTFS_CAPACITY_STAT_TIMEOUT` | `3` | `60` | Base cooperative budget for an object-capacity disk scan. |
 | `RUSTFS_CAPACITY_MAX_TIMEOUT` | `15` | `60` | Upper bound for the dynamically adjusted object-capacity scan budget. |
-| `RUSTFS_DRIVE_MAX_TIMEOUT_DURATION` | `30` | — | Deprecated global fallback for every per-operation knob without an explicit override. Prefer the per-operation knobs. |
+| `RUSTFS_DRIVE_MAX_TIMEOUT_DURATION` | `30` | — | Direct ceiling for operations that have no per-operation knob (see [Operations bound by the max-duration ceiling](#operations-bound-by-the-max-duration-ceiling)), and the deprecated fallback for every per-operation knob without an explicit override. The high-latency profile does not raise it. |
+
+## Operations bound by the max-duration ceiling
+
+Where the local operation or remote RPC uses `RUSTFS_DRIVE_MAX_TIMEOUT_DURATION` directly, its default timeout is **30 seconds**. Selecting a drive-timeout profile leaves that default unchanged.
+
+| Operation | Covered calls |
+|---|---|
+| Version and XL metadata reads | `read_version`, `read_xl` |
+| Delete and delete-version | `delete`, including local namespace-owner deletes and `delete_version` |
+| Rename and format materialization | `rename_data` (and its pool-meta CAS path), `rename_file_durable` |
+| Multipart part transactions | `prepare_part_transaction`, `settle_part_transaction` |
+| Raw file I/O | `write_all`, `read_all`, `write_format_control`, `compare_and_update_file` |
+| Remote-disk RPCs | `read_multiple`, `read_parts`, `check_parts`, and selected peer S3 object and multipart calls also use this setting for the RPC deadline |
+
+To give `read_version` or an ordinary `delete` more time, set `RUSTFS_DRIVE_MAX_TIMEOUT_DURATION` directly. A higher value also affects per-operation settings that honor it as a fallback, and can delay drive-fault detection. For listing stalls, tune the walk settings below first.
+
+Local `read_multiple`, `read_parts`, and `check_parts` run without this disk-layer timeout. A local rename or delete holding an external publication guard also runs without the disk-layer deadline so it can keep the guard until the mutation finishes.
 
 The health-transition and probe knobs (`RUSTFS_DRIVE_TIMEOUT_HEALTH_ACTION`,
 `RUSTFS_DRIVE_ACTIVE_CHECK_*`, `RUSTFS_DRIVE_SUSPECT_FAILURE_THRESHOLD`, and the

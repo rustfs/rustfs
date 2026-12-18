@@ -41,6 +41,7 @@ fn multipart_create_projection_matches_original_fields_and_times() {
                 input.object_lock_legal_hold_status = Some(dto::ObjectLockLegalHoldStatus::custom(if empty { "" } else { "ON" }));
                 input.sse_customer_algorithm = Some(if empty { "" } else { "AES256" }.into());
                 input.ssekms_key_id = Some(if empty { "" } else { "key-label" }.into());
+                input.bucket_key_enabled = (!empty).then_some(false);
                 input.sse_customer_key_md5 = Some(if empty { "" } else { "digest" }.into());
                 input.metadata.insert("label".into(), "value".into());
                 input.object_lock_retain_until_date = Some(Timestamp::from_secs_nanos(seconds, 123_456_789).expect("timestamp"));
@@ -58,6 +59,7 @@ fn multipart_create_projection_matches_original_fields_and_times() {
                 sse_customer_key: None,
                 sse_customer_key_md5: text("digest"),
                 ssekms_key_id: text("key-label"),
+                bucket_key_enabled: (!empty).then_some(false),
                 object_lock_legal_hold_status: text("ON"),
                 object_lock_mode: text("GOVERNANCE"),
                 object_lock_retain_until_date: Some(
@@ -65,6 +67,7 @@ fn multipart_create_projection_matches_original_fields_and_times() {
                 ),
             };
             let actual = create_multipart_input(make()).expect("owned input");
+            assert_eq!(actual.bucket_key_enabled, expected.bucket_key_enabled);
             assert_eq!(
                 (actual.bucket, actual.key, actual.metadata, actual.tagging, actual.storage_class),
                 (expected.bucket, expected.key, expected.metadata, expected.tagging, expected.storage_class)

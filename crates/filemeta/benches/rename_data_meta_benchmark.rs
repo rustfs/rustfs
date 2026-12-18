@@ -14,7 +14,7 @@
 
 use bytes::Bytes;
 use criterion::{BatchSize, BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
-use rustfs_filemeta::{ErasureAlgo, FileInfo, FileMeta, ObjectPartInfo};
+use rustfs_filemeta::{ErasureAlgo, FileInfo, FileInfoOpts, FileMeta, ObjectPartInfo, get_file_info};
 use serde::Serialize;
 use std::hint::black_box;
 use std::time::Duration;
@@ -54,6 +54,39 @@ fn build_meta_with_versions(version_count: usize) -> FileMeta {
         meta.add_version(fi).expect("seed add_version should succeed");
     }
     meta
+}
+
+fn bench_file_info_selection(c: &mut Criterion) {
+    let mut group = c.benchmark_group("file_info_selection");
+    for count in [1, 32, 384, 1000] {
+        let meta = build_meta_with_versions(count);
+        let bytes = meta.marshal_msg().expect("marshal history");
+        let oldest = meta
+            .versions
+            .last()
+            .and_then(|v| v.header.version_id)
+            .expect("oldest version")
+            .to_string();
+        for (case, selector) in [("latest", ""), ("oldest", oldest.as_str())] {
+            group.bench_function(BenchmarkId::new(case, count), |b| {
+                b.iter(|| {
+                    get_file_info(
+                        black_box(&bytes),
+                        "bucket",
+                        "object",
+                        black_box(selector),
+                        FileInfoOpts {
+                            data: false,
+                            include_free_versions: false,
+                            include_part_checksums: true,
+                        },
+                    )
+                    .expect("select file info")
+                })
+            });
+        }
+    }
+    group.finish();
 }
 
 fn bench_rename_data_meta_path(c: &mut Criterion) {
@@ -222,6 +255,30 @@ fn inline_rpc_file_info(data_size: usize) -> FileInfo {
     info
 }
 
+fn bench_inline_put_metadata(c: &mut Criterion) {
+    let incoming = inline_rpc_file_info(PUT_100_KIB_EC12_INLINE_DATA_SIZE);
+    let mut prior = FileMeta::new();
+    for id in 2_u128..=9 {
+        let mut version = incoming.clone();
+        version.version_id = Some(Uuid::from_u128(id));
+        prior.add_version(version).expect("seed previous inline version");
+    }
+    let mut group = c.benchmark_group("inline_put_metadata");
+    for (case, metadata) in [("fresh", FileMeta::new()), ("append_to_eight_versions", prior)] {
+        group.bench_function(case, |b| {
+            b.iter_batched(
+                || (metadata.clone(), incoming.clone()),
+                |(mut metadata, incoming)| {
+                    metadata.add_version(incoming).expect("encode inline version");
+                    black_box(metadata.marshal_msg().expect("marshal updated metadata"));
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
+    group.finish();
+}
+
 fn bench_rpc_file_info_encoding(c: &mut Criterion) {
     for (kind, data_size) in [
         ("metadata-only", 0_usize),
@@ -259,6 +316,6 @@ criterion_group! {
         .sample_size(20)
         .warm_up_time(Duration::from_millis(300))
         .measurement_time(Duration::from_secs(1));
-    targets = bench_rename_data_meta_path, bench_delete_version_batches, bench_rpc_file_info_encoding
+    targets = bench_file_info_selection, bench_rename_data_meta_path, bench_delete_version_batches, bench_inline_put_metadata, bench_rpc_file_info_encoding
 }
 criterion_main!(benches);

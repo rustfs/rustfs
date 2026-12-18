@@ -19,6 +19,7 @@ use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::storage_api::access::spawn_traced;
 use crate::server::ADMIN_PREFIX;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
@@ -87,12 +88,14 @@ pub fn register_profiling_route(r: &mut S3Router<AdminOperation>) -> std::io::Re
 /// Authorize a request against a single admin action (profiling or trace).
 /// The pre-check keeps these endpoints' historical `AccessDenied` missing-credentials
 /// response; the shared gate reports `InvalidRequest` "get cred failed".
-async fn authorize_action(req: &AdminRequest, action: AdminAction) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(AccessDenied, "Signature is required"));
-    }
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
-    Ok(())
+fn authorize_action(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(AccessDenied, "Signature is required"));
+        }
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        Ok(())
+    })
 }
 
 pub struct ProfileHandler {}
@@ -428,11 +431,17 @@ impl Operation for TraceHandler {
     }
 }
 
-async fn send_trace_record(tx: &mpsc::Sender<Result<Bytes, StdError>>, record: &TraceWireRecord) -> Result<(), ()> {
-    let Some(encoded) = encode_ndjson(record) else {
-        return Ok(());
-    };
-    tx.send(Ok(encoded)).await.map_err(|_| ())
+fn send_trace_record<'a>(
+    tx: &'a mpsc::Sender<Result<Bytes, StdError>>,
+    record: &TraceWireRecord,
+) -> BoxFuture<'a, Result<(), ()>> {
+    let encoded = encode_ndjson(record);
+    Box::pin(async move {
+        let Some(encoded) = encoded else {
+            return Ok(());
+        };
+        tx.send(Ok(encoded)).await.map_err(|_| ())
+    })
 }
 
 fn encode_ndjson(value: &impl Serialize) -> Option<Bytes> {

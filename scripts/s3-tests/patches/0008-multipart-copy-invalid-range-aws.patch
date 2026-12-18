@@ -3,7 +3,7 @@ index 2ee91b3..ef13911 100644
 --- a/s3tests/functional/test_s3.py
 +++ b/s3tests/functional/test_s3.py
 @@ -6123,10 +6123,8 @@ def test_multipart_copy_invalid_range():
-
+ 
      e = assert_raises(ClientError, client.upload_part_copy,Bucket=src_bucket_name, Key='dest', UploadId=upload_id, CopySource=copy_source, CopySourceRange=copy_source_range, PartNumber=1)
      status, error_code = _get_status_and_error_code(e.response)
 -    valid_status = [400, 416]
@@ -12,6 +12,6 @@ index 2ee91b3..ef13911 100644
 -    assert error_code == 'InvalidRange'
 +    # Live S3 returns 400 InvalidArgument for an end offset past the source size.
 +    assert (400, 'InvalidArgument') == (status, error_code)
-
-
+ 
+ 
  @pytest.mark.copy

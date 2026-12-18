@@ -27,6 +27,7 @@ use crate::admin::runtime_sources::current_kms_runtime_service_manager;
 use crate::admin::utils::owned_json_response;
 use crate::auth::{check_key_valid, get_session_token};
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
@@ -171,102 +172,104 @@ fn metadata_error_status(error: &KmsError) -> StatusCode {
 ///
 /// Split from the handlers so the status/response contract is unit-testable
 /// without the admin auth stack.
-async fn execute_metadata_update(
-    service: &ObjectEncryptionService,
-    key_id: &str,
+fn execute_metadata_update<'a>(
+    service: &'a ObjectEncryptionService,
+    key_id: &'a str,
     update: MetadataUpdate,
-) -> (StatusCode, KmsKeyMetadataResponse, Option<KmsError>) {
-    let result = match &update {
-        MetadataUpdate::Description(description) => service
-            .update_key_description(UpdateKeyDescriptionRequest {
-                key_id: key_id.to_string(),
-                description: description.clone(),
-            })
-            .await
-            .map(|_| ()),
-        MetadataUpdate::SetTags(tags) => service
-            .tag_key(TagKeyRequest {
-                key_id: key_id.to_string(),
-                tags: tags.clone(),
-            })
-            .await
-            .map(|_| ()),
-        MetadataUpdate::RemoveTags(tag_keys) => service
-            .untag_key(UntagKeyRequest {
-                key_id: key_id.to_string(),
-                tag_keys: tag_keys.clone(),
-            })
-            .await
-            .map(|_| ()),
-    };
-
-    match result {
-        Ok(()) => {
-            info!(
-                event = EVENT_ADMIN_KMS_KEYS_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_KMS_KEYS,
-                action = update.action(),
-                key_id = %key_id,
-                state = "completed",
-                "admin kms keys state"
-            );
-            // Best effort: the update already succeeded, so a failing describe
-            // only drops the metadata echo from the response.
-            let key_metadata = match service
-                .describe_key(DescribeKeyRequest {
+) -> BoxFuture<'a, (StatusCode, KmsKeyMetadataResponse, Option<KmsError>)> {
+    Box::pin(async move {
+        let result = match &update {
+            MetadataUpdate::Description(description) => service
+                .update_key_description(UpdateKeyDescriptionRequest {
                     key_id: key_id.to_string(),
+                    description: description.clone(),
                 })
                 .await
-            {
-                Ok(response) => Some(response.key_metadata),
-                Err(error) => {
-                    warn!(
-                        event = EVENT_ADMIN_KMS_KEYS_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_KMS_KEYS,
-                        action = update.action(),
-                        key_id = %key_id,
-                        error = %error,
-                        "key metadata update succeeded but describe failed"
-                    );
-                    None
-                }
-            };
-            (
-                StatusCode::OK,
-                KmsKeyMetadataResponse {
-                    success: true,
-                    message: update.past_tense().to_string(),
+                .map(|_| ()),
+            MetadataUpdate::SetTags(tags) => service
+                .tag_key(TagKeyRequest {
                     key_id: key_id.to_string(),
-                    key_metadata,
-                },
-                None,
-            )
-        }
-        Err(error) => {
-            error!(
-                event = EVENT_ADMIN_KMS_KEYS_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_KMS_KEYS,
-                action = update.action(),
-                key_id = %key_id,
-                result = "failed",
-                error = %error,
-                "admin kms keys state"
-            );
-            (
-                metadata_error_status(&error),
-                KmsKeyMetadataResponse {
-                    success: false,
-                    message: format!("Failed to {}: {error}", update.verb()),
+                    tags: tags.clone(),
+                })
+                .await
+                .map(|_| ()),
+            MetadataUpdate::RemoveTags(tag_keys) => service
+                .untag_key(UntagKeyRequest {
                     key_id: key_id.to_string(),
-                    key_metadata: None,
-                },
-                Some(error),
-            )
+                    tag_keys: tag_keys.clone(),
+                })
+                .await
+                .map(|_| ()),
+        };
+
+        match result {
+            Ok(()) => {
+                info!(
+                    event = EVENT_ADMIN_KMS_KEYS_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_KMS_KEYS,
+                    action = update.action(),
+                    key_id = %key_id,
+                    state = "completed",
+                    "admin kms keys state"
+                );
+                // Best effort: the update already succeeded, so a failing describe
+                // only drops the metadata echo from the response.
+                let key_metadata = match service
+                    .describe_key(DescribeKeyRequest {
+                        key_id: key_id.to_string(),
+                    })
+                    .await
+                {
+                    Ok(response) => Some(response.key_metadata),
+                    Err(error) => {
+                        warn!(
+                            event = EVENT_ADMIN_KMS_KEYS_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_KMS_KEYS,
+                            action = update.action(),
+                            key_id = %key_id,
+                            error = %error,
+                            "key metadata update succeeded but describe failed"
+                        );
+                        None
+                    }
+                };
+                (
+                    StatusCode::OK,
+                    KmsKeyMetadataResponse {
+                        success: true,
+                        message: update.past_tense().to_string(),
+                        key_id: key_id.to_string(),
+                        key_metadata,
+                    },
+                    None,
+                )
+            }
+            Err(error) => {
+                error!(
+                    event = EVENT_ADMIN_KMS_KEYS_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_KMS_KEYS,
+                    action = update.action(),
+                    key_id = %key_id,
+                    result = "failed",
+                    error = %error,
+                    "admin kms keys state"
+                );
+                (
+                    metadata_error_status(&error),
+                    KmsKeyMetadataResponse {
+                        success: false,
+                        message: format!("Failed to {}: {error}", update.verb()),
+                        key_id: key_id.to_string(),
+                        key_metadata: None,
+                    },
+                    Some(error),
+                )
+            }
         }
-    }
+    })
 }
 
 fn unavailable_response(message: &str, key_id: String) -> S3Result<AdminResponse> {
@@ -302,65 +305,68 @@ fn parse_untag_key(body: &[u8]) -> S3Result<(String, MetadataUpdate)> {
     Ok((request.key_id, MetadataUpdate::RemoveTags(request.tag_keys)))
 }
 
-async fn handle_metadata_request(
-    mut req: AdminRequest,
+fn handle_metadata_request(
+    req: AdminRequest,
     actions: Vec<Action>,
     audit_operation: KmsAdminOperation,
     parse: ParseUpdate,
-) -> S3Result<AdminResponse> {
-    let Some(cred) = req.credentials() else {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    };
+) -> BoxFuture<'static, S3Result<AdminResponse>> {
+    Box::pin(async move {
+        let mut req = req;
+        let Some(cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
 
-    let (cred, owner) =
-        check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
+        let (cred, owner) =
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
 
-    // The body names the key this operation acts on, so it has to be resolved
-    // before the gate runs. A read failure is surfaced only afterwards so an
-    // unauthorized caller still sees AccessDenied.
-    let body = req.take_body().store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await;
-    let scoped = body.as_ref().ok().and_then(|body| scoped_key_id(body, req.uri()));
-    let audit = KmsAdminAudit::from_envelope(req.envelope(), &cred);
+        // The body names the key this operation acts on, so it has to be resolved
+        // before the gate runs. A read failure is surfaced only afterwards so an
+        // unauthorized caller still sees AccessDenied.
+        let body = req.take_body().store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await;
+        let scoped = body.as_ref().ok().and_then(|body| scoped_key_id(body, req.uri()));
+        let audit = KmsAdminAudit::from_envelope(req.envelope(), &cred);
 
-    audit.gate_admin(
-        validate_admin_request_with_kms_key(
-            req.headers(),
-            &cred,
-            owner,
-            false,
-            actions,
-            req.envelope(),
-            scoped.as_deref().unwrap_or_default(),
-        )
-        .await,
-        audit_operation,
-        scoped.as_deref(),
-    )?;
+        audit.gate_admin(
+            validate_admin_request_with_kms_key(
+                req.headers(),
+                &cred,
+                owner,
+                false,
+                actions,
+                req.envelope(),
+                scoped.as_deref().unwrap_or_default(),
+            )
+            .await,
+            audit_operation,
+            scoped.as_deref(),
+        )?;
 
-    let body = body.map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
+        let body = body.map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
 
-    if body.is_empty() {
-        return Err(s3_error!(InvalidRequest, "a request body is required"));
-    }
+        if body.is_empty() {
+            return Err(s3_error!(InvalidRequest, "a request body is required"));
+        }
 
-    let (key_id, update) = parse(&body)?;
+        let (key_id, update) = parse(&body)?;
 
-    // An authorized attempt that never reached the KMS is still an attempt: audit
-    // it before answering, or a caller could probe these endpoints while the
-    // service is down and leave no trace.
-    let Some(service_manager) = current_kms_runtime_service_manager() else {
-        audit.finish_with_class(audit_operation, Some("service_unavailable"));
-        return unavailable_response("kms service manager is not initialized", key_id);
-    };
+        // An authorized attempt that never reached the KMS is still an attempt: audit
+        // it before answering, or a caller could probe these endpoints while the
+        // service is down and leave no trace.
+        let Some(service_manager) = current_kms_runtime_service_manager() else {
+            audit.finish_with_class(audit_operation, Some("service_unavailable"));
+            return unavailable_response("kms service manager is not initialized", key_id);
+        };
 
-    let Some(service) = service_manager.get_encryption_service().await else {
-        audit.finish_with_class(audit_operation, Some("service_unavailable"));
-        return unavailable_response("kms service is not running", key_id);
-    };
+        let Some(service) = service_manager.get_encryption_service().await else {
+            audit.finish_with_class(audit_operation, Some("service_unavailable"));
+            return unavailable_response("kms service is not running", key_id);
+        };
 
-    let (status, response, error) = execute_metadata_update(&service, &key_id, update).await;
-    audit.finish(audit_operation, Some(key_id.as_str()), error.as_ref());
-    owned_json_response(status, &response)
+        let (status, response, error) = execute_metadata_update(&service, &key_id, update).await;
+        audit.finish(audit_operation, Some(key_id.as_str()), error.as_ref());
+        owned_json_response(status, &response)
+    })
 }
 
 /// Replace a KMS key's description
@@ -691,7 +697,7 @@ mod tests {
     fn metadata_requests_authorize_against_the_key_they_operate_on() {
         let src = include_str!("kms_key_metadata.rs");
         let handler = src
-            .split_once("async fn handle_metadata_request(")
+            .split_once("fn handle_metadata_request(")
             .expect("metadata entry point should exist")
             .1;
         let handler = &handler[..handler.find("\n/// Replace a KMS key's description").unwrap_or(handler.len())];

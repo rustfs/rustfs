@@ -24,6 +24,7 @@ use crate::admin::{
     router::{AdminOperation, S3Router},
 };
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use hyper::Method;
@@ -117,18 +118,20 @@ pub(crate) struct ExtensionInstancesResponse {
     pub next_marker: Option<String>,
 }
 
-async fn build_extension_catalog_response()
--> Result<ExtensionCatalogResponse, crate::admin::storage_api::cluster::CapabilitySnapshotError> {
-    let mut extensions = builtin_extension_schemas();
-    extensions.sort_by(|a, b| a.extension_id.cmp(&b.extension_id));
-    let runtime_capabilities = system::build_runtime_capabilities_response().await?;
-    let cluster_snapshot = cluster_snapshot::build_cluster_snapshot_discovery_response().await;
+fn build_extension_catalog_response()
+-> BoxFuture<'static, Result<ExtensionCatalogResponse, crate::admin::storage_api::cluster::CapabilitySnapshotError>> {
+    Box::pin(async move {
+        let mut extensions = builtin_extension_schemas();
+        extensions.sort_by(|a, b| a.extension_id.cmp(&b.extension_id));
+        let runtime_capabilities = system::build_runtime_capabilities_response().await?;
+        let cluster_snapshot = cluster_snapshot::build_cluster_snapshot_discovery_response().await;
 
-    Ok(ExtensionCatalogResponse {
-        extensions,
-        runtime_capabilities: build_extension_runtime_capabilities_response(&runtime_capabilities),
-        cluster_snapshot,
-        external_plugin_flow: TargetPluginExternalFlowGate::default().status(),
+        Ok(ExtensionCatalogResponse {
+            extensions,
+            runtime_capabilities: build_extension_runtime_capabilities_response(&runtime_capabilities),
+            cluster_snapshot,
+            external_plugin_flow: TargetPluginExternalFlowGate::default().status(),
+        })
     })
 }
 
@@ -185,24 +188,28 @@ fn map_extension_instance(instance: PluginInstanceEntry) -> ExtensionInstanceEnt
 
 /// The pre-check keeps this endpoint's historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize_extension_catalog_request(req: &AdminRequest) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    }
+fn authorize_extension_catalog_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
 
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await?;
-    Ok(())
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await?;
+        Ok(())
+    })
 }
 
 /// The pre-check keeps this endpoint's historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize_extension_instance_request(req: &AdminRequest) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    }
+fn authorize_extension_instance_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
 
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetBucketTargetAction)]).await?;
-    Ok(())
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetBucketTargetAction)]).await?;
+        Ok(())
+    })
 }
 
 fn build_json_response(status: StatusCode, body: &impl Serialize, request_id: Option<&HeaderValue>) -> S3Result<AdminResponse> {
@@ -286,15 +293,15 @@ mod tests {
 
         let catalog_auth = extract_block_between_markers(
             src,
-            "async fn authorize_extension_catalog_request",
-            "async fn authorize_extension_instance_request",
+            "fn authorize_extension_catalog_request",
+            "fn authorize_extension_instance_request",
         );
         assert!(
             catalog_auth.contains("AdminAction::ServerInfoAdminAction"),
             "extension catalog should require server info admin permission"
         );
         let instance_auth =
-            extract_block_between_markers(src, "async fn authorize_extension_instance_request", "fn build_json_response");
+            extract_block_between_markers(src, "fn authorize_extension_instance_request", "fn build_json_response");
         assert!(
             instance_auth.contains("AdminAction::GetBucketTargetAction"),
             "extension instances should require target read permission"

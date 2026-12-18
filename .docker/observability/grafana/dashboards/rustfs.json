@@ -91,7 +91,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_system_process_uptime_seconds{job=~\"$job\"}",
+          "expr": "rustfs_system_process_uptime_seconds{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"
@@ -157,7 +157,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(rustfs_http_server_requests_total{job=~\"$job\"}[$__range]))",
+          "expr": "sum(increase(rustfs_http_server_requests_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__range]))",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"
@@ -606,7 +606,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_http_server_requests_total{job=~\"$job\"}[5m]))",
+          "expr": "sum(rate(rustfs_http_server_requests_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "hide": false,
           "instant": false,
           "legendFormat": "__auto",
@@ -674,7 +674,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(rustfs_create_bucket_total{job=~\"$job\"}[$__range])) or vector(0)",
+          "expr": "sum(increase(rustfs_create_bucket_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__range])) or vector(0)",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"
@@ -787,7 +787,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (method) (rate(rustfs_http_server_requests_total{job=~\"$job\", method=~\"$method\"}[$__rate_interval]))",
+          "expr": "sum by (method) (rate(rustfs_http_server_requests_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\", method=~\"$method\"}[$__rate_interval]))",
           "legendFormat": "{{method}}",
           "range": true,
           "refId": "A"
@@ -939,7 +939,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "1000 * histogram_quantile(0.50, sum by (le, job) (rate(rustfs_http_server_request_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "1000 * histogram_quantile(0.50, sum by (le, job) (rate(rustfs_http_server_request_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "legendFormat": "P50",
           "range": true,
           "refId": "A"
@@ -950,7 +950,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "1000 * histogram_quantile(0.95, sum by (le, job) (rate(rustfs_http_server_request_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "1000 * histogram_quantile(0.95, sum by (le, job) (rate(rustfs_http_server_request_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "legendFormat": "P95",
           "range": true,
           "refId": "B"
@@ -961,7 +961,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "1000 * histogram_quantile(0.99, sum by (le, job) (rate(rustfs_http_server_request_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "1000 * histogram_quantile(0.99, sum by (le, job) (rate(rustfs_http_server_request_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "legendFormat": "P99",
           "range": true,
           "refId": "C"
@@ -1113,7 +1113,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.50, sum by (le, job) (rate(rustfs_http_server_response_body_size_bytes_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.50, sum by (le, job) (rate(rustfs_http_server_response_body_size_bytes_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "legendFormat": "P50",
           "range": true,
           "refId": "A"
@@ -1124,7 +1124,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le, job) (rate(rustfs_http_server_response_body_size_bytes_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le, job) (rate(rustfs_http_server_response_body_size_bytes_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "legendFormat": "P95",
           "range": true,
           "refId": "B"
@@ -1135,7 +1135,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, job) (rate(rustfs_http_server_response_body_size_bytes_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.99, sum by (le, job) (rate(rustfs_http_server_response_body_size_bytes_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "legendFormat": "P99",
           "range": true,
           "refId": "C"
@@ -1277,7 +1277,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_io_get_object_completed_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum(rate(rustfs_io_get_object_completed_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "hide": false,
           "legendFormat": "Completed",
           "range": true,
@@ -1407,7 +1407,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(rustfs_io_get_object_request_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(rustfs_io_get_object_request_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "legendFormat": "P50 Duration",
           "range": true,
           "refId": "A"
@@ -1418,7 +1418,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(rustfs_io_get_object_request_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(rustfs_io_get_object_request_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "hide": false,
           "legendFormat": "P95 Duration",
           "range": true,
@@ -1430,7 +1430,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustfs_io_get_object_request_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustfs_io_get_object_request_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "hide": false,
           "legendFormat": "P99 Duration",
           "range": true,
@@ -1442,7 +1442,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(rustfs_io_get_object_total_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(rustfs_io_get_object_total_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "hide": false,
           "legendFormat": "P50 Total",
           "range": true,
@@ -1454,7 +1454,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(rustfs_io_get_object_total_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(rustfs_io_get_object_total_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "hide": false,
           "legendFormat": "P95 Total",
           "range": true,
@@ -1466,7 +1466,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustfs_io_get_object_total_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustfs_io_get_object_total_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "hide": false,
           "legendFormat": "P99 Total",
           "range": true,
@@ -1611,7 +1611,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(rustfs_io_get_object_response_size_bytes_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(rustfs_io_get_object_response_size_bytes_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "legendFormat": "P50",
           "range": true,
           "refId": "A"
@@ -1622,7 +1622,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(rustfs_io_get_object_response_size_bytes_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(rustfs_io_get_object_response_size_bytes_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "hide": false,
           "legendFormat": "P95",
           "range": true,
@@ -1634,7 +1634,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustfs_io_get_object_response_size_bytes_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustfs_io_get_object_response_size_bytes_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "hide": false,
           "legendFormat": "P99",
           "range": true,
@@ -2302,7 +2302,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (path_kind, operation, reason) (rate(rustfs_system_path_failures_total{job=~\"$job\"}[5m]))",
+          "expr": "sum by (path_kind, operation, reason) (rate(rustfs_system_path_failures_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "{{path_kind}} / {{operation}} / {{reason}}",
           "range": true,
           "refId": "A"
@@ -2446,7 +2446,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(rustfs_io_disk_permit_wait_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(rustfs_io_disk_permit_wait_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "legendFormat": "P50",
           "range": true,
           "refId": "A"
@@ -2457,7 +2457,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(rustfs_io_disk_permit_wait_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(rustfs_io_disk_permit_wait_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "hide": false,
           "legendFormat": "P95",
           "range": true,
@@ -2469,7 +2469,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustfs_io_disk_permit_wait_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustfs_io_disk_permit_wait_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "hide": false,
           "legendFormat": "P99",
           "range": true,
@@ -2581,7 +2581,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (level) (rate(rustfs_io_strategy_selected_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum by (level) (rate(rustfs_io_strategy_selected_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "{{level}}",
           "range": true,
           "refId": "A"
@@ -2679,7 +2679,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_io_buffer_multiplier{job=~\"$job\"}",
+          "expr": "rustfs_io_buffer_multiplier{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "{{job}}",
           "range": true,
           "refId": "A"
@@ -2791,7 +2791,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_system_process_cpu_usage{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_system_process_cpu_usage{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "process cpu - {{job}}",
           "range": true,
           "refId": "A"
@@ -2802,7 +2802,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_system_cpu_load_perc{job=~\"$job\"}",
+          "expr": "rustfs_system_cpu_load_perc{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "system load - {{job}}",
           "range": true,
           "refId": "B"
@@ -2918,7 +2918,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_system_process_resident_memory_bytes{job=~\"$job\"}) or sum by (job) (rustfs_memory_process_resident_bytes{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_system_process_resident_memory_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}) or sum by (job) (rustfs_memory_process_resident_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "process rss - {{job}}",
           "range": true,
           "refId": "A"
@@ -2929,7 +2929,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_process_virtual_bytes{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_process_virtual_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "process virtual - {{job}}",
           "range": true,
           "refId": "B"
@@ -2940,7 +2940,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_cgroup_anon_bytes{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_cgroup_anon_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "anon split - {{job}}",
           "range": true,
           "refId": "C"
@@ -2951,7 +2951,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_cgroup_file_bytes{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_cgroup_file_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "file split - {{job}}",
           "range": true,
           "refId": "D"
@@ -3049,7 +3049,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_delete_tail_activity_total_inflight_current{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_delete_tail_activity_total_inflight_current{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "delete tail inflight - {{job}}",
           "range": true,
           "refId": "A"
@@ -3060,7 +3060,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_allocator_reclaim_scanner_activity_current{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_allocator_reclaim_scanner_activity_current{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "scanner activity - {{job}}",
           "range": true,
           "refId": "B"
@@ -3071,7 +3071,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_allocator_reclaim_heal_activity_current{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_allocator_reclaim_heal_activity_current{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "heal activity - {{job}}",
           "range": true,
           "refId": "C"
@@ -3082,7 +3082,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_allocator_reclaim_reclaimable_work_current{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_allocator_reclaim_reclaimable_work_current{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "reclaimable work - {{job}}",
           "range": true,
           "refId": "D"
@@ -3180,7 +3180,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_allocator_reclaim_idle_streak{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_allocator_reclaim_idle_streak{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "idle streak - {{job}}",
           "range": true,
           "refId": "A"
@@ -3191,7 +3191,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rate(rustfs_memory_allocator_reclaim_total{job=~\"$job\",result=\"ok\"}[5m]))",
+          "expr": "sum by (job) (rate(rustfs_memory_allocator_reclaim_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",result=\"ok\"}[5m]))",
           "legendFormat": "reclaim ok rate - {{job}}",
           "range": true,
           "refId": "B"
@@ -3202,7 +3202,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job,reason) (rate(rustfs_memory_allocator_reclaim_skipped_total{job=~\"$job\"}[5m]))",
+          "expr": "sum by (job,reason) (rate(rustfs_memory_allocator_reclaim_skipped_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "reclaim skipped {{reason}} - {{job}}",
           "range": true,
           "refId": "C"
@@ -3300,7 +3300,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_cgroup_current_bytes{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_cgroup_current_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "cgroup current - {{job}}",
           "range": true,
           "refId": "A"
@@ -3311,7 +3311,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_cgroup_limit_bytes{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_cgroup_limit_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "cgroup limit - {{job}}",
           "range": true,
           "refId": "B"
@@ -3322,7 +3322,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_cgroup_active_file_bytes{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_cgroup_active_file_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "active file - {{job}}",
           "range": true,
           "refId": "C"
@@ -3333,7 +3333,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_cgroup_inactive_file_bytes{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_cgroup_inactive_file_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "inactive file - {{job}}",
           "range": true,
           "refId": "D"
@@ -3431,7 +3431,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_ec_encode_inflight_bytes_current{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_ec_encode_inflight_bytes_current{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "ec inflight bytes - {{job}}",
           "range": true,
           "refId": "A"
@@ -3442,7 +3442,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_get_object_buffered_bytes_current{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_get_object_buffered_bytes_current{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "get buffered bytes - {{job}}",
           "range": true,
           "refId": "B"
@@ -3453,7 +3453,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_allocator_reclaim_active_requests{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_allocator_reclaim_active_requests{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "allocator active requests - {{job}}",
           "range": true,
           "refId": "C"
@@ -3464,7 +3464,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rustfs_memory_allocator_reclaim_delete_tail_activity_current{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_memory_allocator_reclaim_delete_tail_activity_current{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "allocator tail activity - {{job}}",
           "range": true,
           "refId": "D"
@@ -3562,7 +3562,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job,stage) (rustfs_delete_tail_activity_inflight_current{job=~\"$job\"})",
+          "expr": "sum by (job,stage) (rustfs_delete_tail_activity_inflight_current{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "{{stage}} inflight - {{job}}",
           "range": true,
           "refId": "A"
@@ -3573,7 +3573,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job,stage) (rate(rustfs_delete_tail_activity_started_total{job=~\"$job\"}[5m]))",
+          "expr": "sum by (job,stage) (rate(rustfs_delete_tail_activity_started_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "{{stage}} started rate - {{job}}",
           "range": true,
           "refId": "B"
@@ -3671,7 +3671,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job,kind,result) (rate(rustfs_page_cache_reclaim_requests_total{job=~\"$job\"}[5m]))",
+          "expr": "sum by (job,kind,result) (rate(rustfs_page_cache_reclaim_requests_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "{{kind}} reclaim {{result}} rate - {{job}}",
           "range": true,
           "refId": "A"
@@ -3682,7 +3682,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job,kind) (rate(rustfs_page_cache_reclaim_bytes_total{job=~\"$job\"}[5m]))",
+          "expr": "sum by (job,kind) (rate(rustfs_page_cache_reclaim_bytes_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "{{kind}} reclaim bytes/s - {{job}}",
           "range": true,
           "refId": "B"
@@ -3780,7 +3780,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rate(rustfs_system_network_host_network_io{job=~\"$job\", direction=\"received\"}[5m]))",
+          "expr": "sum by (job) (rate(rustfs_system_network_host_network_io{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\", direction=\"received\"}[5m]))",
           "legendFormat": "RX - {{job}}",
           "range": true,
           "refId": "C"
@@ -3791,7 +3791,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rate(rustfs_system_network_host_network_io{job=~\"$job\", direction=\"transmitted\"}[5m]))",
+          "expr": "sum by (job) (rate(rustfs_system_network_host_network_io{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\", direction=\"transmitted\"}[5m]))",
           "legendFormat": "TX - {{job}}",
           "range": true,
           "refId": "D"
@@ -3889,7 +3889,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job, interface) (rate(rustfs_system_network_host_network_io_per_interface{job=~\"$job\", direction=\"received\"}[5m]))",
+          "expr": "sum by (job, interface) (rate(rustfs_system_network_host_network_io_per_interface{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\", direction=\"received\"}[5m]))",
           "legendFormat": "RX {{interface}} - {{job}}",
           "range": true,
           "refId": "E"
@@ -3900,7 +3900,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job, interface) (rate(rustfs_system_network_host_network_io_per_interface{job=~\"$job\", direction=\"transmitted\"}[5m]))",
+          "expr": "sum by (job, interface) (rate(rustfs_system_network_host_network_io_per_interface{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\", direction=\"transmitted\"}[5m]))",
           "legendFormat": "TX {{interface}} - {{job}}",
           "range": true,
           "refId": "F"
@@ -3995,7 +3995,7 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "sum by (bucket, target_arn) (rustfs_bucket_replication_bandwidth_current_bytes_per_second{job=~\"$job\",bucket=~\"$bucket\"})",
+          "expr": "sum by (bucket, target_arn) (rustfs_bucket_replication_bandwidth_current_bytes_per_second{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"})",
           "legendFormat": "{{bucket}} | {{target_arn}}",
           "range": true,
           "refId": "Replication_Bandwidth_Current"
@@ -4060,7 +4060,7 @@
       "targets": [
         {
           "editorMode": "builder",
-          "expr": "max by (bucket, target_arn) (rustfs_bucket_replication_bandwidth_limit_bytes_per_second{job=~\"$job\",bucket=~\"$bucket\"})",
+          "expr": "max by (bucket, target_arn) (rustfs_bucket_replication_bandwidth_limit_bytes_per_second{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"})",
           "format": "time_series",
           "legendFormat": "{{bucket}} | {{target_arn}}",
           "range": true,
@@ -4182,7 +4182,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_log_cleaner_run_failures_total{job=~\"$job\"}[$__rate_interval])) / clamp_min(sum(rate(rustfs_log_cleaner_runs_total{job=~\"$job\"}[$__rate_interval])), 1e-9)",
+          "expr": "sum(rate(rustfs_log_cleaner_run_failures_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])) / clamp_min(sum(rate(rustfs_log_cleaner_runs_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])), 1e-9)",
           "legendFormat": "failure ratio",
           "range": true,
           "refId": "A"
@@ -4290,7 +4290,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_log_cleaner_rotation_failures_total{job=~\"$job\"}[$__rate_interval])) / clamp_min(sum(rate(rustfs_log_cleaner_rotation_total{job=~\"$job\"}[$__rate_interval])), 1e-9)",
+          "expr": "sum(rate(rustfs_log_cleaner_rotation_failures_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])) / clamp_min(sum(rate(rustfs_log_cleaner_rotation_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])), 1e-9)",
           "legendFormat": "rotation failure ratio",
           "range": true,
           "refId": "A"
@@ -4442,7 +4442,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(rustfs_log_cleaner_rotation_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(rustfs_log_cleaner_rotation_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])))",
           "legendFormat": "P50",
           "range": true,
           "refId": "A"
@@ -4453,7 +4453,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(rustfs_log_cleaner_rotation_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(rustfs_log_cleaner_rotation_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])))",
           "legendFormat": "P95",
           "range": true,
           "refId": "B"
@@ -4464,7 +4464,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustfs_log_cleaner_rotation_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustfs_log_cleaner_rotation_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])))",
           "legendFormat": "P99",
           "range": true,
           "refId": "C"
@@ -4530,7 +4530,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(rustfs_log_cleaner_freed_bytes_total{job=~\"$job\"}[$__range]))",
+          "expr": "sum(increase(rustfs_log_cleaner_freed_bytes_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__range]))",
           "legendFormat": "bytes freed",
           "range": true,
           "refId": "A"
@@ -4612,7 +4612,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_log_cleaner_runs_total{job=~\"$job\"}[15m]))",
+          "expr": "sum(rate(rustfs_log_cleaner_runs_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[15m]))",
           "legendFormat": "runs/s",
           "range": true,
           "refId": "A"
@@ -4710,7 +4710,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_log_cleaner_freed_bytes_total{job=~\"$job\"}[$__rate_interval])) / clamp_min(sum(rate(rustfs_log_cleaner_deleted_files_total{job=~\"$job\"}[$__rate_interval])), 1e-9)",
+          "expr": "sum(rate(rustfs_log_cleaner_freed_bytes_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])) / clamp_min(sum(rate(rustfs_log_cleaner_deleted_files_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])), 1e-9)",
           "legendFormat": "bytes/file",
           "range": true,
           "refId": "A"
@@ -4783,7 +4783,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_log_cleaner_runs_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum(rate(rustfs_log_cleaner_runs_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "runs/s",
           "range": true,
           "refId": "A"
@@ -4794,7 +4794,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_log_cleaner_run_failures_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum(rate(rustfs_log_cleaner_run_failures_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "failures/s",
           "range": true,
           "refId": "B"
@@ -4854,7 +4854,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_log_cleaner_freed_bytes_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum(rate(rustfs_log_cleaner_freed_bytes_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "bytes/s",
           "range": true,
           "refId": "A"
@@ -4865,7 +4865,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_log_cleaner_deleted_files_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum(rate(rustfs_log_cleaner_deleted_files_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "files/s",
           "range": true,
           "refId": "B"
@@ -4925,7 +4925,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum(rate(rustfs_log_cleaner_compress_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])) by (le))",
+          "expr": "histogram_quantile(0.95, sum(rate(rustfs_log_cleaner_compress_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])) by (le))",
           "legendFormat": "p95",
           "range": true,
           "refId": "A"
@@ -4985,7 +4985,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_log_cleaner_rotation_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum(rate(rustfs_log_cleaner_rotation_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "rotation/s",
           "range": true,
           "refId": "A"
@@ -4996,7 +4996,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_log_cleaner_rotation_failures_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum(rate(rustfs_log_cleaner_rotation_failures_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "rotation_failures/s",
           "range": true,
           "refId": "B"
@@ -5056,7 +5056,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(rustfs_log_cleaner_steal_success_rate{job=~\"$job\"})",
+          "expr": "max(rustfs_log_cleaner_steal_success_rate{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "ratio",
           "range": true,
           "refId": "A"
@@ -5116,7 +5116,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(rustfs_log_cleaner_active_file_size_bytes{job=~\"$job\"})",
+          "expr": "max(rustfs_log_cleaner_active_file_size_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "bytes",
           "range": true,
           "refId": "A"
@@ -5208,7 +5208,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(rustfs_s3_get_object_total{job=~\"$job\"}[5m])",
+          "expr": "rate(rustfs_s3_get_object_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])",
           "legendFormat": "GetObject - {{tier}}",
           "refId": "A"
         },
@@ -5217,7 +5217,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(rustfs_s3_put_object_total{job=~\"$job\"}[5m])",
+          "expr": "rate(rustfs_s3_put_object_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])",
           "legendFormat": "PutObject",
           "refId": "B"
         }
@@ -5307,7 +5307,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, rate(rustfs_s3_get_object_duration_ms_bucket{job=~\"$job\"}[5m]))",
+          "expr": "histogram_quantile(0.95, rate(rustfs_s3_get_object_duration_ms_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "GetObject P95",
           "refId": "A"
         },
@@ -5316,7 +5316,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, rate(rustfs_s3_put_object_duration_ms_bucket{job=~\"$job\"}[5m]))",
+          "expr": "histogram_quantile(0.95, rate(rustfs_s3_put_object_duration_ms_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "PutObject P95",
           "refId": "B"
         }
@@ -5397,7 +5397,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(rustfs_s3_get_object_size_bytes_sum{job=~\"$job\"}[5m]) / rate(rustfs_s3_get_object_size_bytes_count{job=~\"$job\"}[5m])",
+          "expr": "rate(rustfs_s3_get_object_size_bytes_sum{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]) / rate(rustfs_s3_get_object_size_bytes_count{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])",
           "legendFormat": "GetObject Avg Size",
           "refId": "A"
         },
@@ -5406,7 +5406,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(rustfs_s3_put_object_size_bytes_sum{job=~\"$job\"}[5m]) / rate(rustfs_s3_put_object_size_bytes_count{job=~\"$job\"}[5m])",
+          "expr": "rate(rustfs_s3_put_object_size_bytes_sum{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]) / rate(rustfs_s3_put_object_size_bytes_count{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])",
           "legendFormat": "PutObject Avg Size",
           "refId": "B"
         }
@@ -5487,7 +5487,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(rustfs_mmap_copy_bytes_copied_total{job=~\"$job\"}[$__rate_interval])) or sum(increase(rustfs_zero_copy_memory_saved_bytes_total{job=~\"$job\"}[$__rate_interval])) or sum(increase(rustfs_zero_copy_bytes_saved_total{job=~\"$job\"}[$__rate_interval])) or vector(0)",
+          "expr": "sum(increase(rustfs_mmap_copy_bytes_copied_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])) or sum(increase(rustfs_zero_copy_memory_saved_bytes_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])) or sum(increase(rustfs_zero_copy_bytes_saved_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])) or vector(0)",
           "legendFormat": "Mmap-copy bytes",
           "refId": "A"
         }
@@ -5568,7 +5568,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(100 * sum(rate(rustfs_bytes_pool_hits_total{job=~\"$job\",tier=\"small\"}[$__rate_interval])) / clamp_min(sum(rate(rustfs_bytes_pool_acquisitions_total{job=~\"$job\",tier=\"small\"}[$__rate_interval])), 1)) or vector(0)",
+          "expr": "(100 * sum(rate(rustfs_bytes_pool_hits_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",tier=\"small\"}[$__rate_interval])) / clamp_min(sum(rate(rustfs_bytes_pool_acquisitions_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",tier=\"small\"}[$__rate_interval])), 1)) or vector(0)",
           "legendFormat": "Hit Rate (Small)",
           "refId": "A"
         },
@@ -5577,7 +5577,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(100 * sum(rate(rustfs_bytes_pool_hits_total{job=~\"$job\",tier=\"medium\"}[$__rate_interval])) / clamp_min(sum(rate(rustfs_bytes_pool_acquisitions_total{job=~\"$job\",tier=\"medium\"}[$__rate_interval])), 1)) or vector(0)",
+          "expr": "(100 * sum(rate(rustfs_bytes_pool_hits_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",tier=\"medium\"}[$__rate_interval])) / clamp_min(sum(rate(rustfs_bytes_pool_acquisitions_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",tier=\"medium\"}[$__rate_interval])), 1)) or vector(0)",
           "legendFormat": "Hit Rate (Medium)",
           "refId": "B"
         },
@@ -5586,7 +5586,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(100 * sum(rate(rustfs_bytes_pool_hits_total{job=~\"$job\",tier=\"large\"}[$__rate_interval])) / clamp_min(sum(rate(rustfs_bytes_pool_acquisitions_total{job=~\"$job\",tier=\"large\"}[$__rate_interval])), 1)) or vector(0)",
+          "expr": "(100 * sum(rate(rustfs_bytes_pool_hits_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",tier=\"large\"}[$__rate_interval])) / clamp_min(sum(rate(rustfs_bytes_pool_acquisitions_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",tier=\"large\"}[$__rate_interval])), 1)) or vector(0)",
           "legendFormat": "Hit Rate (Large)",
           "refId": "C"
         }
@@ -5667,7 +5667,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max_over_time(rustfs_bytes_pool_allocated_bytes{job=~\"$job\",tier=\"small\"}[$__rate_interval]) or vector(0)",
+          "expr": "max_over_time(rustfs_bytes_pool_allocated_bytes{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",tier=\"small\"}[$__rate_interval]) or vector(0)",
           "legendFormat": "Allocated (Small)",
           "refId": "A"
         },
@@ -5676,7 +5676,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max_over_time(rustfs_bytes_pool_allocated_bytes{job=~\"$job\",tier=\"medium\"}[$__rate_interval]) or vector(0)",
+          "expr": "max_over_time(rustfs_bytes_pool_allocated_bytes{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",tier=\"medium\"}[$__rate_interval]) or vector(0)",
           "legendFormat": "Allocated (Medium)",
           "refId": "B"
         },
@@ -5685,7 +5685,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max_over_time(rustfs_bytes_pool_allocated_bytes{job=~\"$job\",tier=\"large\"}[$__rate_interval]) or vector(0)",
+          "expr": "max_over_time(rustfs_bytes_pool_allocated_bytes{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",tier=\"large\"}[$__rate_interval]) or vector(0)",
           "legendFormat": "Allocated (Large)",
           "refId": "C"
         }
@@ -5766,7 +5766,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rustfs_io_buffer_size_bytes{job=~\"$job\"}",
+          "expr": "rustfs_io_buffer_size_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "Buffer Size ({{storage_media}})",
           "refId": "A"
         }
@@ -5847,7 +5847,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(rustfs_io_bandwidth_bytes_sum{job=~\"$job\"}[5m]) / 1024 / 1024",
+          "expr": "rate(rustfs_io_bandwidth_bytes_sum{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]) / 1024 / 1024",
           "legendFormat": "Bandwidth",
           "refId": "A"
         }
@@ -5932,7 +5932,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (failure_type) (rate(rustfs_tls_handshake_failures{job=~\"$job\"}[5m]))",
+          "expr": "sum by (failure_type) (rate(rustfs_tls_handshake_failures{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "{{failure_type}}",
           "refId": "A"
         }
@@ -6013,7 +6013,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job) (rustfs_system_process_file_descriptor_open_total{job=~\"$job\"})",
+          "expr": "sum by (job) (rustfs_system_process_file_descriptor_open_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "{{job}}",
           "refId": "A"
         }
@@ -6094,7 +6094,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job, direction) (rustfs_system_process_disk_io{job=~\"$job\"})",
+          "expr": "sum by (job, direction) (rustfs_system_process_disk_io{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "{{direction}} - {{job}}",
           "refId": "A"
         }
@@ -6203,7 +6203,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_audit_target_queue_length{job=~\"$job\"}",
+          "expr": "rustfs_audit_target_queue_length{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "{{target_id}}",
           "range": true,
           "refId": "A"
@@ -6300,7 +6300,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (target_id) (rate(rustfs_audit_failed_messages_total{job=~\"$job\"}[5m]))",
+          "expr": "sum by (target_id) (rate(rustfs_audit_failed_messages_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "{{target_id}}",
           "range": true,
           "refId": "A"
@@ -6397,7 +6397,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (target_type, target_id) (rustfs_notification_target_queue_length{job=~\"$job\"})",
+          "expr": "sum by (target_type, target_id) (rustfs_notification_target_queue_length{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "{{target_type}} | {{target_id}}",
           "range": true,
           "refId": "A"
@@ -6494,7 +6494,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (target_type, target_id) (rate(rustfs_notification_target_failed_messages_total{job=~\"$job\"}[5m]))",
+          "expr": "sum by (target_type, target_id) (rate(rustfs_notification_target_failed_messages_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "{{target_type}} | {{target_id}}",
           "range": true,
           "refId": "A"
@@ -6703,7 +6703,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rate(rustfs_scanner_objects_scanned_total{job=~\"$job\"}[5m]))",
+          "expr": "sum by (job) (rate(rustfs_scanner_objects_scanned_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "objects - {{job}}",
           "range": true,
           "refId": "A"
@@ -6714,7 +6714,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rate(rustfs_scanner_directories_scanned_total{job=~\"$job\"}[5m]))",
+          "expr": "sum by (job) (rate(rustfs_scanner_directories_scanned_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "directories - {{job}}",
           "range": true,
           "refId": "B"
@@ -6725,7 +6725,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rate(rustfs_scanner_buckets_scanned_total{job=~\"$job\"}[5m]))",
+          "expr": "sum by (job) (rate(rustfs_scanner_buckets_scanned_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m]))",
           "legendFormat": "buckets - {{job}}",
           "range": true,
           "refId": "C"
@@ -6822,7 +6822,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_scanner_cycle_duration_seconds{job=~\"$job\"}",
+          "expr": "rustfs_scanner_cycle_duration_seconds{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "cycle duration - {{job}}",
           "range": true,
           "refId": "A"
@@ -6833,7 +6833,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (job) (rate(rustfs_scanner_cycles_total{job=~\"$job\", result=\"success\"}[5m]))",
+          "expr": "sum by (job) (rate(rustfs_scanner_cycles_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\", result=\"success\"}[5m]))",
           "legendFormat": "successful cycles - {{job}}",
           "range": true,
           "refId": "B"
@@ -6943,7 +6943,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_current_active_workers{job=~\"$job\"}",
+          "expr": "rustfs_replication_current_active_workers{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "current - {{job}}",
           "range": true,
           "refId": "A"
@@ -6954,7 +6954,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_average_active_workers{job=~\"$job\"}",
+          "expr": "rustfs_replication_average_active_workers{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "average - {{job}}",
           "range": true,
           "refId": "B"
@@ -6965,7 +6965,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_max_active_workers{job=~\"$job\"}",
+          "expr": "rustfs_replication_max_active_workers{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "max - {{job}}",
           "range": true,
           "refId": "C"
@@ -7062,7 +7062,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_current_data_transfer_rate{job=~\"$job\"}",
+          "expr": "rustfs_replication_current_data_transfer_rate{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "current - {{job}}",
           "range": true,
           "refId": "A"
@@ -7073,7 +7073,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_average_data_transfer_rate{job=~\"$job\"}",
+          "expr": "rustfs_replication_average_data_transfer_rate{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "average - {{job}}",
           "range": true,
           "refId": "B"
@@ -7084,7 +7084,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_max_data_transfer_rate{job=~\"$job\"}",
+          "expr": "rustfs_replication_max_data_transfer_rate{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "max - {{job}}",
           "range": true,
           "refId": "C"
@@ -7181,7 +7181,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_last_minute_queued_count{job=~\"$job\"}",
+          "expr": "rustfs_replication_last_minute_queued_count{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "current queue - {{job}}",
           "range": true,
           "refId": "A"
@@ -7192,7 +7192,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_average_queued_count{job=~\"$job\"}",
+          "expr": "rustfs_replication_average_queued_count{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "average queue - {{job}}",
           "range": true,
           "refId": "B"
@@ -7203,7 +7203,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_max_queued_count{job=~\"$job\"}",
+          "expr": "rustfs_replication_max_queued_count{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "max queue - {{job}}",
           "range": true,
           "refId": "C"
@@ -7300,7 +7300,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_last_minute_queued_bytes{job=~\"$job\"}",
+          "expr": "rustfs_replication_last_minute_queued_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "current queue bytes - {{job}}",
           "range": true,
           "refId": "A"
@@ -7311,7 +7311,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_average_queued_bytes{job=~\"$job\"}",
+          "expr": "rustfs_replication_average_queued_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "average queue bytes - {{job}}",
           "range": true,
           "refId": "B"
@@ -7322,7 +7322,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_max_queued_bytes{job=~\"$job\"}",
+          "expr": "rustfs_replication_max_queued_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "max queue bytes - {{job}}",
           "range": true,
           "refId": "C"
@@ -7333,7 +7333,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_replication_recent_backlog_count{job=~\"$job\"}",
+          "expr": "rustfs_replication_recent_backlog_count{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "recent backlog count - {{job}}",
           "range": true,
           "refId": "D"
@@ -7443,7 +7443,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (bucket) (rate(rustfs_bucket_replication_sent_count_total{job=~\"$job\",bucket=~\"$bucket\"}[5m]))",
+          "expr": "sum by (bucket) (rate(rustfs_bucket_replication_sent_count_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}[5m]))",
           "legendFormat": "sent objects - {{bucket}}",
           "range": true,
           "refId": "A"
@@ -7454,7 +7454,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (bucket) (rate(rustfs_bucket_replication_sent_bytes_total{job=~\"$job\",bucket=~\"$bucket\"}[5m]))",
+          "expr": "sum by (bucket) (rate(rustfs_bucket_replication_sent_bytes_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}[5m]))",
           "legendFormat": "sent bytes - {{bucket}}",
           "range": true,
           "refId": "B"
@@ -7551,7 +7551,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_total_failed_count_total{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_total_failed_count_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "total failed objects - {{bucket}}",
           "range": true,
           "refId": "A"
@@ -7562,7 +7562,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_last_minute_failed_count{job=~\"$job\",bucket=~\"$bucket\"} or rustfs_bucket_replication_last_min_failed_count{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_last_minute_failed_count{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"} or rustfs_bucket_replication_last_min_failed_count{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "last minute failed objects - {{bucket}}",
           "range": true,
           "refId": "B"
@@ -7573,7 +7573,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_last_hour_failed_count{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_last_hour_failed_count{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "last hour failed objects - {{bucket}}",
           "range": true,
           "refId": "C"
@@ -7670,7 +7670,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_proxied_get_requests_total{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_proxied_get_requests_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "get - {{bucket}}",
           "range": true,
           "refId": "A"
@@ -7681,7 +7681,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_proxied_head_requests_total{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_proxied_head_requests_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "head - {{bucket}}",
           "range": true,
           "refId": "B"
@@ -7692,7 +7692,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_proxied_get_requests_failures_total{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_proxied_get_requests_failures_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "get failures - {{bucket}}",
           "range": true,
           "refId": "C"
@@ -7703,7 +7703,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_proxied_head_requests_failures_total{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_proxied_head_requests_failures_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "head failures - {{bucket}}",
           "range": true,
           "refId": "D"
@@ -7714,7 +7714,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_proxied_put_tagging_requests_total{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_proxied_put_tagging_requests_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "put via tagging - {{bucket}}",
           "range": true,
           "refId": "E"
@@ -7725,7 +7725,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_proxied_put_tagging_requests_failures_total{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_proxied_put_tagging_requests_failures_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "put via tagging failures - {{bucket}}",
           "range": true,
           "refId": "F"
@@ -7822,7 +7822,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max by (bucket, target_arn) (rustfs_bucket_replication_latency_ms{job=~\"$job\",bucket=~\"$bucket\",operation=\"object_replication\",range=\"all\"}) or max by (bucket, target_arn) (rustfs_bucket_replication_latency_milliseconds{job=~\"$job\",bucket=~\"$bucket\",operation=\"object_replication\",range=\"all\"})",
+          "expr": "max by (bucket, target_arn) (rustfs_bucket_replication_latency_ms{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\",operation=\"object_replication\",range=\"all\"}) or max by (bucket, target_arn) (rustfs_bucket_replication_latency_milliseconds{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\",operation=\"object_replication\",range=\"all\"})",
           "legendFormat": "{{bucket}} | {{target_arn}}",
           "range": true,
           "refId": "A"
@@ -7932,7 +7932,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_total_failed_bytes_total{job=~\"$job\",bucket=~\"$bucket\"} or rustfs_bucket_replication_total_failed_bytes{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_total_failed_bytes_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"} or rustfs_bucket_replication_total_failed_bytes{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "total failed bytes - {{bucket}}",
           "range": true,
           "refId": "A"
@@ -7943,7 +7943,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_last_minute_failed_bytes{job=~\"$job\",bucket=~\"$bucket\"} or rustfs_bucket_replication_last_min_failed_bytes{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_last_minute_failed_bytes{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"} or rustfs_bucket_replication_last_min_failed_bytes{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "last minute failed bytes - {{bucket}}",
           "range": true,
           "refId": "B"
@@ -7954,7 +7954,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_last_hour_failed_bytes{job=~\"$job\",bucket=~\"$bucket\"} or rustfs_bucket_replication_last_hr_failed_bytes{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_last_hour_failed_bytes{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"} or rustfs_bucket_replication_last_hr_failed_bytes{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "last hour failed bytes - {{bucket}}",
           "range": true,
           "refId": "C"
@@ -8051,7 +8051,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_proxied_get_tagging_requests_total{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_proxied_get_tagging_requests_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "get tagging - {{bucket}}",
           "range": true,
           "refId": "A"
@@ -8062,7 +8062,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_proxied_get_tagging_requests_failures_total{job=~\"$job\",bucket=~\"$bucket\"} or rustfs_bucket_replication_proxied_get_tagging_requests_failures{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_proxied_get_tagging_requests_failures_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"} or rustfs_bucket_replication_proxied_get_tagging_requests_failures{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "get tagging failures - {{bucket}}",
           "range": true,
           "refId": "B"
@@ -8073,7 +8073,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_proxied_delete_tagging_requests_total{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_proxied_delete_tagging_requests_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "delete tagging - {{bucket}}",
           "range": true,
           "refId": "C"
@@ -8084,7 +8084,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_bucket_replication_proxied_delete_tagging_requests_failures_total{job=~\"$job\",bucket=~\"$bucket\"} or rustfs_bucket_replication_proxied_delete_tagging_requests_failures{job=~\"$job\",bucket=~\"$bucket\"}",
+          "expr": "rustfs_bucket_replication_proxied_delete_tagging_requests_failures_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"} or rustfs_bucket_replication_proxied_delete_tagging_requests_failures{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\"}",
           "legendFormat": "delete tagging failures - {{bucket}}",
           "range": true,
           "refId": "D"
@@ -8169,7 +8169,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (op, mode) (increase(rustfs_object_lock_diag_slow_acquire_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum by (op, mode) (increase(rustfs_object_lock_diag_slow_acquire_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "{{op}} | {{mode}}",
           "range": true,
           "refId": "A"
@@ -8241,7 +8241,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (op, mode) (increase(rustfs_object_lock_diag_slow_hold_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum by (op, mode) (increase(rustfs_object_lock_diag_slow_hold_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "{{op}} | {{mode}}",
           "range": true,
           "refId": "A"
@@ -8305,7 +8305,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "1000 * histogram_quantile(0.95, sum by (le, op, mode) (rate(rustfs_object_lock_diag_acquire_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "1000 * histogram_quantile(0.95, sum by (le, op, mode) (rate(rustfs_object_lock_diag_acquire_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "legendFormat": "{{op}} | {{mode}}",
           "range": true,
           "refId": "A"
@@ -8369,7 +8369,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "1000 * histogram_quantile(0.95, sum by (le, op, mode) (rate(rustfs_object_lock_diag_hold_duration_seconds_bucket{job=~\"$job\"}[5m])))",
+          "expr": "1000 * histogram_quantile(0.95, sum by (le, op, mode) (rate(rustfs_object_lock_diag_hold_duration_seconds_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[5m])))",
           "legendFormat": "{{op}} | {{mode}}",
           "range": true,
           "refId": "A"
@@ -8452,7 +8452,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(rustfs_object_lock_diag_enabled{job=~\"$job\"})",
+          "expr": "max(rustfs_object_lock_diag_enabled{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"
@@ -8660,7 +8660,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "{__name__=~\"rustfs_system_process_.*\",job=~\"$job\"}",
+          "expr": "{__name__=~\"rustfs_system_process_.*\",rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\"}",
           "legendFormat": "{{__name__}}",
           "range": true,
           "refId": "A"
@@ -8757,7 +8757,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "{__name__=~\"rustfs_system_network_internode_.*\",job=~\"$job\"}",
+          "expr": "{__name__=~\"rustfs_system_network_internode_.*\",rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\"}",
           "legendFormat": "{{__name__}}",
           "range": true,
           "refId": "A"
@@ -8854,7 +8854,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "{__name__=~\"rustfs_system_(cpu|memory|gpu)_.*\",job=~\"$job\"}",
+          "expr": "{__name__=~\"rustfs_system_(cpu|memory|gpu)_.*\",rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\"}",
           "legendFormat": "{{__name__}}",
           "range": true,
           "refId": "A"
@@ -9049,7 +9049,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "{__name__=~\"rustfs_cluster_iam_.*\",job=~\"$job\"}",
+          "expr": "{__name__=~\"rustfs_cluster_iam_.*\",rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\"}",
           "legendFormat": "{{__name__}}",
           "range": true,
           "refId": "A"
@@ -9146,7 +9146,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "{__name__=~\"rustfs_cluster_usage_objects_.*\",job=~\"$job\"}",
+          "expr": "{__name__=~\"rustfs_cluster_usage_objects_.*\",rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\"}",
           "legendFormat": "{{__name__}}",
           "range": true,
           "refId": "A"
@@ -9243,7 +9243,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "{__name__=~\"rustfs_cluster_usage_buckets_.*\",job=~\"$job\"}",
+          "expr": "{__name__=~\"rustfs_cluster_usage_buckets_.*\",rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\"}",
           "legendFormat": "{{__name__}}",
           "range": true,
           "refId": "A"
@@ -9340,7 +9340,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "{__name__=~\"rustfs_bucket_api_.*\",job=~\"$job\"}",
+          "expr": "{__name__=~\"rustfs_bucket_api_.*\",rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\"}",
           "legendFormat": "{{__name__}}",
           "range": true,
           "refId": "A"
@@ -9437,7 +9437,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "{__name__=~\"rustfs_(notification|audit|log_chain)_.*\",job=~\"$job\"}",
+          "expr": "{__name__=~\"rustfs_(notification|audit|log_chain)_.*\",rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\"}",
           "legendFormat": "{{__name__}}",
           "range": true,
           "refId": "A"
@@ -9534,7 +9534,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "{__name__=~\"rustfs_(ilm|scanner)_.*\",job=~\"$job\"}",
+          "expr": "{__name__=~\"rustfs_(ilm|scanner)_.*\",rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\"}",
           "legendFormat": "{{__name__}}",
           "range": true,
           "refId": "A"
@@ -9631,7 +9631,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "{__name__=~\"rustfs_(cluster_config|api_requests_rejected)_.*\",job=~\"$job\"}",
+          "expr": "{__name__=~\"rustfs_(cluster_config|api_requests_rejected)_.*\",rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\"}",
           "legendFormat": "{{__name__}}",
           "range": true,
           "refId": "A"
@@ -9738,7 +9738,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (operation, classification) (rate(rustfs_system_network_internode_operation_classified_errors_total{job=~\"$job\", operation=~\"put_file_stream|walk_dir|read_file_stream\"}[$__rate_interval]))",
+          "expr": "sum by (operation, classification) (rate(rustfs_system_network_internode_operation_classified_errors_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\", operation=~\"put_file_stream|walk_dir|read_file_stream\"}[$__rate_interval]))",
           "legendFormat": "{{operation}} | {{classification}}",
           "range": true,
           "refId": "A"
@@ -9832,7 +9832,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (operation, classification) (rate(rustfs_system_network_internode_operation_retries_total{job=~\"$job\", operation=\"put_file_stream\"}[$__rate_interval]))",
+          "expr": "sum by (operation, classification) (rate(rustfs_system_network_internode_operation_retries_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\", operation=\"put_file_stream\"}[$__rate_interval]))",
           "legendFormat": "retry | {{classification}}",
           "range": true,
           "refId": "A"
@@ -9843,7 +9843,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (operation, classification) (rate(rustfs_system_network_internode_operation_retry_successes_total{job=~\"$job\", operation=\"put_file_stream\"}[$__rate_interval]))",
+          "expr": "sum by (operation, classification) (rate(rustfs_system_network_internode_operation_retry_successes_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\", operation=\"put_file_stream\"}[$__rate_interval]))",
           "legendFormat": "retry success | {{classification}}",
           "range": true,
           "refId": "B"
@@ -9947,7 +9947,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (classification) (rate(rustfs_system_network_internode_operation_retry_successes_total{job=~\"$job\", operation=\"put_file_stream\"}[$__rate_interval])) / clamp_min(sum by (classification) (rate(rustfs_system_network_internode_operation_retries_total{job=~\"$job\", operation=\"put_file_stream\"}[$__rate_interval])), 1e-9)",
+          "expr": "sum by (classification) (rate(rustfs_system_network_internode_operation_retry_successes_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\", operation=\"put_file_stream\"}[$__rate_interval])) / clamp_min(sum by (classification) (rate(rustfs_system_network_internode_operation_retries_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\", operation=\"put_file_stream\"}[$__rate_interval])), 1e-9)",
           "legendFormat": "{{classification}}",
           "range": true,
           "refId": "A"
@@ -10041,7 +10041,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (stage, dominant_error) (rate(rustfs_system_storage_erasure_write_quorum_failures_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum by (stage, dominant_error) (rate(rustfs_system_storage_erasure_write_quorum_failures_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "{{stage}} | {{dominant_error}}",
           "range": true,
           "refId": "A"
@@ -10136,7 +10136,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(rustfs_s3_put_object_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum by (instance) (rate(rustfs_s3_put_object_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "{{instance}}",
           "refId": "A"
         }
@@ -10225,7 +10225,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(rustfs_s3_put_object_duration_ms_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(rustfs_s3_put_object_duration_ms_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])))",
           "legendFormat": "PutObject P95",
           "refId": "A"
         },
@@ -10234,7 +10234,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustfs_s3_put_object_duration_ms_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustfs_s3_put_object_duration_ms_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])))",
           "legendFormat": "PutObject P99",
           "refId": "B"
         }
@@ -10315,7 +10315,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (path) (rate(rustfs_s3_put_object_path_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum by (path) (rate(rustfs_s3_put_object_path_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "{{path}}",
           "refId": "A"
         }
@@ -10404,7 +10404,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (stage, le) (rate(rustfs_s3_put_object_stage_duration_ms_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (stage, le) (rate(rustfs_s3_put_object_stage_duration_ms_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])))",
           "legendFormat": "{{stage}}",
           "refId": "A"
         }
@@ -10493,7 +10493,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.99, sum by (stage, le) (rate(rustfs_s3_put_object_stage_duration_ms_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (stage, le) (rate(rustfs_s3_put_object_stage_duration_ms_bucket{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval])))",
           "legendFormat": "{{stage}}",
           "refId": "A"
         }
@@ -10574,7 +10574,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rustfs_ec_encode_inflight_bytes_current{job=~\"$job\"})",
+          "expr": "sum by (instance) (rustfs_ec_encode_inflight_bytes_current{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "EC inflight - {{instance}}",
           "refId": "A"
         },
@@ -10583,7 +10583,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rustfs_system_process_resident_memory_bytes{job=~\"$job\"}) or sum by (instance) (rustfs_memory_process_resident_bytes{job=~\"$job\"})",
+          "expr": "sum by (instance) (rustfs_system_process_resident_memory_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}) or sum by (instance) (rustfs_memory_process_resident_bytes{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "RSS - {{instance}}",
           "refId": "B"
         }
@@ -10672,7 +10672,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (instance, le) (rate(rustfs_s3_put_object_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (instance, le) (rate(rustfs_s3_put_object_duration_ms_bucket{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])))",
           "legendFormat": "{{instance}}",
           "refId": "A"
         }
@@ -10761,7 +10761,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (instance, le) (rate(rustfs_s3_put_object_stage_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",stage=~\"$stage\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (instance, le) (rate(rustfs_s3_put_object_stage_duration_ms_bucket{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",instance=~\"$instance\",stage=~\"$stage\"}[$__rate_interval])))",
           "legendFormat": "{{instance}}",
           "refId": "A"
         }
@@ -10842,7 +10842,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(rustfs_disk_write_bytes_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "sum by (instance) (rate(rustfs_disk_write_bytes_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{instance}}",
           "refId": "A"
         }
@@ -11008,7 +11008,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rustfs_compression_saved_bytes_total{job=~\"$job\"})",
+          "expr": "sum(rustfs_compression_saved_bytes_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"
@@ -11067,7 +11067,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "rustfs_compression_compression_ratio{job=~\"$job\"}",
+          "expr": "rustfs_compression_compression_ratio{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"
@@ -11133,7 +11133,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rustfs_compression_original_bytes_total{job=~\"$job\"})",
+          "expr": "sum(rustfs_compression_original_bytes_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"
@@ -11199,7 +11199,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rustfs_compression_compressed_bytes_total{job=~\"$job\"})",
+          "expr": "sum(rustfs_compression_compressed_bytes_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"
@@ -11265,7 +11265,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rustfs_compression_compression_operation_total{job=~\"$job\"})",
+          "expr": "sum(rustfs_compression_compression_operation_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"
@@ -11393,7 +11393,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rustfs_compression_original_bytes_total{job=~\"$job\"})",
+          "expr": "sum(rustfs_compression_original_bytes_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "Original Bytes",
           "range": true,
           "refId": "A"
@@ -11404,7 +11404,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rustfs_compression_compressed_bytes_total{job=~\"$job\"})",
+          "expr": "sum(rustfs_compression_compressed_bytes_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"})",
           "legendFormat": "Compressed Bytes",
           "range": true,
           "refId": "B"
@@ -11502,7 +11502,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(rustfs_compression_compression_operation_total{job=~\"$job\"}[$__rate_interval]))",
+          "expr": "sum(rate(rustfs_compression_compression_operation_total{rustfs_cluster_id=\"$storage_cluster\", job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "Ops/s",
           "range": true,
           "refId": "A"
@@ -11615,7 +11615,7 @@
           "editorMode": "code",
           "range": true,
           "refId": "A",
-          "expr": "sum by (server, name, type) (rate(rustfs_api_requests_requests_total_by_server{job=~\"$job\",server=~\"$server\",name=~\"$api\"}[$__rate_interval]))",
+          "expr": "sum by (server, name, type) (rate(rustfs_api_requests_requests_total_by_server{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",server=~\"$server\",name=~\"$api\"}[$__rate_interval]))",
           "legendFormat": "{{server}} | {{name}} | {{type}}"
         }
       ],
@@ -11952,7 +11952,7 @@
           "editorMode": "code",
           "range": true,
           "refId": "A",
-          "expr": "sum by (server, source, state) (rate(rustfs_scanner_source_work_total{job=~\"$job\",server=~\"$server\",source=~\"$scanner_source\"}[$__rate_interval]))",
+          "expr": "sum by (server, source, state) (rate(rustfs_scanner_source_work_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",server=~\"$server\",source=~\"$scanner_source\"}[$__rate_interval]))",
           "legendFormat": "{{server}} | {{source}} | {{state}}"
         },
         {
@@ -11963,7 +11963,7 @@
           "editorMode": "code",
           "range": true,
           "refId": "B",
-          "expr": "sum by (server, cycle_scope, source, state) (rustfs_scanner_cycle_source_work{job=~\"$job\",server=~\"$server\",source=~\"$scanner_source\"})",
+          "expr": "sum by (server, cycle_scope, source, state) (rustfs_scanner_cycle_source_work{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",server=~\"$server\",source=~\"$scanner_source\"})",
           "legendFormat": "{{server}} | {{cycle_scope}} | {{source}} | {{state}}"
         }
       ],
@@ -12078,7 +12078,7 @@
           "editorMode": "code",
           "range": true,
           "refId": "A",
-          "expr": "sum by (server, bucket, drive, result) (rate(rustfs_scanner_bucket_drive_result_total{job=~\"$job\",server=~\"$server\",bucket=~\"$bucket\",drive=~\"$drive\",result=~\"$scanner_result\"}[$__rate_interval]))",
+          "expr": "sum by (server, bucket, drive, result) (rate(rustfs_scanner_bucket_drive_result_total{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",server=~\"$server\",bucket=~\"$bucket\",drive=~\"$drive\",result=~\"$scanner_result\"}[$__rate_interval]))",
           "legendFormat": "{{server}} | {{bucket}} | {{drive}} | {{result}}"
         },
         {
@@ -12089,7 +12089,7 @@
           "editorMode": "code",
           "range": true,
           "refId": "B",
-          "expr": "sum by (server, cycle_scope, bucket, drive, result) (rustfs_scanner_cycle_bucket_drive_result{job=~\"$job\",server=~\"$server\",bucket=~\"$bucket\",drive=~\"$drive\",result=~\"$scanner_result\"})",
+          "expr": "sum by (server, cycle_scope, bucket, drive, result) (rustfs_scanner_cycle_bucket_drive_result{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",server=~\"$server\",bucket=~\"$bucket\",drive=~\"$drive\",result=~\"$scanner_result\"})",
           "legendFormat": "{{server}} | {{cycle_scope}} | {{bucket}} | {{drive}} | {{result}}"
         }
       ],
@@ -12200,7 +12200,7 @@
           "editorMode": "code",
           "range": true,
           "refId": "A",
-          "expr": "sum by (bucket, target_arn) (rate(rustfs_bucket_replication_target_sent_count{job=~\"$job\",bucket=~\"$bucket\",target_arn=~\"$target_arn\"}[$__rate_interval]))",
+          "expr": "sum by (bucket, target_arn) (rate(rustfs_bucket_replication_target_sent_count{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\",target_arn=~\"$target_arn\"}[$__rate_interval]))",
           "legendFormat": "sent objects | {{bucket}} | {{target_arn}}"
         },
         {
@@ -12211,7 +12211,7 @@
           "editorMode": "code",
           "range": true,
           "refId": "B",
-          "expr": "sum by (bucket, target_arn) (rate(rustfs_bucket_replication_target_sent_bytes{job=~\"$job\",bucket=~\"$bucket\",target_arn=~\"$target_arn\"}[$__rate_interval]))",
+          "expr": "sum by (bucket, target_arn) (rate(rustfs_bucket_replication_target_sent_bytes{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\",target_arn=~\"$target_arn\"}[$__rate_interval]))",
           "legendFormat": "sent bytes | {{bucket}} | {{target_arn}}"
         },
         {
@@ -12222,7 +12222,7 @@
           "editorMode": "code",
           "range": true,
           "refId": "C",
-          "expr": "sum by (bucket, target_arn) (rate(rustfs_bucket_replication_target_total_failed_count{job=~\"$job\",bucket=~\"$bucket\",target_arn=~\"$target_arn\"}[$__rate_interval]))",
+          "expr": "sum by (bucket, target_arn) (rate(rustfs_bucket_replication_target_total_failed_count{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",bucket=~\"$bucket\",target_arn=~\"$target_arn\"}[$__rate_interval]))",
           "legendFormat": "failed objects | {{bucket}} | {{target_arn}}"
         }
       ],
@@ -12320,7 +12320,7 @@
           "editorMode": "code",
           "range": true,
           "refId": "A",
-          "expr": "max by (server, target_id) (rustfs_audit_target_queue_length_by_server{job=~\"$job\",server=~\"$server\"})",
+          "expr": "max by (server, target_id) (rustfs_audit_target_queue_length_by_server{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",server=~\"$server\"})",
           "legendFormat": "audit queue | {{server}} | {{target_id}}"
         },
         {
@@ -12331,7 +12331,7 @@
           "editorMode": "code",
           "range": true,
           "refId": "B",
-          "expr": "max by (server, action, state) (rustfs_ilm_action_tasks{job=~\"$job\",server=~\"$server\"})",
+          "expr": "max by (server, action, state) (rustfs_ilm_action_tasks{rustfs_cluster_id=\"$storage_cluster\",job=~\"$job\",server=~\"$server\"})",
           "legendFormat": "ilm | {{server}} | {{action}} | {{state}}"
         }
       ],
@@ -12372,7 +12372,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(rustfs_http_server_requests_total, job)",
+        "definition": "label_values(rustfs_http_server_requests_total{rustfs_cluster_id=\"$storage_cluster\"}, job)",
         "includeAll": true,
         "label": "Job",
         "multi": true,
@@ -12380,7 +12380,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(rustfs_http_server_requests_total, job)",
+          "query": "label_values(rustfs_http_server_requests_total{rustfs_cluster_id=\"$storage_cluster\"}, job)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,
@@ -12468,7 +12468,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(rustfs_http_server_requests_total,method)",
+        "definition": "label_values(rustfs_http_server_requests_total{rustfs_cluster_id=\"$storage_cluster\"},method)",
         "includeAll": true,
         "label": "Method",
         "multi": true,
@@ -12476,7 +12476,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(rustfs_http_server_requests_total,method)",
+          "query": "label_values(rustfs_http_server_requests_total{rustfs_cluster_id=\"$storage_cluster\"},method)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,
@@ -12490,7 +12490,7 @@
           "text": "All",
           "value": "$__all"
         },
-        "definition": "label_values(rustfs_cluster_usage_buckets_objects_count,bucket)",
+        "definition": "label_values(rustfs_cluster_usage_buckets_objects_count{rustfs_cluster_id=\"$storage_cluster\"},bucket)",
         "includeAll": true,
         "label": "Bucket",
         "multi": true,
@@ -12498,7 +12498,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(rustfs_cluster_usage_buckets_objects_count,bucket)",
+          "query": "label_values(rustfs_cluster_usage_buckets_objects_count{rustfs_cluster_id=\"$storage_cluster\"},bucket)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,
@@ -12536,7 +12536,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(rustfs_s3_put_object_total,instance)",
+        "definition": "label_values(rustfs_s3_put_object_total{rustfs_cluster_id=\"$storage_cluster\"},instance)",
         "includeAll": true,
         "label": "Instance",
         "multi": true,
@@ -12544,7 +12544,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(rustfs_s3_put_object_total,instance)",
+          "query": "label_values(rustfs_s3_put_object_total{rustfs_cluster_id=\"$storage_cluster\"},instance)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,
@@ -12562,7 +12562,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(rustfs_s3_put_object_stage_duration_ms_bucket,stage)",
+        "definition": "label_values(rustfs_s3_put_object_stage_duration_ms_bucket{rustfs_cluster_id=\"$storage_cluster\"},stage)",
         "includeAll": true,
         "label": "Stage",
         "multi": true,
@@ -12570,7 +12570,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(rustfs_s3_put_object_stage_duration_ms_bucket,stage)",
+          "query": "label_values(rustfs_s3_put_object_stage_duration_ms_bucket{rustfs_cluster_id=\"$storage_cluster\"},stage)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,
@@ -12588,7 +12588,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(rustfs_api_requests_requests_total_by_server,server)",
+        "definition": "label_values(rustfs_api_requests_requests_total_by_server{rustfs_cluster_id=\"$storage_cluster\"},server)",
         "includeAll": true,
         "label": "Server",
         "multi": true,
@@ -12596,7 +12596,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(rustfs_api_requests_requests_total_by_server,server)",
+          "query": "label_values(rustfs_api_requests_requests_total_by_server{rustfs_cluster_id=\"$storage_cluster\"},server)",
           "refId": "PrometheusVariableQueryEditor-server"
         },
         "refresh": 2,
@@ -12614,7 +12614,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(rustfs_api_requests_requests_total_by_server,name)",
+        "definition": "label_values(rustfs_api_requests_requests_total_by_server{rustfs_cluster_id=\"$storage_cluster\"},name)",
         "includeAll": true,
         "label": "API",
         "multi": true,
@@ -12622,7 +12622,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(rustfs_api_requests_requests_total_by_server,name)",
+          "query": "label_values(rustfs_api_requests_requests_total_by_server{rustfs_cluster_id=\"$storage_cluster\"},name)",
           "refId": "PrometheusVariableQueryEditor-api"
         },
         "refresh": 2,
@@ -12640,7 +12640,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values({__name__=\"rustfs_bucket_replication_target_sent_count\",bucket=~\"$bucket\"},target_arn)",
+        "definition": "label_values({__name__=\"rustfs_bucket_replication_target_sent_count\",rustfs_cluster_id=\"$storage_cluster\",bucket=~\"$bucket\"},target_arn)",
         "includeAll": true,
         "label": "Target ARN",
         "multi": true,
@@ -12648,7 +12648,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values({__name__=\"rustfs_bucket_replication_target_sent_count\",bucket=~\"$bucket\"},target_arn)",
+          "query": "label_values({__name__=\"rustfs_bucket_replication_target_sent_count\",rustfs_cluster_id=\"$storage_cluster\",bucket=~\"$bucket\"},target_arn)",
           "refId": "PrometheusVariableQueryEditor-target_arn"
         },
         "refresh": 2,
@@ -12666,7 +12666,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(rustfs_scanner_source_work_total,source)",
+        "definition": "label_values(rustfs_scanner_source_work_total{rustfs_cluster_id=\"$storage_cluster\"},source)",
         "includeAll": true,
         "label": "Scanner Source",
         "multi": true,
@@ -12674,7 +12674,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(rustfs_scanner_source_work_total,source)",
+          "query": "label_values(rustfs_scanner_source_work_total{rustfs_cluster_id=\"$storage_cluster\"},source)",
           "refId": "PrometheusVariableQueryEditor-scanner_source"
         },
         "refresh": 2,
@@ -12692,7 +12692,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(rustfs_scanner_bucket_drive_result_total,result)",
+        "definition": "label_values(rustfs_scanner_bucket_drive_result_total{rustfs_cluster_id=\"$storage_cluster\"},result)",
         "includeAll": true,
         "label": "Scanner Result",
         "multi": true,
@@ -12700,7 +12700,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(rustfs_scanner_bucket_drive_result_total,result)",
+          "query": "label_values(rustfs_scanner_bucket_drive_result_total{rustfs_cluster_id=\"$storage_cluster\"},result)",
           "refId": "PrometheusVariableQueryEditor-scanner_result"
         },
         "refresh": 2,

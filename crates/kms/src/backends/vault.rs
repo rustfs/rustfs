@@ -5710,11 +5710,8 @@ mod tests {
     #[tokio::test]
     async fn wired_kv2_bound_envelope_authenticates_its_stored_context() {
         let state = KeyState::new(healthy_key_data());
-        let encrypted = temp_env::async_with_vars(
-            [(crate::config::ENV_KMS_ENVELOPE_AAD, Some("true"))],
-            encrypt_scripted(&state, b"bound-data-key"),
-        )
-        .await;
+        let encrypted =
+            crate::encryption::dek::with_envelope_aad_write_enabled(true, encrypt_scripted(&state, b"bound-data-key")).await;
         let envelope: DataKeyEnvelope = serde_json::from_slice(&encrypted.ciphertext).expect("envelope must parse");
         assert_eq!(envelope.context_binding, Some(CONTEXT_BINDING_AAD_V1));
 
@@ -5784,12 +5781,10 @@ mod tests {
             "default writes must keep the historical envelope shape"
         );
 
-        let plaintext = temp_env::async_with_vars(
-            [(crate::config::ENV_KMS_ENVELOPE_AAD, Some("true"))],
-            decrypt_scripted(&state, &encrypted.ciphertext),
-        )
-        .await
-        .0;
+        let plaintext =
+            crate::encryption::dek::with_envelope_aad_write_enabled(true, decrypt_scripted(&state, &encrypted.ciphertext))
+                .await
+                .0;
         assert_eq!(plaintext, b"legacy-data-key".to_vec());
     }
 
@@ -5833,7 +5828,7 @@ mod tests {
         let described = describe_wrapping_scripted(&state, &unbound.ciphertext).await;
         assert!(described.is_current, "an unbound envelope is current while the switch is off");
 
-        let (upgraded, again) = temp_env::async_with_vars([(crate::config::ENV_KMS_ENVELOPE_AAD, Some("true"))], async {
+        let (upgraded, again) = crate::encryption::dek::with_envelope_aad_write_enabled(true, async {
             // With the switch on, the scan and the sweep agree the envelope
             // needs rewriting — is_current flips before anything is rewrapped.
             let described = describe_wrapping_scripted(&state, &unbound.ciphertext).await;

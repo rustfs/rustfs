@@ -32,6 +32,7 @@ use futures::stream::{self, StreamExt};
 use rustfs_policy::policy::BucketPolicy;
 use std::collections::BTreeMap;
 use std::future::Future;
+use tracing::Instrument as _;
 
 struct ManagedBucketDeleteState {
     store: Arc<ECStore>,
@@ -331,6 +332,7 @@ fn bucket_delete_metadata_cleanup_prefixes(bucket: &str) -> Vec<String> {
         [
             BUCKET_METADATA_FILE,
             BUCKET_INCARNATION_FILE,
+            metadata_sys::HOURLY_LIFECYCLE_CONFIG_PREFIX,
             BUCKET_POLICY_CONFIG,
             BUCKET_QUOTA_CONFIG_FILE,
             BUCKET_TARGETS_FILE,
@@ -361,17 +363,17 @@ fn bucket_deleted_marker_volume(bucket: &str) -> String {
 // nested select futures multiplies poll-frame temporaries along DELETE -> quota
 // cleanup -> metadata GET. This boundary must not inline back into that chain.
 #[inline(never)]
-pub(crate) fn await_bucket_namespace_operation<'a, T: 'a, F>(
+pub(crate) fn await_bucket_namespace_operation<'a, T: Send + 'a, F>(
     guard: Option<&'a rustfs_lock::NamespaceLockGuard>,
     bucket: &'a str,
     operation: &'static str,
     future: F,
-) -> impl Future<Output = Result<T>> + 'a
+) -> std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
 where
-    F: Future<Output = Result<T>> + 'a,
+    F: Future<Output = Result<T>> + Send + 'a,
 {
-    let future = Box::pin(future);
-    async move {
+    let future: std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>> = Box::pin(future);
+    Box::pin(async move {
         let Some(guard) = guard else {
             return future.await;
         };
@@ -387,18 +389,18 @@ where
             ))),
             result = future => result,
         }
-    }
+    })
 }
 
-fn await_bucket_lifecycle_operation<'a, T: 'a, F>(
+fn await_bucket_lifecycle_operation<'a, T: Send + 'a, F>(
     lifecycle_guard: Option<&'a rustfs_lock::NamespaceLockGuard>,
     namespace_guard: Option<&'a rustfs_lock::NamespaceLockGuard>,
     bucket: &'a str,
     operation: &'static str,
     future: F,
-) -> impl Future<Output = Result<T>> + 'a
+) -> std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
 where
-    F: Future<Output = Result<T>> + 'a,
+    F: Future<Output = Result<T>> + Send + 'a,
 {
     await_bucket_namespace_operation(
         lifecycle_guard,
@@ -456,14 +458,14 @@ where
 
 async fn run_bucket_usage_cleanup<F>(guard: Option<&rustfs_lock::NamespaceLockGuard>, bucket: &str, future: F) -> Result<()>
 where
-    F: Future<Output = Result<()>>,
+    F: Future<Output = Result<()>> + Send,
 {
     await_bucket_namespace_operation(guard, bucket, "bucket usage cleanup", future).await
 }
 
 async fn run_physical_bucket_deletion<F>(guard: Option<&rustfs_lock::NamespaceLockGuard>, bucket: &str, future: F) -> Result<()>
 where
-    F: Future<Output = Result<()>>,
+    F: Future<Output = Result<()>> + Send,
 {
     // Fence before polling deletion: the physical namespace may become
     // invisible at any await point inside the storage operation.
@@ -471,11 +473,11 @@ where
     await_bucket_namespace_operation(guard, bucket, "physical bucket deletion", future).await
 }
 
-async fn bucket_delete_local_blocker(
+async fn inspect_bucket_delete_local_blocker(
     ctx: &crate::runtime::instance::InstanceContext,
     bucket: &str,
     budget: &mut BucketDeleteDiagnosticBudget,
-) -> Result<Option<StorageError>> {
+) -> Result<Option<(BucketDeleteBlockerKind, BucketMetadataLessResidue, StorageError)>> {
     let local_disks = runtime_sources::local_disks_in(ctx).await;
     let mut residue = BucketMetadataLessResidue::default();
 
@@ -485,8 +487,8 @@ async fn bucket_delete_local_blocker(
         };
         let scan = scan_metadata_less_residue_with_budget(&bucket_path?, budget).await?;
         if scan.xlmeta_found {
-            record_bucket_delete_blocker(bucket, scan.xlmeta_blocker.unwrap_or(BucketDeleteBlockerKind::UnknownXlMeta), &scan);
-            return Ok(Some(StorageError::BucketNotEmpty(bucket.to_string())));
+            let kind = scan.xlmeta_blocker.unwrap_or(BucketDeleteBlockerKind::UnknownXlMeta);
+            return Ok(Some((kind, scan, StorageError::BucketNotEmpty(bucket.to_string()))));
         }
         residue.files = residue.files.saturating_add(scan.files);
         residue.uuid_data_dirs = residue.uuid_data_dirs.saturating_add(scan.uuid_data_dirs);
@@ -502,32 +504,43 @@ async fn bucket_delete_local_blocker(
                 // non-recursive `force_if_empty`; post-failure keeps the physical error.
                 return Ok(None);
             }
-            record_bucket_delete_blocker(bucket, BucketDeleteBlockerKind::DiagnosticBudgetExceeded, &residue);
-            return Ok(Some(StorageError::BucketNotEmptyWithDetails {
+            let err = StorageError::BucketNotEmptyWithDetails {
                 bucket: bucket.to_string(),
                 details: residue.describe(),
-            }));
+            };
+            return Ok(Some((BucketDeleteBlockerKind::DiagnosticBudgetExceeded, residue, err)));
         }
     }
 
     if residue.has_residue_without_xlmeta() {
-        record_bucket_delete_blocker(bucket, BucketDeleteBlockerKind::OrphanDirectory, &residue);
-        return Ok(Some(StorageError::BucketNotEmptyWithDetails {
+        let err = StorageError::BucketNotEmptyWithDetails {
             bucket: bucket.to_string(),
             details: residue.describe(),
-        }));
+        };
+        return Ok(Some((BucketDeleteBlockerKind::OrphanDirectory, residue, err)));
     }
 
+    Ok(None)
+}
+
+async fn bucket_delete_local_blocker(
+    ctx: &crate::runtime::instance::InstanceContext,
+    bucket: &str,
+    budget: &mut BucketDeleteDiagnosticBudget,
+) -> Result<Option<StorageError>> {
+    if let Some((kind, residue, err)) = inspect_bucket_delete_local_blocker(ctx, bucket, budget).await? {
+        record_bucket_delete_blocker(bucket, kind, &residue);
+        return Ok(Some(err));
+    }
     Ok(None)
 }
 
 // Keep the large `handle_make_bucket_inner` state machine out of unoptimized
 // caller poll frames when both `live_store()` and `self` branches are present.
 #[inline(never)]
-fn box_make_bucket_future<F>(make_future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>>
-where
-    F: Future,
-{
+fn box_make_bucket_future<'a, F: std::future::Future + Send + 'a>(
+    make_future: impl FnOnce() -> F,
+) -> futures::future::BoxFuture<'a, F::Output> {
     Box::pin(make_future())
 }
 
@@ -560,12 +573,36 @@ impl ECStore {
         })
     }
 
+    #[inline]
+    pub(super) fn bucket_sets_concurrency_limit(set_count: usize) -> Option<usize> {
+        if set_count > 64 {
+            // On ultra-wide topologies (e.g. 256 sets x 16 drives = 4,096 drives),
+            // cap concurrent set fanout to 16 sets (~256 RPCs, <=1 RPC/peer) to avoid
+            // HTTP/2 stream saturation during concurrent CreateBucket/DeleteBucket bursts.
+            Some(16)
+        } else if set_count > 32 {
+            Some(32)
+        } else {
+            None
+        }
+    }
+
     async fn ensure_bucket_volume_absent_on_all_sets(&self, bucket: &str) -> Result<()> {
         let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
         if sets.is_empty() {
             return Err(StorageError::ErasureReadQuorum);
         }
-        let results = join_all(sets.iter().map(|set| set.ensure_bucket_volume_absent_on_every_disk(bucket))).await;
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
+            stream::iter(
+                sets.into_iter()
+                    .map(|set| async move { set.ensure_bucket_volume_absent_on_every_disk(bucket).await }),
+            )
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            join_all(sets.iter().map(|set| set.ensure_bucket_volume_absent_on_every_disk(bucket))).await
+        };
         for result in results {
             result?;
         }
@@ -741,24 +778,30 @@ impl ECStore {
     /// Return whether an old bucket generation has a durable retirement record.
     /// A live matching incarnation is never considered retired, even if a stale
     /// record exists from a previous generation.
-    pub async fn is_bucket_incarnation_retired(&self, bucket: &str, expected: Uuid) -> Result<bool> {
-        if expected.is_nil() {
-            return Ok(false);
-        }
-        let retirement_store = metadata_sys::object_store_if_initialized_in(&self.ctx).await.ok_or_else(|| {
-            StorageError::InsufficientReadQuorum(RUSTFS_META_BUCKET.to_string(), "bucket-retirements".to_string())
-        })?;
-        if crate::bucket::metadata::load_bucket_incarnation(retirement_store.clone(), bucket).await? == Some(expected) {
-            return Ok(false);
-        }
-        crate::bucket::retirement::is_retired(retirement_store, bucket, expected).await
+    pub fn is_bucket_incarnation_retired<'a>(
+        &'a self,
+        bucket: &'a str,
+        expected: Uuid,
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            if expected.is_nil() {
+                return Ok(false);
+            }
+            let retirement_store = metadata_sys::object_store_if_initialized_in(&self.ctx).await.ok_or_else(|| {
+                StorageError::InsufficientReadQuorum(RUSTFS_META_BUCKET.to_string(), "bucket-retirements".to_string())
+            })?;
+            if crate::bucket::metadata::load_bucket_incarnation(retirement_store.clone(), bucket).await? == Some(expected) {
+                return Ok(false);
+            }
+            crate::bucket::retirement::is_retired(retirement_store, bucket, expected).await
+        })
     }
 
     /// Reconcile bucket metadata after an operator removed all physical volume
     /// directories. The expected generation, all-disk absence proof and durable
     /// retirement record make retries safe after partial metadata cleanup.
     pub fn recover_orphaned_bucket<'a>(&'a self, bucket: &'a str, expected: Uuid) -> futures::future::BoxFuture<'a, Result<()>> {
-        Box::pin(async move { Box::pin(self.recover_orphaned_bucket_inner(bucket, expected)).await })
+        Box::pin(async move { self.recover_orphaned_bucket_inner(bucket, expected).boxed().await })
     }
 
     async fn recover_orphaned_bucket_inner(&self, bucket: &str, expected: Uuid) -> Result<()> {
@@ -794,7 +837,7 @@ impl ECStore {
             })?;
         let ns_guard = Arc::new(ns_guard);
 
-        let recover = Box::pin(async {
+        let recover = async {
             self.ensure_bucket_volume_absent_on_all_sets(bucket).await?;
             let retirement_store = metadata_sys::object_store_if_initialized_in(&self.ctx).await.ok_or_else(|| {
                 StorageError::InsufficientReadQuorum(RUSTFS_META_BUCKET.to_string(), "bucket-retirements".to_string())
@@ -815,12 +858,9 @@ impl ECStore {
                 };
                 record_opts.add_bucket_lifecycle_lock_guard(&lifecycle_guard);
                 record_opts.add_namespace_lock_guard(&ns_guard);
-                let publish_retirement = Box::pin(crate::bucket::retirement::commit_retirement(
-                    retirement_store.clone(),
-                    bucket,
-                    expected,
-                    &record_opts,
-                ));
+                let publish_retirement =
+                    crate::bucket::retirement::commit_retirement(retirement_store.clone(), bucket, expected, &record_opts)
+                        .boxed();
                 publish_retirement.await?;
             }
 
@@ -830,30 +870,36 @@ impl ECStore {
             self.cleanup_deleted_bucket_metadata_strict(bucket, true).await?;
             crate::store::list_objects::observe_scanner_namespace_mutations(bucket, 1);
             Ok(())
-        });
+        }
+        .boxed();
         await_orphan_bucket_recovery(bucket, &publication_guard, &lifecycle_guard, &metadata_guard, &ns_guard, recover).await
     }
 
     /// Read quota and bucket identity from one authoritative metadata snapshot.
-    pub async fn bucket_quota_and_incarnation_from_disk(
-        &self,
-        bucket: &str,
-    ) -> Result<(Option<crate::bucket::quota::BucketQuota>, Uuid, OffsetDateTime)> {
-        metadata_sys::get_quota_config_and_incarnation_from_disk_in(&self.ctx, bucket).await
+    pub fn bucket_quota_and_incarnation_from_disk<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<(Option<crate::bucket::quota::BucketQuota>, Uuid, OffsetDateTime)>> {
+        metadata_sys::get_quota_config_and_incarnation_from_disk_in(&self.ctx, bucket)
     }
 
     /// Read persisted metadata and its incarnation sidecar from this instance.
     /// # Errors
     /// Returns ConfigNotFound for absent metadata, preserving corruption and quorum failures.
-    pub async fn get_bucket_metadata_from_disk(&self, bucket: &str) -> Result<Arc<BucketMetadata>> {
-        let sys = metadata_sys::require_bucket_metadata_sys_in(&self.ctx)?;
-        let store = sys.read().await.object_store();
-        let (metadata, persisted) =
-            crate::bucket::metadata::load_bucket_metadata_parse_with_presence(store, bucket, true).await?;
-        if !persisted {
-            return Err(Error::ConfigNotFound);
-        }
-        Ok(Arc::new(metadata))
+    pub fn get_bucket_metadata_from_disk<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<Arc<BucketMetadata>>> {
+        Box::pin(async move {
+            let sys = metadata_sys::require_bucket_metadata_sys_in(&self.ctx)?;
+            let store = sys.read().await.object_store();
+            let (metadata, persisted) =
+                crate::bucket::metadata::load_bucket_metadata_parse_with_presence(store, bucket, true).await?;
+            if !persisted {
+                return Err(Error::ConfigNotFound);
+            }
+            Ok(Arc::new(metadata))
+        })
     }
 
     pub async fn get_bucket_metadata(&self, bucket: &str) -> Result<Arc<BucketMetadata>> {
@@ -865,18 +911,22 @@ impl ECStore {
     ///
     /// # Errors
     /// Returns an error when this store has not initialized its metadata system.
-    pub async fn instance_bucket_metadata_sys(&self) -> Result<metadata_sys::BucketMetadataSys> {
-        let sys = metadata_sys::require_bucket_metadata_sys_in(&self.ctx)?;
-        Ok(sys.read().await.clone())
+    pub fn instance_bucket_metadata_sys(&self) -> futures::future::BoxFuture<'_, Result<metadata_sys::BucketMetadataSys>> {
+        Box::pin(async move {
+            let sys = metadata_sys::require_bucket_metadata_sys_in(&self.ctx)?;
+            Ok(sys.read().await.clone())
+        })
     }
 
     /// Snapshots this instance's cached bucket metadata without disk IO.
     ///
     /// # Errors
     /// Returns an error when this instance's metadata system is not initialized.
-    pub async fn cached_bucket_metadata(&self) -> Result<Vec<Arc<BucketMetadata>>> {
-        let sys = metadata_sys::require_bucket_metadata_sys_in(&self.ctx)?;
-        Ok(sys.read().await.cached_metadata().await)
+    pub fn cached_bucket_metadata(&self) -> futures::future::BoxFuture<'_, Result<Vec<Arc<BucketMetadata>>>> {
+        Box::pin(async move {
+            let sys = metadata_sys::require_bucket_metadata_sys_in(&self.ctx)?;
+            Ok(sys.read().await.cached_metadata().await)
+        })
     }
 
     /// Resolve stored tags for authorization. Only confirmed absence returns an
@@ -938,38 +988,43 @@ impl ECStore {
         Ok(config.restrict_public_buckets.unwrap_or(false))
     }
 
-    pub async fn update_bucket_metadata_config(&self, bucket: &str, config_file: &str, data: Vec<u8>) -> Result<OffsetDateTime> {
-        metadata_sys::update_in(&self.ctx, bucket, config_file, data).await
+    pub fn update_bucket_metadata_config<'a>(
+        &'a self,
+        bucket: &'a str,
+        config_file: &'a str,
+        data: Vec<u8>,
+    ) -> futures::future::BoxFuture<'a, Result<OffsetDateTime>> {
+        metadata_sys::update_in(&self.ctx, bucket, config_file, data)
     }
 
     /// Validate an external fence while holding the bucket metadata transaction.
     /// Callers acquire their external fence before the lifecycle and transaction locks.
-    pub async fn update_bucket_metadata_config_validated<F>(
-        &self,
-        bucket: &str,
-        config_file: &str,
+    pub fn update_bucket_metadata_config_validated<'a, F>(
+        &'a self,
+        bucket: &'a str,
+        config_file: &'a str,
         data: Vec<u8>,
         validate: F,
-    ) -> Result<OffsetDateTime>
+    ) -> futures::future::BoxFuture<'a, Result<OffsetDateTime>>
     where
-        F: FnOnce() -> Result<()> + Send,
+        F: FnOnce() -> Result<()> + Send + 'a,
     {
-        metadata_sys::update_validated_in(&self.ctx, bucket, config_file, data, None, validate).await
+        metadata_sys::update_validated_in(&self.ctx, bucket, config_file, data, None, validate)
     }
 
     /// Validate an external fence and the bucket incarnation in one metadata transaction.
-    pub async fn update_bucket_metadata_config_for_incarnation_validated<F>(
-        &self,
-        bucket: &str,
-        config_file: &str,
+    pub fn update_bucket_metadata_config_for_incarnation_validated<'a, F>(
+        &'a self,
+        bucket: &'a str,
+        config_file: &'a str,
         data: Vec<u8>,
         expected_incarnation_id: Uuid,
         validate: F,
-    ) -> Result<OffsetDateTime>
+    ) -> futures::future::BoxFuture<'a, Result<OffsetDateTime>>
     where
-        F: FnOnce() -> Result<()> + Send,
+        F: FnOnce() -> Result<()> + Send + 'a,
     {
-        metadata_sys::update_validated_in(&self.ctx, bucket, config_file, data, Some(expected_incarnation_id), validate).await
+        metadata_sys::update_validated_in(&self.ctx, bucket, config_file, data, Some(expected_incarnation_id), validate)
     }
 
     #[cfg(test)]
@@ -999,17 +1054,21 @@ impl ECStore {
     /// when `precheck` rejects the operation under held locks, or
     /// [`crate::storage_api_contracts::bucket::ManagedBucketPrecheckError::Storage`] when
     /// lock acquisition, identity/config validation, or persistence fails.
-    pub async fn mutate_managed_bucket_config_with_precheck<P, PFut, E>(
-        &self,
-        identity: &BucketHandle,
+    pub fn mutate_managed_bucket_config_with_precheck<'a, P, PFut, E>(
+        &'a self,
+        identity: &'a BucketHandle,
         mutation: crate::storage_api_contracts::bucket::ManagedBucketConfigMutation,
         precheck: P,
-    ) -> std::result::Result<time::OffsetDateTime, crate::storage_api_contracts::bucket::ManagedBucketPrecheckError<E, Error>>
+    ) -> futures::future::BoxFuture<
+        'a,
+        std::result::Result<time::OffsetDateTime, crate::storage_api_contracts::bucket::ManagedBucketPrecheckError<E, Error>>,
+    >
     where
-        P: FnOnce(&BucketMetadata) -> PFut + Send,
-        PFut: Future<Output = std::result::Result<(), E>> + Send,
+        P: FnOnce(&BucketMetadata) -> PFut + Send + 'a,
+        PFut: Future<Output = std::result::Result<(), E>> + Send + 'a,
+        E: Send + 'a,
     {
-        metadata_sys::mutate_managed_bucket_config_in_with_precheck(&self.ctx, self.id, identity, mutation, precheck).await
+        metadata_sys::mutate_managed_bucket_config_in_with_precheck(&self.ctx, self.id, identity, mutation, precheck)
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -1055,81 +1114,89 @@ impl ECStore {
     /// when `precheck` rejects the operation under held locks, or
     /// [`crate::storage_api_contracts::bucket::ManagedBucketPrecheckError::Storage`] on
     /// lock, identity, emptiness, preparation, or persistence failures.
-    pub async fn delete_managed_bucket_with_precheck_and_preparation<P, PFut, F, Fut, E>(
-        &self,
-        identity: &BucketHandle,
+    pub fn delete_managed_bucket_with_precheck_and_preparation<'a, P, PFut, F, Fut, E>(
+        &'a self,
+        identity: &'a BucketHandle,
         precheck: P,
         prepare: F,
-    ) -> std::result::Result<(), crate::storage_api_contracts::bucket::ManagedBucketPrecheckError<E, Error>>
+    ) -> futures::future::BoxFuture<
+        'a,
+        std::result::Result<(), crate::storage_api_contracts::bucket::ManagedBucketPrecheckError<E, Error>>,
+    >
     where
-        P: FnOnce(&BucketMetadata) -> PFut + Send,
-        PFut: Future<Output = std::result::Result<(), E>> + Send,
-        F: FnOnce(Arc<super::BucketIncarnationFenceGuard>) -> Fut + Send,
-        Fut: Future<Output = Result<()>> + Send,
+        P: FnOnce(&BucketMetadata) -> PFut + Send + 'a,
+        PFut: Future<Output = std::result::Result<(), E>> + Send + 'a,
+        E: Send + 'a,
+        F: FnOnce(Arc<super::BucketIncarnationFenceGuard>) -> Fut + Send + 'a,
+        Fut: Future<Output = Result<()>> + Send + 'a,
     {
-        use crate::storage_api_contracts::bucket::ManagedBucketPrecheckError;
+        Box::pin(async move {
+            use crate::storage_api_contracts::bucket::ManagedBucketPrecheckError;
 
-        if identity.kind() != BucketKind::Vector || self.ctx.lock_manager().is_disabled() {
-            return Err(ManagedBucketPrecheckError::Storage(Error::PreconditionFailed));
-        }
-        let sys = metadata_sys::require_bucket_metadata_sys_in(&self.ctx).map_err(ManagedBucketPrecheckError::Storage)?;
-        let metadata = sys.read().await.clone();
-        let store = metadata
-            .object_store_if_live()
-            .ok_or(ManagedBucketPrecheckError::Storage(Error::PreconditionFailed))?;
-        if store.id != self.id {
-            return Err(ManagedBucketPrecheckError::Storage(Error::PreconditionFailed));
-        }
-        let bucket = identity.storage_bucket_id().as_str();
-        // Lock order: physical publication -> lifecycle -> metadata transaction
-        // -> exact bucket namespace. Every acquisition uses the captured instance.
-        let publication = store
-            .acquire_bucket_publication_write_lock(bucket)
-            .await
-            .map_err(ManagedBucketPrecheckError::Storage)?;
-        let lifecycle = store
-            .acquire_bucket_lifecycle_write_lock(bucket)
-            .await
-            .map_err(ManagedBucketPrecheckError::Storage)?;
-        let transaction = metadata_sys::acquire_transaction_lock_for_store(store.clone(), bucket, "managed_bucket_delete")
-            .await
-            .map_err(ManagedBucketPrecheckError::Storage)?;
-        let lock = store
-            .new_ns_lock(bucket, bucket)
-            .await
-            .map_err(ManagedBucketPrecheckError::Storage)?;
-        let namespace = Arc::new(
-            lock.get_write_lock(get_lock_acquire_timeout())
+            if identity.kind() != BucketKind::Vector || self.ctx.lock_manager().is_disabled() {
+                return Err(ManagedBucketPrecheckError::Storage(Error::PreconditionFailed));
+            }
+            let sys = metadata_sys::require_bucket_metadata_sys_in(&self.ctx).map_err(ManagedBucketPrecheckError::Storage)?;
+            let metadata = sys.read().await.clone();
+            let store = metadata
+                .object_store_if_live()
+                .ok_or(ManagedBucketPrecheckError::Storage(Error::PreconditionFailed))?;
+            if store.id != self.id {
+                return Err(ManagedBucketPrecheckError::Storage(Error::PreconditionFailed));
+            }
+            let bucket = identity.storage_bucket_id().as_str();
+            // Lock order: physical publication -> lifecycle -> metadata transaction
+            // -> exact bucket namespace. Every acquisition uses the captured instance.
+            let publication = store
+                .acquire_bucket_publication_write_lock(bucket)
                 .await
-                .map_err(|error| match error {
-                    rustfs_lock::LockError::QuorumNotReached { required, achieved } => {
-                        StorageError::NamespaceLockQuorumUnavailable {
-                            mode: "write",
-                            bucket: bucket.to_owned(),
-                            object: bucket.to_owned(),
-                            required,
-                            achieved,
+                .map_err(ManagedBucketPrecheckError::Storage)?;
+            let lifecycle = store
+                .acquire_bucket_lifecycle_write_lock(bucket)
+                .await
+                .map_err(ManagedBucketPrecheckError::Storage)?;
+            let transaction = metadata_sys::acquire_transaction_lock_for_store(store.clone(), bucket, "managed_bucket_delete")
+                .await
+                .map_err(ManagedBucketPrecheckError::Storage)?;
+            let lock = store
+                .new_ns_lock(bucket, bucket)
+                .await
+                .map_err(ManagedBucketPrecheckError::Storage)?;
+            let namespace = Arc::new(
+                lock.get_write_lock(get_lock_acquire_timeout())
+                    .await
+                    .map_err(|error| match error {
+                        rustfs_lock::LockError::QuorumNotReached { required, achieved } => {
+                            StorageError::NamespaceLockQuorumUnavailable {
+                                mode: "write",
+                                bucket: bucket.to_owned(),
+                                object: bucket.to_owned(),
+                                required,
+                                achieved,
+                            }
                         }
-                    }
-                    other => StorageError::Lock(other),
-                })
-                .map_err(ManagedBucketPrecheckError::Storage)?,
-        );
-        let lifecycle = Arc::new(super::BucketIncarnationFenceGuard::new(
-            Arc::clone(&self.bucket_fence_registry),
-            bucket,
-            lifecycle,
-            false,
-        ));
-        let state = ManagedBucketDeleteState {
-            store,
-            metadata,
-            publication,
-            lifecycle,
-            transaction,
-            namespace,
-        };
-        Box::pin(self.delete_managed_bucket_under_guards(identity, &state, precheck, prepare)).await
+                        other => StorageError::Lock(other),
+                    })
+                    .map_err(ManagedBucketPrecheckError::Storage)?,
+            );
+            let lifecycle = Arc::new(super::BucketIncarnationFenceGuard::new(
+                Arc::clone(&self.bucket_fence_registry),
+                bucket,
+                lifecycle,
+                false,
+            ));
+            let state = ManagedBucketDeleteState {
+                store,
+                metadata,
+                publication,
+                lifecycle,
+                transaction,
+                namespace,
+            };
+            self.delete_managed_bucket_under_guards(identity, &state, precheck, prepare)
+                .boxed()
+                .await
+        })
     }
 
     async fn delete_managed_bucket_under_guards<P, PFut, F, Fut, E>(
@@ -1142,6 +1209,7 @@ impl ECStore {
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send,
         PFut: Future<Output = std::result::Result<(), E>> + Send,
+        E: Send,
         F: FnOnce(Arc<super::BucketIncarnationFenceGuard>) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
     {
@@ -1152,7 +1220,7 @@ impl ECStore {
             .lifecycle
             .namespace_lock_guard()
             .ok_or(ManagedBucketPrecheckError::Storage(Error::PreconditionFailed))?;
-        let deletion = Box::pin(async {
+        let deletion = async {
             self.validate_bucket_incarnation_fence(&state.lifecycle, bucket)?;
             let metadata = self.validate_managed_bucket_delete_identity(identity, &state.store).await?;
             metadata.validate_managed_authoritative_configs()?;
@@ -1166,7 +1234,18 @@ impl ECStore {
             if let Some(blocker) = bucket_delete_local_blocker(&self.ctx, bucket, &mut diagnostic_budget).await? {
                 return Err(blocker);
             }
+            // A local diagnostic scan can finish without evidence or omit remote disks.
+            // Require every configured set to confirm the absence of object files
+            // under the lifecycle lock before allowing catalog cleanup.
+            let mut sets = self.bucket_sets().peekable();
+            if sets.peek().is_none() {
+                return Err(Error::ErasureReadQuorum);
+            }
+            for (_, _, set) in sets {
+                set.ensure_no_bucket_files(bucket).await?;
+            }
             self.ensure_no_multipart_uploads_under_lifecycle(bucket, lifecycle).await?;
+            self.validate_bucket_incarnation_fence(&state.lifecycle, bucket)?;
 
             prepare(state.lifecycle.clone()).await?;
 
@@ -1210,7 +1289,8 @@ impl ECStore {
             runtime_sources::delete_bucket_monitor_entry(bucket);
             crate::store::list_objects::observe_scanner_namespace_mutations(bucket, 1);
             Ok(Ok(()))
-        });
+        }
+        .boxed();
         let outcome =
             await_orphan_bucket_recovery(bucket, &state.publication, lifecycle, &state.transaction, &state.namespace, deletion)
                 .await
@@ -1254,15 +1334,34 @@ impl ECStore {
         metadata_sys::get_cached_bucket_incarnation_id_in(&self.ctx, bucket).await
     }
 
-    pub async fn bucket_incarnation_id_from_disk(&self, bucket: &str) -> Result<Uuid> {
-        metadata_sys::get_bucket_incarnation_id_in(&self.ctx, bucket).await
+    pub fn bucket_incarnation_id_from_disk<'a>(&'a self, bucket: &'a str) -> futures::future::BoxFuture<'a, Result<Uuid>> {
+        metadata_sys::get_bucket_incarnation_id_in(&self.ctx, bucket)
+    }
+
+    /// Admit a new repair or migration on the current bucket generation.
+    /// A proven legacy bucket may initialize its durable identity here. A retry
+    /// reads the same identity after a completed or interrupted initialization.
+    ///
+    /// # Errors
+    /// Returns the storage error when the bucket or its metadata cannot be
+    /// verified. The caller must retain the returned identity when fencing work.
+    pub async fn admit_bucket_mutation(&self, bucket: &str) -> Result<Uuid> {
+        metadata_sys::admit_bucket_incarnation_for_mutation(self, bucket).await
     }
 
     /// The object commit path acquires this sentinel before bucket metadata and
-    /// exact-object namespace locks.
+    /// exact-object namespace locks. Its cache-fence proof lets an
+    /// authoritative bucket metadata read be reused while no bucket creation
+    /// or deletion took the write lock (see `BucketAuthorityFence`).
     pub(crate) async fn acquire_bucket_lifecycle_read_lock(&self, bucket: &str) -> Result<rustfs_lock::NamespaceLockGuard> {
         let lock = self.new_ns_lock(bucket, BUCKET_LIFECYCLE_LOCK_OBJECT).await?;
-        lock.get_read_lock(get_lock_acquire_timeout()).await.map_err(|err| match err {
+        let timeout = get_lock_acquire_timeout();
+        let result = if metadata_sys::bucket_metadata_distributed_cache_enabled() {
+            lock.get_read_lock_with_cache_fence(timeout).await
+        } else {
+            lock.get_read_lock(timeout).await
+        };
+        result.map_err(|err| match err {
             rustfs_lock::error::LockError::QuorumNotReached { required, achieved } => {
                 StorageError::NamespaceLockQuorumUnavailable {
                     mode: "bucket_lifecycle_read",
@@ -1329,49 +1428,55 @@ impl ECStore {
 
     /// Acquire lexicographically ordered bucket lifecycle read locks for a copy
     /// operation and validate both bucket incarnations through [`super::BucketFenceRegistry`].
-    pub async fn acquire_copy_bucket_incarnation_fences(
-        &self,
-        source_bucket: &str,
+    #[allow(clippy::type_complexity)]
+    pub fn acquire_copy_bucket_incarnation_fences<'a>(
+        &'a self,
+        source_bucket: &'a str,
         expected_source: Option<Uuid>,
-        destination_bucket: &str,
+        destination_bucket: &'a str,
         expected_destination: Option<Uuid>,
-    ) -> Result<(super::BucketIncarnationFenceGuard, Uuid, Option<super::BucketIncarnationFenceGuard>, Uuid)> {
-        let (source_guard, destination_guard) = if source_bucket == destination_bucket {
-            (self.acquire_bucket_lifecycle_read_lock(source_bucket).await?, None)
-        } else if source_bucket < destination_bucket {
-            let source_guard = self.acquire_bucket_lifecycle_read_lock(source_bucket).await?;
-            let destination_guard = self.acquire_bucket_lifecycle_read_lock(destination_bucket).await?;
-            (source_guard, Some(destination_guard))
-        } else {
-            let destination_guard = self.acquire_bucket_lifecycle_read_lock(destination_bucket).await?;
-            let source_guard = self.acquire_bucket_lifecycle_read_lock(source_bucket).await?;
-            (source_guard, Some(destination_guard))
-        };
-        let (source_guard, current_source_incarnation_id) = self
-            .validate_bucket_incarnation_fence_guard_with_options(source_bucket, source_guard, expected_source, None)
-            .await?;
-        let (destination_guard, current_destination_incarnation_id) = if let Some(destination_guard) = destination_guard {
-            let (destination_guard, destination_incarnation_id) = self
-                .validate_bucket_incarnation_fence_guard_with_options(
-                    destination_bucket,
-                    destination_guard,
-                    expected_destination,
-                    None,
-                )
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<(super::BucketIncarnationFenceGuard, Uuid, Option<super::BucketIncarnationFenceGuard>, Uuid)>,
+    > {
+        Box::pin(async move {
+            let (source_guard, destination_guard) = if source_bucket == destination_bucket {
+                (self.acquire_bucket_lifecycle_read_lock(source_bucket).await?, None)
+            } else if source_bucket < destination_bucket {
+                let source_guard = self.acquire_bucket_lifecycle_read_lock(source_bucket).await?;
+                let destination_guard = self.acquire_bucket_lifecycle_read_lock(destination_bucket).await?;
+                (source_guard, Some(destination_guard))
+            } else {
+                let destination_guard = self.acquire_bucket_lifecycle_read_lock(destination_bucket).await?;
+                let source_guard = self.acquire_bucket_lifecycle_read_lock(source_bucket).await?;
+                (source_guard, Some(destination_guard))
+            };
+            let (source_guard, current_source_incarnation_id) = self
+                .validate_bucket_incarnation_fence_guard_with_options(source_bucket, source_guard, expected_source, None)
                 .await?;
-            (Some(destination_guard), destination_incarnation_id)
-        } else {
-            if expected_destination.is_some_and(|expected| expected != current_source_incarnation_id) {
-                return Err(StorageError::BucketNotFound(destination_bucket.to_owned()));
-            }
-            (None, current_source_incarnation_id)
-        };
-        Ok((
-            source_guard,
-            current_source_incarnation_id,
-            destination_guard,
-            current_destination_incarnation_id,
-        ))
+            let (destination_guard, current_destination_incarnation_id) = if let Some(destination_guard) = destination_guard {
+                let (destination_guard, destination_incarnation_id) = self
+                    .validate_bucket_incarnation_fence_guard_with_options(
+                        destination_bucket,
+                        destination_guard,
+                        expected_destination,
+                        None,
+                    )
+                    .await?;
+                (Some(destination_guard), destination_incarnation_id)
+            } else {
+                if expected_destination.is_some_and(|expected| expected != current_source_incarnation_id) {
+                    return Err(StorageError::BucketNotFound(destination_bucket.to_owned()));
+                }
+                (None, current_source_incarnation_id)
+            };
+            Ok((
+                source_guard,
+                current_source_incarnation_id,
+                destination_guard,
+                current_destination_incarnation_id,
+            ))
+        })
     }
 
     async fn validate_bucket_incarnation_fence_guard_with_options(
@@ -1404,15 +1509,20 @@ impl ECStore {
 
     /// Hold this guard through recursive-delete authorization and mutation so
     /// writers cannot introduce an unchecked object into the deletion scope.
-    pub async fn lock_bucket_for_recursive_delete(&self, bucket: &str) -> Result<rustfs_lock::NamespaceLockGuard> {
-        if self.ctx.lock_manager().is_disabled() {
-            return Err(StorageError::InvalidArgument(
-                bucket.to_owned(),
-                String::new(),
-                "Recursive deletion requires namespace locking".to_owned(),
-            ));
-        }
-        self.acquire_bucket_lifecycle_write_lock(bucket).await
+    pub fn lock_bucket_for_recursive_delete<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<rustfs_lock::NamespaceLockGuard>> {
+        Box::pin(async move {
+            if self.ctx.lock_manager().is_disabled() {
+                return Err(StorageError::InvalidArgument(
+                    bucket.to_owned(),
+                    String::new(),
+                    "Recursive deletion requires namespace locking".to_owned(),
+                ));
+            }
+            self.acquire_bucket_lifecycle_write_lock(bucket).await
+        })
     }
 
     pub(crate) async fn acquire_bucket_lifecycle_write_lock(&self, bucket: &str) -> Result<rustfs_lock::NamespaceLockGuard> {
@@ -1470,14 +1580,18 @@ impl ECStore {
     }
 
     async fn make_bucket_on_sets(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
-        let results = futures::future::join_all(
-            self.bucket_sets()
-                .map(|(_, _, set)| async move { set.make_bucket(bucket, opts).await }),
-        )
-        .await;
-        if results.is_empty() {
+        let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
+        if sets.is_empty() {
             return Err(StorageError::ErasureWriteQuorum);
         }
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
+            stream::iter(sets.into_iter().map(|set| async move { set.make_bucket(bucket, opts).await }))
+                .buffer_unordered(limit)
+                .collect::<Vec<_>>()
+                .await
+        } else {
+            futures::future::join_all(sets.into_iter().map(|set| async move { set.make_bucket(bucket, opts).await })).await
+        };
 
         let mut bucket_exists_error = None;
         let mut first_hard_error = None;
@@ -1502,14 +1616,25 @@ impl ECStore {
 
     async fn delete_bucket_on_sets(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
         let _invalidate = self.ctx.bucket_validation_caches.invalidate_on_exit(bucket);
-        let results = futures::future::join_all(
-            self.bucket_sets()
-                .map(|(_, _, set)| async move { set.delete_bucket(bucket, opts).await }),
-        )
-        .await;
-        if results.is_empty() {
+        let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
+        if sets.is_empty() {
             return Err(StorageError::ErasureWriteQuorum);
         }
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
+            stream::iter(
+                sets.into_iter()
+                    .map(|set| async move { set.delete_bucket(bucket, opts).await }),
+            )
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            futures::future::join_all(
+                sets.into_iter()
+                    .map(|set| async move { set.delete_bucket(bucket, opts).await }),
+            )
+            .await
+        };
 
         let mut deleted = false;
         let mut first_error = None;
@@ -1642,7 +1767,9 @@ impl ECStore {
         namespace_guard: Option<&rustfs_lock::NamespaceLockGuard>,
     ) {
         // Keep nested rollback state off the bucket-creation caller's stored future.
-        Box::pin(self.rollback_failed_bucket_creation_inner(bucket, lifecycle_guard, metadata_guard, namespace_guard)).await;
+        self.rollback_failed_bucket_creation_inner(bucket, lifecycle_guard, metadata_guard, namespace_guard)
+            .boxed()
+            .await;
     }
 
     async fn rollback_failed_bucket_creation_inner(
@@ -1704,52 +1831,63 @@ impl ECStore {
         }
     }
 
-    #[instrument(level = "trace", skip(self))]
-    pub(super) async fn handle_make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
-        // Serialize against live topology hot-reload cutover so a concurrent
-        // `CreateBucket` never straddles two store generations or misses physical
-        // bucket directory propagation onto newly expanded pools.
-        let gate = self.ctx.bucket_topology_gate();
-        let _topology_guard = gate.read().await;
-        if let Some(live) = self.ctx.live_store()
-            && !std::ptr::eq(Arc::as_ptr(&live), self as *const Self)
-        {
-            return box_make_bucket_future(|| live.handle_make_bucket_inner(bucket, opts, None)).await;
-        }
-        // Metadata persistence re-enters native PUT/GET. Keep its full state
-        // out of the tracing wrapper's poll frame on bounded runtime stacks.
-        box_make_bucket_future(|| self.handle_make_bucket_inner(bucket, opts, None)).await
+    pub(super) fn handle_make_bucket<'a>(
+        &'a self,
+        bucket: &'a str,
+        opts: &'a MakeBucketOptions,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        let span = tracing::trace_span!("handle_make_bucket", bucket, ?opts);
+        Box::pin(
+            async move {
+                // Serialize against live topology hot-reload cutover so a concurrent
+                // `CreateBucket` never straddles two store generations or misses physical
+                // bucket directory propagation onto newly expanded pools.
+                let gate = self.ctx.bucket_topology_gate();
+                let _topology_guard = gate.read().await;
+                if let Some(live) = self.ctx.live_store()
+                    && !std::ptr::eq(Arc::as_ptr(&live), self as *const Self)
+                {
+                    return box_make_bucket_future(|| live.handle_make_bucket_inner(bucket, opts, None)).await;
+                }
+                // Metadata persistence re-enters native PUT/GET. Keep its full state
+                // out of the tracing wrapper's poll frame on bounded runtime stacks.
+                box_make_bucket_future(|| self.handle_make_bucket_inner(bucket, opts, None)).await
+            }
+            .instrument(span),
+        )
     }
 
     /// Create a managed bucket with its complete identity and encryption in the creation intent.
     /// # Errors
     /// Rejects unsupported creation options and conflicting persisted identities.
     /// Cancellation and partial completion follow the ordinary bucket creation recovery path.
-    pub async fn make_managed_bucket(
-        &self,
-        identity: &BucketHandle,
-        encryption_config_xml: &[u8],
-        tagging_config_xml: &[u8],
-        opts: &MakeBucketOptions,
-    ) -> Result<()> {
-        if identity.kind() != BucketKind::Vector
-            || opts.force_create
-            || opts.no_lock
-            || opts.lock_enabled
-            || opts.versioning_enabled
-        {
-            return Err(Error::PreconditionFailed);
-        }
-        let gate = self.ctx.bucket_topology_gate();
-        let _topology_guard = gate.read().await;
-        let managed = Some((identity, encryption_config_xml, tagging_config_xml));
-        let bucket = identity.storage_bucket_id().as_str();
-        if let Some(live) = self.ctx.live_store()
-            && !std::ptr::eq(Arc::as_ptr(&live), self as *const Self)
-        {
-            return box_make_bucket_future(|| live.handle_make_bucket_inner(bucket, opts, managed)).await;
-        }
-        box_make_bucket_future(|| self.handle_make_bucket_inner(bucket, opts, managed)).await
+    pub fn make_managed_bucket<'a>(
+        &'a self,
+        identity: &'a BucketHandle,
+        encryption_config_xml: &'a [u8],
+        tagging_config_xml: &'a [u8],
+        opts: &'a MakeBucketOptions,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if identity.kind() != BucketKind::Vector
+                || opts.force_create
+                || opts.no_lock
+                || opts.lock_enabled
+                || opts.versioning_enabled
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            let gate = self.ctx.bucket_topology_gate();
+            let _topology_guard = gate.read().await;
+            let managed = Some((identity, encryption_config_xml, tagging_config_xml));
+            let bucket = identity.storage_bucket_id().as_str();
+            if let Some(live) = self.ctx.live_store()
+                && !std::ptr::eq(Arc::as_ptr(&live), self as *const Self)
+            {
+                return box_make_bucket_future(|| live.handle_make_bucket_inner(bucket, opts, managed)).await;
+            }
+            box_make_bucket_future(|| self.handle_make_bucket_inner(bucket, opts, managed)).await
+        })
     }
 
     async fn handle_make_bucket_inner(
@@ -1840,7 +1978,9 @@ impl ECStore {
                     ),
                     other => other,
                 })?;
-            let (metadata, persisted) = Box::pin(metadata_sys::get_config_from_disk_with_presence_in(&self.ctx, bucket)).await?;
+            let (metadata, persisted) = metadata_sys::get_config_from_disk_with_presence_in(&self.ctx, bucket)
+                .boxed()
+                .await?;
             let sys = metadata_sys::require_bucket_metadata_sys_in(&self.ctx)?;
             let sys = sys.read().await.clone();
             let proof = sys.pending_bucket_creation(bucket).await;
@@ -1984,7 +2124,7 @@ impl ECStore {
                         metadata_transaction_guard.as_ref(),
                         bucket,
                         "bucket creation metadata transaction",
-                        Box::pin(metadata_sys::set_new_bucket_metadata_intent_in(&self.ctx, meta.clone())),
+                        metadata_sys::set_new_bucket_metadata_intent_in(&self.ctx, meta.clone()).boxed(),
                     ),
                 )
                 .await?;
@@ -2152,11 +2292,22 @@ impl ECStore {
     /// existence; an incomplete expansion set is precisely what repair fixes.
     /// Callers must hold the bucket namespace lock through the subsequent heal.
     pub(crate) async fn bucket_exists_for_heal(&self, bucket: &str) -> Result<bool> {
-        let results = futures::future::join_all(
-            self.bucket_sets()
-                .map(|(_, _, set)| async move { set.get_bucket_info(bucket, &BucketOptions::default()).await }),
-        )
-        .await;
+        let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
+            stream::iter(
+                sets.into_iter()
+                    .map(|set| async move { set.get_bucket_info(bucket, &BucketOptions::default()).await }),
+            )
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            futures::future::join_all(
+                sets.into_iter()
+                    .map(|set| async move { set.get_bucket_info(bucket, &BucketOptions::default()).await }),
+            )
+            .await
+        };
         let mut first_error = None;
         for result in results {
             match result {
@@ -2187,14 +2338,25 @@ impl ECStore {
         // One host may participate in several pools after expansion. Resolve the
         // namespace against each erasure set so disks from different pools can
         // never be combined into one bucket quorum.
-        // Bucket validation is request-path IO. Keep the previous peer fanout's
-        // latency shape by probing every set concurrently; scanner listings use
-        // a separate bounded path below because they run continuously.
-        let mut scoped_results = futures::future::join_all(self.bucket_sets().map(|(pool_index, set_index, set)| {
-            let result = probe(set);
-            async move { (pool_index, set_index, result.await) }
-        }))
-        .await;
+        // On small/medium clusters keep the full concurrent fanout latency shape;
+        // on wide clusters (>32 sets, e.g. 256 sets = 4,096 drives) bound concurrent
+        // set probes to avoid 4,096-RPC bursts per node at startup/lookup.
+        let sets: Vec<(usize, usize, Arc<SetDisks>)> = self.bucket_sets().collect();
+        let mut scoped_results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
+            stream::iter(sets.into_iter().map(|(pool_index, set_index, set)| {
+                let result = probe(set);
+                async move { (pool_index, set_index, result.await) }
+            }))
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            futures::future::join_all(sets.into_iter().map(|(pool_index, set_index, set)| {
+                let result = probe(set);
+                async move { (pool_index, set_index, result.await) }
+            }))
+            .await
+        };
         scoped_results.sort_unstable_by_key(|(pool_index, set_index, _)| (*pool_index, *set_index));
 
         let mut first_success = None;
@@ -2210,23 +2372,32 @@ impl ECStore {
         first_success.ok_or(Error::VolumeNotFound)
     }
 
-    #[instrument(level = "trace", skip(self))]
-    pub(super) async fn handle_get_bucket_info(&self, bucket: &str, opts: &BucketOptions) -> Result<BucketInfo> {
-        let mut info = match self.get_bucket_info_from_sets(bucket, opts).await {
-            Ok(info) => info,
-            Err(Error::ErasureWriteQuorum) => return self.get_bucket_info_at_read_quorum(bucket).await,
-            Err(err) => return Err(err),
-        };
+    pub(super) fn handle_get_bucket_info<'a>(
+        &'a self,
+        bucket: &'a str,
+        opts: &'a BucketOptions,
+    ) -> futures::future::BoxFuture<'a, Result<BucketInfo>> {
+        let span = tracing::trace_span!("handle_get_bucket_info", bucket, ?opts);
+        Box::pin(
+            async move {
+                let mut info = match self.get_bucket_info_from_sets(bucket, opts).await {
+                    Ok(info) => info,
+                    Err(Error::ErasureWriteQuorum) => return self.get_bucket_info_at_read_quorum(bucket).await,
+                    Err(err) => return Err(err),
+                };
 
-        if let Ok(sys) = metadata_sys::get_in(&self.ctx, bucket).await {
-            if should_override_created_from_metadata(sys.created) {
-                info.created = Some(sys.created);
+                if let Ok(sys) = metadata_sys::get_in(&self.ctx, bucket).await {
+                    if should_override_created_from_metadata(sys.created) {
+                        info.created = Some(sys.created);
+                    }
+                    info.versioning = sys.versioning();
+                    info.object_locking = sys.object_locking();
+                }
+
+                Ok(info)
             }
-            info.versioning = sys.versioning();
-            info.object_locking = sys.object_locking();
-        }
-
-        Ok(info)
+            .instrument(span),
+        )
     }
 
     async fn get_bucket_info_at_read_quorum(&self, bucket: &str) -> Result<BucketInfo> {
@@ -2261,54 +2432,77 @@ impl ECStore {
         .await
     }
 
-    #[instrument(level = "trace", skip(self))]
-    pub(super) async fn handle_list_bucket(&self, opts: &BucketOptions) -> Result<Vec<BucketInfo>> {
-        // TODO(backlog): support cached bucket listing via opts.cached
-        Ok(self
-            .list_bucket_from_sets(opts, usize::MAX, BucketInfoQuorum::Write, None)
-            .await?
-            .buckets)
+    pub(super) fn handle_list_bucket<'a>(
+        &'a self,
+        opts: &'a BucketOptions,
+    ) -> futures::future::BoxFuture<'a, Result<Vec<BucketInfo>>> {
+        let span = tracing::trace_span!("handle_list_bucket", ?opts);
+        Box::pin(
+            async move {
+                // TODO(backlog): support cached bucket listing via opts.cached
+                // Bound wide-cluster (>32 sets) ListVolumes fanout so a single ListBuckets
+                // or background maintenance call does not fire 256*16=4,096 concurrent RPCs
+                // at once and saturate peer drive I/O slots (BUG-NEW-42).
+                let total_sets: usize = self.pools.iter().map(|pool| pool.disk_set.len()).sum();
+                let max_concurrency = Self::bucket_sets_concurrency_limit(total_sets).unwrap_or(usize::MAX);
+                Ok(self
+                    .list_bucket_from_sets(opts, max_concurrency, BucketInfoQuorum::Write, None)
+                    .await?
+                    .buckets)
+            }
+            .instrument(span),
+        )
     }
 
-    pub async fn list_bucket_for_scanner(&self, opts: &BucketOptions) -> Result<crate::cluster::rpc::ScannerBucketListing> {
-        self.list_bucket_from_sets(opts, SCANNER_BUCKET_LIST_SET_CONCURRENCY, BucketInfoQuorum::Write, None)
-            .await
+    pub fn list_bucket_for_scanner<'a>(
+        &'a self,
+        opts: &'a BucketOptions,
+    ) -> futures::future::BoxFuture<'a, Result<crate::cluster::rpc::ScannerBucketListing>> {
+        Box::pin(async move {
+            self.list_bucket_from_sets(opts, SCANNER_BUCKET_LIST_SET_CONCURRENCY, BucketInfoQuorum::Write, None)
+                .await
+        })
     }
 
     /// Discover candidates for metadata initialization at each set's namespace
     /// read quorum. Metadata loading still validates persisted configuration;
     /// this listing must not be used as a complete scanner or mutation view.
-    pub async fn list_buckets_for_metadata_startup(&self) -> Result<Vec<BucketInfo>> {
-        Ok(self
-            .list_bucket_from_sets(
+    pub fn list_buckets_for_metadata_startup(&self) -> futures::future::BoxFuture<'_, Result<Vec<BucketInfo>>> {
+        const STARTUP_BUCKET_LIST_SET_CONCURRENCY: usize = 16;
+        Box::pin(async move {
+            Ok(self
+                .list_bucket_from_sets(
+                    &BucketOptions {
+                        no_metadata: true,
+                        ..Default::default()
+                    },
+                    STARTUP_BUCKET_LIST_SET_CONCURRENCY,
+                    BucketInfoQuorum::Read,
+                    None,
+                )
+                .await?
+                .buckets)
+        })
+    }
+
+    /// Preserve namespace completeness for administrator traversal. A scoped
+    /// request must not depend on unrelated sets being available.
+    pub fn list_buckets_for_admin_heal(
+        &self,
+        selector: Option<DiskSetSelector>,
+    ) -> futures::future::BoxFuture<'_, Result<crate::cluster::rpc::ScannerBucketListing>> {
+        Box::pin(async move {
+            self.list_bucket_from_sets(
                 &BucketOptions {
                     no_metadata: true,
                     ..Default::default()
                 },
                 SCANNER_BUCKET_LIST_SET_CONCURRENCY,
-                BucketInfoQuorum::Read,
-                None,
+                BucketInfoQuorum::HealCandidates,
+                selector,
             )
-            .await?
-            .buckets)
-    }
-
-    /// Preserve namespace completeness for administrator traversal. A scoped
-    /// request must not depend on unrelated sets being available.
-    pub async fn list_buckets_for_admin_heal(
-        &self,
-        selector: Option<DiskSetSelector>,
-    ) -> Result<crate::cluster::rpc::ScannerBucketListing> {
-        self.list_bucket_from_sets(
-            &BucketOptions {
-                no_metadata: true,
-                ..Default::default()
-            },
-            SCANNER_BUCKET_LIST_SET_CONCURRENCY,
-            BucketInfoQuorum::HealCandidates,
-            selector,
-        )
-        .await
+            .await
+        })
     }
 
     async fn list_bucket_from_sets(
@@ -2377,10 +2571,19 @@ impl ECStore {
         Ok(listing)
     }
 
-    #[instrument(level = "trace", skip(self))]
-    pub(super) async fn handle_delete_bucket(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
-        self.handle_delete_bucket_with_diagnostic_budget(bucket, opts, BucketDeleteDiagnosticBudget::new())
-            .await
+    pub(super) fn handle_delete_bucket<'a>(
+        &'a self,
+        bucket: &'a str,
+        opts: &'a DeleteBucketOptions,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        let span = tracing::trace_span!("handle_delete_bucket", bucket, ?opts);
+        Box::pin(
+            async move {
+                self.handle_delete_bucket_with_diagnostic_budget(bucket, opts, BucketDeleteDiagnosticBudget::new())
+                    .await
+            }
+            .instrument(span),
+        )
     }
 
     async fn handle_delete_bucket_with_diagnostic_budget(
@@ -2389,7 +2592,7 @@ impl ECStore {
         opts: &DeleteBucketOptions,
         diagnostic_budget: BucketDeleteDiagnosticBudget,
     ) -> Result<()> {
-        self.delete_bucket_capturing_notification(bucket, opts, diagnostic_budget, false)
+        self.delete_bucket_capturing_notification(bucket, opts, diagnostic_budget, false, false)
             .await
             .map(|_| ())
     }
@@ -2406,6 +2609,27 @@ impl ECStore {
         bucket: &'a str,
         force: bool,
     ) -> futures::future::BoxFuture<'a, Result<Option<Arc<crate::bucket::metadata::BucketMetadata>>>> {
+        self.delete_bucket_with_notification_inner(bucket, force, false)
+    }
+
+    /// Deletes a bucket and captures its final notification metadata while the
+    /// caller already holds the table-bucket publication write lock. The
+    /// physical delete skips re-acquiring that lock, so the caller's fence must
+    /// span the whole operation.
+    pub fn delete_bucket_with_notification_under_publication_lock<'a>(
+        &'a self,
+        bucket: &'a str,
+        force: bool,
+    ) -> futures::future::BoxFuture<'a, Result<Option<Arc<crate::bucket::metadata::BucketMetadata>>>> {
+        self.delete_bucket_with_notification_inner(bucket, force, true)
+    }
+
+    fn delete_bucket_with_notification_inner<'a>(
+        &'a self,
+        bucket: &'a str,
+        force: bool,
+        publication_lock_held: bool,
+    ) -> futures::future::BoxFuture<'a, Result<Option<Arc<crate::bucket::metadata::BucketMetadata>>>> {
         // Preserve the boxed native-operation boundary instead of propagating the
         // deletion state machine through request and gateway futures.
         Box::pin(async move {
@@ -2417,6 +2641,7 @@ impl ECStore {
                 },
                 BucketDeleteDiagnosticBudget::new(),
                 true,
+                publication_lock_held,
             )
             .await
         })
@@ -2428,6 +2653,7 @@ impl ECStore {
         opts: &DeleteBucketOptions,
         diagnostic_budget: BucketDeleteDiagnosticBudget,
         capture_notification: bool,
+        publication_lock_held: bool,
     ) -> Result<Option<Arc<crate::bucket::metadata::BucketMetadata>>> {
         if is_meta_bucketname(bucket) {
             return Err(StorageError::BucketNameInvalid(bucket.to_string()));
@@ -2442,8 +2668,10 @@ impl ECStore {
         // containing bucket is being physically removed. Acquire this fence
         // before the lifecycle and namespace locks to match object writers.
         // `no_lock` is reserved for callers that already own the enclosing
-        // mutation locks (for example, failed bucket-creation rollback).
-        let publication_guard = if !opts.no_lock {
+        // mutation locks (for example, failed bucket-creation rollback), and
+        // `publication_lock_held` for callers that own exactly this fence (the
+        // table-catalog delete holds it across retirement and removal).
+        let publication_guard = if !opts.no_lock && !publication_lock_held {
             Some(self.acquire_bucket_publication_write_lock(bucket).await?)
         } else {
             None
@@ -2458,6 +2686,213 @@ impl ECStore {
         .await
     }
 
+    /// Settle pending delete-recovery transactions (non-destructive, `explicit_delete = false`)
+    /// before failing ordinary `DeleteBucket` on unsettled transaction journals or stale
+    /// copies left on returning partitioned peers. Raw metadata-less residue with no valid
+    /// delete-recovery transaction is never removed.
+    ///
+    /// Runs inside a detached task guarded by the caller's bucket lifecycle and namespace
+    /// locks so cancellation or lock loss never drops active settlement ownership mid-commit,
+    /// and propagates recovery, conflict, corruption, and lock-loss errors instead of
+    /// swallowing them.
+    async fn settle_pending_delete_recovery_for_bucket_delete(
+        &self,
+        bucket: &str,
+        sample_object: Option<&str>,
+        lifecycle_guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
+        ns_guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
+    ) -> Result<bool> {
+        if is_meta_bucketname(bucket) || self.ctx.lock_manager().is_disabled() {
+            return Ok(false);
+        }
+        let Some(lifecycle_guard) = lifecycle_guard else {
+            return Ok(false);
+        };
+        if lifecycle_guard.is_lock_lost() {
+            return Err(bucket_recovery_lock_unavailable(bucket, BUCKET_LIFECYCLE_LOCK_OBJECT));
+        }
+        if ns_guard.is_some_and(|guard| guard.is_lock_lost()) {
+            return Err(bucket_recovery_lock_unavailable(bucket, bucket));
+        }
+        let movement_gate = self.ctx.data_movement_operation_gate();
+        let Ok(movement_guard) = movement_gate.try_read_owned() else {
+            return Ok(false);
+        };
+        let Some(store) = metadata_sys::object_store_if_initialized_in(&self.ctx).await else {
+            return Ok(false);
+        };
+        let Some(incarnation) = await_bucket_lifecycle_operation(
+            Some(lifecycle_guard.as_ref()),
+            ns_guard.map(Arc::as_ref),
+            bucket,
+            "bucket delete recovery incarnation lookup",
+            crate::bucket::metadata::load_bucket_incarnation(store, bucket),
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+
+        let mut eligible_pools = Vec::with_capacity(self.pools.len());
+        for pool in &self.pools {
+            if !self.is_suspended(pool.pool_idx).await && !self.is_pool_rebalancing(pool.pool_idx).await {
+                eligible_pools.push(Arc::clone(pool));
+            }
+        }
+        if eligible_pools.is_empty() {
+            return Ok(false);
+        }
+
+        // Probe read-only first so genuinely non-empty buckets and raw metadata-less residue
+        // never trigger `begin_namespace_commit_for_bucket` or advance scanner mutation fences.
+        let any_pending = await_bucket_lifecycle_operation(
+            Some(lifecycle_guard.as_ref()),
+            ns_guard.map(Arc::as_ref),
+            bucket,
+            "bucket delete recovery pre-probe",
+            async {
+                if let Some(object) = sample_object {
+                    for pool in &eligible_pools {
+                        let set = pool.get_disks_by_key(object);
+                        if set.has_pending_delete_recovery_transactions(bucket, Some(object)).await {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                } else {
+                    for pool in &eligible_pools {
+                        for set in &pool.disk_set {
+                            if set.has_pending_delete_recovery_transactions(bucket, None).await {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Ok(false)
+                }
+            },
+        )
+        .await?;
+        if !any_pending {
+            return Ok(false);
+        }
+
+        let ctx = Arc::clone(&self.ctx);
+        let bucket_owned = bucket.to_owned();
+        let sample_object_owned = sample_object.map(str::to_owned);
+        let lifecycle_owned = Arc::clone(lifecycle_guard);
+        let ns_owned = ns_guard.cloned();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+
+        // Execute recovery on the instance's detached mutation tracker so dropping or
+        // cancelling this future never drops lock/namespace ownership while a set commit
+        // is still running, while `await_bucket_lifecycle_operation` fences lock loss.
+        await_bucket_lifecycle_operation(
+            Some(lifecycle_guard.as_ref()),
+            ns_guard.map(Arc::as_ref),
+            bucket,
+            "bucket delete recovery settlement",
+            async {
+                self.run_detached_mutation(async move {
+                    let _movement_guard = movement_guard;
+                    let made_progress = |summary: &crate::set_disk::DeleteRecoverySummary| {
+                        summary.committed > 0
+                            || summary.rolled_back > 0
+                            || summary.reclaimed > 0
+                            || summary.discarded_write_backups > 0
+                    };
+                    let check_locks = || -> Result<()> {
+                        if lifecycle_owned.is_lock_lost() {
+                            return Err(bucket_recovery_lock_unavailable(&bucket_owned, BUCKET_LIFECYCLE_LOCK_OBJECT));
+                        }
+                        if ns_owned.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
+                            return Err(bucket_recovery_lock_unavailable(&bucket_owned, &bucket_owned));
+                        }
+                        Ok(())
+                    };
+                    let check_summary = |summary: &crate::set_disk::DeleteRecoverySummary, object_hint: &str| -> Result<()> {
+                        check_locks()?;
+                        if summary.blocked > 0
+                            && let Some(conflict) = summary.generation_conflict_error(&bucket_owned, object_hint)
+                        {
+                            return Err(conflict);
+                        }
+                        if summary.failed > 0 {
+                            return Err(StorageError::FileCorrupt);
+                        }
+                        Ok(())
+                    };
+
+                    check_locks()?;
+                    let can_commit =
+                        || !lifecycle_owned.is_lock_lost() && ns_owned.as_ref().is_none_or(|guard| !guard.is_lock_lost());
+                    let namespace_owner: Arc<dyn Send + Sync> = Arc::new((
+                        Arc::clone(&lifecycle_owned),
+                        ns_owned.clone(),
+                        ctx.begin_namespace_commit_for_bucket(&bucket_owned),
+                    ));
+                    let recovery_context = crate::set_disk::DeleteRecoveryContext {
+                        dry_run: false,
+                        explicit_delete: false,
+                        classify_generation_conflicts: true,
+                        namespace_owner: Some(namespace_owner),
+                        ..crate::set_disk::DeleteRecoveryContext::new(Some(incarnation), &can_commit)
+                    };
+
+                    let mut settled_any = false;
+                    if let Some(ref object) = sample_object_owned {
+                        for pool in &eligible_pools {
+                            check_locks()?;
+                            let set = pool.get_disks_by_key(object);
+                            let summary = set
+                                .recover_delete_object_with_bucket_ns_lock(
+                                    &bucket_owned,
+                                    object,
+                                    ns_owned.as_ref(),
+                                    recovery_context.clone(),
+                                )
+                                .await
+                                .map_err(|err| to_object_err(err.into(), vec![bucket_owned.as_str(), object.as_str()]))?;
+                            check_summary(&summary, object)?;
+                            if made_progress(&summary) {
+                                settled_any = true;
+                            }
+                        }
+                        if !settled_any {
+                            check_locks()?;
+                            return Ok(false);
+                        }
+                    }
+
+                    let mut progressed = settled_any;
+                    'pools: for pool in &eligible_pools {
+                        for set in &pool.disk_set {
+                            check_locks()?;
+                            if tokio::time::Instant::now() >= deadline {
+                                break 'pools;
+                            }
+                            let summary = set
+                                .recover_delete_bucket_with_bucket_ns_lock(
+                                    &bucket_owned,
+                                    ns_owned.as_ref(),
+                                    recovery_context.clone(),
+                                )
+                                .await
+                                .map_err(|err| to_object_err(err.into(), vec![bucket_owned.as_str()]))?;
+                            check_summary(&summary, "")?;
+                            if made_progress(&summary) {
+                                progressed = true;
+                            }
+                        }
+                    }
+                    check_locks()?;
+                    Ok(progressed)
+                })
+                .await?
+            },
+        )
+        .await
+    }
+
     async fn handle_delete_bucket_under_publication_lock(
         &self,
         bucket: &str,
@@ -2466,7 +2901,7 @@ impl ECStore {
         capture_notification: bool,
     ) -> Result<Option<Arc<crate::bucket::metadata::BucketMetadata>>> {
         let bucket_lifecycle_guard = if !opts.no_lock {
-            Some(self.acquire_bucket_lifecycle_write_lock(bucket).await?)
+            Some(Arc::new(self.acquire_bucket_lifecycle_write_lock(bucket).await?))
         } else {
             None
         };
@@ -2477,7 +2912,7 @@ impl ECStore {
         let metadata_transaction = if (opts.force || capture_notification) && !is_meta_bucketname(bucket) {
             Some(
                 await_bucket_namespace_operation(
-                    bucket_lifecycle_guard.as_ref(),
+                    bucket_lifecycle_guard.as_deref(),
                     bucket,
                     "Object Lock metadata transaction acquisition",
                     crate::bucket::metadata_sys::acquire_bucket_metadata_transaction_read_lock_in(&self.ctx, bucket),
@@ -2491,7 +2926,7 @@ impl ECStore {
             let ns_lock = self.new_ns_lock(bucket, bucket).await?;
             Some(
                 await_bucket_namespace_operation(
-                    bucket_lifecycle_guard.as_ref(),
+                    bucket_lifecycle_guard.as_deref(),
                     bucket,
                     "bucket namespace lock acquisition",
                     async {
@@ -2536,8 +2971,45 @@ impl ECStore {
             validate_table_bucket_delete_guard(&self.ctx, bucket).await?;
 
             if !opts.force {
-                if let Some(blocker) = bucket_delete_local_blocker(&self.ctx, bucket, &mut diagnostic_budget).await? {
-                    return Err(blocker);
+                let mut blocker = inspect_bucket_delete_local_blocker(&self.ctx, bucket, &mut diagnostic_budget).await?;
+                let retry_settlement_sample = match &blocker {
+                    Some((
+                        BucketDeleteBlockerKind::VisibleVersion
+                        | BucketDeleteBlockerKind::TierFreeVersion
+                        | BucketDeleteBlockerKind::UnknownXlMeta,
+                        residue,
+                        _,
+                    )) => {
+                        let sample = residue
+                            .sample
+                            .as_deref()
+                            .and_then(|sample| sample.strip_suffix(&format!("/{}", crate::disk::STORAGE_FORMAT_FILE)))
+                            .filter(|object| !object.is_empty());
+                        Some(sample)
+                    }
+                    Some((
+                        BucketDeleteBlockerKind::OrphanDirectory | BucketDeleteBlockerKind::DiagnosticBudgetExceeded,
+                        _,
+                        _,
+                    )) => Some(None),
+                    None => None,
+                };
+                if let Some(sample_object) = retry_settlement_sample
+                    && self
+                        .settle_pending_delete_recovery_for_bucket_delete(
+                            bucket,
+                            sample_object,
+                            bucket_lifecycle_guard.as_ref(),
+                            ns_guard.as_ref(),
+                        )
+                        .await?
+                {
+                    let mut retry_budget = BucketDeleteDiagnosticBudget::new();
+                    blocker = inspect_bucket_delete_local_blocker(&self.ctx, bucket, &mut retry_budget).await?;
+                }
+                if let Some((kind, residue, err)) = blocker {
+                    record_bucket_delete_blocker(bucket, kind, &residue);
+                    return Err(err);
                 }
                 delete_opts.force_if_empty = true;
             }
@@ -2554,6 +3026,7 @@ impl ECStore {
                     &self.ctx,
                     bucket,
                     Some(ns_guard.as_deref().unwrap_or(guard)),
+                    None,
                 )
                 .await?;
             match state {
@@ -2578,7 +3051,7 @@ impl ECStore {
 
         if sr_mark_delete {
             await_bucket_lifecycle_operation(
-                bucket_lifecycle_guard.as_ref(),
+                bucket_lifecycle_guard.as_deref(),
                 ns_guard.as_deref(),
                 bucket,
                 "bucket delete marker creation",
@@ -2624,8 +3097,8 @@ impl ECStore {
             None
         };
 
-        let delete_result = await_bucket_namespace_operation(
-            bucket_lifecycle_guard.as_ref(),
+        let mut delete_result = await_bucket_namespace_operation(
+            bucket_lifecycle_guard.as_deref(),
             bucket,
             "physical bucket deletion",
             await_bucket_namespace_operation(
@@ -2640,6 +3113,34 @@ impl ECStore {
             ),
         )
         .await;
+        if delete_opts.force_if_empty
+            && matches!(&delete_result, Err(StorageError::BucketNotEmpty(_)))
+            && self
+                .settle_pending_delete_recovery_for_bucket_delete(
+                    bucket,
+                    None,
+                    bucket_lifecycle_guard.as_ref(),
+                    ns_guard.as_ref(),
+                )
+                .await?
+        {
+            delete_result = await_bucket_namespace_operation(
+                bucket_lifecycle_guard.as_deref(),
+                bucket,
+                "physical bucket deletion",
+                await_bucket_namespace_operation(
+                    metadata_transaction.as_ref(),
+                    bucket,
+                    "Object Lock configuration fence during bucket deletion",
+                    run_physical_bucket_deletion(ns_guard.as_deref(), bucket, async {
+                        self.delete_bucket_on_sets(bucket, &delete_opts)
+                            .await
+                            .map_err(|err| to_object_err(err, vec![bucket]))
+                    }),
+                ),
+            )
+            .await;
+        }
         drop(metadata_transaction);
         if let Err(err) = delete_result
             && (!sr_delete || !is_err_strict_volume_not_found(&err))
@@ -2658,14 +3159,14 @@ impl ECStore {
                 max_parity: true,
                 ..Default::default()
             };
-            if let Some(guard) = bucket_lifecycle_guard.as_ref() {
+            if let Some(guard) = bucket_lifecycle_guard.as_deref() {
                 record_opts.add_bucket_lifecycle_lock_guard(guard);
             }
             if let Some(guard) = ns_guard.as_deref() {
                 record_opts.add_namespace_lock_guard(guard);
             }
             await_bucket_lifecycle_operation(
-                bucket_lifecycle_guard.as_ref(),
+                bucket_lifecycle_guard.as_deref(),
                 ns_guard.as_deref(),
                 bucket,
                 "bucket retirement publication",
@@ -2675,7 +3176,7 @@ impl ECStore {
             // The lifecycle fence excludes live reservation owners. A crash-left
             // V1 ledger must not block quota admission after same-name recreation.
             await_bucket_lifecycle_operation(
-                bucket_lifecycle_guard.as_ref(),
+                bucket_lifecycle_guard.as_deref(),
                 ns_guard.as_deref(),
                 bucket,
                 "retired bucket quota ledger cleanup",
@@ -2705,10 +3206,22 @@ impl ECStore {
 
 #[cfg(test)]
 mod tests {
+    async fn with_expired_first_scan<T>(deletion: impl std::future::Future<Output = T>) -> T {
+        use crate::store::EXPIRE_FIRST_BUCKET_DELETE_SCAN;
+
+        EXPIRE_FIRST_BUCKET_DELETE_SCAN
+            .scope(std::cell::Cell::new(false), async {
+                let result = deletion.await;
+                assert!(EXPIRE_FIRST_BUCKET_DELETE_SCAN.with(std::cell::Cell::get), "expected a diagnostic scan");
+                result
+            })
+            .await
+    }
+
     #[tokio::test]
     #[serial]
     async fn managed_bucket_delete_removes_identity_and_allows_recreation() {
-        let (_dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
         metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
         let identity = managed_bucket_identity();
         let bucket = identity.storage_bucket_id().as_str();
@@ -2716,19 +3229,17 @@ mod tests {
             .make_managed_bucket(&identity, MANAGED_AES_CONFIG, &[], &MakeBucketOptions::default())
             .await
             .expect("managed bucket");
-        let called = Arc::new(AtomicBool::new(false));
-        let observed = called.clone();
-        let callback_store = store.clone();
-        let callback_identity = identity.clone();
-        store
-            .delete_managed_bucket_with_preparation(&identity, move |guard| async move {
-                callback_store.validate_bucket_incarnation_fence(&guard, callback_identity.storage_bucket_id().as_str())?;
-                observed.store(true, Ordering::SeqCst);
-                Ok(())
-            })
+        tokio::fs::create_dir_all(dirs.path().join("pool0-disk0").join(bucket).join("prefix/nested"))
             .await
-            .expect("delete exact empty bucket");
-        assert!(called.load(Ordering::SeqCst), "preparation must execute");
+            .expect("create empty directory remnant");
+        let called = AtomicUsize::new(0);
+        with_expired_first_scan(store.delete_managed_bucket_with_preparation(&identity, |guard| {
+            called.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(store.validate_bucket_incarnation_fence(&guard, bucket))
+        }))
+        .await
+        .expect("delete exact empty bucket after scan timeout");
+        assert_eq!(called.load(Ordering::SeqCst), 1, "empty bucket preparation count");
         store
             .ensure_bucket_volume_absent_on_all_sets(bucket)
             .await
@@ -2867,15 +3378,24 @@ mod tests {
                     .expect("stored object");
                 None
             };
-            let result = store
-                .delete_managed_bucket_with_preparation(&identity, |_| async { panic!("nonempty callback") })
-                .await;
+            let scenario = if multipart {
+                "unfinished multipart upload"
+            } else {
+                "stored object"
+            };
+            let called = AtomicUsize::new(0);
+            let result = with_expired_first_scan(store.delete_managed_bucket_with_preparation(&identity, |_| async {
+                called.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }))
+            .await;
+            assert_eq!(called.load(Ordering::SeqCst), 0, "{scenario}: preparation ran after scan timeout");
             assert!(
                 matches!(
                     result,
                     Err(StorageError::BucketNotEmpty(_)) | Err(StorageError::BucketNotEmptyWithDetails { .. })
                 ),
-                "nonempty delete: {result:?}"
+                "{scenario}: unexpected deletion result: {result:?}"
             );
             store
                 .get_bucket_metadata_from_disk(bucket)
@@ -2889,16 +3409,75 @@ mod tests {
                     .await
                     .expect("upload remained addressable");
             } else {
-                assert_eq!(
-                    store
-                        .get_object_info(bucket, "candidate", &ObjectOptions::default())
-                        .await
-                        .expect("retained object")
-                        .size,
-                    8
-                );
+                let mut reader = store
+                    .get_object_reader(bucket, "candidate", None, Default::default(), &ObjectOptions::default())
+                    .await
+                    .expect("open preserved object");
+                let mut body = Vec::new();
+                reader.stream.read_to_end(&mut body).await.expect("read preserved object");
+                assert_eq!(body, b"retained");
             }
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn managed_bucket_delete_accepts_missing_volume_on_an_online_disk_after_scan_timeout() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let identity = managed_bucket_identity();
+        let bucket = identity.storage_bucket_id().as_str();
+        store
+            .make_managed_bucket(&identity, &[], &[], &MakeBucketOptions::default())
+            .await
+            .expect("create empty managed bucket");
+        tokio::fs::remove_dir(dirs.path().join("pool0-disk0").join(bucket))
+            .await
+            .expect("one online disk lacks its bucket directory");
+        let called = AtomicUsize::new(0);
+        with_expired_first_scan(store.delete_managed_bucket_with_preparation(&identity, |_| {
+            called.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(()))
+        }))
+        .await
+        .expect("delete empty bucket present on the remaining disks");
+        assert_eq!(called.load(Ordering::SeqCst), 1, "preparation count");
+        store
+            .ensure_bucket_volume_absent_on_all_sets(bucket)
+            .await
+            .expect("bucket removed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn managed_bucket_delete_preserves_symlink_after_scan_timeout() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let identity = managed_bucket_identity();
+        let bucket = identity.storage_bucket_id().as_str();
+        store
+            .make_managed_bucket(&identity, &[], &[], &MakeBucketOptions::default())
+            .await
+            .expect("create managed bucket");
+        let target = dirs.path().join("empty-target");
+        tokio::fs::create_dir(&target)
+            .await
+            .expect("create empty directory outside bucket");
+        let link = dirs.path().join("pool0-disk0").join(bucket).join("link");
+        tokio::fs::symlink(&target, &link)
+            .await
+            .expect("create symlink inside bucket");
+        let result =
+            with_expired_first_scan(store.delete_managed_bucket_with_preparation(&identity, |_| async {
+                panic!("symlink must block catalog preparation")
+            }))
+            .await;
+        assert!(
+            matches!(result, Err(StorageError::BucketNotEmpty(ref name)) if name == bucket),
+            "{result:?}"
+        );
+        assert_eq!(tokio::fs::read_link(link).await.expect("preserved link"), target);
     }
 
     #[tokio::test]
@@ -4042,7 +4621,7 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, SystemTime};
     use time::OffsetDateTime;
     use tokio::io::AsyncReadExt;
@@ -4352,6 +4931,31 @@ mod tests {
             .expect("delete bucket")
             .expect("metadata snapshot");
         assert_eq!(removed.notification_config_xml, xml);
+    }
+
+    #[tokio::test]
+    async fn delete_bucket_with_notification_under_publication_lock_does_not_reacquire_the_callers_fence() {
+        let (_dirs, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "delete-under-publication-lock";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let lock = store
+            .new_ns_lock(bucket, rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH)
+            .await
+            .expect("publication lock");
+        let guard = lock
+            .get_write_lock(get_lock_acquire_timeout())
+            .await
+            .expect("hold the caller's publication fence");
+        store
+            .delete_bucket_with_notification_under_publication_lock(bucket, false)
+            .await
+            .expect("the delete must run under the caller's fence without re-acquiring it")
+            .expect("metadata snapshot");
+        drop(guard);
     }
 
     async fn setup_bucket_delete_test_env() -> (Vec<PathBuf>, Arc<ECStore>) {
@@ -4780,18 +5384,17 @@ mod tests {
         let generation_before_put = ecstore.scanner_namespace_mutation_generation();
         let mut reader = PutObjReader::from_vec(b"delete bucket semantics".to_vec());
         ecstore
-            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+            .put_object(
+                bucket,
+                object,
+                &mut reader,
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("object should be written");
-        let lock = ecstore.pools[0].disk_set[0]
-            .new_ns_lock(bucket, object)
-            .await
-            .expect("fixture namespace lock should be created");
-        drop(
-            lock.get_write_lock(Duration::from_secs(30))
-                .await
-                .expect("fixture rename tail should finish before checking its generation"),
-        );
         assert_eq!(
             ecstore.scanner_namespace_mutation_generation(),
             generation_before_put.saturating_add(3),
@@ -5137,6 +5740,10 @@ mod tests {
             SCANNER_BUCKET_LIST_SET_CONCURRENCY
         );
         assert_eq!(bucket_list_set_concurrency(100, usize::MAX), 100);
+        assert_eq!(ECStore::bucket_sets_concurrency_limit(16), None);
+        assert_eq!(ECStore::bucket_sets_concurrency_limit(32), None);
+        assert_eq!(ECStore::bucket_sets_concurrency_limit(64), Some(32));
+        assert_eq!(ECStore::bucket_sets_concurrency_limit(256), Some(16));
     }
 
     #[tokio::test]
@@ -5506,6 +6113,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn check_native_retry_error_reduction(
+        width: usize,
         faults: &[(usize, usize, NativeRetryPublicationFault)],
         force_create: bool,
         check: impl FnOnce(&str, crate::error::Result<()>),
@@ -5513,7 +6121,7 @@ mod tests {
         use crate::disk::os::prepared_publication_test_hooks;
         use futures::FutureExt;
 
-        let (_temp_dir, store) = setup_bucket_quorum_test_env(&[4, 6], None).await;
+        let (_temp_dir, store) = setup_bucket_quorum_test_env(&[width, width], None).await;
         metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
         let bucket = format!("retry-reduction-{}", Uuid::new_v4().simple());
         let opts = MakeBucketOptions {
@@ -5557,7 +6165,7 @@ mod tests {
                     .collect::<Vec<_>>(),
             );
         }
-        assert_eq!(roots.iter().map(Vec::len).collect::<Vec<_>>(), [4, 6]);
+        assert_eq!(roots.iter().map(Vec::len).collect::<Vec<_>>(), [width, width]);
         let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut hooks = Vec::new();
         let mut owned_paths = Vec::new();
@@ -5600,7 +6208,7 @@ mod tests {
             let result = store.make_bucket(&bucket, &opts).await;
             {
                 let observations = observations.lock().expect("publication observations mutex");
-                assert_eq!(observations.len(), 10, "every disk must reach real continuation fanout");
+                assert_eq!(observations.len(), 2 * width, "every disk must reach real continuation fanout");
                 for (pool, disk, fault, installed, observed) in observations.iter() {
                     assert!(installed.is_ok(), "pool {pool}, disk {disk}: cannot install real fault: {installed:?}");
                     match fault {
@@ -5707,14 +6315,16 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn native_creation_retry_requires_each_sets_actual_majority() {
-        for (first_faults, second_faults, succeeds) in [(1, 2, true), (2, 0, false), (0, 3, false)] {
+        for (width, first_faults, second_faults, succeeds) in
+            [(4, 1, 1, true), (4, 2, 0, false), (6, 2, 2, true), (6, 0, 3, false)]
+        {
             let faults = [(0, first_faults), (1, second_faults)]
                 .into_iter()
                 .flat_map(|(pool, count)| (0..count).map(move |disk| (pool, disk, NativeRetryPublicationFault::SymlinkLoop)))
                 .collect::<Vec<_>>();
-            check_native_retry_error_reduction(&faults, false, |bucket, result| {
+            check_native_retry_error_reduction(width, &faults, false, |bucket, result| {
                 if succeeds {
-                    result.expect("three of four and four of six actual successful publications must suffice");
+                    result.expect("an exact majority of successful publications in each set must suffice");
                 } else {
                     assert!(
                         matches!(&result, Err(StorageError::InsufficientWriteQuorum(name, object)) if name == bucket && object.is_empty()),
@@ -5732,7 +6342,7 @@ mod tests {
     async fn native_creation_retry_prioritizes_hard_error_over_volume_exists_in_both_set_orders() {
         for hard_pool in [0, 1] {
             for force_create in [false, true] {
-                let faults = [(0, 3), (1, 4)]
+                let faults = [(0, 3), (1, 3)]
                     .into_iter()
                     .flat_map(|(pool, count)| {
                         (0..count).map(move |disk| {
@@ -5748,7 +6358,7 @@ mod tests {
                         })
                     })
                     .collect::<Vec<_>>();
-                check_native_retry_error_reduction(&faults, force_create, |_, result| {
+                check_native_retry_error_reduction(4, &faults, force_create, |_, result| {
                     assert!(
                         matches!(
                             &result,
@@ -5768,12 +6378,12 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn native_creation_retry_force_create_normalizes_volume_exists() {
-        let faults = [(0, 3), (1, 4)]
+        let faults = [(0, 3), (1, 3)]
             .into_iter()
             .flat_map(|(pool, count)| (0..count).map(move |disk| (pool, disk, NativeRetryPublicationFault::ExistingDirectory)))
             .collect::<Vec<_>>();
         for force_create in [false, true] {
-            check_native_retry_error_reduction(&faults, force_create, |bucket, result| {
+            check_native_retry_error_reduction(4, &faults, force_create, |bucket, result| {
                 if force_create {
                     result.expect("force_create must accept real VolumeExists at both sets' quorums");
                 } else {
@@ -5792,7 +6402,7 @@ mod tests {
     #[serial]
     async fn native_creation_retry_preserves_first_hard_error_in_set_order() {
         for first_is_loop in [false, true] {
-            let faults = [(0, 3), (1, 4)]
+            let faults = [(0, 3), (1, 3)]
                 .into_iter()
                 .flat_map(|(pool, count)| {
                     (0..count).map(move |disk| {
@@ -5808,7 +6418,7 @@ mod tests {
                     })
                 })
                 .collect::<Vec<_>>();
-            check_native_retry_error_reduction(&faults, false, |bucket, result| {
+            check_native_retry_error_reduction(4, &faults, false, |bucket, result| {
                 if first_is_loop {
                     assert!(
                         matches!(
@@ -6652,9 +7262,9 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn bucket_info_read_quorum_is_scoped_to_each_erasure_set() {
-        let (_temp_dir, store) = setup_bucket_quorum_test_env(&[4, 6], None).await;
+        let (_temp_dir, store) = setup_multi_pool_bucket_test_env().await;
         metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
-        let bucket = "read-quorum-mixed-pools";
+        let bucket = "read-quorum-multi-pool";
         store
             .make_bucket(bucket, &MakeBucketOptions::default())
             .await
@@ -6663,14 +7273,17 @@ mod tests {
         let first_set = &store.pools[0].disk_set[0];
         let second_set = &store.pools[1].disk_set[0];
         let first_offline = take_set_disks_offline(&store, first_set, &[0, 1]).await;
-        let second_offline = take_set_disks_offline(&store, second_set, &[0, 1, 2]).await;
+        let second_offline = take_set_disks_offline(&store, second_set, &[0, 1]).await;
         store
             .get_bucket_info(bucket, &BucketOptions::default())
             .await
             .expect("each set independently satisfies its namespace read quorum");
 
-        for (set, extra_disk) in [(first_set, 2), (second_set, 3)] {
-            let extra_offline = take_set_disks_offline(&store, set, &[extra_disk]).await;
+        restore_set_disks(&store, first_set, first_offline).await;
+        restore_set_disks(&store, second_set, second_offline).await;
+
+        for set in [first_set, second_set] {
+            let offline = take_set_disks_offline(&store, set, &[0, 1, 2]).await;
             assert_eq!(
                 store
                     .get_bucket_info(bucket, &BucketOptions::default())
@@ -6678,10 +7291,8 @@ mod tests {
                     .expect_err("another pool must not subsidize a set below its read quorum"),
                 StorageError::ErasureReadQuorum
             );
-            restore_set_disks(&store, set, extra_offline).await;
+            restore_set_disks(&store, set, offline).await;
         }
-        restore_set_disks(&store, first_set, first_offline).await;
-        restore_set_disks(&store, second_set, second_offline).await;
     }
 
     #[tokio::test]
@@ -6826,7 +7437,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn metadata_startup_listing_uses_each_sets_read_quorum() {
-        for drives_per_pool in [vec![2], vec![3], vec![4], vec![6], vec![8], vec![4, 6]] {
+        for drives_per_pool in [vec![2], vec![3], vec![4], vec![6], vec![8], vec![4, 4]] {
             let (_temp_dir, store) = setup_bucket_quorum_test_env(&drives_per_pool, None).await;
             let bucket = "metadata-startup-read-quorum";
             for pool in &store.pools {
@@ -8112,5 +8723,184 @@ mod tests {
         assert!(!BucketDeleteBlockerKind::UnknownXlMeta.is_client_visible());
         assert!(!BucketDeleteBlockerKind::OrphanDirectory.is_client_visible());
         assert!(!BucketDeleteBlockerKind::DiagnosticBudgetExceeded.is_client_visible());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial]
+    async fn bucket_delete_settles_unsettled_delete_recovery_residue_before_failing() {
+        let (_disk_paths, ecstore) = setup_bucket_delete_test_env().await;
+        let bucket = format!("bucket-delete-settle-recovery-{}", Uuid::new_v4().simple());
+        ecstore
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket should be created");
+
+        // Cover both a nested key (`storm/k-3`) and a key equal to the bucket name
+        // (verifying `DeleteBucket` reuses its `(bucket, bucket)` namespace lock without self-deadlocking).
+        for object in ["storm/k-3", bucket.as_str()] {
+            ecstore
+                .put_object(
+                    &bucket,
+                    object,
+                    &mut PutObjReader::from_vec(b"payload-before-partition".to_vec()),
+                    &ObjectOptions::default(),
+                )
+                .await
+                .expect("put object");
+        }
+
+        // Partition disk 3 while quorum-deleting both objects so disks 0..3 hold
+        // committed delete-recovery receipts (`<tx>/xl.meta.bkp` + `delete-quorum-committed`)
+        // and disk 3 still holds stale `xl.meta`.
+        let set = &ecstore.pools[0].disk_set[0];
+        let full_inventory = set.disks.read().await.clone();
+        assert!(full_inventory.len() >= 4, "test env should provide 4 disks");
+        let partitioned_disk = {
+            let mut disks = set.disks.write().await;
+            disks[3].take()
+        };
+        for object in ["storm/k-3", bucket.as_str()] {
+            ecstore
+                .delete_object(&bucket, object, ObjectOptions::default())
+                .await
+                .expect("quorum delete while disk 3 partitioned");
+        }
+
+        // Heal disk 3 and immediately call ordinary `DeleteBucket` without waiting for
+        // background delete recovery to sweep.
+        set.disks.write().await[3] = partitioned_disk;
+        ecstore
+            .delete_bucket(&bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("ordinary DeleteBucket must settle pending delete-recovery residue cleanly");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial]
+    async fn bucket_delete_recovery_settlement_propagates_conflict_and_locks_non_zero_sets() {
+        use crate::disk::{DeleteOptions, DeleteRecoveryAction};
+
+        // 1. A conflicting live null generation on a returning disk must propagate
+        // `DeleteRecoveryGenerationConflict` instead of being swallowed as `Ok(false)`.
+        let (_disk_paths, ecstore) = setup_bucket_delete_test_env().await;
+        let bucket = format!("bucket-del-conflict-{}", Uuid::new_v4().simple());
+        ecstore
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let conflict_key = "conflict-key";
+        ecstore
+            .put_object(
+                &bucket,
+                conflict_key,
+                &mut PutObjReader::from_vec(b"v1-before-delete".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("put v1 on pool 0");
+        let pool0_set0 = Arc::clone(&ecstore.pools[0].disk_set[0]);
+        let disks = pool0_set0.disks.read().await.clone();
+        assert!(disks.len() >= 4, "test env should provide 4 disks");
+        let incarnation = ecstore.bucket_incarnation_id(&bucket).await.expect("bucket incarnation");
+        let tx = Uuid::new_v4();
+        // Prepare + publish commit on disks 0..3 while leaving disk 3 with a strictly NEWER
+        // live null generation written after the delete so adoption conflicts!
+        for disk in disks.iter().take(3).flatten() {
+            disk.delete_version_recoverable(
+                &bucket,
+                conflict_key,
+                rustfs_filemeta::FileInfo {
+                    name: conflict_key.to_owned(),
+                    ..Default::default()
+                },
+                false,
+                DeleteOptions {
+                    old_data_dir: Some(tx),
+                    delete_recovery_bucket_incarnation: Some(incarnation),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("prepare delete");
+            let prepared = disk
+                .inspect_delete_transaction(&bucket, conflict_key, tx)
+                .await
+                .expect("inspect prepared");
+            disk.settle_delete_transaction(&bucket, conflict_key, tx, prepared.fingerprint, DeleteRecoveryAction::PublishCommit)
+                .await
+                .expect("publish commit");
+        }
+        // Advance disk 3's live null generation to a newer timestamp so it conflicts with `tx`.
+        let disk3 = disks[3].as_ref().expect("disk 3");
+        let mut live_fi = disk3
+            .read_version(&bucket, &bucket, conflict_key, "", &crate::disk::ReadOptions::default())
+            .await
+            .expect("read live xl.meta on disk 3");
+        live_fi.mod_time = Some(live_fi.mod_time.unwrap_or_else(time::OffsetDateTime::now_utc) + time::Duration::seconds(60));
+        live_fi.data_dir = Some(Uuid::new_v4());
+        disk3
+            .write_metadata(&bucket, &bucket, conflict_key, live_fi)
+            .await
+            .expect("write newer conflicting null generation on disk 3");
+
+        let err = ecstore
+            .delete_bucket(&bucket, &DeleteBucketOptions::default())
+            .await
+            .expect_err("DeleteBucket must propagate generation conflict rather than swallowing settlement error");
+        assert!(
+            matches!(err, StorageError::DeleteRecoveryGenerationConflict { .. }),
+            "expected DeleteRecoveryGenerationConflict, got: {err:?}"
+        );
+
+        // 2. `bucket_ns_guard` covers only `(pool 0, set 0)`. On `(pool 1, set 0)` with
+        // `object == bucket`, `recover_delete_object_with_bucket_ns_lock` must still acquire
+        // pool 1's own write lock rather than bypassing locking.
+        let (_temp_dirs, store, _other) = crate::services::rebalance::test_two_pool_stores(None).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let lock_bucket = format!("bucket-del-lock-domain-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&lock_bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create two-pool bucket");
+        let ns_lock = store.new_ns_lock(&lock_bucket, &lock_bucket).await.expect("bucket ns lock");
+        let ns_guard = Arc::new(
+            ns_lock
+                .get_write_lock(get_lock_acquire_timeout())
+                .await
+                .expect("acquire bucket ns lock"),
+        );
+        let pool1_set0 = Arc::clone(&store.pools[1].disk_set[0]);
+        assert_eq!(pool1_set0.pool_index, 1);
+        let competing_lock = pool1_set0
+            .new_ns_lock(&lock_bucket, &lock_bucket)
+            .await
+            .expect("pool 1 namespace lock");
+        let competing_guard = competing_lock
+            .get_write_lock(get_lock_acquire_timeout())
+            .await
+            .expect("hold competing write lock on pool 1");
+
+        let set_for_task = Arc::clone(&pool1_set0);
+        let bucket_for_task = lock_bucket.clone();
+        let ns_for_task = Arc::clone(&ns_guard);
+        let recover_task = tokio::spawn(async move {
+            let can_commit = || true;
+            let ctx = crate::set_disk::DeleteRecoveryContext::new(None, &can_commit);
+            set_for_task
+                .recover_delete_object_with_bucket_ns_lock(&bucket_for_task, &bucket_for_task, Some(&ns_for_task), ctx)
+                .await
+        });
+        // While pool 1's write lock is held by a competing writer, recovery on pool 1 MUST wait.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(
+            !recover_task.is_finished(),
+            "non-(0,0) set must acquire its own write lock for object == bucket instead of bypassing it"
+        );
+        drop(competing_guard);
+        tokio::time::timeout(std::time::Duration::from_secs(5), recover_task)
+            .await
+            .expect("recovery should finish once pool 1 lock is released")
+            .expect("recovery task should not panic")
+            .expect("recovery on empty pool 1 key should succeed");
     }
 }

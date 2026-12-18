@@ -6,9 +6,10 @@
 use super::*;
 use crate::runtime_sources::ServerContextSlot;
 use crate::table_catalog::{
-    CatalogBackgroundTask, CatalogBackgroundTaskError, VectorMaintenanceExecutionIdentityV1, VectorMaintenancePolicyV1,
-    VectorMaintenanceRuntimeConfig, spawn_vector_maintenance,
+    CatalogBackgroundTask, CatalogBackgroundTaskError, VectorMaintenanceExecutionIdentityV1, VectorMaintenanceRuntimeConfig,
+    spawn_vector_maintenance,
 };
+use futures::future::BoxFuture;
 use rustfs_config::server_config::Config;
 use tokio_util::sync::CancellationToken;
 
@@ -70,25 +71,36 @@ pub(crate) fn spawn(
     })
 }
 
-async fn admitted_runtime(
+fn admitted_runtime<'a>(
     app: Arc<AppContext>,
     server: Arc<ServerContextSlot>,
     snapshot: Config,
     node_admission: Option<Arc<rustfs_concurrency::adaptive::NodeAdmission>>,
-    cancellation: &CancellationToken,
-) -> Result<Option<CatalogBackgroundTask>, VectorMaintenanceExecutionError> {
-    let config = VectorMaintenanceRuntimeConfig::from_server_config(&snapshot)?.with_env_overrides()?;
-    if !config.enabled {
-        if super::super::s3vectors_enabled_from_env() {
-            tracing::info!(
-                event = EVENT_VECTOR_MAINTENANCE_ADMISSION,
-                component = LOG_COMPONENT,
-                subsystem = LOG_SUBSYSTEM,
-                "S3 Vectors HTTP service is enabled while background s3vectors_maintenance is off; ANN indexing, compaction, session GC, and used-bucket retirement remain inactive"
-            );
+    cancellation: &'a CancellationToken,
+) -> BoxFuture<'a, Result<Option<CatalogBackgroundTask>, VectorMaintenanceExecutionError>> {
+    async move {
+        let mut config = VectorMaintenanceRuntimeConfig::from_server_config(&snapshot)?.with_env_overrides()?;
+        if super::super::s3vectors_enabled_from_env() || config.enabled {
+            config.text_build_requests = Some(server.text_build_requests.clone());
+        } else {
+            return Ok(None);
         }
-        return Ok(None);
+        let (backend, context) = execution_context(app, &config).await?;
+        spawn_vector_maintenance(config, server, backend, context, node_admission, cancellation).map_err(Into::into)
     }
+    .boxed()
+}
+
+async fn execution_context(
+    app: Arc<AppContext>,
+    config: &VectorMaintenanceRuntimeConfig,
+) -> Result<
+    (
+        super::super::Backend,
+        crate::table_catalog::VectorMaintenanceExecutionContext<super::super::Backend>,
+    ),
+    VectorMaintenanceExecutionError,
+> {
     let (identity, _) = resolve_identity(&app, &config.execution_account)
         .await
         .map_err(maintenance_execution_error)?;
@@ -98,13 +110,7 @@ async fn admitted_runtime(
         app.object_store(),
         Arc::new(super::super::dataset::CandidateReader::default()),
     );
-    let policy = VectorMaintenancePolicyV1::try_new(
-        config.lease_duration.as_secs(),
-        config.heartbeat_interval.as_secs(),
-        config.max_attempts.get(),
-        config.retry_initial_backoff.as_secs(),
-        config.retry_max_backoff.as_secs(),
-    )?;
+    let policy = config.job_policy()?;
     let source = Arc::new(source::MaintenanceSource {
         app: app.clone(),
         backend: backend.clone(),
@@ -117,19 +123,41 @@ async fn admitted_runtime(
         max_concurrent_reads: config.io_concurrency,
     };
     let executor = Arc::new(MaintenanceExecutor::new(app, identity, limits, source.clone()));
-    spawn_vector_maintenance(
-        config,
-        server,
+    Ok((
         backend,
         crate::table_catalog::VectorMaintenanceExecutionContext {
             identity: execution_identity,
             source,
             executor,
         },
-        node_admission,
-        cancellation,
-    )
-    .map_err(Into::into)
+    ))
+}
+
+#[cfg(test)]
+pub(crate) async fn run_text_build_batch(
+    app: Arc<AppContext>,
+    catalog: Arc<Catalog>,
+    entry: &crate::table_catalog::VectorCatalogEntry,
+) -> Result<crate::table_catalog::VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> {
+    use crate::table_catalog::*;
+    let config = VectorMaintenanceRuntimeConfig::default();
+    let (_, context) = execution_context(app, &config).await?;
+    let Some(checkpoint) = context
+        .source
+        .text_build_checkpoint(&VectorMaintenanceHeadV1::from_entry(entry)?)?
+    else {
+        return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+    };
+    let head = entry.head();
+    let resource = VectorMaintenanceResourceV1::try_new(head.resource_identity(), head.namespace(), head.name())?;
+    let worker = VectorMaintenanceWorker::try_new("text-build-test".into(), uuid::Uuid::new_v4(), context.identity.clone())?;
+    let policy = config.job_policy()?;
+    let control = VectorMaintenanceControl::new(
+        CancellationToken::new(),
+        tokio::time::Instant::now() + config.execution_admission_budget,
+        VectorMaintenanceBudgets::new(&config, None)?,
+    );
+    execute_vector_text_build((*catalog).clone(), resource, checkpoint, policy, worker, context, control).await
 }
 
 #[cfg(test)]
@@ -143,6 +171,7 @@ mod tests {
 
         temp_env::with_vars(
             [
+                (rustfs_config::ENV_S3VECTORS_ENABLE, Some("false")),
                 (ENV_S3VECTORS_MAINTENANCE_ENABLE, None::<&str>),
                 (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
             ],

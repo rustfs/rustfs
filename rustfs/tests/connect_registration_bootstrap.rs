@@ -57,7 +57,7 @@ impl TestPki {
     fn new() -> Self {
         rustfs_tls_runtime::ensure_crypto_provider().expect("install the configured TLS crypto provider");
         let now = OffsetDateTime::now_utc();
-        let root_key = KeyPair::generate().expect("generate root key");
+        let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate root key");
         let mut root_params = CertificateParams::default();
         root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         root_params.not_before = now - time::Duration::days(1);
@@ -68,7 +68,7 @@ impl TestPki {
             .push(DnType::CommonName, "Connect bootstrap test root");
         let root = root_params.self_signed(&root_key).expect("sign root");
 
-        let server_key = KeyPair::generate().expect("generate server key");
+        let server_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate server key");
         let mut server_params = CertificateParams::default();
         server_params.not_before = now - time::Duration::hours(1);
         server_params.not_after = now + time::Duration::days(2);
@@ -91,7 +91,8 @@ impl TestPki {
     }
 
     fn server_config(&self) -> rustls::ServerConfig {
-        rustls::ServerConfig::builder()
+        rustfs_tls_runtime::server_config_builder()
+            .expect("test TLS server provider")
             .with_no_client_auth()
             .with_single_cert(vec![self.server_der.clone()], PrivateKeyDer::Pkcs8(self.server_key.clone_key()))
             .expect("build server TLS")

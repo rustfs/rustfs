@@ -39,7 +39,7 @@
 //! properties themselves.
 
 use proptest::prelude::*;
-use rustfs_policy::policy::{Args, Policy};
+use rustfs_policy::policy::{Args, Policy, resource::Resource};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -356,6 +356,96 @@ proptest! {
         prop_assert!(
             is_allowed_for_key(&policy, action, &key_id),
             "resource-less KMS statement must keep matching {action} on key {key_id}"
+        );
+    }
+
+    /// (h) Standard six-part AWS KMS ARNs across supported partitions, regions,
+    /// and accounts parse to the same canonical `Resource::Kms` as the compact
+    /// `arn:aws:kms:::` form and round-trip cleanly through JSON serialization.
+    #[test]
+    fn standard_kms_arn_normalizes_and_round_trips(
+        partition in prop_oneof![Just("aws"), Just("aws-cn"), Just("aws-us-gov")],
+        region in prop_oneof![
+            Just(String::new()),
+            Just("*".to_string()),
+            "[a-z]{2}(-[a-z0-9*?]{1,8}){1,2}",
+        ],
+        account in prop_oneof![
+            Just(String::new()),
+            Just("*".to_string()),
+            "[0-9]{12}",
+            "[0-9*?]{1,12}",
+        ],
+        suffix in prop_oneof![
+            Just("*".to_string()),
+            key_id_strategy().prop_map(|id| format!("key/{id}")),
+            "[a-z][a-z0-9/_-]{0,16}".prop_map(|name| format!("alias/{name}")),
+        ],
+    ) {
+        let arn = format!("arn:{partition}:kms:{region}:{account}:{suffix}");
+        let canonical_arn = format!("arn:aws:kms:::{suffix}");
+        let parsed = Resource::try_from(arn.as_str()).expect("valid standard KMS ARN should parse");
+        let canonical = Resource::try_from(canonical_arn.as_str()).expect("canonical KMS ARN should parse");
+
+        prop_assert_eq!(
+            &parsed,
+            &canonical,
+            "standard KMS ARN {} must normalize to {}",
+            arn,
+            canonical_arn
+        );
+        let json = serde_json::to_string(&parsed).expect("KMS resource should serialize");
+        prop_assert_eq!(&json, &format!("\"{canonical_arn}\""));
+        let round_trip: Resource = serde_json::from_str(&json).expect("serialized KMS resource should deserialize");
+        prop_assert_eq!(round_trip, parsed);
+    }
+
+    /// (i) Parser robustness on untrusted KMS-like inputs: arbitrary strings never
+    /// panic, any accepted KMS resource round-trips canonically, and invalid
+    /// partitions, non-digit accounts, or malformed structures are always rejected.
+    #[test]
+    fn malformed_kms_arn_input_is_rejected_without_panic(
+        raw in "\\PC{0,96}",
+        bad_partition in "[a-z][a-z0-9-]{0,10}".prop_filter(
+            "must not be a supported AWS partition",
+            |p| !matches!(p.as_str(), "aws" | "aws-cn" | "aws-us-gov"),
+        ),
+        bad_account in "[a-zA-Z][a-zA-Z0-9_-]{0,11}",
+        key_id in key_id_strategy(),
+    ) {
+        if let Ok(resource) = Resource::try_from(raw.as_str()) {
+            let json = serde_json::to_string(&resource).expect("accepted resource must serialize");
+            let round_trip: Resource = serde_json::from_str(&json).expect("serialized resource must deserialize");
+            prop_assert_eq!(&round_trip, &resource);
+            if resource.is_kms() {
+                prop_assert!(
+                    json.starts_with("\"arn:aws:kms:::"),
+                    "accepted KMS resource {} must serialize with canonical prefix, got {}",
+                    raw,
+                    json
+                );
+            }
+        }
+
+        let bad_partition_arn = format!("arn:{bad_partition}:kms:us-east-1:123456789012:key/{key_id}");
+        prop_assert!(
+            Resource::try_from(bad_partition_arn.as_str()).is_err(),
+            "unsupported partition must be rejected: {}",
+            bad_partition_arn
+        );
+
+        let bad_account_arn = format!("arn:aws:kms:us-east-1:{bad_account}:key/{key_id}");
+        prop_assert!(
+            Resource::try_from(bad_account_arn.as_str()).is_err(),
+            "non-numeric account must be rejected: {}",
+            bad_account_arn
+        );
+
+        let missing_account_arn = format!("arn:aws:kms:us-east-1:key/{key_id}");
+        prop_assert!(
+            Resource::try_from(missing_account_arn.as_str()).is_err(),
+            "ARN missing account segment must be rejected: {}",
+            missing_account_arn
         );
     }
 }

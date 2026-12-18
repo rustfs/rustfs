@@ -715,7 +715,7 @@ async fn test_four_by_six_cold_start_at_read_quorum() -> TestResult {
             cluster
                 .nodes
                 .iter()
-                .map(move |node| format!("http://{}{}", node.address, node.data_dirs[drive]))
+                .map(move |node| format!("http://{}{}", node.address, crate::common::volume_url_path(&node.data_dirs[drive])))
         })
         .collect::<Vec<_>>()
         .join(" ");

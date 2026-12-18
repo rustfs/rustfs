@@ -194,16 +194,10 @@ impl super::Erasure {
             end_block += 1;
         }
 
-        // Heal is best-effort per target disk. A single replacement disk failing to
-        // write one block must not abort healing on the other healthy replacement
-        // disks: requiring every target to succeed (write_quorum == available_writers)
-        // let one flapping disk block redundancy recovery for the whole object and
-        // kept the erasure set under-protected indefinitely. Upstream MinIO uses
-        // writeQuorum == 1 for heal so partial progress commits; MultiWriter already
-        // marks a failed writer as None (see encode.rs `write_shard`) and the ops
-        // layer (set_disk/ops/heal.rs) then drops the failed writer while committing
-        // the survivors. Reconstruction correctness is still guaranteed by the
-        // read-side quorum check and parity cross-checks below, which are unaffected.
+        // A write quorum of one lets healthy replacement disks finish even if another
+        // target fails, matching MinIO's heal behavior. MultiWriter marks failed writers
+        // as None so the caller can commit the surviving shards. Reconstruction still
+        // requires read quorum and the parity cross-checks below.
         let write_quorum = 1;
         let mut writers = MultiWriter::new(writers, super::encode::ShardWritePolicy::object(write_quorum));
         let read_timeout = get_object_disk_read_timeout();
@@ -249,28 +243,36 @@ impl super::Erasure {
                 .map(|budget| budget.reserve(source_parity_bytes))
                 .transpose()?;
             let shards = &mut owned_shards.shards;
-            let source_parity = shards
-                .iter()
-                .enumerate()
-                .skip(self.data_shards)
-                .filter_map(|(index, shard)| shard.as_ref().map(|shard| (index, shard.clone())))
-                .collect::<Vec<_>>();
             if self.parity_shards > 0 {
-                self.decode_data_and_parity(shards)?;
-                if !source_parity.is_empty() && !self.verify_data_and_parity(shards)? {
-                    return Err(Error::other("can not reconstruct data: inconsistent heal source shards"));
-                }
-                for (index, source) in &source_parity {
-                    let Some(rebuilt) = shards[*index].as_ref() else {
-                        return Err(Error::other("can not reconstruct data: missing rebuilt parity shard"));
-                    };
-                    if rebuilt != source {
-                        return Err(Error::other("can not reconstruct data: inconsistent heal source shards"));
+                if available_shards > self.data_shards {
+                    match self.verify_and_localize_corrupt_shard_buffers(shards, shard_size) {
+                        Ok(bad_indices) => {
+                            if bad_indices.is_empty() {
+                                self.decode_data_and_parity(shards)?;
+                            } else {
+                                for idx in bad_indices {
+                                    if idx < readers.len() {
+                                        readers[idx] = None;
+                                    }
+                                    warn!(
+                                        shard_index = idx,
+                                        block_index, "Erasure heal localized and excluded inconsistent source shard"
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::OutOfMemory) => {
+                            return Err(Error::Io(err));
+                        }
+                        Err(_) => {
+                            return Err(Error::other("can not reconstruct data: inconsistent heal source shards"));
+                        }
                     }
+                } else {
+                    self.decode_data_and_parity(shards)?;
                 }
             }
 
-            drop(source_parity);
             drop(_source_memory);
             let shards = owned_shards.into_bytes();
 
@@ -431,6 +433,36 @@ mod tests {
             );
             assert_eq!(memory.snapshot().used, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn heal_succeeds_at_exact_verification_memory_budget() {
+        use crate::disk::{test_resource_units, with_optional_resource_unit};
+
+        let erasure = Erasure::new(2, 1, 16);
+        let encoded = erasure.encode_data(&[37; 16]).expect("valid source shards");
+        // 3 shards * 8 (read_heal_shards) + 8 (_source_memory) + 8 (parity scratch) = 40 bytes.
+        let memory = BackgroundMemoryBudget::new();
+        memory.set_sampled_limit(40, Duration::from_secs(30));
+        let readers = encoded
+            .iter()
+            .map(|shard| Some(BitrotReader::new(Cursor::new(shard.clone()), 8, HashAlgorithm::None, false)))
+            .collect();
+        let mut writers = vec![Some(inline_writer(8)), None, None];
+        let (resources, _) = test_resource_units(1);
+        with_optional_resource_unit(
+            Some(resources.with_memory_budget(memory.clone())),
+            erasure.heal(&mut writers, readers, 16, &[]),
+        )
+        .await
+        .expect("exact 40-byte budget must cover heal read, source parity, and verification scratch");
+        let healed = writers[0]
+            .take()
+            .expect("target writer should remain")
+            .into_inline_data()
+            .expect("inline target data");
+        assert_eq!(healed, encoded[0].to_vec());
+        assert_eq!(memory.snapshot().used, 0);
     }
 
     #[tokio::test]

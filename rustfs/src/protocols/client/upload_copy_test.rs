@@ -589,6 +589,7 @@ fn protocol_upload_copy_input_matches_original_codec() {
 
 fn output_facts(raw: Option<&str>) -> crate::app::multipart_usecase::UploadPartCopyWriteOutput {
     crate::app::multipart_usecase::UploadPartCopyWriteOutput {
+        bucket_key_enabled: None,
         e_tag: raw.map(str::to_owned),
         last_modified: Some(time::OffsetDateTime::from_unix_timestamp_nanos(1_700_000_000_123_456_789).expect("time")),
         copy_source_version_id: Some("null".into()),
@@ -648,6 +649,7 @@ fn protocol_upload_copy_output_matches_original_composed_codec() {
                             .expect("millisecond timestamp"),
                     ),
                     copy_source_version_id: Some("null".into()),
+                    version_id: None,
                     server_side_encryption: Some(dto::ServerSideEncryption::custom("aws:kms")),
                     ssekms_key_id: Some("kms-id".into()),
                     sse_customer_algorithm: Some("AES256".into()),

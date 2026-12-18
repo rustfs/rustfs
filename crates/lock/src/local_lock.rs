@@ -13,13 +13,18 @@
 // limitations under the License.
 
 use crate::{
-    GlobalLockManager, ObjectKey,
+    GlobalLockManager, LockManager, ObjectKey,
     error::Result,
     fast_lock::{FastLockGuard, LockMode, LockResult, ObjectLockRequest},
     types::{LockPriority, LockRequest, LockType},
 };
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::warn;
+
+const EVENT_NAMESPACE_LOCK_ACQUIRE: &str = "namespace_lock_acquire";
+const LOG_COMPONENT_LOCK: &str = "lock";
+const LOG_SUBSYSTEM_NAMESPACE: &str = "namespace";
 
 /// Local lock handler using GlobalLockManager
 /// Directly uses FastObjectLockManager for high-performance local locking
@@ -89,8 +94,41 @@ impl LocalLock {
 
         match self.manager.acquire_lock_fast(object_request).await {
             Ok(guard) => Ok(Some(guard)),
-            Err(_) => Ok(None),
+            Err(err) => {
+                if !request.suppress_contention_logs {
+                    self.log_timeout_with_holder(
+                        &request.resource,
+                        request.lock_type,
+                        &request.owner,
+                        request.acquire_timeout,
+                        &err,
+                    );
+                }
+                Ok(None)
+            }
         }
+    }
+
+    fn log_timeout_with_holder(&self, resource: &ObjectKey, mode: LockType, owner: &str, timeout: Duration, err: &LockResult) {
+        use crate::sys::LockClock as _;
+        let local_holder = crate::client::format_lock_holder_diagnostic_at(
+            self.manager.get_lock_info(resource).as_ref(),
+            self.manager.runtime().now_system(),
+        );
+        warn!(
+            event = EVENT_NAMESPACE_LOCK_ACQUIRE,
+            component = LOG_COMPONENT_LOCK,
+            subsystem = LOG_SUBSYSTEM_NAMESPACE,
+            state = "timeout",
+            namespace = %self.namespace,
+            resource = %resource,
+            mode = ?mode,
+            owner = %owner,
+            timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            failure = ?err,
+            local_holder = %local_holder,
+            "Local namespace lock acquisition timed out"
+        );
     }
 
     /// Convenience: acquire exclusive lock as a guard
@@ -101,12 +139,16 @@ impl LocalLock {
         timeout: Duration,
         ttl: Duration,
     ) -> Result<Option<FastLockGuard>> {
+        let diag_resource = resource.clone();
         let object_request = ObjectLockRequest::new_write(resource, owner)
             .with_acquire_timeout(timeout)
             .with_lock_timeout(ttl);
         match self.manager.acquire_lock_fast(object_request).await {
             Ok(guard) => Ok(Some(guard)),
-            Err(_) => Ok(None),
+            Err(err) => {
+                self.log_timeout_with_holder(&diag_resource, LockType::Exclusive, owner, timeout, &err);
+                Ok(None)
+            }
         }
     }
 
@@ -118,12 +160,16 @@ impl LocalLock {
         timeout: Duration,
         ttl: Duration,
     ) -> Result<Option<FastLockGuard>> {
+        let diag_resource = resource.clone();
         let object_request = ObjectLockRequest::new_read(resource, owner)
             .with_acquire_timeout(timeout)
             .with_lock_timeout(ttl);
         match self.manager.acquire_lock_fast(object_request).await {
             Ok(guard) => Ok(Some(guard)),
-            Err(_) => Ok(None),
+            Err(err) => {
+                self.log_timeout_with_holder(&diag_resource, LockType::Shared, owner, timeout, &err);
+                Ok(None)
+            }
         }
     }
 
@@ -160,17 +206,25 @@ impl LocalLock {
             .into_iter()
             .zip(outcome.guards)
             .collect::<std::collections::HashMap<ObjectKey, FastLockGuard>>();
-        let mut failures = outcome
+        let failures = outcome
             .failed_locks
             .into_iter()
             .collect::<std::collections::HashMap<ObjectKey, LockResult>>();
+        let mut seen_acquired = std::collections::HashSet::with_capacity(resources.len());
         resources
             .iter()
             .map(|resource| {
                 if let Some(guard) = guards.remove(resource) {
+                    seen_acquired.insert(resource.clone());
                     return Ok(guard);
                 }
-                match failures.remove(resource) {
+                if seen_acquired.contains(resource) {
+                    return Err(crate::error::LockError::AlreadyLocked {
+                        resource: resource.to_string(),
+                        owner: owner.to_string(),
+                    });
+                }
+                match failures.get(resource) {
                     Some(LockResult::Timeout) => Err(crate::error::LockError::timeout(resource.to_string(), timeout)),
                     Some(LockResult::Conflict { current_owner, .. }) => Err(crate::error::LockError::AlreadyLocked {
                         resource: resource.to_string(),
@@ -182,5 +236,43 @@ impl LocalLock {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::LockError;
+
+    #[tokio::test]
+    async fn acquire_guard_batch_reports_timeout_or_conflict_for_every_contended_duplicate_slot() {
+        let manager = Arc::new(GlobalLockManager::new());
+        let local = LocalLock::new("ns".to_string(), Arc::clone(&manager));
+        let k1 = ObjectKey::new("bucket", "contended-dup");
+
+        let holder = local
+            .acquire_guard_batch(std::slice::from_ref(&k1), "holder", Duration::from_millis(200), Duration::from_secs(5))
+            .await;
+        assert_eq!(holder.len(), 1);
+        assert!(holder[0].is_ok());
+
+        let outcomes = local
+            .acquire_guard_batch(
+                &[k1.clone(), k1.clone(), k1.clone()],
+                "contender",
+                Duration::from_millis(40),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(outcomes.len(), 3);
+        for (slot, res) in outcomes.into_iter().enumerate() {
+            match res {
+                Err(LockError::Timeout { .. } | LockError::AlreadyLocked { .. }) => {}
+                other => panic!("slot {slot} must report timeout/conflict, not internal error: {other:?}"),
+            }
+        }
+
+        drop(holder);
+        manager.shutdown().await;
     }
 }

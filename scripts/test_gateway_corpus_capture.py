@@ -43,6 +43,26 @@ class CaptureGateTests(unittest.TestCase):
         self.assertIn("test_object_copy_versioned_bucket", nightly["ceph"])
         self.assertTrue(any("copy_object_metadata_test" in name for name in nightly["e2e"]))
 
+    def test_capture_patches_only_a_private_copy_of_the_ceph_pin(self):
+        checkout = self.temp / "upstream"
+        subprocess.run(["git", "init", "-q", checkout], check=True)
+        source = checkout / "case.py"
+        source.write_text("upstream\n")
+        subprocess.run(["git", "add", "case.py"], cwd=checkout, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "fixture"], cwd=checkout, check=True)
+        rev = capture.revision(checkout)
+        source.write_text("local edit\n")
+        patches = self.temp / "s3-tests/patches"
+        patches.mkdir(parents=True)
+        for name, before, after in [("02", "first", "patched"), ("01", "upstream", "first")]:
+            (patches / f"{name}.patch").write_text(f"--- a/case.py\n+++ b/case.py\n@@ -1 +1 @@\n-{before}\n+{after}\n")
+        with patch.object(capture, "__file__", str(self.temp / "capture.py")):
+            suite = capture.prepare_ceph(checkout, self.temp, rev)
+        self.assertEqual((suite / "case.py").read_text(), "patched\n")
+        self.assertEqual(capture.revision(suite), rev)
+        self.assertEqual(source.read_text(), "local edit\n")
+
     def test_default_nightly_and_explicit_capture_modes(self):
         for extra, expected in [([], "nightly"), (["--suite", "nightly"], "nightly"), (["--suite", "smoke"], "smoke")]:
             with self.subTest(args=extra), patch.object(capture, "collect", return_value={}) as collect, patch.object(capture, "scan"):

@@ -30,10 +30,9 @@ use tracing::error;
 /// Chunks queued for the offloaded MD5 before the reader waits for it.
 const MD5_OFFLOAD_QUEUE: usize = 4;
 
-/// The ETag MD5 running on a blocking-pool thread: the reader copies every
-/// chunk it returns into the queue and collects the digest at EOF.
+/// The reader sends chunks to the blocking pool and collects the digest at EOF.
 enum Md5Offload {
-    /// Requested; the hasher starts on the first read, inside the runtime.
+    /// Requested; the hasher starts with the first non-empty read.
     Pending,
     Running {
         chunks: PollSender<Bytes>,
@@ -45,21 +44,35 @@ enum Md5Offload {
 
 impl Md5Offload {
     /// Starts the hasher, or `None` outside a Tokio runtime (hash inline then).
-    fn start() -> Option<Self> {
+    fn start(first: &[u8]) -> Option<Self> {
         let handle = tokio::runtime::Handle::try_current().ok()?;
-        let (chunks, mut queue) = mpsc::channel::<Bytes>(MD5_OFFLOAD_QUEUE);
+        let (chunks, queue) = mpsc::channel(MD5_OFFLOAD_QUEUE);
         let (done, digest) = oneshot::channel();
-        handle.spawn_blocking(move || {
-            let mut md5 = FastMd5::new();
-            while let Some(chunk) = queue.blocking_recv() {
-                md5.update(&chunk);
+        let first = Bytes::copy_from_slice(first);
+        let mut worker = handle.spawn_blocking(move || Self::hash_batch(FastMd5::new(), first, queue));
+        handle.spawn(async move {
+            while let Ok((md5, mut queue)) = worker.await {
+                // Wait for more input without tying up a thread needed for disk I/O.
+                let Some(chunk) = queue.recv().await else {
+                    let _ = done.send(md5.finalize());
+                    return;
+                };
+                worker = tokio::task::spawn_blocking(move || Self::hash_batch(md5, chunk, queue));
             }
-            let _ = done.send(md5.finalize());
         });
         Some(Self::Running {
             chunks: PollSender::new(chunks),
             digest,
         })
+    }
+
+    fn hash_batch(mut md5: FastMd5, first: Bytes, mut queue: mpsc::Receiver<Bytes>) -> (FastMd5, mpsc::Receiver<Bytes>) {
+        md5.update(&first);
+        drop(first);
+        while let Ok(chunk) = queue.try_recv() {
+            md5.update(&chunk);
+        }
+        (md5, queue)
     }
 }
 
@@ -111,7 +124,7 @@ impl<R> EtagReader<R> {
 
     /// Compute the MD5 on a blocking-pool thread while the body streams, so
     /// it overlaps the consumer's work instead of running inline on every
-    /// read. Each returned chunk is copied once into the hasher's queue; EOF
+    /// read. Each returned chunk is copied once for the hasher; EOF
     /// is reported only after the digest is in, so a Content-MD5 mismatch
     /// still fails the read. Plain ETags only: encrypted or delegated ETags
     /// keep hashing inline.
@@ -165,13 +178,9 @@ where
 {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let mut this = self.project();
-        if *this.finished {
+        if *this.finished || buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if matches!(this.md5_offload, Some(Md5Offload::Pending)) {
-            *this.md5_offload = Md5Offload::start();
-        }
-
         let digest = match this.md5_offload {
             Some(Md5Offload::Running { chunks, .. }) => {
                 // Reserve the queue slot first, so a filled chunk always has room.
@@ -202,6 +211,12 @@ where
                 if let Poll::Ready(Ok(())) = &poll {
                     let filled = &buf.filled()[orig_filled..];
                     if !filled.is_empty() {
+                        if matches!(this.md5_offload, Some(Md5Offload::Pending)) {
+                            *this.md5_offload = Md5Offload::start(filled);
+                            if this.md5_offload.is_some() {
+                                return poll;
+                            }
+                        }
                         if let Some(xxh3) = this.xxh3.as_mut() {
                             xxh3.update(filled);
                         } else if !*this.delegate_inner_etag {
@@ -317,6 +332,51 @@ mod tests {
     use rand::RngExt;
     use std::io::Cursor;
     use tokio::io::{AsyncReadExt, BufReader};
+
+    #[tokio::test]
+    async fn zero_capacity_read_keeps_the_etag_stream_open() {
+        let data = b"split body";
+        let expected = hex_simd::encode_to_string(Md5::digest(data), hex_simd::AsciiCase::Lower);
+        for offload in [false, true] {
+            let mut reader = EtagReader::new(Cursor::new(&data[..]), None).with_md5_offload(offload);
+            let mut prefix = [0; 3];
+            reader.read_exact(&mut prefix).await.expect("read prefix");
+            assert_eq!(reader.read(&mut []).await.expect("empty read"), 0);
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).await.expect("read suffix");
+            assert_eq!(rest, &data[prefix.len()..], "offload={offload}");
+            assert_eq!(reader.get_etag(), expected);
+        }
+    }
+
+    #[test]
+    fn offloaded_md5_releases_the_blocking_thread_between_reads() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .expect("single blocking thread runtime");
+        runtime.block_on(async {
+            let body = b"part one and part two";
+            let mut reader = EtagReader::new(Cursor::new(&body[..]), None).with_md5_offload(true);
+            // Force the hasher to consume a chunk before pausing the body.
+            for &byte in &body[..=MD5_OFFLOAD_QUEUE] {
+                assert_eq!(reader.read_u8().await.expect("prefix"), byte);
+            }
+            // A disk operation must be able to complete before we read again.
+            tokio::time::timeout(std::time::Duration::from_secs(5), tokio::task::spawn_blocking(|| ()))
+                .await
+                .expect("an idle body must not occupy the only blocking thread")
+                .expect("blocking task");
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).await.expect("suffix");
+            assert_eq!(rest, &body[MD5_OFFLOAD_QUEUE + 1..]);
+            assert_eq!(
+                reader.get_etag(),
+                hex_simd::encode_to_string(Md5::digest(body), hex_simd::AsciiCase::Lower)
+            );
+        });
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn offloaded_md5_matches_inline_md5_across_many_reads() {

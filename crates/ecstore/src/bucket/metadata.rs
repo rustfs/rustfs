@@ -18,7 +18,7 @@ use super::versioning::VersioningApi;
 use super::{quota::BucketQuota, target::BucketTargets};
 use crate::bucket::replication::invalid_replication_config_status_field;
 use crate::bucket::utils::deserialize;
-use crate::config::com::{read_config, read_config_preserve_empty, save_config, save_config_with_opts};
+use crate::config::com::{read_config_preserve_empty, save_config, save_config_with_opts};
 use crate::disk::BUCKET_META_PREFIX;
 use crate::error::{Error, Result};
 use crate::object_api::WriteCompletion;
@@ -28,6 +28,7 @@ use crate::storage_api_contracts::bucket::{
 };
 use crate::store::ECStore;
 use byteorder::{BigEndian, ByteOrder, LittleEndian};
+use futures::FutureExt as _;
 use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration as CORSConfiguration, PersistedTagging as Tagging};
 use rustfs_gateway_types::persistence::{
     PersistedAccelerateConfiguration as AccelerateConfiguration,
@@ -395,6 +396,8 @@ pub const BUCKET_TABLE_CONFIG: &str = "table-bucket.json";
 pub const BUCKET_DURABILITY_CONFIG: &str = "durability.json";
 pub const BUCKET_ETAG_CONFIG: &str = "etag.json";
 pub const BUCKET_ON_DEMAND_MIGRATION_CONFIG: &str = "on-demand-migration.json";
+/// The bucket engine binding (`rustfs_bucket_engine::BUCKET_ENGINE_CONFIG_FILE`), stored opaquely.
+pub const BUCKET_ENGINE_CONFIG: &str = "engine.json";
 pub const BUCKET_TABLE_RESERVED_PREFIX: &str = ".rustfs-table";
 pub const BUCKET_TABLE_CATALOG_META_PREFIX: &str = "s3tables/catalog";
 pub const BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX: &str = "table-buckets";
@@ -557,9 +560,19 @@ pub fn table_bucket_catalog_metadata_prefix(bucket: &str) -> String {
 /// Internal physical names are reserved even if their identity record is missing.
 pub const BUCKET_VECTOR_STORAGE_PREFIX: &str = "rustfs-v-";
 
+/// Returns `true` when `name` matches an allocated physical Vector storage bucket ID
+/// (`rustfs-v-` followed by 32 or 48 lowercase ASCII hex digits), avoiding false-positive
+/// hijacking of pre-existing general S3 buckets such as `rustfs-v-prod`.
+pub fn is_canonical_vector_storage_bucket_id(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(BUCKET_VECTOR_STORAGE_PREFIX) else {
+        return false;
+    };
+    matches!(suffix.len(), 32 | 48) && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Server-owned pagination sessions in physical Vector buckets carry no dataset quota charge.
 pub fn is_vector_pagination_session(bucket: &str, object: &str) -> bool {
-    if !bucket.starts_with(BUCKET_VECTOR_STORAGE_PREFIX) {
+    if !is_canonical_vector_storage_bucket_id(bucket) {
         return false;
     }
     let Some(path) = object.strip_prefix(".rustfs-table/") else {
@@ -584,7 +597,7 @@ impl std::fmt::Display for BucketIdentityConfigError {
 }
 impl std::error::Error for BucketIdentityConfigError {}
 
-fn identity_config_error(message: &'static str) -> Error {
+pub(crate) fn identity_config_error(message: &'static str) -> Error {
     Error::other(BucketIdentityConfigError(message))
 }
 
@@ -640,6 +653,7 @@ pub struct BucketMetadata {
     pub durability_config_json: Vec<u8>,
     pub on_demand_migration_config_json: Vec<u8>,
     pub etag_config_json: Vec<u8>,
+    pub engine_config_json: Vec<u8>,
 
     pub policy_config_updated_at: OffsetDateTime,
     pub object_lock_config_updated_at: OffsetDateTime,
@@ -663,6 +677,7 @@ pub struct BucketMetadata {
     pub durability_config_updated_at: OffsetDateTime,
     pub on_demand_migration_config_updated_at: OffsetDateTime,
     pub etag_config_updated_at: OffsetDateTime,
+    pub engine_config_updated_at: OffsetDateTime,
 
     pub new_field_updated_at: OffsetDateTime,
 
@@ -719,6 +734,7 @@ impl Default for BucketMetadata {
             durability_config_json: Default::default(),
             on_demand_migration_config_json: Default::default(),
             etag_config_json: Default::default(),
+            engine_config_json: Default::default(),
             policy_config_updated_at: OffsetDateTime::UNIX_EPOCH,
             object_lock_config_updated_at: OffsetDateTime::UNIX_EPOCH,
             encryption_config_updated_at: OffsetDateTime::UNIX_EPOCH,
@@ -741,6 +757,7 @@ impl Default for BucketMetadata {
             durability_config_updated_at: OffsetDateTime::UNIX_EPOCH,
             on_demand_migration_config_updated_at: OffsetDateTime::UNIX_EPOCH,
             etag_config_updated_at: OffsetDateTime::UNIX_EPOCH,
+            engine_config_updated_at: OffsetDateTime::UNIX_EPOCH,
             new_field_updated_at: OffsetDateTime::UNIX_EPOCH,
             policy_config: Default::default(),
             notification_config: Default::default(),
@@ -792,8 +809,13 @@ impl BucketMetadata {
     /// Metadata without an authoritative incarnation sidecar is owned by the
     /// legacy migration path, which mints the sidecar first; it must not be
     /// rewritten by this migration.
+    /// Returns `true` when `name` matches an allocated physical Vector storage bucket ID.
+    pub fn is_canonical_vector_storage_bucket_id(name: &str) -> bool {
+        is_canonical_vector_storage_bucket_id(name)
+    }
+
     pub(crate) fn needs_bucket_creation_commit(&self) -> bool {
-        (self.lock_enabled || self.name.starts_with(BUCKET_VECTOR_STORAGE_PREFIX))
+        (self.lock_enabled || is_canonical_vector_storage_bucket_id(&self.name) || !self.bucket_identity_config_json.is_empty())
             && !self.bucket_creation_committed
             && self.bucket_incarnation_sidecar
             && !self.bucket_incarnation_id.is_nil()
@@ -835,9 +857,9 @@ impl BucketMetadata {
     /// # Errors
     /// Rejects unsupported records, conflicting family markers and incomplete bindings.
     pub fn bucket_kind(&self) -> Result<BucketKind> {
-        let reserved = self.name.starts_with(BUCKET_VECTOR_STORAGE_PREFIX);
+        let canonical_vector_id = is_canonical_vector_storage_bucket_id(&self.name);
         let Some(record) = self.identity_record()? else {
-            if reserved {
+            if canonical_vector_id {
                 return Err(identity_config_error("managed bucket identity is missing"));
             }
             return Ok(if self.table_bucket_enabled() {
@@ -851,7 +873,7 @@ impl BucketMetadata {
                 let binding = record
                     .binding
                     .ok_or_else(|| identity_config_error("vector bucket binding is missing"))?;
-                if !reserved
+                if !self.name.starts_with(BUCKET_VECTOR_STORAGE_PREFIX)
                     || self.table_bucket_enabled()
                     || binding.storage_bucket_id != self.name
                     || binding.bucket_incarnation_id != self.bucket_incarnation_id
@@ -870,7 +892,10 @@ impl BucketMetadata {
                 .map_err(Error::other)?;
             }
             BucketKind::General | BucketKind::Table => {
-                if reserved || record.binding.is_some() || (record.kind == BucketKind::Table) != self.table_bucket_enabled() {
+                if canonical_vector_id
+                    || record.binding.is_some()
+                    || (record.kind == BucketKind::Table) != self.table_bucket_enabled()
+                {
                     return Err(identity_config_error("bucket kind conflicts with existing configuration"));
                 }
             }
@@ -1125,6 +1150,13 @@ impl BucketMetadata {
         ))
     }
 
+    /// The bucket engine binding with its persisted update time. Empty bytes
+    /// mean the bucket uses the object engine; decoding belongs to the engine
+    /// registry.
+    pub fn engine_config(&self) -> Option<(&[u8], OffsetDateTime)> {
+        (!self.engine_config_json.is_empty()).then_some((self.engine_config_json.as_slice(), self.engine_config_updated_at))
+    }
+
     /// Parsed per-bucket durability override, if a valid one is stored.
     /// Invalid payloads follow the global mode after logging a parse failure.
     pub fn durability_config(&self) -> Option<super::durability::BucketDurabilityConfig> {
@@ -1243,6 +1275,7 @@ impl BucketMetadata {
                     self.on_demand_migration_config_json = read_msgp_bin(rd)?
                 }
                 "EtagConfigJSON" | "EtagConfigJson" => self.etag_config_json = read_msgp_bin(rd)?,
+                "EngineConfigJSON" | "EngineConfigJson" => self.engine_config_json = read_msgp_bin(rd)?,
                 "CorsConfigUpdatedAt" => self.cors_config_updated_at = read_msgp_time_value(rd)?,
                 "LoggingConfigUpdatedAt" => self.logging_config_updated_at = read_msgp_time_value(rd)?,
                 "WebsiteConfigUpdatedAt" => self.website_config_updated_at = read_msgp_time_value(rd)?,
@@ -1254,6 +1287,7 @@ impl BucketMetadata {
                 "DurabilityConfigUpdatedAt" => self.durability_config_updated_at = read_msgp_time_value(rd)?,
                 "OnDemandMigrationConfigUpdatedAt" => self.on_demand_migration_config_updated_at = read_msgp_time_value(rd)?,
                 "EtagConfigUpdatedAt" => self.etag_config_updated_at = read_msgp_time_value(rd)?,
+                "EngineConfigUpdatedAt" => self.engine_config_updated_at = read_msgp_time_value(rd)?,
                 "BucketCreationCommitted" => {
                     self.bucket_creation_committed = read_msgp_bool(rd)?;
                     self.bucket_creation_commit_record_present = true;
@@ -1272,8 +1306,8 @@ impl BucketMetadata {
     pub fn encode_to<W: Write>(&self, wr: &mut W) -> Result<()> {
         // Preserve the absence of a legacy commit record across config rewrites.
         let commit_record_present = self.bucket_creation_commit_record_present || self.bucket_creation_committed;
-        // Map size: MinIO fields (25) + RustFS extensions (23) + optional commit record.
-        let map_len: u32 = 48 + u32::from(commit_record_present) + u32::from(!self.bucket_identity_config_json.is_empty());
+        // Map size: MinIO fields (25) + RustFS extensions (25) + optional commit record.
+        let map_len: u32 = 50 + u32::from(commit_record_present) + u32::from(!self.bucket_identity_config_json.is_empty());
         rmp::encode::write_map_len(wr, map_len)?;
 
         // MinIO field order (same as Go struct)
@@ -1338,6 +1372,7 @@ impl BucketMetadata {
         write_bin_field(wr, "DurabilityConfigJSON", &self.durability_config_json)?;
         write_bin_field(wr, "OnDemandMigrationConfigJSON", &self.on_demand_migration_config_json)?;
         write_bin_field(wr, "EtagConfigJSON", &self.etag_config_json)?;
+        write_bin_field(wr, "EngineConfigJSON", &self.engine_config_json)?;
         rmp::encode::write_str(wr, "CorsConfigUpdatedAt")?;
         write_msgp_time(wr, self.cors_config_updated_at)?;
         rmp::encode::write_str(wr, "LoggingConfigUpdatedAt")?;
@@ -1360,6 +1395,8 @@ impl BucketMetadata {
         write_msgp_time(wr, self.on_demand_migration_config_updated_at)?;
         rmp::encode::write_str(wr, "EtagConfigUpdatedAt")?;
         write_msgp_time(wr, self.etag_config_updated_at)?;
+        rmp::encode::write_str(wr, "EngineConfigUpdatedAt")?;
+        write_msgp_time(wr, self.engine_config_updated_at)?;
         if commit_record_present {
             rmp::encode::write_str(wr, "BucketCreationCommitted")?;
             rmp::encode::write_bool(wr, self.bucket_creation_committed)?;
@@ -1472,6 +1509,9 @@ impl BucketMetadata {
         if self.etag_config_updated_at == OffsetDateTime::UNIX_EPOCH {
             self.etag_config_updated_at = self.created
         }
+        if self.engine_config_updated_at == OffsetDateTime::UNIX_EPOCH {
+            self.engine_config_updated_at = self.created
+        }
     }
 
     /// Replace one config payload and stamp its `*_config_updated_at` with the
@@ -1511,6 +1551,15 @@ impl BucketMetadata {
                     | BUCKET_LIFECYCLE_CONFIG
                     | BUCKET_VERSIONING_CONFIG
                     | OBJECT_LOCK_CONFIG
+                    | BUCKET_NOTIFICATION_CONFIG
+                    | BUCKET_CORS_CONFIG
+                    | BUCKET_LOGGING_CONFIG
+                    | BUCKET_WEBSITE_CONFIG
+                    | BUCKET_ACCELERATE_CONFIG
+                    | BUCKET_REQUEST_PAYMENT_CONFIG
+                    | BUCKET_ACL_CONFIG
+                    | BUCKET_DURABILITY_CONFIG
+                    | BUCKET_ETAG_CONFIG
             )
         {
             return Err(identity_config_error("managed bucket configuration is immutable or unsupported"));
@@ -1655,6 +1704,10 @@ impl BucketMetadata {
             BUCKET_ETAG_CONFIG => {
                 self.etag_config_json = data;
                 self.etag_config_updated_at = updated;
+            }
+            BUCKET_ENGINE_CONFIG => {
+                self.engine_config_json = data;
+                self.engine_config_updated_at = updated;
             }
             _ => return Err(Error::other(format!("config file not found : {config_file}"))),
         }
@@ -2077,8 +2130,8 @@ pub(crate) async fn load_bucket_metadata_parse_with_presence(
     parse: bool,
 ) -> Result<(BucketMetadata, bool)> {
     let (metadata_res, incarnation_res) = tokio::join!(
-        Box::pin(read_bucket_metadata(api.clone(), bucket)),
-        Box::pin(load_bucket_incarnation(api.clone(), bucket)),
+        read_bucket_metadata(api.clone(), bucket).boxed(),
+        load_bucket_incarnation(api.clone(), bucket).boxed(),
     );
     let (mut bm, persisted) = match metadata_res {
         Ok(res) => (res, true),
@@ -2121,7 +2174,7 @@ pub(crate) async fn load_bucket_metadata_parse_with_presence(
 
     // An absent reserved name carries only a presence result. A fabricated
     // default cannot establish a managed identity or be interpreted as General.
-    if parse && (persisted || !bucket.starts_with(BUCKET_VECTOR_STORAGE_PREFIX)) {
+    if parse && (persisted || !is_canonical_vector_storage_bucket_id(bucket)) {
         bm.parse_all_configs()?;
     }
 
@@ -2140,7 +2193,7 @@ async fn read_bucket_metadata(api: Arc<ECStore>, bucket: &str) -> Result<BucketM
 
     let file_path = bucket_metadata_path(bucket);
 
-    let data = read_config(api, &file_path).await?;
+    let data = read_config_preserve_empty(api, &file_path).await?;
 
     BucketMetadata::check_header(&data)?;
 
@@ -2167,6 +2220,7 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::bucket::metadata_test::{NOTIFICATION_QUEUE_XML, assert_notification_queue};
 
     /// rustfs/backlog#1734: `StorageError::clone` rebuilds I/O errors from
     /// their text. The unreadable-config refusal must stay typed across that
@@ -2955,8 +3009,7 @@ mod test {
         bm.object_lock_config_updated_at = OffsetDateTime::now_utc();
 
         // Add notification configuration
-        let notification_xml = r#"<NotificationConfiguration><CloudWatchConfiguration><Id>notification1</Id><Event>s3:ObjectCreated:*</Event><CloudWatchConfiguration><LogGroupName>test-log-group</LogGroupName></CloudWatchConfiguration></CloudWatchConfiguration></NotificationConfiguration>"#;
-        bm.notification_config_xml = notification_xml.as_bytes().to_vec();
+        bm.notification_config_xml = NOTIFICATION_QUEUE_XML.to_vec();
         bm.notification_config_updated_at = OffsetDateTime::now_utc();
 
         // Add replication configuration
@@ -2992,7 +3045,7 @@ mod test {
         assert!(!buf.is_empty(), "Serialized buffer should not be empty");
 
         // Test deserialization
-        let deserialized_bm = BucketMetadata::unmarshal(&buf).unwrap();
+        let mut deserialized_bm = BucketMetadata::unmarshal(&buf).unwrap();
 
         // Verify all fields are correctly serialized and deserialized
         assert_eq!(bm.name, deserialized_bm.name);
@@ -3014,6 +3067,8 @@ mod test {
         assert_eq!(bm.replication_config_xml, deserialized_bm.replication_config_xml);
         assert_eq!(bm.bucket_targets_config_json, deserialized_bm.bucket_targets_config_json);
         assert_eq!(bm.bucket_targets_config_meta_json, deserialized_bm.bucket_targets_config_meta_json);
+
+        assert_notification_queue(&mut deserialized_bm);
 
         // Verify timestamps (comparing unix timestamps to avoid precision issues)
         assert_eq!(
@@ -3121,6 +3176,39 @@ mod test {
             back.on_demand_migration_config_json, b"not-json",
             "metadata must not reinterpret application bytes"
         );
+    }
+
+    /// The engine binding is stored and returned as opaque bytes with its update time.
+    #[test]
+    fn engine_config_round_trips_and_tracks_updates() {
+        const BINDING: &[u8] = br#"{"engine":"kv-cache","config_version":1,"config":{}}"#;
+        let mut bm = BucketMetadata::new("engine-bucket");
+        assert_eq!(bm.engine_config(), None, "fresh metadata uses the object engine");
+        bm.update_config(BUCKET_ENGINE_CONFIG, BINDING.to_vec())
+            .expect("opaque engine binding is accepted");
+        let stamped = bm.engine_config_updated_at;
+        assert_ne!(stamped, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(bm.engine_config(), Some((BINDING, stamped)));
+        let back = BucketMetadata::unmarshal(&bm.marshal_msg().unwrap()).unwrap();
+        assert_eq!(back.engine_config_json, BINDING);
+        assert_eq!(back.engine_config_updated_at.unix_timestamp(), stamped.unix_timestamp());
+        assert_eq!(back.etag_config_json, bm.etag_config_json, "neighbouring entries survive the new keys");
+        bm.update_config(BUCKET_ENGINE_CONFIG, Vec::new()).unwrap();
+        assert_eq!(bm.engine_config(), None, "clearing the entry returns the bucket to the object engine");
+    }
+
+    /// A `.metadata.bin` written before the engine keys existed decodes with no binding.
+    #[test]
+    fn engine_config_absent_in_older_blob_defaults_to_object_engine() {
+        let mut bm = BucketMetadata::new("engine-legacy");
+        bm.update_config(BUCKET_ETAG_CONFIG, br#"{"algorithm":"xxh3"}"#.to_vec())
+            .unwrap();
+        let mut older = bm.clone();
+        older.engine_config_json.clear();
+        older.engine_config_updated_at = OffsetDateTime::UNIX_EPOCH;
+        let back = BucketMetadata::unmarshal(&older.marshal_msg().unwrap()).unwrap();
+        assert_eq!(back.engine_config(), None);
+        assert_eq!(back.etag_config_json, bm.etag_config_json);
     }
 
     /// rustfs/backlog#2148: a `.metadata.bin` written before the on-demand
@@ -3401,5 +3489,51 @@ mod bucket_identity_tests {
         let mut invalid = metadata;
         assert!(invalid.update_config(BUCKET_SSECONFIG, Vec::new()).is_err());
         assert!(invalid.update_config(BUCKET_TABLE_CONFIG, b"marker".to_vec()).is_err());
+        for s3_only in [
+            BUCKET_NOTIFICATION_CONFIG,
+            BUCKET_CORS_CONFIG,
+            BUCKET_LOGGING_CONFIG,
+            BUCKET_WEBSITE_CONFIG,
+            BUCKET_ACCELERATE_CONFIG,
+            BUCKET_REQUEST_PAYMENT_CONFIG,
+            BUCKET_ACL_CONFIG,
+            BUCKET_DURABILITY_CONFIG,
+            BUCKET_ETAG_CONFIG,
+        ] {
+            assert!(
+                invalid.update_config(s3_only, Vec::new()).is_err(),
+                "vector bucket must reject S3-only config {s3_only}"
+            );
+        }
+        assert!(
+            invalid
+                .update_config(BUCKET_QUOTA_CONFIG_FILE, br#"{"quota":1048576,"type":"hard"}"#.to_vec())
+                .is_ok(),
+            "vector bucket must retain internal quota config mutability"
+        );
+    }
+
+    #[test]
+    fn legacy_general_rustfs_v_bucket_stays_general_while_canonical_ids_fail_closed() {
+        let session_key = format!(".rustfs-table/{}/query-results/{}.session", Uuid::new_v4(), "a".repeat(64));
+        for legacy in [
+            "rustfs-v-prod",
+            "rustfs-v-archive",
+            "rustfs-v-UPPER0123456789012345678901234567",
+        ] {
+            assert!(!is_canonical_vector_storage_bucket_id(legacy));
+            assert!(!is_vector_pagination_session(legacy, &session_key));
+            let metadata = BucketMetadata::new(legacy);
+            assert_eq!(metadata.bucket_kind().expect("legacy general bucket"), BucketKind::General);
+        }
+        for canonical in [
+            "rustfs-v-0123456789abcdef0123456789abcdef",
+            "rustfs-v-0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(is_canonical_vector_storage_bucket_id(canonical));
+            assert!(is_vector_pagination_session(canonical, &session_key));
+            let metadata = BucketMetadata::new(canonical);
+            assert!(metadata.bucket_kind().is_err(), "unconfigured canonical ID must fail closed");
+        }
     }
 }

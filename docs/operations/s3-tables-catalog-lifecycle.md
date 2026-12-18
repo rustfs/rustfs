@@ -1,7 +1,7 @@
 # S3 Tables Catalog Lifecycle
 
 **Use this when:** disabling an object-backed table catalog, cleaning up metadata left by deleted empty tables, diagnosing catalog registration reads, or recovering an interrupted table rename.
-**Source of truth:** `rustfs/src/admin/handlers/table_catalog/config.rs`, `rustfs/src/table_catalog/store/cleanup.rs`, and `rustfs/src/table_catalog/store/registration_cache.rs`.
+**Source of truth:** `rustfs/src/admin/handlers/table_catalog/config.rs`, `crates/table-catalog/src/store/cleanup.rs`, and `crates/table-catalog/src/store/registration_cache.rs`.
 
 ## Disable A Table Catalog
 

@@ -20,6 +20,7 @@ use crate::host::SseHost;
 use crate::{LOG_COMPONENT_STORAGE, LOG_SUBSYSTEM_SSE};
 use rustfs_utils::http::headers::{AMZ_ENCRYPTION_AES, AMZ_ENCRYPTION_KMS};
 use rustfs_utils::http::object_encryption_keys::SSEType;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use tracing::debug;
 
@@ -34,6 +35,7 @@ pub(crate) struct SseConfiguration {
     pub effective_sse: String,
     /// Effective KMS key ID (after considering bucket defaults)
     pub effective_kms_key_id: Option<String>,
+    pub bucket_key_enabled: bool,
 }
 
 /// Managed SSE resolved from a bucket default encryption rule on a write path.
@@ -75,6 +77,7 @@ pub(crate) async fn prepare_sse_configuration(
     bucket: &str,
     server_side_encryption: Option<String>,
     ssekms_key_id: Option<String>,
+    bucket_key_override: Option<bool>,
 ) -> Result<Option<SseConfiguration>, SseError> {
     if let Some(server_side_encryption) = server_side_encryption.clone()
         && server_side_encryption.as_str() == AMZ_ENCRYPTION_AES
@@ -82,15 +85,30 @@ pub(crate) async fn prepare_sse_configuration(
         return Ok(Some(SseConfiguration {
             effective_sse: server_side_encryption,
             effective_kms_key_id: None,
+            bucket_key_enabled: false,
         }));
     }
 
     if let Some(server_side_encryption) = server_side_encryption.clone()
-        && let Some(ssekms_key_id) = ssekms_key_id
+        && let Some(ssekms_key_id) = ssekms_key_id.as_ref()
     {
+        let bucket_key_enabled = if server_side_encryption == AMZ_ENCRYPTION_KMS && host.bucket_key_writes_enabled() {
+            match bucket_key_override {
+                Some(enabled) => enabled,
+                // An explicit KMS key does not depend on the bucket default for
+                // encryption. An unavailable optimization must not block it.
+                None => host
+                    .bucket_encryption(bucket)
+                    .await
+                    .is_ok_and(|config| config.is_some_and(|config| config.bucket_key_enabled)),
+            }
+        } else {
+            false
+        };
         return Ok(Some(SseConfiguration {
             effective_sse: server_side_encryption,
-            effective_kms_key_id: Some(ssekms_key_id),
+            effective_kms_key_id: Some(ssekms_key_id.clone()),
+            bucket_key_enabled,
         }));
     }
 
@@ -110,6 +128,7 @@ pub(crate) async fn prepare_sse_configuration(
         // aws:kms, we must honor that — return the explicit SSE header so
         // downstream logic can try (and fail if KMS is unavailable).
         return Ok(server_side_encryption.map(|sse| SseConfiguration {
+            bucket_key_enabled: sse == AMZ_ENCRYPTION_KMS && bucket_key_override.unwrap_or(false),
             effective_sse: sse,
             effective_kms_key_id: ssekms_key_id,
         }));
@@ -149,6 +168,8 @@ pub(crate) async fn prepare_sse_configuration(
     });
 
     Ok(Some(SseConfiguration {
+        bucket_key_enabled: effective_sse == AMZ_ENCRYPTION_KMS
+            && bucket_key_override.unwrap_or(bucket_encryption.bucket_key_enabled),
         effective_sse,
         effective_kms_key_id,
     }))
@@ -174,6 +195,7 @@ pub(crate) struct WriteSchemeHeaders<'a> {
     pub(crate) server_side_encryption: Option<String>,
     pub(crate) ssekms_key_id: Option<String>,
     pub(crate) ssekms_context: Option<&'a HashMap<String, String>>,
+    pub(crate) bucket_key_override: Option<bool>,
     pub(crate) sse_customer_algorithm: Option<String>,
     pub(crate) sse_customer_key: Option<String>,
     pub(crate) sse_customer_key_md5: Option<String>,
@@ -185,7 +207,10 @@ pub(crate) enum WriteScheme {
     /// `AES256`: the server chooses the wrapping key and the caller names none.
     SseS3,
     /// `aws:kms`, under the key the request or the bucket default named, if either did.
-    SseKms { key_id: Option<String> },
+    SseKms {
+        key_id: Option<String>,
+        bucket_key_enabled: bool,
+    },
     /// A key the client supplies; only its MD5 is ever stored.
     SseC {
         algorithm: String,
@@ -232,7 +257,14 @@ pub(crate) async fn resolve_write_scheme(
         return Ok(Some(WriteScheme::SseC { algorithm, key, key_md5 }));
     }
 
-    let Some(config) = prepare_sse_configuration(host, bucket, headers.server_side_encryption, headers.ssekms_key_id).await?
+    let Some(config) = prepare_sse_configuration(
+        host,
+        bucket,
+        headers.server_side_encryption,
+        headers.ssekms_key_id,
+        headers.bucket_key_override,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -246,6 +278,7 @@ pub(crate) async fn resolve_write_scheme(
         }
         AMZ_ENCRYPTION_KMS => Some(WriteScheme::SseKms {
             key_id: config.effective_kms_key_id,
+            bucket_key_enabled: config.bucket_key_enabled,
         }),
         _ => None,
     })
@@ -269,16 +302,16 @@ pub(crate) fn managed_sse_type(server_side_encryption: &str) -> SSEType {
 /// literal `default` would silently escape any policy narrowed to real key
 /// ids. The literal remains only as the last resort when no service is
 /// running, matching what the legacy write path recorded implicitly.
-pub(crate) async fn resolve_stored_kms_key_id(host: &dyn SseHost, stored: Option<String>) -> String {
+pub(crate) async fn resolve_stored_kms_key_id<'a>(host: &dyn SseHost, stored: Option<&'a str>) -> Cow<'a, str> {
     if let Some(key_id) = stored {
-        return key_id;
+        return Cow::Borrowed(key_id);
     }
     if let Some(service) = host.encryption_service().await
         && let Some(key_id) = service.get_default_key_id()
     {
-        return key_id.clone();
+        return Cow::Owned(key_id.clone());
     }
-    "default".to_string()
+    Cow::Borrowed("default")
 }
 
 /// Check if the server_side_encryption is a managed SSE type (SSE-S3 or SSE-KMS)

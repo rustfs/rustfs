@@ -145,7 +145,7 @@ def imports(rel):
 LISTING_ANCHOR = "    pub async fn execute_list_objects_v2("
 bu_state, bu_files = state("bucket usecase", f"{APP}/bucket_usecase.rs", f"{APP}/bucket_usecase", LISTING_ANCHOR)
 mu_state, mu_files = state("multipart usecase", f"{APP}/multipart_usecase.rs", f"{APP}/multipart_usecase",
-                           "pub async fn execute_complete_multipart_upload(")
+                           "async fn execute_complete_multipart_upload(")
 
 # Bucket usecase: the TRACE hot span either moves into listing.rs (unsplit) or
 # already lives in a real split file.
@@ -279,6 +279,10 @@ PROTOCOL_NEIGHBOR
 cat >"$FX/rustfs/src/app/protocol_client_layer_probe.rs" <<'PROTOCOL_REVERSE'
 use crate::protocols::client::ProtocolStorageClient;
 use crate::protocols::ProtocolStorageClient;
+use crate::{
+    admin::{AdminRequest as Request, AdminResponse},
+    storage::s3_api::*,
+};
 PROTOCOL_REVERSE
 LAYER_OUT="$FX/.layer.out"
 if (cd "$FX" && ./scripts/check_layer_dependencies.sh) >"$LAYER_OUT" 2>&1; then
@@ -291,6 +295,9 @@ expect_silent "$LAYER_OUT" "dep|rustfs/src/protocols/client/layer_probe.rs|" "pr
 expect_reported "$LAYER_OUT" "dep|rustfs/src/protocols/client_helper.rs|infra->app|" "crate::app::RequestEnvelope" "neighboring protocol helper remains infrastructure"
 expect_reported "$LAYER_OUT" "dep|rustfs/src/app/protocol_client_layer_probe.rs|app->interface|" "crate::protocols::client::ProtocolStorageClient" "app cannot import the protocol client module"
 expect_reported "$LAYER_OUT" "dep|rustfs/src/app/protocol_client_layer_probe.rs|app->interface|" "crate::protocols::ProtocolStorageClient" "app cannot import the protocol client re-export"
+expect_reported "$LAYER_OUT" "dep|rustfs/src/app/protocol_client_layer_probe.rs|app->interface|" "crate::admin::AdminRequest" "a nested alias keeps the original import"
+expect_reported "$LAYER_OUT" "dep|rustfs/src/app/protocol_client_layer_probe.rs|app->interface|" "crate::admin::AdminResponse" "a nested alias keeps later imports in its group"
+expect_reported "$LAYER_OUT" "dep|rustfs/src/app/protocol_client_layer_probe.rs|app->interface|" "crate::storage::s3_api" "the next group item keeps its layer"
 
 # --- logging hot span --------------------------------------------------------
 LOG_OUT="$FX/.logging.out"

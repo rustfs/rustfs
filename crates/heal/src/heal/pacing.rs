@@ -1,6 +1,7 @@
 // Copyright 2026 RustFS Team
 // Licensed under the Apache License, Version 2.0.
 
+use crate::sys::{HealClock as _, HealInstant, HealRuntime};
 use crate::{Error, Result};
 use rustfs_concurrency::{
     WorkloadAdmissionSnapshotProvider,
@@ -14,13 +15,13 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::Mutex as AsyncMutex, time::Instant};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct PacingState {
     throttled: bool,
-    low_since: Option<Instant>,
+    low_since: Option<HealInstant>,
 }
 
 pub(crate) enum PacingDecision {
@@ -37,16 +38,29 @@ pub(crate) struct ForegroundPacing {
     write_high: usize,
     pause: Duration,
     source: HealRequestSource,
+    runtime: HealRuntime,
     state: Arc<AsyncMutex<PacingState>>,
 }
 
 impl ForegroundPacing {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         provider: Arc<dyn WorkloadAdmissionSnapshotProvider + Send + Sync>,
         read_high: usize,
         write_high: usize,
         pause: Duration,
         source: HealRequestSource,
+    ) -> Option<Self> {
+        Self::with_runtime(provider, read_high, write_high, pause, source, HealRuntime::default())
+    }
+
+    pub(crate) fn with_runtime(
+        provider: Arc<dyn WorkloadAdmissionSnapshotProvider + Send + Sync>,
+        read_high: usize,
+        write_high: usize,
+        pause: Duration,
+        source: HealRequestSource,
+        runtime: HealRuntime,
     ) -> Option<Self> {
         if (read_high == 0 && write_high == 0) || pause.is_zero() {
             return None;
@@ -57,8 +71,13 @@ impl ForegroundPacing {
             write_high: write_high.min(100),
             pause: pause.min(Duration::from_secs(1)),
             source,
+            runtime,
             state: Arc::new(AsyncMutex::new(PacingState::default())),
         })
+    }
+
+    pub(crate) fn runtime(&self) -> &HealRuntime {
+        &self.runtime
     }
 
     /// Fresh, nonblocking decision while the caller owns actual page capacity.
@@ -105,7 +124,7 @@ impl ForegroundPacing {
         } else if state.throttled {
             let low = |high: usize| if high == 0 { 0 } else { (high * 3 / 4).max(1) };
             if foreground_pressure(&snapshot, low(self.read_high), low(self.write_high)).is_none() {
-                let now = Instant::now();
+                let now = self.runtime.now_instant();
                 let since = state.low_since.get_or_insert(now);
                 if now.duration_since(*since) >= self.pause.saturating_mul(4) {
                     state.throttled = false;
@@ -128,7 +147,7 @@ impl ForegroundPacing {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::TaskCancelled),
-            _ = tokio::time::sleep(self.pause) => Ok(true),
+            _ = self.runtime.sleep(self.pause) => Ok(true),
         }
     }
 }
@@ -145,18 +164,26 @@ pub(crate) struct HealPageRate {
     base_concurrency: usize,
     /// 0 = full base concurrency; each SlowDown increases the reduction.
     slow_down_step: AtomicU32,
-    slow_down_until: std::sync::Mutex<Option<Instant>>,
+    slow_down_until: std::sync::Mutex<Option<HealInstant>>,
     foreground: Option<ForegroundPacing>,
+    runtime: HealRuntime,
 }
 
 impl HealPageRate {
     /// Always-on controller. Foreground yield is optional; SlowDown control is not.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(base_concurrency: usize, foreground: Option<ForegroundPacing>) -> Self {
+        let runtime = foreground.as_ref().map(|pacer| pacer.runtime().clone()).unwrap_or_default();
+        Self::with_runtime(base_concurrency, foreground, runtime)
+    }
+
+    pub(crate) fn with_runtime(base_concurrency: usize, foreground: Option<ForegroundPacing>, runtime: HealRuntime) -> Self {
         Self {
             base_concurrency: base_concurrency.max(1),
             slow_down_step: AtomicU32::new(0),
             slow_down_until: std::sync::Mutex::new(None),
             foreground,
+            runtime,
         }
     }
 
@@ -186,7 +213,7 @@ impl HealPageRate {
         // exponent 1 (2s), not exponent 0 (1s).
         let step = self.slow_down_step.fetch_add(1, Ordering::Relaxed).saturating_add(1).min(8);
         let delay = Self::backoff(step);
-        let ready = Instant::now() + delay;
+        let ready = self.runtime.now_instant() + delay;
         if let Ok(mut until) = self.slow_down_until.lock()
             && until.is_none_or(|current| current < ready)
         {
@@ -198,12 +225,13 @@ impl HealPageRate {
     /// A same-page success must not undo the reduction while the pass is still
     /// in the rate-limited window (the page semaphore is fixed until the next page).
     fn observe_success(&self) {
+        let now = self.runtime.now_instant();
         let cooling = self
             .slow_down_until
             .lock()
             .ok()
             .and_then(|until| *until)
-            .is_some_and(|ready| ready > Instant::now());
+            .is_some_and(|ready| ready > now);
         if cooling {
             return;
         }
@@ -242,12 +270,13 @@ impl HealPageRate {
     }
 
     async fn wait_slow_down(&self, cancel: &CancellationToken) -> Result<()> {
+        let now = self.runtime.now_instant();
         let delay = self
             .slow_down_until
             .lock()
             .ok()
             .and_then(|until| *until)
-            .map(|ready| ready.saturating_duration_since(Instant::now()));
+            .map(|ready| ready.saturating_duration_since(now));
         let Some(delay) = delay else {
             return Ok(());
         };
@@ -257,7 +286,7 @@ impl HealPageRate {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::TaskCancelled),
-            _ = tokio::time::sleep(delay) => Ok(()),
+            _ = self.runtime.sleep(delay) => Ok(()),
         }
     }
 
@@ -307,6 +336,7 @@ mod tests {
     use super::*;
     use rustfs_concurrency::WorkloadClass;
     use std::sync::atomic::Ordering;
+    use tokio::time::Instant;
 
     #[tokio::test(start_paused = true)]
     async fn heal_page_rate_first_slow_down_waits_two_seconds() {

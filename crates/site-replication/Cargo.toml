@@ -1,0 +1,79 @@
+# Copyright 2024 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "rustfs-site-replication"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+homepage.workspace = true
+description = "Site-replication state, peer transport, retry queue, repair state machine, decommissioning contract, and broadcast hooks for RustFS."
+keywords = ["site-replication", "replication", "s3", "rustfs"]
+categories = ["network-programming"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+fips = ["rustls/fips", "rustfs-signer/fips", "rustfs-tls-runtime/fips"]
+# Cross-crate test seams used by `rustfs` unit tests. Never enable in a release build.
+test-util = []
+
+[dependencies]
+# Zero direct dependency on `rustfs-ecstore`, `rustfs-iam`, `rustfs-scanner`, or `s3s`:
+# all server/storage/IAM/notification access arrives through `SiteReplicationHost`.
+rustfs-config = { workspace = true }
+rustfs-crypto = { workspace = true }
+rustfs-gateway-types = { workspace = true }
+rustfs-lifecycle = { workspace = true }
+rustfs-madmin = { workspace = true }
+rustfs-policy = { workspace = true }
+rustfs-replication = { workspace = true }
+rustfs-s3-types = { workspace = true }
+rustfs-signer = { workspace = true }
+rustfs-tls-runtime = { workspace = true }
+rustfs-utils = { workspace = true, features = ["egress", "http"] }
+
+async-trait = { workspace = true }
+base64-simd = { workspace = true }
+futures = { workspace = true }
+hmac = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true }
+jiff = { workspace = true, features = ["serde"] }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "json"] }
+rustls = { workspace = true, default-features = false, features = ["aws-lc-rs", "logging", "tls12", "prefer-post-quantum", "std"] }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+time = { workspace = true, features = ["parsing", "formatting", "serde", "macros"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v5", "fast-rng", "macro-diagnostics"] }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+serial_test = { workspace = true }
+temp-env = { workspace = true, features = ["async_closure"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }
+tokio-rustls = { workspace = true, default-features = false, features = ["logging", "tls12", "aws-lc-rs"] }
+
+[lib]
+doctest = false

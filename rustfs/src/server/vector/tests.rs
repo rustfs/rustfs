@@ -93,6 +93,21 @@ fn presigned_routing_uses_the_decoded_credential_name_and_scope() {
     }
 }
 
+#[test]
+fn authorization_header_with_non_ascii_bytes_does_not_claim_vector_service() {
+    for raw in [
+        "AWS4-HMAC-SHA256 Credential=test/20261121/us-east-1/s3vectors/aws4_request, Signature=é".as_bytes(),
+        "AWS4-HMAC-SHA256 Bad=é, Credential=test/20261121/us-east-1/s3vectors/aws4_request".as_bytes(),
+        b"AWS4-HMAC-SHA256 Credential=test/20261121/us-east-1/s3vectors/aws4_request, Bad=\xff",
+    ] {
+        let mut request = http::Request::builder().uri("/ListVectorBuckets").body(()).unwrap();
+        request
+            .headers_mut()
+            .insert(http::header::AUTHORIZATION, http::HeaderValue::from_bytes(raw).unwrap());
+        assert!(!claims_vector_service(&request));
+    }
+}
+
 #[tokio::test]
 async fn pre_readiness_dispatch_returns_service_unavailable() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -186,26 +201,30 @@ async fn production_dispatch_routes_vector_requests_to_vector_gateway() {
         .format(&time::format_description::parse_borrowed::<2>("[year][month][day]T[hour][minute][second]Z").unwrap())
         .unwrap();
     let stamp = AmzDate::parse(&date).unwrap();
-    let scope = SigningScope::new(stamp.day(), &region, SigService::S3Vectors).unwrap();
-    let mut signer = SigV4Signer::new(SigningCredentials::new("vector-test-root", b"vector-test-root-secret").unwrap(), scope);
-    let signing = SigningRequest::new(
-        &Method::POST,
-        "/ListVectorBuckets",
-        "",
-        &headers,
-        accepted.host().raw_for_signing(),
-        PayloadMode::ExactSha256(Sha256::digest(body).into()),
-        stamp,
-    );
-    let signed = signer.sign_headers(&signing).unwrap();
-    let mut request = http::Request::builder()
-        .method(Method::POST)
-        .uri(signed.target())
-        .header(http::header::CONTENT_LENGTH, body.len());
-    for (name, value) in signed.headers() {
-        request = request.header(name, value);
-    }
-    let mut request = request.body(Full::new(bytes::Bytes::from_static(body))).unwrap();
+    let signed_post = |service, path: &str| {
+        let scope = SigningScope::new(stamp.day(), &region, service).unwrap();
+        let mut signer =
+            SigV4Signer::new(SigningCredentials::new("vector-test-root", b"vector-test-root-secret").unwrap(), scope);
+        let signing = SigningRequest::new(
+            &Method::POST,
+            path,
+            "",
+            &headers,
+            accepted.host().raw_for_signing(),
+            PayloadMode::ExactSha256(Sha256::digest(body).into()),
+            stamp,
+        );
+        let signed = signer.sign_headers(&signing).unwrap();
+        let mut request = http::Request::builder()
+            .method(Method::POST)
+            .uri(signed.target())
+            .header(http::header::CONTENT_LENGTH, body.len());
+        for (name, value) in signed.headers() {
+            request = request.header(name, value);
+        }
+        request.body(Full::new(bytes::Bytes::from_static(body))).unwrap()
+    };
+    let mut request = signed_post(SigService::S3Vectors, "/ListVectorBuckets");
     request
         .extensions_mut()
         .insert(crate::app::storage_api::vector_usecase::RequestContext::fallback());
@@ -253,9 +272,17 @@ async fn production_dispatch_routes_vector_requests_to_vector_gateway() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{scope}");
     }
+    let response = dispatch
+        .ready()
+        .await
+        .unwrap()
+        .call(signed_post(SigService::S3, "/UpdateMetadataConfiguration"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     release.send(()).expect("Vector request is still waiting");
     let response = vector_response.await.unwrap();
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/json");
     let bytes = response.into_body().collect().await.unwrap().to_bytes();

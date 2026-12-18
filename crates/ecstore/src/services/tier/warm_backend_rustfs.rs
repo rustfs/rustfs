@@ -51,11 +51,8 @@ pub struct WarmBackendRustFS(WarmBackendS3);
 
 impl WarmBackendRustFS {
     pub async fn new(conf: &TierRustFS, tier: &str) -> Result<Self, std::io::Error> {
-        // This provider reports endpoint problems with its own wording (and keeps the
-        // `url::ParseError` as the io::Error source) while the shared constructor carries the
-        // MinIO-derived texts. Unifying the two is a separate change, so the endpoint is
-        // pre-validated here, after the credential and bucket checks so the order in which the
-        // shared constructor would report the same failures is preserved.
+        // Check credentials and bucket before parsing the endpoint to preserve error order.
+        // Parsing here keeps the RustFS tier's error message and its url::ParseError source.
         if conf.access_key.is_empty() || conf.secret_key.is_empty() {
             return Err(std::io::Error::other("both access and secret keys are required"));
         }

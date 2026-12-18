@@ -65,8 +65,8 @@ pub(crate) use decision::{
 #[cfg(test)]
 pub(crate) use discovery::request_root_access_key;
 pub(crate) use discovery::{
-    log_list_buckets_iam_implicit_deny, prepare_list_buckets_iam_authorization, query_list_buckets_permission,
-    s3_action_potential,
+    log_list_buckets_iam_explicit_deny, log_list_buckets_iam_implicit_deny, prepare_list_buckets_iam_authorization,
+    query_list_buckets_permission, s3_action_potential,
 };
 pub(crate) use guards::{
     BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard, OdmReadGenerationGuard,

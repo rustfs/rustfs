@@ -271,6 +271,14 @@ CompleteMultipartUpload. The patched tests assert rejection without replacing
 object contents, successful creation after a delete marker, and the existing
 `If-Match` checks. No conditional-write tests are excluded.
 
+### Bucket policy status
+
+The three policy status cases distinguish a missing policy from a private one.
+The [S3 error reference](https://docs.aws.amazon.com/AWSJavaScriptSDK/latest/AWS/S3.html)
+lists `NoSuchBucketPolicy` as HTTP 404. The patch checks that response before
+the first PUT and after DELETE. It checks `IsPublic=false` on a stored deny-only
+policy and keeps the existing public and conditional policy checks.
+
 ### Custom Configuration Files
 
 ```bash

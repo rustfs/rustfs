@@ -19,7 +19,7 @@ RustFS validates every operator-configured outbound destination to close a serve
 | OIDC discovery, JWKS, and token requests | Full policy | Direct requests enforce target DNS filtering; requests routed via `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` validate the target URL up front and enforce proxy-hop egress rules (see below). Startup logs `OIDC provider discovery blocked by outbound policy` naming either the origin to allowlist or the rejected proxy (`crates/iam/src/oidc/provider.rs`, `crates/iam/src/oidc/transport.rs`) |
 | Object Lambda targets | Full policy | `rustfs/src/admin/router.rs` `outbound_policy` |
 | Bucket replication targets and on-demand migration sources | Storage endpoint policy | Filters the configured URL and DNS answers. Private storage addresses are supported. Loopback requires `RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET=true`. |
-| Site replication peers | Literal check | `rustfs/src/site_replication/mod.rs` |
+| Site replication peers | Literal check | `crates/site-replication/src/transport.rs` |
 | Self-hosted S3, MinIO and RustFS tiers | Storage endpoint policy | Checks DNS answers on each connection. RustFS also has a debug-only loopback setting. |
 | Azure Blob, Aliyun, legacy Azure, Tencent, Huawei and R2 tiers | Full policy | Filters DNS on direct connections. Private virtual-hosted tiers need exact origins for both the endpoint and the bucket hostname, including any non-default port. Wasabi requires its canonical provider endpoint. |
 | Native GCS tier | Fixed service endpoint | Both data and control clients use `https://storage.googleapis.com`. Omit the tier endpoint or specify that HTTPS origin. The Google SDK manages DNS for this origin. |

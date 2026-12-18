@@ -12,8 +12,57 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::http::{is_internal_key, is_minio_header, is_rustfs_header};
+use crate::http::{
+    AMZ_META_UNENCRYPTED_CONTENT_LENGTH, AMZ_META_UNENCRYPTED_CONTENT_MD5,
+    header_compat::{MINIO_ENCRYPTION_PREFIX, RUSTFS_ENCRYPTION_PREFIX},
+    is_internal_key, is_minio_header, is_rustfs_header,
+    metadata_compat::starts_with_ignore_ascii_case,
+};
 use std::collections::HashMap;
+
+/// User metadata namespaces accepted in object metadata.
+pub const USER_METADATA_PREFIXES: &[&str] = &["x-amz-meta-", "x-rustfs-meta-", "x-minio-meta-"];
+/// Internal keys persisted by early versions under the S3 metadata prefix.
+pub const LEGACY_INTERNAL_METADATA_PREFIX: &str = "x-amz-meta-internal-";
+
+/// Return the S3 response name of one stored user metadata key.
+///
+/// Accepts both native bare keys and the namespaced forms already supported by
+/// object reads. Copying consumers can keep the original stored key after
+/// classifying it with this function.
+pub fn s3_user_metadata_key(key: &str) -> Option<&str> {
+    const RESPONSE_HEADERS: &[&str] = &[
+        "content-type",
+        "content-disposition",
+        "content-encoding",
+        "content-language",
+        "cache-control",
+        "expires",
+        "etag",
+    ];
+
+    if starts_with_ignore_ascii_case(key, LEGACY_INTERNAL_METADATA_PREFIX)
+        || key.eq_ignore_ascii_case(AMZ_META_UNENCRYPTED_CONTENT_MD5)
+        || key.eq_ignore_ascii_case(AMZ_META_UNENCRYPTED_CONTENT_LENGTH)
+    {
+        return None;
+    }
+    for prefix in USER_METADATA_PREFIXES {
+        if starts_with_ignore_ascii_case(key, prefix) {
+            let user_key = &key[prefix.len()..];
+            return (!user_key.is_empty()).then_some(user_key);
+        }
+    }
+    if is_internal_key(key)
+        || starts_with_ignore_ascii_case(key, RUSTFS_ENCRYPTION_PREFIX)
+        || starts_with_ignore_ascii_case(key, MINIO_ENCRYPTION_PREFIX)
+        || starts_with_ignore_ascii_case(key, "x-amz-")
+        || RESPONSE_HEADERS.iter().any(|header| key.eq_ignore_ascii_case(header))
+    {
+        return None;
+    }
+    Some(key)
+}
 
 /// Extract user-defined metadata keys from object metadata.
 ///
@@ -128,6 +177,27 @@ pub fn extract_user_defined_metadata(metadata: &HashMap<String, String>) -> Hash
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s3_user_metadata_key_accepts_bare_and_prefixed_storage() {
+        for (stored, expected) in [
+            ("fixture", "fixture"),
+            ("X-Amz-Meta-content-type", "content-type"),
+            ("x-rustfs-meta-caption", "caption"),
+            ("x-minio-meta-description", "description"),
+        ] {
+            assert_eq!(s3_user_metadata_key(stored), Some(expected));
+        }
+        for stored in [
+            "Content-Type",
+            "X-Amz-Meta-Internal-Example",
+            "X-RustFS-Internal-Example",
+            "X-Minio-Encryption-Iv",
+            AMZ_META_UNENCRYPTED_CONTENT_LENGTH,
+        ] {
+            assert_eq!(s3_user_metadata_key(stored), None);
+        }
+    }
 
     #[test]
     fn test_extract_user_defined_metadata_basic() {

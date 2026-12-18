@@ -15,6 +15,7 @@
 use crate::admin::{
     handlers::health,
     router::{AdminOperation, S3Router},
+    storage_api::replication::{AUDITED_REPLICA_REPAIR_PATH, REPLICA_TAG_REPAIR_PATH},
 };
 use crate::server::{
     ADMIN_PREFIX, HEALTH_PREFIX, HEALTH_READY_PATH, MINIO_ADMIN_PREFIX, PROFILE_CPU_PATH, PROFILE_MEMORY_PATH,
@@ -116,6 +117,8 @@ fn registered_admin_router() -> S3Router<AdminOperation> {
 
 fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
     vec![
+        admin_route_sample(Method::GET, "/v4/buckets/{bucket}/lifecycle/hourly", "/v4/buckets/cache/lifecycle/hourly"),
+        admin_route_sample(Method::PUT, "/v4/buckets/{bucket}/lifecycle/hourly", "/v4/buckets/cache/lifecycle/hourly"),
         admin_route(Method::POST, "/v3/plugin-delegations"),
         admin_route_sample(Method::GET, "/v3/plugin-delegations/{id}", "/v3/plugin-delegations/test-delegation"),
         admin_route_sample(
@@ -272,6 +275,17 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route_sample(Method::GET, "/v3/tier/{tier}", "/v3/tier/HOT"),
         admin_route_sample(Method::GET, "/v3/tier/{tier}/deletion-check", "/v3/tier/HOT/deletion-check"),
         admin_route_sample(Method::POST, "/v3/tier/{tier}/cleanup-retry", "/v3/tier/HOT/cleanup-retry"),
+        admin_route_sample(Method::GET, "/v3/tier/{tier}/mutation", "/v3/tier/HOT/mutation"),
+        admin_route_sample(
+            Method::GET,
+            "/v3/tier/{tier}/mutations/{mutation_id}",
+            "/v3/tier/HOT/mutations/00000000-0000-4000-8000-000000000001",
+        ),
+        admin_route_sample(
+            Method::DELETE,
+            "/v3/tier/{tier}/mutations/{mutation_id}",
+            "/v3/tier/HOT/mutations/00000000-0000-4000-8000-000000000001",
+        ),
         admin_route_sample(Method::DELETE, "/v3/tier/{tiername}", "/v3/tier/HOT"),
         admin_route(Method::PUT, "/v3/tier"),
         admin_route_sample(Method::POST, "/v3/tier/{tiername}", "/v3/tier/HOT"),
@@ -389,6 +403,9 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         ),
         admin_route(Method::GET, "/v3/module-switches"),
         admin_route(Method::PUT, "/v3/module-switches"),
+        admin_route(Method::GET, "/v3/storage-units"),
+        admin_route(Method::PUT, "/v3/storage-units"),
+        admin_route(Method::GET, "/v3/version-check"),
         admin_route(Method::GET, "/v4/cluster/snapshot"),
         admin_route(Method::GET, "/v4/extensions/catalog"),
         admin_route(Method::GET, "/v4/extensions/instances"),
@@ -410,6 +427,18 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::DELETE, "/v3/remove-remote-target"),
         admin_route(Method::POST, "/v3/replication/diff"),
         admin_route(Method::GET, "/v3/replication/mrf"),
+        admin_route(Method::GET, "/v3/replication/legacy-metadata"),
+        admin_route(Method::POST, "/v3/replication/legacy-metadata"),
+        admin_route_sample(
+            Method::POST,
+            "/v3/replication/replica-tags/{bucket}",
+            "/v3/replication/replica-tags/demo-bucket",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v3/replication/replica-metadata/{bucket}",
+            "/v3/replication/replica-metadata/demo-bucket",
+        ),
         // S3-shaped extension routes (handlers::s3_extension), keyed `?<sub-resource>/<bucket>`.
         route_sample(Method::PUT, "?replication-reset/{bucket}", "?replication-reset/demo-bucket"),
         route_sample(Method::GET, "?replication-reset-status/{bucket}", "?replication-reset-status/demo-bucket"),
@@ -1111,6 +1140,9 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::GET, &admin_path("/v3/audit/target/list"));
     assert_route(&router, Method::GET, &admin_path("/v3/module-switches"));
     assert_route(&router, Method::PUT, &admin_path("/v3/module-switches"));
+    assert_route(&router, Method::GET, &admin_path("/v3/storage-units"));
+    assert_route(&router, Method::PUT, &admin_path("/v3/storage-units"));
+    assert_route(&router, Method::GET, &admin_path("/v3/version-check"));
     assert_route(&router, Method::GET, &admin_path("/v4/cluster/snapshot"));
     assert_route(&router, Method::GET, &admin_path("/v4/extensions/catalog"));
     assert_route(&router, Method::GET, &admin_path("/v4/extensions/instances"));
@@ -1546,6 +1578,10 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::PUT, &admin_path("/v3/set-remote-target"));
     assert_route(&router, Method::POST, &admin_path("/v3/replication/diff"));
     assert_route(&router, Method::GET, &admin_path("/v3/replication/mrf"));
+    assert_route(&router, Method::GET, &admin_path("/v3/replication/legacy-metadata"));
+    assert_route(&router, Method::POST, &admin_path("/v3/replication/legacy-metadata"));
+    assert_route(&router, Method::POST, &format!("{REPLICA_TAG_REPAIR_PATH}/destination"));
+    assert_route(&router, Method::POST, &format!("{AUDITED_REPLICA_REPAIR_PATH}/destination"));
     assert_route(&router, Method::POST, &admin_path("/v3/start-job"));
     assert_route(&router, Method::GET, &admin_path("/v3/list-jobs"));
     assert_route(&router, Method::GET, &admin_path("/v3/status-job"));
@@ -1624,6 +1660,9 @@ fn test_admin_alias_paths_match_existing_admin_routes() {
         (Method::GET, compat_admin_alias_path("/v3/audit/target/list")),
         (Method::GET, compat_admin_alias_path("/v3/module-switches")),
         (Method::PUT, compat_admin_alias_path("/v3/module-switches")),
+        (Method::GET, compat_admin_alias_path("/v3/storage-units")),
+        (Method::PUT, compat_admin_alias_path("/v3/storage-units")),
+        (Method::GET, compat_admin_alias_path("/v3/version-check")),
         (Method::PUT, compat_admin_alias_path("/v3/audit/target/audit_webhook/test-audit")),
         (Method::DELETE, compat_admin_alias_path("/v3/audit/target/audit_webhook/test-audit/reset")),
         (Method::POST, compat_admin_alias_path("/v3/heal/")),
@@ -1773,13 +1812,14 @@ fn test_replication_diff_body_read_errors_are_not_ignored() {
     );
 
     assert!(
-        handler_block.contains("read_compatible_admin_body("),
+        handler_block.contains("read_optional_compatible_admin_body("),
         "replication diff must read the optional body through the compatible admin payload reader"
     );
 
     // Anchor on the call itself: rustfmt may wrap the `let` binding onto two
     // lines, which must not change what this contract checks.
-    let body_read_block = extract_block_between_markers(handler_block, "read_compatible_admin_body(", "if prefix.is_empty()");
+    let body_read_block =
+        extract_block_between_markers(handler_block, "read_optional_compatible_admin_body(", "if prefix.is_empty()");
     assert!(
         body_read_block.contains(".await?;"),
         "replication diff must fail closed when body read or MinIO-compatible decryption fails"

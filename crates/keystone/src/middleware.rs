@@ -159,6 +159,22 @@ pub struct KeystoneAuthMiddleware<S> {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, BoxError>;
+type BoxResponseMapper<B, E> = fn(Result<Response<B>, E>) -> Result<Response<BoxBody>, E>;
+type KeystoneScopedFuture<F, B, E> =
+    futures::future::Map<tokio::task::futures::TaskLocalFuture<Option<Credentials>, F>, BoxResponseMapper<B, E>>;
+type KeystoneBoxFuture<E> = Pin<Box<dyn Future<Output = Result<Response<BoxBody>, E>> + Send>>;
+
+fn box_keystone_response<B, E>(res: Result<Response<B>, E>) -> Result<Response<BoxBody>, E>
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError> + Send + 'static,
+{
+    res.map(|resp| {
+        let (parts, body) = resp.into_parts();
+        let body: BoxBody = body.map_err(Into::into).boxed_unsync();
+        Response::from_parts(parts, body)
+    })
+}
 
 impl<S, ReqBody, B> Service<Request<ReqBody>> for KeystoneAuthMiddleware<S>
 where
@@ -171,99 +187,93 @@ where
 {
     type Response = Response<BoxBody>;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = futures::future::Either<KeystoneScopedFuture<S::Future, B, S::Error>, KeystoneBoxFuture<S::Error>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, mut req: Request<ReqBody>) -> Self::Future {
+        use futures::FutureExt as _;
+
         req.extensions_mut().remove::<KeystoneRequestIdentity>();
-        let keystone_auth = self.keystone_auth.clone();
+        let Some(keystone_auth) = self.keystone_auth.as_ref() else {
+            debug!("Keystone middleware: No provider configured, passing through");
+            let inner_fut = KEYSTONE_CREDENTIALS.sync_scope(None, || self.inner.call(req));
+            let scoped = KEYSTONE_CREDENTIALS.scope(None, inner_fut);
+            let map_fn: BoxResponseMapper<B, S::Error> = box_keystone_response;
+            return futures::future::Either::Left(scoped.map(map_fn));
+        };
+
+        let Some(token) = extract_keystone_token(req.headers()).map(str::to_owned) else {
+            debug!("Keystone middleware: No Keystone token header, passing through to S3 auth");
+            let inner_fut = KEYSTONE_CREDENTIALS.sync_scope(None, || self.inner.call(req));
+            let scoped = KEYSTONE_CREDENTIALS.scope(None, inner_fut);
+            let map_fn: BoxResponseMapper<B, S::Error> = box_keystone_response;
+            return futures::future::Either::Left(scoped.map(map_fn));
+        };
+
+        let keystone_auth = Arc::clone(keystone_auth);
         let mut inner = self.inner.clone();
 
-        Box::pin(async move {
-            // Check if Keystone is enabled
-            let keystone_auth = match keystone_auth {
-                Some(auth) => auth,
-                None => {
-                    // No Keystone configured, pass through to normal authentication
-                    debug!("Keystone middleware: No provider configured, passing through");
-                    let resp = KEYSTONE_CREDENTIALS.scope(None, async move { inner.call(req).await }).await?;
+        futures::future::Either::Right(Box::pin(async move {
+            debug!("Keystone middleware: Found Keystone token header, validating");
+
+            // Validate token with Keystone
+            match keystone_auth.authenticate_with_token_and_proof(&token).await {
+                Ok((credentials, proof)) => {
+                    // Authentication successful!
+                    info!("Keystone middleware: Authentication successful for user: {}", credentials.parent_user);
+
+                    req.extensions_mut().insert(KeystoneRequestIdentity::new(
+                        Arc::clone(&keystone_auth),
+                        proof,
+                        credentials.clone(),
+                    ));
+
+                    // Store credentials in task-local storage and continue processing
+                    // The auth handlers will retrieve these credentials when needed
+                    let resp = KEYSTONE_CREDENTIALS
+                        .scope(Some(credentials), async move { inner.call(req).await })
+                        .await?;
                     let (parts, body) = resp.into_parts();
                     let body: BoxBody = body.map_err(Into::into).boxed_unsync();
-                    return Ok(Response::from_parts(parts, body));
+                    Ok(Response::from_parts(parts, body))
                 }
-            };
+                Err(e) => {
+                    // Authentication failed - return 401 Unauthorized immediately
+                    // Per Q5.A: Return 401 immediately, no fallback to local auth
+                    warn!("Keystone middleware: Authentication failed: {}", e);
 
-            let token = extract_keystone_token(req.headers());
-
-            if let Some(token) = token {
-                debug!("Keystone middleware: Found Keystone token header, validating");
-
-                // Validate token with Keystone
-                match keystone_auth.authenticate_with_token_and_proof(token).await {
-                    Ok((credentials, proof)) => {
-                        // Authentication successful!
-                        info!("Keystone middleware: Authentication successful for user: {}", credentials.parent_user);
-
-                        req.extensions_mut().insert(KeystoneRequestIdentity::new(
-                            Arc::clone(&keystone_auth),
-                            proof,
-                            credentials.clone(),
-                        ));
-
-                        // Store credentials in task-local storage and continue processing
-                        // The auth handlers will retrieve these credentials when needed
-                        let resp = KEYSTONE_CREDENTIALS
-                            .scope(Some(credentials), async move { inner.call(req).await })
-                            .await?;
-                        let (parts, body) = resp.into_parts();
-                        let body: BoxBody = body.map_err(Into::into).boxed_unsync();
-                        return Ok(Response::from_parts(parts, body));
-                    }
-                    Err(e) => {
-                        // Authentication failed - return 401 Unauthorized immediately
-                        // Per Q5.A: Return 401 immediately, no fallback to local auth
-                        warn!("Keystone middleware: Authentication failed: {}", e);
-
-                        let error_xml = format!(
-                            r#"<?xml version="1.0" encoding="UTF-8"?>
+                    let error_xml = format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
 <Error>
     <Code>InvalidToken</Code>
     <Message>Invalid Keystone token</Message>
     <Details>{}</Details>
 </Error>"#,
-                            xml_escape(match e {
-                                crate::KeystoneError::InvalidToken => "Invalid token",
-                                crate::KeystoneError::TokenExpired => "Token expired",
-                                _ => "Keystone token validation failed",
-                            })
-                        );
+                        xml_escape(match e {
+                            crate::KeystoneError::InvalidToken => "Invalid token",
+                            crate::KeystoneError::TokenExpired => "Token expired",
+                            _ => "Keystone token validation failed",
+                        })
+                    );
 
-                        let body: BoxBody = Full::new(Bytes::from(error_xml))
-                            .map_err(|never| match never {})
-                            .boxed_unsync();
+                    let body: BoxBody = Full::new(Bytes::from(error_xml))
+                        .map_err(|never| match never {})
+                        .boxed_unsync();
 
-                        let response = Response::builder()
-                            .status(StatusCode::UNAUTHORIZED)
-                            .header("Content-Type", "application/xml")
-                            .header("WWW-Authenticate", "Keystone")
-                            .body(body)
-                            .unwrap();
+                    let response = Response::builder()
+                        .status(StatusCode::UNAUTHORIZED)
+                        .header("Content-Type", "application/xml")
+                        .header("WWW-Authenticate", "Keystone")
+                        .body(body)
+                        .unwrap();
 
-                        return Ok(response);
-                    }
+                    Ok(response)
                 }
             }
-
-            // No Keystone token header present, pass through to normal S3 authentication
-            debug!("Keystone middleware: No Keystone token header, passing through to S3 auth");
-            let resp = KEYSTONE_CREDENTIALS.scope(None, async move { inner.call(req).await }).await?;
-            let (parts, body) = resp.into_parts();
-            let body: BoxBody = body.map_err(Into::into).boxed_unsync();
-            Ok(Response::from_parts(parts, body))
-        })
+        }))
     }
 }
 

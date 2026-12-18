@@ -16,6 +16,7 @@ use super::{
     transport::{DiscoveryRequest, OidcHttpError, ReqwestHttpClient, oidc_extra_root_certs, oidc_http_error_diagnostics},
 };
 use crate::{EVENT_OIDC_DIAGNOSTICS, LOG_COMPONENT_IAM, LOG_SUBSYSTEM_OIDC};
+use futures::future::BoxFuture;
 use openidconnect::core::{CoreIdToken, CoreIdTokenClaims, CoreIdTokenVerifier, CoreJsonWebKeySet, CoreJwsSigningAlgorithm};
 use openidconnect::{
     AsyncHttpClient, ClaimsVerificationError, ClientId, DiscoveryError, IssuerUrl, JsonWebKeySetUrl, NonceVerifier,
@@ -569,16 +570,18 @@ pub(super) async fn validate_oidc_provider_config(config: &OidcProviderConfig) -
     validate_oidc_provider_config_with_http_client(config, &http_client).await
 }
 
-pub async fn validate_oidc_provider_config_with_extra_root_ca(
-    config: &OidcProviderConfig,
-    root_ca_pem: Option<&[u8]>,
-) -> Result<OidcProviderValidationResult, String> {
-    if root_ca_pem.is_none() {
-        return validate_oidc_provider_config(config).await;
-    }
+pub fn validate_oidc_provider_config_with_extra_root_ca<'a>(
+    config: &'a OidcProviderConfig,
+    root_ca_pem: Option<&'a [u8]>,
+) -> BoxFuture<'a, Result<OidcProviderValidationResult, String>> {
+    Box::pin(async move {
+        if root_ca_pem.is_none() {
+            return validate_oidc_provider_config(config).await;
+        }
 
-    let http_client = ReqwestHttpClient::new_with_extra_root_certs(oidc_extra_root_certs(root_ca_pem)?)?;
-    validate_oidc_provider_config_with_http_client(config, &http_client).await
+        let http_client = ReqwestHttpClient::new_with_extra_root_certs(oidc_extra_root_certs(root_ca_pem)?)?;
+        validate_oidc_provider_config_with_http_client(config, &http_client).await
+    })
 }
 
 async fn validate_oidc_provider_config_with_http_client(

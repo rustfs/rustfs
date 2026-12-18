@@ -31,24 +31,16 @@ workspace = true
 [features]
 default = ["parquet"]
 parquet = ["rustfs-s3select-api/parquet", "datafusion/parquet"]
-hotpath = [
-    "hotpath/hotpath",
-    "hotpath/tokio",
-    "hotpath/futures",
-    "hotpath/parking_lot",
-    "rustfs-s3select-api/hotpath",
-]
-hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc", "rustfs-s3select-api/hotpath-alloc"]
-hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu", "rustfs-s3select-api/hotpath-cpu"]
+hotpath = ["rustfs-s3select-api/hotpath"]
+hotpath-alloc = ["hotpath", "rustfs-s3select-api/hotpath-alloc"]
+hotpath-cpu = ["hotpath", "rustfs-s3select-api/hotpath-cpu"]
 
 [dependencies]
-hotpath.workspace = true
 rustfs-s3select-api = { workspace = true, default-features = false }
 async-trait.workspace = true
 bytes.workspace = true
 csv-core.workspace = true
 datafusion = { workspace = true, default-features = false, features = ["recursive_protection", "sql"] }
-derive_builder = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
 serde.workspace = true
@@ -59,6 +51,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 flate2.workspace = true
 rustfs-test-utils = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lib]
 doctest = false

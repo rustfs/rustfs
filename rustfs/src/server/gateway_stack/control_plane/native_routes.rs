@@ -14,7 +14,7 @@
 
 //! Native admin routes served ahead of the host's control-plane catch-all.
 //!
-//! All 18 native control-plane admin routes are mounted here; Object Lambda requests route
+//! Admin routes with native pre-body admission are mounted here. Object Lambda requests route
 //! through `GatewayStack::object_lambda_fallback`, preserving header-signed and presigned
 //! `?lambdaArn=...` requests (#1577).
 
@@ -61,7 +61,11 @@ native_routes!(
     delete_v3_target_by_target_type_by_target_name::DeleteV3TargetByTargetTypeByTargetName,
     get_v3_bucket_etag_by_bucket::GetV3BucketEtagByBucket,
     get_v3_pools_maintenance_status::GetV3PoolsMaintenanceStatus,
+    get_v3_replication_legacy_metadata::GetV3ReplicationLegacyMetadata,
+    get_v3_storage_units::GetV3StorageUnits,
     get_v3_site_replication_remove_v2_capabilities::GetV3SiteReplicationRemoveV2Capabilities,
+    get_v3_version_check::GetV3VersionCheck,
+    get_v4_buckets_by_bucket_lifecycle_hourly::GetV4BucketsByBucketLifecycleHourly,
     get_v4_heal_mrf_cluster::GetV4HealMrfCluster,
     get_v4_heal_mrf_cluster_responsibilities::GetV4HealMrfClusterResponsibilities,
     get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::GetV4HealMrfClusterResponsibilitiesByNodeIdById,
@@ -70,11 +74,16 @@ native_routes!(
     post_v3_pools_maintenance_exit::PostV3PoolsMaintenanceExit,
     post_v3_pools_preflight::PostV3PoolsPreflight,
     post_v3_pools_reload::PostV3PoolsReload,
+    post_v3_replication_legacy_metadata::PostV3ReplicationLegacyMetadata,
+    post_v3_replication_replica_metadata_by_bucket::PostV3ReplicationReplicaMetadataByBucket,
+    post_v3_replication_replica_tags_by_bucket::PostV3ReplicationReplicaTagsByBucket,
     post_v4_account_permissions::PostV4AccountPermissions,
     post_v4_heal_mrf_cluster_responsibilities_actions::PostV4HealMrfClusterResponsibilitiesActions,
     put_v3_bucket_etag_by_bucket::PutV3BucketEtagByBucket,
     put_v3_site_replication_peer_remove_v2::PutV3SiteReplicationPeerRemoveV2,
     put_v3_site_replication_remove_v2::PutV3SiteReplicationRemoveV2,
+    put_v3_storage_units::PutV3StorageUnits,
+    put_v4_buckets_by_bucket_lifecycle_hourly::PutV4BucketsByBucketLifecycleHourly,
 );
 
 pub(super) fn append_rows(rows: &mut Vec<OverlayRow>) {
@@ -91,7 +100,7 @@ mod tests {
     use rustfs_gateway_dialect_rustfs_admin::{ROUTES, native};
 
     #[test]
-    fn all_native_admin_routes_precede_the_control_plane_and_are_absent_from_object_lambda_fallback() {
+    fn native_admin_route_precedence_and_tier_mutation_control_plane_dispatch() {
         let dialect = super::super::dialect().expect("control-plane dialect");
         let object_lambda_dialect = super::super::object_lambda_dialect().expect("object-lambda dialect");
         let fallback = dialect
@@ -105,14 +114,24 @@ mod tests {
             .collect();
         let deferred: Vec<_> = added.iter().copied().filter(|record| !contains(record.operation)).collect();
 
-        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 6);
-        assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 12);
-        assert_eq!(added.len(), 18);
-        assert!(deferred.is_empty(), "deferred native routes remain: {deferred:?}");
-        assert_eq!(ROWS.len(), added.len());
+        // Tier mutations use the control-plane route so the status and cancel
+        // handlers retain their instance-scoped IAM and request lifecycle.
+        let mut fallback_routes: Vec<_> = deferred.iter().map(|route| (route.method, route.path)).collect();
+        fallback_routes.sort_unstable();
+        assert_eq!(
+            fallback_routes,
+            [
+                ("DELETE", "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}"),
+                ("GET", "/rustfs/admin/v3/tier/{tier}/mutation"),
+                ("GET", "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}"),
+            ],
+            "unexpected routes on the control-plane catch-all"
+        );
+        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 12);
+        assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 18);
+        assert_eq!(ROWS.len() + deferred.len(), added.len());
 
         for record in added {
-            assert!(contains(record.operation), "{}", record.operation);
             assert!(
                 !object_lambda_dialect
                     .claimed_operations()
@@ -121,6 +140,14 @@ mod tests {
                 "{} must not be declared on object-lambda fallback dialect",
                 record.operation
             );
+            if !contains(record.operation) {
+                assert!(!dialect.claimed_operations().iter().any(|op| op.name() == record.operation));
+                for template in [record.path, record.alias.expect("MinIO alias")] {
+                    let path = template.replace("{tier}", "COLD").replace("{mutation_id}", "example");
+                    assert!(fallback.entries().iter().any(|entry| entry.template().matches(&path)), "{path}");
+                }
+                continue;
+            }
             let op = dialect
                 .claimed_operations()
                 .iter()

@@ -19,7 +19,7 @@ use crate::module_switches::{
 };
 use crate::on_demand_migration::OnDemandMigrationSys;
 use crate::on_demand_migration::backfill::{
-    BackfillRunner, SysBackfillContexts, install_global_backfill_runner, spawn_backfill_recovery_loop,
+    BackfillRunner, EcstoreBackfillStorage, SysBackfillContexts, install_global_backfill_runner, spawn_backfill_recovery_loop,
 };
 use crate::storage_api::startup::background::{ECStore, set_workload_admission_snapshot_provider};
 use crate::workload_admission::RustFsWorkloadAdmissionSnapshotProvider;
@@ -161,8 +161,9 @@ pub(crate) async fn init_background_service_runtime(store: Arc<ECStore>) -> Resu
 /// while the module switch is off, to read checkpoints) and, with the switch
 /// on, the recovery loop that takes over expired leases (rustfs/backlog#2159).
 async fn init_on_demand_migration_backfill_runtime(store: Arc<ECStore>) {
-    let contexts = Arc::new(SysBackfillContexts::new(store.clone(), OnDemandMigrationSys::get()));
-    let runner = BackfillRunner::for_local_node(store.clone(), contexts).await;
+    let storage = EcstoreBackfillStorage::new(store);
+    let contexts = Arc::new(SysBackfillContexts::new(storage.clone(), OnDemandMigrationSys::get()));
+    let runner = BackfillRunner::for_local_node(storage, contexts).await;
     if !install_global_backfill_runner(runner.clone()) {
         debug!(
             target: "rustfs::main::run",

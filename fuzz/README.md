@@ -42,19 +42,53 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 - `path_containment`
   - Exercises object-path acceptance and containment invariants using public path helpers.
 - `heal_admission`
-  - Exercises the production best-effort repair queue with saturation, abandoned receipts, FIFO dequeue, and receiptless cleanup submissions. Checks that a durable absence receipt can retire only its exact unversioned responsibility, preserving the same key with a newer replay lease.
+  - Exercises the production best-effort repair queue with saturation, abandoned receipts, FIFO dequeue, and receiptless cleanup submissions. Checks that a durable absence receipt can retire only its exact unversioned responsibility, preserving the same key with a newer replay lease. The core harness also mutates durable replacement generation records and checks that only an exact legacy timeout with matching scope and exhausted rebuild budget is eligible for a guarded retry.
 - `local_metadata`
-  - Exercises `rustfs-filemeta` metadata decoding and `rustfs-utils` block decompression.
+  - Exercises `rustfs-filemeta` decoding, `rustfs-utils` block decompression, and bucket configuration clears across a metadata round trip. Clearing one field must preserve the other field and the bucket incarnation.
 - `policy_ingress`
   - Exercises RustFS-owned bucket policy and policy-doc JSON ingress behavior, including strict-vs-tolerant unknown-field expectations.
 - `sigv4_request`
   - Exercises public SigV4 request canonicalization and signing APIs (`try_sign_v4`, `try_pre_sign_v4`) using bounded `Arbitrary` requests and raw corpus fixtures with fixed test credentials and timestamp. No-panic client signing is paired with separate server-side presigned header rejection tests and rejection-branch mutation verification.
+- `bucket_resync_status`
+  - Exercises bucket resync snapshot decoding and checks that the fixed incomplete-scan error survives persistence alongside independently sanitized target errors.
+- `replication_expired_retention`
+  - Exercises the S3 error classification that stops retrying a rejected retention deadline. Transport failures, unrelated service errors, and future or missing deadlines must remain eligible for retry.
 - `notify_xml`
   - Exercises `NotificationConfiguration::from_reader` and `NotificationConfiguration::validate` on raw XML bytes and bounded `Arbitrary` XML variants, asserting deterministic rejection of duplicate queues, invalid filters, and unsupported topic/lambda configurations.
+- `fuzz_delete_log_record`
+  - Exercises the per-drive delete log decoder and replay index with damaged frames and truncated extents. Checks that a HANDOVER affects only its object when a batch shares a transaction ID, and that a torn HANDOVER falls back to the previous extent.
+- `fuzz_filemeta_decode`
+  - Exercises `FileMeta` load/marshal round-trip, `InlineData`, and `sorts_before` total order.
+- `fuzz_bitrot_framing`
+  - Exercises HighwayHash bitrot framing and the streaming versus `ShardSource::try_take_block` differential oracle.
+- `fuzz_iam_policy_eval`
+  - Exercises IAM policy JSON and evaluation, explicit Deny and owner axioms, and `merge_policies`.
+- `fuzz_kms_envelope`
+  - Exercises KMS `DataKeyEnvelope` AAD and bindings, SSE metadata case conflicts, and `rio` `EncryptReader`/`DecryptReader` v1/v2/multipart `0x03` AEAD round-trip and tamper detection.
 - `fuzz_s3_sigv4_and_xml`
-  - Exercises SigV4 sign/presign and key-domain separation, S3 XML DOCTYPE/XXE/depth bounds, lifecycle negative retention, and SHA256/CRC32 UploadPart reader acceptance and rejection.
+  - Exercises SigV4 sign/presign and key-domain separation, S3 XML DOCTYPE/XXE/depth bounds, lifecycle negative retention, SHA256/CRC32 UploadPart reader acceptance and rejection, and Fleet Capability Protocol ledger schema/CAS invariants plus `x-rustfs-rpc-capability-bitset` HMAC-SHA256 proof verification (`fuzz_fleet_capability_protocol`).
+- `fuzz_s3_select_sql`
+  - Exercises `DefaultParser` versus `ExtParser`, the 256 KiB / 1024-column DoS guards, CSV normalization, and DataFusion execution.
+- `fuzz_compression_stream`
+  - Exercises concatenated compressed multipart streams, short reads, backpressure, and a persistent read error after the last frame is truncated.
+- `fuzz_delete_legacy_ambiguous`
+  - Exercises ambiguous delete-recovery residue (`DeleteRecoveryJournal` / `FileMeta`), backup preservation, `blocked_delete_legacy_ambiguous` MRF parking, restart re-inspection, and keyed `heal_storage_repair_op` deduplication (`rustfs/rustfs#9669`).
+- `fuzz_delete_metadata_quorum`
+  - Exercises the production EC 12+4 metadata quorum reducer with mixed live objects and delete markers, sub-quorum inline objects, and malformed replies.
+- `fuzz_erasure_range_decode`
+  - Exercises erasure-coded range reads, fail-closed quorum loss, and the verified prefix emitted before a late bitrot error.
 - `fuzz_extract_quota`
   - Exercises `BucketQuota` wire round-trips, single-member and overflowing quota bounds for Snowball extraction, and path containment.
+- `fuzz_filemeta_version_history`
+  - Exercises `xl.meta` version identity, order, delete markers, and reclaim of a shared data directory after the last owner is deleted.
+- `fuzz_lifecycle_version_selection`
+  - Exercises count-based noncurrent expiration against retention, replication, legal hold, and a changed or removed rule.
+- `fuzz_http1_etag`
+  - Drives the vendored Hyper HTTP/1 server over an in-memory connection and checks exact ETag field spelling, values, and multiplicity without changing adjacent fields.
+- `fuzz_multipart_checksum`
+  - Exercises the multipart completion checksum record for FULL_OBJECT and COMPOSITE digests and per-part checksums.
+- `fuzz_multipart_read_ranges`
+  - Exercises closed, open-ended, suffix, and numbered-part ranges, including clamping past the object end.
 
 ## Usage
 
@@ -123,3 +157,17 @@ Initial seed directories live under `fuzz/corpus/`.
 - Use `cargo fuzz cmin` / `cargo fuzz tmin` to shrink corpora and crashes before committing them.
 
 The helper scripts also invoke `cargo +nightly fuzz ...` explicitly so local execution does not depend on the default toolchain.
+
+## Storage reliability targets
+
+The `corpus_smoke` integration test replays each of these targets' checked-in seeds through the same function as libFuzzer.
+
+| Target | Observable result |
+| --- | --- |
+| `fuzz_erasure_range_decode` | Reads return the requested bytes under the configured reconstruction policy. When no parity is available, including EC:0, a late bitrot failure can emit only the verified prefix. |
+| `fuzz_multipart_read_ranges` | Closed, open-ended and suffix ranges select the expected bytes and map their endpoints to the correct parts. |
+| `fuzz_multipart_checksum` | The record written by multipart completion returns the expected FULL_OBJECT or COMPOSITE digest and the checksum of each numbered part. |
+| `fuzz_compression_stream` | Short reads and backpressure preserve all bytes across compressed multipart streams. Truncating the last frame yields a persistent read error. |
+| `fuzz_extract_quota` | Bucket quota wire round-trips preserve protocol and limits; single archive members above the bucket limit and overflowing cumulative sizes are never admitted alongside path containment invariants. |
+| `fuzz_filemeta_version_history` | Writes, markers and exact-version deletes preserve version identity and ordering after reload. A shared data directory can be reclaimed only after the last owner is deleted. |
+| `fuzz_lifecycle_version_selection` | Noncurrent expiry respects retention, filters, replication, and legal hold. Changing or removing the rule invalidates its previously issued expiry decision. |

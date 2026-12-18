@@ -133,6 +133,7 @@ pub(crate) struct CopyObjectWriteInput {
     pub(crate) specific_if_none_match: bool,
     pub(crate) server_side_encryption: Option<String>,
     pub(crate) ssekms_key_id: Option<String>,
+    pub(crate) bucket_key_enabled: Option<bool>,
     pub(crate) sse_customer_algorithm: Option<String>,
     pub(crate) sse_customer_key: Option<String>,
     pub(crate) sse_customer_key_md5: Option<String>,
@@ -162,6 +163,7 @@ pub(crate) struct CopyObjectWriteInput {
 
 #[derive(Debug)]
 pub(crate) struct CopyObjectWriteOutput {
+    pub(crate) bucket_key_enabled: Option<bool>,
     pub(crate) e_tag: Option<String>,
     pub(crate) last_modified: Option<OffsetDateTime>,
     pub(crate) copy_source_version_id: Option<String>,

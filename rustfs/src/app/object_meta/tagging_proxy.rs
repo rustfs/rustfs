@@ -22,9 +22,10 @@
 //! Upstream: the tagging use cases.
 //! Downstream: the replication target clients.
 
-use crate::app::storage_api::object_usecase::StorageObjectOptions as ObjectOptions;
-use crate::app::storage_api::object_usecase::bucket::replication::{get_read_proxy_targets, record_replication_proxy};
+use crate::app::object::shared::{ReplicationProxyBlocked, replication_proxy_targets_for_miss};
+use crate::app::storage_api::object_usecase::bucket::replication::record_replication_proxy;
 use crate::app::storage_api::object_usecase::options::get_opts;
+use crate::app::storage_api::object_usecase::{ECStore, StorageObjectOptions as ObjectOptions};
 use http::HeaderMap;
 use rustfs_gateway_types::dto::{GetObjectTaggingOutput, Tag};
 use tracing::{debug, warn};
@@ -34,23 +35,21 @@ fn is_not_found<E>(err: &aws_sdk_s3::error::SdkError<E>) -> bool {
     err.raw_response().is_some_and(|resp| resp.status().as_u16() == 404)
 }
 
-/// Selector options for a proxy. `get_opts` applies the anti-loop `source-proxy-request` header
-/// family and the bucket's version-suspension state exactly as GET and HEAD do.
-async fn proxy_opts(bucket: &str, object: &str, version_id: Option<String>, headers: &HeaderMap) -> Option<ObjectOptions> {
-    get_opts(bucket, object, version_id, None, headers).await.ok()
-}
-
 /// The tag set of `object` from the first replication target that has it; `None` when none does.
 pub(crate) async fn proxy_get_object_tagging(
+    store: &ECStore,
     bucket: &str,
     object: &str,
     version_id: Option<String>,
     headers: &HeaderMap,
-) -> Option<GetObjectTaggingOutput> {
-    let opts = proxy_opts(bucket, object, version_id, headers).await?;
-    let targets = get_read_proxy_targets(bucket, object, &opts).await;
+) -> Result<Option<GetObjectTaggingOutput>, ReplicationProxyBlocked> {
+    // Apply the same anti-loop and version-suspension options as GET and HEAD.
+    let Ok(opts) = get_opts(bucket, object, version_id, None, headers).await else {
+        return Ok(None);
+    };
+    let targets = replication_proxy_targets_for_miss(store, bucket, object, &opts).await?;
     if targets.is_empty() {
-        return None;
+        return Ok(None);
     }
     for target in targets {
         match target
@@ -61,7 +60,7 @@ pub(crate) async fn proxy_get_object_tagging(
                 // MinIO-aligned accounting: one total per proxy attempt, one failed when no target
                 // served it.
                 record_replication_proxy(bucket, "GetObjectTagging", false).await;
-                return Some(GetObjectTaggingOutput {
+                return Ok(Some(GetObjectTaggingOutput {
                     tag_set: remote
                         .tag_set
                         .into_iter()
@@ -71,7 +70,7 @@ pub(crate) async fn proxy_get_object_tagging(
                         })
                         .collect(),
                     version_id: remote.version_id,
-                });
+                }));
             }
             Err(err) if is_not_found(&err) => {
                 debug!(bucket, object, arn = %target.arn, "tagging proxy: target does not have the object");
@@ -82,32 +81,35 @@ pub(crate) async fn proxy_get_object_tagging(
         }
     }
     record_replication_proxy(bucket, "GetObjectTagging", true).await;
-    None
+    Ok(None)
 }
 
 /// Applies `tag_set` to `object` on the first replication target that has it.
 pub(crate) async fn proxy_put_object_tagging(
+    store: &ECStore,
     bucket: &str,
     object: &str,
-    version_id: Option<String>,
-    headers: &HeaderMap,
+    opts: &ObjectOptions,
     tag_set: &[Tag],
-) -> Option<()> {
-    let opts = proxy_opts(bucket, object, version_id, headers).await?;
+) -> Result<Option<()>, ReplicationProxyBlocked> {
+    let targets = replication_proxy_targets_for_miss(store, bucket, object, opts).await?;
+    if targets.is_empty() {
+        return Ok(None);
+    }
     let mut tagging = aws_sdk_s3::types::Tagging::builder();
     for tag in tag_set {
-        let sdk_tag = aws_sdk_s3::types::Tag::builder()
+        let Ok(sdk_tag) = aws_sdk_s3::types::Tag::builder()
             .key(tag.key.clone().unwrap_or_default())
             .value(tag.value.clone().unwrap_or_default())
             .build()
-            .ok()?;
+        else {
+            return Ok(None);
+        };
         tagging = tagging.tag_set(sdk_tag);
     }
-    let tagging = tagging.build().ok()?;
-    let targets = get_read_proxy_targets(bucket, object, &opts).await;
-    if targets.is_empty() {
-        return None;
-    }
+    let Ok(tagging) = tagging.build() else {
+        return Ok(None);
+    };
     for target in targets {
         match target
             .put_object_tagging(&target.bucket, object, opts.version_id.clone(), tagging.clone())
@@ -115,7 +117,7 @@ pub(crate) async fn proxy_put_object_tagging(
         {
             Ok(_) => {
                 record_replication_proxy(bucket, "PutObjectTagging", false).await;
-                return Some(());
+                return Ok(Some(()));
             }
             Err(err) if is_not_found(&err) => {
                 debug!(bucket, object, arn = %target.arn, "tagging proxy: target does not have the object");
@@ -126,20 +128,19 @@ pub(crate) async fn proxy_put_object_tagging(
         }
     }
     record_replication_proxy(bucket, "PutObjectTagging", true).await;
-    None
+    Ok(None)
 }
 
 /// Deletes the tags of `object` on the first replication target that has it.
 pub(crate) async fn proxy_delete_object_tagging(
+    store: &ECStore,
     bucket: &str,
     object: &str,
-    version_id: Option<String>,
-    headers: &HeaderMap,
-) -> Option<()> {
-    let opts = proxy_opts(bucket, object, version_id, headers).await?;
-    let targets = get_read_proxy_targets(bucket, object, &opts).await;
+    opts: &ObjectOptions,
+) -> Result<Option<()>, ReplicationProxyBlocked> {
+    let targets = replication_proxy_targets_for_miss(store, bucket, object, opts).await?;
     if targets.is_empty() {
-        return None;
+        return Ok(None);
     }
     for target in targets {
         match target
@@ -148,7 +149,7 @@ pub(crate) async fn proxy_delete_object_tagging(
         {
             Ok(_) => {
                 record_replication_proxy(bucket, "DeleteObjectTagging", false).await;
-                return Some(());
+                return Ok(Some(()));
             }
             Err(err) if is_not_found(&err) => {
                 debug!(bucket, object, arn = %target.arn, "tagging proxy: target does not have the object");
@@ -159,5 +160,5 @@ pub(crate) async fn proxy_delete_object_tagging(
         }
     }
     record_replication_proxy(bucket, "DeleteObjectTagging", true).await;
-    None
+    Ok(None)
 }

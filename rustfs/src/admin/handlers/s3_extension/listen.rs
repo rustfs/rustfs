@@ -36,6 +36,7 @@ use crate::app::RequestEnvelope;
 use crate::auth::get_session_token;
 use crate::error::ApiError;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use matchit::Params;
@@ -259,228 +260,238 @@ struct ListenNotificationAuthorization {
 }
 
 impl ListenNotificationAuthorization {
-    async fn capture(envelope: RequestEnvelope, bucket: Option<&str>, action: Action) -> S3Result<Self> {
-        let bucket_incarnation = if let Some(bucket) = bucket {
-            let store = object_store_from_envelope(&envelope)
-                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Object store is unavailable"))?;
-            Some((
-                bucket.to_string(),
-                store.bucket_incarnation_id_from_disk(bucket).await.map_err(ApiError::from)?,
-            ))
-        } else {
-            None
-        };
-        Ok(Self {
-            envelope,
-            action,
-            bucket_incarnation,
-            keystone_credentials: rustfs_keystone::KEYSTONE_CREDENTIALS.try_with(Clone::clone).ok().flatten(),
-            refresh_at: tokio::time::Instant::now(),
+    fn capture(envelope: RequestEnvelope, bucket: Option<&str>, action: Action) -> BoxFuture<'_, S3Result<Self>> {
+        let bucket = bucket.map(str::to_owned);
+        Box::pin(async move {
+            let bucket_incarnation = if let Some(bucket) = bucket {
+                let store = object_store_from_envelope(&envelope)
+                    .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Object store is unavailable"))?;
+                let incarnation = store.bucket_incarnation_id_from_disk(&bucket).await.map_err(ApiError::from)?;
+                Some((bucket, incarnation))
+            } else {
+                None
+            };
+            Ok(Self {
+                envelope,
+                action,
+                bucket_incarnation,
+                keystone_credentials: rustfs_keystone::KEYSTONE_CREDENTIALS.try_with(Clone::clone).ok().flatten(),
+                refresh_at: tokio::time::Instant::now(),
+            })
         })
     }
 
-    async fn still_allowed(&mut self) -> bool {
-        matches!(tokio::time::timeout(LISTEN_AUTH_TIMEOUT, self.reauthorize()).await, Ok(Ok(())))
+    fn still_allowed(&mut self) -> BoxFuture<'_, bool> {
+        Box::pin(async move { matches!(tokio::time::timeout(LISTEN_AUTH_TIMEOUT, self.reauthorize()).await, Ok(Ok(()))) })
     }
 
-    async fn reauthorize(&mut self) -> S3Result<()> {
-        let now = tokio::time::Instant::now();
-        if now >= self.refresh_at {
-            if let Some(credentials) = &self.keystone_credentials {
-                let provider =
-                    crate::auth_keystone::get_keystone_auth().ok_or_else(|| S3Error::new(S3ErrorCode::AccessDenied))?;
-                let token = self
-                    .envelope
-                    .headers()
-                    .get("x-auth-token")
-                    .and_then(|v| v.to_str().ok())
-                    .or_else(|| self.envelope.headers().get("x-storage-token").and_then(|v| v.to_str().ok()))
-                    .ok_or_else(|| S3Error::new(S3ErrorCode::AccessDenied))?;
-                let current = provider
-                    .revalidate_subscription_token(token)
-                    .await
-                    .map_err(|_| S3Error::new(S3ErrorCode::AccessDenied))?;
-                if current.access_key != credentials.access_key {
-                    return Err(S3Error::new(S3ErrorCode::AccessDenied));
-                }
-                self.keystone_credentials = Some(current);
-            }
-            if let Some((bucket, expected)) = &self.bucket_incarnation {
-                let store = object_store_from_envelope(&self.envelope).ok_or_else(|| S3Error::new(S3ErrorCode::AccessDenied))?;
-                let actual = store.bucket_incarnation_id_from_disk(bucket).await.map_err(ApiError::from)?;
-                if actual != *expected {
-                    return Err(S3Error::new(S3ErrorCode::AccessDenied));
-                }
-            }
-            self.refresh_at = now + LISTEN_AUTH_REFRESH_INTERVAL;
-        }
-        if self
-            .keystone_credentials
-            .as_ref()
-            .and_then(|cred| cred.expiration)
-            .is_some_and(|expiry| expiry <= time::OffsetDateTime::now_utc())
-        {
-            return Err(S3Error::new(S3ErrorCode::AccessDenied));
-        }
-        let context = app_context_from_envelope(&self.envelope);
-        if context.is_none() && self.envelope.server_context().is_some() {
-            return Err(S3Error::new(S3ErrorCode::AccessDenied));
-        }
-        let keystone = self.keystone_credentials.clone();
-        let access_key = self
-            .envelope
-            .credentials()
-            .map(|credentials| credentials.access_key().to_owned())
-            .or_else(|| keystone.as_ref().map(|credentials| credentials.access_key.clone()))
-            .ok_or_else(|| S3Error::new(S3ErrorCode::AccessDenied))?;
-        rustfs_keystone::KEYSTONE_CREDENTIALS
-            .scope(keystone, async {
-                let (cred, is_owner) = crate::admin::auth::check_admin_key_valid_with_context(
-                    get_session_token(self.envelope.uri(), self.envelope.headers()).unwrap_or_default(),
-                    &access_key,
-                    context.as_deref(),
-                )
-                .await?;
-                if self.keystone_credentials.is_none()
-                    && !self
+    fn reauthorize(&mut self) -> BoxFuture<'_, S3Result<()>> {
+        Box::pin(async move {
+            let now = tokio::time::Instant::now();
+            if now >= self.refresh_at {
+                if let Some(credentials) = &self.keystone_credentials {
+                    let provider =
+                        crate::auth_keystone::get_keystone_auth().ok_or_else(|| S3Error::new(S3ErrorCode::AccessDenied))?;
+                    let token = self
                         .envelope
-                        .credentials()
-                        .is_some_and(|credentials| credentials.secret_key_matches(&cred.secret_key))
-                {
-                    return Err(S3Error::new(S3ErrorCode::AccessDenied));
+                        .headers()
+                        .get("x-auth-token")
+                        .and_then(|v| v.to_str().ok())
+                        .or_else(|| self.envelope.headers().get("x-storage-token").and_then(|v| v.to_str().ok()))
+                        .ok_or_else(|| S3Error::new(S3ErrorCode::AccessDenied))?;
+                    let current = provider
+                        .revalidate_subscription_token(token)
+                        .await
+                        .map_err(|_| S3Error::new(S3ErrorCode::AccessDenied))?;
+                    if current.access_key != credentials.access_key {
+                        return Err(S3Error::new(S3ErrorCode::AccessDenied));
+                    }
+                    self.keystone_credentials = Some(current);
                 }
-                let info = self
-                    .envelope
-                    .req_info_mut()
-                    .ok_or_else(|| S3Error::new(S3ErrorCode::AccessDenied))?;
-                info.cred = Some(cred);
-                info.is_owner = is_owner;
-                authorize_owned_request(&mut self.envelope, self.action, None).await
-            })
-            .await
+                if let Some((bucket, expected)) = &self.bucket_incarnation {
+                    let store =
+                        object_store_from_envelope(&self.envelope).ok_or_else(|| S3Error::new(S3ErrorCode::AccessDenied))?;
+                    let actual = store.bucket_incarnation_id_from_disk(bucket).await.map_err(ApiError::from)?;
+                    if actual != *expected {
+                        return Err(S3Error::new(S3ErrorCode::AccessDenied));
+                    }
+                }
+                self.refresh_at = now + LISTEN_AUTH_REFRESH_INTERVAL;
+            }
+            if self
+                .keystone_credentials
+                .as_ref()
+                .and_then(|cred| cred.expiration)
+                .is_some_and(|expiry| expiry <= time::OffsetDateTime::now_utc())
+            {
+                return Err(S3Error::new(S3ErrorCode::AccessDenied));
+            }
+            let context = app_context_from_envelope(&self.envelope);
+            if context.is_none() && self.envelope.server_context().is_some() {
+                return Err(S3Error::new(S3ErrorCode::AccessDenied));
+            }
+            let keystone = self.keystone_credentials.clone();
+            let access_key = self
+                .envelope
+                .credentials()
+                .map(|credentials| credentials.access_key().to_owned())
+                .or_else(|| keystone.as_ref().map(|credentials| credentials.access_key.clone()))
+                .ok_or_else(|| S3Error::new(S3ErrorCode::AccessDenied))?;
+            rustfs_keystone::KEYSTONE_CREDENTIALS
+                .scope(keystone, async {
+                    let (cred, is_owner) = crate::admin::auth::check_admin_key_valid_with_context(
+                        get_session_token(self.envelope.uri(), self.envelope.headers()).unwrap_or_default(),
+                        &access_key,
+                        context.as_deref(),
+                    )
+                    .await?;
+                    if self.keystone_credentials.is_none()
+                        && !self
+                            .envelope
+                            .credentials()
+                            .is_some_and(|credentials| credentials.secret_key_matches(&cred.secret_key))
+                    {
+                        return Err(S3Error::new(S3ErrorCode::AccessDenied));
+                    }
+                    let info = self
+                        .envelope
+                        .req_info_mut()
+                        .ok_or_else(|| S3Error::new(S3ErrorCode::AccessDenied))?;
+                    info.cred = Some(cred);
+                    info.is_owner = is_owner;
+                    authorize_owned_request(&mut self.envelope, self.action, None).await
+                })
+                .await
+        })
     }
 
-    async fn still_allowed_until_closed(&mut self, tx: &mpsc::Sender<Result<Bytes, StdError>>) -> bool {
-        tokio::select! {
-            biased;
-            _ = tx.closed() => false,
-            allowed = self.still_allowed() => allowed,
-        }
-    }
-
-    async fn send(&mut self, tx: &mpsc::Sender<Result<Bytes, StdError>>, bytes: Bytes) -> bool {
-        loop {
+    fn still_allowed_until_closed<'a>(&'a mut self, tx: &'a mpsc::Sender<Result<Bytes, StdError>>) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
             tokio::select! {
-                permit = tx.reserve() => {
-                    let Ok(permit) = permit else { return false; };
-                    if !self.still_allowed_until_closed(tx).await { return false; }
-                    permit.send(Ok(bytes));
-                    return true;
-                }
-                _ = tokio::time::sleep(LISTEN_AUTH_REFRESH_INTERVAL) => {
-                    if !self.still_allowed_until_closed(tx).await { return false; }
+                biased;
+                _ = tx.closed() => false,
+                allowed = self.still_allowed() => allowed,
+            }
+        })
+    }
+
+    fn send<'a>(&'a mut self, tx: &'a mpsc::Sender<Result<Bytes, StdError>>, bytes: Bytes) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            loop {
+                tokio::select! {
+                    permit = tx.reserve() => {
+                        let Ok(permit) = permit else { return false; };
+                        if !self.still_allowed_until_closed(tx).await { return false; }
+                        permit.send(Ok(bytes));
+                        return true;
+                    }
+                    _ = tokio::time::sleep(LISTEN_AUTH_REFRESH_INTERVAL) => {
+                        if !self.still_allowed_until_closed(tx).await { return false; }
+                    }
                 }
             }
-        }
+        })
     }
 }
 
-async fn fan_in_remote_live_events(
-    peers: &mut [PeerLiveEventCursor],
-    filter: &ListenNotificationFilter,
-    tx: &mpsc::Sender<Result<Bytes, StdError>>,
-    authorization: &mut ListenNotificationAuthorization,
-) -> bool {
-    for peer in peers.iter_mut() {
-        loop {
-            if !authorization.still_allowed().await {
-                return false;
-            }
-            let batch = match tokio::time::timeout(
-                Duration::from_secs(2),
-                peer.client
-                    .get_live_events(peer.next_sequence, LISTEN_NOTIFICATION_PEER_BATCH_LIMIT),
-            )
-            .await
-            {
-                Ok(Ok(batch)) => batch,
-                Ok(Err(err)) => {
-                    warn!(
-                        event = EVENT_ADMIN_ROUTER_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
-                        peer = %peer.client.host,
-                        result = "peer_fetch_failed",
-                        error = %err,
-                        "admin router state"
-                    );
-                    break;
+fn fan_in_remote_live_events<'a>(
+    peers: &'a mut [PeerLiveEventCursor],
+    filter: &'a ListenNotificationFilter,
+    tx: &'a mpsc::Sender<Result<Bytes, StdError>>,
+    authorization: &'a mut ListenNotificationAuthorization,
+) -> BoxFuture<'a, bool> {
+    Box::pin(async move {
+        for peer in peers.iter_mut() {
+            loop {
+                if !authorization.still_allowed().await {
+                    return false;
                 }
-                Err(_) => {
-                    warn!(
-                        event = EVENT_ADMIN_ROUTER_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
-                        peer = %peer.client.host,
-                        result = "peer_fetch_timeout",
-                        error = "timeout",
-                        "admin router state"
-                    );
-                    break;
-                }
-            };
-
-            peer.next_sequence = batch.next_sequence.max(peer.next_sequence);
-
-            if !batch.events.is_empty() {
-                match deserialize_peer_live_events(&batch.events) {
-                    Ok(events) => {
-                        for event in events {
-                            if !event_matches_listen_notification(&event, filter) {
-                                continue;
-                            }
-                            match serialize_listen_notification_event(&event) {
-                                Ok(serialized) => {
-                                    if !authorization.send(tx, serialized).await {
-                                        return false;
-                                    }
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        event = EVENT_ADMIN_ROUTER_STATE,
-                                        component = LOG_COMPONENT_ADMIN,
-                                        subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
-                                        source = "remote_peer",
-                                        peer = %peer.client.host,
-                                        result = "event_serialize_failed",
-                                        error = %err,
-                                        "admin router state"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
+                let batch = match tokio::time::timeout(
+                    Duration::from_secs(2),
+                    peer.client
+                        .get_live_events(peer.next_sequence, LISTEN_NOTIFICATION_PEER_BATCH_LIMIT),
+                )
+                .await
+                {
+                    Ok(Ok(batch)) => batch,
+                    Ok(Err(err)) => {
                         warn!(
                             event = EVENT_ADMIN_ROUTER_STATE,
                             component = LOG_COMPONENT_ADMIN,
                             subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
                             peer = %peer.client.host,
-                            result = "peer_decode_failed",
+                            result = "peer_fetch_failed",
                             error = %err,
                             "admin router state"
                         );
+                        break;
+                    }
+                    Err(_) => {
+                        warn!(
+                            event = EVENT_ADMIN_ROUTER_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                            peer = %peer.client.host,
+                            result = "peer_fetch_timeout",
+                            error = "timeout",
+                            "admin router state"
+                        );
+                        break;
+                    }
+                };
+
+                peer.next_sequence = batch.next_sequence.max(peer.next_sequence);
+
+                if !batch.events.is_empty() {
+                    match deserialize_peer_live_events(&batch.events) {
+                        Ok(events) => {
+                            for event in events {
+                                if !event_matches_listen_notification(&event, filter) {
+                                    continue;
+                                }
+                                match serialize_listen_notification_event(&event) {
+                                    Ok(serialized) => {
+                                        if !authorization.send(tx, serialized).await {
+                                            return false;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            event = EVENT_ADMIN_ROUTER_STATE,
+                                            component = LOG_COMPONENT_ADMIN,
+                                            subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                                            source = "remote_peer",
+                                            peer = %peer.client.host,
+                                            result = "event_serialize_failed",
+                                            error = %err,
+                                            "admin router state"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                event = EVENT_ADMIN_ROUTER_STATE,
+                                component = LOG_COMPONENT_ADMIN,
+                                subsystem = LOG_SUBSYSTEM_LIVE_EVENTS,
+                                peer = %peer.client.host,
+                                result = "peer_decode_failed",
+                                error = %err,
+                                "admin router state"
+                            );
+                        }
                     }
                 }
-            }
 
-            if !batch.truncated {
-                break;
+                if !batch.truncated {
+                    break;
+                }
             }
         }
-    }
 
-    true
+        true
+    })
 }
 
 fn build_listen_notification_response(

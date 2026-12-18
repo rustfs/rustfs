@@ -126,7 +126,10 @@ pub async fn create_job(api: Arc<ECStore>, bucket: &str, request: JobRequest) ->
     if request.mode == JobMode::Migrate && !readiness().new_writes_enabled_here {
         return Err(IntegrityError::NotActivated);
     }
-    let incarnation = api.bucket_incarnation_id_from_disk(bucket).await?;
+    let incarnation = match request.mode {
+        JobMode::Audit => api.bucket_incarnation_id_from_disk(bucket).await?,
+        JobMode::Migrate => api.admit_bucket_mutation(bucket).await?,
+    };
     let job = Job {
         format_version: 1,
         id: Uuid::new_v4(),

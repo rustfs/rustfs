@@ -1,21 +1,6 @@
 # Rulings for the gateway conformance lane. Each row covers the exact failure diagnostic(s) for one case.
 # Remove a row when the case passes. Review the referenced compatibility decision before expiry.
 # Backlog #2684 registers both R/K entries and the legacy response heads in rustfs/gateway#1159.
-# Official RustFS 1.0.5 and the gateway candidate both omit the region on a successful HeadBucket.
-
-[[ruling]]
-case = "c-bkt-0008"
-ledger = "rustfs/gateway#1159"
-reason = "The RustFS profile preserves the absent bucket region on successful HeadBucket (rustfs/backlog#2684)."
-failure = "[expect/headers_present] at /expect/headers_present/x-amz-bucket-region: exchange #1, attempt 1: expected `x-amz-bucket-region: us-east-1`, observed no such header"
-expires = 2027-02-01
-
-[[ruling]]
-case = "c-bkt-0009"
-ledger = "rustfs/gateway#1159"
-reason = "The RustFS profile preserves the absent bucket region on successful HeadBucket (rustfs/backlog#2684)."
-failure = "[expect/headers_present] at /expect/headers_present/x-amz-bucket-region: exchange #1, attempt 1: expected `x-amz-bucket-region: us-east-1`, observed no such header"
-expires = 2027-02-01
 
 # Connection-close ruling: https://github.com/rustfs/backlog/issues/2684#issuecomment-7124472117
 
@@ -250,17 +235,6 @@ failure = "[runner/fixture-refused] at /setup: external fixture PUT for bucket `
 expires = 2027-02-01
 
 [[ruling]]
-case = "c-bucketconfig-0030"
-ledger = "rustfs/backlog#2684"
-reason = "Official 1.0.5 parity: GetBucketPolicyStatus on a bucket without a policy returns 200 instead of 404 NoSuchBucketPolicy."
-failures = [
-  "[expect/status] at /expect/status: exchange #1, attempt 1: expected status 404, observed 200",
-  "[expect/error.code] at /expect/error/code: exchange #1, attempt 1: expected <Code>NoSuchBucketPolicy</Code>, the body carried no <Code> element at all",
-  "[expect/error.request_id_present] at /expect/error/request_id_present: exchange #1, attempt 1: expected <RequestId> to be present and non-empty, it was absent",
-]
-expires = 2027-02-01
-
-[[ruling]]
 case = "c-cred-0003"
 ledger = "rustfs/backlog#2684"
 reason = "Official 1.0.5 parity: static external-endpoint server has no fixture STS session token and returns 403."
@@ -353,15 +327,6 @@ failures = [
 expires = 2027-02-01
 
 [[ruling]]
-case = "c-lifecycle-0013"
-ledger = "rustfs/backlog#2684"
-reason = "Official 1.0.5 parity: NoSuchLifecycleConfiguration message includes a trailing period and omits HostId."
-failures = [
-  "[expect/body.exact_utf8] at /expect/body: exchange #1, attempt 1: bodies differ at byte 138 (expected 220 bytes, observed 192 bytes)\n    expected: …ation does not exist</Message><RequestId>__REDACTED__</Reque…\n    observed: …ation does not exist.</Message><RequestId>__REDACTED__</Requ…",
-]
-expires = 2027-02-01
-
-[[ruling]]
 case = "c-location-0001"
 ledger = "rustfs/backlog#2684"
 reason = "Official 1.0.5 parity: single-region server rejects creating the foreign-region fixture bucket with status 400."
@@ -383,24 +348,6 @@ failures = [
 expires = 2027-02-01
 
 [[ruling]]
-case = "c-lock-0011"
-ledger = "rustfs/backlog#2684"
-reason = "Official 1.0.5 parity: ObjectLockConfigurationNotFoundError XML omits the HostId element."
-failures = [
-  "[expect/body.exact_utf8] at /expect/body: exchange #1, attempt 1: bodies differ at byte 206 (expected 242 bytes, observed 213 bytes)\n    expected: …ACTED__</RequestId><HostId>__REDACTED__</HostId></Error>\n    observed: …ACTED__</RequestId></Error>",
-]
-expires = 2027-02-01
-
-[[ruling]]
-case = "c-lock-0029"
-ledger = "rustfs/backlog#2684"
-reason = "Official 1.0.5 parity: NoSuchBucket XML on GetObjectLockConfiguration omits the HostId element."
-failures = [
-  "[expect/body.exact_utf8] at /expect/body: exchange #1, attempt 1: bodies differ at byte 161 (expected 197 bytes, observed 168 bytes)\n    expected: …ACTED__</RequestId><HostId>__REDACTED__</HostId></Error>\n    observed: …ACTED__</RequestId></Error>",
-]
-expires = 2027-02-01
-
-[[ruling]]
 case = "c-naming-0033"
 ledger = "rustfs/backlog#2684"
 reason = "Official 1.0.5 parity: escaped slash in the first path segment fails signature verification (403 SignatureDoesNotMatch) before bucket-name validation."
@@ -417,16 +364,6 @@ ledger = "rustfs/backlog#2684"
 reason = "Official 1.0.5 parity: ReplicationConfigurationNotFoundError carries the legacy 'replication not found' message."
 failures = [
   "[expect/body.exact_utf8] at /expect/body: exchange #1, attempt 1: bodies differ at byte 105 (expected 230 bytes, observed 179 bytes)\n    expected: …rror</Code><Message>The replication configuration was not fo…\n    observed: …rror</Code><Message>replication not found</Message><RequestI…",
-]
-expires = 2027-02-01
-
-[[ruling]]
-case = "c-sig-0506"
-ledger = "rustfs/backlog#2684"
-reason = "Official 1.0.5 parity: SigV2 request using x-amz-date with an empty Date slot is rejected with 400."
-failures = [
-  "[expect/status] at /expect/status: exchange #1, attempt 1: expected status 200, observed 400",
-  "[expect/body.contains_utf8] at /expect/body: exchange #1, attempt 1: the body does not contain \"<ListAllMyBucketsResult\"",
 ]
 expires = 2027-02-01
 

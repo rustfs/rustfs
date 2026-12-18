@@ -14,6 +14,7 @@
 
 //! The internal keying modes: how an object's key is formed and how it is stored.
 
+pub(crate) mod bucket;
 pub(crate) mod context;
 pub(crate) mod direct;
 pub(crate) mod material;

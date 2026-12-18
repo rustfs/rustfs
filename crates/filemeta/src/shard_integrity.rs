@@ -17,9 +17,10 @@
 //! authority comes from the root stored in the selected object's metadata.
 
 use crate::{Error, FileInfo, Result};
-use rustfs_utils::http::{contains_key_str, get_consistent_str, insert_str, remove_str};
+use rustfs_utils::http::{contains_key_str, get_consistent_str, insert_str, strip_internal_prefix_preserving_case};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -342,9 +343,16 @@ pub fn descriptor_from_metadata(metadata: &HashMap<String, String>) -> Result<Op
 }
 
 pub fn clear_integrity_metadata(metadata: &mut HashMap<String, String>) {
-    for suffix in [SUFFIX_SHARD_INTEGRITY, SUFFIX_INLINE_INTEGRITY, SUFFIX_UPLOAD_INTEGRITY] {
-        remove_str(metadata, suffix);
+    if metadata.is_empty() {
+        return;
     }
+    metadata.retain(|key, _| {
+        strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
+            !suffix.eq_ignore_ascii_case(SUFFIX_SHARD_INTEGRITY)
+                && !suffix.eq_ignore_ascii_case(SUFFIX_INLINE_INTEGRITY)
+                && !suffix.eq_ignore_ascii_case(SUFFIX_UPLOAD_INTEGRITY)
+        })
+    });
 }
 
 impl FileInfo {
@@ -383,7 +391,10 @@ impl FileInfo {
     }
 
     pub fn persist_shard_integrity(&mut self) -> Result<()> {
-        let parts: Vec<_> = self.parts.iter().filter_map(|part| part.integrity.clone()).collect();
+        let parts = match self.parts.as_slice() {
+            [part] => Cow::Borrowed(part.integrity.as_slice()),
+            parts => Cow::Owned(parts.iter().filter_map(|part| part.integrity.clone()).collect()),
+        };
         if parts.is_empty() {
             clear_integrity_metadata(&mut self.metadata);
             return Ok(());
@@ -408,6 +419,23 @@ mod tests {
         part.stripes = 2;
         part.root = [7; 32];
         part
+    }
+
+    #[test]
+    fn integrity_cleanup_removes_both_compatibility_prefixes_only() {
+        let mut metadata = HashMap::from([
+            ("x-amz-meta-shard-integrity-v1".to_owned(), "user metadata".to_owned()),
+            ("x-rustfs-internal-shard-integrity-v10".to_owned(), "other revision".to_owned()),
+        ]);
+        let expected = metadata.clone();
+        for suffix in [SUFFIX_SHARD_INTEGRITY, SUFFIX_INLINE_INTEGRITY, SUFFIX_UPLOAD_INTEGRITY] {
+            metadata.insert(format!("X-RustFS-Internal-{suffix}"), "old proof".to_owned());
+            metadata.insert(format!("x-minio-internal-{}", suffix.to_ascii_uppercase()), "old proof".to_owned());
+        }
+
+        clear_integrity_metadata(&mut metadata);
+
+        assert_eq!(metadata, expected);
     }
 
     #[test]
@@ -444,6 +472,9 @@ mod tests {
         let mut file = FileInfo::new("object", 12, 4);
         file.add_object_part(1, String::new(), 1024 * 1024 + 123, None, 0, None, None);
         assert!(descriptor_from_metadata(&file.metadata).expect("legacy absence").is_none());
+        insert_str(&mut file.metadata, SUFFIX_SHARD_INTEGRITY, "stale proof".to_owned());
+        file.persist_shard_integrity().expect("clear inherited proof");
+        assert!(descriptor_from_metadata(&file.metadata).expect("cleared proof").is_none());
         file.parts[0].integrity = Some(part(1));
         file.persist_shard_integrity().expect("persist");
         let mut decoded = file.clone();
@@ -513,5 +544,106 @@ mod tests {
         assert_eq!(decoded.etag, old.etag);
         assert_eq!(decoded.size, 5);
         assert_eq!(ObjectPartInfo::unmarshal(&bytes).expect("new decoder").integrity, new.integrity);
+    }
+
+    #[test]
+    fn part_integrity_index_bounds_cover_valid_and_invalid_stripes() {
+        let valid_part = PartIntegrity {
+            layout: IntegrityLayout::new(4, 2, 1024 * 1024, false).expect("valid layout"),
+            number: 1,
+            generation: Uuid::from_u128(1),
+            size: 5 * 1024 * 1024 + 7,
+            stripes: 6,
+            root: [0; 32],
+        };
+        for stripe in [0, 1, 5, 6, u32::MAX] {
+            super::shard_integrity_verification::assert_part_integrity_index_bounds(&valid_part, stripe);
+        }
+
+        let empty_part = PartIntegrity {
+            layout: IntegrityLayout::new(1, 0, 8, false).expect("valid layout"),
+            number: 1,
+            generation: Uuid::from_u128(2),
+            size: 0,
+            stripes: 0,
+            root: [0; 32],
+        };
+        super::shard_integrity_verification::assert_part_integrity_index_bounds(&empty_part, 0);
+
+        let invalid_part = PartIntegrity {
+            layout: IntegrityLayout {
+                data: 0,
+                parity: 2,
+                block_size: 0,
+                legacy: false,
+            },
+            number: 0,
+            generation: Uuid::nil(),
+            size: u64::MAX,
+            stripes: 1,
+            root: [0; 32],
+        };
+        super::shard_integrity_verification::assert_part_integrity_index_bounds(&invalid_part, 0);
+    }
+}
+
+#[cfg(any(test, kani))]
+mod shard_integrity_verification {
+    use super::*;
+
+    pub(super) fn assert_part_integrity_index_bounds(part: &PartIntegrity, stripe: u32) {
+        if part.validate().is_err() {
+            return;
+        }
+        let height = part.height();
+        assert!(height <= 32);
+        assert!((1u64 << height) >= u64::from(part.stripes.max(1)));
+
+        let record_size = part.record_size();
+        assert!(record_size >= 32 * part.layout.shards());
+        assert!(record_size <= 32 * (crate::fileinfo::MAX_ERASURE_SHARDS + 32));
+
+        if let Ok(index_size) = part.index_size() {
+            assert!(index_size >= INDEX_HEADER_SIZE);
+            match part.record_offset(stripe) {
+                Ok(offset) => {
+                    assert!(stripe < part.stripes);
+                    assert!(offset >= INDEX_HEADER_SIZE);
+                    let Some(end) = offset.checked_add(record_size) else {
+                        panic!("validated shard-integrity record end must not overflow");
+                    };
+                    assert!(end <= index_size);
+                }
+                Err(err) => {
+                    assert!(matches!(err, Error::FileCorrupt));
+                    assert!(stripe >= part.stripes);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{IntegrityLayout, PartIntegrity, shard_integrity_verification};
+    use uuid::Uuid;
+
+    #[kani::proof]
+    fn verify_part_integrity_index_offset_in_bounds() {
+        let part = PartIntegrity {
+            layout: IntegrityLayout {
+                data: kani::any(),
+                parity: kani::any(),
+                block_size: kani::any(),
+                legacy: kani::any(),
+            },
+            number: kani::any(),
+            generation: Uuid::from_u128(1),
+            size: kani::any(),
+            stripes: kani::any(),
+            root: [0; 32],
+        };
+        let stripe: u32 = kani::any();
+        shard_integrity_verification::assert_part_integrity_index_bounds(&part, stripe);
     }
 }

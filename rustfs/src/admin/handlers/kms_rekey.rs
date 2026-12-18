@@ -25,6 +25,7 @@ use crate::admin::runtime_sources::{current_kms_runtime_service_manager, current
 use crate::admin::storage_api::s3::{self, S3ErrorCode, S3Result};
 use crate::kms_rekey::{self, RekeyStartError};
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use hyper::{HeaderMap, Method, StatusCode};
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
@@ -36,12 +37,14 @@ fn kms_rekey_actions() -> Vec<Action> {
     vec![Action::KmsAction(KmsAction::RekeyAction)]
 }
 
-async fn authorize_kms_rekey_request(req: &AdminRequest) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3::error(S3ErrorCode::InvalidRequest, "authentication required"));
-    }
-    authorize_admin_envelope(req.envelope(), kms_rekey_actions()).await?;
-    Ok(())
+fn authorize_kms_rekey_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3::error(S3ErrorCode::InvalidRequest, "authentication required"));
+        }
+        authorize_admin_envelope(req.envelope(), kms_rekey_actions()).await?;
+        Ok(())
+    })
 }
 
 fn json_response(status: StatusCode, body: Vec<u8>) -> AdminResponse {

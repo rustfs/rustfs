@@ -1,0 +1,1 @@
+{"key_id":"legacy-key-1","master_key_id":"master-key-1","key_spec":"AES_256","encrypted_key":[10,20,30,40,50,60,70,80,90,100,110,120,130,140,150,160],"nonce":[1,2,3,4,5,6,7,8,9,10,11,12],"encryption_context":{"bucket":"archive","object":"legacy.bin"},"created_at":"2026-06-01T00:00:00Z[UTC]","context_binding":null}

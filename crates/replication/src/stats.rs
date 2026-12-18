@@ -753,6 +753,8 @@ pub struct BucketReplicationStats {
     pub expected_node_count: u32,
     #[serde(default)]
     pub queue_scope: ReplicationMetricScope,
+    #[serde(default)]
+    pub head405_retries: u64,
 }
 
 impl BucketReplicationStats {
@@ -769,6 +771,7 @@ impl BucketReplicationStats {
             && self.resync_failed_count == 0
             && self.resync_canceled_count == 0
             && self.resync_duration_ms == 0
+            && self.head405_retries == 0
     }
 
     pub fn has_replication_usage(&self) -> bool {
@@ -779,6 +782,7 @@ impl BucketReplicationStats {
             || self.resync_failed_count > 0
             || self.resync_canceled_count > 0
             || self.resync_duration_ms > 0
+            || self.head405_retries > 0
             || !self.stats.is_empty()
     }
 
@@ -987,5 +991,39 @@ mod tests {
         assert_eq!(stats.curr, 4);
         assert_eq!(stats.max, 6);
         assert_eq!(stats.avg, 4.0);
+    }
+
+    #[test]
+    fn bucket_replication_stats_head405_retries_defaults_clones_and_tracks_usage() {
+        #[derive(Serialize)]
+        struct LegacyBucketReplicationStats {
+            stats: HashMap<String, BucketReplicationStat>,
+            replica_size: i64,
+            replica_count: i64,
+            replicated_size: i64,
+            replicated_count: i64,
+            q_stat: InQueueMetric,
+        }
+
+        // Legacy peer msgpack payloads without `head405_retries` must deserialize with 0.
+        let legacy = LegacyBucketReplicationStats {
+            stats: HashMap::new(),
+            replica_size: 0,
+            replica_count: 0,
+            replicated_size: 0,
+            replicated_count: 0,
+            q_stat: InQueueMetric::default(),
+        };
+        let encoded = rmp_serde::to_vec_named(&legacy).expect("legacy stats should encode as named msgpack");
+        let mut decoded: BucketReplicationStats =
+            rmp_serde::from_slice(&encoded).expect("legacy payload without head405_retries should deserialize");
+        assert_eq!(decoded.head405_retries, 0);
+        assert!(decoded.is_empty());
+        assert!(!decoded.has_replication_usage());
+
+        decoded.head405_retries = 3;
+        assert!(!decoded.is_empty());
+        assert!(decoded.has_replication_usage());
+        assert_eq!(decoded.clone_stats().head405_retries, 3);
     }
 }

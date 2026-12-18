@@ -27,6 +27,7 @@ use crate::storage::authorization::*;
 use crate::storage::authorization_actions::list_parts_authorize_action;
 use crate::storage::options::destination_version_id;
 use crate::storage::storage_api::runtime_sources_consumer::{ServerContextSlot, runtime_sources};
+use futures::future::BoxFuture;
 use rustfs_policy::policy::Args;
 use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
 use rustfs_s3_types::{S3Error, S3Result};
@@ -50,16 +51,26 @@ const TABLE_DATA_PLANE_LIST_CURSOR_KEY_CONTEXT: &[u8] = b"rustfs-table-list-curs
 ///
 /// `InternalError` when the access phase installed no `ReqInfo`; otherwise what the policy
 /// decision or the table catalog refuses.
-pub(crate) async fn authorize_bucket_listing<R: AuthorizationRequest + ?Sized>(
-    req: &mut R,
-    bucket: &str,
+pub(crate) fn authorize_bucket_listing<'a, R: AuthorizationRequest + ?Sized>(
+    req: &'a mut R,
+    bucket: &'a str,
     action: S3Action,
-) -> S3Result<()> {
-    authorize_bucket_request(req, bucket, Action::S3Action(action)).await?;
-    if action == S3Action::ListBucketAction && get_header(req.headers(), SUFFIX_INCLUDE_DELETED).as_deref() == Some("true") {
-        authorize_request(req, Action::S3Action(S3Action::ListBucketVersionsAction)).await?;
-    }
-    prepare_table_data_plane_list_access(req, bucket, action).await
+) -> BoxFuture<'a, S3Result<()>> {
+    authorize_bucket_listing_erased(req.as_dyn_mut(), bucket, action)
+}
+
+fn authorize_bucket_listing_erased<'a>(
+    req: &'a mut dyn AuthorizationRequest,
+    bucket: &'a str,
+    action: S3Action,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        authorize_bucket_request(req, bucket, Action::S3Action(action)).await?;
+        if action == S3Action::ListBucketAction && get_header(req.headers(), SUFFIX_INCLUDE_DELETED).as_deref() == Some("true") {
+            authorize_request(req, Action::S3Action(S3Action::ListBucketVersionsAction)).await?;
+        }
+        prepare_table_data_plane_list_access(req, bucket, action).await
+    })
 }
 
 /// The authorization of ListMultipartUploads: the bucket generation captured before the decision,
@@ -70,51 +81,83 @@ pub(crate) async fn authorize_bucket_listing<R: AuthorizationRequest + ?Sized>(
 ///
 /// `InternalError` when the access phase installed no `ReqInfo`; otherwise what the policy
 /// decision, the table catalog or the generation read refuses.
-pub(crate) async fn authorize_list_multipart_uploads<R: AuthorizationRequest + ?Sized>(
-    server_ctx: &ServerContextSlot,
-    req: &mut R,
-    bucket: &str,
-) -> S3Result<()> {
-    let bucket_generation = load_bucket_generation(server_ctx, req, bucket).await;
-    let action = S3Action::ListBucketMultipartUploadsAction;
-    authorize_bucket_request(req, bucket, Action::S3Action(action)).await?;
-    prepare_table_data_plane_list_access(req, bucket, action).await?;
-    req.install_bucket_generation(bucket_generation?);
-    Ok(())
+pub(crate) fn authorize_list_multipart_uploads<'a, R: AuthorizationRequest + ?Sized>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut R,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    authorize_list_multipart_uploads_erased(server_ctx, req.as_dyn_mut(), bucket)
+}
+
+fn authorize_list_multipart_uploads_erased<'a>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut dyn AuthorizationRequest,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let bucket_generation = load_bucket_generation(server_ctx, req, bucket).await;
+        let action = S3Action::ListBucketMultipartUploadsAction;
+        authorize_bucket_request(req, bucket, Action::S3Action(action)).await?;
+        prepare_table_data_plane_list_access(req, bucket, action).await?;
+        req.install_bucket_generation(bucket_generation?);
+        Ok(())
+    })
 }
 
 /// Checks ListMultipartUploadParts on the object and hands its bucket generation to the use case.
-pub(crate) async fn authorize_list_parts<R: AuthorizationRequest + ?Sized>(
-    server_ctx: &ServerContextSlot,
-    req: &mut R,
-    bucket: &str,
-    key: &str,
-) -> S3Result<()> {
-    let bucket_generation = load_bucket_generation(server_ctx, req, bucket).await;
-    let req_info = req_info_mut(req)?;
-    req_info.bucket = Some(bucket.to_owned());
-    req_info.object = Some(key.to_owned());
+pub(crate) fn authorize_list_parts<'a, R: AuthorizationRequest + ?Sized>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut R,
+    bucket: &'a str,
+    key: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    authorize_list_parts_erased(server_ctx, req.as_dyn_mut(), bucket, key)
+}
 
-    authorize_request(req, list_parts_authorize_action()).await?;
-    req.install_bucket_generation(bucket_generation?);
-    Ok(())
+fn authorize_list_parts_erased<'a>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut dyn AuthorizationRequest,
+    bucket: &'a str,
+    key: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let bucket_generation = load_bucket_generation(server_ctx, req, bucket).await;
+        let req_info = req_info_mut(req)?;
+        req_info.bucket = Some(bucket.to_owned());
+        req_info.object = Some(key.to_owned());
+
+        authorize_request(req, list_parts_authorize_action()).await?;
+        req.install_bucket_generation(bucket_generation?);
+        Ok(())
+    })
 }
 
 /// Authorizes Abort on the object and installs the bucket generation captured before the decision.
-pub(crate) async fn authorize_abort_multipart_upload<R: AuthorizationRequest + ?Sized>(
-    server_ctx: &ServerContextSlot,
-    req: &mut R,
-    bucket: &str,
-    key: &str,
-) -> S3Result<()> {
-    let bucket_generation = load_bucket_generation(server_ctx, req, bucket).await;
-    let req_info = req_info_mut(req)?;
-    req_info.bucket = Some(bucket.to_owned());
-    req_info.object = Some(key.to_owned());
+pub(crate) fn authorize_abort_multipart_upload<'a, R: AuthorizationRequest + ?Sized>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut R,
+    bucket: &'a str,
+    key: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    authorize_abort_multipart_upload_erased(server_ctx, req.as_dyn_mut(), bucket, key)
+}
 
-    authorize_request(req, Action::S3Action(S3Action::AbortMultipartUploadAction)).await?;
-    req.install_bucket_generation(bucket_generation?);
-    Ok(())
+fn authorize_abort_multipart_upload_erased<'a>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut dyn AuthorizationRequest,
+    bucket: &'a str,
+    key: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let bucket_generation = load_bucket_generation(server_ctx, req, bucket).await;
+        let req_info = req_info_mut(req)?;
+        req_info.bucket = Some(bucket.to_owned());
+        req_info.object = Some(key.to_owned());
+
+        authorize_request(req, Action::S3Action(S3Action::AbortMultipartUploadAction)).await?;
+        req.install_bucket_generation(bucket_generation?);
+        Ok(())
+    })
 }
 
 /// Decoded request facts used by both multipart initiation access hooks.
@@ -129,37 +172,48 @@ pub(crate) struct CreateMultipartAuthorization<'a> {
 
 /// Binds authorization to the requested object and captures its bucket incarnation before
 /// checking write, replication and Object Lock permissions.
-pub(crate) async fn authorize_create_multipart_upload<R: AuthorizationRequest + ?Sized>(
-    server_ctx: &ServerContextSlot,
-    req: &mut R,
-    facts: CreateMultipartAuthorization<'_>,
-) -> S3Result<()> {
-    let bucket_generation = load_bucket_generation(server_ctx, req, facts.bucket).await;
-    let version = destination_version_id(facts.query_version, req.headers());
-    let req_info = req_info_mut(req)?;
-    req_info.bucket = Some(facts.bucket.to_owned());
-    req_info.object = Some(facts.key.to_owned());
-    req_info.version_id = version;
+pub(crate) fn authorize_create_multipart_upload<'a, R: AuthorizationRequest + ?Sized>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut R,
+    facts: CreateMultipartAuthorization<'a>,
+) -> BoxFuture<'a, S3Result<()>> {
+    authorize_create_multipart_upload_erased(server_ctx, req.as_dyn_mut(), facts)
+}
 
-    let (retain_until, legal_hold_present, retention_present) = super::object_write::resolve_hoisted_object_lock_authorization(
-        req,
-        false,
-        facts.retain_until,
-        facts.legal_hold_present,
-        facts.retention_present,
-    )?;
-    set_requested_object_lock_retain_until(req, retain_until);
-    authorize_request(req, Action::S3Action(S3Action::PutObjectAction)).await?;
-    authorize_replication_only_put_headers(req).await?;
-    super::object_commit::authorize_write_request_tagging(req, false).await?;
-    if legal_hold_present {
-        authorize_request(req, Action::S3Action(S3Action::PutObjectLegalHoldAction)).await?;
-    }
-    if retention_present {
-        authorize_request(req, Action::S3Action(S3Action::PutObjectRetentionAction)).await?;
-    }
-    req.install_bucket_generation(bucket_generation?);
-    Ok(())
+fn authorize_create_multipart_upload_erased<'a>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut dyn AuthorizationRequest,
+    facts: CreateMultipartAuthorization<'a>,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let bucket_generation = load_bucket_generation(server_ctx, req, facts.bucket).await;
+        let version = destination_version_id(facts.query_version, req.headers());
+        let req_info = req_info_mut(req)?;
+        req_info.bucket = Some(facts.bucket.to_owned());
+        req_info.object = Some(facts.key.to_owned());
+        req_info.version_id = version;
+
+        let (retain_until, legal_hold_present, retention_present) =
+            super::object_write::resolve_hoisted_object_lock_authorization(
+                req,
+                false,
+                facts.retain_until,
+                facts.legal_hold_present,
+                facts.retention_present,
+            )?;
+        set_requested_object_lock_retain_until(req, retain_until);
+        authorize_request(req, Action::S3Action(S3Action::PutObjectAction)).await?;
+        authorize_replication_only_put_headers(req).await?;
+        super::object_commit::authorize_write_request_tagging(req, false).await?;
+        if legal_hold_present {
+            authorize_request(req, Action::S3Action(S3Action::PutObjectLegalHoldAction)).await?;
+        }
+        if retention_present {
+            authorize_request(req, Action::S3Action(S3Action::PutObjectRetentionAction)).await?;
+        }
+        req.install_bucket_generation(bucket_generation?);
+        Ok(())
+    })
 }
 
 /// The authorization of ListObjectsV2: the object listing's, with the bucket generation an
@@ -169,15 +223,25 @@ pub(crate) async fn authorize_create_multipart_upload<R: AuthorizationRequest + 
 ///
 /// As [`authorize_bucket_listing`]. A generation that could not be read is handed on, not raised:
 /// the use case surfaces it only if it has to consult the source.
-pub(crate) async fn authorize_list_objects_v2<R: AuthorizationRequest + ?Sized>(
-    server_ctx: &ServerContextSlot,
-    req: &mut R,
-    bucket: &str,
-) -> S3Result<()> {
-    let source_generation = capture_odm_read_generation(server_ctx, req, bucket).await;
-    authorize_bucket_listing(req, bucket, S3Action::ListBucketAction).await?;
-    req.install_odm_read_generation(source_generation);
-    Ok(())
+pub(crate) fn authorize_list_objects_v2<'a, R: AuthorizationRequest + ?Sized>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut R,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    authorize_list_objects_v2_erased(server_ctx, req.as_dyn_mut(), bucket)
+}
+
+fn authorize_list_objects_v2_erased<'a>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut dyn AuthorizationRequest,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let source_generation = capture_odm_read_generation(server_ctx, req, bucket).await;
+        authorize_bucket_listing_erased(req, bucket, S3Action::ListBucketAction).await?;
+        req.install_odm_read_generation(source_generation);
+        Ok(())
+    })
 }
 
 fn update_table_list_fingerprint_field(hasher: &mut Sha256, value: &[u8]) {
@@ -229,94 +293,96 @@ fn table_list_cursor_key<R: AuthorizationRequest + ?Sized>(req: &R) -> S3Result<
 
 /// Snapshots which tables of a table bucket the caller may list, for the listing's use case. A
 /// bucket that is not a table bucket installs nothing.
-async fn prepare_table_data_plane_list_access<R: AuthorizationRequest + ?Sized>(
-    req: &mut R,
-    bucket: &str,
+fn prepare_table_data_plane_list_access<'a>(
+    req: &'a mut dyn AuthorizationRequest,
+    bucket: &'a str,
     action: S3Action,
-) -> S3Result<()> {
-    if !table_bucket_enabled_for_data_plane(req, bucket).await? {
-        return Ok(());
-    }
-    retain_table_bucket_publication_guard(req, bucket).await?;
-    if !table_bucket_enabled_for_data_plane(req, bucket).await? {
-        return Err(S3Error::from(ApiError::access_denied()));
-    }
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if !table_bucket_enabled_for_data_plane(req, bucket).await? {
+            return Ok(());
+        }
+        retain_table_bucket_publication_guard(req, bucket).await?;
+        if !table_bucket_enabled_for_data_plane(req, bucket).await? {
+            return Err(S3Error::from(ApiError::access_denied()));
+        }
 
-    let (cred, is_owner) = {
-        let req_info = req.req_info().ok_or_else(missing_req_info_error)?;
-        (req_info.cred.clone(), req_info.is_owner)
-    };
-    let default_cred = rustfs_credentials::Credentials::default();
-    let condition_cred = cred.as_ref().unwrap_or(&default_cred);
-    let root_access_key = root_access_key();
-    let principal = request_principal(req, condition_cred, &root_access_key);
-    let facts = request_authz_facts(
-        req,
-        AuthzTarget {
-            action: Action::S3Action(action),
-            bucket,
-            object: "",
-            version_id: None,
-            location_constraint: None,
-        },
-    );
-    let conditions = authorization_conditions(req, &principal, &facts)?;
-    let iam_store = cred.as_ref().map(|_| request_iam_store(req)).transpose()?;
-    let store = table_catalog_store_for_data_plane(req)?;
-    let tables = crate::table_catalog::TableCatalogStore::list_all_tables(&store, bucket)
-        .await
-        .map_err(table_list_catalog_error)?;
-    let default_claims = HashMap::new();
-    let claims = cred
-        .as_ref()
-        .and_then(|credential| credential.claims.as_ref())
-        .unwrap_or(&default_claims);
-    let mut resources = Vec::with_capacity(tables.len());
-    for table in tables {
-        let warehouse_object_prefix =
-            crate::table_catalog::table_warehouse_object_prefix(&table).map_err(table_list_catalog_error)?;
-        let resource = crate::table_catalog::table_data_plane_resource_from_entry(table.clone(), warehouse_object_prefix);
-        let allowed = match (cred.as_ref(), iam_store.as_ref()) {
-            (Some(credential), Some(iam_store)) => {
-                let resource_object = resource.catalog_resource_object();
-                iam_store
-                    .is_allowed(&Args {
-                        account: &credential.access_key,
-                        groups: &credential.groups,
-                        action: Action::AdminAction(AdminAction::GetTableMetadataAction),
-                        bucket,
-                        conditions: &conditions,
-                        is_owner,
-                        object: &resource_object,
-                        claims,
-                        deny_only: false,
-                    })
-                    .await
-            }
-            _ => false,
+        let (cred, is_owner) = {
+            let req_info = req.req_info().ok_or_else(missing_req_info_error)?;
+            (req_info.cred.clone(), req_info.is_owner)
         };
-        resources.push(TableDataPlaneListResource { resource, allowed });
-    }
-    resources.sort_by(|left, right| {
-        left.resource
-            .warehouse_object_prefix
-            .cmp(&right.resource.warehouse_object_prefix)
-    });
-    if resources.windows(2).any(|window| {
-        crate::table_catalog::warehouse_object_prefixes_overlap(
-            &window[0].resource.warehouse_object_prefix,
-            &window[1].resource.warehouse_object_prefix,
-        )
-    }) {
-        return Err(S3Error::from(ApiError::access_denied()));
-    }
-    let access = TableDataPlaneListAccess {
-        bucket: bucket.to_string(),
-        principal_fingerprint: table_list_principal_fingerprint(cred.as_ref(), is_owner),
-        snapshot_fingerprint: table_list_snapshot_fingerprint(&resources),
-        cursor_key: table_list_cursor_key(req)?,
-        resources,
-    };
-    req.install_table_list_access(access);
-    Ok(())
+        let default_cred = rustfs_credentials::Credentials::default();
+        let condition_cred = cred.as_ref().unwrap_or(&default_cred);
+        let root_access_key = root_access_key();
+        let principal = request_principal(req, condition_cred, &root_access_key);
+        let facts = request_authz_facts(
+            req,
+            AuthzTarget {
+                action: Action::S3Action(action),
+                bucket,
+                object: "",
+                version_id: None,
+                location_constraint: None,
+            },
+        );
+        let conditions = authorization_conditions(req, &principal, &facts)?;
+        let iam_store = cred.as_ref().map(|_| request_iam_store(req)).transpose()?;
+        let store = table_catalog_store_for_data_plane(req)?;
+        let tables = crate::table_catalog::TableCatalogStore::list_all_tables(&store, bucket)
+            .await
+            .map_err(table_list_catalog_error)?;
+        let default_claims = HashMap::new();
+        let claims = cred
+            .as_ref()
+            .and_then(|credential| credential.claims.as_ref())
+            .unwrap_or(&default_claims);
+        let mut resources = Vec::with_capacity(tables.len());
+        for table in tables {
+            let warehouse_object_prefix =
+                crate::table_catalog::table_warehouse_object_prefix(&table).map_err(table_list_catalog_error)?;
+            let resource = crate::table_catalog::table_data_plane_resource_from_entry(table.clone(), warehouse_object_prefix);
+            let allowed = match (cred.as_ref(), iam_store.as_ref()) {
+                (Some(credential), Some(iam_store)) => {
+                    let resource_object = resource.catalog_resource_object();
+                    iam_store
+                        .is_allowed(&Args {
+                            account: &credential.access_key,
+                            groups: &credential.groups,
+                            action: Action::AdminAction(AdminAction::GetTableMetadataAction),
+                            bucket,
+                            conditions: &conditions,
+                            is_owner,
+                            object: &resource_object,
+                            claims,
+                            deny_only: false,
+                        })
+                        .await
+                }
+                _ => false,
+            };
+            resources.push(TableDataPlaneListResource { resource, allowed });
+        }
+        resources.sort_by(|left, right| {
+            left.resource
+                .warehouse_object_prefix
+                .cmp(&right.resource.warehouse_object_prefix)
+        });
+        if resources.windows(2).any(|window| {
+            crate::table_catalog::warehouse_object_prefixes_overlap(
+                &window[0].resource.warehouse_object_prefix,
+                &window[1].resource.warehouse_object_prefix,
+            )
+        }) {
+            return Err(S3Error::from(ApiError::access_denied()));
+        }
+        let access = TableDataPlaneListAccess {
+            bucket: bucket.to_string(),
+            principal_fingerprint: table_list_principal_fingerprint(cred.as_ref(), is_owner),
+            snapshot_fingerprint: table_list_snapshot_fingerprint(&resources),
+            cursor_key: table_list_cursor_key(req)?,
+            resources,
+        };
+        req.install_table_list_access(access);
+        Ok(())
+    })
 }

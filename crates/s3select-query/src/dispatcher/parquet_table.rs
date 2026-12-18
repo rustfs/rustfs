@@ -321,7 +321,7 @@ impl ParquetSelectTable {
     }
 
     fn partitioned_file(&self) -> PartitionedFile {
-        let file = PartitionedFile::new(self.object_path.clone(), self.object_size).with_arrow_schema(Arc::clone(&self.schema));
+        let file = PartitionedFile::new(self.object_path.clone(), self.object_size);
         if let Some(access_plan) = self.access_plan.as_ref() {
             file.with_extension(access_plan.as_ref().clone())
         } else {
@@ -343,7 +343,7 @@ impl TableProvider for ParquetSelectTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&[usize]>,
+        projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {

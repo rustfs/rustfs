@@ -72,7 +72,9 @@ impl AdmissionTicket {
         }
         match self.mode {
             LockMode::Shared => self.state.try_acquire_admitted_shared(&request.owner, request.lock_timeout),
-            LockMode::Exclusive => self.state.try_acquire_exclusive_fast(&request.owner, request.lock_timeout),
+            LockMode::Exclusive => self
+                .state
+                .try_acquire_admitted_exclusive(&request.owner, request.lock_timeout),
         }
     }
 }

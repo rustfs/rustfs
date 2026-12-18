@@ -4,13 +4,24 @@ This file contains repository-wide rules. Use the nearest subdirectory `AGENTS.m
 
 Code style and quality requirements apply equally to human-authored and generated contributions. The shared implementation rules are also linked from `CONTRIBUTING.md`.
 
-S3-compatible object store in Rust, derived from MinIO. Erasure-coded, multi-pool, supports ILM tiering/lifecycle.
+RustFS is an S3-compatible object store written in Rust. It supports erasure coding, multiple storage pools, tiering, and lifecycle management.
+
+## Core Storage Constitution
+
+Every agent and skill must follow these four rules without exception. Never change, weaken, or bypass these rules, including for backward compatibility. Do not implement, approve, or merge changes that violate them.
+
+1. Once a cluster's erasure stripe width (drives per set) is established, never change it.
+2. Once a cluster's EC parity is established for a storage class (STANDARD or RRS), never change it.
+3. On expansion, every set in every pool must match the cluster's established stripe width.
+4. On expansion, every pool must match the cluster's established EC parity for each storage class.
+
+Apply these rules at initialization, restart, reload, and expansion. Reject mismatches even if all pools would change together. See [erasure coding](docs/architecture/erasure-coding.md).
 
 ## Precedence
 
 1. System/developer instructions.
 2. The current user request.
-3. Applicable `AGENTS.md` files, with the nearest file winning conflicts.
+3. The [Core Storage Constitution](#core-storage-constitution) takes precedence over all other repository instructions. For other conflicts, the nearest `AGENTS.md` wins.
 4. Repository-maintained skills and reference documents.
 
 Nested instructions add to ancestor rules; they do not discard non-conflicting rules. A skill cannot expand the user's requested scope or grant authorization.
@@ -81,6 +92,8 @@ Do not commit one-shot plans, trackers, migration ledgers, benchmark snapshots, 
 Select checks from the final task-owned diff. Scoped `AGENTS.md` files may add a concrete path-specific check, but must not replace this tiering with a generic full-workspace gate.
 
 ### Issue Fixes and External Regression Coverage
+
+When fixing a bug, check existing coverage in this repository and in the relevant test suites in `rustfs/auto-testing`, `rustfs/dst`, and `rustfs/jepsen`. Reuse existing regression coverage or extend an existing case where practical. Add a case to the appropriate suite only when it fills a distinct coverage gap. Whenever practical, run the applicable tests on your local machine or a test cluster you control before committing the fix or opening its PR.
 
 After fixing a bug tracked by an issue and running the applicable local checks, ask the developer once per fixed issue whether to cover it in [rustfs/auto-testing](https://github.com/rustfs/auto-testing). Ask before opening or updating the fix PR, or before reporting completion if there is no PR. Reuse a choice already made for that fix. Investigation alone and documentation-only changes do not trigger this prompt.
 
@@ -177,6 +190,6 @@ Before editing, locate the nearest instructions with:
 git ls-files '*AGENTS.md'
 ```
 
-The nearest file wins for domain invariants. Keep generic workflow and validation policy in this root file and its task-specific references.
+The nearest file may refine domain rules within the [Core Storage Constitution](#core-storage-constitution). Keep generic workflow and validation policy in this root file and its task-specific references.
 
 Maintain one authoritative home for each rule. Update stale rules alongside the code/configuration they describe; link to executable sources instead of copying inventories, counts, or command matrices. Add a rule only for a concrete recurring failure or important invariant, and remove it when its rationale no longer applies.

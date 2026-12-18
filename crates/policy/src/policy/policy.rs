@@ -483,6 +483,8 @@ pub mod default {
                                 Action::S3Action(S3Action::GetBucketLocationAction),
                                 Action::S3Action(S3Action::GetObjectAction),
                                 Action::S3Action(S3Action::GetBucketQuotaAction),
+                                Action::S3Action(S3Action::ListBucketAction),
+                                Action::S3Action(S3Action::ListAllMyBucketsAction),
                             ]),
                             not_actions: ActionSet(Default::default()),
                             resources: ResourceSet(vec![Resource::S3("*".into())]),
@@ -2876,6 +2878,57 @@ mod test {
             "an Allow on one key must not spread to another key's ARN"
         );
 
+        // Policies authored with standard six-part AWS KMS ARNs enforce the same key scope.
+        let standard_allow = Policy::parse_config(
+            format!(
+                r#"{{
+  "Version": "2012-10-17",
+  "Statement": [
+    {{ "Effect": "Allow", "Action": ["kms:Decrypt"], "Resource": ["{AWS_KEY_ARN}"] }}
+  ]
+}}"#
+            )
+            .as_bytes(),
+        )?;
+        let standard_deny = Policy::parse_config(
+            format!(
+                r#"{{
+  "Version": "2012-10-17",
+  "Statement": [
+    {{ "Effect": "Allow", "Action": ["kms:*"], "Resource": ["arn:aws:kms:eu-north-1:111122223333:key/*"] }},
+    {{ "Effect": "Deny", "Action": ["kms:Decrypt"], "Resource": ["{AWS_KEY_ARN}"] }}
+  ]
+}}"#
+            )
+            .as_bytes(),
+        )?;
+        for spelling in [AWS_KEY_ID, AWS_KEY_ARN] {
+            assert!(
+                standard_allow
+                    .is_allowed(&kms_args(decrypt, spelling, &conditions, &claims))
+                    .await,
+                "standard KMS ARN Allow must cover {spelling}"
+            );
+            assert!(
+                !standard_deny
+                    .is_allowed(&kms_args(decrypt, spelling, &conditions, &claims))
+                    .await,
+                "standard KMS ARN Deny must cover {spelling}"
+            );
+        }
+        assert!(
+            !standard_allow
+                .is_allowed(&kms_args(decrypt, OTHER_AWS_KEY_ARN, &conditions, &claims))
+                .await,
+            "standard KMS ARN Allow must not leak to another key"
+        );
+        assert!(
+            standard_deny
+                .is_allowed(&kms_args(decrypt, OTHER_AWS_KEY_ARN, &conditions, &claims))
+                .await,
+            "standard KMS ARN Deny must not block another key covered by key/*"
+        );
+
         // Shapes the AWS KMS API would not accept as a key are not reinterpreted.
         for not_a_key_arn in [
             format!("arn:aws:s3:::key/{AWS_KEY_ID}"),
@@ -3105,6 +3158,74 @@ mod test {
             !bucket_policy.is_allowed(&put_args).await,
             "the ignored KMS statement must not grant anything"
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_stored_bucket_policy_kms_resource_never_grants_s3_access() -> Result<()> {
+        // Stored bucket policies are deserialized without validation. A KMS resource
+        // suffix such as `*` must not be matched as an S3 pattern and turn into a grant.
+        let conditions = HashMap::new();
+        let get_object = |is_owner: bool| BucketPolicyArgs {
+            account: "testuser",
+            groups: &None,
+            action: Action::S3Action(crate::policy::action::S3Action::GetObjectAction),
+            bucket: "bucket",
+            conditions: &conditions,
+            is_owner,
+            object: "a.txt",
+        };
+
+        for kms_arn in [
+            "arn:aws:kms:::*",
+            "arn:aws:kms:us-east-1:123456789012:*",
+            "arn:aws-cn:kms:cn-north-1:123456789012:*",
+            "arn:aws-us-gov:kms:us-gov-west-1:123456789012:*",
+        ] {
+            for scope in [
+                format!(r#""Resource":["{kms_arn}"]"#),
+                format!(r#""Resource":["arn:aws:s3:::other/*","{kms_arn}"]"#),
+            ] {
+                let allow: BucketPolicy = serde_json::from_str(&format!(
+                    r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:GetObject"],{scope}}}]}}"#
+                ))?;
+                assert!(!allow.is_allowed(&get_object(false)).await, "Allow with {scope} must not grant S3 access");
+            }
+
+            // An otherwise valid statement in the same policy keeps working.
+            let mixed: BucketPolicy = serde_json::from_str(&format!(
+                r#"{{"Version":"2012-10-17","Statement":[
+                    {{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:PutObject"],"Resource":["{kms_arn}"]}},
+                    {{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"]}}
+                ]}}"#
+            ))?;
+            assert!(
+                mixed.is_allowed(&get_object(false)).await,
+                "the S3 statement must keep working alongside an Allow on {kms_arn}"
+            );
+
+            // Deny stays fail-closed, including for the bucket owner.
+            let deny: BucketPolicy = serde_json::from_str(&format!(
+                r#"{{"Version":"2012-10-17","Statement":[
+                    {{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"]}},
+                    {{"Effect":"Deny","Principal":{{"AWS":"*"}},"Action":["s3:GetObject"],"Resource":["{kms_arn}"]}}
+                ]}}"#
+            ))?;
+            assert!(!deny.is_allowed(&get_object(false)).await, "Deny on {kms_arn} must keep denying");
+            assert!(!deny.is_allowed(&get_object(true)).await, "Deny on {kms_arn} must keep denying the owner");
+        }
+
+        // Excluding only a KMS key must not become an Allow on every S3 object.
+        for kms_arn in ["arn:aws:kms:::key/app", "arn:aws:kms:us-east-1:123456789012:key/app"] {
+            let allow: BucketPolicy = serde_json::from_str(&format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:GetObject"],"NotResource":["{kms_arn}"]}}]}}"#
+            ))?;
+            assert!(
+                !allow.is_allowed(&get_object(false)).await,
+                "Allow with NotResource {kms_arn} must not grant S3 access"
+            );
+        }
 
         Ok(())
     }
@@ -4451,6 +4572,89 @@ mod test {
         );
         assert_eq!(statement["Sid"], "s3:GetBucketLifecycle");
         assert!(statement.get("Action").is_none());
+    }
+
+    #[test]
+    fn minio_documented_replication_policies_parse() {
+        let source = br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["admin:SetBucketTarget","admin:GetBucketTarget"],"Sid":"EnableRemoteBucketConfiguration"},
+            {"Effect":"Allow","Action":["s3:GetReplicationConfiguration","s3:ListBucket","s3:ListBucketMultipartUploads",
+                "s3:GetBucketLocation","s3:GetBucketVersioning","s3:GetObjectRetention","s3:GetObjectLegalHold",
+                "s3:PutReplicationConfiguration"],
+             "Resource":["arn:aws:s3:::*"],"Sid":"EnableReplicationRuleConfiguration"}
+        ]}"#;
+        let target = br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:GetReplicationConfiguration","s3:ListBucket","s3:ListBucketMultipartUploads",
+                "s3:GetBucketLocation","s3:GetBucketVersioning","s3:GetBucketObjectLockConfiguration",
+                "s3:GetEncryptionConfiguration"],
+             "Resource":["arn:aws:s3:::*"],"Sid":"EnableReplicationOnBucket"},
+            {"Effect":"Allow","Action":["s3:GetReplicationConfiguration","s3:ReplicateTags","s3:AbortMultipartUpload",
+                "s3:GetObject","s3:GetObjectVersion","s3:GetObjectVersionTagging","s3:PutObject","s3:PutObjectRetention",
+                "s3:PutBucketObjectLockConfiguration","s3:PutObjectLegalHold","s3:DeleteObject","s3:ReplicateObject",
+                "s3:ReplicateDelete"],
+             "Resource":["arn:aws:s3:::*"],"Sid":"EnableReplicatingDataIntoBucket"}
+        ]}"#;
+
+        Policy::parse_config(source).expect("MinIO documented source-side replication policy parses");
+        Policy::parse_config(target).expect("MinIO documented target-side replication policy parses");
+
+        let misspelled = String::from_utf8_lossy(target).replace("s3:GetEncryptionConfiguration", "s3:GetEncryptionConfig");
+        assert!(Policy::parse_config(misspelled.as_bytes()).is_err(), "unknown actions stay rejected");
+    }
+
+    #[tokio::test]
+    async fn encryption_configuration_action_aliases_preserve_policy_semantics() {
+        let get = Args {
+            account: "user",
+            groups: &None,
+            action: Action::S3Action(S3Action::GetBucketEncryptionAction),
+            bucket: "bucket",
+            conditions: &HashMap::new(),
+            is_owner: false,
+            object: "",
+            claims: &HashMap::new(),
+            deny_only: false,
+        };
+        let put = Args {
+            action: Action::S3Action(S3Action::PutBucketEncryptionAction),
+            ..get.clone()
+        };
+        let list = Args {
+            action: Action::S3Action(S3Action::ListBucketAction),
+            ..get.clone()
+        };
+
+        let read_only = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:GetEncryptionConfiguration","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy naming s3:GetEncryptionConfiguration parses");
+        assert!(read_only.is_allowed(&get).await);
+        assert!(!read_only.is_allowed(&put).await);
+        assert!(!read_only.is_allowed(&list).await);
+
+        let write_only = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:PutEncryptionConfiguration","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy naming s3:PutEncryptionConfiguration parses");
+        assert!(write_only.is_allowed(&put).await);
+        assert!(!write_only.is_allowed(&get).await);
+
+        let stored = serde_json::to_value(crate::policy::PolicyDoc::new(read_only)).expect("serialize stored IAM policy");
+        assert_eq!(stored["Policy"]["Statement"][0]["Action"], serde_json::json!(["s3:GetBucketEncryption"]));
+
+        let existing_allow_alias_deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetBucketEncryption","s3:PutBucketEncryption"],"Resource":"arn:aws:s3:::bucket"},
+                {"Effect":"Deny","Action":"s3:PutEncryptionConfiguration","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy mixing both spellings parses");
+        assert!(existing_allow_alias_deny.is_allowed(&get).await);
+        assert!(!existing_allow_alias_deny.is_allowed(&put).await);
     }
 
     #[tokio::test]

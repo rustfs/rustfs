@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::core::pools::{DecommissionCapacityOwner, ensure_decommission_capacity_mutation_id};
+use crate::core::pools::{DecommissionCapacityOwner, DecommissionCapacityReleaseProof, ensure_decommission_capacity_mutation_id};
 use crate::multipart_listing::paginate_multipart_listing;
 use crate::set_disk::get_lock_acquire_timeout;
 use crate::storage_api_contracts::multipart::MultipartOperations as _;
@@ -387,11 +387,15 @@ async fn list_pool_multipart_uploads_for_incarnation(
         source_truncated |= page.is_truncated;
     }
 
+    // Each set page is already filtered by the request markers; re-applying them
+    // here would compare a timestamp-less marker's upload ID against pages ordered
+    // by creation time and drop uploads made after the marker. The aggregate only
+    // re-orders and re-caps the union.
     let page = paginate_multipart_listing(
         uploads,
         common_prefixes.into_iter().collect(),
-        request.key_marker.as_deref(),
-        request.key_marker.as_ref().and(request.upload_id_marker.as_deref()),
+        None,
+        None,
         request.max_uploads,
         source_truncated,
     );
@@ -1152,15 +1156,8 @@ impl ECStore {
         opts: &ObjectOptions,
     ) -> Result<()> {
         let upload_identity = crate::data_movement::data_movement_upload_identity_from_options(opts);
-        self.abort_multipart_uploads_for_data_movement(
-            target_pool_idx,
-            bucket,
-            object,
-            &[upload_id.to_owned()],
-            &upload_identity,
-            opts,
-        )
-        .await
+        self.abort_multipart_uploads_for_data_movement(target_pool_idx, bucket, object, Some(upload_id), &upload_identity, opts)
+            .await
     }
 
     pub(crate) async fn reconcile_multipart_uploads_for_data_movement(
@@ -1201,7 +1198,7 @@ impl ECStore {
                 .entry(self.id)
                 .or_default() += 1;
         }
-        self.abort_multipart_uploads_for_data_movement(target_pool_idx, bucket, object, &[], upload_identity, opts)
+        self.abort_multipart_uploads_for_data_movement(target_pool_idx, bucket, object, None, upload_identity, opts)
             .await
     }
 
@@ -1210,12 +1207,12 @@ impl ECStore {
         target_pool_idx: usize,
         bucket: &str,
         object: &str,
-        upload_ids: &[String],
+        abort_id: Option<&str>,
         expected_upload_identity: &str,
         opts: &ObjectOptions,
     ) -> Result<()> {
         check_new_multipart_args(bucket, object)?;
-        for upload_id in upload_ids {
+        if let Some(upload_id) = abort_id {
             check_abort_multipart_args(bucket, object, upload_id)?;
         }
         let encoded_object = encode_dir_object_ref(object);
@@ -1243,18 +1240,21 @@ impl ECStore {
                     if let Some(capacity_lease) = capacity_lease.as_ref() {
                         delete_opts.add_namespace_lock_lost_signal(Arc::clone(capacity_lease));
                     }
-                    let mut candidate_upload_ids = upload_ids.to_vec();
-                    candidate_upload_ids.extend(
-                        set.data_movement_multipart_upload_ids(
+                    // Always validate discovery quorum. Only restart reconciliation
+                    // owns the full identity. A delayed abort owns a single upload
+                    // even if a retry has staged another for the same source.
+                    let discovered = set
+                        .data_movement_multipart_upload_ids(
                             bucket,
                             object,
                             delete_opts.expected_bucket_incarnation_id,
                             expected_upload_identity,
                         )
-                        .await?,
-                    );
-                    candidate_upload_ids.sort_unstable();
-                    candidate_upload_ids.dedup();
+                        .await?;
+                    let candidate_upload_ids = match abort_id {
+                        Some(id) => vec![id.to_owned()],
+                        None => discovered,
+                    };
 
                     let mut guards = Vec::with_capacity(candidate_upload_ids.len());
                     for upload_id in &candidate_upload_ids {
@@ -1284,16 +1284,22 @@ impl ECStore {
                         }
                     }
 
-                    if !set
+                    let remaining = set
                         .data_movement_multipart_upload_ids(
                             bucket,
                             object,
                             delete_opts.expected_bucket_incarnation_id,
                             expected_upload_identity,
                         )
-                        .await?
-                        .is_empty()
-                    {
+                        .await?;
+                    if !remaining.is_empty() {
+                        if let Some(id) = abort_id
+                            && !remaining.iter().any(|other| other == id)
+                        {
+                            // The retry still owns this mutation's temporary bytes
+                            // and pending intent. Do not grant a release proof.
+                            return Ok(((None, guards), None));
+                        }
                         return Err(Error::DecommissionCapacityBlocked {
                             message: "multipart cleanup could not prove the exact staged uploads are absent".to_string(),
                         });
@@ -1329,7 +1335,10 @@ impl ECStore {
                     } else {
                         (true, None)
                     };
-                    Ok(((cleanup_decision_error, guards), clear_pending))
+                    Ok((
+                        (cleanup_decision_error, guards),
+                        Some(DecommissionCapacityReleaseProof::confirmed_absence(clear_pending)),
+                    ))
                 }
             })
             .await?;
@@ -1415,18 +1424,17 @@ impl ECStore {
         }
 
         let complete = |pool_idx: usize, parts| {
-            Box::pin(
-                self.pools[pool_idx]
-                    .get_disks_by_key(object)
-                    .complete_multipart_upload_with_store(
-                        bucket,
-                        object,
-                        upload_id,
-                        parts,
-                        opts,
-                        Some((self.as_ref(), uses_multipool_commit)),
-                    ),
-            )
+            self.pools[pool_idx]
+                .get_disks_by_key(object)
+                .complete_multipart_upload_with_store(
+                    bucket,
+                    object,
+                    upload_id,
+                    parts,
+                    opts,
+                    Some((self.as_ref(), uses_multipool_commit)),
+                )
+                .boxed()
         };
         let result = match self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await {
             Ok(pool_idx) => complete(pool_idx, uploaded_parts).await,
@@ -1503,114 +1511,118 @@ impl ECStore {
         opts: &ObjectOptions,
         publication_fence: Option<RemoteTuplePublicationFence>,
     ) -> Result<ObjectInfo> {
-        let request_opts = opts;
-        let (target_pool_idx, mutation_fence) = target;
-        check_complete_multipart_args(bucket, object, upload_id)?;
-        let encoded_object = encode_dir_object_ref(object);
-        let object = encoded_object.as_ref();
-        if !opts.data_movement {
-            return Err(Error::other("targeted multipart completion requires data_movement options"));
-        }
-        let (mut opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
-        ensure_decommission_capacity_mutation_id(bucket, object, &mut opts);
-        if !is_meta_bucketname(bucket) {
-            let expected_incarnation_id = opts
-                .expected_bucket_incarnation_id
-                .ok_or_else(|| Error::other("data movement completion is missing its bucket incarnation"))?;
-            let lifecycle_fence = opts
-                .bucket_lifecycle_lock_fence
-                .as_ref()
-                .ok_or_else(|| Error::other("data movement completion is missing its bucket lifecycle fence"))?;
-            let snapshot = match opts.object_lock_config_snapshot.as_ref() {
-                Some(snapshot) => Arc::clone(snapshot),
-                None => {
-                    self.object_lock_config_snapshot_under_lifecycle_fence(bucket, lifecycle_fence)
-                        .await?
-                }
-            };
-            if !snapshot.is_valid_for_destructive_put(self.id, bucket, expected_incarnation_id) {
-                return Err(Error::other(
-                    "data movement Object Lock snapshot does not match the target bucket generation",
-                ));
+        async move {
+            let request_opts = opts;
+            let (target_pool_idx, mutation_fence) = target;
+            check_complete_multipart_args(bucket, object, upload_id)?;
+            let encoded_object = encode_dir_object_ref(object);
+            let object = encoded_object.as_ref();
+            if !opts.data_movement {
+                return Err(Error::other("targeted multipart completion requires data_movement options"));
             }
-            snapshot.add_lock_fences(&mut opts);
-            opts.object_lock_config_snapshot = Some(snapshot);
-        }
-        let fixed_read_anchor = publication_fence
-            .as_ref()
-            .and_then(RemoteTuplePublicationFence::fixed_read_anchor_guard);
-        self.apply_decommission_target_mutation_fence(target_pool_idx, object, &mut opts, mutation_fence.or(fixed_read_anchor))
-            .await;
-        // NewMultipart/UploadPart are staging only. Acquire and consume the
-        // non-cloneable publication capability immediately before Complete,
-        // then retain its guards until Complete has drained the commit path.
-        let publication_object = encode_dir_object(object);
-        let publication_guard = match publication_fence {
-            Some(publication_fence) => {
-                let guard = publication_fence
-                    .into_commit_guard(target_pool_idx, bucket, &publication_object)
-                    .await?;
-                guard.add_namespace_lock_fence(&mut opts);
-                opts.no_lock = true;
-                Some(guard)
-            }
-            None => {
-                if rustfs_utils::http::metadata_compat::contains_key_str(
-                    &opts.user_defined,
-                    rustfs_utils::http::SUFFIX_TRANSITION_STATUS,
-                ) {
+            let (mut opts, _bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
+            ensure_decommission_capacity_mutation_id(bucket, object, &mut opts);
+            if !is_meta_bucketname(bucket) {
+                let expected_incarnation_id = opts
+                    .expected_bucket_incarnation_id
+                    .ok_or_else(|| Error::other("data movement completion is missing its bucket incarnation"))?;
+                let lifecycle_fence = opts
+                    .bucket_lifecycle_lock_fence
+                    .as_ref()
+                    .ok_or_else(|| Error::other("data movement completion is missing its bucket lifecycle fence"))?;
+                let snapshot = match opts.object_lock_config_snapshot.as_ref() {
+                    Some(snapshot) => Arc::clone(snapshot),
+                    None => {
+                        self.object_lock_config_snapshot_under_lifecycle_fence(bucket, lifecycle_fence)
+                            .await?
+                    }
+                };
+                if !snapshot.is_valid_for_destructive_put(self.id, bucket, expected_incarnation_id) {
                     return Err(Error::other(
-                        "data movement multipart completion cannot publish transition ownership without a publication capability",
+                        "data movement Object Lock snapshot does not match the target bucket generation",
                     ));
                 }
-                None
+                snapshot.add_lock_fences(&mut opts);
+                opts.object_lock_config_snapshot = Some(snapshot);
             }
-        };
-        #[cfg(test)]
-        pause_data_movement_multipart_before_selected_completion(bucket).await;
-        let pool = self
-            .pools
-            .get(target_pool_idx)
-            .ok_or_else(|| Error::other(format!("data movement target pool {target_pool_idx} is out of range")))?
-            .clone();
-        // Data movement already owns the pool-meta write lease. Forward its
-        // loss signal into SetDisks so commit fencing observes the same lease
-        // without trying to reacquire the namespace.
-        let mut transition_opts = opts.clone();
-        let result = self
-            .run_decommission_capacity_admitted_mutation_with_capacity_lease(
-                target_pool_idx,
-                DecommissionCapacityOwner::from_options(&opts),
-                opts.capacity_expected_data_bytes(),
-                |capacity_lease| async move {
-                    if let Some(capacity_lease) = capacity_lease {
-                        opts.add_namespace_lock_lost_signal(capacity_lease);
+            let fixed_read_anchor = publication_fence
+                .as_ref()
+                .and_then(RemoteTuplePublicationFence::fixed_read_anchor_guard);
+            self.apply_decommission_target_mutation_fence(target_pool_idx, object, &mut opts, mutation_fence.or(fixed_read_anchor))
+                .await;
+            // NewMultipart/UploadPart are staging only. Acquire and consume the
+            // non-cloneable publication capability immediately before Complete,
+            // then retain its guards until Complete has drained the commit path.
+            let publication_object = encode_dir_object(object);
+            let publication_guard = match publication_fence {
+                Some(publication_fence) => {
+                    let guard = publication_fence
+                        .into_commit_guard(target_pool_idx, bucket, &publication_object)
+                        .await?;
+                    guard.add_namespace_lock_fence(&mut opts);
+                    opts.no_lock = true;
+                    Some(guard)
+                }
+                None => {
+                    if rustfs_utils::http::metadata_compat::contains_key_str(
+                        &opts.user_defined,
+                        rustfs_utils::http::SUFFIX_TRANSITION_STATUS,
+                    ) {
+                        return Err(Error::other(
+                            "data movement multipart completion cannot publish transition ownership without a publication capability",
+                        ));
                     }
-                    pool.complete_multipart_upload(bucket, object, upload_id, uploaded_parts, &opts)
-                        .await
-                },
-            )
-            .await;
-        drop(publication_guard);
-        transition_opts.no_lock = request_opts.no_lock;
-        let result =
-            enqueue_transition_after_write(self.as_ref(), result, LcEventSrc::S3CompleteMultipartUpload, &transition_opts).await;
-        if result.is_ok() {
-            list_objects::observe_scanner_namespace_mutations(bucket, 1);
+                    None
+                }
+            };
+            #[cfg(test)]
+            pause_data_movement_multipart_before_selected_completion(bucket).await;
+            let pool = self
+                .pools
+                .get(target_pool_idx)
+                .ok_or_else(|| Error::other(format!("data movement target pool {target_pool_idx} is out of range")))?
+                .clone();
+            // Data movement already owns the pool-meta write lease. Forward its
+            // loss signal into SetDisks so commit fencing observes the same lease
+            // without trying to reacquire the namespace.
+            let mut transition_opts = opts.clone();
+            let result = self
+                .run_decommission_capacity_admitted_mutation_with_capacity_lease(
+                    target_pool_idx,
+                    DecommissionCapacityOwner::from_options(&opts),
+                    opts.capacity_expected_data_bytes(),
+                    |capacity_lease| async move {
+                        if let Some(capacity_lease) = capacity_lease {
+                            opts.add_namespace_lock_lost_signal(capacity_lease);
+                        }
+                        pool.complete_multipart_upload(bucket, object, upload_id, uploaded_parts, &opts)
+                            .await
+                    },
+                )
+                .await;
+            drop(publication_guard);
+            transition_opts.no_lock = request_opts.no_lock;
+            let result =
+                enqueue_transition_after_write(self.as_ref(), result, LcEventSrc::S3CompleteMultipartUpload, &transition_opts).await;
+            if result.is_ok() {
+                list_objects::observe_scanner_namespace_mutations(bucket, 1);
+            }
+            result
         }
-        result
+        .boxed()
+        .await
     }
 }
 
 /// Merges per-pool `ListMultipartUploads` pages into a single globally paginated
 /// page.
 ///
-/// Each pool independently applies the `max_uploads` cap, so the concatenated
-/// input can hold up to `pools * max_uploads` entries and is unordered across
-/// pools. This re-sorts the union by `(key, upload_id)` — the order S3 clients
-/// page through — caps it to `max_uploads`, and derives the truncation markers
-/// from the first overflow element (used only as a probe, never returned) so a
-/// bucket whose uploads span pools can be paged without loss or duplication.
+/// Each pool independently applies the `max_uploads` cap and the request markers,
+/// so the concatenated input can hold up to `pools * max_uploads` entries and is
+/// unordered across pools. This re-sorts the union by `(key, creation time,
+/// upload_id)` — the order S3 clients page through — caps it to `max_uploads`, and
+/// derives the truncation markers from the last returned entry so a bucket whose
+/// uploads span pools can be paged without loss or duplication.
 fn merge_multipart_upload_pages(
     uploads: Vec<MultipartInfo>,
     common_prefixes: Vec<String>,
@@ -2298,6 +2310,17 @@ mod tests {
         assert!(page.is_truncated);
         assert_eq!(page.next_key_marker.as_deref(), Some("a"));
         assert_eq!(page.next_upload_id_marker.as_deref(), Some("u1"));
+    }
+
+    #[test]
+    fn merge_multipart_upload_pages_zero_is_empty_and_complete() {
+        let page = merge_multipart_upload_pages(vec![mp("a", "u1")], Vec::new(), 0, true);
+
+        assert!(page.uploads.is_empty());
+        assert!(page.common_prefixes.is_empty());
+        assert!(!page.is_truncated, "a zero page size is complete by definition");
+        assert!(page.next_key_marker.is_none());
+        assert!(page.next_upload_id_marker.is_none());
     }
 
     async fn new_multipart_lock_test_store() -> ECStore {

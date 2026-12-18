@@ -14,6 +14,7 @@
 
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
+use futures::{FutureExt as _, future::BoxFuture};
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use matchit::Params;
@@ -339,8 +340,9 @@ fn decommission_start_api_error(err: crate::storage_api::error::StorageError) ->
         };
     }
     // `SlowDown` is a peer refusing the start-time bucket heal while its
-    // movement gate has a queued writer: the same transient contention.
-    if is_lock_timeout(&err) || matches!(err, crate::storage_api::error::StorageError::SlowDown) {
+    // movement gate has a queued writer, or a peer-forwarded start that hit
+    // transient lock/gate contention (`ControlPlaneErrorServiceUnavailable`).
+    if is_lock_timeout(&err) || crate::storage_api::capacity::is_retryable_pool_activation_error(&err) {
         return ApiError {
             code: S3ErrorCode::ServiceUnavailable,
             message: err.to_string(),
@@ -870,7 +872,7 @@ impl Operation for StartDecommission {
             client
                 .start_decommission(pools_indices.clone())
                 .await
-                .map_err(ApiError::from)
+                .map_err(decommission_start_api_error)
                 .map_err(|err| contextualize_admin_pool_api_error(err, "start decommission", &pool_context))?;
         } else {
             store
@@ -1185,41 +1187,51 @@ fn map_pool_reload_error(
     }
 }
 
-async fn parse_optional_json_body<T>(req: &mut AdminRequest, operation: &str) -> S3Result<T>
-where
-    T: serde::de::DeserializeOwned + Default,
-{
-    let body = req
-        .take_body()
-        .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
-        .await
-        .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("Failed to {operation}: {err}")))?;
-    if body.is_empty() {
-        return Ok(T::default());
+fn read_pool_json_body<'a>(req: &'a mut AdminRequest, operation: &'a str) -> BoxFuture<'a, S3Result<Vec<u8>>> {
+    async move {
+        let body = req
+            .take_body()
+            .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
+            .await
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("Failed to {operation}: {err}")))?;
+        Ok(body.to_vec())
     }
-    serde_json::from_slice(&body).map_err(|err| {
-        S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Failed to {operation}: invalid JSON body: {err}"))
-    })
+    .boxed()
 }
 
-async fn parse_required_json_body<T>(req: &mut AdminRequest, operation: &str) -> S3Result<T>
+fn parse_optional_json_body<'a, T>(req: &'a mut AdminRequest, operation: &'a str) -> BoxFuture<'a, S3Result<T>>
 where
-    T: serde::de::DeserializeOwned,
+    T: serde::de::DeserializeOwned + Default + Send + 'static,
 {
-    let body = req
-        .take_body()
-        .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
-        .await
-        .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("Failed to {operation}: {err}")))?;
-    if body.is_empty() {
-        return Err(S3Error::with_message(
-            S3ErrorCode::InvalidArgument,
-            format!("Failed to {operation}: request body is required"),
-        ));
+    async move {
+        let body = read_pool_json_body(req, operation).await?;
+        if body.is_empty() {
+            return Ok(T::default());
+        }
+        serde_json::from_slice(&body).map_err(|err| {
+            S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Failed to {operation}: invalid JSON body: {err}"))
+        })
     }
-    serde_json::from_slice(&body).map_err(|err| {
-        S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Failed to {operation}: invalid JSON body: {err}"))
-    })
+    .boxed()
+}
+
+fn parse_required_json_body<'a, T>(req: &'a mut AdminRequest, operation: &'a str) -> BoxFuture<'a, S3Result<T>>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
+    async move {
+        let body = read_pool_json_body(req, operation).await?;
+        if body.is_empty() {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidArgument,
+                format!("Failed to {operation}: request body is required"),
+            ));
+        }
+        serde_json::from_slice(&body).map_err(|err| {
+            S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Failed to {operation}: invalid JSON body: {err}"))
+        })
+    }
+    .boxed()
 }
 
 fn pool_reload_json_response<T: serde::Serialize>(payload: &T, event: &'static str, operation: &str) -> S3Result<AdminResponse> {
@@ -1733,6 +1745,36 @@ mod pools_handler_tests {
         assert_eq!(err.code, S3ErrorCode::ServiceUnavailable);
         let err = rustfs_s3_types::S3Error::from(contextualize_admin_pool_api_error(err, "start decommission", "pools [0]"));
         assert_eq!(err.status_code(), Some(http::StatusCode::SERVICE_UNAVAILABLE));
+    }
+
+    #[test]
+    fn test_decommission_start_api_error_maps_forwarded_service_unavailable_as_retryable_503() {
+        for err in [
+            crate::storage_api::error::StorageError::SlowDown,
+            crate::storage_api::error::StorageError::Timeout,
+            crate::storage_api::error::StorageError::TooManyOpenFiles,
+            crate::storage_api::error::StorageError::NamespaceLockQuorumUnavailable {
+                mode: "write",
+                bucket: ".rustfs.sys".to_string(),
+                object: "pool.bin".to_string(),
+                required: 3,
+                achieved: 1,
+            },
+        ] {
+            let api_err = decommission_start_api_error(err);
+            assert_eq!(api_err.code, S3ErrorCode::ServiceUnavailable);
+            let s3_err =
+                rustfs_s3_types::S3Error::from(contextualize_admin_pool_api_error(api_err, "start decommission", "pools [1]"));
+            assert_eq!(s3_err.status_code(), Some(http::StatusCode::SERVICE_UNAVAILABLE));
+            assert_eq!(s3_err.code(), &S3ErrorCode::ServiceUnavailable);
+            assert!(
+                s3_err
+                    .message()
+                    .is_some_and(|message| message.starts_with("admin start decommission failed for pools [1]:")),
+                "{:?}",
+                s3_err.message()
+            );
+        }
     }
 
     #[test]

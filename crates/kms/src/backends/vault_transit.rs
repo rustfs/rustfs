@@ -3552,6 +3552,124 @@ mod tests {
         assert_eq!(transit_ciphertext_version(""), None);
     }
 
+    #[tokio::test]
+    async fn bucket_key_cache_suppresses_transit_calls_only_within_the_authorized_scope() {
+        let metadata = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
+        let plaintext = BASE64.encode_to_string([0x72; 32]);
+        let (vault, client) = scripted_client(vec![
+            ScriptedResponse::ok(metadata_read_data(&metadata)),
+            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:scripted-bucket-key" })),
+            ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
+            ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
+        ])
+        .await;
+        let config = KmsConfig {
+            backend: crate::config::KmsBackend::VaultTransit,
+            ..Default::default()
+        };
+        let service = crate::service::ObjectEncryptionService::new(crate::KmsManager::new(
+            Arc::new(VaultTransitKmsBackend { client }),
+            config,
+        ));
+        let mut context = crate::types::ObjectEncryptionContext::new("fixture-bucket".to_owned(), String::new());
+        context
+            .encryption_context
+            .insert("aws:s3:arn".to_owned(), "arn:aws:s3:::fixture-bucket".to_owned());
+        let (one, two) = tokio::join!(
+            service.bucket_key_for_write("wired-key", Some("alice"), &context),
+            service.bucket_key_for_write("wired-key", Some("alice"), &context),
+        );
+        let (_, wrapped, nonce_a) = one.expect("first write key");
+        let (_, same_wrapped, nonce_b) = two.expect("second write key");
+        assert_eq!(wrapped, same_wrapped);
+        assert_ne!(nonce_a, nonce_b);
+        for requester in ["alice", "alice", "bob"] {
+            let data_key = service
+                .bucket_key_for_read("wired-key", Some(requester), &wrapped, &context)
+                .await
+                .expect("read bucket key");
+            assert_eq!(data_key.plaintext_key, [0x72; 32]);
+        }
+        assert!(
+            service
+                .bucket_key_for_read("wrong-key", Some("alice"), &wrapped, &context)
+                .await
+                .is_err()
+        );
+        let requests = vault.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.contains("/transit/encrypt/"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.contains("/transit/decrypt/"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn bucket_key_rekey_reuses_only_identical_wrapping_in_the_current_generation() {
+        let metadata = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
+        let plaintext = BASE64.encode_to_string([0x59; 32]);
+        let (vault, client) = scripted_client(vec![
+            ScriptedResponse::ok(metadata_read_data(&metadata)),
+            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:original-bucket-key" })),
+            ScriptedResponse::ok(transit_key_read_data_up_to("wired-key", 2)),
+            ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
+            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v2:rewrapped-bucket-key" })),
+            ScriptedResponse::ok(transit_key_read_data_up_to("wired-key", 3)),
+            ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
+            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v3:rewrapped-bucket-key" })),
+        ])
+        .await;
+        let service = crate::service::ObjectEncryptionService::new(crate::KmsManager::new(
+            Arc::new(VaultTransitKmsBackend { client }),
+            KmsConfig {
+                backend: crate::config::KmsBackend::VaultTransit,
+                ..Default::default()
+            },
+        ));
+        let context = crate::types::ObjectEncryptionContext::new("fixture-bucket".to_owned(), String::new())
+            .with_encryption_context("aws:s3:arn".to_owned(), "arn:aws:s3:::fixture-bucket".to_owned());
+        let (_, wrapped, _) = service
+            .bucket_key_for_write("wired-key", Some("alice"), &context)
+            .await
+            .expect("write key");
+        let mut cache = crate::BucketKeyRewrapCache::default();
+        let first = service
+            .rewrap_bucket_key(&wrapped, &context, &mut cache)
+            .await
+            .expect("rewrap");
+        let repeated = service
+            .rewrap_bucket_key(&wrapped, &context, &mut cache)
+            .await
+            .expect("reuse");
+        assert_eq!(first.destination_key_version, Some(2));
+        assert_eq!(repeated.ciphertext, first.ciphertext);
+        assert_eq!(vault.requests().len(), 5);
+
+        let wrong_context = context
+            .clone()
+            .with_encryption_context("aws:s3:arn".to_owned(), "arn:aws:s3:::other-bucket".to_owned());
+        assert!(service.rewrap_bucket_key(&wrapped, &wrong_context, &mut cache).await.is_err());
+        assert_eq!(vault.requests().len(), 5, "a context mismatch must fail before any Vault call");
+
+        service.clear_cache().await.expect("invalidate");
+        let after_clear = service
+            .rewrap_bucket_key(&wrapped, &context, &mut cache)
+            .await
+            .expect("rewrap after invalidation");
+        assert_eq!(after_clear.destination_key_version, Some(3));
+        assert_ne!(after_clear.ciphertext, first.ciphertext);
+        assert_eq!(vault.requests().len(), 8);
+    }
+
     /// The property that justifies having a Transit-specific rewrap at all: the
     /// data key is re-encrypted by Vault, so no `transit/decrypt` is issued and
     /// no plaintext data key ever exists inside this process.

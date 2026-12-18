@@ -22,6 +22,7 @@ use crate::admin::utils::owned_json_response;
 use crate::auth::constant_time_eq;
 use crate::server::rate_limit::{RateLimitDecision, RateLimitQuota, RateLimiter, ThrottleInfo, apply_throttle_headers};
 use crate::server::{ADMIN_PREFIX, MINIO_ADMIN_PREFIX, console_prefix};
+use futures::future::BoxFuture;
 use http::StatusCode;
 use hyper::Method;
 use matchit::Params;
@@ -905,27 +906,31 @@ fn redirect_response(location: &str) -> S3Result<AdminResponse> {
 
 /// The pre-check keeps this endpoint family's historical missing-credentials
 /// message; the shared gate reports "get cred failed".
-async fn authorize_oidc_config_request(req: &AdminRequest, action: AdminAction) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    }
+fn authorize_oidc_config_request(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
 
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
-    Ok(())
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        Ok(())
+    })
 }
 
-async fn parse_json_body<T: DeserializeOwned>(req: &mut AdminRequest) -> S3Result<T> {
-    let body = req
-        .take_body()
-        .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
-        .await
-        .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
+fn parse_json_body<T: DeserializeOwned>(req: &mut AdminRequest) -> BoxFuture<'_, S3Result<T>> {
+    Box::pin(async move {
+        let body = req
+            .take_body()
+            .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
+            .await
+            .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
 
-    if body.is_empty() {
-        return Err(s3_error!(InvalidRequest, "request body is required"));
-    }
+        if body.is_empty() {
+            return Err(s3_error!(InvalidRequest, "request body is required"));
+        }
 
-    serde_json::from_slice(&body).map_err(|e| s3_error!(InvalidRequest, "invalid JSON: {}", e))
+        serde_json::from_slice(&body).map_err(|e| s3_error!(InvalidRequest, "invalid JSON: {}", e))
+    })
 }
 
 fn extract_request_scheme(req: &AdminRequest) -> S3Result<String> {
@@ -1718,10 +1723,10 @@ mod tests {
             .next()
             .expect("production source must precede tests");
         let wrapper = production
-            .split_once("async fn authorize_oidc_config_request")
+            .split_once("fn authorize_oidc_config_request")
             .expect("the OIDC config gate must exist")
             .1
-            .split_once("\nasync fn parse_json_body")
+            .split_once("\nfn parse_json_body")
             .expect("the OIDC config gate must be followed by parse_json_body")
             .0;
 

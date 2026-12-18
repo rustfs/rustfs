@@ -56,8 +56,8 @@ impl FederatedSessionBinding for RecordingBinding {
 }
 
 fn es256_key_and_jwk(kid: &str) -> (EncodingKey, Value, String) {
-    let certified = rcgen::generate_simple_self_signed(vec![format!("{kid}.invalid")]).expect("generate test ECDSA cert");
-    let pem = certified.signing_key.serialize_pem();
+    let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate test ES256 key");
+    let pem = signing_key.serialize_pem();
     let encoding_key = EncodingKey::from_ec_pem(pem.as_bytes()).expect("encode test ES256 key");
     let mut jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&encoding_key, Algorithm::ES256).expect("derive public JWK");
     jwk.common.key_id = Some(kid.to_string());

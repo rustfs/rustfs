@@ -213,11 +213,20 @@ where
         let skip_background_task = get_env_opt_str("RUSTFS_SKIP_BACKGROUND_TASK").is_some();
 
         if !skip_background_task {
-            // Background thread starts periodic updates or receives signal updates
+            let total_drives = self.api.total_cluster_drives();
+            let (period, first_delay) = if total_drives >= 256 {
+                let jitter_secs = rand::random::<u64>() % 180;
+                (Duration::from_secs(300), Duration::from_secs(180 + jitter_secs))
+            } else {
+                (Duration::from_secs(120), Duration::from_secs(120))
+            };
+            // Background thread starts periodic updates or receives signal updates.
+            // Use `interval_at(now + first_delay, period)` so startup does not immediately
+            // fire a duplicate `load_all()` on tick 0 right after `init()` just loaded.
             tokio::spawn({
                 let s = Arc::clone(&self);
                 async move {
-                    let ticker = tokio::time::interval(Duration::from_secs(120));
+                    let ticker = tokio::time::interval_at(tokio::time::Instant::now() + first_delay, period);
                     tokio::pin!(ticker, receiver);
                     loop {
                         select! {

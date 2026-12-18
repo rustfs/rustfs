@@ -22,6 +22,7 @@ use crate::server::{
     ADMIN_PREFIX,
     tls_publish::{self, PublishError, PublishRequest},
 };
+use futures::future::BoxFuture;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use hyper::Method;
 use matchit::Params;
@@ -55,15 +56,17 @@ fn require_native_tls(req: &AdminRequest) -> S3Result<()> {
     Ok(())
 }
 
-async fn authorize_certificate_request(req: &AdminRequest, action: AdminAction) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(S3Error::with_message(
-            S3ErrorCode::AccessDenied,
-            "certificate management requires credentials",
-        ));
-    }
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
-    require_native_tls(req)
+fn authorize_certificate_request(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(S3Error::with_message(
+                S3ErrorCode::AccessDenied,
+                "certificate management requires credentials",
+            ));
+        }
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        require_native_tls(req)
+    })
 }
 
 fn tls_path() -> S3Result<String> {

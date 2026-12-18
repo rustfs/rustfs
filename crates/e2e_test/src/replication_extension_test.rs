@@ -564,14 +564,24 @@ async fn put_bucket_replication_rules(
     bucket: &str,
     target_arns: &[&str],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let rules: Vec<(&str, &str)> = target_arns.iter().map(|arn| (*arn, "Enabled")).collect();
+    put_bucket_replication_rules_with_status(env, bucket, &rules).await
+}
+
+/// One rule per `(target ARN, rule status)`, in priority order.
+async fn put_bucket_replication_rules_with_status(
+    env: &RustFSTestEnvironment,
+    bucket: &str,
+    target_rules: &[(&str, &str)],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut rules = String::new();
-    for (idx, target_arn) in target_arns.iter().enumerate() {
+    for (idx, (target_arn, rule_status)) in target_rules.iter().enumerate() {
         rules.push_str(&format!(
             r#"
   <Rule>
     <ID>rule-{}</ID>
     <Priority>{}</Priority>
-    <Status>Enabled</Status>
+    <Status>{}</Status>
     <DeleteMarkerReplication>
       <Status>Enabled</Status>
     </DeleteMarkerReplication>
@@ -584,6 +594,7 @@ async fn put_bucket_replication_rules(
   </Rule>"#,
             idx + 1,
             idx + 1,
+            rule_status,
             target_arn
         ));
     }
@@ -2929,7 +2940,79 @@ async fn test_replication_check_succeeds_with_remote_target() -> Result<(), Box<
 }
 
 #[tokio::test]
-async fn test_replication_check_rejects_target_without_object_lock() -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn test_replication_check_reloads_target_without_region_after_restart() -> TestResult {
+    init_logging();
+
+    // The signed set-remote-target request omits region, as madmin does.
+    let (mut source, _target, bucket) = build_replication_pair(true).await?;
+    let before = fetch_single_target(&source, &bucket).await?;
+    assert_eq!(before["region"], "");
+    let arn = before["arn"].as_str().ok_or("missing target ARN")?;
+
+    let mut env = replication_fast_env();
+    env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    source.restart_server_preserving_data(vec![], &env).await?;
+    wait_for_remote_target_health_check(&source, &bucket, arn).await?;
+    let reloaded = fetch_single_target(&source, &bucket).await?;
+    assert_eq!(reloaded["arn"], arn);
+    assert_eq!(reloaded["region"], "");
+
+    let response = run_replication_check(&source, &bucket).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = response.json().await?;
+    assert_eq!(payload["Status"], "OK", "{payload}");
+    assert_eq!(payload["Targets"][0]["Phases"]["Put"]["Status"], "OK", "{payload}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_set_remote_target_rejects_unlocked_target_for_locked_source() -> Result<(), Box<dyn Error + Send + Sync>> {
+    init_logging();
+
+    let mut source_env = RustFSTestEnvironment::new().await?;
+    source_env
+        .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
+        .await?;
+
+    let mut target_env = RustFSTestEnvironment::new().await?;
+    target_env.start_rustfs_server_without_cleanup(vec![]).await?;
+
+    let source_bucket = "replication-target-lock-src";
+    let target_bucket = "replication-target-lock-dst";
+
+    let source_client = source_env.create_s3_client();
+    let target_client = target_env.create_s3_client();
+
+    source_client
+        .create_bucket()
+        .bucket(source_bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await?;
+    target_client.create_bucket().bucket(target_bucket).send().await?;
+
+    enable_bucket_versioning(&source_env, source_bucket).await?;
+    enable_bucket_versioning(&target_env, target_bucket).await?;
+
+    let err = set_replication_target(&source_env, source_bucket, &target_env, target_bucket)
+        .await
+        .expect_err("a target bucket without Object Lock must be refused for a locked source bucket");
+    let err = err.to_string();
+
+    assert!(err.contains("400 Bad Request"), "unexpected set remote target error: {err}");
+    assert!(
+        err.contains("ReplicationDestinationMissingLockError"),
+        "unexpected set remote target error: {err}"
+    );
+
+    Ok(())
+}
+
+/// Registration refuses an unlocked target, but the target bucket can still
+/// lose Object Lock afterwards (deleted and recreated without it). The
+/// replication check must report that instead of trusting the registration.
+#[tokio::test]
+async fn test_replication_check_rejects_target_that_lost_object_lock() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
     let mut source_env = RustFSTestEnvironment::new().await?;
@@ -2952,7 +3035,12 @@ async fn test_replication_check_rejects_target_without_object_lock() -> Result<(
         .object_lock_enabled_for_bucket(true)
         .send()
         .await?;
-    target_client.create_bucket().bucket(target_bucket).send().await?;
+    target_client
+        .create_bucket()
+        .bucket(target_bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await?;
 
     enable_bucket_versioning(&source_env, source_bucket).await?;
     enable_bucket_versioning(&target_env, target_bucket).await?;
@@ -2960,15 +3048,22 @@ async fn test_replication_check_rejects_target_without_object_lock() -> Result<(
     let target_arn = set_replication_target(&source_env, source_bucket, &target_env, target_bucket).await?;
     put_bucket_replication(&source_env, source_bucket, &target_arn).await?;
 
+    target_client.delete_bucket().bucket(target_bucket).send().await?;
+    target_client.create_bucket().bucket(target_bucket).send().await?;
+    enable_bucket_versioning(&target_env, target_bucket).await?;
+
     let response = run_replication_check(&source_env, source_bucket).await?;
     let status = response.status();
     let body = response.text().await?;
 
     assert_eq!(status, StatusCode::OK);
     let payload: serde_json::Value = serde_json::from_str(&body)?;
-    assert_eq!(payload["Status"], "FAILED");
-    assert_eq!(payload["Targets"][0]["Status"], "FAILED");
-    assert_eq!(payload["Targets"][0]["Phases"]["ObjectLock"]["Status"], "FAILED");
+    assert_eq!(payload["Status"], "FAILED", "unexpected response: {body}");
+    assert_eq!(payload["Targets"][0]["Status"], "FAILED", "unexpected response: {body}");
+    assert_eq!(
+        payload["Targets"][0]["Phases"]["ObjectLock"]["Status"], "FAILED",
+        "unexpected response: {body}"
+    );
     assert!(
         payload["Targets"][0]["Phases"]["ObjectLock"]["Error"]
             .as_str()
@@ -2976,7 +3071,7 @@ async fn test_replication_check_rejects_target_without_object_lock() -> Result<(
             .contains("object lock"),
         "unexpected response: {body}"
     );
-    assert_eq!(payload["Targets"][0]["Phases"]["Put"]["Status"], "SKIPPED");
+    assert_eq!(payload["Targets"][0]["Phases"]["Put"]["Status"], "SKIPPED", "unexpected response: {body}");
 
     Ok(())
 }
@@ -3262,7 +3357,7 @@ async fn test_set_remote_target_update_rejects_missing_target() -> Result<(), Bo
     Ok(())
 }
 
-async fn send_set_replication_target_update_request(
+pub(crate) async fn send_set_replication_target_update_request(
     source_env: &RustFSTestEnvironment,
     source_bucket: &str,
     ops: &[&str],
@@ -4400,6 +4495,8 @@ async fn test_bucket_replication_forwards_single_part_object_checksums() -> Test
         .bucket(source_bucket)
         .key(crc32_key)
         .body(ByteStream::from_static(body))
+        .metadata("fixture", "retained")
+        .tagging("fixture=retained")
         .checksum_algorithm(aws_sdk_s3::types::ChecksumAlgorithm::Crc32)
         .send()
         .await?;
@@ -4426,6 +4523,30 @@ async fn test_bucket_replication_forwards_single_part_object_checksums() -> Test
         .send()
         .await?;
     assert_eq!(replica.checksum_crc32(), Some(expected_crc32.as_str()), "replica lost the CRC32 checksum");
+    assert_eq!(replica.version_id(), crc32_put.version_id());
+    let metadata = replica.metadata().ok_or("first replica omitted source metadata")?;
+    assert_eq!(metadata.len(), 1, "first replica copied unexpected metadata keys");
+    assert_eq!(metadata.get("fixture").map(String::as_str), Some("retained"));
+    let tags = target_client
+        .get_object_tagging()
+        .bucket(target_bucket)
+        .key(crc32_key)
+        .set_version_id(crc32_put.version_id().map(ToOwned::to_owned))
+        .send()
+        .await?;
+    assert_eq!(tags.tag_set().len(), 1);
+    assert_eq!((tags.tag_set()[0].key(), tags.tag_set()[0].value()), ("fixture", "retained"));
+    let body_read = target_client
+        .get_object()
+        .bucket(target_bucket)
+        .key(crc32_key)
+        .set_version_id(crc32_put.version_id().map(ToOwned::to_owned))
+        .send()
+        .await?
+        .body
+        .collect()
+        .await?;
+    assert_eq!(body_read.into_bytes().as_ref(), body);
     let replica = target_client
         .head_object()
         .bucket(target_bucket)
@@ -10199,9 +10320,8 @@ async fn test_replication_check_flags_version_minting_target() -> TestResult {
         "the failure must carry a machine-readable code: {payload}"
     );
     // The probe PUT itself succeeded (fidelity is judged from its response).
-    // The mutation phases address the id the target assigned — the ledger
-    // the worker records per object (rustfs/backlog#2340) — so they run and
-    // pass on a drifting target, and cleanup uses the same id.
+    // Marker creation uses a fresh source ID. Purge and cleanup use
+    // the version IDs the target returned.
     assert_eq!(target_report["Phases"]["Put"]["Status"], "OK", "{payload}");
     assert_eq!(target_report["Phases"]["DeleteMarker"]["Status"], "OK", "{payload}");
     assert_eq!(target_report["Phases"]["VersionDelete"]["Status"], "OK", "{payload}");
@@ -10223,6 +10343,28 @@ async fn test_replication_check_flags_version_minting_target() -> TestResult {
         uuid::Uuid::parse_str(probe_query_version).is_ok(),
         "the probe versionId query must be the source uuid, got {probe_query_version}"
     );
+
+    let marker = target
+        .requests()
+        .into_iter()
+        .find(|request| request.operation == FakeTargetOperation::DeleteObject && request.version_id.is_none())
+        .ok_or("expected marker creation without a versionId query")?;
+    let marker_id = marker
+        .source_version_id
+        .as_deref()
+        .ok_or("marker source version ID missing")?;
+    assert!(!uuid::Uuid::parse_str(marker_id)?.is_nil());
+    assert_ne!(marker_id, probe_query_version);
+    let purge = target
+        .requests()
+        .into_iter()
+        .find(|request| {
+            request.operation == FakeTargetOperation::DeleteObject
+                && request.source_version_id.is_some()
+                && request.version_id.is_some()
+        })
+        .ok_or("expected version-addressed probe purge")?;
+    assert_ne!(purge.version_id.as_deref(), Some(marker_id));
 
     // No probe residue: cleanup must address the version id the target
     // actually assigned, not the source id (which never matched anything).
@@ -10475,6 +10617,31 @@ async fn test_delayed_delete_marker_purge_uses_target_assigned_version() -> Test
     Ok(())
 }
 
+async fn wait_for_purge_journal(env: &RustFSTestEnvironment, bucket: &str, pending: Option<&str>) -> TestResult {
+    let path = format!("/rustfs/admin/v3/replication/mrf?bucket={bucket}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let body = crate::common::admin_ok(env, http::Method::GET, &path, None).await?;
+        let entries = body
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let observed = match pending {
+            Some(version) => entries
+                .iter()
+                .any(|entry| entry["object"] == DELAYED_PURGE_KEY && entry["versionId"] == version),
+            None => entries.is_empty(),
+        };
+        if observed {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("expected purge journal version {pending:?}, found {} entries", entries.len()).into());
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// P1-21: when every watch-window purge attempt fails, the purge intent must
 /// survive as a durable MRF entry and replay on the next startup; once the
 /// replayed purge succeeds, the entry must be acknowledged instead of being
@@ -10507,8 +10674,7 @@ async fn test_delayed_delete_marker_purge_exhaustion_persists_to_mrf_and_replays
     // not 5x1s: every faulted attempt embeds the SDK's own per-request 503
     // retries (a few seconds each), so instead of a fixed sleep, wait until
     // the faulted attempts stop arriving (the watcher exhausted its rounds and
-    // persisted the purge intent), then give the MRF persister its 100ms
-    // flush interval.
+    // handed off the purge intent), then observe the actual durable entry.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut last_seen = delayed_purge_attempts(&target, &marker_version).len();
     let mut quiet_since = tokio::time::Instant::now();
@@ -10526,7 +10692,7 @@ async fn test_delayed_delete_marker_purge_exhaustion_persists_to_mrf_and_replays
             return Err(format!("purge attempts never quiesced (saw {last_seen}); journal: {:?}", target.requests()).into());
         }
     }
-    sleep(Duration::from_secs(1)).await;
+    wait_for_purge_journal(&source_env, source_bucket, Some(&marker_version)).await?;
 
     let marker_survives_faults = target
         .stored_versions(target_bucket, DELAYED_PURGE_KEY)
@@ -10534,7 +10700,10 @@ async fn test_delayed_delete_marker_purge_exhaustion_persists_to_mrf_and_replays
         .any(|(_, delete_marker)| *delete_marker);
     assert!(marker_survives_faults, "scripted faults must have blocked every in-process purge attempt");
 
+    source_env.stop_server();
     target.clear_faults();
+    // Keep the response in flight after the target has already removed the marker.
+    target.inject(FakeTargetOperation::DeleteObject, FakeTargetFault::Stall(Duration::from_secs(1)), 1);
     let attempts_before_restart = delayed_purge_attempts(&target, &marker_version).len();
 
     // Startup MRF replay must re-drive the purge and clean the target.
@@ -10548,8 +10717,8 @@ async fn test_delayed_delete_marker_purge_exhaustion_persists_to_mrf_and_replays
         "the restart replay must have issued the purge DELETE"
     );
 
-    // The successful replay must acknowledge the MRF entry: another restart may
-    // not re-drive the purge again.
+    // The target can remove the marker before the source has persisted its acknowledgement.
+    wait_for_purge_journal(&source_env, source_bucket, None).await?;
     source_env
         .restart_server_preserving_data(vec![], &delayed_purge_process_env())
         .await?;
@@ -10856,6 +11025,7 @@ async fn test_scanner_never_compensates_when_existing_object_replication_disable
 async fn start_read_proxy_lab(
     source_bucket: &str,
     target_bucket: &str,
+    version_delete_status: Option<&str>,
 ) -> Result<(FakeS3Target, RustFSTestEnvironment, Client, Client), Box<dyn Error + Send + Sync>> {
     let target = FakeS3Target::start().await?;
     target.create_bucket(target_bucket);
@@ -10889,7 +11059,8 @@ async fn start_read_proxy_lab(
         },
     )
     .await?;
-    put_bucket_replication(&source_env, source_bucket, &target_arn).await?;
+    put_bucket_replication_with_delete_statuses(&source_env, source_bucket, &target_arn, "Enabled", version_delete_status)
+        .await?;
 
     let target_client = Client::from_conf(crate::common::build_test_s3_config(
         target.endpoint(),
@@ -10915,7 +11086,7 @@ async fn test_get_and_head_proxy_unreplicated_object_to_replication_target() -> 
 
     let source_bucket = "proxy-read-src";
     let target_bucket = "proxy-read-dst";
-    let (target, source_env, source_client, target_client) = start_read_proxy_lab(source_bucket, target_bucket).await?;
+    let (target, source_env, source_client, target_client) = start_read_proxy_lab(source_bucket, target_bucket, None).await?;
 
     let payload = b"proxy payload".to_vec();
     target_client
@@ -11088,6 +11259,281 @@ async fn test_get_and_head_proxy_unreplicated_object_to_replication_target() -> 
     Ok(())
 }
 
+const READ_PROXY_OLD_BODY: &str = "original replica body";
+
+async fn seed_read_proxy_stale_version(
+    target: &FakeS3Target,
+    source: &Client,
+    replica: &Client,
+    source_bucket: &str,
+    target_bucket: &str,
+    key: &str,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
+    target.assign_own_version_ids(false);
+    let put = source
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .body(ByteStream::from_static(READ_PROXY_OLD_BODY.as_bytes()))
+        .send()
+        .await?;
+    wait_for_replicated_object(replica, target_bucket, key, READ_PROXY_OLD_BODY).await?;
+    // Keep the target responsive to proxy reads while its delete cannot converge.
+    target.inject_for_key(
+        FakeTargetOperation::DeleteObject,
+        key,
+        FakeTargetFault::Status(StatusCode::FORBIDDEN),
+        100,
+    );
+    put.version_id.ok_or_else(|| "source PUT left no version identity".into())
+}
+
+#[tokio::test]
+async fn test_replication_proxy_keeps_local_delete_marker() -> TestResult {
+    init_logging();
+    let source_bucket = "proxy-marker-src";
+    let target_bucket = "proxy-marker-dst";
+    let (target, _source_env, source, replica) = start_read_proxy_lab(source_bucket, target_bucket, None).await?;
+    let old_version = seed_read_proxy_stale_version(&target, &source, &replica, source_bucket, target_bucket, "marker").await?;
+    let marker = source.delete_object().bucket(source_bucket).key("marker").send().await?;
+    let marker_id = marker.version_id().ok_or("source DELETE left no marker identity")?;
+
+    let current = source.get_object().bucket(source_bucket).key("marker").send().await;
+    let current = current.expect_err("GET must honor the source marker even with a live target copy");
+    assert_eq!(current.as_service_error().and_then(|error| error.code()), Some("NoSuchKey"));
+    let response = current.raw_response().ok_or("missing GET marker response")?;
+    assert_eq!(response.headers().get("x-amz-delete-marker"), Some("true"));
+    assert_eq!(response.headers().get("x-amz-version-id"), Some(marker_id));
+    for (selector, status) in [(None, 404), (Some(marker_id), 405)] {
+        let head = source
+            .head_object()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(selector.map(str::to_owned))
+            .send()
+            .await
+            .expect_err("HEAD must honor the source marker");
+        let response = head.raw_response().ok_or("missing HEAD marker response")?;
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(response.headers().get("x-amz-delete-marker"), Some("true"));
+        assert_eq!(response.headers().get("x-amz-version-id"), Some(marker_id));
+        if selector.is_some() {
+            assert!(response.headers().get("last-modified").is_some());
+        }
+    }
+
+    let replacement_tags = aws_sdk_s3::types::Tagging::builder()
+        .tag_set(aws_sdk_s3::types::Tag::builder().key("team").value("unexpected").build()?)
+        .build()?;
+    for (selector, expected) in [(None, "NoSuchKey"), (Some(marker_id), "MethodNotAllowed")] {
+        let version = selector.map(str::to_owned);
+        let get = source
+            .get_object_tagging()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(version.clone())
+            .send()
+            .await
+            .expect_err("a local marker must block a tag read");
+        let put = source
+            .put_object_tagging()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(version.clone())
+            .tagging(replacement_tags.clone())
+            .send()
+            .await
+            .expect_err("a local marker must block a tag update");
+        let delete = source
+            .delete_object_tagging()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(version)
+            .send()
+            .await
+            .expect_err("a local marker must block a tag deletion");
+        assert_eq!(get.as_service_error().and_then(|error| error.code()), Some(expected));
+        assert_eq!(put.as_service_error().and_then(|error| error.code()), Some(expected));
+        assert_eq!(delete.as_service_error().and_then(|error| error.code()), Some(expected));
+    }
+    assert!(target.requests().iter().all(|request| {
+        request.key.as_deref() != Some("marker") || request.proxy_headers.source_proxy_request.as_deref() != Some("true")
+    }));
+    let historical = source
+        .get_object()
+        .bucket(source_bucket)
+        .key("marker")
+        .version_id(old_version)
+        .send()
+        .await?;
+    assert_eq!(historical.body.collect().await?.into_bytes().as_ref(), READ_PROXY_OLD_BODY.as_bytes());
+    wait_for_replicated_object(&replica, target_bucket, "marker", READ_PROXY_OLD_BODY).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_replication_proxy_does_not_read_or_tag_a_purged_version() -> TestResult {
+    init_logging();
+    let source_bucket = "proxy-purged-src";
+    let target_bucket = "proxy-purged-dst";
+    let (target, _source_env, source, replica) = start_read_proxy_lab(source_bucket, target_bucket, Some("Enabled")).await?;
+    let purged_version = seed_read_proxy_stale_version(&target, &source, &replica, source_bucket, target_bucket, "purge").await?;
+    let purged_version = purged_version.as_str();
+    // The fake target only persists tags through its tagging operation.
+    // Set a known tag on exactly the retained replica version before purging.
+    let original_tag = aws_sdk_s3::types::Tag::builder().key("team").value("storage").build()?;
+    replica
+        .put_object_tagging()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .tagging(aws_sdk_s3::types::Tagging::builder().tag_set(original_tag.clone()).build()?)
+        .send()
+        .await?;
+    let original_tags = replica
+        .get_object_tagging()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+    assert_eq!(original_tags.tag_set(), &[original_tag]);
+    source
+        .put_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .body(ByteStream::from_static(b"keep the newer source version"))
+        .send()
+        .await?;
+    source
+        .delete_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+
+    let get = source
+        .get_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await;
+    let conditional_get = source
+        .get_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .if_match("*")
+        .send()
+        .await;
+    let head = source
+        .head_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await;
+    let tags = source
+        .get_object_tagging()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await;
+    let tagging = aws_sdk_s3::types::Tagging::builder()
+        .tag_set(aws_sdk_s3::types::Tag::builder().key("team").value("changed").build()?)
+        .build()?;
+    let put_tags = source
+        .put_object_tagging()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .tagging(tagging)
+        .send()
+        .await;
+    let delete_tags = source
+        .delete_object_tagging()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await;
+
+    // Verify the target is still stale and no source tagging mutation reached it.
+    let replica_body = replica
+        .get_object()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+    assert_eq!(replica_body.body.collect().await?.into_bytes().as_ref(), READ_PROXY_OLD_BODY.as_bytes());
+    let stale_tags = replica
+        .get_object_tagging()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+    assert_eq!(stale_tags.tag_set(), original_tags.tag_set());
+    for (operation, result) in [("GET", get), ("conditional GET", conditional_get)] {
+        let error = result.expect_err("purged GET must fail");
+        let response = error.raw_response().ok_or("missing purged GET response")?;
+        assert_eq!(response.status().as_u16(), 404, "{operation}");
+        assert_eq!(
+            error.as_service_error().and_then(|error| error.code()),
+            Some("NoSuchVersion"),
+            "{operation}"
+        );
+        assert!(response.headers().get("x-amz-delete-marker").is_none(), "{operation}");
+        assert!(response.headers().get("x-amz-version-id").is_none(), "{operation}");
+    }
+    assert!(target.requests().iter().all(|request| {
+        request.key.as_deref() != Some("purge") || request.proxy_headers.source_proxy_request.as_deref() != Some("true")
+    }));
+    for (operation, code) in [
+        (
+            "GetObjectTagging",
+            tags.expect_err("purged tag read must fail")
+                .into_service_error()
+                .code()
+                .map(str::to_owned),
+        ),
+        (
+            "PutObjectTagging",
+            put_tags
+                .expect_err("purged tag write must fail")
+                .into_service_error()
+                .code()
+                .map(str::to_owned),
+        ),
+        (
+            "DeleteObjectTagging",
+            delete_tags
+                .expect_err("purged tag delete must fail")
+                .into_service_error()
+                .code()
+                .map(str::to_owned),
+        ),
+    ] {
+        assert_eq!(
+            code.as_deref(),
+            Some("NoSuchVersion"),
+            "{operation} returned the wrong error for an accepted purge"
+        );
+    }
+    let head = head.expect_err("purged HEAD must fail");
+    let response = head.raw_response().ok_or("missing purged HEAD response")?;
+    assert_eq!(response.status().as_u16(), 404);
+    assert!(
+        response.headers().get("x-amz-delete-marker").is_none(),
+        "a purged data version is not a marker"
+    );
+    Ok(())
+}
+
 /// P1-5 (backlog#1675): GetObjectTagging for an object missing locally is
 /// proxied to the replication target with the anti-loop marker, mirroring
 /// MinIO `proxyGetTaggingToRepTarget`.
@@ -11097,7 +11543,7 @@ async fn test_get_object_tagging_proxies_unreplicated_object_to_replication_targ
 
     let source_bucket = "proxy-tag-src";
     let target_bucket = "proxy-tag-dst";
-    let (target, source_env, source_client, target_client) = start_read_proxy_lab(source_bucket, target_bucket).await?;
+    let (target, source_env, source_client, target_client) = start_read_proxy_lab(source_bucket, target_bucket, None).await?;
 
     let tagged = target_client
         .put_object()
@@ -11373,5 +11819,165 @@ async fn test_bucket_replication_sse_c_compressed_passthrough() -> TestResult {
         failures.is_empty(),
         "SSE-C compressed passthrough replicas must decrypt to the source bytes: {failures:?}"
     );
+    Ok(())
+}
+
+async fn scanner_cycle(env: &RustFSTestEnvironment) -> Result<u64, Box<dyn Error + Send + Sync>> {
+    let url = format!("{}/rustfs/admin/v3/scanner/status", env.url);
+    let response = signed_request(http::Method::GET, &url, &env.access_key, &env.secret_key, None, None).await?;
+    let report: serde_json::Value = response.json().await?;
+    report["metrics"]["current_cycle"]
+        .as_u64()
+        .ok_or_else(|| format!("scanner status has no current_cycle: {report}").into())
+}
+
+/// rustfs#10476: a version that failed to replicate to a target the bucket no
+/// longer replicates to kept that target's FAILED in its per-target status, so
+/// HEAD reported FAILED although the current target held the version, and the
+/// scanner requeued the version against the current target on every cycle.
+/// Once the old target is deleted and the version replicated to the current
+/// one, the old target's status must be gone and the scanner must leave the
+/// version alone; while the old target is still defined, its status stays.
+/// A delete marker whose stored replication decision names only the old
+/// target keeps that target's status rather than being written back with
+/// none, which would remove the marker from the source.
+#[tokio::test]
+async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestResult {
+    init_logging();
+
+    let removed = FakeS3Target::start().await?;
+    let removed_bucket = "removed-target-dst";
+    removed.create_bucket(removed_bucket);
+    removed.inject(FakeTargetOperation::PutObject, FakeTargetFault::Status(StatusCode::FORBIDDEN), 1_000);
+    removed.inject(FakeTargetOperation::DeleteObject, FakeTargetFault::Status(StatusCode::FORBIDDEN), 1_000);
+    let current = FakeS3Target::start().await?;
+    let current_bucket = "current-target-dst";
+    current.create_bucket(current_bucket);
+
+    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut env_vars = replication_fast_env();
+    env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    env_vars.extend_from_slice(FAST_SCANNER_ENV);
+    env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
+    source_env.start_rustfs_server_with_env(vec![], &env_vars).await?;
+
+    let source_bucket = "removed-target-src";
+    let key = "pinned.bin";
+    let source_client = source_env.create_s3_client();
+    source_client.create_bucket().bucket(source_bucket).send().await?;
+    enable_bucket_versioning(&source_env, source_bucket).await?;
+
+    let target_options = |endpoint, target_bucket| ReplicationTargetOptions {
+        endpoint,
+        access_key: FAKE_ACCESS_KEY,
+        secret_key: FAKE_SECRET_KEY,
+        target_bucket,
+        secure: false,
+        skip_tls_verify: false,
+        ca_cert_pem: None,
+    };
+    let removed_address = removed.address();
+    let removed_arn =
+        set_replication_target_with_options(&source_env, source_bucket, target_options(&removed_address, removed_bucket)).await?;
+    put_bucket_replication(&source_env, source_bucket, &removed_arn).await?;
+    source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .body(ByteStream::from_static(b"pinned payload"))
+        .send()
+        .await?;
+    wait_for_source_replication_status(&source_client, source_bucket, key, "FAILED", false).await?;
+    let marker_key = "pinned-marker.bin";
+    source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(marker_key)
+        .body(ByteStream::from_static(b"marked payload"))
+        .send()
+        .await?;
+    wait_for_source_replication_status(&source_client, source_bucket, marker_key, "FAILED", false).await?;
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(marker_key)
+        .send()
+        .await?;
+    wait_for_source_delete_marker_replication_failed(&source_env, source_bucket, marker_key).await?;
+
+    // Replicate to the current target only; a disabled rule still names the
+    // old one, which does not stop its removal. The old target is still
+    // defined, so a rule may name it again: until it is deleted, its FAILED
+    // must keep the version unreplicated even after the current target holds it.
+    let current_address = current.address();
+    let current_arn =
+        set_replication_target_with_options(&source_env, source_bucket, target_options(&current_address, current_bucket)).await?;
+    assert_ne!(current_arn, removed_arn);
+    put_bucket_replication_rules_with_status(
+        &source_env,
+        source_bucket,
+        &[(current_arn.as_str(), "Enabled"), (removed_arn.as_str(), "Disabled")],
+    )
+    .await?;
+    let wait = async {
+        while current.stored_versions(current_bucket, key).is_empty() {
+            sleep(Duration::from_millis(200)).await;
+        }
+        let settled = scanner_cycle(&source_env).await? + 2;
+        while scanner_cycle(&source_env).await? < settled {
+            sleep(Duration::from_millis(250)).await;
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    };
+    timeout(Duration::from_secs(60), wait)
+        .await
+        .map_err(|_| "the current target did not receive the version within 60 seconds")??;
+    let head = source_client.head_object().bucket(source_bucket).key(key).send().await?;
+    assert_eq!(
+        head.replication_status().map(|status| status.as_str()),
+        Some("FAILED"),
+        "a target that is still defined keeps its status"
+    );
+
+    // Delete the old target outright.
+    let response = remove_replication_target(&source_env, source_bucket, &removed_arn).await?;
+    assert!(response.status().is_success(), "removing the old target failed: {}", response.status());
+
+    // The scanner heals the FAILED version onto the current target, and the
+    // removed target's status no longer decides what HEAD reports.
+    wait_for_source_replication_status(&source_client, source_bucket, key, "COMPLETED", false).await?;
+    assert_eq!(current.stored_versions(current_bucket, key).len(), 1);
+
+    // Nothing is left to heal: further scanner cycles send the current target
+    // no more requests for this version.
+    let head_requests = current.count_requests(FakeTargetOperation::HeadObject, key);
+    let put_requests = current.count_requests(FakeTargetOperation::PutObject, key);
+    let start_cycle = scanner_cycle(&source_env).await?;
+    let wait = async {
+        while scanner_cycle(&source_env).await? < start_cycle + 3 {
+            sleep(Duration::from_millis(250)).await;
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    };
+    timeout(Duration::from_secs(60), wait)
+        .await
+        .map_err(|_| "the scanner did not complete three cycles within 60 seconds")??;
+    assert_eq!(current.count_requests(FakeTargetOperation::HeadObject, key), head_requests);
+    assert_eq!(current.count_requests(FakeTargetOperation::PutObject, key), put_requests);
+    let head = source_client.head_object().bucket(source_bucket).key(key).send().await?;
+    assert_eq!(head.replication_status().map(|status| status.as_str()), Some("COMPLETED"));
+    // The marker's stored decision names only the removed target, so every
+    // scanner cycle above healed it against that target alone. Dropping the
+    // marker's last status would have written it back with none and removed
+    // it from the source.
+    assert!(
+        delete_marker_last_modified(&source_client, source_bucket, marker_key)
+            .await?
+            .is_some(),
+        "the source delete marker must survive the writeback"
+    );
+
+    removed.shutdown().await;
+    current.shutdown().await;
     Ok(())
 }

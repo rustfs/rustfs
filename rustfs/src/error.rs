@@ -427,7 +427,7 @@ impl ApiError {
                 CONTENT_SHA256_MISMATCH_MESSAGE.to_string()
             }
             S3ErrorCode::BadDigest => "The Content-Md5 you specified did not match what we received.".to_string(),
-            S3ErrorCode::EntityTooSmall => "Your proposed upload is smaller than the minimum allowed object size.".to_string(),
+            S3ErrorCode::EntityTooSmall => "Your proposed upload is smaller than the minimum allowed size".to_string(),
             S3ErrorCode::EntityTooLarge => "Your proposed upload exceeds the maximum allowed object size.".to_string(),
             S3ErrorCode::InternalError => "We encountered an internal error, please try again.".to_string(),
             S3ErrorCode::InvalidAccessKeyId => "The Access Key Id you provided does not exist in our records.".to_string(),
@@ -871,6 +871,7 @@ fn classify_503_source_chain(source: &(dyn std::error::Error + 'static)) -> Opti
                 }
                 StorageError::UnsupportedDisk => Some("unsupported_participant_disk"),
                 StorageError::DeleteRecoveryWorkLimit => Some("delete_recovery_work_limit"),
+                StorageError::MetadataGenerationSplit => Some("metadata_generation_split"),
                 StorageError::SlowDown => Some("storage_slowdown"),
                 _ => None,
             };
@@ -1194,7 +1195,9 @@ impl ApiError {
             StorageError::BucketNotFound(_) => S3ErrorCode::NoSuchBucket,
             StorageError::BucketNotEmpty(_) | StorageError::BucketNotEmptyWithDetails { .. } => S3ErrorCode::BucketNotEmpty,
             StorageError::BucketNameInvalid(_) => S3ErrorCode::InvalidBucketName,
-            StorageError::ObjectNameInvalid(_, _) => S3ErrorCode::InvalidArgument,
+            // A disk can reject the complete metadata path even when every key
+            // segment fits. Match the object-level conversion in to_object_err.
+            StorageError::FileNameTooLong | StorageError::ObjectNameInvalid(_, _) => S3ErrorCode::InvalidArgument,
             StorageError::BucketExists(_) => S3ErrorCode::BucketAlreadyOwnedByYou,
             StorageError::DiskFull | StorageError::StorageFull => S3ErrorCode::ServiceUnavailable,
             // Retryable on an upgraded node (or once the cluster upgrade
@@ -1209,7 +1212,9 @@ impl ApiError {
             // Write-safe default: a read-quorum failure on PUT/multipart/LIST
             // must not look like a GET "resource is unreadable" throttle. GET
             // object reads opt into `SlowDownRead` via `map_get_object_reader_error`.
-            StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(_, _) => S3ErrorCode::ServiceUnavailable,
+            StorageError::ErasureReadQuorum
+            | StorageError::InsufficientReadQuorum(_, _)
+            | StorageError::MetadataGenerationSplit => S3ErrorCode::ServiceUnavailable,
             StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(_, _) => S3ErrorCode::ServiceUnavailable,
             StorageError::NamespaceLockQuorumUnavailable { .. } => S3ErrorCode::ServiceUnavailable,
             StorageError::QuotaExceeded { .. } => S3ErrorCode::InvalidRequest,
@@ -1229,6 +1234,8 @@ impl ApiError {
             StorageError::FileNotFound => S3ErrorCode::NoSuchKey,
             StorageError::FileVersionNotFound => S3ErrorCode::NoSuchVersion,
             StorageError::VersionNotFound(_, _, _) => S3ErrorCode::NoSuchVersion,
+            StorageError::ObjectVersionPurged { explicit_version: true } => S3ErrorCode::NoSuchVersion,
+            StorageError::ObjectVersionPurged { explicit_version: false } => S3ErrorCode::NoSuchKey,
             StorageError::InvalidUploadID(_, _, _) => S3ErrorCode::NoSuchUpload,
             StorageError::InvalidVersionID(_, _, _) => S3ErrorCode::InvalidArgument,
             StorageError::DataMovementOverwriteErr(_, _, _) => S3ErrorCode::InvalidArgument,
@@ -1245,7 +1252,7 @@ impl ApiError {
             _ => S3ErrorCode::InternalError,
         };
 
-        let message = if matches!(err, StorageError::QuotaExceeded { .. }) {
+        let message = if matches!(err, StorageError::QuotaExceeded { .. } | StorageError::MetadataGenerationSplit) {
             err.to_string()
         } else if matches!(err, StorageError::UnsupportedDisk) {
             UNSUPPORTED_PARTICIPANT_MESSAGE.to_string()
@@ -2927,12 +2934,14 @@ mod tests {
                 StorageError::ObjectNameInvalid("test".into(), "test".into()),
                 S3ErrorCode::InvalidArgument,
             ),
+            (StorageError::FileNameTooLong, S3ErrorCode::InvalidArgument),
             (StorageError::BucketExists("test".into()), S3ErrorCode::BucketAlreadyOwnedByYou),
             (StorageError::DiskFull, S3ErrorCode::ServiceUnavailable),
             (StorageError::StorageFull, S3ErrorCode::ServiceUnavailable),
             (StorageError::UnsupportedDisk, S3ErrorCode::ServiceUnavailable),
             (StorageError::SlowDown, S3ErrorCode::SlowDown),
             (StorageError::DeleteRecoveryWorkLimit, S3ErrorCode::SlowDown),
+            (StorageError::MetadataGenerationSplit, S3ErrorCode::ServiceUnavailable),
             (StorageError::FaultyDisk, S3ErrorCode::ServiceUnavailable),
             (StorageError::FaultyRemoteDisk, S3ErrorCode::ServiceUnavailable),
             (StorageError::DiskNotFound, S3ErrorCode::ServiceUnavailable),

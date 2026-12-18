@@ -72,6 +72,7 @@ RustFS 是一个基于 Rust 构建的高性能分布式对象存储系统。Rust
 
 - **服务端加密**：支持 SSE-C、SSE-S3 与 SSE-KMS。SSE-KMS 必须先配置 KMS 服务；未配置 KMS 时请求 `aws:kms` 会被拒绝，不会降级到本地主密钥。
 - **RustFS KMS**：生产环境支持 Vault（KV2 / Transit）与 AWS KMS 后端；`Local` 与 `Static` 后端仅供开发与测试使用，详见 [KMS 后端安全属性](docs/operations/kms-backend-security.md)。
+- **MinIO 磁盘格式兼容**：默认构建支持直接读取未加密的 MinIO `xl.meta`（meta_ver 1–3），并将 `.minio.sys` 下的存储桶元数据与明文或根凭据加密的 IAM 记录单向导入 `.rustfs.sys`，遇到 MinIO 加密对象则按 fail-closed 拒绝读取；启用 `--features m-compatible` 的源码构建（不包含在 `default`、`full` 及预编译发布二进制/镜像中）可额外读取基于共享主密钥的 MinIO 内置静态 KMS（`SSE-S3` / `SSE-KMS`）对象、`SSE-C` 对象与静态 KMS IAM 记录，外部 KES / MinKMS 加密对象在所有构建中均不支持，详见 [MinIO 磁盘格式互操作性说明](docs/architecture/minio-file-format-compat.md)。
 
 ## RustFS vs MinIO 性能对比
 

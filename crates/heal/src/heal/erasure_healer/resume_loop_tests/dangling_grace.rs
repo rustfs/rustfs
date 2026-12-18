@@ -52,7 +52,7 @@ async fn replacement_env() -> Env {
     .await
     .expect("replacement intent should persist before scanning");
     env.resume
-        .prepare_replacement_bucket_pass(env.storage.as_ref())
+        .prepare_replacement_bucket_pass(env.storage.as_ref(), None)
         .await
         .expect("the new replacement generation must admit its bucket identities before direct execution");
     // Admission durably resets the companion checkpoint. Reload its current
@@ -263,9 +263,9 @@ async fn dangling_grace_resume_reset_recovers_the_stale_checkpoint_before_rescan
         .await
         .expect("publish the resume reset before simulating a checkpoint reset crash");
 
-    let (resumed, checkpoint) = env
+    let (resumed, checkpoint, buckets) = env
         .healer
-        .initialize_resume_state(&env.task_id, "pool_0_set_0", &["b".to_owned()])
+        .initialize_replacement_resume_state(&env.task_id, "pool_0_set_0")
         .await
         .expect("initialization should reconcile both persistence layers after the crash");
     let snapshot = checkpoint.get_checkpoint().await;
@@ -281,7 +281,7 @@ async fn dangling_grace_resume_reset_recovers_the_stale_checkpoint_before_rescan
 
     env.storage.set_outcome("dangling", Some("v1"), HealOutcome::Ok);
     env.healer
-        .execute_heal_with_resume(&["b".to_owned()], "pool_0_set_0", &resumed, &checkpoint)
+        .execute_heal_with_resume(&buckets, "pool_0_set_0", &resumed, &checkpoint)
         .await
         .expect("repaired checkpoint must let the expired version heal again");
     assert!(env.storage.calls().contains(&("dangling".to_owned(), Some("v1".to_owned()))));

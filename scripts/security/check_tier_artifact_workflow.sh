@@ -81,7 +81,7 @@ for required_name in \
     || fail "required-evidence step does not verify ${required_name}"
 done
 require_in_block "${verify_block}" \
-  '          if ! find "${TIER_ARTIFACTS_DIR}/cases" -maxdepth 1 -type f -name '\''*.json'\'' -print -quit 2>/dev/null | grep -q .; then' \
+  '          if ! find "${TIER_ARTIFACTS_DIR}/cases" -maxdepth 1 -type f -name '\''*.json'\'' -print -quit 2>/dev/null | grep . >/dev/null; then' \
   "required atomic-case predicate"
 [ "$(grep -Fc '            failed=1' <<< "${verify_block}")" -eq 3 ] \
   || fail "required-evidence step must fail for files, directories, and atomic cases"

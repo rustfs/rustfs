@@ -1,0 +1,1 @@
+{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::prod-bkt","arn:aws:s3:::prod-bkt/secret/*"],"Condition":{"IpAddress":{"aws:SourceIp":["10.42.0.0/16"]},"StringEquals":{"aws:username":["alice"]}}}]}

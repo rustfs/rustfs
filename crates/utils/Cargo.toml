@@ -43,9 +43,10 @@ local-ip-address = { workspace = true, optional = true }
 lz4 = { workspace = true, optional = true }
 netif = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy"], optional = true }
 rustix = { workspace = true, optional = true, features = ["fs"] }
 serde = { workspace = true, optional = true, features = ["derive"] }
+sha1 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 convert_case = { workspace = true, optional = true }
 siphasher = { workspace = true, optional = true }
@@ -69,6 +70,9 @@ name = "hash_hotpath_benchmark"
 harness = false
 required-features = ["hash", "http", "path"]
 
+[target.'cfg(miri)'.dependencies]
+sha1.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, optional = true, features = ["Win32_Storage_FileSystem"] }
 
@@ -87,9 +91,9 @@ io = ["dep:tokio"]
 path = []  # path manipulation features
 compress = ["dep:flate2", "dep:brotli", "dep:snap", "dep:lz4", "dep:zstd"]
 string = ["dep:regex"]
-crypto = ["dep:aws-lc-rs", "aws-lc-rs?/aws-lc-sys", "dep:base64-simd", "dep:hex-simd", "dep:hmac", "dep:hyper", "dep:sha2"]
-fips = ["crypto", "aws-lc-rs?/fips"]
-hash = ["dep:aws-lc-rs", "aws-lc-rs?/aws-lc-sys", "dep:highway", "dep:sha2", "dep:blake2", "dep:serde", "dep:siphasher", "dep:hex-simd", "dep:crc-fast"]
+crypto = ["dep:aws-lc-rs", "aws-lc-rs/aws-lc-sys", "dep:base64-simd", "dep:hex-simd", "dep:hmac", "dep:hyper", "dep:sha2"]
+fips = ["crypto", "dep:aws-lc-rs", "aws-lc-rs/fips"]
+hash = ["dep:highway", "dep:sha2", "dep:blake2", "dep:serde", "dep:siphasher", "dep:hex-simd", "dep:crc-fast"]
 os = ["dep:rustix", "dep:windows"]  # operating system utilities
 integration = []  # integration test features
 http = ["dep:convert_case", "dep:http", "dep:regex", "string"]

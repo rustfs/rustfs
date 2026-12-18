@@ -402,7 +402,8 @@ build_binary() {
 
     # Simple build logic matching the working version (4fb4b353)
     # Force rebuild by touching build.rs
-    touch rustfs/build.rs
+    if [[ -f crates/build-info/build.rs ]]; then touch crates/build-info/build.rs; fi
+    if [[ -f crates/console-assets/build.rs ]]; then touch crates/console-assets/build.rs; fi
 
     # Determine build command based on platform and cross-compilation needs
     local build_cmd=""

@@ -42,6 +42,9 @@ use crate::storage_api::owner::{
     EcstoreLifecycleRuleFilter as LifecycleRuleFilter, EcstoreObjectLockConfiguration as ObjectLockConfiguration,
     EcstoreVersioningConfiguration as VersioningConfiguration, ecstore_send_event,
 };
+#[cfg(test)]
+use crate::sys::ScannerRuntime;
+use crate::sys::{ScannerClock as _, ScannerInstant};
 use crate::workload_admission::{run_scanner_metadata_operation, run_scanner_node_operation};
 use metrics::{counter, describe_counter};
 use rustfs_common::trace_bus::{TraceEvent, TraceFunc, TraceKind, trace_emit, trace_subscriber_count};
@@ -401,16 +404,48 @@ fn scanner_heal_source(scan_mode: HealScanMode) -> ScannerWorkSource {
     }
 }
 
+fn is_heal_channel_shutdown_error(err: &ScannerError) -> bool {
+    let message = err.to_string();
+    message.contains("Heal channel is stopping")
+        || message.contains("Heal manager is stopping")
+        || message.contains("heal manager workers are stopping or terminally closed")
+        || message.contains("channel closed")
+}
+
+#[cfg(test)]
 fn record_scanner_heal_admission(metrics: &Metrics, scan_mode: HealScanMode, admission: Result<HealAdmissionResult, ()>) -> bool {
+    record_scanner_heal_admission_with_shutdown(metrics, scan_mode, admission, false)
+}
+
+fn record_scanner_heal_admission_with_shutdown(
+    metrics: &Metrics,
+    scan_mode: HealScanMode,
+    admission: Result<HealAdmissionResult, ()>,
+    cancelled_or_stopping: bool,
+) -> bool {
     let (work, admitted) = match admission {
         Ok(HealAdmissionResult::Accepted) => (ScannerSourceWorkUpdate::queued(1), true),
-        // Duplicate work and remembered terminal outcomes intentionally skip this request.
-        Ok(result @ (HealAdmissionResult::Merged | HealAdmissionResult::Dropped(HealAdmissionDropReason::PolicyDropped))) => (
+        // Duplicate work, overlapping/already-running tasks, and remembered terminal outcomes intentionally skip this request.
+        Ok(
+            result @ (HealAdmissionResult::Merged
+            | HealAdmissionResult::Dropped(
+                HealAdmissionDropReason::PolicyDropped
+                | HealAdmissionDropReason::AlreadyRunning
+                | HealAdmissionDropReason::OverlappingPaths,
+            )),
+        ) => (
             ScannerSourceWorkUpdate {
                 skipped: 1,
                 ..Default::default()
             },
             result.is_admitted(),
+        ),
+        Ok(HealAdmissionResult::Full | HealAdmissionResult::Dropped(_)) | Err(_) if cancelled_or_stopping => (
+            ScannerSourceWorkUpdate {
+                skipped: 1,
+                ..Default::default()
+            },
+            false,
         ),
         Ok(HealAdmissionResult::Full | HealAdmissionResult::Dropped(_)) | Err(_) => (ScannerSourceWorkUpdate::missed(1), false),
     };
@@ -887,7 +922,7 @@ pub struct FolderScanner {
     #[cfg(feature = "diagnostic-prefix-attribution")]
     prefix_attribution: Option<prefix_attribution::VisitAttribution>,
     last_checkpoint_objects: u64,
-    last_checkpoint_at: Instant,
+    last_checkpoint_at: ScannerInstant,
     last_checkpoint_build_time: Duration,
 
     update_current_path: UpdateCurrentPathFn,
@@ -1118,6 +1153,14 @@ struct DirectoryStream {
 }
 
 impl DirectoryStream {
+    async fn open_virtual(disk: &Arc<Disk>, path: &str, folder_name: &str) -> std::io::Result<Self> {
+        Ok(Self {
+            reader: native_io::ReadDir::open_virtual_disk(disk, path, folder_name).await?,
+            #[cfg(test)]
+            ordered: None,
+        })
+    }
+
     async fn open_at(path: &str, anchor: &native_io::DirectoryAnchor) -> std::io::Result<Self> {
         Ok(Self {
             reader: native_io::ReadDir::open_at(path, anchor).await?,
@@ -1174,11 +1217,17 @@ async fn next_scanner_dir_entry(
 }
 
 impl FolderScanner {
+    #[cfg(test)]
     fn now_secs() -> u64 {
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
+    }
+
+    #[inline(always)]
+    fn current_unix_secs(&self) -> u64 {
+        self.sleeper.runtime().now_unix_secs()
     }
 
     fn should_reuse_clean_root_child(
@@ -1260,7 +1309,7 @@ impl FolderScanner {
             return false;
         };
 
-        let now = Self::now_secs();
+        let now = self.current_unix_secs();
         now.saturating_sub(*last_failed) < ttl
     }
 
@@ -1271,7 +1320,7 @@ impl FolderScanner {
         }
 
         self.resolved_failed_object_paths.remove(path);
-        let now = Self::now_secs();
+        let now = self.current_unix_secs();
         let previous = self.new_cache.info.failed_objects.insert(path.to_owned(), now);
         if let Some(by_age) = &mut self.failed_by_age {
             if let Some(previous) = previous {
@@ -1360,7 +1409,7 @@ impl FolderScanner {
             return;
         }
 
-        let now = Self::now_secs();
+        let now = self.current_unix_secs();
         self.prune_failed_objects(now, ttl);
     }
 
@@ -1388,7 +1437,7 @@ impl FolderScanner {
     /// scanner cache is the durable boundary; progress updates contain only
     /// usage totals and never own a copy of the reconciliation ledger.
     fn apply_size_reconciliation(&mut self, summary: &SizeSummary) {
-        let now = Self::now_secs();
+        let now = self.current_unix_secs();
         self.pending_size_reconciliation_keys
             .extend(summary.size_reconciliation.iter().map(|entry| clone_cache_value(&entry.key)));
         self.pending_size_reconciliation_scopes.extend(
@@ -1425,7 +1474,7 @@ impl FolderScanner {
     }
 
     fn finish_size_reconciliation_batch(&mut self) {
-        let now = Self::now_secs();
+        let now = self.current_unix_secs();
         let current_keys = std::mem::take(&mut self.pending_size_reconciliation_keys);
         let scopes = std::mem::take(&mut self.pending_size_reconciliation_scopes);
         let truncated = std::mem::replace(&mut self.pending_size_reconciliation_truncated, false);
@@ -1678,7 +1727,7 @@ impl FolderScanner {
         work: Option<&directory_cursor::DirectoryWork>,
     ) {
         let Some(checkpoint_tx) = self.checkpoint_tx.clone() else { return };
-        let elapsed = self.last_checkpoint_at.elapsed();
+        let elapsed = self.sleeper.runtime().elapsed(self.last_checkpoint_at);
         let skip = (into.compacted && work.is_none())
             || self.new_cache.info.scan_progress.is_none()
             || elapsed < checkpoint_interval_for_build_time(self.last_checkpoint_build_time)
@@ -1706,12 +1755,12 @@ impl FolderScanner {
 
         // Invalid partial graphs must not trigger a fresh O(N) clone on every object.
         self.last_checkpoint_objects = self.checkpoint_objects;
-        self.last_checkpoint_at = Instant::now();
+        self.last_checkpoint_at = self.sleeper.runtime().now_instant();
         if let Some(work) = work {
             work.checkpoint();
         }
         let snapshot = self.checkpoint_snapshot(folder, hash, into);
-        self.last_checkpoint_build_time = self.last_checkpoint_at.elapsed();
+        self.last_checkpoint_build_time = self.sleeper.runtime().elapsed(self.last_checkpoint_at);
         if let Some(snapshot) = snapshot {
             permit.send(snapshot);
         }
@@ -1900,10 +1949,19 @@ impl FolderScanner {
         let candidate_type = pending_scanner_heal_candidate_type(kind);
         let priority = request.priority;
         let scan_mode = request.scan_mode.unwrap_or(self.scan_mode);
+        let metric_source = scanner_heal_source(request.scan_mode.unwrap_or(HealScanMode::Unknown));
+        global_metrics().record_scanner_source_checked(metric_source, 1);
         let result =
             match send_scanner_heal_request(candidate_type, request, None, scanner_disk_heal_scope(&self.local_disk)).await {
                 Ok(result) => result,
                 Err(err) => {
+                    global_metrics().record_scanner_source_work(
+                        metric_source,
+                        ScannerSourceWorkUpdate {
+                            skipped: 1,
+                            ..Default::default()
+                        },
+                    );
                     self.update_pending_scanner_heal_after_admission(
                         kind,
                         &bucket,
@@ -1928,6 +1986,16 @@ impl FolderScanner {
                     return Ok(HealAdmissionResult::Full);
                 }
             };
+        let work = match result {
+            HealAdmissionResult::Accepted => ScannerSourceWorkUpdate::queued(1),
+            HealAdmissionResult::Merged | HealAdmissionResult::Full | HealAdmissionResult::Dropped(_) => {
+                ScannerSourceWorkUpdate {
+                    skipped: 1,
+                    ..Default::default()
+                }
+            }
+        };
+        global_metrics().record_scanner_source_work(metric_source, work);
         self.update_pending_scanner_heal_after_admission(
             kind,
             &bucket,
@@ -2177,17 +2245,20 @@ impl FolderScanner {
         );
         let (_, prefix) = path2_bucket_object_with_base_path(&self.root, &folder.name);
 
-        let active_life_cycle = if self
+        let active_hourly = self
+            .old_cache
+            .info
+            .hourly_lifecycle
+            .as_ref()
+            .filter(|config| config.has_active_rules(&prefix))
+            .cloned();
+        let active_life_cycle = self
             .old_cache
             .info
             .lifecycle
             .as_ref()
-            .is_some_and(|v| v.has_active_rules(&prefix))
-        {
-            self.old_cache.info.lifecycle.clone()
-        } else {
-            None
-        };
+            .filter(|config| config.has_active_rules(&prefix))
+            .cloned();
 
         let active_replication = if self
             .old_cache
@@ -2262,9 +2333,17 @@ impl FolderScanner {
         let opened = wait_for_scanner_io(
             &ctx,
             run_scanner_node_operation(self.node_admission.as_ref(), &ctx, async {
-                let started = tokio::time::Instant::now();
-                let opened = ScannerDirectory::open(&dir_path, &folder.name, directory_scope, self.budget.clone(), saved).await;
-                open_elapsed = started.elapsed();
+                let started = self.sleeper.runtime().now_instant();
+                let opened = ScannerDirectory::open_for_disk(
+                    &self.local_disk,
+                    &dir_path,
+                    &folder.name,
+                    directory_scope,
+                    self.budget.clone(),
+                    saved,
+                )
+                .await;
+                open_elapsed = self.sleeper.runtime().elapsed(started);
                 opened
             }),
         )
@@ -2305,7 +2384,7 @@ impl FolderScanner {
             self.resume_frontier = None;
         }
         let mut pending_entry_progress = 0_u64;
-        let mut last_entry_progress = Instant::now();
+        let mut last_entry_progress = self.sleeper.runtime().now_instant();
         if let Some(reader) = &mut dir_reader {
             reader.hold_abandoned(&mut abandoned_children);
         }
@@ -2453,11 +2532,11 @@ impl FolderScanner {
                 // admission below still charges only newly durable entries.
                 pending_entry_progress = pending_entry_progress.saturating_add(1);
                 if pending_entry_progress >= SCANNER_ENTRY_PROGRESS_BATCH
-                    || last_entry_progress.elapsed() >= SCANNER_ENTRY_PROGRESS_INTERVAL
+                    || self.sleeper.runtime().elapsed(last_entry_progress) >= SCANNER_ENTRY_PROGRESS_INTERVAL
                 {
                     self.budget.record_entries_visited(pending_entry_progress);
                     pending_entry_progress = 0;
-                    last_entry_progress = Instant::now();
+                    last_entry_progress = self.sleeper.runtime().now_instant();
                 }
                 // Object metadata and the entries behind it are charged to
                 // the object budget; this one covers listing work.
@@ -2601,7 +2680,7 @@ impl FolderScanner {
                     continue;
                 }
 
-                entry_type = metadata.file_type();
+                entry_type = native_io::EntryFileType::from_os(metadata.file_type());
                 entry_metadata_len = Some(metadata.len());
                 if is_storage_format_entry {
                     found_object_metadata = true;
@@ -2668,7 +2747,7 @@ impl FolderScanner {
                 continue;
             }
 
-            let work_started = tokio::time::Instant::now();
+            let work_started = self.sleeper.runtime().now_instant();
 
             let heal_bitrot = self.scan_mode == HealScanMode::Deep;
             let selected_for_heal = heal_bitrot
@@ -2684,13 +2763,14 @@ impl FolderScanner {
                 prefix: rustfs_utils::path::dir(&prefix),
                 object_name: file_name,
                 lifecycle: active_life_cycle.clone(),
+                hourly_lifecycle: active_hourly.clone(),
                 object_lock: active_object_lock.clone(),
                 replication: active_replication.clone(),
                 heal_scope: None,
                 heal_enabled,
                 heal_bitrot,
                 debug: self.data_usage_scanner_debug,
-                file_type: entry_type,
+                file_type: entry_type.to_os_file_type()?,
                 notification_bucket_incarnation: self.notification_bucket_incarnation,
             };
 
@@ -2708,7 +2788,7 @@ impl FolderScanner {
 
             // Budget and admission waits already pace this walker. Charge
             // only work performed after admission, never those waits again.
-            let mut work_elapsed = work_started.elapsed();
+            let mut work_elapsed = self.sleeper.runtime().elapsed(work_started);
 
             // Reuse a resolved symlink's size; otherwise admit the size
             // stat only when the byte budget needs it.
@@ -2720,14 +2800,15 @@ impl FolderScanner {
                     wait_for_scanner_io(
                         &ctx,
                         run_scanner_node_operation(self.node_admission.as_ref(), &ctx, async {
-                            let started = tokio::time::Instant::now();
-                            let result = native_io::metadata(&item.path).await;
-                            work_elapsed = work_elapsed.saturating_add(started.elapsed());
+                            let started = self.sleeper.runtime().now_instant();
+                            let result =
+                                native_io::file_len_for_disk(&self.local_disk, &item.bucket, &item.object_path(), &item.path)
+                                    .await;
+                            work_elapsed = work_elapsed.saturating_add(self.sleeper.runtime().elapsed(started));
                             result
                         }),
                     )
                     .await??
-                    .map(|metadata| metadata.len())
                     .unwrap_or(0)
                 }
             } else {
@@ -2736,7 +2817,7 @@ impl FolderScanner {
             wait_for_scanner_io(&ctx, self.sleeper.admit_disk_io(1, budgeted_bytes)).await?;
 
             let size_result = run_scanner_metadata_operation(self.node_admission.as_ref(), &ctx, async {
-                let started = tokio::time::Instant::now();
+                let started = self.sleeper.runtime().now_instant();
                 self.object_metadata_visits.increment(1);
                 #[cfg(feature = "diagnostic-prefix-attribution")]
                 if let Some(attribution) = &self.prefix_attribution {
@@ -2752,11 +2833,11 @@ impl FolderScanner {
                 {
                     attribution.record_success(&item.bucket, &item.prefix);
                 }
-                work_elapsed = work_elapsed.saturating_add(started.elapsed());
+                work_elapsed = work_elapsed.saturating_add(self.sleeper.runtime().elapsed(started));
                 result
             })
             .await?;
-            let work_started = tokio::time::Instant::now();
+            let work_started = self.sleeper.runtime().now_instant();
             if ctx.is_cancelled() && !matches!(&size_result, Err(error) if is_scanner_source_unavailable(error)) {
                 return Err(ScannerError::Other("Operation cancelled".to_string()));
             }
@@ -2861,8 +2942,10 @@ impl FolderScanner {
 
                     wait_for_scanner_io(
                         &ctx,
-                        self.sleeper
-                            .pace_object(&mut self.pacing_debt, work_elapsed.saturating_add(work_started.elapsed())),
+                        self.sleeper.pace_object(
+                            &mut self.pacing_debt,
+                            work_elapsed.saturating_add(self.sleeper.runtime().elapsed(work_started)),
+                        ),
                     )
                     .await?;
                     continue;
@@ -2895,8 +2978,10 @@ impl FolderScanner {
 
             wait_for_scanner_io(
                 &ctx,
-                self.sleeper
-                    .pace_object(&mut self.pacing_debt, work_elapsed.saturating_add(work_started.elapsed())),
+                self.sleeper.pace_object(
+                    &mut self.pacing_debt,
+                    work_elapsed.saturating_add(self.sleeper.runtime().elapsed(work_started)),
+                ),
             )
             .await?;
 
@@ -3328,6 +3413,7 @@ pub(crate) async fn scan_data_folder_scoped(
             );
     }
     let prefix_scan_scope = prefix_scan_scope.filter(|_| cache.info.size_reconciliation.is_empty());
+    let initial_checkpoint_at = sleeper.runtime().now_instant();
     let mut scanner = FolderScanner {
         root: base_path,
         old_cache: cache,
@@ -3356,7 +3442,7 @@ pub(crate) async fn scan_data_folder_scoped(
         #[cfg(feature = "diagnostic-prefix-attribution")]
         prefix_attribution,
         last_checkpoint_objects: 0,
-        last_checkpoint_at: Instant::now(),
+        last_checkpoint_at: initial_checkpoint_at,
         last_checkpoint_build_time: Duration::ZERO,
         update_current_path,
         budget: budget.clone(),
@@ -3386,7 +3472,7 @@ pub(crate) async fn scan_data_folder_scoped(
         partial_heal_discovery_observer: None,
     };
 
-    let now = FolderScanner::now_secs();
+    let now = scanner.current_unix_secs();
     prune_size_reconciliation(&mut scanner.new_cache.info, now);
     // Keep pre-scan attempt counts strictly below u32::MAX so any re-observed
     // entry strictly advances `attempts` relative to `old_cache`.
@@ -3801,7 +3887,7 @@ mod size_reconciliation_reconcile_tests {
             #[cfg(feature = "diagnostic-prefix-attribution")]
             prefix_attribution: None,
             last_checkpoint_objects: 0,
-            last_checkpoint_at: Instant::now(),
+            last_checkpoint_at: ScannerRuntime::prod().now_instant(),
             last_checkpoint_build_time: Duration::ZERO,
             update_current_path,
             budget: ScannerCycleBudget::new(&CancellationToken::new(), Default::default()),

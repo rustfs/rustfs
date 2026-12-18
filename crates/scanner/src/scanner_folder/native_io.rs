@@ -10,10 +10,11 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use crate::storage_api::ecstore_spawn_blocking_with_resource_ownership as spawn_native;
+use crate::{Disk, DiskError, ScannerDiskExt as _};
 
 // Keep Tokio's existing bounded prefetch and one native job per refill.
 const DIRECTORY_CHUNK_SIZE: usize = 32;
@@ -32,10 +33,91 @@ pub(crate) struct DirectoryAnchor {
     prefix: [u8; 32],
 }
 
+/// File type for a scanned directory entry, supporting both host OS entries
+/// and virtual `DiskAPI`-backed entries without probing the host filesystem.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum EntryFileType {
+    Os(FileType),
+    Virtual { is_dir: bool },
+}
+
+impl EntryFileType {
+    #[inline(always)]
+    pub(super) const fn from_os(file_type: FileType) -> Self {
+        Self::Os(file_type)
+    }
+
+    #[inline(always)]
+    pub(super) fn is_dir(self) -> bool {
+        match self {
+            Self::Os(file_type) => file_type.is_dir(),
+            Self::Virtual { is_dir } => is_dir,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_file(self) -> bool {
+        match self {
+            Self::Os(file_type) => file_type.is_file(),
+            Self::Virtual { is_dir } => !is_dir,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_symlink(self) -> bool {
+        match self {
+            Self::Os(file_type) => file_type.is_symlink(),
+            Self::Virtual { .. } => false,
+        }
+    }
+
+    /// Convert to `std::fs::FileType` for `ScannerItem`. For `Os` entries this
+    /// is a zero-cost unwrap; for `Virtual` entries it returns a cached host
+    /// file/dir `FileType` without ever touching the virtual disk path.
+    pub(super) fn to_os_file_type(self) -> io::Result<FileType> {
+        match self {
+            Self::Os(file_type) => Ok(file_type),
+            Self::Virtual { is_dir } => cached_virtual_os_file_type(is_dir),
+        }
+    }
+}
+
+fn cached_virtual_os_file_type(is_dir: bool) -> io::Result<FileType> {
+    static CACHED_DIR_TYPE: OnceLock<FileType> = OnceLock::new();
+    static CACHED_FILE_TYPE: OnceLock<FileType> = OnceLock::new();
+
+    if is_dir {
+        if let Some(&file_type) = CACHED_DIR_TYPE.get() {
+            return Ok(file_type);
+        }
+        let file_type = std::fs::metadata(std::env::temp_dir())?.file_type();
+        let _ = CACHED_DIR_TYPE.set(file_type);
+        Ok(file_type)
+    } else {
+        if let Some(&file_type) = CACHED_FILE_TYPE.get() {
+            return Ok(file_type);
+        }
+        let exe = std::env::current_exe()?;
+        let file_type = std::fs::metadata(exe)?.file_type();
+        let _ = CACHED_FILE_TYPE.set(file_type);
+        Ok(file_type)
+    }
+}
+
+fn map_virtual_disk_error(error: DiskError) -> io::Error {
+    match error {
+        DiskError::FileNotFound | DiskError::VolumeNotFound => io::Error::new(io::ErrorKind::NotFound, error),
+        DiskError::InvalidPath | DiskError::IsNotRegular => io::Error::new(io::ErrorKind::NotADirectory, error),
+        DiskError::DiskNotFound | DiskError::FaultyDisk => io::Error::new(io::ErrorKind::NotConnected, error),
+        DiskError::Io(io_err) => io_err,
+        other => io::Error::other(other),
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct DirEntry {
     source: EntrySource,
-    file_type: Option<FileType>,
+    file_type: Option<EntryFileType>,
 }
 
 #[derive(Clone)]
@@ -46,6 +128,11 @@ enum EntrySource {
     Recorded {
         parent: Arc<std::path::Path>,
         name: OsString,
+    },
+    Virtual {
+        parent: Arc<std::path::Path>,
+        name: OsString,
+        is_dir: bool,
     },
 }
 
@@ -58,10 +145,17 @@ struct PositionedEntry {
 }
 
 impl DirEntry {
-    pub(super) fn recorded(parent: Arc<std::path::Path>, name: OsString, file_type: Option<FileType>) -> Self {
+    pub(super) fn recorded(parent: Arc<std::path::Path>, name: OsString, file_type: Option<EntryFileType>) -> Self {
         Self {
             source: EntrySource::Recorded { parent, name },
             file_type,
+        }
+    }
+
+    fn virtual_entry(parent: Arc<std::path::Path>, name: OsString, is_dir: bool) -> Self {
+        Self {
+            source: EntrySource::Virtual { parent, name, is_dir },
+            file_type: Some(EntryFileType::Virtual { is_dir }),
         }
     }
 
@@ -91,7 +185,7 @@ impl DirEntry {
         matches!(&self.source, EntrySource::Recorded { .. })
     }
 
-    pub(super) fn cached_type(&self) -> Option<FileType> {
+    pub(super) fn cached_type(&self) -> Option<EntryFileType> {
         self.file_type
     }
 
@@ -100,7 +194,7 @@ impl DirEntry {
             EntrySource::Native(entry) => entry.path(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             EntrySource::Positioned(entry) => entry.parent.join(&entry.name),
-            EntrySource::Recorded { parent, name } => parent.join(name),
+            EntrySource::Recorded { parent, name } | EntrySource::Virtual { parent, name, .. } => parent.join(name),
         }
     }
 
@@ -109,24 +203,29 @@ impl DirEntry {
             EntrySource::Native(entry) => entry.file_name(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             EntrySource::Positioned(entry) => entry.name.clone(),
-            EntrySource::Recorded { name, .. } => name.clone(),
+            EntrySource::Recorded { name, .. } | EntrySource::Virtual { name, .. } => name.clone(),
         }
     }
 
-    pub(super) async fn file_type(&self) -> io::Result<FileType> {
+    pub(super) async fn file_type(&self) -> io::Result<EntryFileType> {
         if let Some(file_type) = self.file_type {
             return Ok(file_type);
         }
         match &self.source {
+            EntrySource::Virtual { is_dir, .. } => Ok(EntryFileType::Virtual { is_dir: *is_dir }),
             EntrySource::Native(entry) => {
                 let entry = entry.clone();
-                spawn_native(move || entry.file_type()).await.map_err(io::Error::other)?
+                spawn_native(move || entry.file_type())
+                    .await
+                    .map_err(io::Error::other)?
+                    .map(EntryFileType::Os)
             }
             _ => {
                 let path = self.path();
                 spawn_native(move || std::fs::symlink_metadata(path).map(|meta| meta.file_type()))
                     .await
                     .map_err(io::Error::other)?
+                    .map(EntryFileType::Os)
             }
         }
     }
@@ -156,7 +255,7 @@ impl PhysicalReader {
         match self {
             Self::Standard(reader) => reader.next().map(|entry| {
                 entry.map(|entry| DirEntry {
-                    file_type: entry.file_type().ok(),
+                    file_type: entry.file_type().ok().map(EntryFileType::Os),
                     source: EntrySource::Native(Arc::new(entry)),
                 })
             }),
@@ -191,6 +290,7 @@ impl DirectoryBuffer {
 enum DirectoryState {
     Idle(Option<DirectoryBuffer>),
     Pending(tokio::task::JoinHandle<DirectoryBuffer>),
+    Virtual(VecDeque<DirEntry>),
     Failed,
 }
 
@@ -207,6 +307,49 @@ impl ReadDir {
 
     pub(super) async fn open_at(path: &str, anchor: &DirectoryAnchor) -> io::Result<Self> {
         Self::open_directory(path, true, Some(anchor.clone())).await
+    }
+
+    /// Enumerate a virtual or non-local disk directory via [`crate::ScannerDiskExt`]
+    /// (`DiskAPI::list_dir` / `DiskAPI::list_volumes`) without touching the host OS
+    /// filesystem (`std::fs::read_dir`).
+    pub(super) async fn open_virtual_disk(disk: &Arc<Disk>, dir_path: &str, folder_name: &str) -> io::Result<Self> {
+        let trimmed = folder_name.trim_matches('/');
+        let parent: Arc<Path> = Arc::from(Path::new(dir_path));
+        let mut entries = VecDeque::new();
+
+        if trimmed.is_empty() {
+            let volumes = disk.list_volume_names().await.map_err(map_virtual_disk_error)?;
+            for volume in volumes {
+                let name = volume.trim_end_matches('/');
+                if name.is_empty() || name == "." || name == ".." {
+                    continue;
+                }
+                entries.push_back(DirEntry::virtual_entry(parent.clone(), OsString::from(name), true));
+            }
+        } else {
+            let (volume, rel_dir) = match trimmed.split_once('/') {
+                Some((volume, rest)) => (volume, rest),
+                None => (trimmed, ""),
+            };
+            let listed = disk
+                .list_dir(volume, volume, rel_dir, -1)
+                .await
+                .map_err(map_virtual_disk_error)?;
+            for raw in listed {
+                let is_dir = raw.ends_with('/');
+                let name = raw.trim_end_matches('/');
+                if name.is_empty() || name == "." || name == ".." {
+                    continue;
+                }
+                entries.push_back(DirEntry::virtual_entry(parent.clone(), OsString::from(name), is_dir));
+            }
+        }
+
+        Ok(Self {
+            state: DirectoryState::Virtual(entries),
+            #[cfg(test)]
+            slow_directory: false,
+        })
     }
 
     async fn open_directory(path: &str, indexed: bool, anchor: Option<DirectoryAnchor>) -> io::Result<Self> {
@@ -269,6 +412,9 @@ impl ReadDir {
                         return Poll::Ready(Err(io::Error::other(error)));
                     }
                 },
+                DirectoryState::Virtual(entries) => {
+                    return Poll::Ready(Ok(entries.pop_front()));
+                }
                 DirectoryState::Failed => {
                     return Poll::Ready(Err(io::Error::other("scanner directory worker failed")));
                 }
@@ -282,6 +428,19 @@ pub(super) async fn metadata(path: &str) -> io::Result<Metadata> {
     spawn_native(move || std::fs::metadata(path))
         .await
         .map_err(io::Error::other)?
+}
+
+/// Measure `xl.meta` length for byte-budget accounting without invoking
+/// `std::fs::metadata` on virtual or non-local disks.
+pub(super) async fn file_len_for_disk(disk: &Arc<Disk>, bucket: &str, object_path: &str, host_path: &str) -> io::Result<u64> {
+    if crate::is_virtual_or_non_local_disk(disk) {
+        let bytes = disk
+            .read_metadata(bucket, object_path)
+            .await
+            .map_err(map_virtual_disk_error)?;
+        return Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    }
+    metadata(host_path).await.map(|meta| meta.len())
 }
 
 #[cfg(test)]

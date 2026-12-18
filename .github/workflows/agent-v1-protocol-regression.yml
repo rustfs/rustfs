@@ -7,8 +7,8 @@ on:
       - "scripts/test_agent_v1_*.py"
       - "scripts/verify_agent_v1_fixtures.py"
       - "scripts/run_agent_v1_regression.sh"
-      - "rustfs/src/connect/diagnostics/job.rs"
-      - "rustfs/src/connect/diagnostics/job_delivery.rs"
+      - "crates/connect/src/diagnostics/job.rs"
+      - "crates/connect/src/diagnostics/job_delivery.rs"
       - ".github/workflows/agent-v1-protocol-regression.yml"
   push:
     paths:
@@ -16,8 +16,8 @@ on:
       - "scripts/test_agent_v1_*.py"
       - "scripts/verify_agent_v1_fixtures.py"
       - "scripts/run_agent_v1_regression.sh"
-      - "rustfs/src/connect/diagnostics/job.rs"
-      - "rustfs/src/connect/diagnostics/job_delivery.rs"
+      - "crates/connect/src/diagnostics/job.rs"
+      - "crates/connect/src/diagnostics/job_delivery.rs"
       - ".github/workflows/agent-v1-protocol-regression.yml"
   workflow_dispatch:
 

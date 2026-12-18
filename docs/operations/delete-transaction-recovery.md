@@ -54,6 +54,11 @@ only in the directory owned by the current transaction. The old reservation
 never authorizes deletion by itself. Foreign commit markers, malformed marker
 names, symlinks, unknown files, live versions, and UUID-prefix child objects
 remain protected. Snapshot release uses the same checked cleanup path.
+The fast path does not synchronize the rename of its own
+`reserve-delete-data.<T>` to `recovery-delete-data.<T>`, so after a crash a
+committed transaction can keep its reservation name. Recovery and cleanup
+accept either name only for the transaction that the durable receipt
+certifies.
 
 Ordinary heal applies the same boundary to orphan data directories. A UUID
 directory name alone is not evidence that a directory contains disposable
@@ -96,7 +101,9 @@ its durability checks.
 
 A key that repeatedly fails for the same transient reason waits 4–8 seconds on its first retry, then uses jittered exponential backoff capped at five minutes. A corrupt record is rechecked after 7.5–15 minutes. Rediscovery preserves the delay for retained hints, while a newer foreground delete generation becomes eligible immediately once any active attempt completes. When inventory observes a returning local drive, keys waiting for quorum in that pool/set become eligible at the next admission. A delayed key does not hold an execution slot. The delays are in memory; they do not change persisted decisions or postpone startup discovery. For exact-key diagnosis, the `heal_delete_recovery_blocked` debug event records the bucket, key, and counts for ambiguous legacy evidence and other safety blocks.
 
-When diagnosing high disk reads after a restart, separate raw discovery from settlement of already discovered keys. Sample the `delete_recovery` subsystem's discovery and settlement retry events alongside per-drive operations and foreground latency over the same time interval. These events report changes in retry state; their count is not a count of disk reads. The ECStore recovery worker runs independently of the scanner and HealManager switches. Stopping an admin heal or accepting a legacy MRF responsibility does not settle a delete transaction. Leave the on-disk records in place: they are the evidence recovery needs to finish or roll back that deletion.
+Query `GET /rustfs/admin/v3/scanner/status` on each node for `delete_recovery_status`. The field is absent on older versions and until the local store registers its recovery worker. `pending_keys` counts distinct keys queued or in progress, including the `in_flight` subset. A new hint for an active key counts once. The `missing_quorum_waiters`, `blocked`, `corrupt`, and `failed` counts describe queued retries by reason. `rescan_pending` indicates an outstanding discovery request. An empty queue alone cannot establish that all on-disk records have been discovered or settled.
+
+When diagnosing high disk reads after a restart, separate raw discovery from settlement of already discovered keys. Sample the `delete_recovery` subsystem's discovery and settlement retry events alongside per-drive operations and foreground latency over the same time interval. These events report changes in retry state; their count is not a count of disk reads. A full sweep that completes without deferred sources and with at least one completed scan unit emits an info-level `delete_recovery_status` event with `state=discovery_complete`, `deferred_sources=0`, `pending_keys`, and `completed_scans` at startup and at the hourly anti-entropy sweep. A sweep with deferred sources or no completed scan emits no completion event, so a clean completion is distinguishable from a scheduler that never ran, stalled, or had no sources. The ECStore recovery worker runs independently of the scanner and HealManager switches. Stopping an admin heal or accepting a legacy MRF responsibility does not settle a delete transaction. Leave the on-disk records in place: they are the evidence recovery needs to finish or roll back that deletion.
 
 Corrupt record contents remain discoverable by their physical key; exact-key
 inspection rejects them without hiding later records. Unsafe paths, symlinks,
@@ -225,6 +232,26 @@ this is a deterministic interruption fixture, not a hardware power-loss test.
 Mixed-version stages verify that modern DELETE fails safely while older
 participants are online. They do not promise continuous DELETE availability or
 arbitrary downgrade while new recovery records exist.
+
+## Delete log (group commit)
+
+With `RUSTFS_DELETE_LOG_ENABLE=true` on Linux 5.8 or newer in `strict` or `file-sync` mode, each drive keeps an append-only log in `.rustfs.sys/delete-log/`. The fused fast path keeps the existing transaction directory, metadata changes, receipt, and cleanup. Versioned deletes sync surviving target metadata before publishing it.
+
+- An `INTENT` records the prepared journal, exact original `xl.meta`, target metadata, and data directory. It becomes durable before the first change to the key.
+- A `COMMIT` becomes durable before the drive reports its receipt and before the client sees success.
+- The leader syncs each batch’s records before publishing its checksummed extent in an alternating header slot. Acknowledgment follows the extent sync. Replay ignores bytes beyond the recorded extent and refuses damage inside it. A write or sync error stops the log.
+
+Startup replay materializes the existing recovery format before the drive serves requests. `INTENT` restores a prepared journal. `COMMIT` restores the committed target and leave outstanding cleanup to legacy recovery. Replay preserves matching legacy receipts and independent nested keys.
+
+Admission reserves space for COMMIT and HANDOVER in the active segment. A new INTENT can rotate into a fully prepared spare only if that spare also fits all outstanding reservations. If the log lacks room, the delete uses the existing barriers. Admitted transactions append their completion records without allocating a filesystem segment. Rotation wakes the maintenance worker to prepare the next spare outside the append lock. Segment retirement keeps its periodic schedule. If the spare's directory sync fails, the next attempt uses the same successor number and rotation keeps waiting for a durable spare.
+
+A later mutation of a key whose delete still depends on the log persists the legacy state and appends `HANDOVER`. Volume deletion drains the bucket’s pending log records under the volume mutation guard. A failed handover returns an error for the affected disk operation and keeps its log evidence for replay. The checkpointer and bucket handover serialize filesystem-wide syncs so writeback failures remain visible before retirement. The checkpointer syncs each segment removal before deleting its successor.
+
+`RUSTFS_DELETE_LOG_SEGMENT_MIB` supports 1–64 MiB and defaults to 64 MiB. `RUSTFS_DELETE_LOG_GROUP_WAIT_MICROS` defaults to 0. Replay runs regardless of the feature setting. Drain the log by restarting with the writer disabled before downgrading to a binary without delete-log support. The drive refuses unrecognized segment versions. Format 3 initializes both extent slots before publishing a segment. Drain experimental format 1 or 2 logs with the binary that wrote them before upgrading.
+
+Heal recovery inspection serializes with key metadata writers while it checks the on-disk state against the durable WAL. This check includes every pending delete on the key. Dry-run and other inspections leave WAL records and directory listing generations alone. A repair or settlement still hands them off before changing metadata. During a rolling upgrade, an older peer with the WAL writer enabled may still write a HANDOVER while inspecting. Upgrade the participating peers before relying on a read-only dry-run with the WAL writer enabled.
+
+Scanner lifecycle expiry uses the same delete path. A queued current-version expiry rechecks the observed generation under the object namespace write lock before it can delete data or create a delete marker. Current-version expiry is refused when namespace locking is disabled.
 
 ## Batch preparation and settlement deadlines
 

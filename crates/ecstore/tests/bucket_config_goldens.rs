@@ -542,6 +542,7 @@ mod bucket_config_lifecycle_date_compat {
                 "<LifecycleConfiguration><ExpiryUpdatedAt>{written_date}</ExpiryUpdatedAt><Rule><Expiration><Date>{written_date}</Date></Expiration><ID>date-compat</ID><Status>Enabled</Status><Transition><Date>{written_date}</Date><StorageClass>GLACIER</StorageClass></Transition></Rule></LifecycleConfiguration>"
             );
             let new = PersistedLifecycleConfiguration {
+                transition_default_minimum_object_size: None,
                 expiry_updated_at: Some(date.to_owned()),
                 rules: vec![PersistedLifecycleRule {
                     abort_incomplete_multipart_upload: None,

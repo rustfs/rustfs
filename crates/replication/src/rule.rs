@@ -26,17 +26,17 @@ impl ReplicationRuleExt for PersistedReplicationRule {
     /// the deprecated top-level `Prefix` of a V1 rule written without a
     /// `<Filter>` (backlog#2367 C-2). A rule that carries both keeps AWS's
     /// precedence: the `<Filter>` is authoritative.
+    ///
+    /// An empty `Filter.Prefix` counts as absent, as in MinIO's
+    /// `Rule.Prefix()`: minio-go writes `<Prefix></Prefix>` into every
+    /// filter and puts the prefix a user asked for inside `<And>`.
     fn prefix(&self) -> &str {
-        if let Some(filter) = &self.filter {
-            if let Some(prefix) = &filter.prefix {
-                prefix
-            } else if let Some(and) = &filter.and {
-                and.prefix.as_deref().unwrap_or("")
-            } else {
-                ""
-            }
-        } else {
-            self.prefix.as_deref().unwrap_or("")
+        let Some(filter) = &self.filter else {
+            return self.prefix.as_deref().unwrap_or("");
+        };
+        match filter.prefix.as_deref() {
+            Some(prefix) if !prefix.is_empty() => prefix,
+            _ => filter.and.as_ref().and_then(|and| and.prefix.as_deref()).unwrap_or(""),
         }
     }
 

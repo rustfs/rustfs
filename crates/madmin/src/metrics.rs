@@ -761,6 +761,14 @@ pub struct ScannerMetrics {
     pub partial_cycles_objects: u64,
     #[serde(rename = "partial_cycles_directories", default)]
     pub partial_cycles_directories: u64,
+    #[serde(rename = "partial_cycles_cache_cycle_ahead", default)]
+    pub partial_cycles_cache_cycle_ahead: u64,
+    #[serde(rename = "partial_cycles_activity_unverified", default)]
+    pub partial_cycles_activity_unverified: u64,
+    #[serde(rename = "partial_cycles_incomplete_coverage", default)]
+    pub partial_cycles_incomplete_coverage: u64,
+    #[serde(rename = "partial_cycles_cancelled", default)]
+    pub partial_cycles_cancelled: u64,
     #[serde(rename = "partial_cycles_by_source", default)]
     pub partial_cycles_by_source: Vec<ScannerSourceCycleSnapshot>,
     #[serde(rename = "pacing_pressure", default)]
@@ -853,18 +861,22 @@ impl ScannerMetrics {
             other.current_started,
         );
         let other_cycle_is_authoritative = self_cycle_authority < other_cycle_authority;
+        let self_cycle_is_authoritative = other_cycle_authority < self_cycle_authority;
         let other_is_newer = self.collected_at < other.collected_at;
+        let self_has_last_cycle = self.last_cycle_result_code != 0
+            || self.last_cycle_partial_reason_code != 0
+            || self.last_cycle_partial_source_code != 0
+            || self.last_cycle_partial_stage.is_some();
+        let other_has_last_cycle = other.last_cycle_result_code != 0
+            || other.last_cycle_partial_reason_code != 0
+            || other.last_cycle_partial_source_code != 0
+            || other.last_cycle_partial_stage.is_some();
+        let adopt_other_last_cycle = (other_has_last_cycle
+            && (!self_has_last_cycle || other_cycle_is_authoritative || (!self_cycle_is_authoritative && other_is_newer)))
+            || (!self_has_last_cycle && !other_has_last_cycle && other_is_newer);
         if other_is_newer {
             self.collected_at = other.collected_at;
             self.current_scan_mode = other.current_scan_mode.clone();
-            self.last_cycle_result = other.last_cycle_result.clone();
-            self.last_cycle_result_code = other.last_cycle_result_code;
-            self.last_cycle_partial_reason = other.last_cycle_partial_reason.clone();
-            self.last_cycle_partial_reason_code = other.last_cycle_partial_reason_code;
-            self.last_cycle_partial_source = other.last_cycle_partial_source.clone();
-            self.last_cycle_partial_source_code = other.last_cycle_partial_source_code;
-            self.last_cycle_partial_stage.clone_from(&other.last_cycle_partial_stage);
-            self.last_cycle_duration_seconds = other.last_cycle_duration_seconds;
             self.throttle_idle_mode_enabled = other.throttle_idle_mode_enabled;
             self.throttle_sleep_factor = other.throttle_sleep_factor;
             self.throttle_max_sleep_seconds = other.throttle_max_sleep_seconds;
@@ -877,6 +889,16 @@ impl ScannerMetrics {
             self.leader_lease_without_progress = other.leader_lease_without_progress;
             self.bitrot_cycle_enabled = other.bitrot_cycle_enabled;
             self.bitrot_cycle_seconds = other.bitrot_cycle_seconds;
+        }
+        if adopt_other_last_cycle {
+            self.last_cycle_result = other.last_cycle_result.clone();
+            self.last_cycle_result_code = other.last_cycle_result_code;
+            self.last_cycle_partial_reason = other.last_cycle_partial_reason.clone();
+            self.last_cycle_partial_reason_code = other.last_cycle_partial_reason_code;
+            self.last_cycle_partial_source = other.last_cycle_partial_source.clone();
+            self.last_cycle_partial_source_code = other.last_cycle_partial_source_code;
+            self.last_cycle_partial_stage.clone_from(&other.last_cycle_partial_stage);
+            self.last_cycle_duration_seconds = other.last_cycle_duration_seconds;
         }
         if other.scan_checkpoint.is_some() && (other_is_newer || self.scan_checkpoint.is_none()) {
             self.scan_checkpoint = other.scan_checkpoint.clone();
@@ -989,6 +1011,16 @@ impl ScannerMetrics {
         self.partial_cycles_directories = self
             .partial_cycles_directories
             .saturating_add(other.partial_cycles_directories);
+        self.partial_cycles_cache_cycle_ahead = self
+            .partial_cycles_cache_cycle_ahead
+            .saturating_add(other.partial_cycles_cache_cycle_ahead);
+        self.partial_cycles_activity_unverified = self
+            .partial_cycles_activity_unverified
+            .saturating_add(other.partial_cycles_activity_unverified);
+        self.partial_cycles_incomplete_coverage = self
+            .partial_cycles_incomplete_coverage
+            .saturating_add(other.partial_cycles_incomplete_coverage);
+        self.partial_cycles_cancelled = self.partial_cycles_cancelled.saturating_add(other.partial_cycles_cancelled);
         self.scan_checkpoint_used = self.scan_checkpoint_used.saturating_add(other.scan_checkpoint_used);
         self.scan_checkpoint_cleared = self.scan_checkpoint_cleared.saturating_add(other.scan_checkpoint_cleared);
         self.scan_checkpoint_ignored = self.scan_checkpoint_ignored.saturating_add(other.scan_checkpoint_ignored);
@@ -2299,6 +2331,47 @@ mod tests {
     }
 
     #[test]
+    fn issue_9629_merge_preserves_leader_last_cycle_over_newer_follower_unknown() {
+        let collected_at = Timestamp::now();
+        let mut leader = ScannerMetrics {
+            collected_at,
+            current_cycle: 1623,
+            last_cycle_result: "partial".to_string(),
+            last_cycle_result_code: 3,
+            last_cycle_partial_reason: "runtime".to_string(),
+            last_cycle_partial_reason_code: 1,
+            last_cycle_partial_source: "usage".to_string(),
+            last_cycle_partial_source_code: 1,
+            last_cycle_partial_stage: Some("runtime_budget".to_string()),
+            last_cycle_duration_seconds: 120.0,
+            ..Default::default()
+        };
+        let follower = ScannerMetrics {
+            collected_at: collected_at + SignedDuration::from_secs(2),
+            current_cycle: 0,
+            last_cycle_result: "unknown".to_string(),
+            last_cycle_result_code: 0,
+            last_cycle_partial_reason: "unknown".to_string(),
+            last_cycle_partial_reason_code: 0,
+            last_cycle_partial_source: "unknown".to_string(),
+            last_cycle_partial_source_code: 0,
+            last_cycle_partial_stage: None,
+            last_cycle_duration_seconds: 0.0,
+            ..Default::default()
+        };
+
+        leader.merge(&follower);
+        assert_eq!(leader.last_cycle_result, "partial");
+        assert_eq!(leader.last_cycle_result_code, 3);
+        assert_eq!(leader.last_cycle_partial_reason, "runtime");
+        assert_eq!(leader.last_cycle_partial_reason_code, 1);
+        assert_eq!(leader.last_cycle_partial_source, "usage");
+        assert_eq!(leader.last_cycle_partial_source_code, 1);
+        assert_eq!(leader.last_cycle_partial_stage.as_deref(), Some("runtime_budget"));
+        assert_eq!(leader.last_cycle_duration_seconds, 120.0);
+    }
+
+    #[test]
     fn scanner_metrics_merge_preserves_pause_pressure_without_duration() {
         let collected_at = Timestamp::now();
         let mut scanner = ScannerMetrics {
@@ -2722,6 +2795,10 @@ mod tests {
             partial_cycles_runtime: 3,
             partial_cycles_objects: 4,
             partial_cycles_directories: 5,
+            partial_cycles_cache_cycle_ahead: 1,
+            partial_cycles_activity_unverified: 2,
+            partial_cycles_incomplete_coverage: 3,
+            partial_cycles_cancelled: 4,
             scan_checkpoint: Some(ScannerCheckpointReport {
                 version: 1,
                 resume_after: "bucket-a/prefix-a".to_string(),
@@ -2794,6 +2871,10 @@ mod tests {
             partial_cycles_runtime: 30,
             partial_cycles_objects: 40,
             partial_cycles_directories: 50,
+            partial_cycles_cache_cycle_ahead: 10,
+            partial_cycles_activity_unverified: 20,
+            partial_cycles_incomplete_coverage: 30,
+            partial_cycles_cancelled: 40,
             scan_checkpoint: Some(ScannerCheckpointReport {
                 version: 1,
                 resume_after: "bucket-b/prefix-b".to_string(),
@@ -2876,6 +2957,10 @@ mod tests {
         assert_eq!(scanner.partial_cycles_runtime, 33);
         assert_eq!(scanner.partial_cycles_objects, 44);
         assert_eq!(scanner.partial_cycles_directories, 55);
+        assert_eq!(scanner.partial_cycles_cache_cycle_ahead, 11);
+        assert_eq!(scanner.partial_cycles_activity_unverified, 22);
+        assert_eq!(scanner.partial_cycles_incomplete_coverage, 33);
+        assert_eq!(scanner.partial_cycles_cancelled, 44);
         let checkpoint = scanner.scan_checkpoint.expect("newest checkpoint should be preserved");
         assert_eq!(checkpoint.resume_after, "bucket-b/prefix-b");
         assert_eq!(scanner.scan_checkpoint_used, 11);

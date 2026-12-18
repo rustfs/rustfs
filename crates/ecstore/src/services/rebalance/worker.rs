@@ -3,7 +3,7 @@ use super::{
     DEFAULT_REBALANCE_MAX_ATTEMPTS, EVENT_REBALANCE_LISTING, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REBALANCE, REBAL_META_NAME,
     REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX, REBALANCE_LISTING_RETRY_BASE_DELAY, REBALANCE_MAX_ATTEMPTS_ENV,
     REBALANCE_MIGRATION_LOCK_RETRY_CAP, REBALANCE_MIGRATION_RETRY_BASE_DELAY, REBALANCE_SOURCE_CLEANUP_DEFERRED_ERROR_PREFIX,
-    RebalanceBucketConfigs, RebalanceBucketOutcome, RebalanceDeferKind, RebalanceEntryOutcome, Result,
+    RebalanceBucketOutcome, RebalanceDeferKind, RebalanceEntryOutcome, Result,
 };
 use crate::cache_value::metacache_set::{ListPathRawOptions, list_path_raw};
 use crate::core::pools::ListCallback;
@@ -13,7 +13,6 @@ use crate::error::{
     Error, is_err_object_not_found, is_err_operation_canceled, is_err_version_not_found, is_network_or_host_down,
 };
 use crate::set_disk::{SetDisks, get_lock_acquire_timeout};
-use crate::store::ECStore;
 use rand::RngExt as _;
 use rustfs_filemeta::{MetaCacheEntries, MetaCacheEntry, MetadataResolutionParams};
 use std::sync::Arc;
@@ -288,13 +287,30 @@ pub(super) fn resolve_rebalance_bucket_result(
 }
 
 pub(crate) fn is_transient_rebalance_error(err: &Error) -> bool {
+    if is_err_operation_canceled(err) {
+        return false;
+    }
+    if let Some(meta_err) = err.pool_metadata_failure() {
+        return meta_err.kind == crate::error::PoolMetadataFailure::ReadUnavailable;
+    }
     let err = rebalance_error_source(err);
+    if let Some(meta_err) = err.pool_metadata_failure() {
+        return meta_err.kind == crate::error::PoolMetadataFailure::ReadUnavailable;
+    }
     match err {
         Error::SlowDown
         | Error::ErasureReadQuorum
         | Error::ErasureWriteQuorum
         | Error::InsufficientReadQuorum(_, _)
-        | Error::InsufficientWriteQuorum(_, _) => true,
+        | Error::InsufficientWriteQuorum(_, _)
+        | Error::Timeout
+        | Error::FaultyDisk
+        | Error::FaultyRemoteDisk
+        | Error::DiskOngoingReq
+        | Error::DeleteRecoveryWorkLimit
+        | Error::RemoteClientUnavailable(_)
+        | Error::RemoteNotInitialized
+        | Error::NamespaceLockQuorumUnavailable { .. } => true,
         Error::Lock(lock_err) => is_rebalance_transient_lock_error(lock_err),
         Error::Io(io_err) => is_rebalance_transient_io_error(io_err) || is_rebalance_transient_message(&io_err.to_string()),
         _ => is_rebalance_transient_message(&err.to_string()) || is_network_or_host_down(&err.to_string(), true),
@@ -312,13 +328,22 @@ fn rebalance_error_source(mut err: &Error) -> &Error {
 
 fn is_rebalance_transient_lock_error(err: &rustfs_lock::LockError) -> bool {
     match err {
-        rustfs_lock::LockError::Timeout { .. } | rustfs_lock::LockError::Network { .. } => true,
+        rustfs_lock::LockError::Timeout { .. }
+        | rustfs_lock::LockError::Network { .. }
+        | rustfs_lock::LockError::InsufficientNodes { .. }
+        | rustfs_lock::LockError::QuorumNotReached { .. }
+        | rustfs_lock::LockError::QueueFull { .. } => true,
         rustfs_lock::LockError::Internal { message } => is_rebalance_transient_message(message),
         _ => false,
     }
 }
 
 fn is_rebalance_metadata_admission_retryable(err: &Error) -> bool {
+    if let Some(meta_err) = err.pool_metadata_failure()
+        && meta_err.kind == crate::error::PoolMetadataFailure::ReadUnavailable
+    {
+        return true;
+    }
     match rebalance_error_source(err) {
         Error::Lock(err) => is_rebalance_transient_lock_error(err),
         // No metadata was written when lock admission failed. Each attempt
@@ -328,18 +353,48 @@ fn is_rebalance_metadata_admission_retryable(err: &Error) -> bool {
             bucket,
             object,
             ..
-        } => bucket == crate::disk::RUSTFS_META_BUCKET && object == REBAL_META_NAME,
-        _ => false,
+        } => {
+            bucket == crate::disk::RUSTFS_META_BUCKET
+                && (object == REBAL_META_NAME || object == crate::core::pools::POOL_META_NAME)
+        }
+        Error::ErasureReadQuorum
+        | Error::InsufficientReadQuorum(_, _)
+        | Error::SlowDown
+        | Error::Timeout
+        | Error::FaultyRemoteDisk
+        | Error::RemoteClientUnavailable(_)
+        | Error::RemoteNotInitialized => true,
+        other => other
+            .pool_metadata_failure()
+            .is_some_and(|meta_err| meta_err.kind == crate::error::PoolMetadataFailure::ReadUnavailable),
     }
 }
 
 fn is_rebalance_transient_io_error(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::TimedOut {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::Interrupted
+    ) {
         return true;
     }
 
     if let Some(disk_err) = err.get_ref().and_then(|err| err.downcast_ref::<DiskError>())
-        && *disk_err == DiskError::Timeout
+        && matches!(
+            disk_err,
+            DiskError::Timeout
+                | DiskError::FaultyDisk
+                | DiskError::FaultyRemoteDisk
+                | DiskError::DiskOngoingReq
+                | DiskError::ErasureReadQuorum
+                | DiskError::ErasureWriteQuorum
+                | DiskError::RemoteClientUnavailable(_)
+        )
     {
         return true;
     }
@@ -354,7 +409,19 @@ fn is_rebalance_transient_message(message: &str) -> bool {
     // namespace-lock layer renders "lock acquisition timed out on ..."; both are retryable.
     message.contains("lock acquisition timeout")
         || message.contains("lock acquisition timed out")
+        || message.contains("namespace lock quorum unavailable")
         || message.contains("remote lock rpc timed out")
+        || message.contains("internode channel acquisition deadline")
+        || message.contains("remote rpc client unavailable")
+        || message.contains("remote peer not initialized")
+        || message.contains("transport error")
+        || message.contains("broken pipe")
+        || message.contains("connection reset")
+        || message.contains("connection refused")
+        || message.contains("connection aborted")
+        || message.contains("storage resources are insufficient")
+        || message.contains("please reduce your request rate")
+        || message.contains("read unavailable")
         || message.contains("keepalivetimedout")
         || message.contains("i/o timeout")
         || message.contains("operation timed out")
@@ -372,7 +439,12 @@ pub(super) fn parse_rebalance_max_attempts(value: Option<&str>) -> usize {
 }
 
 pub(super) fn rebalance_max_attempts() -> usize {
-    parse_rebalance_max_attempts(std::env::var(REBALANCE_MAX_ATTEMPTS_ENV).ok().as_deref())
+    let env_val = std::env::var(REBALANCE_MAX_ATTEMPTS_ENV).ok();
+    if env_val.is_some() || cfg!(test) {
+        parse_rebalance_max_attempts(env_val.as_deref())
+    } else {
+        DEFAULT_REBALANCE_MAX_ATTEMPTS.max(12)
+    }
 }
 
 /// Retry lock admission or read-only metadata access, never a data mutation.
@@ -418,7 +490,9 @@ where
 
 pub(super) fn rebalance_listing_retry_delay(attempt: usize) -> Duration {
     let multiplier = u32::try_from(attempt.saturating_add(1)).unwrap_or(u32::MAX);
-    REBALANCE_LISTING_RETRY_BASE_DELAY.saturating_mul(multiplier)
+    REBALANCE_LISTING_RETRY_BASE_DELAY
+        .saturating_mul(multiplier)
+        .min(Duration::from_secs(3))
 }
 
 fn is_rebalance_lock_or_rpc_timeout(err: &Error) -> bool {
@@ -444,7 +518,9 @@ pub(super) fn rebalance_migration_retry_delay(attempt: usize, err: &Error) -> Du
     }
 
     let multiplier = u32::try_from(attempt.saturating_add(1)).unwrap_or(u32::MAX);
-    REBALANCE_MIGRATION_RETRY_BASE_DELAY.saturating_mul(multiplier)
+    REBALANCE_MIGRATION_RETRY_BASE_DELAY
+        .saturating_mul(multiplier)
+        .min(Duration::from_secs(3))
 }
 
 fn rebalance_lock_retry_delay(attempt: usize) -> Duration {
@@ -502,42 +578,6 @@ pub(super) fn should_skip_rebalance_delete_marker(
     replication_configured: bool,
 ) -> bool {
     version.deleted && remaining_versions == 1 && !replication_configured
-}
-
-pub(super) fn resolve_rebalance_optional_bucket_config_result<T>(
-    bucket: &str,
-    stage: &str,
-    result: Result<T>,
-) -> Result<Option<T>> {
-    match result {
-        Ok(config) => Ok(Some(config)),
-        Err(Error::ConfigNotFound) => Ok(None),
-        Err(err) => Err(Error::other(format!("rebalance {stage} config load failed for bucket {bucket}: {err}"))),
-    }
-}
-
-pub(super) async fn load_rebalance_bucket_configs(api: &ECStore, bucket: &str) -> Result<RebalanceBucketConfigs> {
-    if bucket == crate::disk::RUSTFS_META_BUCKET {
-        return Ok(RebalanceBucketConfigs::default());
-    }
-
-    let _ = resolve_rebalance_optional_bucket_config_result(
-        bucket,
-        "versioning",
-        crate::bucket::versioning_sys::BucketVersioningSys::get(bucket).await,
-    )?;
-
-    let expiry_configs = crate::bucket::lifecycle::get_expiry_configs(api, bucket).await?;
-    Ok(RebalanceBucketConfigs {
-        bucket_incarnation_id: Some(api.bucket_incarnation_id_from_disk(bucket).await?),
-        lifecycle_config: expiry_configs.lifecycle.map(|config| (*config).clone()),
-        object_lock_config: expiry_configs.object_lock.map(|config| (*config).clone()),
-        replication_config: resolve_rebalance_optional_bucket_config_result(
-            bucket,
-            "replication",
-            crate::bucket::metadata_sys::get_replication_config(bucket).await,
-        )?,
-    })
 }
 
 pub(super) async fn run_rebalance_listing_with_retry<List, ListFuture>(
@@ -1018,5 +1058,23 @@ mod error_source_tests {
                 error,
             );
         }
+    }
+
+    #[test]
+    fn rebalance_transient_io_error_rejects_would_block_and_out_of_memory() {
+        for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::OutOfMemory] {
+            let io_err = std::io::Error::from(kind);
+            assert!(
+                !is_rebalance_transient_io_error(&io_err),
+                "unmarked {kind:?} must not be classified as a transient rebalance I/O error"
+            );
+            let storage_err = Error::Io(std::io::Error::from(kind));
+            assert!(
+                !is_transient_rebalance_error(&storage_err),
+                "unmarked {kind:?} must not be classified as a transient rebalance error"
+            );
+        }
+
+        assert!(is_rebalance_transient_io_error(&std::io::Error::from(std::io::ErrorKind::TimedOut)));
     }
 }

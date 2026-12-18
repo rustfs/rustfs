@@ -47,6 +47,7 @@ impl RequestTarget {
             Request::ListVectors(input) => index!(input),
             Request::QueryVectors(input) => index!(input),
             Request::UpdateIndexMode(input) => index!(input),
+            Request::UpdateMetadataConfiguration(input) => index!(input),
             Request::ListTagsForResource(input) => arn_target(&input.resource_arn, region)?,
             Request::TagResource(input) => arn_target(&input.resource_arn, region)?,
             Request::UntagResource(input) => arn_target(&input.resource_arn, region)?,

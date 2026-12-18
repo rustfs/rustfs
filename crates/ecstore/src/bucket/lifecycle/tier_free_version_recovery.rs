@@ -317,10 +317,7 @@ struct RecoveryCursor {
     object: String,
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "recovery entry point for tier free versions (backlog#1823)")]
 pub async fn recover_tier_free_versions(
     api: Arc<ECStore>,
     limit: usize,

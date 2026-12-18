@@ -1860,15 +1860,15 @@ fn publish_offline_gauge(peers: &HashMap<String, PeerHealthState>) {
     gauge!(CLUSTER_SERVERS_OFFLINE_TOTAL).set(offline as f64);
 }
 
-/// Canonicalize a peer address before using it as the `CLUSTER_PEER_HEALTH` key.
+/// Return the transport address shared by peer reachability, disk RPCs, and lock RPCs.
 ///
-/// The same physical peer is referenced by different subsystems in slightly different string forms
-/// — the data path keys by `endpoint.grid_host()` (`scheme://host:port`, no trailing slash) while
-/// the lock path keys by `url::Url::to_string()` (`scheme://host:port/`, trailing slash). Without
-/// normalization each form becomes its own health entry, so one downed node counts as 2 in the
-/// `rustfs_cluster_servers_offline_total` gauge (and 2N for N nodes). Trimming trailing slashes
-/// collapses them to a single canonical key.
-fn normalize_peer_key(addr: &str) -> &str {
+/// Disk endpoints may include a mount path. Health is tracked per scheme and authority.
+pub fn normalize_peer_key(addr: &str) -> &str {
+    if let Some((scheme, rest)) = addr.split_once("://")
+        && let Some(suffix_start) = rest.find(['/', '?', '#'])
+    {
+        return &addr[..scheme.len() + 3 + suffix_start];
+    }
     addr.trim_end_matches('/')
 }
 
@@ -2857,14 +2857,15 @@ mod tests {
 
     #[test]
     fn peer_health_key_is_normalized_across_address_forms() {
-        // Same physical peer, two address forms the codebase actually uses: the data path's
-        // grid_host() (no trailing slash) and the lock path's url::Url::to_string() (trailing slash).
-        // They MUST collapse to one health entry, else one downed node counts as 2 in the gauge.
+        // An RPC transport address and drive endpoints on the same peer share reachability.
         let bare = "http://cluster-peer-health-normalize-test:9000";
         let slashed = "http://cluster-peer-health-normalize-test:9000/";
+        let drive = "http://cluster-peer-health-normalize-test:9000/mnt/drive-a";
 
         record_peer_unreachable(bare, 1);
         record_peer_unreachable(slashed, 1);
+        record_peer_unreachable(drive, 1);
+        assert_eq!(normalize_peer_key("https://[::1]:9010/drive"), "https://[::1]:9010");
 
         let keys: Vec<String> = cluster_peer_health_keys()
             .into_iter()
@@ -2875,7 +2876,8 @@ mod tests {
         // Either form observes the peer offline, and a reachable dial via one form clears the other.
         assert!(cluster_peer_is_offline(bare));
         assert!(cluster_peer_is_offline(slashed));
-        record_peer_reachable(slashed);
+        assert!(cluster_peer_is_offline(drive));
+        record_peer_reachable(drive);
         assert!(!cluster_peer_is_offline(bare), "reachable via one form must mark the shared entry online");
     }
 

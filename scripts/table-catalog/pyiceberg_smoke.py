@@ -221,7 +221,11 @@ UNSUPPORTED_INVENTORY: list[dict[str, str]] = [
         "capability": "compaction-rewrite",
         "status": "controlled-run-once-supported",
         "roadmap_area": "snapshot-maintenance",
-        "expected_behavior": "metadata maintenance can plan binpack candidates and commit a safe partition-local and sort-order-preserving Parquet rewrite through the catalog; manifests with position or equality delete files produce machine-readable row-level planning and fail closed before rewrite; automatic compaction execution, delete-file rewrite, and row-level compaction execution are not claimed",
+        "expected_behavior": (
+            "metadata maintenance groups small Parquet data files within a partition. "
+            "Explicit compaction on supported unsorted v2 files applies position and equality deletes, "
+            "retains shared delete files, and publishes a replacement snapshot"
+        ),
     },
     {
         "capability": "row-level-delete-update-merge",
@@ -960,6 +964,9 @@ def catalog_properties(args: argparse.Namespace, storage_credential: StorageCred
     }
     if storage_credential is not None:
         properties.update(storage_credential.config)
+    if args.profile in RUSTFS_PROFILES:
+        properties["client.access-key-id"] = args.access_key
+        properties["client.secret-access-key"] = args.secret_key
     if args.insecure:
         properties["s3.verify-ssl"] = "false"
     return properties
@@ -1096,10 +1103,10 @@ def write_live_evidence(args: argparse.Namespace, result: SmokeResult) -> None:
     output_path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def install_rustfs_rest_sigv4_adapter(catalog: Any, args: argparse.Namespace, deps: RuntimeDeps, session: Any = None) -> None:
+def install_explicit_payload_hash_adapter(catalog: Any, args: argparse.Namespace, deps: RuntimeDeps) -> None:
     from requests.adapters import HTTPAdapter
 
-    class RustfsSigV4Adapter(HTTPAdapter):
+    class ExplicitPayloadHashAdapter(HTTPAdapter):
         def add_headers(self, request: Any, **kwargs: Any) -> None:
             body = request.body or b""
             if isinstance(body, str):
@@ -1118,28 +1125,15 @@ def install_rustfs_rest_sigv4_adapter(catalog: Any, args: argparse.Namespace, de
             sign_rest_request(args, deps, aws_request)
             request.headers.update(aws_request.headers)
 
-    (session if session is not None else catalog._session).mount(catalog.uri, RustfsSigV4Adapter())
+    catalog._session.mount(catalog.uri, ExplicitPayloadHashAdapter())
 
 
 def load_rest_catalog(args: argparse.Namespace, deps: RuntimeDeps, storage_credential: StorageCredential | None = None) -> Any:
     properties = catalog_properties(args, storage_credential)
+    catalog = deps.load_catalog(args.catalog_name, **properties)
     if args.profile not in RUSTFS_PROFILES:
-        catalog = deps.load_catalog(args.catalog_name, **properties)
-        install_rustfs_rest_sigv4_adapter(catalog, args, deps)
-        return catalog
-
-    from pyiceberg.catalog import _ENV_CONFIG
-    from pyiceberg.catalog.rest import RestCatalog
-    from pyiceberg.utils.config import merge_config
-
-    properties = merge_config(_ENV_CONFIG.get_catalog_config(args.catalog_name) or {}, properties)
-
-    class RustfsRestCatalog(RestCatalog):
-        def _init_sigv4(self, session: Any) -> None:
-            # RestCatalog fetches /config before constructing its persistent session.
-            install_rustfs_rest_sigv4_adapter(self, args, deps, session=session)
-
-    return RustfsRestCatalog(args.catalog_name, **properties)
+        install_explicit_payload_hash_adapter(catalog, args, deps)
+    return catalog
 
 
 def table_identifier(args: argparse.Namespace) -> tuple[str, str]:
@@ -1584,6 +1578,25 @@ def run_catalog_api_probes(args: argparse.Namespace, deps: RuntimeDeps, backing:
     return signed_rest_request(args, deps, "GET", table_endpoint_path(args)), probes
 
 
+def verify_upgrade_with_append(catalog: Any, namespace: str, rows: Any) -> None:
+    identifier = (namespace, f"upgrade_{uuid.uuid4().hex}")
+    catalog.create_table(identifier, schema=rows.schema, properties={"format-version": "1"})
+    try:
+        table = catalog.load_table(identifier)
+        if table.metadata.format_version != 1:
+            raise RuntimeError("upgrade probe requires an Iceberg v1 table")
+        with table.transaction() as transaction:
+            transaction.upgrade_table_version(2)
+            transaction.append(rows)
+        upgraded = catalog.load_table(identifier)
+        if upgraded.metadata.format_version != 2 or upgraded.metadata.last_sequence_number != 1:
+            raise RuntimeError("upgrade and append did not publish the first v2 sequence")
+        if sorted(upgraded.scan().to_arrow().to_pylist(), key=lambda row: row["id"]) != SMOKE_ROWS:
+            raise RuntimeError("upgrade and append changed the rows")
+    finally:
+        catalog.drop_table(identifier)
+
+
 def run_smoke(args: argparse.Namespace, deps: RuntimeDeps) -> SmokeResult:
     if args.client_version:
         pyiceberg_client_version(args)
@@ -1649,6 +1662,8 @@ def run_smoke(args: argparse.Namespace, deps: RuntimeDeps) -> SmokeResult:
         raise RuntimeError(f"expected 2 rows after append, got {scanned.num_rows}")
     if sorted(scanned.to_pylist(), key=lambda row: row["id"]) != SMOKE_ROWS:
         raise RuntimeError("scan returned different data after append")
+    if args.cleanup and args.profile == DEFAULT_PROFILE and not args.require_vended_credentials:
+        verify_upgrade_with_append(catalog, args.namespace, rows)
     loaded_table_location = table_warehouse_location(loaded)
     loaded_metadata_location = table_metadata_location(loaded)
     table_response = None

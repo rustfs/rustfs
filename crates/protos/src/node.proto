@@ -33,6 +33,9 @@ enum ControlPlaneErrorCode {
   // The peer rejected a control-plane request before changing durable state.
   // error_info carries the actionable validation reason.
   CONTROL_PLANE_ERROR_INVALID_ARGUMENT = 2;
+  // The peer hit transient contention (e.g. lock timeout, busy gate, or slowdown)
+  // before changing durable state; callers should treat this as retryable 503.
+  CONTROL_PLANE_ERROR_SERVICE_UNAVAILABLE = 3;
 }
 
 message PingRequest {
@@ -879,6 +882,26 @@ message DeleteBucketMetadataRequest {
   string bucket = 1;
 }
 
+// A bucket engine message between nodes: an engine operation for a bound
+// bucket, or a framework operation (`framework-*`) the engine registry
+// answers itself. `bucket` and `bucket_incarnation_id` are empty for
+// framework operations that are not about a bucket.
+message EngineCallRequest {
+  string bucket = 1;
+  bytes bucket_incarnation_id = 2;
+  string engine = 3;
+  string operation = 4;
+  bytes body = 5;
+}
+
+message EngineCallResponse {
+  bool success = 1;
+  bytes body = 2;
+  optional string error_info = 3;
+  // Stable engine error kind (see `EngineError::kind`) when `success` is false.
+  optional string error_kind = 4;
+}
+
 message DeleteBucketMetadataResponse {
   bool success = 1;
   optional string error_info = 2;
@@ -1332,6 +1355,8 @@ message TierMutationPrepareRequest {
   uint32 version = 1;
   string mutation_id = 2;
   bytes canonical_payload = 3;
+  // A fresh UUID challenge for the optional owner-lock capability proof.
+  bytes owner_lock_challenge = 4;
 }
 
 message TierMutationCommitRequest {
@@ -1366,6 +1391,9 @@ message TierMutationControlResponse {
   optional string error_info = 4;
   bytes response_proof = 5;
   TierMutationFailureClass failure_class = 6;
+  // Optional signed owner-lock capability on a successful Prepare.
+  bytes owner_lock_epoch = 7;
+  bytes owner_lock_proof = 8;
 }
 
 message GetLiveEventsRequest {
@@ -1429,6 +1457,7 @@ service NodeService {
   rpc RenameDataWithQuotaFence(RenameDataRequest) returns (RenameDataResponse) {}; // auth-policy: body-bound
   rpc RenameDataWithPoolMetaCas(RenameDataRequest) returns (RenameDataResponse) {}; // auth-policy: body-bound
   rpc UndoPoolMetaWrite(DeleteVersionRequest) returns (DeleteVersionResponse) {}; // auth-policy: body-bound
+  rpc UndoFailedOverwrite(DeleteVersionRequest) returns (DeleteVersionResponse) {}; // auth-policy: body-bound
   rpc PoolMetaNativeRecovery(PoolMetaNativeRecoveryRequest) returns (PoolMetaNativeRecoveryResponse) {}; // auth-policy: body-bound
   rpc MakeVolumes(MakeVolumesRequest) returns (MakeVolumesResponse) {}; // auth-policy: body-bound
   rpc MakeVolume(MakeVolumeRequest) returns (MakeVolumeResponse) {}; // auth-policy: body-bound
@@ -1482,6 +1511,7 @@ service NodeService {
   rpc GetAllBucketStats(GetAllBucketStatsRequest) returns (GetAllBucketStatsResponse) {}; // auth-policy: unimplemented
   rpc LoadBucketMetadata(LoadBucketMetadataRequest) returns (LoadBucketMetadataResponse) {}; // auth-policy: body-bound
   rpc DeleteBucketMetadata(DeleteBucketMetadataRequest) returns (DeleteBucketMetadataResponse) {}; // auth-policy: body-bound
+  rpc EngineCall(EngineCallRequest) returns (EngineCallResponse) {}; // auth-policy: body-bound
   rpc DeletePolicy(DeletePolicyRequest) returns (DeletePolicyResponse) {}; // auth-policy: body-bound
   rpc LoadPolicy(LoadPolicyRequest) returns (LoadPolicyResponse) {}; // auth-policy: body-bound
   rpc LoadPolicyMapping(LoadPolicyMappingRequest) returns (LoadPolicyMappingResponse) {}; // auth-policy: body-bound

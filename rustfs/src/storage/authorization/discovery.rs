@@ -97,12 +97,77 @@ impl ListBucketsIamAuthorization {
             )
             .await
     }
+
+    pub(crate) fn denies_all_without_policy_evaluation(&self) -> bool {
+        self.prepared.denies_all_without_policy_evaluation()
+    }
+
+    /// True when an explicit `Deny` statement covers `s3:ListAllMyBuckets`.
+    ///
+    /// `deny_only` evaluation reports whether no Deny matched, so its negation is the
+    /// explicit-deny answer. An explicit deny must not fall through to the per-bucket
+    /// discovery fallback: an allow on `s3:ListBucket` does not override it.
+    ///
+    /// A policy plugin answers the whole authorization, and its "not allowed" is a
+    /// missing grant, not proof that a Deny matched; the plugin owns its own decision
+    /// and the per-bucket discovery fallback stays available to plugin deployments.
+    pub(crate) async fn is_list_all_my_buckets_explicitly_denied(&self) -> bool {
+        if self.denies_all_without_policy_evaluation() || self.prepared.uses_policy_plugin() {
+            return false;
+        }
+        !self
+            .iam_store
+            .eval_prepared(
+                &self.prepared,
+                &Args {
+                    account: &self.account,
+                    groups: &self.groups,
+                    action: Action::S3Action(S3Action::ListAllMyBucketsAction),
+                    bucket: "",
+                    conditions: &self.base_conditions,
+                    is_owner: self.is_owner,
+                    object: "",
+                    claims: &self.claims,
+                    deny_only: true,
+                },
+            )
+            .await
+    }
+
+    pub(crate) async fn has_bucket_discovery_potential(&self) -> bool {
+        if self.prepared.uses_policy_plugin() {
+            return false;
+        }
+        for action in [S3Action::ListBucketAction, S3Action::GetBucketLocationAction] {
+            if self
+                .prepared
+                .action_potential(&Args {
+                    account: &self.account,
+                    groups: &self.groups,
+                    action: Action::S3Action(action),
+                    bucket: "",
+                    conditions: &self.bucket_conditions,
+                    is_owner: self.is_owner,
+                    object: "",
+                    claims: &self.claims,
+                    deny_only: false,
+                })
+                .await
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// The same IAM-only discovery contract as ListBuckets, including its per-bucket fallback.
 /// Bucket policies may authorize a known bucket but do not make its name discoverable.
 pub(crate) async fn query_list_buckets_permission<R: AuthorizationRequest + ?Sized>(req: &R) -> S3Result<()> {
     let authorization = prepare_list_buckets_iam_authorization(req).await?;
+    if authorization.denies_all_without_policy_evaluation() || authorization.is_list_all_my_buckets_explicitly_denied().await {
+        return Err(rustfs_s3_types::s3_error!(AccessDenied, "Access Denied"));
+    }
     let all_known = authorization
         .probe_conditions_known("", S3Action::ListAllMyBucketsAction)
         .await;
@@ -111,7 +176,18 @@ pub(crate) async fn query_list_buckets_permission<R: AuthorizationRequest + ?Siz
     }
     let mut unknown = !all_known;
     let store = request_object_store(req)?;
-    let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
+    let buckets = store
+        .list_bucket(&BucketOptions::default())
+        .await
+        .map_err(ApiError::from)?
+        .into_iter()
+        .filter(|bucket| {
+            !crate::storage::storage_api::managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name)
+        })
+        .collect::<Vec<_>>();
+    if buckets.is_empty() && !unknown && authorization.has_bucket_discovery_potential().await {
+        return Ok(());
+    }
     for bucket in buckets {
         for action in [S3Action::ListBucketAction, S3Action::GetBucketLocationAction] {
             if authorization.probe_conditions_known(&bucket.name, action).await {
@@ -197,9 +273,7 @@ pub(crate) async fn prepare_list_buckets_iam_authorization<R: AuthorizationReque
     })
 }
 
-/// Preserve the top-level IAM denial audit emitted before ListBuckets falls back
-/// to bucket-level visibility checks.
-pub(crate) fn log_list_buckets_iam_implicit_deny<R: AuthorizationRequest + ?Sized>(req: &R) -> S3Result<()> {
+fn log_list_buckets_iam_denial<R: AuthorizationRequest + ?Sized>(req: &R, reason: &'static str) -> S3Result<()> {
     let req_info = req.req_info().ok_or_else(missing_req_info_error)?;
     let denial = DenialContext {
         quiet: true,
@@ -211,8 +285,19 @@ pub(crate) fn log_list_buckets_iam_implicit_deny<R: AuthorizationRequest + ?Size
         account: req_info.cred.as_ref().map(|cred| cred.access_key.as_str()),
         is_owner: req_info.is_owner,
     };
-    denial.log("iam_implicit_deny", Action::S3Action(S3Action::ListAllMyBucketsAction));
+    denial.log(reason, Action::S3Action(S3Action::ListAllMyBucketsAction));
     Ok(())
+}
+
+/// Preserve the top-level IAM denial event emitted before ListBuckets falls back
+/// to bucket-level visibility checks.
+pub(crate) fn log_list_buckets_iam_implicit_deny<R: AuthorizationRequest + ?Sized>(req: &R) -> S3Result<()> {
+    log_list_buckets_iam_denial(req, "iam_implicit_deny")
+}
+
+/// Preserve the top-level IAM denial event when an explicit `Deny` refuses ListBuckets.
+pub(crate) fn log_list_buckets_iam_explicit_deny<R: AuthorizationRequest + ?Sized>(req: &R) -> S3Result<()> {
+    log_list_buckets_iam_denial(req, "iam_explicit_deny")
 }
 
 /// Discoverability hint for an action with an unknown exact target. This does not authorize
@@ -225,7 +310,9 @@ pub(crate) async fn s3_action_potential<R: AuthorizationRequest + ?Sized>(req: &
         .as_ref()
         .ok_or_else(|| rustfs_s3_types::s3_error!(AccessDenied, "authentication required"))?;
     let bucket = info.bucket.as_deref().unwrap_or_default();
-    if is_reserved_meta_bucket(bucket) {
+    if is_reserved_meta_bucket(bucket)
+        || crate::storage::storage_api::managed::BucketMetadata::is_canonical_vector_storage_bucket_id(bucket)
+    {
         return Ok(false);
     }
     let root = request_root_access_key(req.server_context());

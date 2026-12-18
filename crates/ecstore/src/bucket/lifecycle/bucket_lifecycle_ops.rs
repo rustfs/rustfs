@@ -129,23 +129,14 @@ const EVENT_LIFECYCLE_EXPIRED_DETECTED: &str = "lifecycle_expired_detected";
 const EVENT_LIFECYCLE_NOT_ENQUEUED: &str = "lifecycle_not_enqueued";
 const EVENT_LIFECYCLE_DELETE_DISPATCHED: &str = "lifecycle_delete_dispatched";
 const EVENT_LIFECYCLE_DELETE_COMPLETED: &str = "lifecycle_delete_completed";
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "event name used by the tier audit callback (backlog#1823)")]
 const EVENT_LIFECYCLE_TIER_AUDIT: &str = "lifecycle_tier_audit";
 const EVENT_LIFECYCLE_TIER_OPERATION_FAILED: &str = "lifecycle_tier_operation_failed";
 const EVENT_LIFECYCLE_DELETE_FAILED: &str = "lifecycle_delete_failed";
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "deferred callback for recording tier actions (backlog#1823)")]
 pub type TimeFn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync + 'static>;
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "callback for tracing lifecycle actions (backlog#1823)")]
 pub type TraceFn =
     Arc<dyn Fn(String, HashMap<String, String>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync + 'static>;
 pub type ExpiryOpType = Box<dyn ExpiryOp + Send + Sync + 'static>;
@@ -168,20 +159,11 @@ tokio::task_local! {
 }
 
 pub const AMZ_OBJECT_TAGGING: &str = "X-Amz-Tagging";
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "tag count header for lifecycle operations (backlog#1823)")]
 pub const AMZ_TAG_COUNT: &str = "x-amz-tagging-count";
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "tagging directive header for lifecycle operations (backlog#1823)")]
 pub const AMZ_TAG_DIRECTIVE: &str = "X-Amz-Tagging-Directive";
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "KMS encryption identifier for lifecycle operations (backlog#1823)")]
 pub const AMZ_ENCRYPTION_KMS: &str = "aws:kms";
 
 pub const ERR_INVALID_STORAGECLASS: &str = "invalid tier.";
@@ -197,7 +179,10 @@ const TIER_FREE_VERSION_RECOVERY_MAX_IDLE_INTERVAL: StdDuration = StdDuration::f
 const TIER_FREE_VERSION_RECOVERY_JITTER_PERCENT: u64 = 10;
 const TIER_FREE_VERSION_RECOVERY_LEADER_LOCK: &str = "tier-free-version-recovery/leader.lock";
 const TIER_FREE_VERSION_RECOVERY_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(1);
-const DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS: i64 = 5;
+const TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK: &str = "tier-delete-journal-recovery/leader.lock";
+const TRANSITION_TRANSACTION_RECOVERY_LEADER_LOCK: &str = "transition-transaction-recovery/leader.lock";
+const RECOVERY_DISPOSITION_MAINTENANCE_LEADER_LOCK: &str = "recovery-disposition-maintenance/leader.lock";
+const DATE_EXPIRY_EXISTING_OBJECTS_GRACE: StdDuration = StdDuration::from_secs(5);
 const EXPIRY_WORKER_QUEUE_CAPACITY: usize = 1000;
 const DEFAULT_MANUAL_TRANSITION_JOB_RECOVERY_LIMIT: usize = 100;
 
@@ -322,10 +307,7 @@ impl LifecycleSys {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "optional lifecycle trace callback (backlog#1823)")]
     pub fn trace(oi: &ObjectInfo) -> TraceFn {
         let bucket = oi.bucket.clone();
         let name = oi.name.clone();
@@ -1001,7 +983,7 @@ async fn delete_free_version_remote_object(
 
 #[allow(
     dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
+    reason = "free-version deletion helper with a completion callback (backlog#1823)"
 )]
 async fn delete_free_version_remote_object_then<T, F, Fut>(
     oi: &ObjectInfo,
@@ -2524,14 +2506,45 @@ fn expiry_worker_count(parallelism: std::num::NonZeroUsize) -> usize {
         .unwrap_or(parallelism.get().min(16))
 }
 
+fn cluster_total_drives_for_ilm_recovery(api: &ECStore) -> usize {
+    api.pools
+        .iter()
+        .map(|pool| pool.set_count.saturating_mul(pool.set_drive_count))
+        .sum()
+}
+
 pub async fn init_background_expiry(api: Arc<ECStore>) {
     let workers = expiry_worker_count(api.ctx.worker_parallelism());
 
     ExpiryState::resize_workers(workers, api.clone()).await;
+    // Every survivor immediately competes for each periodic worker's lease.
+    // A configured first node is not required for discovery or takeover.
     let _ = spawn_tier_free_version_recovery_once(api.clone(), &TIER_FREE_VERSION_RECOVERY_STARTED);
     spawn_tier_delete_journal_recovery_once(api.clone());
     spawn_transition_transaction_recovery_once(api.clone());
     spawn_recovery_disposition_maintenance_once(api.clone());
+    if cluster_total_drives_for_ilm_recovery(&api) >= 256 {
+        // Manual job recovery is a one-time startup action, not a periodic
+        // sweep. Retain its existing wide-cluster stagger independently.
+        let is_pool0_leader = api
+            .pools
+            .first()
+            .is_some_and(|pool| pool.endpoints.endpoints.as_ref().first().is_some_and(|ep| ep.is_local));
+        let initial_delay = if is_pool0_leader {
+            StdDuration::from_secs(140)
+        } else {
+            StdDuration::from_secs(240 + rand::random::<u64>() % 300)
+        };
+        let cancel_token = api.ctx.background_cancel_token().unwrap_or_default();
+        tokio::spawn(async move {
+            select! {
+                _ = cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(initial_delay) => {}
+            }
+            spawn_manual_transition_job_recovery_once(api);
+        });
+        return;
+    }
     spawn_manual_transition_job_recovery_once(api);
 }
 
@@ -2540,15 +2553,21 @@ fn spawn_recovery_disposition_maintenance_once(api: Arc<ECStore>) -> Option<Join
     if RECOVERY_DISPOSITION_MAINTENANCE_STARTED.set(()).is_err() {
         return None;
     }
-    Some(tokio::spawn(async move {
-        let maintenance = run_recovery_disposition_maintenance_loop(api, cancel_token);
-        #[cfg(feature = "diagnostic-read-version-caller")]
-        let maintenance = crate::cluster::rpc::runtime_sources::with_read_version_entry(
-            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::RecoveryDispositionMaintenance,
-            maintenance,
-        );
-        maintenance.await;
-    }))
+    Some(spawn_leased_ilm_recovery(
+        api,
+        cancel_token,
+        RECOVERY_DISPOSITION_MAINTENANCE_LEADER_LOCK.to_owned(),
+        tier_free_version_recovery_leader_retry_delay,
+        |api, cancel_token| async move {
+            let maintenance = run_recovery_disposition_maintenance_loop(api, cancel_token);
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            let maintenance = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+                rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::RecoveryDispositionMaintenance,
+                maintenance,
+            );
+            maintenance.await;
+        },
+    ))
 }
 
 fn spawn_manual_transition_job_recovery_once(api: Arc<ECStore>) -> Option<JoinHandle<()>> {
@@ -3063,26 +3082,72 @@ fn spawn_tier_free_version_recovery_once_with_options(
         return None;
     }
 
-    Some(tokio::spawn(async move {
-        let instance_ctx = api.ctx.clone();
-        let fallback_api = Arc::downgrade(&api);
-        drop(api);
-        let cancel_token = instance_ctx.background_cancel_token().unwrap_or_default();
-        let acquire_ctx = Arc::clone(&instance_ctx);
-        let acquire_fallback = fallback_api.clone();
-        let acquire_lock_name = Arc::<str>::from(leader_lock_name);
-        run_tier_free_version_recovery_coordinator(
-            cancel_token,
+    let cancel_token = api.ctx.background_cancel_token().unwrap_or_default();
+    Some(spawn_leased_ilm_recovery(
+        api,
+        cancel_token,
+        leader_lock_name,
+        retry_delay,
+        |api, leader_cancel| async move {
+            let ctx = api.ctx.clone();
+            let fallback = Arc::downgrade(&api);
+            drop(api);
+            run_tier_free_version_recovery_loop(
+                leader_cancel,
+                ctx.expiry_state(),
+                jitter_tier_free_version_recovery_delay,
+                move |bucket_marker, object_marker, recovery_cancel| {
+                    let ctx = Arc::clone(&ctx);
+                    let fallback = fallback.clone();
+                    async move {
+                        let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) else {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "tier free-version recovery store dropped",
+                            )
+                            .into());
+                        };
+                        recover_configured_tier_free_versions(api, bucket_marker, object_marker, recovery_cancel).await
+                    }
+                },
+            )
+            .await;
+        },
+    ))
+}
+
+fn spawn_leased_ilm_recovery<F, Fut>(
+    api: Arc<ECStore>,
+    cancel: CancellationToken,
+    leader_lock_name: String,
+    retry_delay: fn() -> StdDuration,
+    recover: F,
+) -> JoinHandle<()>
+where
+    F: Fn(Arc<ECStore>, CancellationToken) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let ctx = api.ctx.clone();
+    let fallback = Arc::downgrade(&api);
+    drop(api);
+    tokio::spawn(async move {
+        let acquire_ctx = Arc::clone(&ctx);
+        let acquire_fallback = fallback.clone();
+        let lock_name = Arc::<str>::from(leader_lock_name);
+        let acquire_name = Arc::clone(&lock_name);
+        run_ilm_recovery_coordinator(
+            cancel,
             retry_delay,
+            &lock_name,
             move || {
                 let ctx = Arc::clone(&acquire_ctx);
                 let fallback = acquire_fallback.clone();
-                let lock_name = Arc::clone(&acquire_lock_name);
+                let name = Arc::clone(&acquire_name);
                 async move {
                     let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) else {
                         return Ok(None);
                     };
-                    let lock = api.new_ns_lock(RUSTFS_META_BUCKET, &lock_name).await?;
+                    let lock = api.new_ns_lock(RUSTFS_META_BUCKET, &name).await?;
                     match lock.get_write_lock_quiet(TIER_FREE_VERSION_RECOVERY_LOCK_TIMEOUT).await {
                         Ok(guard) => Ok(Some(guard)),
                         Err(LockError::Timeout { .. }) => Ok(None),
@@ -3091,34 +3156,18 @@ fn spawn_tier_free_version_recovery_once_with_options(
                 }
             },
             move |leader_cancel| {
-                let ctx = Arc::clone(&instance_ctx);
-                let fallback = fallback_api.clone();
+                let ctx = Arc::clone(&ctx);
+                let fallback = fallback.clone();
+                let recover = recover.clone();
                 async move {
-                    run_tier_free_version_recovery_loop(
-                        leader_cancel,
-                        ctx.expiry_state(),
-                        jitter_tier_free_version_recovery_delay,
-                        move |bucket_marker, object_marker, recovery_cancel| {
-                            let ctx = Arc::clone(&ctx);
-                            let fallback = fallback.clone();
-                            async move {
-                                let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) else {
-                                    return Err(std::io::Error::new(
-                                        std::io::ErrorKind::Interrupted,
-                                        "tier free-version recovery store dropped",
-                                    )
-                                    .into());
-                                };
-                                recover_configured_tier_free_versions(api, bucket_marker, object_marker, recovery_cancel).await
-                            }
-                        },
-                    )
-                    .await
+                    if let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) {
+                        recover(api, leader_cancel).await;
+                    }
                 }
             },
         )
         .await;
-    }))
+    })
 }
 
 async fn recover_configured_tier_free_versions(
@@ -3159,9 +3208,10 @@ fn tier_free_version_recovery_leader_retry_delay() -> StdDuration {
     StdDuration::from_secs(rand::rng().random_range(15..=30))
 }
 
-async fn run_tier_free_version_recovery_coordinator<A, AF, R, RF>(
+async fn run_ilm_recovery_coordinator<A, AF, R, RF>(
     cancel: CancellationToken,
     retry_delay: fn() -> StdDuration,
+    leader_lock_name: &str,
     mut acquire: A,
     mut recover: R,
 ) where
@@ -3187,9 +3237,13 @@ async fn run_tier_free_version_recovery_coordinator<A, AF, R, RF>(
                     event = EVENT_LIFECYCLE_WORKER_STATE,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                    state = "free_version_recovery_leader_acquired",
-                    lock_name = TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
-                    "Tier free-version recovery leader acquired"
+                    state = if leader_lock_name == TIER_FREE_VERSION_RECOVERY_LEADER_LOCK {
+                        "free_version_recovery_leader_acquired"
+                    } else {
+                        "ilm_recovery_leader_acquired"
+                    },
+                    lock_name = leader_lock_name,
+                    "ILM recovery leader acquired"
                 );
                 select! {
                     biased;
@@ -3202,9 +3256,13 @@ async fn run_tier_free_version_recovery_coordinator<A, AF, R, RF>(
                             event = EVENT_LIFECYCLE_WORKER_STATE,
                             component = LOG_COMPONENT_ECSTORE,
                             subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                            state = "free_version_recovery_leader_lost",
-                            lock_name = TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
-                            "Tier free-version recovery leader lost"
+                            state = if leader_lock_name == TIER_FREE_VERSION_RECOVERY_LEADER_LOCK {
+                                "free_version_recovery_leader_lost"
+                            } else {
+                                "ilm_recovery_leader_lost"
+                            },
+                            lock_name = leader_lock_name,
+                            "ILM recovery leader lost"
                         );
                         // Dropping the recovery future would detach its active
                         // walk. Cancel it and poll the same future through cleanup.
@@ -3221,10 +3279,14 @@ async fn run_tier_free_version_recovery_coordinator<A, AF, R, RF>(
                 event = EVENT_LIFECYCLE_WORKER_STATE,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                state = "free_version_recovery_leader_acquire_failed",
-                lock_name = TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
+                state = if leader_lock_name == TIER_FREE_VERSION_RECOVERY_LEADER_LOCK {
+                    "free_version_recovery_leader_acquire_failed"
+                } else {
+                    "ilm_recovery_leader_acquire_failed"
+                },
+                lock_name = leader_lock_name,
                 error = %err,
-                "Tier free-version recovery leader acquisition failed"
+                "ILM recovery leader acquisition failed"
             ),
         }
         select! {
@@ -3474,15 +3536,21 @@ fn spawn_tier_delete_journal_recovery_once(api: Arc<ECStore>) {
     if !api.ctx.mark_tier_delete_journal_recovery_started(api.id) {
         return;
     }
-    tokio::spawn(async move {
-        let recovery = run_tier_delete_journal_recovery_loop(api, cancel_token);
-        #[cfg(feature = "diagnostic-read-version-caller")]
-        let recovery = crate::cluster::rpc::runtime_sources::with_read_version_entry(
-            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::LifecycleRecovery,
-            recovery,
-        );
-        recovery.await;
-    });
+    spawn_leased_ilm_recovery(
+        api,
+        cancel_token,
+        TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK.to_owned(),
+        tier_free_version_recovery_leader_retry_delay,
+        |api, cancel_token| async move {
+            let recovery = run_tier_delete_journal_recovery_loop(api, cancel_token);
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            let recovery = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+                rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::LifecycleRecovery,
+                recovery,
+            );
+            recovery.await;
+        },
+    );
 }
 
 fn spawn_transition_transaction_recovery_once(api: Arc<ECStore>) {
@@ -3499,15 +3567,21 @@ fn spawn_transition_transaction_recovery_once(api: Arc<ECStore>) {
     if !api.ctx.mark_transition_transaction_recovery_started(api.id) {
         return;
     }
-    tokio::spawn(async move {
-        let recovery = run_transition_transaction_recovery_loop(api, cancel_token);
-        #[cfg(feature = "diagnostic-read-version-caller")]
-        let recovery = crate::cluster::rpc::runtime_sources::with_read_version_entry(
-            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::LifecycleRecovery,
-            recovery,
-        );
-        recovery.await;
-    });
+    spawn_leased_ilm_recovery(
+        api,
+        cancel_token,
+        TRANSITION_TRANSACTION_RECOVERY_LEADER_LOCK.to_owned(),
+        tier_free_version_recovery_leader_retry_delay,
+        |api, cancel_token| async move {
+            let recovery = run_transition_transaction_recovery_loop(api, cancel_token);
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            let recovery = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+                rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::LifecycleRecovery,
+                recovery,
+            );
+            recovery.await;
+        },
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -3551,10 +3625,7 @@ fn stale_upload_default_due(initiated: OffsetDateTime, default_expiry: StdDurati
     initiated + time::Duration::seconds(default_expiry.as_secs() as i64)
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "stale upload size lookup with default options (backlog#1823)")]
 async fn stale_upload_current_size(set: &Arc<SetDisks>, metadata: &HashMap<String, String>, upload_dir: &str) -> Option<usize> {
     stale_upload_current_size_with_opts(set, metadata, upload_dir, false).await
 }
@@ -4103,10 +4174,7 @@ pub async fn validate_transition_tier(lc: &PersistedLifecycleConfiguration) -> R
     Ok(())
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "cleanup flag for successful remote deletes (backlog#1823)")]
 fn mark_delete_opts_skip_decommissioned_on_remote_success(opts: &mut ObjectOptions, remote_delete_succeeded: bool) {
     if remote_delete_succeeded {
         opts.skip_decommissioned = true;
@@ -4135,7 +4203,7 @@ pub async fn enqueue_transition_immediate(oi: &ObjectInfo, src: LcEventSrc, noti
 pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo, src: LcEventSrc, opts: &ObjectOptions) {
     // Without a lifecycle document there is nothing to expire; skip the
     // metadata-transaction lock and incarnation read that only validate it.
-    if !metadata_boundary::cached_metadata_may_have_lifecycle(&api, &oi.bucket).await {
+    if !metadata_boundary::cached_metadata_may_have_lifecycle(&api, &oi.bucket, oi.mod_time).await {
         return;
     }
     let configs = match metadata_boundary::get_expiry_configs_for_options(&api, &oi.bucket, opts).await {
@@ -4158,9 +4226,10 @@ pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo,
     if configs.table_bucket_enabled {
         return;
     }
-    let Some(lifecycle) = configs.lifecycle else {
+    if configs.lifecycle.is_none() && configs.hourly.is_none() {
         return;
-    };
+    }
+    let lifecycle = configs.lifecycle.unwrap_or_default();
 
     let object_infos = match api
         .get_object_versions_for_lifecycle(&oi.bucket, &oi.name, opts, configs.bucket_incarnation_id)
@@ -4188,11 +4257,12 @@ pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo,
 
     let object_opts = object_infos
         .iter()
-        .map(lifecycle::object_opts_from_object_info)
+        .map(|object| lifecycle_opts_for_policy(object, &lifecycle, configs.hourly.is_some()))
         .collect::<Vec<ObjectOpts>>();
     let lock_config = configs.object_lock;
     let evaluator_lock_config = lock_config.clone();
     let events = match Evaluator::new(lifecycle)
+        .with_hourly(configs.hourly)
         .with_lock_retention(evaluator_lock_config)
         .eval(&object_opts)
         .await
@@ -4700,18 +4770,18 @@ fn lifecycle_rule_has_date_expiration(lc: &PersistedLifecycleConfiguration, rule
     })
 }
 
-fn should_defer_date_expiry_for_recent_config_update(lc: &PersistedLifecycleConfiguration, now: OffsetDateTime) -> bool {
-    lc.expiry_updated_at
-        .as_ref()
-        .is_some_and(|updated_at| match rustfs_lifecycle::parse_lifecycle_date(updated_at) {
-            Ok(updated_at) => {
-                now.unix_timestamp().saturating_sub(updated_at.unix_timestamp()) < DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS
-            }
-            Err(error) => {
-                warn!(error = %error, "Deferring date expiry with an unreadable update timestamp");
-                true
-            }
-        })
+fn existing_date_expiry_grace_remaining(lc: &PersistedLifecycleConfiguration, now: OffsetDateTime) -> StdDuration {
+    let Some(updated_at) = lc.expiry_updated_at.as_deref() else {
+        return StdDuration::ZERO;
+    };
+    let elapsed = match rustfs_lifecycle::parse_lifecycle_date(updated_at) {
+        Ok(updated_at) => StdDuration::try_from(now - updated_at).unwrap_or_default(),
+        Err(error) => {
+            warn!(error = %error, "Deferring date expiry with an unreadable update timestamp");
+            StdDuration::ZERO
+        }
+    };
+    DATE_EXPIRY_EXISTING_OBJECTS_GRACE.saturating_sub(elapsed)
 }
 
 async fn apply_existing_object_expiry(
@@ -4729,30 +4799,28 @@ async fn apply_existing_object_expiry(
 }
 
 struct ExistingObjectExpiryContext<'a> {
+    hourly: Option<Arc<rustfs_lifecycle::HourlyLifecycleConfiguration>>,
     api: Arc<ECStore>,
     bucket: &'a str,
     lc: Arc<PersistedLifecycleConfiguration>,
     lock_config: Option<Arc<ObjectLockConfiguration>>,
     bucket_incarnation_id: Uuid,
     src: &'a LcEventSrc,
-    defer_date_expiry_once: bool,
+    date_grace_deadline: Option<tokio::time::Instant>,
 }
 
-async fn enqueue_expiry_for_existing_object_group(
-    context: &ExistingObjectExpiryContext<'_>,
-    object_infos: &[ObjectInfo],
-    date_expiry_deferred_once: &mut bool,
-) {
+async fn enqueue_expiry_for_existing_object_group(context: &mut ExistingObjectExpiryContext<'_>, object_infos: &[ObjectInfo]) {
     if object_infos.is_empty() {
         return;
     }
 
     let object_opts = object_infos
         .iter()
-        .map(lifecycle::object_opts_from_object_info)
+        .map(|object| lifecycle_opts_for_policy(object, &context.lc, context.hourly.is_some()))
         .collect::<Vec<ObjectOpts>>();
     let evaluator_lock_config = context.lock_config.clone();
     let events = match Evaluator::new(context.lc.clone())
+        .with_hourly(context.hourly.clone())
         .with_lock_retention(evaluator_lock_config)
         .eval(&object_opts)
         .await
@@ -4799,12 +4867,12 @@ async fn enqueue_expiry_for_existing_object_group(
                 }
                 let now = OffsetDateTime::now_utc();
                 if event.due.is_some_and(|due| due.unix_timestamp() <= now.unix_timestamp()) {
-                    if context.defer_date_expiry_once
-                        && !*date_expiry_deferred_once
+                    if context.date_grace_deadline.is_some()
                         && lifecycle_rule_has_date_expiration(&context.lc, &event.rule_id)
+                        && let Some(deadline) = context.date_grace_deadline.take()
+                        && deadline > tokio::time::Instant::now()
                     {
-                        tokio::time::sleep(StdDuration::from_secs(DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS as u64)).await;
-                        *date_expiry_deferred_once = true;
+                        tokio::time::sleep_until(deadline).await;
                     }
 
                     if event.action == IlmAction::DeleteVersionAction {
@@ -4874,24 +4942,26 @@ pub async fn enqueue_expiry_for_existing_objects(api: Arc<ECStore>, bucket: &str
     if configs.table_bucket_enabled {
         return Ok(());
     }
-    let Some(lc) = configs.lifecycle else {
+    if configs.lifecycle.is_none() && configs.hourly.is_none() {
         return Ok(());
-    };
+    }
+    let lc = configs.lifecycle.unwrap_or_default();
     let lock_config = configs.object_lock;
     let mut marker = None;
     let mut version_marker = None;
     let src = LcEventSrc::Scanner;
-    let defer_date_expiry_once = should_defer_date_expiry_for_recent_config_update(&lc, OffsetDateTime::now_utc());
-    let expiry_context = ExistingObjectExpiryContext {
+    // Listing and evaluation count towards the grace period of this policy update.
+    let grace_remaining = existing_date_expiry_grace_remaining(&lc, OffsetDateTime::now_utc());
+    let mut expiry_context = ExistingObjectExpiryContext {
+        hourly: configs.hourly,
         api: api.clone(),
         bucket,
         lc: lc.clone(),
         lock_config: lock_config.clone(),
         bucket_incarnation_id: configs.bucket_incarnation_id,
         src: &src,
-        defer_date_expiry_once,
+        date_grace_deadline: (!grace_remaining.is_zero()).then(|| tokio::time::Instant::now() + grace_remaining),
     };
-    let mut date_expiry_deferred_once = false;
     let mut pending_group = Vec::new();
     let mut pending_object = None::<String>;
 
@@ -4903,7 +4973,7 @@ pub async fn enqueue_expiry_for_existing_objects(api: Arc<ECStore>, bucket: &str
 
         for object in page.objects {
             if pending_object.as_ref().is_some_and(|name| name != &object.name) {
-                enqueue_expiry_for_existing_object_group(&expiry_context, &pending_group, &mut date_expiry_deferred_once).await;
+                enqueue_expiry_for_existing_object_group(&mut expiry_context, &pending_group).await;
                 pending_group.clear();
             }
             pending_object = Some(object.name.clone());
@@ -4911,7 +4981,7 @@ pub async fn enqueue_expiry_for_existing_objects(api: Arc<ECStore>, bucket: &str
         }
 
         if !page.is_truncated {
-            enqueue_expiry_for_existing_object_group(&expiry_context, &pending_group, &mut date_expiry_deferred_once).await;
+            enqueue_expiry_for_existing_object_group(&mut expiry_context, &pending_group).await;
             return Ok(());
         }
 
@@ -4966,7 +5036,7 @@ async fn enqueue_transition_with_lifecycle_report(
         return false;
     }
 
-    let event = lc.eval(&oi.to_lifecycle_opts()).await;
+    let event = lc.eval(&lifecycle_opts_for_policy(oi, lc, false)).await;
     match event.action {
         IlmAction::TransitionAction | IlmAction::TransitionVersionAction => {
             if oi.delete_marker || oi.is_dir {
@@ -5020,7 +5090,7 @@ async fn enqueue_transition_with_lifecycle(
     src: &LcEventSrc,
     notification_bucket_incarnation: Option<Uuid>,
 ) -> bool {
-    let event = lc.eval(&oi.to_lifecycle_opts()).await;
+    let event = lc.eval(&lifecycle_opts_for_policy(oi, lc, false)).await;
     match event.action {
         IlmAction::TransitionAction | IlmAction::TransitionVersionAction => {
             if oi.delete_marker || oi.is_dir {
@@ -5117,6 +5187,14 @@ fn lifecycle_expiry_target_version_id(
     Ok(None)
 }
 
+fn expiry_needs_current_identity(event: &lifecycle::Event) -> bool {
+    event.action == IlmAction::DeleteAction
+        || event
+            .expiry_policy
+            .as_ref()
+            .is_some_and(|policy| policy.hourly_revision().is_some())
+}
+
 pub async fn expire_transitioned_object(
     api: Arc<ECStore>,
     oi: &ObjectInfo,
@@ -5150,6 +5228,9 @@ async fn expire_transitioned_object_with_lock_lost_signal(
                 .clone()
                 .ok_or_else(|| std::io::Error::other("lifecycle expiration is missing its policy snapshot"))?,
         );
+    }
+    if expiry_needs_current_identity(lc_event) {
+        opts.hourly_expiry_target = Some(Arc::new(oi.into()));
     }
     opts.add_namespace_lock_guard(&publication_guard);
     if let Some(signal) = lock_lost_signal {
@@ -5232,10 +5313,7 @@ async fn expire_transitioned_object_with_lock_lost_signal(
     Ok(dobj)
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "remote object naming helper for transitions (backlog#1823)")]
 pub fn gen_transition_objname(bucket: &str) -> Result<String, Error> {
     let us = Uuid::new_v4().to_string();
     let mut hasher = Sha256::new();
@@ -5287,10 +5365,7 @@ async fn transition_object(
     (notification_bucket_incarnation, result)
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "optional audit callback for tier operations (backlog#1823)")]
 pub fn audit_tier_actions(_tier: &str, bytes: i64) -> TimeFn {
     let tier = _tier.to_string();
     Arc::new(move || {
@@ -5311,7 +5386,7 @@ pub fn audit_tier_actions(_tier: &str, bytes: i64) -> TimeFn {
 
 #[allow(
     dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
+    reason = "reader for objects that have transitioned to a remote tier (backlog#1823)"
 )]
 pub async fn get_transitioned_object_reader(
     bucket: &str,
@@ -5633,6 +5708,14 @@ pub async fn put_restore_opts(
     })
 }
 
+fn lifecycle_opts_for_policy(oi: &ObjectInfo, policy: &PersistedLifecycleConfiguration, hourly: bool) -> ObjectOpts {
+    let mut opts = oi.to_lifecycle_opts();
+    if hourly || policy.transition_default_minimum_object_size.is_some() {
+        opts.hourly_logical_size = oi.get_actual_size().ok().filter(|size| *size >= 0);
+    }
+    opts
+}
+
 pub trait LifecycleOps {
     fn to_lifecycle_opts(&self) -> lifecycle::ObjectOpts;
     fn is_remote(&self) -> bool;
@@ -5737,7 +5820,7 @@ pub async fn eval_action_from_lifecycle(
     lock_config: Option<&ObjectLockConfiguration>,
     oi: &ObjectInfo,
 ) -> lifecycle::Event {
-    let lifecycle_opts = oi.to_lifecycle_opts();
+    let lifecycle_opts = lifecycle_opts_for_policy(oi, lc, false);
     let event = lc.eval(&lifecycle_opts).await;
     debug!(
         event = EVENT_LIFECYCLE_SCAN_SKIPPED,
@@ -5889,7 +5972,7 @@ fn lifecycle_action_blocked_by_replication(action: IlmAction, oi: &ObjectInfo) -
     replication_sink::lifecycle_action_waits_for_replication(action) && lifecycle_replication_blocks_action(oi)
 }
 
-fn lifecycle_replication_blocks_action(oi: &ObjectInfo) -> bool {
+pub(crate) fn lifecycle_replication_blocks_action(oi: &ObjectInfo) -> bool {
     replication_sink::replication_status_blocks_lifecycle(&oi.replication_status) || oi.version_purge_status.is_pending()
 }
 
@@ -6081,6 +6164,9 @@ async fn apply_expiry_on_non_transitioned_objects_with_lock_lost_signal(
         expected_bucket_incarnation_id: Some(bucket_incarnation_id),
         ..Default::default()
     };
+    if expiry_needs_current_identity(lc_event) {
+        opts.hourly_expiry_target = Some(Arc::new(oi.into()));
+    }
     opts.add_namespace_lock_guard(&publication_guard);
     if let Some(signal) = lock_lost_signal {
         opts.add_namespace_lock_lost_signal(signal);
@@ -6331,10 +6417,7 @@ async fn lifecycle_delete_config_snapshot(api: &ECStore, oi: &ObjectInfo) -> Res
     ReplicationObjectBridge::delete_request_config(api, &oi.bucket).await
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "lifecycle action dispatcher (backlog#1823)")]
 pub async fn apply_lifecycle_action(event: &lifecycle::Event, src: &LcEventSrc, oi: &ObjectInfo) -> bool {
     let mut success = false;
     match event.action {
@@ -6360,7 +6443,7 @@ mod tests {
     use super::lifecycle_transition_publication_guard;
     use super::metadata_boundary::get_expiry_configs;
     use super::{
-        DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS, DEFAULT_TRANSITION_QUEUE_CAPACITY, DEFAULT_TRANSITION_WORKERS_ABSOLUTE_MAX,
+        DATE_EXPIRY_EXISTING_OBJECTS_GRACE, DEFAULT_TRANSITION_QUEUE_CAPACITY, DEFAULT_TRANSITION_WORKERS_ABSOLUTE_MAX,
         DEFAULT_TRANSITION_WORKERS_CAP, EVENT_LIFECYCLE_EVALUATION_FAILED, EVENT_LIFECYCLE_EXPIRED_DETECTED,
         EVENT_LIFECYCLE_NOT_ENQUEUED, ExpiryState, ExpiryTask, FreeVersionTask, ManualTransitionJobRecoveryOutcome,
         ManualTransitionQueueSnapshot, ManualTransitionRunOptions, ManualTransitionRunReport, StaleMultipartUploadCandidate,
@@ -6369,18 +6452,18 @@ mod tests {
         cleanup_empty_multipart_sha_dirs_on_local_disks, cleanup_stale_multipart_uploads_once_at,
         enqueue_recovered_free_version_with_state, enqueue_transition_for_existing_objects_scoped,
         enqueue_transition_with_lifecycle, enqueue_transition_with_lifecycle_report, eval_action_from_lifecycle,
-        get_lock_acquire_timeout, is_lifecycle_expiry_already_gone, jitter_tier_free_version_recovery_delay,
-        lifecycle_action_blocked_by_replication, lifecycle_delete_all_versions_replication_scan, lifecycle_deleted_object,
-        lifecycle_replication_blocks_action, lifecycle_rule_has_date_expiration, lifecycle_version_delete_target,
-        manual_transition_duration_elapsed, manual_transition_has_more_after_limit, manual_transition_recovery_progress_sink,
-        manual_transition_version_marker, manual_transition_worker_failure_reason,
-        mark_delete_opts_skip_decommissioned_on_remote_success, merge_stale_multipart_candidate,
-        persist_manual_transition_job_progress_if_owned, persist_manual_transition_page_checkpoint,
-        recover_manual_transition_job, recover_manual_transition_jobs, resolve_tier_free_version_recovery_enabled,
-        resolve_transition_queue_capacity, resolve_transition_queue_send_timeout, resolve_transition_worker_count,
-        resolve_transition_workers_absolute_max, run_tier_free_version_recovery_coordinator, run_tier_free_version_recovery_loop,
-        select_restore_s3_location, set_lifecycle_observability_observer, set_recovered_free_version_enqueue_observer,
-        should_defer_date_expiry_for_recent_config_update, transitioned_cleanup_tuple, transitioned_object_delete_opts,
+        existing_date_expiry_grace_remaining, get_lock_acquire_timeout, is_lifecycle_expiry_already_gone,
+        jitter_tier_free_version_recovery_delay, lifecycle_action_blocked_by_replication,
+        lifecycle_delete_all_versions_replication_scan, lifecycle_deleted_object, lifecycle_replication_blocks_action,
+        lifecycle_rule_has_date_expiration, lifecycle_version_delete_target, manual_transition_duration_elapsed,
+        manual_transition_has_more_after_limit, manual_transition_recovery_progress_sink, manual_transition_version_marker,
+        manual_transition_worker_failure_reason, mark_delete_opts_skip_decommissioned_on_remote_success,
+        merge_stale_multipart_candidate, persist_manual_transition_job_progress_if_owned,
+        persist_manual_transition_page_checkpoint, recover_manual_transition_job, recover_manual_transition_jobs,
+        resolve_tier_free_version_recovery_enabled, resolve_transition_queue_capacity, resolve_transition_queue_send_timeout,
+        resolve_transition_worker_count, resolve_transition_workers_absolute_max, run_ilm_recovery_coordinator,
+        run_tier_free_version_recovery_loop, select_restore_s3_location, set_lifecycle_observability_observer,
+        set_recovered_free_version_enqueue_observer, transitioned_cleanup_tuple, transitioned_object_delete_opts,
         wait_for_tier_free_version_recovery,
     };
     #[cfg(feature = "test-util")]
@@ -6496,10 +6579,18 @@ mod tests {
         lock: Arc<rustfs_lock::NamespaceLock>,
         owner: String,
     ) -> crate::error::Result<Option<rustfs_lock::NamespaceLockGuard>> {
+        acquire_ilm_recovery_test_lock(lock, owner, super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK).await
+    }
+
+    async fn acquire_ilm_recovery_test_lock(
+        lock: Arc<rustfs_lock::NamespaceLock>,
+        owner: String,
+        lock_name: &'static str,
+    ) -> crate::error::Result<Option<rustfs_lock::NamespaceLockGuard>> {
         // Keep this lease longer than the virtual-time cooldown/idle advances;
         // production uses the namespace wrapper's renewable 30-second lease.
         lock.lock_guard(
-            rustfs_lock::ObjectKey::new(crate::disk::RUSTFS_META_BUCKET, super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK),
+            rustfs_lock::ObjectKey::new(crate::disk::RUSTFS_META_BUCKET, lock_name),
             &owner,
             StdDuration::from_millis(5),
             StdDuration::from_secs(3600),
@@ -6510,6 +6601,154 @@ mod tests {
 
     fn recovery_test_retry_delay() -> StdDuration {
         StdDuration::from_secs(15)
+    }
+
+    fn ilm_worker_test_retry_delay() -> StdDuration {
+        StdDuration::from_millis(10)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn ilm_periodic_workers_hold_namespace_lease_through_cleanup_and_survivor_takeover() {
+        let (_, store) = setup_test_env().await;
+        for worker_lock in [
+            super::TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK,
+            super::TRANSITION_TRANSACTION_RECOVERY_LEADER_LOCK,
+            super::RECOVERY_DISPOSITION_MAINTENANCE_LEADER_LOCK,
+        ] {
+            let lock_name = format!("{worker_lock}/test-{}", Uuid::new_v4());
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (cleanup_tx, mut cleanup_rx) = tokio::sync::mpsc::unbounded_channel();
+            let finish_cleanup = Arc::new(tokio::sync::Notify::new());
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let mut tasks = Vec::new();
+            let mut cancels = Vec::new();
+
+            for node in 0..2 {
+                let cancel = CancellationToken::new();
+                cancels.push(cancel.clone());
+                let started_tx = started_tx.clone();
+                let cleanup_tx = cleanup_tx.clone();
+                let finish_cleanup = Arc::clone(&finish_cleanup);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                tasks.push(super::spawn_leased_ilm_recovery(
+                    Arc::clone(&store),
+                    cancel,
+                    lock_name.clone(),
+                    ilm_worker_test_retry_delay,
+                    move |_store, leader_cancel| {
+                        let started_tx = started_tx.clone();
+                        let cleanup_tx = cleanup_tx.clone();
+                        let finish_cleanup = Arc::clone(&finish_cleanup);
+                        let active = Arc::clone(&active);
+                        let peak = Arc::clone(&peak);
+                        async move {
+                            let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(count, Ordering::SeqCst);
+                            started_tx.send(node).expect("observe periodic recovery entry");
+                            leader_cancel.cancelled().await;
+                            if node == 0 {
+                                cleanup_tx.send(()).expect("observe cancelled leader cleanup");
+                                finish_cleanup.notified().await;
+                            }
+                            active.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    },
+                ));
+                if node == 0 {
+                    assert_eq!(
+                        tokio::time::timeout(StdDuration::from_secs(5), started_rx.recv())
+                            .await
+                            .expect("first worker acquires"),
+                        Some(0)
+                    );
+                }
+            }
+
+            cancels[0].cancel();
+            tokio::time::timeout(StdDuration::from_secs(5), cleanup_rx.recv())
+                .await
+                .expect("leader observes cancellation")
+                .expect("leader begins cleanup");
+            // Probe the real namespace rather than assuming a quiet observer
+            // means that the competing worker has already tried acquiring it.
+            let probe = store
+                .new_ns_lock(crate::disk::RUSTFS_META_BUCKET, &lock_name)
+                .await
+                .expect("probe namespace");
+            let held_during_cleanup = match probe.get_write_lock_quiet(StdDuration::from_millis(20)).await {
+                Ok(mut guard) => {
+                    guard.release();
+                    false
+                }
+                Err(rustfs_lock::LockError::Timeout { .. }) => true,
+                Err(err) => panic!("unexpected namespace probe error: {err}"),
+            };
+            let active_during_cleanup = active.load(Ordering::SeqCst);
+            finish_cleanup.notify_one();
+            let successor = tokio::time::timeout(StdDuration::from_secs(5), started_rx.recv()).await;
+            cancels[1].cancel();
+            for task in tasks {
+                tokio::time::timeout(StdDuration::from_secs(5), task)
+                    .await
+                    .expect("periodic worker shuts down after cleanup")
+                    .expect("periodic worker does not panic");
+            }
+            assert!(held_during_cleanup, "{worker_lock}: lease released before recovery cleanup finished");
+            assert_eq!(active_during_cleanup, 1, "{worker_lock}: no concurrent recovery during cleanup");
+            assert_eq!(successor.expect("survivor acquires without startup stagger"), Some(1));
+            assert_eq!(peak.load(Ordering::SeqCst), 1, "{worker_lock}: single recovery owner");
+            assert_eq!(active.load(Ordering::SeqCst), 0, "{worker_lock}: all recovery cleanup completed");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn ilm_periodic_workers_use_independent_namespace_leases() {
+        let (_, store) = setup_test_env().await;
+        let round = Uuid::new_v4();
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = Vec::new();
+        let mut cancels = Vec::new();
+        for worker_lock in [
+            super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
+            super::TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK,
+            super::TRANSITION_TRANSACTION_RECOVERY_LEADER_LOCK,
+            super::RECOVERY_DISPOSITION_MAINTENANCE_LEADER_LOCK,
+        ] {
+            let cancel = CancellationToken::new();
+            cancels.push(cancel.clone());
+            let started_tx = started_tx.clone();
+            tasks.push(super::spawn_leased_ilm_recovery(
+                Arc::clone(&store),
+                cancel,
+                format!("{worker_lock}/{round}"),
+                ilm_worker_test_retry_delay,
+                move |_store, leader_cancel| {
+                    let started_tx = started_tx.clone();
+                    async move {
+                        started_tx.send(worker_lock).expect("observe independently leased worker");
+                        leader_cancel.cancelled().await;
+                    }
+                },
+            ));
+        }
+        let mut started = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let worker = tokio::time::timeout(StdDuration::from_secs(5), started_rx.recv())
+                .await
+                .expect("unrelated periodic sweeps must not serialize behind one lease")
+                .expect("periodic recovery starts");
+            assert!(started.insert(worker), "each worker starts exactly once while its lease is held");
+        }
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        for task in tasks {
+            task.await.expect("independently leased worker shuts down");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -6525,9 +6764,10 @@ mod tests {
             let lock = Arc::clone(&lock);
             let pages_tx = pages_tx.clone();
             tasks.push(tokio::spawn(async move {
-                run_tier_free_version_recovery_coordinator(
+                run_ilm_recovery_coordinator(
                     cancel,
                     recovery_test_retry_delay,
+                    super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
                     move || acquire_recovery_test_lock(Arc::clone(&lock), format!("node-{node}")),
                     move |leader_cancel| {
                         let pages_tx = pages_tx.clone();
@@ -6599,9 +6839,10 @@ mod tests {
         let observed_cleanup = Arc::clone(&cleanup_started);
         let release_cleanup = Arc::clone(&finish_cleanup);
         let task = tokio::spawn(async move {
-            run_tier_free_version_recovery_coordinator(
+            run_ilm_recovery_coordinator(
                 loop_cancel,
                 recovery_test_retry_delay,
+                super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
                 move || acquire_recovery_test_lock(Arc::clone(&lock), "old-leader".to_string()),
                 move |leader_cancel| {
                     let page_tx = page_tx.clone();
@@ -6651,9 +6892,10 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let observed_attempts = Arc::clone(&attempts);
         let task = tokio::spawn(async move {
-            run_tier_free_version_recovery_coordinator(
+            run_ilm_recovery_coordinator(
                 loop_cancel,
                 recovery_test_retry_delay,
+                super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
                 move || {
                     observed_attempts.fetch_add(1, Ordering::SeqCst);
                     std::future::ready(Err(rustfs_lock::LockError::InsufficientNodes {
@@ -6675,6 +6917,80 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         cancel.cancel();
         task.await.expect("a follower should respond to shutdown during retry wait");
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn wide_cluster_ilm_recovery_leader_coordinator_elects_single_leader_and_fails_over() {
+        let (lock, _clients) = recovery_test_lock();
+        let active_leaders = Arc::new(AtomicUsize::new(0));
+        let (elected_tx, mut elected_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = Vec::new();
+        let mut cancels = Vec::new();
+        for node in 0..8 {
+            let cancel = CancellationToken::new();
+            cancels.push(cancel.clone());
+            let lock = Arc::clone(&lock);
+            let active_leaders = Arc::clone(&active_leaders);
+            let elected_tx = elected_tx.clone();
+            tasks.push(tokio::spawn(async move {
+                super::run_ilm_recovery_coordinator(
+                    cancel,
+                    recovery_test_retry_delay,
+                    super::TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK,
+                    move || {
+                        acquire_ilm_recovery_test_lock(
+                            Arc::clone(&lock),
+                            format!("ilm-node-{node}"),
+                            super::TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK,
+                        )
+                    },
+                    move |leader_cancel| {
+                        let active_leaders = Arc::clone(&active_leaders);
+                        let elected_tx = elected_tx.clone();
+                        async move {
+                            let concurrent = active_leaders.fetch_add(1, Ordering::SeqCst) + 1;
+                            assert_eq!(concurrent, 1, "at most one node may run wide-cluster ILM recovery sweeps");
+                            elected_tx.send(node).expect("leader observer should remain open");
+                            leader_cancel.cancelled().await;
+                            active_leaders.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    },
+                )
+                .await;
+            }));
+        }
+        let first_leader = tokio::time::timeout(StdDuration::from_secs(5), elected_rx.recv())
+            .await
+            .expect("one node should win ILM recovery lease")
+            .expect("elected leader id");
+        // Advance across several follower retry intervals: no second leader may start.
+        for _ in 0..4 {
+            tokio::time::advance(StdDuration::from_secs(20)).await;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                elected_rx.try_recv().is_err(),
+                "non-leader survivors must remain idle while leader holds the lease"
+            );
+            assert_eq!(active_leaders.load(Ordering::SeqCst), 1);
+        }
+        // Simulate leader stop/failure: a surviving node must seamlessly take over.
+        cancels[first_leader].cancel();
+        let failover_leader = tokio::time::timeout(StdDuration::from_secs(30), elected_rx.recv())
+            .await
+            .expect("a surviving node must take over ILM recovery after leader exits")
+            .expect("failover leader id");
+        assert_ne!(failover_leader, first_leader);
+        assert_eq!(active_leaders.load(Ordering::SeqCst), 1);
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        for task in tasks {
+            task.await.expect("all ILM recovery coordinators should shut down cleanly");
+        }
+        assert_eq!(active_leaders.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -9980,6 +10296,7 @@ mod tests {
     #[test]
     fn lifecycle_rule_has_date_expiration_detects_enabled_date_rule() {
         let lc = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -10507,22 +10824,34 @@ mod tests {
     }
 
     #[test]
-    fn should_defer_date_expiry_for_recent_config_update_respects_grace_window() {
-        let now = OffsetDateTime::now_utc();
-        let recent = PersistedLifecycleConfiguration {
-            expiry_updated_at: Some(lifecycle::format_lifecycle_date(now - time::Duration::seconds(1)).unwrap()),
-            rules: Vec::new(),
-        };
-        let stale = PersistedLifecycleConfiguration {
-            expiry_updated_at: Some(
-                lifecycle::format_lifecycle_date(now - time::Duration::seconds(DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS + 1))
-                    .unwrap(),
-            ),
-            rules: Vec::new(),
+    fn existing_date_expiry_grace_counts_time_since_policy_update() {
+        let now = rustfs_lifecycle::parse_lifecycle_date("2026-01-10T00:00:10Z").expect("fixed clock");
+        let config = |stamp: &str| PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
+            expiry_updated_at: Some(stamp.to_owned()),
+            ..Default::default()
         };
 
-        assert!(should_defer_date_expiry_for_recent_config_update(&recent, now));
-        assert!(!should_defer_date_expiry_for_recent_config_update(&stale, now));
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&config("2026-01-10T00:00:08.750Z"), now),
+            StdDuration::from_millis(3_750)
+        );
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&config("2026-01-10T00:00:05Z"), now),
+            StdDuration::ZERO
+        );
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&config("2026-01-10T00:00:12Z"), now),
+            DATE_EXPIRY_EXISTING_OBJECTS_GRACE
+        );
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&PersistedLifecycleConfiguration::default(), now),
+            StdDuration::ZERO
+        );
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&config("unreadable"), now),
+            DATE_EXPIRY_EXISTING_OBJECTS_GRACE
+        );
     }
 
     #[test]
@@ -10647,6 +10976,7 @@ mod tests {
 
     fn expired_delete_marker_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -10668,6 +10998,7 @@ mod tests {
 
     fn latest_expiration_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -10689,6 +11020,7 @@ mod tests {
 
     fn current_and_noncurrent_expiration_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -10713,6 +11045,7 @@ mod tests {
 
     fn all_versions_expiration_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -10755,6 +11088,7 @@ mod tests {
 
     fn latest_transition_lifecycle() -> PersistedLifecycleConfiguration {
         PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -10896,6 +11230,40 @@ mod tests {
         let queued = enqueue_transition_with_lifecycle(&object, &lc, &LcEventSrc::Scanner, None).await;
 
         assert!(!queued);
+    }
+
+    #[tokio::test]
+    async fn manual_transition_minimum_uses_logical_bytes_and_defers_invalid_sizes() {
+        let policy = rustfs_gateway_types::persistence::parse_lifecycle_legacy_dates(
+            b"<LifecycleConfiguration><TransitionDefaultMinimumObjectSize>all_storage_classes_128K</TransitionDefaultMinimumObjectSize>\
+            <Rule><ID>size</ID><Status>Enabled</Status><Transition><Days>1</Days><StorageClass>WARM</StorageClass></Transition>\
+            </Rule></LifecycleConfiguration>"
+        ).expect("stored policy");
+        let options = ManualTransitionRunOptions {
+            dry_run: true,
+            ..Default::default()
+        };
+        for (physical, logical, eligible) in [(1_000_000, 131_071, false), (32_768, 131_072, true), (1_000_000, -2, false)] {
+            let object = ObjectInfo {
+                size: physical,
+                actual_size: logical,
+                ..current_object(ReplicationStatusType::Completed)
+            };
+            let mut report = ManualTransitionRunReport::new(&object.bucket, &options);
+            let handled = enqueue_transition_with_lifecycle_report(
+                None,
+                &object,
+                &policy,
+                &LcEventSrc::Scanner,
+                &options,
+                &mut report,
+                None,
+            )
+            .await;
+            assert_eq!(handled, eligible, "physical={physical}, logical={logical}");
+            assert_eq!(report.dry_run_eligible, if eligible { 1 } else { 0 });
+            assert_eq!(report.enqueued, 0);
+        }
     }
 
     #[tokio::test]
@@ -13952,7 +14320,7 @@ mod tests {
         let sys = metadata_sys::bucket_metadata_sys_of(&ecstore.ctx).expect("metadata system");
         let sys = sys.read().await.clone();
         assert!(
-            !super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket).await,
+            !super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket, None).await,
             "a cached bucket without lifecycle skips the lookup"
         );
 
@@ -13963,13 +14331,13 @@ mod tests {
         assert!(pending.needs_bucket_creation_commit(), "fixture is creation-pending");
         sys.set(bucket.clone(), Arc::new(pending)).await;
         assert!(
-            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket).await,
+            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket, None).await,
             "a creation-pending bucket keeps the migration path"
         );
 
         assert!(sys.remove(&bucket).await, "cached entry removed");
         assert!(
-            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket).await,
+            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket, None).await,
             "an uncached bucket keeps the authoritative path"
         );
     }
@@ -14681,6 +15049,7 @@ mod tests {
     #[tokio::test]
     async fn restored_copy_expiry_is_not_blocked_by_retention() {
         let lifecycle = PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: Vec::new(),
         };
@@ -14752,12 +15121,6 @@ mod tests {
             return (paths.clone(), ecstore.clone());
         }
 
-        let env = create_stale_multipart_test_env().await;
-        let _ = STALE_MULTIPART_TEST_ENV.set(env.clone());
-        env
-    }
-
-    async fn create_stale_multipart_test_env() -> (Vec<PathBuf>, Arc<ECStore>) {
         let test_base_dir = format!("/tmp/rustfs_stale_multipart_test_{}", Uuid::new_v4());
         let temp_dir = PathBuf::from(&test_base_dir);
         if temp_dir.exists() {
@@ -14817,7 +15180,278 @@ mod tests {
             .collect();
         metadata_sys::init_bucket_metadata_sys(ecstore.clone(), buckets).await;
 
+        let _ = STALE_MULTIPART_TEST_ENV.set((disk_paths.clone(), ecstore.clone()));
+
         (disk_paths, ecstore)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn scanner_queued_expiry_cannot_delete_batch_replacement() {
+        let (_, store) = setup_test_env().await;
+        let bucket = format!("scanner-expiry-{}", Uuid::new_v4().simple());
+        create_test_bucket(&store, &bucket).await;
+        let old_opts = ObjectOptions {
+            mod_time: Some(OffsetDateTime::now_utc() - time::Duration::days(3)),
+            ..Default::default()
+        };
+        for key in ["recreated", "batch-peer", "still-due"] {
+            store
+                .put_object(&bucket, key, &mut PutObjReader::from_vec(b"old payload".to_vec()), &old_opts)
+                .await
+                .expect("seed old object");
+        }
+        metadata_sys::update_in(
+            &store.ctx,
+            &bucket,
+            BUCKET_LIFECYCLE_CONFIG,
+            crate::bucket::utils::serialize(&latest_expiration_lifecycle()).expect("encode expiration policy"),
+        )
+        .await
+        .expect("install standard expiration policy");
+        let configs = get_expiry_configs(&store, &bucket).await.expect("load expiration policy");
+        let lifecycle = configs.lifecycle.expect("standard lifecycle configuration");
+        let old = store
+            .get_object_info(&bucket, "recreated", &ObjectOptions::default())
+            .await
+            .expect("read old object");
+        let still_due = store
+            .get_object_info(&bucket, "still-due", &ObjectOptions::default())
+            .await
+            .expect("read unchanged object");
+        let old_event = eval_action_from_lifecycle(&lifecycle, None, &old).await;
+        let unchanged_event = eval_action_from_lifecycle(&lifecycle, None, &still_due).await;
+        assert_eq!(old_event.action, IlmAction::DeleteAction);
+        assert_eq!(unchanged_event.action, IlmAction::DeleteAction);
+
+        let targets = ["recreated", "batch-peer"]
+            .into_iter()
+            .map(|name| crate::storage_api_contracts::object::ObjectToDelete {
+                object_name: name.to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let (_, errors) = store.delete_objects(&bucket, targets, ObjectOptions::default()).await;
+        assert!(errors.iter().all(Option::is_none), "batch delete failed: {errors:?}");
+        let replacement = store
+            .put_object(
+                &bucket,
+                "recreated",
+                &mut PutObjReader::from_vec(b"fresh payload".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("recreate the same key");
+
+        assert!(
+            !super::apply_expiry_on_non_transitioned_objects(
+                store.clone(),
+                &old,
+                &old_event,
+                &LcEventSrc::Scanner,
+                configs.bucket_incarnation_id,
+            )
+            .await,
+            "queued expiry must reject the replacement"
+        );
+        let current = store
+            .get_object_info(&bucket, "recreated", &ObjectOptions::default())
+            .await
+            .expect("replacement remains readable");
+        assert_eq!(current.etag, replacement.etag);
+        assert!(
+            super::apply_expiry_on_non_transitioned_objects(
+                store.clone(),
+                &still_due,
+                &unchanged_event,
+                &LcEventSrc::Scanner,
+                configs.bucket_incarnation_id,
+            )
+            .await,
+            "an unchanged object must still expire"
+        );
+        let error = store
+            .get_object_info(&bucket, "still-due", &ObjectOptions::default())
+            .await
+            .expect_err("the unchanged due object must be absent");
+        assert!(is_lifecycle_expiry_already_gone(&error), "{error}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn hourly_expiry_respects_overwrite_and_policy_changes() {
+        use rustfs_lifecycle::{HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleUpdate};
+
+        let (_, store) = setup_test_env().await;
+        let bucket = format!("hourly-{}", Uuid::new_v4().simple());
+        create_test_bucket(&store, &bucket).await;
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        let old_opts = ObjectOptions {
+            mod_time: Some(OffsetDateTime::now_utc() - time::Duration::hours(3)),
+            ..Default::default()
+        };
+        for key in ["overwritten", "withdrawn", "expired", "fresh"] {
+            let opts = if key == "fresh" {
+                ObjectOptions::default()
+            } else {
+                old_opts.clone()
+            };
+            store
+                .put_object(&bucket, key, &mut PutObjReader::from_vec(vec![1; 32]), &opts)
+                .await
+                .expect("seed object");
+        }
+        let update = |hours| HourlyLifecycleUpdate {
+            version: 1,
+            rules: vec![HourlyLifecycleRule {
+                id: "cache".into(),
+                status: HourlyLifecycleStatus::Enabled,
+                hours,
+                filter: Default::default(),
+            }],
+        };
+        let config = metadata_sys::replace_hourly_lifecycle_config(
+            &store,
+            &bucket,
+            incarnation,
+            incarnation,
+            store.topology_generation(),
+            update(1),
+        )
+        .await
+        .expect("install hourly rules");
+        assert!(
+            !super::metadata_boundary::cached_metadata_may_have_lifecycle(&store, &bucket, Some(OffsetDateTime::now_utc())).await,
+            "fresh writes cannot yet meet an hourly rule"
+        );
+        assert!(super::metadata_boundary::cached_metadata_may_have_lifecycle(&store, &bucket, old_opts.mod_time).await);
+        let evaluator = Evaluator::new(Arc::default()).with_hourly(Some(Arc::new(config.clone())));
+        for key in ["overwritten", "withdrawn"] {
+            let info = store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("current object");
+            let mut obj = lifecycle::object_opts_from_object_info(&info);
+            obj.num_versions = 1;
+            let events = evaluator.eval(&[obj]).await.expect("evaluate current object");
+            let event = &events[0];
+            assert_eq!(event.action, IlmAction::DeleteAction);
+            if key == "overwritten" {
+                store
+                    .put_object(&bucket, key, &mut PutObjReader::from_vec(vec![1; 32]), &ObjectOptions::default())
+                    .await
+                    .expect("overwrite with identical content");
+            } else {
+                metadata_sys::replace_hourly_lifecycle_config(
+                    &store,
+                    &bucket,
+                    incarnation,
+                    config.revision,
+                    store.topology_generation(),
+                    update(2),
+                )
+                .await
+                .expect("change policy after assessment");
+            }
+            assert!(
+                !super::apply_expiry_on_non_transitioned_objects(store.clone(), &info, event, &LcEventSrc::Scanner, incarnation)
+                    .await
+            );
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("stale deletion cannot remove object");
+        }
+        super::enqueue_expiry_for_existing_objects(store.clone(), &bucket)
+            .await
+            .expect("evaluate existing bucket without standard rules");
+        for key in ["fresh", "overwritten"] {
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("fresh object survives");
+        }
+        for key in ["expired", "withdrawn"] {
+            let error = store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect_err("old object is removed under current two-hour rule");
+            assert!(super::is_lifecycle_expiry_already_gone(&error), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn hourly_expiry_preserves_history_in_versioned_buckets() {
+        use rustfs_lifecycle::{HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleUpdate};
+
+        let (_, store) = setup_test_env().await;
+        let bucket = format!("hourly-versioned-{}", Uuid::new_v4().simple());
+        create_test_bucket(&store, &bucket).await;
+        metadata_sys::update_in(
+            &store.ctx,
+            &bucket,
+            BUCKET_VERSIONING_CONFIG,
+            b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+        )
+        .await
+        .expect("enable versioning");
+        let version = store
+            .put_object(
+                &bucket,
+                "cache",
+                &mut PutObjReader::from_vec(vec![1; 32]),
+                &ObjectOptions {
+                    versioned: true,
+                    mod_time: Some(OffsetDateTime::now_utc() - time::Duration::hours(2)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed old version")
+            .version_id
+            .expect("stored version ID");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        metadata_sys::replace_hourly_lifecycle_config(
+            &store,
+            &bucket,
+            incarnation,
+            incarnation,
+            store.topology_generation(),
+            HourlyLifecycleUpdate {
+                version: 1,
+                rules: vec![HourlyLifecycleRule {
+                    id: "cache".into(),
+                    hours: 1,
+                    status: HourlyLifecycleStatus::Enabled,
+                    filter: Default::default(),
+                }],
+            },
+        )
+        .await
+        .expect("install hourly expiration");
+        super::enqueue_expiry_for_existing_objects(store.clone(), &bucket)
+            .await
+            .expect("sweep versions");
+        let versions = store
+            .clone()
+            .list_object_versions(&bucket, "cache", None, None, None, 10)
+            .await
+            .expect("read object history")
+            .objects;
+        assert_eq!(versions.len(), 2);
+        assert!(versions.iter().any(|v| v.delete_marker && v.is_latest));
+        assert!(
+            versions
+                .iter()
+                .any(|v| !v.delete_marker && !v.is_latest && v.version_id == Some(version))
+        );
     }
 
     #[tokio::test]
@@ -16774,7 +17408,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial]
     async fn stale_multipart_cleanup_preserves_partial_metadata_without_upload_part_warning() {
-        use crate::disk::DiskAPI as _;
         use tracing::instrument::WithSubscriber as _;
         #[derive(Clone, Default)]
         struct CapturedLogs(Arc<StdMutex<Vec<u8>>>);
@@ -16795,12 +17428,7 @@ mod tests {
             }
         }
 
-        let (paths, ecstore) = create_stale_multipart_test_env().await;
-        let pool = &ecstore.pools[0];
-        tokio::time::timeout(StdDuration::from_secs(30), pool.stop_endpoint_monitor_for_test())
-            .await
-            .expect("fixture endpoint monitor stops");
-        let set = &pool.disk_set[0];
+        let (paths, ecstore) = setup_test_env().await;
         let bucket = format!("stale-partial-{}", Uuid::new_v4().simple());
         create_test_bucket(&ecstore, &bucket).await;
         for copies in [1, 2] {
@@ -16830,6 +17458,7 @@ mod tests {
                 .collect();
             let original: Vec<_> = physical_paths
                 .iter()
+                .take(copies)
                 .map(|path| std::fs::read(path.join(STORAGE_FORMAT_FILE)).unwrap())
                 .collect();
             let info = super::get_file_info(
@@ -16845,19 +17474,12 @@ mod tests {
             )
             .unwrap();
             assert_eq!((info.erasure.data_blocks, info.erasure.parity_blocks), (2, 2));
-            // An unreachable drive cannot attest that its upload metadata is absent.
-            let unavailable = {
-                let mut disks = set.disks.write().await;
-                disks
-                    .iter_mut()
-                    .enumerate()
-                    .filter_map(|(index, slot)| {
-                        let endpoint_index = slot.as_ref()?.get_disk_location().disk_idx.expect("fixture disk index");
-                        (endpoint_index >= copies).then(|| (index, slot.take().unwrap()))
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(unavailable.len(), paths.len() - copies);
+            for path in physical_paths.iter().skip(copies) {
+                // Keep the roots present so these slots do not prove quorum retirement.
+                fs::remove_file(path.join(STORAGE_FORMAT_FILE))
+                    .await
+                    .expect("remove selected metadata copies while retaining their upload roots");
+            }
             if copies == 2 {
                 ecstore
                     .get_multipart_info(&bucket, &object, &upload.upload_id, &ObjectOptions::default())
@@ -16882,12 +17504,6 @@ mod tests {
             .with_subscriber(subscriber)
             .await;
             drop(recorder_guard);
-            {
-                let mut disks = set.disks.write().await;
-                for (index, disk) in unavailable {
-                    assert!(disks[index].replace(disk).is_none());
-                }
-            }
             for (path, expected) in physical_paths.iter().zip(&original) {
                 assert_eq!(fs::read(path.join(STORAGE_FORMAT_FILE)).await.unwrap(), *expected);
             }

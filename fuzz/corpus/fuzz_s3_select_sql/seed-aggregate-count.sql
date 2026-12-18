@@ -1,0 +1,1 @@
+SELECT COUNT(*), MIN(CAST(s.age AS INT)), MAX(CAST(s.age AS INT)) FROM S3Object s

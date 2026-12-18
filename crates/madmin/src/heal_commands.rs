@@ -34,6 +34,20 @@ pub struct Infos {
 /// enum's crate).
 const DRIVE_STATE_OK: &str = "ok";
 
+/// Node-local delete recovery hints at the time of a scanner status request.
+/// The retry counts describe queued work. Discovery can still find more records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteRecoveryRuntimeStatus {
+    /// Distinct keys queued or in flight, including retries.
+    pub pending_keys: usize,
+    pub in_flight: usize,
+    pub missing_quorum_waiters: usize,
+    pub blocked: usize,
+    pub corrupt: usize,
+    pub failed: usize,
+    pub rescan_pending: bool,
+}
+
 /// Unresolved delete recovery work, independent of ordinary object healing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteRecoveryStatus {
@@ -64,6 +78,10 @@ pub struct HealResultItem {
     /// and is intentionally in-process only.
     #[serde(skip)]
     pub metadata_verified: bool,
+    /// Incarnation stamped on every replica of the exact healthy delete marker.
+    /// This proof is local to storage and cannot be supplied by a peer result.
+    #[serde(skip)]
+    pub verified_delete_marker_incarnation: Option<[u8; 16]>,
     /// Storage-owner proof that metadata or a delete marker was committed by
     /// this heal. This is intentionally in-process only.
     #[serde(skip)]

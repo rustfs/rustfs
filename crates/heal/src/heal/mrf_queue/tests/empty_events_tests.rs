@@ -259,7 +259,7 @@ fn empty_events_late_verified_overflow_keeps_real_journal_and_old_none() {
             assert!(runtime.retained_replay_journal(), "old None still owns its checkpoint");
             assert!(runtime.flush().await);
             let mut queue = MrfQueue::new(runtime.config.queue_capacity, runtime.config.journal_max_bytes);
-            let replay = replay_into(&manager, &mut queue, &mut None).await;
+            let replay = replay_into(&manager, &mut queue, &mut None, runtime.config.journal_max_bytes).await;
             assert_eq!(replay.partial_writes.len(), 1);
             assert_eq!(
                 replay.partial_writes[0].1.as_ref(),
@@ -319,7 +319,7 @@ fn empty_events_late_legacy_only_overflow_parks_only_the_exact_source() {
             assert!(runtime.dirty);
             assert!(runtime.flush().await, "the held lifecycle transition must be checkpointed");
             let mut queue = MrfQueue::new(runtime.config.queue_capacity, runtime.config.journal_max_bytes);
-            let replay = replay_into(&manager, &mut queue, &mut None).await;
+            let replay = replay_into(&manager, &mut queue, &mut None, runtime.config.journal_max_bytes).await;
             assert_eq!(replay.partial_writes.len(), 2);
             assert!(
                 replay
@@ -382,7 +382,7 @@ fn empty_events_keep_dirty_flush_failure_retry_and_cleanup_gates() {
             assert!(!runtime.dirty);
             runtime.dispatch(&manager).await;
             let mut queue = MrfQueue::new(runtime.config.queue_capacity, runtime.config.journal_max_bytes);
-            let replay = replay_into(&manager, &mut queue, &mut None).await;
+            let replay = replay_into(&manager, &mut queue, &mut None, runtime.config.journal_max_bytes).await;
             let mut restored = replay
                 .partial_writes
                 .into_iter()
@@ -412,7 +412,7 @@ fn legacy_park_replay_requires_committed_checkpoint() {
             // Losing the completed-task notice leaves the original active
             // owner replayable. No physical result alone can discharge it.
             let mut queue = MrfQueue::new(runtime.config.queue_capacity, runtime.config.journal_max_bytes);
-            let replay = replay_into(&manager, &mut queue, &mut None).await;
+            let replay = replay_into(&manager, &mut queue, &mut None, runtime.config.journal_max_bytes).await;
             assert_eq!(replay.partial_writes.len(), original.len());
             assert!(replay.partial_writes.iter().all(|(_, record)| {
                 !matches!(
@@ -441,7 +441,7 @@ fn legacy_park_replay_requires_committed_checkpoint() {
             assert!(!persisted);
             assert!(runtime.dirty);
             let mut queue = MrfQueue::new(runtime.config.queue_capacity, runtime.config.journal_max_bytes);
-            let replay = replay_into(&manager, &mut queue, &mut None).await;
+            let replay = replay_into(&manager, &mut queue, &mut None, runtime.config.journal_max_bytes).await;
             let mut restored = replay
                 .partial_writes
                 .into_iter()
@@ -454,7 +454,7 @@ fn legacy_park_replay_requires_committed_checkpoint() {
 
             assert!(runtime.flush().await, "commit the held state after storage recovers");
             let mut queue = MrfQueue::new(runtime.config.queue_capacity, runtime.config.journal_max_bytes);
-            let replay = replay_into(&manager, &mut queue, &mut None).await;
+            let replay = replay_into(&manager, &mut queue, &mut None, runtime.config.journal_max_bytes).await;
             assert_eq!(replay.partial_writes.len(), original.len());
             assert!(replay.partial_writes.iter().any(|(_, record)| {
                 matches!(
@@ -518,11 +518,9 @@ fn empty_events_real_consumer_stop_retains_unresolved_journal() {
                 .expect("consumer task");
             drop(durable_sender);
             drop(lifecycle_sender);
-            let mut queue = MrfQueue::new(
-                MrfConsumerConfig::default().queue_capacity,
-                MrfConsumerConfig::default().journal_max_bytes,
-            );
-            let replay = replay_into(&manager, &mut queue, &mut None).await;
+            let config = MrfConsumerConfig::default();
+            let mut queue = MrfQueue::new(config.queue_capacity, config.queue_max_bytes);
+            let replay = replay_into(&manager, &mut queue, &mut None, config.journal_max_bytes).await;
             let mut restored = replay
                 .partial_writes
                 .into_iter()

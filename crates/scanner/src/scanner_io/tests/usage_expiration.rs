@@ -84,8 +84,18 @@ async fn disk_scan_withdraws_persisted_lifecycle_policy() {
 #[tokio::test]
 #[serial]
 async fn compacted_prefix_expiration_between_usage_samples() {
+    check_compacted_expiration(false).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn compacted_hourly_prefix_expiration_between_usage_samples() {
+    check_compacted_expiration(true).await;
+}
+
+async fn check_compacted_expiration(hourly: bool) {
     let (_temp_dir, store) = setup_local_scanner_store(1, 4).await;
-    let bucket = "compacted-expiration";
+    let bucket = if hourly { "compacted-hourly" } else { "compacted-expiration" };
     let expired = "photos/vehicle/old.jpg";
     let fresh = "photos/vehicle/new.jpg";
     let unrelated = "archive/old.jpg";
@@ -140,8 +150,42 @@ async fn compacted_prefix_expiration_between_usage_samples() {
     assert_eq!(scanned, 3);
     let prefixes = ["photos", "archive"].map(|prefix| rustfs_data_usage::hash_path(&format!("{bucket}/{prefix}")));
     assert!(prefixes.iter().all(|prefix| cache.is_compacted(prefix)));
-    let xml = br#"<LifecycleConfiguration><Rule><ID>photos</ID><Status>Enabled</Status><Filter><Prefix>photos/vehicle/</Prefix></Filter><Expiration><Days>2</Days></Expiration></Rule></LifecycleConfiguration>"#;
-    update_bucket_metadata(bucket, BUCKET_LIFECYCLE_CONFIG, xml.to_vec())
+    if hourly {
+        use rustfs_lifecycle::{HourlyLifecycleFilter, HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleUpdate};
+
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+        crate::storage_api::replace_hourly_lifecycle_config(
+            &store,
+            bucket,
+            incarnation,
+            incarnation,
+            store.topology_generation(),
+            HourlyLifecycleUpdate {
+                version: 1,
+                rules: vec![HourlyLifecycleRule {
+                    id: "photos".into(),
+                    status: HourlyLifecycleStatus::Enabled,
+                    hours: 12,
+                    filter: HourlyLifecycleFilter {
+                        prefix: Some("photos/vehicle/".into()),
+                        ..Default::default()
+                    },
+                }],
+            },
+        )
+        .await
+        .expect("configure hourly expiration");
+    }
+    // The standard rule is outside the hourly subtree. The Scanner prunes it,
+    // but the hourly expiry must remain executable under the bucket policy fence.
+    let prefix = if hourly { "logs/" } else { "photos/vehicle/" };
+    let xml = format!(
+        r#"<LifecycleConfiguration><Rule><ID>days</ID><Status>Enabled</Status><Filter><Prefix>{prefix}</Prefix></Filter><Expiration><Days>2</Days></Expiration></Rule></LifecycleConfiguration>"#
+    );
+    update_bucket_metadata(bucket, BUCKET_LIFECYCLE_CONFIG, xml.into_bytes())
         .await
         .expect("configure expiration");
     init_background_expiry(store.clone()).await;

@@ -304,7 +304,7 @@ fn head_etag_wire_and_audit(stack: Option<&'static str>, rows: &'static [HeadEta
                         expected_audits.push((
                             Some("s3:HeadObject".to_owned()),
                             Some(if conditional { "failure" } else { "success" }.to_owned()),
-                            Some(if conditional { 500 } else { 200 }),
+                            Some(if conditional { i32::from(row.conditional_status) } else { 200 }),
                         ));
                     }
                 }
@@ -352,18 +352,27 @@ async fn head_wire_response(
     key: &str,
     conditional: bool,
 ) -> http::Response<bytes::Bytes> {
+    let mut builder = http::Request::builder().method(Method::HEAD);
+    if conditional {
+        builder = builder.header(http::header::IF_NONE_MATCH, "*");
+    }
+    read_wire_response(server, bucket, key, builder).await
+}
+
+async fn read_wire_response(
+    server: &crate::embedded::RustFSServer,
+    bucket: &str,
+    key: &str,
+    builder: http::request::Builder,
+) -> http::Response<bytes::Bytes> {
     use http_body_util::BodyExt as _;
     use hyper_util::rt::TokioIo;
     let socket = tokio::net::TcpStream::connect(server.address()).await.unwrap();
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket)).await.unwrap();
     let transport = tokio::spawn(connection);
-    let mut builder = http::Request::builder()
-        .method(Method::HEAD)
+    let builder = builder
         .uri(format!("/{bucket}/{key}"))
         .header(http::header::HOST, "localhost");
-    if conditional {
-        builder = builder.header(http::header::IF_NONE_MATCH, "*");
-    }
     let response = sender
         .send_request(builder.body(http_body_util::Empty::<bytes::Bytes>::new()).unwrap())
         .await
@@ -451,7 +460,7 @@ fn head_conditional_headers_preserve_stored_facts(stack: Option<&'static str>) {
                 .await
                 .unwrap();
             store.update_bucket_metadata_config(bucket, crate::app::storage_api::object_usecase::bucket::metadata::BUCKET_POLICY_CONFIG,
-                serde_json::to_vec(&serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":format!("arn:aws:s3:::{bucket}/*")}]})).unwrap()).await.unwrap();
+                serde_json::to_vec(&serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:GetObject","s3:GetObjectVersion","s3:GetObjectAttributes"],"Resource":format!("arn:aws:s3:::{bucket}/*")}]})).unwrap()).await.unwrap();
             store
                 .put_object(
                     bucket,
@@ -477,6 +486,7 @@ fn head_conditional_headers_preserve_stored_facts(stack: Option<&'static str>) {
                 .unwrap();
             let version = stored.version_id.expect("versioned fixture").to_string();
             let modified = stored.mod_time.expect("stored modification time").format(RFC1123).unwrap();
+            let probe = crate::app::storage_api::object_usecase::helper::MutationCompletionProbe::install(bucket);
             let ordinary = head_wire_response(&server, bucket, "object", false).await;
             assert_eq!(ordinary.status(), http::StatusCode::OK);
             assert_eq!(ordinary.headers()[http::header::CONTENT_LENGTH], "7");
@@ -500,6 +510,28 @@ fn head_conditional_headers_preserve_stored_facts(stack: Option<&'static str>) {
                 }
                 assert!(response.body().is_empty());
             }
+            for (method, key, header, value, expected) in [
+                (Method::GET, "object", "range", "bytes=0-1", 206),
+                (Method::HEAD, "object", "if-match", "\"stale\"", 412),
+                (Method::HEAD, "object", "range", "bytes=7-", 416),
+                // Without ListBucket, ordinary reads cannot disclose a missing key.
+                (Method::GET, "missing", "accept", "*/*", 403),
+                (Method::HEAD, "missing", "accept", "*/*", 403),
+                (Method::GET, "missing?attributes", "x-amz-object-attributes", "ObjectSize", 404),
+            ] {
+                let request = http::Request::builder().method(method).header(header, value);
+                let response = read_wire_response(&server, bucket, key, request).await;
+                assert_eq!(response.status(), expected, "{header}");
+            }
+            let statuses: Vec<_> = probe
+                .audits
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.api.status_code.expect("audited status"))
+                .collect();
+            assert_eq!(statuses, [200, 304, 304, 206, 412, 416, 403, 403, 404]);
+            assert!(probe.events.lock().unwrap().is_empty());
             server.shutdown().await;
         });
     });

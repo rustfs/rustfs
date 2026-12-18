@@ -415,12 +415,15 @@ async fn held_absence_probe_rotates_due_keys_and_rejects_a_superseded_lease() {
     let uncommitted = admit(&mut writes, &bucket, "uncommitted", Some(source), false);
     for key in [&first, &second, &uncommitted] {
         let entry = writes.entries.get_mut(key).expect("retained entry");
-        entry.state = ResponsibilityState::HeldUnverifiedLegacy {
-            bucket_incarnation_id: source,
-            since_ms: 0,
-        };
+        writes.index.transition(
+            entry,
+            ResponsibilityState::HeldUnverifiedLegacy {
+                bucket_incarnation_id: source,
+                since_ms: 0,
+            },
+        );
     }
-    let now = tokio::time::Instant::now();
+    let now = Instant::now();
     let backlog = writes.held_absence_backlog(now);
     assert_eq!(backlog.due, 2, "both persisted held entries are due");
     assert_eq!(
@@ -432,14 +435,14 @@ async fn held_absence_probe_rotates_due_keys_and_rejects_a_superseded_lease() {
     let old = writes.plan_maintenance(false, true).1.expect("oldest due hold");
     assert_eq!(old.object.as_ref(), "first");
     assert_eq!(
-        writes.held_absence_backlog(tokio::time::Instant::now()).due,
+        writes.held_absence_backlog(Instant::now()).due,
         1,
         "the selected key is rechecked after the one-minute delay"
     );
     let next = writes.plan_maintenance(false, true).1.expect("second due hold");
     assert_eq!(next.object.as_ref(), "second");
     assert!(writes.plan_maintenance(false, true).1.is_none());
-    assert_eq!(writes.held_absence_backlog(tokio::time::Instant::now()).due, 0);
+    assert_eq!(writes.held_absence_backlog(Instant::now()).due, 0);
 
     let mut replacement = writes.entries[&first].intent.clone();
     replacement.lease = None;
@@ -524,10 +527,15 @@ async fn legacy_generation_unknown_retires_when_the_observed_generation_is_delet
     let observed = Uuid::new_v4();
     let mut writes = PartialWrites::default();
     let key = admit(&mut writes, &bucket, "legacy-object", None, true);
-    writes.entries.get_mut(&key).expect("retained legacy fixture").state = ResponsibilityState::LegacyGenerationUnknown {
-        observed_bucket_incarnation_id: observed,
-        detected_at_ms: 17,
-    };
+    let entry = writes.entries.get_mut(&key).expect("retained legacy fixture");
+    let responsibility_id = entry.responsibility_id;
+    writes.index.transition(
+        entry,
+        ResponsibilityState::LegacyGenerationUnknown {
+            observed_bucket_incarnation_id: observed,
+            detected_at_ms: 17,
+        },
+    );
     let storage = Arc::new(RetirementStorage::new(Vec::new(), Duration::ZERO));
     storage.result.store(1, Ordering::Relaxed);
     let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
@@ -546,8 +554,33 @@ async fn legacy_generation_unknown_retires_when_the_observed_generation_is_delet
     assert_eq!(events[0].bucket_incarnation_id, observed);
     let mut anchors: Vec<_> = writes.anchors().cloned().collect();
     assert_eq!(anchors.len(), 1, "the retiring entry gains an exact absence anchor");
+    let anchor = anchors[0].clone();
     assert_eq!(consume_verified_mrf_repair_events(&mut anchors, &events), 1);
-    let remaining: HashSet<_> = anchors.into_iter().collect();
-    assert!(writes.retain_unproven(&remaining));
+    let now = unix_now_ms();
+    let proved = HashMap::from([(anchor, events[0].disposition)]);
+    assert!(writes.discharge_proved(&proved, now));
     assert_eq!(writes.depth(), 0, "the deleted observed generation discharges the legacy responsibility");
+    assert!(
+        writes
+            .management_history
+            .diagnostics(responsibility_id, now)
+            .terminal
+            .is_none()
+    );
+
+    use crate::heal::mrf_queue::management::{HistoryRecords, ManagementHistory};
+    let owner = Uuid::new_v4();
+    let bytes = writes
+        .management_history
+        .candidate(now)
+        .expect("retirement evidence staged")
+        .encode(owner, 1)
+        .expect("encode companion");
+    let mut replay = ManagementHistory::default();
+    replay.restore(HistoryRecords::decode(&bytes, owner, 1));
+    let terminal = replay
+        .diagnostics(responsibility_id, now)
+        .terminal
+        .expect("retirement evidence after replay");
+    assert_eq!(terminal.state, "scope_retired");
 }

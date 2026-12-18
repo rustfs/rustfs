@@ -851,6 +851,32 @@ mod tests {
         assert!(!nats_sends_credentials_without_tls(&no_auth));
     }
 
+    #[test]
+    fn validate_nats_accepts_websocket_addresses() {
+        validate_nats_address("ws://127.0.0.1:8080").expect("ws:// address must be accepted");
+        validate_nats_address("wss://nats.example.com:8443").expect("wss:// address must be accepted");
+    }
+
+    #[tokio::test]
+    async fn connect_nats_supports_websocket_scheme() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+        let port = listener.local_addr().expect("read local addr").port();
+        drop(listener);
+
+        let args = NATSArgs {
+            address: format!("ws://127.0.0.1:{port}"),
+            ..base_args()
+        };
+        let err = connect_nats(&args)
+            .await
+            .expect_err("connecting to closed loopback port must fail");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("needs the websockets feature"),
+            "async-nats must be built with the websockets feature enabled, got: {msg}"
+        );
+    }
+
     #[tokio::test]
     async fn flag_off_stored_meta_is_byte_identical_to_pre_feature() {
         // With the flag off the payload carries no dedup id, so its encoded meta matches a pre-feature entry.

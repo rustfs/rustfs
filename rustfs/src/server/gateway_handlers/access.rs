@@ -29,11 +29,11 @@ use crate::storage_api::server::http::access::{
     VerifiedSignature, admit_operation, authorize_bucket_config_mutation as authorize_config_mutation,
     authorize_bucket_tag_deletion as authorize_tag_deletion, resolve_req_info,
 };
+use futures::future::BoxFuture;
 use rustfs_gateway::sig::{SigFamily, SigLocation};
 use rustfs_gateway::{RequestContextView, RequestPrincipal};
 use rustfs_policy::policy::action::Action;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
-use std::future::Future;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -48,7 +48,7 @@ use zeroize::Zeroizing;
 pub(super) fn admit<'a>(
     server_ctx: &'a Arc<ServerContextSlot>,
     context: &RequestContextView,
-) -> impl Future<Output = S3Result<RequestEnvelope>> + Send + use<'a> {
+) -> BoxFuture<'a, S3Result<RequestEnvelope>> {
     let signature = verified_signature(context);
     let is_sigv2 = context
         .principal()
@@ -60,16 +60,8 @@ pub(super) fn admit<'a>(
     let keystone = context.header_token_principal().map(|_| {
         super::envelope::keystone_identity(context).map(|identity| (identity.credentials().clone(), identity.had_session_token()))
     });
-    async move {
+    Box::pin(async move {
         let mut envelope = envelope?;
-        let credentials = envelope.credentials();
-        let access_key = credentials.map(|credentials| credentials.access_key().to_owned());
-        let session_token = Zeroizing::new(
-            credentials
-                .and_then(|credentials| credentials.session_token())
-                .unwrap_or_default()
-                .to_owned(),
-        );
         let req_info = if let Some(identity) = keystone {
             let (credentials, had_session_token) = identity?;
             let mut info = resolve_req_info(server_ctx, None, "", envelope.request_context().cloned()).await?;
@@ -77,20 +69,29 @@ pub(super) fn admit<'a>(
             info.cred = Some(credentials);
             info.keystone_session_present = Some(had_session_token);
             info
-        } else if let Some(mut info) = early_handoff
-            .as_ref()
-            .and_then(|handoff| handoff.take_caller(Arc::as_ptr(server_ctx) as usize, access_key.as_deref(), &session_token))
-        {
-            info.request_context = envelope.request_context().cloned();
-            info
         } else {
-            resolve_req_info(server_ctx, access_key.as_deref(), &session_token, envelope.request_context().cloned()).await?
+            let credentials = envelope.credentials();
+            let access_key_ref = credentials.map(|cred| cred.access_key());
+            let session_token_ref = credentials.and_then(|cred| cred.session_token()).unwrap_or_default();
+            if let Some(mut info) = early_handoff
+                .as_ref()
+                .and_then(|handoff| handoff.take_caller(Arc::as_ptr(server_ctx) as usize, access_key_ref, session_token_ref))
+            {
+                if info.request_context.is_none() {
+                    info.request_context = envelope.request_context().cloned();
+                }
+                info
+            } else {
+                let access_key = access_key_ref.map(str::to_owned);
+                let session_token = Zeroizing::new(session_token_ref.to_owned());
+                resolve_req_info(server_ctx, access_key.as_deref(), &session_token, envelope.request_context().cloned()).await?
+            }
         };
         envelope.install_req_info(req_info);
         admit_operation(envelope.method(), envelope.headers(), envelope.uri().query(), operation, signature)?;
         enforce_sigv2_body_digest_requirement(is_sigv2, envelope.method(), envelope.headers(), operation)?;
         Ok(envelope)
-    }
+    })
 }
 
 /// SigV2 does not sign request bodies, and `rustfs_profile()` waives the AWS checksum-required
@@ -143,18 +144,25 @@ fn missing_content_md5_error() -> S3Error {
 ///
 /// `InternalError` when the envelope carries no server context; otherwise what the shared
 /// function answers.
-pub(super) async fn authorize_bucket_config_mutation(
-    envelope: &mut RequestEnvelope,
-    bucket: &str,
+pub(super) fn authorize_bucket_config_mutation<'a>(
+    envelope: &'a mut RequestEnvelope,
+    bucket: &'a str,
     action: Action,
-) -> S3Result<()> {
-    let server_ctx = require_server_context(envelope)?;
-    authorize_config_mutation(&server_ctx, envelope, bucket, action).await
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let server_ctx = require_server_context(envelope)?;
+        authorize_config_mutation(&server_ctx, envelope, bucket, action).await
+    })
 }
 
-pub(super) async fn authorize_bucket_tag_deletion(envelope: &mut RequestEnvelope, bucket: &str) -> S3Result<()> {
-    let server_ctx = require_server_context(envelope)?;
-    authorize_tag_deletion(&server_ctx, envelope, bucket).await
+pub(super) fn authorize_bucket_tag_deletion<'a>(
+    envelope: &'a mut RequestEnvelope,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let server_ctx = require_server_context(envelope)?;
+        authorize_tag_deletion(&server_ctx, envelope, bucket).await
+    })
 }
 
 fn require_server_context(envelope: &RequestEnvelope) -> S3Result<Arc<ServerContextSlot>> {

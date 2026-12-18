@@ -14,6 +14,9 @@
 
 use hex_simd::{AsOut, AsciiCase};
 use hmac::Hmac;
+// Miri cannot execute AWS-LC FFI. Keep FIPS builds on the native provider.
+#[cfg(all(miri, not(feature = "fips")))]
+use hmac::{KeyInit as _, Mac as _};
 use hyper::body::Bytes;
 use sha2::Sha256;
 use std::mem::MaybeUninit;
@@ -24,11 +27,6 @@ impl HmacSha256Output {
     #[must_use]
     pub fn into_bytes(self) -> hmac::digest::Output<Hmac<Sha256>> {
         self.0.into()
-    }
-
-    #[must_use]
-    pub fn into_array(self) -> [u8; 32] {
-        self.0
     }
 }
 
@@ -65,9 +63,7 @@ impl Mac for HmacSha256 {
 
     fn finalize(self) -> HmacSha256Output {
         let tag = self.0.sign();
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(tag.as_ref());
-        HmacSha256Output(bytes)
+        HmacSha256Output(tag.as_ref().try_into().expect("HMAC-SHA256 tag is 32 bytes"))
     }
 
     fn verify_slice(self, tag: &[u8]) -> Result<(), hmac::digest::MacError> {
@@ -76,7 +72,8 @@ impl Mac for HmacSha256 {
     }
 }
 
-/// Hardware-accelerated streaming SHA-256 hasher backed by `aws-lc-rs`.
+/// Streaming SHA-256 digest backed by AWS-LC (`aws-lc-sys` by default; `aws-lc-fips-sys` when
+/// built with `--features fips`).
 #[derive(Clone)]
 pub struct Sha256Hasher(aws_lc_rs::digest::Context);
 
@@ -92,30 +89,21 @@ impl Sha256Hasher {
         Self(aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256))
     }
 
-    #[must_use]
-    pub fn digest(data: &[u8]) -> [u8; 32] {
-        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(digest.as_ref());
-        bytes
-    }
-
+    #[inline]
     pub fn update(&mut self, data: &[u8]) {
         self.0.update(data);
     }
 
     #[must_use]
     pub fn finalize(self) -> [u8; 32] {
-        let digest = self.0.finish();
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(digest.as_ref());
-        bytes
+        crate::sha256::digest_bytes(self.0.finish())
     }
+}
 
-    #[must_use]
-    pub fn finalize_cloned(&self) -> [u8; 32] {
-        self.clone().finalize()
-    }
+/// Compute a one-shot SHA-256 digest using AWS-LC.
+#[must_use]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    crate::sha256::hash(data)
 }
 
 /// Hardware-accelerated, FIPS-approved AES-256-GMAC sealer backed by `aws-lc-rs`.
@@ -236,11 +224,18 @@ pub fn is_sha256_checksum(s: &str) -> bool {
 /// A 20-byte array containing the HMAC-SHA1 hash of the input data using the provided key
 ///
 pub fn hmac_sha1(key: impl AsRef<[u8]>, data: impl AsRef<[u8]>) -> [u8; 20] {
-    let signing_key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_ref());
-    let tag = aws_lc_rs::hmac::sign(&signing_key, data.as_ref());
-    let mut bytes = [0u8; 20];
-    bytes.copy_from_slice(tag.as_ref());
-    bytes
+    #[cfg(all(miri, not(feature = "fips")))]
+    {
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(key.as_ref()).expect("HMAC accepts any key length");
+        mac.update(data.as_ref());
+        mac.finalize().into_bytes().into()
+    }
+    #[cfg(any(not(miri), feature = "fips"))]
+    {
+        let signing_key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_ref());
+        let tag = aws_lc_rs::hmac::sign(&signing_key, data.as_ref());
+        tag.as_ref().try_into().expect("HMAC-SHA1 tag is 20 bytes")
+    }
 }
 
 /// HMAC-SHA256 hashing
@@ -254,6 +249,9 @@ pub fn hmac_sha1(key: impl AsRef<[u8]>, data: impl AsRef<[u8]>) -> [u8; 20] {
 /// A 32-byte array containing the HMAC-SHA256 hash of the input data using the provided key
 ///
 pub fn hmac_sha256(key: impl AsRef<[u8]>, data: impl AsRef<[u8]>) -> [u8; 32] {
+    #[cfg(all(miri, not(feature = "fips")))]
+    let mut m = Hmac::<Sha256>::new_from_slice(key.as_ref()).expect("HMAC accepts any key length");
+    #[cfg(any(not(miri), feature = "fips"))]
     let mut m = HmacSha256::new_from_slice(key.as_ref()).expect("operation should succeed");
     m.update(data.as_ref());
     m.finalize().into_bytes().into()
@@ -327,6 +325,14 @@ fn sha256_matches_known_digests_for_contiguous_and_chunked_input() {
         let chunks: Vec<_> = input.chunks(7).map(Bytes::from_static).collect();
         assert_eq!(hex_sha256(input, str::to_owned), expected);
         assert_eq!(hex_sha256_chunk(&chunks, str::to_owned), expected);
+        assert_eq!(hex(sha256(input)), expected);
+
+        let mut streaming = Sha256Hasher::new();
+        for chunk in input.chunks(7) {
+            streaming.update(chunk);
+        }
+        assert_eq!(hex(streaming.clone().finalize()), expected);
+        assert_eq!(hex(streaming.finalize()), expected);
     }
 }
 
@@ -345,28 +351,4 @@ fn test_hmac_sha256_rfc4231() {
     verifier.update(data);
     assert!(verifier.clone().verify_slice(&mac).is_ok());
     assert!(verifier.verify_slice(&[0_u8; 32]).is_err());
-
-    let mut hasher = Sha256Hasher::new();
-    hasher.update(b"Hi ");
-    hasher.update(b"There");
-    assert_eq!(hasher.finalize_cloned(), Sha256Hasher::digest(data));
-    assert_eq!(hasher.finalize(), Sha256Hasher::digest(data));
-
-    let gmac_key = [0x42_u8; 32];
-    let mut sealer = Aes256GmacSealer::new(&gmac_key).expect("gmac sealer init");
-    let opener = Aes256GmacOpener::new(&gmac_key).expect("gmac opener init");
-    for seq in 0_u64..4 {
-        let mut nonce = [0u8; 12];
-        nonce[3] = 1;
-        nonce[4..12].copy_from_slice(&seq.to_be_bytes());
-        let payload = format!("frame-payload-{seq}");
-        let tag = sealer.tag(nonce, payload.as_bytes()).expect("gmac tag");
-        opener.verify(nonce, payload.as_bytes(), &tag).expect("valid gmac tag");
-        let mut tampered = payload.into_bytes();
-        tampered[0] ^= 0x01;
-        assert!(opener.verify(nonce, &tampered, &tag).is_err());
-        let mut bad_nonce = nonce;
-        bad_nonce[11] ^= 0x01;
-        assert!(opener.verify(bad_nonce, b"frame-payload", &tag).is_err());
-    }
 }

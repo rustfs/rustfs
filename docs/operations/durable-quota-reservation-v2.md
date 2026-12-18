@@ -46,19 +46,20 @@ releasing credit for an object that may already be durable.
 Repeated commit/abort operations are keyed by the operation ID and expected
 reservation fields; mismatches fail closed.
 
-When reclaiming a whole grant, the allocator first clears any bootstrap usage metadata for the affected durable donor shards. The donor records are then saved with less credit and enough remaining credit to cover their full accounted usage. The allocator publishes the returned and newly assigned credit together. Before that publication, restarting readers can re-adopt the donor's old grants. After publication, they adopt only the retained grants. The initial allocator record can describe a populated shard before that shard is materialized. An empty requester receives regular credit only after its shard record is durable. A denied refill leaves the requester unmaterialized if it did not already exist.
+When reclaiming a whole grant, the allocator first clears any bootstrap usage metadata for the affected durable donor shards. The donor records are then saved with less credit and enough remaining credit to cover their full accounted usage. The allocator publishes the returned and newly assigned credit together. Before that publication, restarting readers can re-adopt the donor's old grants. After publication, they adopt only the retained grants. Bootstrap splits recorded usage into grants that can be returned whole after a shrink, even if later writes spend all unissued credit. The initial allocator record can describe a populated shard before that shard is materialized. An empty requester receives regular credit only after its shard record is durable. The refill itself does not create a requester ledger on denial. A subsequent recount can materialize a shard with nonzero bootstrap usage.
 
 ## Mixed-version rollout
 
 `reservation_protocol: 2` is serialized with `reservation_quota`. A node that
 does not understand v2 must reject the configuration rather than treating it
-as the legacy snapshot protocol. Operators must upgrade the whole fleet before
-calling `BucketQuota::new_sharded`. Downgrades require clearing or reconciling
-all v2 allocator/shard ledgers first; v1 and v2 ledgers are never mixed.
+as the legacy snapshot protocol. Initial activation requires every configured
+node to advertise sharded quota support in the fleet capability probe. The
+generic cross-pool fence capability alone does not authorize activation.
+After activation, keep the on-disk protocol and use a binary that supports
+it when replacing a node. The allocator and shard ledgers are tied to the
+bucket incarnation and the quota configuration revision.
 
-The default `BucketQuota::new` remains protocol v1. This keeps existing
-deployments compatible until an operator has completed the rollout and chosen
-the sharded protocol explicitly.
+The default `BucketQuota::new` remains protocol v1. When an administrator edits a limit without specifying a protocol, the update preserves the protocol recorded in the bucket's metadata, including v2 after automatic migration.
 
 ## Availability and fence protocol upgrades
 
@@ -103,6 +104,10 @@ Normal v2 admission acquires the shared allocator lock and reads the allocator o
 
 A shard can still hold idle credit inside a partly used grant. The allocator selects whole grants greedily, so it may also miss a combination of smaller grants. When the allocator cannot refill the write, the quota error reports total accounted usage across the shard ledgers, including pending growth. Deletes can leave accounted usage above the live object bytes.
 
+In a single pool, a refill denied because total usage plus growth exceeds the limit can trigger a background recount if the growth alone fits. The request releases the shard and allocator locks, waits up to the configured lock acquisition timeout and retries once if the recount returned credit. A longer scan continues independently. The cluster waits 30 seconds after a scan before starting another for that bucket, so a write after a delete may still need a later retry. Fragmented grants alone do not trigger a scan.
+
+The recount reads all live versions without holding the shard or allocator locks. It only lowers usage on shards with no pending reservations and an unchanged admission revision. Each new reservation records its operation ID as that revision, so even a write that settles during the walk invalidates the result for its shard. Shard records from earlier v2 builds get a revision before the scan. If an older v2 writer drops the field, the scan skips that shard.
+
 ## Quotas saved before the reservation protocols
 
 A quota configuration without `reservation_protocol` (saved by a release
@@ -113,14 +118,10 @@ retryable `503` when neither exists. Decision D3
 moves such buckets onto the sharded durable protocol by re-saving the same
 limit and type with `reservation_protocol: 2`; `created_at` is preserved.
 
-Two triggers exist and both go through the same guarded save:
+Each migration trigger uses the same guarded save:
 
-- Lazily, on the first quota read of such a bucket through the instance's
-  registered bucket metadata system (every PUT, COPY, multipart completion
-  and admin quota read). The read answers with the configuration it found and
-  schedules the re-save in the background; it is never blocked or failed by
-  the attempt. An attempt that does not settle the bucket is retried no
-  sooner than five minutes later.
+- Lazily, when a quota query through the instance's registered bucket metadata system finds a legacy quota. The query returns the configuration it found and schedules the re-save in the background. If a peer changed the quota, a successful metadata reload lets the next request use it immediately. An attempt that fails to migrate or refresh the cache can be retried after five minutes.
+- At object write ingress after the fleet capability is confirmed. The request retains its established legacy quota decision if activation or the subsequent metadata lookup fails with a storage error. A denied write keeps its refusal and can queue a background migration for the next request. If migration discovers a concurrent quota change, the ingress reloads the persisted metadata before using the current quota. The storage commit checks the persisted configuration under its metadata guard.
 - In bulk, with `POST /rustfs/admin/v3/quota-migration`
   (`admin:SetBucketQuota`). The sweep visits every bucket and answers with a
   per-bucket report:
@@ -144,18 +145,14 @@ failed bucket does not stop the sweep; run the command again after fixing the
 cause.
 
 The save keeps the admin save's preconditions: the whole-fleet capability
-proof must be live (a mixed-version fleet fails the attempt rather than
-exposing protocol v2 to a node that would fail closed on it), the bucket
+proof must confirm sharded quota support on all configured nodes, the bucket
 incarnation must still match, and the quota revision must be the one that was
 read. A quota edited in between is reported as `quota_revision_changed` and
 left for the next attempt. A protocol this node does not understand is never
 rewritten. Durable quotas (protocol v1 or v2) are not touched; the admin
 default for a new quota remains protocol v1.
 
-Each attempt logs one `quota_reservation_protocol_migration` event
-(`trigger` is `lazy` or `admin`, `result` is `migrated`, `noop`, `skipped` or
-`failed`) and increments
-`rustfs_quota_reservation_protocol_migrations_total` with the same labels.
+Each attempt logs one `quota_reservation_protocol_migration` event and increments `rustfs_quota_reservation_protocol_migrations_total` with the same labels. The `trigger` is `lazy`, `write_ingress`, or `admin`. The `result` is `migrated`, `noop`, `skipped`, or `failed`.
 
 ## Quota changes and peer reload reports
 

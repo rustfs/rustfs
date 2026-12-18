@@ -13,12 +13,13 @@
 // limitations under the License.
 
 use crate::error::{Error, Result};
+use futures::future::BoxFuture;
 use manager::IamCache;
 use oidc::{OidcExtraRootCaProvider, OidcSys};
 use std::sync::{Arc, OnceLock};
 use store::object::ObjectStore;
 use sys::IamSys;
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{Instrument as _, debug, error, info, warn};
 
 pub(crate) const LOG_COMPONENT_IAM: &str = "iam";
 const LOG_SUBSYSTEM_RUNTIME: &str = "runtime";
@@ -208,71 +209,83 @@ static IAM_SYS: OnceLock<Arc<IamSys<ObjectStore>>> = OnceLock::new();
 /// Build an IAM system bound to the given store without touching the process
 /// singleton (backlog#1052 S3): a per-server context can own the returned
 /// handle while the singleton keeps serving ambient readers.
-#[instrument(skip(ecstore))]
-pub async fn build_iam_sys(ecstore: Arc<IamStore>) -> Result<Arc<IamSys<ObjectStore>>> {
-    // 1. Create the persistent storage adapter
-    let storage_adapter = ObjectStore::new(ecstore);
+pub fn build_iam_sys(ecstore: Arc<IamStore>) -> BoxFuture<'static, Result<Arc<IamSys<ObjectStore>>>> {
+    Box::pin(
+        async move {
+            // 1. Create the persistent storage adapter
+            let storage_adapter = ObjectStore::new(ecstore);
 
-    // 2. Create the cache manager.
-    // The `new` method now performs a blocking initial load from disk.
-    let cache_manager = IamCache::new(storage_adapter).await?;
+            // 2. Create the cache manager.
+            // The `new` method now performs a blocking initial load from disk.
+            let cache_manager = IamCache::new(storage_adapter).await?;
 
-    // 3. Construct the system interface
-    Ok(Arc::new(IamSys::new(cache_manager)))
+            // 3. Construct the system interface
+            Ok::<_, Error>(Arc::new(IamSys::new(cache_manager)))
+        }
+        .instrument(tracing::info_span!("build_iam_sys")),
+    )
 }
 
 /// Build an IAM system for an application context and publish the first one
 /// as the ambient compatibility default.
-#[instrument(skip(ecstore))]
-pub async fn init_iam_sys_for_context(ecstore: Arc<IamStore>) -> Result<Arc<IamSys<ObjectStore>>> {
-    let iam_instance = build_iam_sys(ecstore).await?;
-    let _ = IAM_SYS.set(iam_instance.clone());
-    Ok(iam_instance)
+pub fn init_iam_sys_for_context(ecstore: Arc<IamStore>) -> BoxFuture<'static, Result<Arc<IamSys<ObjectStore>>>> {
+    Box::pin(
+        async move {
+            let iam_instance = build_iam_sys(ecstore).await?;
+            let _ = IAM_SYS.set(iam_instance.clone());
+            Ok::<_, Error>(iam_instance)
+        }
+        .instrument(tracing::info_span!("init_iam_sys_for_context")),
+    )
 }
 
-#[instrument(skip(ecstore))]
-pub async fn init_iam_sys(ecstore: Arc<IamStore>) -> Result<Arc<IamSys<ObjectStore>>> {
-    if let Some(existing) = IAM_SYS.get() {
-        info!(
-            event = EVENT_IAM_STATE,
-            component = LOG_COMPONENT_IAM,
-            subsystem = LOG_SUBSYSTEM_RUNTIME,
-            state = "already_initialized",
-            "IAM runtime already initialized"
-        );
-        return Ok(existing.clone());
-    }
+pub fn init_iam_sys(ecstore: Arc<IamStore>) -> BoxFuture<'static, Result<Arc<IamSys<ObjectStore>>>> {
+    Box::pin(
+        async move {
+            if let Some(existing) = IAM_SYS.get() {
+                info!(
+                    event = EVENT_IAM_STATE,
+                    component = LOG_COMPONENT_IAM,
+                    subsystem = LOG_SUBSYSTEM_RUNTIME,
+                    state = "already_initialized",
+                    "IAM runtime already initialized"
+                );
+                return Ok(existing.clone());
+            }
 
-    info!(
-        event = EVENT_IAM_STATE,
-        component = LOG_COMPONENT_IAM,
-        subsystem = LOG_SUBSYSTEM_RUNTIME,
-        state = "starting",
-        "IAM runtime starting"
-    );
+            info!(
+                event = EVENT_IAM_STATE,
+                component = LOG_COMPONENT_IAM,
+                subsystem = LOG_SUBSYSTEM_RUNTIME,
+                state = "starting",
+                "IAM runtime starting"
+            );
 
-    let iam_instance = build_iam_sys(ecstore).await?;
+            let iam_instance = build_iam_sys(ecstore).await?;
 
-    // Securely set the global singleton
-    if IAM_SYS.set(iam_instance.clone()).is_err() {
-        error!(
-            event = EVENT_IAM_STATE,
-            component = LOG_COMPONENT_IAM,
-            subsystem = LOG_SUBSYSTEM_RUNTIME,
-            state = "singleton_set_failed",
-            "IAM runtime singleton set failed"
-        );
-        return Err(Error::IamSysAlreadyInitialized);
-    }
+            // Securely set the global singleton
+            if IAM_SYS.set(iam_instance.clone()).is_err() {
+                error!(
+                    event = EVENT_IAM_STATE,
+                    component = LOG_COMPONENT_IAM,
+                    subsystem = LOG_SUBSYSTEM_RUNTIME,
+                    state = "singleton_set_failed",
+                    "IAM runtime singleton set failed"
+                );
+                return Err(Error::IamSysAlreadyInitialized);
+            }
 
-    info!(
-        event = EVENT_IAM_STATE,
-        component = LOG_COMPONENT_IAM,
-        subsystem = LOG_SUBSYSTEM_RUNTIME,
-        state = "ready",
-        "IAM runtime ready"
-    );
-    Ok(iam_instance)
+            info!(
+                event = EVENT_IAM_STATE,
+                component = LOG_COMPONENT_IAM,
+                subsystem = LOG_SUBSYSTEM_RUNTIME,
+                state = "ready",
+                "IAM runtime ready"
+            );
+            Ok(iam_instance)
+        }
+        .instrument(tracing::info_span!("init_iam_sys")),
+    )
 }
 
 #[inline]
@@ -297,16 +310,20 @@ pub fn get_global_iam_sys() -> Option<Arc<IamSys<ObjectStore>>> {
 ///
 /// Invalid OIDC setup remains non-fatal: the returned system has no providers,
 /// matching the server startup behavior when OIDC cannot be initialized.
-pub async fn build_oidc_sys_with_extra_root_ca_provider(extra_root_ca_provider: OidcExtraRootCaProvider) -> Result<Arc<OidcSys>> {
-    debug!(
-        event = EVENT_OIDC_STATE,
-        component = LOG_COMPONENT_IAM,
-        subsystem = LOG_SUBSYSTEM_OIDC,
-        state = "starting",
-        "OIDC runtime starting"
-    );
+pub fn build_oidc_sys_with_extra_root_ca_provider(
+    extra_root_ca_provider: OidcExtraRootCaProvider,
+) -> BoxFuture<'static, Result<Arc<OidcSys>>> {
+    Box::pin(async move {
+        debug!(
+            event = EVENT_OIDC_STATE,
+            component = LOG_COMPONENT_IAM,
+            subsystem = LOG_SUBSYSTEM_OIDC,
+            state = "starting",
+            "OIDC runtime starting"
+        );
 
-    finish_oidc_sys_build(OidcSys::new_with_extra_root_ca_provider(extra_root_ca_provider).await)
+        finish_oidc_sys_build(OidcSys::new_with_extra_root_ca_provider(extra_root_ca_provider).await)
+    })
 }
 
 fn finish_oidc_sys_build(oidc_sys_result: std::result::Result<OidcSys, String>) -> Result<Arc<OidcSys>> {

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::borrow::Cow;
+#[cfg(any(test, not(unix)))]
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -1061,7 +1062,7 @@ pub fn unix_direct_child_file_name<'a>(path: &'a Path, expected_parent: &Path) -
 
 /// Returns `true` if `path` contains a `..` component (parent directory traversal).
 fn contains_parent_dir_component(path: &str) -> bool {
-    path.split(['/', '\\']).any(|component| component == "..")
+    path.as_bytes().split(|b| matches!(b, b'/' | b'\\')).any(|part| part == b"..")
 }
 
 /// Validates that an archive entry path does not escape the target bucket.
@@ -1071,11 +1072,14 @@ fn contains_parent_dir_component(path: &str) -> bool {
 ///
 /// Returns `Ok(())` if the path is safe, or `Err(message)` describing the violation.
 pub fn validate_extract_relative_path(path: &str) -> Result<(), String> {
-    let p = Path::new(path);
-    if p.components()
-        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::ParentDir))
-        || contains_parent_dir_component(p.to_string_lossy().as_ref())
-    {
+    // On Unix the separator scan below already covers every parent component.
+    #[cfg(unix)]
+    let invalid = path.starts_with('/');
+    #[cfg(not(unix))]
+    let invalid = Path::new(path)
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::ParentDir));
+    if invalid || contains_parent_dir_component(path) {
         return Err("archive entry path must stay within the target bucket".to_string());
     }
     Ok(())
@@ -1681,5 +1685,231 @@ mod tests {
             unix_normalized_path_strip_prefix(Path::new("/a/b/"), Path::new("/a")),
             Some(Path::new("b"))
         );
+    }
+
+    #[test]
+    fn path_containment_invariants_hold_on_boundary_and_traversal_inputs() {
+        let dotdot_samples: &[&[u8]] = &[
+            b"",
+            b"/",
+            b".",
+            b"..",
+            b"../a",
+            b"a/..",
+            b"a/../b",
+            b"aaaaaaa/..",
+            b"aaaaaaaa/..",
+            b"aaaaaaa/../b",
+            b"a..b/c..d/..hidden",
+            b"/proc/self/fd/12/bucket/xl.meta",
+        ];
+        for sample in dotdot_samples {
+            super::path_verification::assert_unix_dotdot_matches_reference(sample);
+            super::path_verification::assert_canonical_ascii_path_invariants(sample);
+        }
+
+        let extract_samples = [
+            "",
+            "bucket/object.txt",
+            "a..b/file.bin",
+            "..",
+            "../escape",
+            "dir/../../escape",
+            "dir\\..\\escape",
+            "/etc/passwd",
+            "a/b/..",
+        ];
+        for sample in extract_samples {
+            super::path_verification::assert_validate_extract_relative_path_safety(sample);
+        }
+
+        let bases = ["/", "/a", "/a.b", "/data/bucket"];
+        let paths = [
+            "/",
+            "/a",
+            "/a/b",
+            "/ab",
+            "/a.b",
+            "/a.b/c",
+            "/a.bc",
+            "/data/bucket/key",
+            "/data/bucket2/key",
+        ];
+        for base in bases {
+            for path in paths {
+                super::path_verification::assert_normalized_path_starts_with_containment(Path::new(path), Path::new(base));
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn prop_unix_swar_and_extract_path_containment_invariants(
+            raw in prop::collection::vec(prop_oneof![Just(b'a'), Just(b'b'), Just(b'.'), Just(b'/'), Just(b'\\'), Just(b':'), any::<u8>()], 0..=24),
+            ascii_path in "[a./\\\\:]{0,16}",
+        ) {
+            super::path_verification::assert_unix_dotdot_matches_reference(&raw);
+            super::path_verification::assert_canonical_ascii_path_invariants(&raw);
+            super::path_verification::assert_validate_extract_relative_path_safety(&ascii_path);
+
+            let path = String::from_utf8_lossy(&raw);
+            let invalid = Path::new(path.as_ref())
+                .components()
+                .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::ParentDir))
+                || path.split(['/', '\\']).any(|part| part == "..");
+            prop_assert_eq!(validate_extract_relative_path(&path).is_err(), invalid);
+        }
+    }
+}
+
+#[cfg(any(test, kani))]
+mod path_verification {
+    use super::*;
+
+    // Keep the reference scan linear so the verifier never unrolls nested iterator loops.
+    fn has_component(path: &[u8], backslash_is_separator: bool, matches: impl Fn(&[u8]) -> bool) -> bool {
+        let mut start = 0;
+        for i in 0..=path.len() {
+            if i == path.len() || path[i] == b'/' || (backslash_is_separator && path[i] == b'\\') {
+                if matches(&path[start..i]) {
+                    return true;
+                }
+                start = i + 1;
+            }
+        }
+        false
+    }
+
+    pub(super) fn assert_unix_dotdot_matches_reference(path: &[u8]) {
+        let swar = unix_path_has_dotdot_segment(path);
+        let reference = has_component(path, false, |segment| segment == b"..");
+        assert_eq!(swar, reference);
+    }
+
+    fn canonical_reference(path: &[u8]) -> bool {
+        !path.is_empty()
+            && (path.len() == 1 || !path.ends_with(b"/"))
+            && !has_component(path, false, |segment| segment == b"." || segment == b"..")
+            && !path.windows(2).any(|window| window == b"//")
+    }
+
+    pub(super) fn assert_canonical_ascii_path_invariants(path: &[u8]) {
+        let canonical = unix_is_canonical_ascii_path(path);
+        assert_eq!(canonical, canonical_reference(path));
+        if canonical {
+            assert!(!unix_path_has_dotdot_segment(path));
+        }
+    }
+
+    pub(super) fn assert_validate_extract_relative_path_safety(path: &str) {
+        if validate_extract_relative_path(path).is_ok() {
+            assert!(!path.starts_with('/'));
+            assert!(!has_component(path.as_bytes(), true, |segment| segment == b".."));
+            assert!(!unix_path_has_dotdot_segment(path.as_bytes()));
+        }
+    }
+
+    pub(super) fn assert_normalized_path_starts_with_containment(path: &Path, base: &Path) {
+        let p = path.as_os_str().as_encoded_bytes();
+        let b = base.as_os_str().as_encoded_bytes();
+        if !p.starts_with(b"/") || !b.starts_with(b"/") {
+            return;
+        }
+        if !canonical_reference(p) || !canonical_reference(b) {
+            return;
+        }
+        if unix_normalized_path_starts_with(path, base) {
+            assert!(b == b"/" || p == b || (p.len() > b.len() && &p[..b.len()] == b && p[b.len()] == b'/'));
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::path_verification;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_unix_path_has_dotdot_segment_matches_reference() {
+        let buf: [u8; 10] = kani::any();
+        let mut len = 0;
+        while len <= buf.len() {
+            path_verification::assert_unix_dotdot_matches_reference(&buf[..len]);
+            len += 1;
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_unix_is_canonical_ascii_path_forbids_traversal_and_empty_segments() {
+        let buf: [u8; 10] = kani::any();
+        let mut len = 0;
+        while len <= buf.len() {
+            path_verification::assert_canonical_ascii_path_invariants(&buf[..len]);
+            len += 1;
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_validate_extract_relative_path_blocks_traversal_and_root() {
+        let raw: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let mut ascii = [b'a'; 6];
+        let mut i = 0;
+        while i < len {
+            ascii[i] = match raw[i] % 5 {
+                0 => b'a',
+                1 => b'.',
+                2 => b'/',
+                3 => b'\\',
+                _ => b':',
+            };
+            i += 1;
+        }
+        let Ok(path) = std::str::from_utf8(&ascii[..len]) else {
+            panic!("ASCII alphabet must be valid UTF-8");
+        };
+        path_verification::assert_validate_extract_relative_path_safety(path);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_unix_normalized_path_starts_with_enforces_segment_boundary() {
+        let raw_base: [u8; 6] = kani::any();
+        let base_len: usize = kani::any();
+        kani::assume(base_len >= 1 && base_len <= raw_base.len());
+        let raw_path: [u8; 8] = kani::any();
+        let path_len: usize = kani::any();
+        kani::assume(path_len >= 1 && path_len <= raw_path.len());
+
+        let mut base = [b'/'; 6];
+        let mut i = 1;
+        while i < base_len {
+            base[i] = match raw_base[i] % 4 {
+                0 => b'a',
+                1 => b'b',
+                2 => b'/',
+                _ => b'.',
+            };
+            i += 1;
+        }
+
+        let mut path = [b'/'; 8];
+        let mut j = 1;
+        while j < path_len {
+            path[j] = match raw_path[j] % 4 {
+                0 => b'a',
+                1 => b'b',
+                2 => b'/',
+                _ => b'.',
+            };
+            j += 1;
+        }
+
+        let path = super::unix_bytes_to_path(&path[..path_len]).expect("valid ASCII");
+        let base = super::unix_bytes_to_path(&base[..base_len]).expect("valid ASCII");
+        path_verification::assert_normalized_path_starts_with_containment(path, base);
     }
 }

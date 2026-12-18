@@ -51,7 +51,7 @@ Before writing any code:
 1. **Read the test source** in `s3-tests/s3tests/functional/test_s3.py` to understand exactly what the test expects.
 2. **Read the S3 API specification** for the operation being tested.
 3. **Search the RustFS codebase** for the handler that serves this operation.
-4. **Compare with MinIO** (`github.com/minio/minio`) — find the equivalent handler and see how it handles the same edge case. This is critical because RustFS was ported from MinIO's Go code to Rust.
+4. **Compare with MinIO** (`github.com/minio/minio`) — check how the equivalent handler responds to the same request, including its status code, headers, and response body.
 5. **Identify the root cause** — is it a missing header, wrong status code, incorrect XML response, logic bug, etc.?
 6. **Document your findings** before making changes.
 

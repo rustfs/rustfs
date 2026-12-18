@@ -512,6 +512,68 @@ class EngineCompatibilityTest(unittest.TestCase):
         self.assertIn("manual-live", " ".join(evidence["promotion_rules"]))
         self.assertIn("not-claimed", " ".join(evidence["promotion_rules"]))
 
+    def test_trino_properties_include_configured_region(self) -> None:
+        properties = engine_compatibility.trino_catalog_properties(
+            endpoint="http://localhost:9000", warehouse="lake", access_key="reader", secret_key="secret",
+            region="eu-central-1", rest_path="/iceberg", rest_signing_name="s3",
+        )
+        self.assertIn("s3.region=eu-central-1", properties.splitlines())
+        self.assertIn("iceberg.security=read_only", properties.splitlines())
+
+    def test_print_trino_config_selects_access_and_signing_profiles(self) -> None:
+        args = ["--print-trino-config", "--region", "eu-central-1", "--warehouse", "lake",
+                "--access-key", "${ENV:TEST_KEY}", "--secret-key", "${ENV:TEST_SECRET}"]
+        for path, signing_name in (("/iceberg", "s3"), ("/_iceberg", "s3tables")):
+            for profile, security in (([], "read_only"), (["--trino-profile", "write"], "allow_all")):
+                with self.subTest(path=path, profile=profile):
+                    output = engine_compatibility.cli_json([*args, "--rest-path", path, *profile])
+                    properties = dict(line.split("=", 1) for line in output.splitlines())
+                    self.assertEqual(properties["iceberg.security"], security)
+                    self.assertEqual(properties["iceberg.rest-catalog.uri"], f"http://127.0.0.1:9000{path}")
+                    self.assertEqual(properties["iceberg.rest-catalog.signing-name"], signing_name)
+                    self.assertEqual(properties["iceberg.rest-catalog.warehouse"], "lake")
+                    self.assertEqual(properties["s3.region"], "eu-central-1")
+                    self.assertEqual(properties["s3.aws-secret-key"], "${ENV:TEST_SECRET}")
+
+        override = engine_compatibility.cli_json([*args, "--rest-path", "/custom", "--rest-signing-name", "custom"])
+        self.assertIn("iceberg.rest-catalog.signing-name=custom", override.splitlines())
+
+    def test_write_profile_uses_trino_process_credentials_by_default(self) -> None:
+        output = engine_compatibility.cli_json(["--print-trino-config", "--trino-profile", "write"])
+        self.assertIn("s3.aws-access-key=${ENV:RUSTFS_ACCESS_KEY}", output.splitlines())
+        self.assertIn("s3.aws-secret-key=${ENV:RUSTFS_SECRET_KEY}", output.splitlines())
+
+    def test_legacy_trino_probe_is_read_only_on_compat_prefix(self) -> None:
+        harness = json.loads(engine_compatibility.cli_json(["--print-live-conformance", "--rest-path", "/_iceberg"]))
+        trino = next(c for c in harness["live_conformance"]["clients"] if c["name"] == "Trino Iceberg REST catalog")
+        self.assertIn("iceberg.rest-catalog.signing-name=s3tables", trino["catalog_properties"].splitlines())
+        self.assertIn("iceberg.security=read_only", trino["catalog_properties"].splitlines())
+        self.assertEqual(trino["write_compatibility"], "not-claimed")
+
+    def test_trino_write_evidence_requires_the_complete_write_smoke(self) -> None:
+        record = engine_compatibility.live_conformance_evidence_record(
+            client_name="Trino Iceberg REST catalog", client_version="477", scenario="trino-core-write",
+            rustfs_build="test", git_sha="abc123", catalog_backing="object", endpoint="http://localhost:9000",
+            warehouse="lake", rest_path="/_iceberg", namespace="test", table="events",
+            metadata_location="s3://lake/metadata/v2.json", run_timestamp_utc="2026-12-12T00:00:00Z",
+            operator="test", expected_status="pass", observed_status="pass", row_count=5,
+            cleanup_result="unregistered-table-and-namespace", claim="single-table-write-verified",
+            command="python3 scripts/table-catalog/trino_smoke.py",
+        )
+        operations = dict.fromkeys(engine_compatibility.TRINO_WRITE_OPERATIONS, "pass")
+        record.update(operations=operations, trino_profile="write", rest_signing_name="s3tables")
+        validate = engine_compatibility.validate_live_conformance_evidence
+        self.assertEqual(validate(record)["claim"], "single-table-write-verified")
+        for changes in (
+            {"scenario": "read-count-existing-table"}, {"trino_profile": "read-only"},
+            {"catalog_backing": "memory"}, {"rest_path": "/unknown"}, {"rest_signing_name": "s3"},
+            {"operations": {"select-reload": "pass"}}, {"operations": {**operations, "write-denied": "fail"}},
+            {"operations": {**operations, "drop-table": "pass"}}, {"row_count": 2},
+            {"cleanup_result": "failed"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate({**record, **changes})
+
     def test_live_conformance_evidence_record_validates_claim_promotion(self) -> None:
         record = engine_compatibility.live_conformance_evidence_record(
             client_name="PyIceberg",
@@ -643,7 +705,8 @@ class EngineCompatibilityTest(unittest.TestCase):
         self.assertEqual(schema["schema"], "rustfs-s3tables-live-conformance-evidence")
         self.assertIn("metadata_location", schema["required_fields"])
         self.assertIn("claim", schema["required_fields"])
-        self.assertEqual(schema["claim_promotion"]["Trino Iceberg REST catalog"], ["manual-live-read-verified"])
+        self.assertEqual(schema["claim_promotion"]["Trino Iceberg REST catalog"],
+                         ["manual-live-read-verified", "single-table-write-verified"])
         self.assertEqual(
             schema["claim_promotion"]["DuckDB Iceberg"],
             ["manual-live-read-verified", "automated-rest-catalog-smoke"],

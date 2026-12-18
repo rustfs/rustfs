@@ -54,16 +54,32 @@ on:
         description: 'Reset the nodes after the test (DESTROYS test data/config)'
         type: boolean
         default: true
+      vmss_resource_group:
+        description: 'Azure resource group of the performance VMSS'
+        required: false
+        default: 'RUSTFS-PF-RG'
+        type: string
+      vmss_name:
+        description: 'Azure VMSS name'
+        required: false
+        default: 'RustFS-PF'
+        type: string
+      vmss_capacity:
+        description: 'Instance count while the benchmark runs. The topology is fixed at 4.'
+        required: false
+        default: '4'
+        type: string
 
 permissions:
   contents: read
 
-# Workflow-level so the lock is held through cleanup as well.
+# Workflow-level so the lock is held through VMSS teardown as well.
 concurrency:
   # Own group: the performance suite runs on the pf-testing fleet - a fully
   # separate environment from the smoke-testing fleet the functional suites
   # use. No shared node, no shared runner: it must never queue behind them
-  # (or block them).
+  # (or block them). cancel-in-progress stays false so a new run cannot scale
+  # the VMSS up while this run is still scaling it down.
   group: rustfs-performance-suite
   cancel-in-progress: false
 
@@ -81,8 +97,16 @@ env:
   # Package used by the nightly run (workflow_dispatch inputs are empty for
   # workflow_run events), i.e. the latest nightly deb published by nightly-gnu.yml.
   RUSTFS_NIGHTLY_PACKAGE_URL: ${{ vars.RUSTFS_NIGHTLY_PACKAGE_URL || 'https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb' }}
-  # Cross-repo token for uploading reports to rustfs/dashboard (set in repo settings)
+  # Cross-repo token for uploading reports to rustfs/performance.
+  # The token needs Contents read/write on that repository.
   PF_TESTING_GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
+  # Azure VMSS RustFS-PF. Names match the jumpbox ip_list.sh (the resource
+  # group comparison is case-insensitive). Capacity stays 4 because the
+  # benchmark topology is vm000–vm003 and rustfs-node1..4.
+  PERF_VMSS_RESOURCE_GROUP: ${{ inputs.vmss_resource_group || vars.PERF_VMSS_RESOURCE_GROUP || 'RUSTFS-PF-RG' }}
+  PERF_VMSS_NAME: ${{ inputs.vmss_name || vars.PERF_VMSS_NAME || 'RustFS-PF' }}
+  PERF_VMSS_CAPACITY: ${{ inputs.vmss_capacity || vars.PERF_VMSS_CAPACITY || '4' }}
+  PERF_IAC_DIR: ${{ vars.PERF_IAC_DIR || '/data/rustfs/rustfs-iac' }}
 
 jobs:
   runner-check:
@@ -94,12 +118,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Check performance runner before entering its queue
+        # The label is the jumpbox, which stays up while the VMSS is scaled to 0.
+        # Cluster SSH is checked only after scale-up, on that jumpbox.
         env:
           GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
         run: python3 scripts/check_functional_runners.py pf-testing
 
   performance-test:
     needs: runner-check
+    # Hardware: the jumpbox labelled pf-testing holds the Azure login, SSH key, and lab inventory.
     runs-on: pf-testing
     timeout-minutes: 900
     env:
@@ -113,6 +140,7 @@ jobs:
     if: ${{ inputs.chain_manifest != '' || github.event_name == 'workflow_dispatch' }}
     steps:
       - name: Checkout chain tooling
+        id: checkout_tooling
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
@@ -148,6 +176,16 @@ jobs:
           token: ${{ secrets.PF_TESTING_GH_TOKEN }}
           path: auto-testing
           persist-credentials: false
+
+      # The VMSS is at 0 between runs, so admission and reset cannot SSH yet.
+      # This step creates the instances, waits until cloud-init has finished,
+      # refreshes vm000–vm003 / rustfs-node1..4 from ip_list.sh, and formats
+      # the blank disks. ip_list.sh deletes rustfs-node lines and rewrites
+      # /etc/ansible/hosts; the helper rejects duplicates before ansible runs.
+      - name: Scale performance VMSS up and prepare disks
+        id: cluster
+        timeout-minutes: 45
+        run: python3 scripts/performance_vmss.py up
 
       - name: Show environment
         run: |
@@ -209,61 +247,131 @@ jobs:
           set -euo pipefail
           read -r -a NODES <<< "${RUSTFS_NODES}"
           [ "${#NODES[@]}" -gt 0 ] || { echo "RUSTFS_NODES is empty"; exit 1; }
-          NODE="${NODES[0]}"
           SSH_USER="${RUSTFS_SSH_USER:-azureuser}"
-          {
-            echo "Node: ${NODE}"
-            echo "Command: rustfs --version"
-            echo ""
-            ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
-              "${SSH_USER}@${NODE}" 'rustfs --version'
-          } > "${VERSION_FILE}"
+          # The deb's service unit runs /usr/bin/rustfs server. Read that binary
+          # on every node and keep the text only when every node prints the same output.
+          version_text=""
+          for node in "${NODES[@]}"; do
+            if ! output="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+              "${SSH_USER}@${node}" '/usr/bin/rustfs --version')"; then
+              echo "failed to collect rustfs --version"
+              exit 1
+            fi
+            if [ -z "$(printf '%s' "${output}" | tr -d '[:space:]')" ]; then
+              echo "rustfs --version produced no output"
+              exit 1
+            fi
+            if [ -z "${version_text}" ]; then
+              version_text="${output}"
+            elif [ "${output}" != "${version_text}" ]; then
+              echo "rustfs --version differs across nodes"
+              exit 1
+            fi
+          done
+          printf '%s\n' "${version_text}" > "${VERSION_FILE}"
 
-      - name: Upload report to dashboard (reports/YYYY-MM-DD.md)
+      - name: Upload report to performance (reports/YYYY-MM-DD.md)
         id: chain_report
         if: ${{ steps.benchmark.conclusion == 'success' }}
         env:
           GH_TOKEN: ${{ env.PF_TESTING_GH_TOKEN }}
           RESULT_DIR: ${{ env.RUSTFS_RESULT_DIR }}
+          PACKAGE_LABEL: ${{ inputs.package_url || 'nightly (R2 latest)' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_TRIGGER: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          if [ ! -s "${VERSION_FILE}" ] || [ -z "$(tr -d '[:space:]' < "${VERSION_FILE}")" ]; then
+            echo "version info is missing or empty"
+            exit 1
+          fi
           if [ -z "${GH_TOKEN:-}" ]; then
             echo "PF_TESTING_GH_TOKEN is not configured; skipping report upload"
             exit 0
           fi
           SUMMARY="${RESULT_DIR}/summary.md"
-          [ -s "${SUMMARY}" ] || { echo "summary.md not found at ${SUMMARY}"; exit 1; }
+          [ -s "${SUMMARY}" ] || { echo "summary.md not found"; exit 1; }
           DATE="$(date -u +%Y-%m-%d)"
+          export DATE
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          patterns = [
+              re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
+              re.compile(r"rustfs-node", re.I),
+              re.compile(r"minioadmin", re.I),
+              re.compile(r"rustfs@", re.I),
+              re.compile(r"/root/"),
+              re.compile(r"ACCESS_KEY|SECRET_KEY|PASSWORD\s*="),
+              re.compile(r"jumpbox", re.I),
+              re.compile(r"\bvm\d{3}\b", re.I),
+              re.compile(r"PRIVATE KEY"),
+              re.compile(r"[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\u3000-\u303F\uFF00-\uFFEF]"),
+          ]
+
+          def forbidden(text):
+              return any(pattern.search(text) for pattern in patterns)
+
+          version = Path(os.environ["VERSION_FILE"]).read_text(encoding="utf-8")
+          if not version.strip():
+              sys.stderr.write("version info is missing or empty\n")
+              raise SystemExit(1)
+          if forbidden(version):
+              sys.stderr.write("version info is not publishable\n")
+              raise SystemExit(1)
+          summary = Path(os.environ["RESULT_DIR"], "summary.md").read_text(encoding="utf-8")
+          # The benchmark summary records the warp target for the private artifact.
+          # Omit lines that would put lab hosts, addresses, credentials, or
+          # non-English text into the public report.
+          kept = [line for line in summary.splitlines() if not forbidden(line)]
+          body = "\n".join(kept).strip()
+          if not body:
+              sys.stderr.write("summary has no publishable content\n")
+              raise SystemExit(1)
+          package = os.environ.get("PACKAGE_LABEL", "").strip() or "nightly (R2 latest)"
+          if forbidden(package):
+              package = "provided package"
+          date = os.environ["DATE"]
+          report = "\n".join([
+              "# RustFS nightly build performance testing report",
+              "",
+              f"- **Date**: {date}",
+              f"- **Run**: {os.environ['RUN_URL']}",
+              f"- **Attempt**: {os.environ['GITHUB_RUN_ATTEMPT']}",
+              f"- **Workflow Commit**: {os.environ['GITHUB_SHA']}",
+              f"- **Trigger**: {os.environ['RUN_TRIGGER']}",
+              f"- **Package**: {package}",
+              "",
+              body,
+              "",
+              "## Version info",
+              "",
+              "```text",
+              version.rstrip("\n"),
+              "```",
+              "",
+          ])
+          if forbidden(report):
+              sys.stderr.write("report is not publishable\n")
+              raise SystemExit(1)
+          Path(os.environ["REPORT_FILE"]).write_text(report, encoding="utf-8")
+          PY
           REPORT_PATH="reports/${DATE}.md"
-          {
-            echo "# RustFS nightly build performance testing report"
-            echo ""
-            echo "- **Date**: ${DATE}"
-            echo "- **Run**: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            echo "- **Attempt**: ${GITHUB_RUN_ATTEMPT}"
-            echo "- **Workflow Commit**: ${GITHUB_SHA}"
-            echo "- **Trigger**: ${{ github.event_name }}"
-            echo "- **Package**: ${{ inputs.package_url || 'nightly (R2 latest)' }}"
-            echo ""
-            cat "${SUMMARY}"
-            echo ""
-            echo "## RustFS version"
-            echo '```text'
-            cat "${VERSION_FILE}"
-            echo '```'
-          } > "${REPORT_FILE}"
           CONTENT="$(python3 -c 'import base64,sys; print(base64.b64encode(open(sys.argv[1],"rb").read()).decode())' "${REPORT_FILE}")"
-          SHA="$(gh api "repos/rustfs/dashboard/contents/${REPORT_PATH}" -q '.sha' 2>/dev/null || true)"
+          SHA="$(gh api "repos/rustfs/performance/contents/${REPORT_PATH}" -q '.sha' 2>/dev/null || true)"
           if [ -n "${SHA}" ]; then
             jq -n --arg msg "report: ${DATE}" --arg content "${CONTENT}" --arg sha "${SHA}" \
               '{message:$msg, content:$content, sha:$sha}' \
-              | gh api --method PUT "repos/rustfs/dashboard/contents/${REPORT_PATH}" --input - >/dev/null
-            echo "updated ${REPORT_PATH} in rustfs/dashboard"
+              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
+            echo "updated ${REPORT_PATH} in rustfs/performance"
           else
             jq -n --arg msg "report: ${DATE}" --arg content "${CONTENT}" \
               '{message:$msg, content:$content}' \
-              | gh api --method PUT "repos/rustfs/dashboard/contents/${REPORT_PATH}" --input - >/dev/null
-            echo "created ${REPORT_PATH} in rustfs/dashboard"
+              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
+            echo "created ${REPORT_PATH} in rustfs/performance"
           fi
 
       - name: Manage backlog issues (dedup / label / auto-close)
@@ -376,6 +484,17 @@ jobs:
           path: ${{ runner.temp }}/chain-performance-${{ github.run_id }}-${{ github.run_attempt }}/performance.json
           if-no-files-found: error
 
+      # Release has already finished its SSH. A 900-minute job timeout does
+      # not run this step; performance-cluster-teardown scales to 0 in that
+      # case. continue-on-error keeps a transient az failure from hiding the
+      # benchmark verdict — the teardown job is what fails the workflow if
+      # the instances are still present.
+      - name: Scale performance VMSS to zero
+        if: ${{ always() && steps.checkout_tooling.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 25
+        run: python3 scripts/performance_vmss.py down
+
       - name: Enforce suite and report result
         if: ${{ always() }}
         env:
@@ -385,3 +504,20 @@ jobs:
           test "$SUITE_OUTCOME" = success
           test "$REPORT_OUTCOME" = success
           python3 scripts/functional_chain_evidence.py verify-report --suite performance --report "${RUSTFS_RESULT_DIR}/summary.tsv"
+
+  performance-cluster-teardown:
+    needs: performance-test
+    if: ${{ always() && needs.performance-test.result != 'skipped' }}
+    # Hardware: only this jumpbox has the Azure login that can scale RustFS-PF.
+    # A separate job still runs when the test job times out or is cancelled.
+    # Workflow concurrency keeps the next run queued until capacity is 0.
+    runs-on: pf-testing
+    timeout-minutes: 30
+    steps:
+      - name: Checkout teardown tooling
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Scale performance VMSS to zero
+        run: python3 scripts/performance_vmss.py down

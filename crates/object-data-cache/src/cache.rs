@@ -170,6 +170,16 @@ impl ObjectDataCache {
         self.effective_size_ceiling()
     }
 
+    /// Conservative upper bound on concurrent cached entries derived from weighted
+    /// byte capacity and the 64-byte minimum per-entry overhead (`0` when disabled).
+    pub fn max_entries(&self) -> u64 {
+        if self.config.is_disabled() || self.max_capacity == 0 {
+            0
+        } else {
+            (self.max_capacity / 64).max(1)
+        }
+    }
+
     /// Effective size above which a body is planned `SkipTooLarge`:
     /// `max_entry_bytes` clamped by the fill ceiling when one is set.
     fn effective_size_ceiling(&self) -> u64 {
@@ -409,9 +419,18 @@ impl ObjectDataCache {
         identity: ObjectDataCacheIdentity,
         reason: ObjectDataCacheInvalidationReason,
     ) -> ObjectDataCacheInvalidationResult {
+        self.invalidate_object_with(|| identity, reason).await
+    }
+
+    /// Builds the identity only when a backend needs it. Disabled caches still count the invalidation.
+    pub async fn invalidate_object_with(
+        &self,
+        identity: impl FnOnce() -> ObjectDataCacheIdentity,
+        reason: ObjectDataCacheInvalidationReason,
+    ) -> ObjectDataCacheInvalidationResult {
         let result = match &self.backend {
             ObjectDataCacheBackendKind::Noop(backend) => backend.invalidate_object().await,
-            ObjectDataCacheBackendKind::Moka(backend) => backend.invalidate_object(&identity).await,
+            ObjectDataCacheBackendKind::Moka(backend) => backend.invalidate_object(&identity()).await,
         };
         self.finish_invalidation(result, reason)
     }
@@ -871,14 +890,16 @@ mod tests {
         // is labeled outcome=noop and must not refresh the cache-state gauge.
         let cache = ObjectDataCache::disabled();
         let metrics = capture_metrics(|| async {
-            let _ = cache
-                .invalidate_object(
-                    ObjectDataCacheIdentity::new("bucket", "object"),
+            let result = cache
+                .invalidate_object_with(
+                    || panic!("a disabled cache must not build the object identity"),
                     ObjectDataCacheInvalidationReason::BeforeMutation,
                 )
                 .await;
+            assert_eq!(result, ObjectDataCacheInvalidationResult::NoOp);
         });
 
+        assert_eq!(cache.stats().invalidations, 1);
         assert!(
             has_counter_with_label(&metrics, "rustfs_object_data_cache_invalidations_total", ("outcome", "noop")),
             "a no-op invalidation must be labeled outcome=noop"

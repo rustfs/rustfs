@@ -897,3 +897,53 @@ async fn total_deadline_never_dispatches_after_a_delayed_peer_lookup() {
     assert!(peer.calls.lock().expect("peer calls").is_empty(), "no acquire call starts after D_total");
     assert!(peer.backend.list_lock_leases().await.is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn wide_cluster_fast_retryable_no_grant_waits_for_in_flight_quorum_before_round_deadline() {
+    // 8 peers, quorum 5: first 4 peers grant immediately, peer 4 returns an immediate
+    // RetryableNoGrant at t=0, while peers 5..8 are healthy in-flight peers replying at t=20ms
+    // (well before round_deadline). The batch acquire must NOT abort peers 5..8 at t=0 just
+    // because 5 eligible peers have completed; it must accept peer 5's grant on round 1.
+    let gate = Arc::new(Semaphore::new(0));
+    let mut peers = vec![
+        TypedClient::new(Vec::new(), true, None),
+        TypedClient::new(Vec::new(), true, None),
+        TypedClient::new(Vec::new(), true, None),
+        TypedClient::new(Vec::new(), true, None),
+        TypedClient::new(vec![Plan::Retryable], true, None),
+    ];
+    for _ in 0..3 {
+        peers.push(TypedClient::new(vec![Plan::ReplyGate(gate.clone())], false, None));
+    }
+    let start = Instant::now();
+    let release_in_flight = tokio::spawn(async move {
+        tokio::time::sleep_until(start + Duration::from_millis(20)).await;
+        gate.add_permits(3);
+    });
+    let results = lock_for(&peers, 5)
+        .acquire_guard_batch(
+            &[ObjectKey::new("wide-in-flight", "k1"), ObjectKey::new("wide-in-flight", "k2")],
+            "owner",
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        )
+        .await;
+    release_in_flight.await.expect("in-flight reply task");
+    assert!(
+        results.iter().all(Result::is_ok),
+        "healthy in-flight peers must complete quorum on round 1"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "round 1 must finish as soon as in-flight quorum arrives (elapsed={:?})",
+        start.elapsed()
+    );
+    for (idx, peer) in peers.iter().enumerate() {
+        assert_eq!(
+            peer.calls.lock().expect("peer call log").len(),
+            1,
+            "peer {idx} should not be retried when round 1 completes quorum"
+        );
+    }
+    drop(results);
+}

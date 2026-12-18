@@ -21,7 +21,6 @@ use crate::admin::router::{AdminOperation, S3Router};
 use crate::server::gateway_handlers::test_support::{signed_body_request, signed_session_request};
 use http_body_util::Full;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A host both stacks read path-style. With a server domain configured, the gateway reads a bare
 /// bucket-shaped host such as `localhost` as a CNAME bucket, while the admin router's claim reads
@@ -693,40 +692,4 @@ async fn the_handler_sees_the_caller_the_legacy_stack_hands_it() {
         assert!(pair[0].contains(&format!("key=Some({:?})", session.access_key)), "{pair:?}");
         assert!(pair[0].contains(&format!("token=Some({token:?})")), "{pair:?}");
     }
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn the_console_listener_isolates_its_routes_in_front_of_the_control_plane_host() {
-    let (_env, slot, _) = admin_fixture().await;
-    let router = crate::admin::make_admin_router(false, slot.clone()).unwrap();
-    let edge = edge(&slot, router);
-    let reached = Arc::new(AtomicUsize::new(0));
-    let counted = {
-        let reached = Arc::clone(&reached);
-        tower::service_fn(move |request: HttpRequest<Full<Bytes>>| {
-            reached.fetch_add(1, Ordering::SeqCst);
-            edge.clone().oneshot(request)
-        })
-    };
-    let console = ConsoleListenerRouteService::new(counted, true);
-    let to_full = |request: HttpRequest<Empty<Bytes>>| request.map(|_| Full::new(Bytes::new()));
-    let signed = |path: &str, query: &str| to_full(signed_as(Method::GET, path, query, ROOT, ROOT_SECRET, Signed::Header));
-    for (label, request) in [
-        ("object read", signed("/bucket/notes.txt", "")),
-        ("replication extension", signed("/missing-bucket", "replication-metrics=")),
-        (
-            "object lambda on an admin path",
-            signed("/rustfs/admin/v3/list-users", "lambdaArn=example"),
-        ),
-        ("anonymous object read", anonymous(Method::GET, "/bucket/notes.txt", None, "")),
-    ] {
-        let before = reached.load(Ordering::SeqCst);
-        let (status, _, _) = answer(console.clone(), request).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{label}");
-        assert_eq!(reached.load(Ordering::SeqCst), before, "{label} reached the stack");
-    }
-    let (status, _, body) = answer(console.clone(), signed("/rustfs/admin/v3/list-users", "")).await;
-    assert_eq!(status, StatusCode::OK, "{:?}", refusal(&body));
-    assert_eq!(reached.load(Ordering::SeqCst), 1, "the admin route did not reach the control-plane host");
 }

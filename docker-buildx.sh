@@ -206,6 +206,15 @@ build_and_push() {
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
+        -r|--registry|-n|--namespace|-p|--platforms|--release|--channel)
+            if [[ -z "${2:-}" || "$2" == -* ]]; then
+                echo "Error: $1 requires a value" >&2
+                exit 1
+            fi
+            ;;
+    esac
+
+    case $1 in
         -r|--registry)
             REGISTRY="$2"
             shift 2

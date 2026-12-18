@@ -101,6 +101,9 @@ async fn assert_durable_quota_reporting_preserves_admission() {
     for protocol in [1, 2] {
         for source in ["missing", "legacy", "incomplete", "observed", "complete"] {
             let (_dirs, store, sys) = isolated_durable_quota_store().await;
+            if protocol == 2 {
+                crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+            }
             let checker = QuotaChecker::new(sys);
             let bucket = format!("quota-report-{protocol}-{}", Uuid::new_v4().simple());
             let quota = if protocol == 1 {
@@ -295,9 +298,11 @@ async fn assert_unlimited_quota_preserves_fast_path() {
 async fn quota_statistics_remain_available_without_a_complete_scanner_snapshot() {
     use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
 
-    for configuration in ["unconfigured", "unlimited", "snapshot"] {
-        for source in ["missing", "legacy", "incomplete", "observed", "complete", "empty"] {
-            let (_dirs, store, _) = isolated_durable_quota_store().await;
+    // The snapshot path is shared by a store. Isolate sources, then give each
+    // configuration its own bucket, metadata system and checker.
+    for source in ["missing", "legacy", "incomplete", "observed", "complete", "empty"] {
+        let (_dirs, store, _) = isolated_durable_quota_store().await;
+        for configuration in ["unconfigured", "unlimited", "snapshot"] {
             let bucket = format!("quota-statistics-{}", Uuid::new_v4().simple());
             match configuration {
                 "unconfigured" => store
@@ -333,7 +338,6 @@ async fn quota_statistics_remain_available_without_a_complete_scanner_snapshot()
                 .await
                 .expect("fixture cache cleanup");
             crate::data_usage::invalidate_data_usage_snapshot_cache().await;
-            stop_reporting_fixture(&store).await;
 
             let (quota, usage) = statistics.unwrap_or_else(|error| {
                 panic!("configuration={configuration}, source={source}: quota statistics must remain available: {error}")
@@ -350,6 +354,7 @@ async fn quota_statistics_remain_available_without_a_complete_scanner_snapshot()
                 "reporting must still reject a missing bucket"
             );
         }
+        stop_reporting_fixture(&store).await;
     }
 }
 

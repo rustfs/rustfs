@@ -17,28 +17,59 @@
 
 #[cfg(feature = "core")]
 mod core;
+mod http1_etag;
+pub use http1_etag::fuzz_http1_etag;
+#[cfg(feature = "core")]
+mod delete_legacy_ambiguous;
+#[cfg(feature = "core")]
+mod delete_metadata_quorum;
 #[cfg(feature = "core")]
 mod extract_quota;
+#[cfg(feature = "core")]
+mod filemeta_version_history;
+#[cfg(feature = "core")]
+mod fleet_capability_protocol;
+#[cfg(feature = "core")]
+mod lifecycle_version_selection;
 #[cfg(feature = "core")]
 mod list_objects_v1_marker;
 #[cfg(feature = "s3-select")]
 mod s3_select;
 #[cfg(feature = "core")]
+mod storage_ranges;
+#[cfg(feature = "core")]
+mod stream_integrity;
+#[cfg(feature = "core")]
 pub use core::{
-    fuzz_bitrot_framing, fuzz_filemeta_decode, fuzz_iam_policy_eval, fuzz_kms_envelope, fuzz_s3_sigv4_and_xml,
-    validate_xml_envelope_bounds,
+    decode_complete_multipart_upload_xml, decode_delete_objects_xml, fuzz_bitrot_framing, fuzz_bucket_config_clear,
+    fuzz_delete_options_and_bulk_paths, fuzz_filemeta_decode, fuzz_filemeta_version_and_null_marker, fuzz_iam_policy_eval,
+    fuzz_kms_envelope, fuzz_s3_sigv4_and_xml, validate_xml_envelope_bounds,
 };
+#[cfg(feature = "core")]
+pub use delete_legacy_ambiguous::fuzz_delete_legacy_ambiguous;
+#[cfg(feature = "core")]
+pub use delete_metadata_quorum::fuzz_delete_metadata_quorum;
 #[cfg(feature = "core")]
 pub use extract_quota::fuzz_extract_quota;
 #[cfg(feature = "core")]
+pub use filemeta_version_history::fuzz_filemeta_version_history;
+#[cfg(feature = "core")]
+pub use fleet_capability_protocol::fuzz_fleet_capability_protocol;
+#[cfg(feature = "core")]
+pub use lifecycle_version_selection::fuzz_lifecycle_version_selection;
+#[cfg(feature = "core")]
 pub use list_objects_v1_marker::fuzz_list_objects_v1_marker;
+#[cfg(feature = "core")]
+pub use rustfs_ecstore::fuzz_exports::fuzz_delete_log_record;
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
+#[cfg(feature = "core")]
+pub use storage_ranges::{fuzz_erasure_range_decode, fuzz_multipart_read_ranges};
+#[cfg(feature = "core")]
+pub use stream_integrity::{fuzz_compression_stream, fuzz_multipart_checksum};
 
-#[cfg(any(feature = "core", feature = "s3-select"))]
 use std::sync::OnceLock;
 
-#[cfg(any(feature = "core", feature = "s3-select"))]
 fn shared_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {

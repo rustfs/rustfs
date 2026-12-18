@@ -39,6 +39,7 @@ use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use metrics::counter;
 use rustfs_trusted_proxies::ClientInfo;
+#[cfg(test)]
 use rustfs_utils::http::headers::{
     AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_ALGORITHM, AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_KEY,
     AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_KEY_MD5, AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM,
@@ -67,13 +68,13 @@ type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, BoxError>;
 /// Every header that carries, or announces, a customer-provided key: the
 /// object's own triple and the copy-source triple that CopyObject and
 /// UploadPartCopy use to read an SSE-C source.
-const SSEC_HEADERS: [&str; 6] = [
-    AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM,
-    AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
-    AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
-    AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_ALGORITHM,
-    AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_KEY,
-    AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_KEY_MD5,
+static SSEC_HEADERS: [http::HeaderName; 6] = [
+    http::HeaderName::from_static("x-amz-server-side-encryption-customer-algorithm"),
+    http::HeaderName::from_static("x-amz-server-side-encryption-customer-key"),
+    http::HeaderName::from_static("x-amz-server-side-encryption-customer-key-md5"),
+    http::HeaderName::from_static("x-amz-copy-source-server-side-encryption-customer-algorithm"),
+    http::HeaderName::from_static("x-amz-copy-source-server-side-encryption-customer-key"),
+    http::HeaderName::from_static("x-amz-copy-source-server-side-encryption-customer-key-md5"),
 ];
 
 /// Whether the request carries any SSE-C header.
@@ -83,7 +84,7 @@ const SSEC_HEADERS: [&str; 6] = [
 /// have crossed the wire. The copy-source triple counts the same as the
 /// object's own: it is the source object's key, sent in the clear just the same.
 pub(crate) fn carries_ssec_headers(headers: &HeaderMap) -> bool {
-    SSEC_HEADERS.iter().any(|name| headers.contains_key(*name))
+    SSEC_HEADERS.iter().any(|name| headers.contains_key(name))
 }
 
 /// Whether this request reached the server over TLS.
@@ -262,6 +263,21 @@ mod tests {
 
     fn direct() -> ClientInfo {
         ClientInfo::direct(SocketAddr::new(IpAddr::from([203, 0, 113, 10]), 443))
+    }
+
+    #[test]
+    fn ssec_headers_match_canonical_constants() {
+        let actual: [&str; 6] = std::array::from_fn(|i| SSEC_HEADERS[i].as_str());
+        let expected = [
+            AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM,
+            AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
+            AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
+            AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_ALGORITHM,
+            AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_KEY,
+            AMZ_SERVER_SIDE_ENCRYPTION_COPY_CUSTOMER_KEY_MD5,
+        ]
+        .map(str::to_ascii_lowercase);
+        assert_eq!(actual, expected.each_ref().map(String::as_str));
     }
 
     #[test]

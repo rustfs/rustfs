@@ -208,6 +208,11 @@ pub const DEFAULT_HTTP_SOCKET_RECV_BUFFER_BYTES: usize = 0;
 pub const ENV_HTTP_REQUEST_BODY_READ_TIMEOUT: &str = "RUSTFS_HTTP_REQUEST_BODY_READ_TIMEOUT";
 pub const DEFAULT_HTTP_REQUEST_BODY_READ_TIMEOUT: u64 = 300;
 
+/// HTTP/1.1 and HTTP/2 grace period in seconds before cancelling active connections.
+pub const ENV_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT: &str = "RUSTFS_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT";
+pub const DEFAULT_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT: u64 = 10;
+pub const MAX_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT: u64 = 300;
+
 // ── TLS Hot Reload Parameters ──
 
 /// Environment variable to enable TLS certificate hot reload

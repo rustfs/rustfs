@@ -512,9 +512,10 @@ impl ResumeManager {
         let successor = Self {
             disk: self.disk.clone(),
             state: Arc::new(RwLock::new(state)),
-            throttle: Mutex::new(PersistThrottle::new()),
+            throttle: Mutex::new(PersistThrottle::with_runtime(self.runtime.clone())),
             persistence_lock: tokio::sync::Mutex::new(()),
             state_file: ResumeStateFile::ReplacementIntent,
+            runtime: self.runtime.clone(),
         };
         successor.publish_new_replacement_intent(None).await?;
         #[cfg(test)]

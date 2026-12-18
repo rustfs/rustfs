@@ -30,6 +30,7 @@ static NEXT_GRPC_CONNECTION_GENERATION: AtomicU64 = AtomicU64::new(1);
 struct GrpcConnectionStateInner {
     channel_id: u64,
     generation: AtomicU64,
+    closed_generation: AtomicU64,
 }
 
 /// Lock-free identity and physical-connection generation shared by every clone of one gRPC channel.
@@ -48,6 +49,7 @@ impl GrpcConnectionState {
         Self(Arc::new(GrpcConnectionStateInner {
             channel_id: next_nonzero_id(&NEXT_GRPC_CHANNEL_ID),
             generation: AtomicU64::new(0),
+            closed_generation: AtomicU64::new(0),
         }))
     }
 
@@ -68,6 +70,26 @@ impl GrpcConnectionState {
             channel_id: self.0.channel_id,
             generation,
         })
+    }
+
+    /// Record that the physical transport opened as `generation` has ended.
+    ///
+    /// Generations only grow, so the close of an older transport never marks a newer one closed.
+    pub fn record_closed(&self, generation: u64) {
+        self.0.closed_generation.fetch_max(generation, Ordering::AcqRel);
+    }
+
+    /// Whether the transport published by the last `record_connected` has ended.
+    ///
+    /// The next call on such a channel reconnects inside the RPC, after the caller has dispatched it.
+    pub fn transport_closed(&self) -> bool {
+        let generation = self.0.generation.load(Ordering::Acquire);
+        generation != 0 && self.0.closed_generation.load(Ordering::Acquire) >= generation
+    }
+
+    /// Identity shared by every clone of this channel.
+    pub fn channel_id(&self) -> u64 {
+        self.0.channel_id
     }
 }
 
@@ -338,6 +360,29 @@ pub async fn remove_connection_with_log_level(addr: &str, log_level: ConnectionE
         }
     }
     removed.is_some()
+}
+
+/// Remove the tracked connection cached under `addr` only while it is still the channel
+/// `channel_id`. A caller retiring a channel it observed cannot evict a replacement that another
+/// caller has already published.
+pub async fn remove_tracked_connection_if_current(addr: &str, channel_id: u64) -> bool {
+    let _writer = GLOBAL_CONN_CACHE_WRITER.lock().await;
+    {
+        let mut tracked = GLOBAL_TRACKED_CONN_MAP.write().await;
+        if tracked
+            .get(addr)
+            .is_none_or(|cached| cached.connection_state.channel_id() != channel_id)
+        {
+            return false;
+        }
+        tracked.remove(addr);
+    }
+    GLOBAL_CONN_MAP.write().await.remove(addr);
+    tracing::debug!(
+        addr = %addr,
+        "Removed cached gRPC connection so future RPCs will attempt to establish a fresh channel"
+    );
+    true
 }
 
 /// Get a cached gRPC connection for the given address.

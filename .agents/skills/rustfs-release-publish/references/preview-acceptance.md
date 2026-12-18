@@ -24,7 +24,7 @@ PREVIEW_SERVER_PID=$!
 
 Checks (all must pass):
 
-- `"$RUSTFS_BINARY" --version` reports the exact final `<target>` and full `CANDIDATE_SHA`. A preview suffix, another version or another source is a failure.
+- `"$RUSTFS_BINARY" --version` reports the exact public `<target>` and full `CANDIDATE_SHA`. An added internal candidate suffix, another version or another source is a failure; an explicitly requested public preview version remains part of `<target>`.
 - Wait with a bounded readiness deadline while checking the recorded server process remains alive; `curl --noproxy '*' -fsS "$S3_ENDPOINT/health/ready"` must return ready from this process's listener.
 - Startup log shows the embedded console being served (this was the regression that `fix(release): require embedded console assets` guards).
 - Open `CONSOLE_ENDPOINT` in the browser and log in with the task credentials. The dashboard must render without JS console errors; create a bucket, upload a file, download it back (byte-identical), and delete the object and bucket. Keep the server running for Phase 5.
@@ -48,7 +48,7 @@ Checks (all must pass):
 cmp <local-file> "$SCRATCH/out"
 "$RC_BIN" cp -r <local-dir>/ "$PREVIEW_ALIAS/rel-check/dir/"
 "$RC_BIN" find "$PREVIEW_ALIAS/rel-check" --name "*"
-"$RC_BIN" share download "$PREVIEW_ALIAS/rel-check/<file>" --expire 1h
+"$RC_BIN" object share "$PREVIEW_ALIAS/rel-check/<file>" --expire 1h
 # Fetch the presigned URL with curl --noproxy '*' and compare its body.
 "$RC_BIN" rm "$PREVIEW_ALIAS/rel-check/<file>"
 "$RC_BIN" rm -r --force "$PREVIEW_ALIAS/rel-check/dir"
@@ -61,8 +61,8 @@ cmp <local-file> "$SCRATCH/out"
 
 - Any FAIL blocks acceptance. On success or failure, stop only the recorded task process and remove only task-created aliases/data after retaining the needed failure evidence. Do not erase an existing client configuration or unrelated server data.
 
-## Field acceptance and desktop completion
+## Field acceptance and completion
 
 Before accepting the Linux manifest, record Scanner/Heal, multi-pool, memory, major features, high-concurrency 503, performance and previous-version integrity/upgrade results in backlog. Preserve the release-specific agreed limits and baseline; a PASS label without artifact identities or test results does not satisfy acceptance.
 
-Dispatch `release-complete.yml` only after that report passes, using the exact Linux manifest digest and backlog URL. Require native macOS/Windows checks, package extraction, image startup/scans, chart tests and complete certification to pass. Complete any desktop Console/client checks applicable to the release against these same archives. Record the completion run and final manifest SHA-256 before entering the parent confirmation gate. Partial Linux acceptance does not authorize final publication.
+Dispatch `release-complete.yml` only after that report passes, using the exact Linux manifest digest and backlog URL. Require package extraction, image startup and scans, chart tests and complete certification for every release. Stable releases also require native macOS and Windows checks and applicable desktop Console and client checks against the same archives. For prereleases, confirm the desktop job was skipped and the seal covers all four Linux targets and the upgrade matrix. Record the completion run and final manifest SHA-256 before entering the parent confirmation gate. Partial Linux acceptance does not authorize final publication.

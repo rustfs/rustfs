@@ -72,6 +72,8 @@ pub struct PostObjectLocationFixService<S> {
     connection_is_tls: bool,
 }
 
+type BoxServiceFuture<R, E> = Pin<Box<dyn Future<Output = Result<R, E>> + Send>>;
+
 impl<S, ReqBody, RestBody, GrpcBody> Service<HttpRequest<ReqBody>> for PostObjectLocationFixService<S>
 where
     S: Service<HttpRequest<ReqBody>, Response = Response<HybridBody<RestBody, GrpcBody>>> + Clone + Send + 'static,
@@ -84,22 +86,24 @@ where
 {
     type Response = Response<HybridBody<RestBody, GrpcBody>>;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = futures::future::Either<S::Future, BoxServiceFuture<Self::Response, Self::Error>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, req: HttpRequest<ReqBody>) -> Self::Future {
-        let should_inspect = req.method() == Method::POST;
+        if req.method() != Method::POST {
+            return futures::future::Either::Left(self.inner.call(req));
+        }
         let scheme = request_scheme(req.headers(), req.uri(), self.connection_is_tls);
         let host = request_host(req.headers(), req.uri()).map(str::to_owned);
         let virtual_hosted_bucket = virtual_host_bucket(&req, &self.vh_domain_hosts).map(str::to_owned);
-        let mut inner = self.inner.clone();
+        let inner_fut = self.inner.call(req);
 
-        Box::pin(async move {
-            let response = inner.call(req).await?;
-            if !should_inspect || response.status() != StatusCode::CREATED || !is_xml_content_type(response.headers()) {
+        futures::future::Either::Right(Box::pin(async move {
+            let response = inner_fut.await?;
+            if response.status() != StatusCode::CREATED || !is_xml_content_type(response.headers()) {
                 return Ok(response);
             }
 
@@ -132,7 +136,7 @@ where
                 ),
             };
             Ok(response)
-        })
+        }))
     }
 }
 

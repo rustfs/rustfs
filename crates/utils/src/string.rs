@@ -206,18 +206,32 @@ fn deep_match_rune(mut str_: &[u8], mut pattern: &[u8], simple: bool) -> bool {
         return true;
     }
 
-    // Allocation-free fast paths when no further `*` remains in the pattern.
-    if !pattern.contains(&b'*') {
-        if !pattern.contains(&b'?') {
+    if !pattern.contains(&b'?') {
+        if !pattern.contains(&b'*') {
             return str_.ends_with(pattern);
         }
-        if !simple {
-            return str_.len() >= pattern.len()
-                && pattern
-                    .iter()
-                    .zip(&str_[str_.len() - pattern.len()..])
-                    .all(|(&p, &c)| p == b'?' || p == c);
+        // Reserve the suffix first. Taking each earlier literal at its first
+        // occurrence leaves the most room for the remaining literals.
+        // A byte-wise '?' in the prefix can leave a partial UTF-8 character.
+        if let (Ok(name), Ok(pattern)) = (str::from_utf8(str_), str::from_utf8(pattern)) {
+            let mut literals = pattern.split('*');
+            let Some(mut rest) = name.strip_suffix(literals.next_back().unwrap_or_default()) else {
+                return false;
+            };
+            for literal in literals.filter(|literal| !literal.is_empty()) {
+                let Some((_, next)) = rest.split_once(literal) else {
+                    return false;
+                };
+                rest = next;
+            }
+            return true;
         }
+    } else if !simple && !pattern.contains(&b'*') {
+        return str_.len() >= pattern.len()
+            && pattern
+                .iter()
+                .zip(&str_[str_.len() - pattern.len()..])
+                .all(|(&p, &c)| p == b'?' || p == c);
     }
 
     star_match_rune(str_, pattern, simple)
@@ -593,18 +607,26 @@ pub fn parse_ellipses_range(pattern: &str) -> Result<Vec<String>> {
         return Err(Error::other("Invalid argument:range is too large"));
     }
 
+    // Zero-pad to the width of the end bound only when the start bound is
+    // written with a leading zero (`{01...16}`, `{0a...0f}`). Hexadecimal
+    // ranges follow the same rule as decimal ones, so `{f...1a}` expands to
+    // `f`, `10`, ..., `1a` just as `{8...12}` expands to `8`, ..., `12`.
+    let width = if ellipses_range[0].starts_with('0') && ellipses_range[0].len() > 1 {
+        ellipses_range[1].len()
+    } else {
+        0
+    };
+
     let mut ret: Vec<String> = Vec::with_capacity(range_size);
     for i in start..=end {
         if is_hex_range {
             if is_upper_hex_range {
-                ret.push(format!("{i:0width$X}", width = ellipses_range[1].len()));
+                ret.push(format!("{i:0width$X}"));
             } else {
-                ret.push(format!("{i:0width$x}", width = ellipses_range[1].len()));
+                ret.push(format!("{i:0width$x}"));
             }
-        } else if ellipses_range[0].starts_with('0') && ellipses_range[0].len() > 1 {
-            ret.push(format!("{:0width$}", i, width = ellipses_range[1].len()));
         } else {
-            ret.push(format!("{i}"));
+            ret.push(format!("{i:0width$}"));
         }
     }
 
@@ -671,6 +693,16 @@ mod tests {
         let middle_stars = format!("a{}b{}c", "*".repeat(50_000), "*".repeat(50_000));
         assert!(match_pattern(&middle_stars, &format!("a{}b{}c", "x".repeat(200), "y".repeat(200))));
         assert!(!match_pattern(&middle_stars, &format!("a{}c", "x".repeat(200))));
+    }
+
+    #[test]
+    fn star_separated_literals_do_not_overlap_the_suffix() {
+        for matches in [match_pattern, match_simple] {
+            assert!(!matches("*aba*aba", "ababa"));
+            assert!(matches("*aba**aba", "zabaaba"));
+            assert!(matches("?*目录*文档", "桶/目录/文档"));
+            assert!(!matches("*目录*文档", "文档/目录"));
+        }
     }
 
     #[test]
@@ -1089,6 +1121,44 @@ mod tests {
                 pattern: "{0A...0F}",
                 success: true,
                 want: vec![vec!["0A"], vec!["0B"], vec!["0C"], vec!["0D"], vec!["0E"], vec!["0F"]],
+            },
+            TestCase {
+                num: 24,
+                pattern: "{f...1a}",
+                success: true,
+                want: vec![
+                    vec!["f"],
+                    vec!["10"],
+                    vec!["11"],
+                    vec!["12"],
+                    vec!["13"],
+                    vec!["14"],
+                    vec!["15"],
+                    vec!["16"],
+                    vec!["17"],
+                    vec!["18"],
+                    vec!["19"],
+                    vec!["1a"],
+                ],
+            },
+            TestCase {
+                num: 25,
+                pattern: "{F...1A}",
+                success: true,
+                want: vec![
+                    vec!["F"],
+                    vec!["10"],
+                    vec!["11"],
+                    vec!["12"],
+                    vec!["13"],
+                    vec!["14"],
+                    vec!["15"],
+                    vec!["16"],
+                    vec!["17"],
+                    vec!["18"],
+                    vec!["19"],
+                    vec!["1A"],
+                ],
             },
         ];
 

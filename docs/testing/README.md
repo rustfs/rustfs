@@ -31,6 +31,8 @@ The [scanner cache cost profile](scanner-cache-cost.md) separates clone, subtree
 
 The [scanner memory acceptance runner](scanner-memory-acceptance.md) verifies owned S3 datasets, scanner restart progress, and Linux process/cgroup memory evidence under a fixed container limit.
 
+The [lifecycle memory acceptance runner](lifecycle-memory-acceptance.md) observes a versioned bucket under overwrite, delete-marker, listing, batch-delete, and accelerated lifecycle churn, comparing cgroup anonymous memory with allocator gauges across cycles and idle.
+
 The [Actions resource accounting guide](ci-resource-accounting.md) covers all attempts, cross-workflow attribution and unknown costs. The [runner capability and storage pilot](ci-runner-pilot.md) provides manual preflight and fixed-source build comparisons without changing required job placement.
 
 The [Pool layout compatibility reference](pool-layout-compatibility.md) defines the topology and EC regression matrix for single-drive, single-node multi-drive, and multi-node expansion pools.

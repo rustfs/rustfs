@@ -16,10 +16,14 @@
 members = [
     "rustfs", # Core file system implementation
     "crates/audit", # Audit target management system with multi-target fan-out
+    "crates/build-info", # Isolated shadow-rs build metadata with stable rmeta
+    "crates/cgroup-resources", # Cgroup-aware container resource detection and live cgroup v2 sampling
     "crates/checksums", # client checksums
     "crates/common", # Shared utilities and data structures
+    "crates/console-assets", # Isolated rust-embed console static assets
     "crates/data-usage", # Shared data usage models and algorithms
     "crates/config", # Configuration management
+    "crates/connect", # RustFS Connect agent, offline enrollment, and diagnostics
     "crates/connect-symbol-catalog", # Release-only CPU profile symbol catalog generator
     "crates/credentials", # Credential management system
     "crates/crypto", # Cryptography and security features
@@ -45,6 +49,7 @@ members = [
     "crates/obs", # Observability utilities
     "crates/object-capacity", # Capacity scan and refresh core
     "crates/object-data-cache", # Long-term object body cache engine
+    "crates/on-demand-migration", # On-demand migration source clients, pull pipeline, list-through, and backfill orchestration
     "crates/policy", # Policy management
     "crates/protocols", # Protocol implementations (FTPS, SFTP, etc.)
     "crates/protos", # Protocol buffer definitions
@@ -55,20 +60,28 @@ members = [
     "crates/s3-client", # S3 client for engine-side consumption of remote S3 endpoints (tiering, transition targets)
     "crates/s3-types", # S3 event and error type definitions
     "crates/s3-ops", # S3 operation definitions and mapping
+    "crates/s3tables-protocol", # Stateless S3 Tables gateway dialect and Apache Iceberg REST protocol contracts
     "crates/s3select-api", # S3 Select API interface
     "crates/s3select-query", # S3 Select query engine
+    "crates/s3vectors-protocol", # S3 Vectors stateless wire protocol, gateway dialect, and pagination codec
     "crates/scanner", # Scanner for data integrity checks and health monitoring
     "crates/scanner-metrics", # Scanner metrics and cycle telemetry
     "crates/security-governance", # Security governance contracts
+    "crates/bucket-engine", # Bucket engine contracts
+    "crates/kvcache", # KV cache engine store core
     "crates/extension-schema", # Extension schema contracts
     "crates/signer", # client signer
+    "crates/site-replication", # Site-replication state, transport, retry, repair, and broadcast hooks
     "crates/sse", # S3 server-side encryption key resolution and metadata
     "crates/storage-api", # Storage API contracts
+    "crates/table-catalog", # S3 Tables (Iceberg REST) and S3 Vectors catalog engine
+    "crates/table-iceberg", # Apache Iceberg table format and compaction engine
     "crates/test-utils", # Shared test bootstrap helpers (dev-dependency only)
     "crates/targets", # Target-specific configurations and utilities
     "crates/trusted-proxies", # Trusted proxies management
     "crates/tls-runtime", # Project-wide TLS runtime foundation
     "crates/utils", # Utility functions and helpers
+    "crates/vector-lance", # Lance S3 Vectors storage engine
     "crates/io-metrics", # I/O metrics collection for performance analysis
     "crates/io-core", # Buffered Bytes, mmap-then-copy, and aligned pread I/O helpers
     "crates/zip", # ZIP file handling and compression
@@ -77,6 +90,7 @@ members = [
 ]
 exclude = [
     "vendor/hyper",
+    "vendor/lance-namespace-reqwest-client",
     "vendor/nkeys",
     "vendor/openidconnect",
     "vendor/rustfs-dst-faults",
@@ -97,6 +111,7 @@ authors = ["RustFS Team"]
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 all = "warn"
@@ -110,10 +125,14 @@ rustfs-heal = { path = "crates/heal", version = "1.1.0" }
 rustfs-heal-contracts = { path = "crates/heal-contracts", version = "1.1.0" }
 rustfs-scanner-metrics = { path = "crates/scanner-metrics", version = "1.1.0" }
 rustfs-audit = { path = "crates/audit", version = "1.1.0" }
+rustfs-build-info = { path = "crates/build-info", version = "1.1.0" }
+rustfs-cgroup-resources = { path = "crates/cgroup-resources", version = "1.1.0" }
 rustfs-checksums = { path = "crates/checksums", version = "1.1.0" }
 rustfs-common = { path = "crates/common", version = "1.1.0" }
+rustfs-console-assets = { path = "crates/console-assets", version = "1.1.0" }
 rustfs-data-usage = { path = "crates/data-usage", version = "1.1.0" }
 rustfs-config = { path = "./crates/config", version = "1.1.0" }
+rustfs-connect = { path = "crates/connect", version = "1.1.0" }
 rustfs-concurrency = { path = "./crates/concurrency", version = "1.1.0" }
 rustfs-credentials = { path = "crates/credentials", version = "1.1.0" }
 rustfs-crypto = { path = "crates/crypto", version = "1.1.0" }
@@ -134,6 +153,7 @@ rustfs-io-metrics = { path = "crates/io-metrics", version = "1.1.0" }
 rustfs-io-core = { path = "crates/io-core", version = "1.1.0" }
 rustfs-object-capacity = { path = "crates/object-capacity", version = "1.1.0" }
 rustfs-object-data-cache = { path = "crates/object-data-cache", version = "1.1.0", default-features = false }
+rustfs-on-demand-migration = { path = "crates/on-demand-migration", version = "1.1.0", default-features = false }
 rustfs-log-analyzer = { path = "crates/log-analyzer", version = "1.1.0" }
 rustfs-obs = { path = "crates/obs", version = "1.1.0" }
 rustfs-policy = { path = "crates/policy", version = "1.1.0" }
@@ -145,35 +165,43 @@ rustfs-rio-v2 = { path = "crates/rio-v2", version = "1.1.0" }
 rustfs-s3-client = { path = "crates/s3-client", version = "1.1.0" }
 rustfs-s3-types = { path = "crates/s3-types", version = "1.1.0" }
 rustfs-s3-ops = { path = "crates/s3-ops", version = "1.1.0" }
+rustfs-s3tables-protocol = { path = "crates/s3tables-protocol", version = "1.1.0" }
 rustfs-s3select-api = { path = "crates/s3select-api", version = "1.1.0", default-features = false }
 rustfs-s3select-query = { path = "crates/s3select-query", version = "1.1.0" }
+rustfs-s3vectors-protocol = { path = "crates/s3vectors-protocol", version = "1.1.0" }
 rustfs-scanner = { path = "crates/scanner", version = "1.1.0" }
 rustfs-security-governance = { path = "crates/security-governance", version = "1.1.0" }
+rustfs-bucket-engine = { path = "crates/bucket-engine", version = "1.1.0" }
+rustfs-kvcache = { path = "crates/kvcache", version = "1.1.0" }
 rustfs-extension-schema = { path = "crates/extension-schema", version = "1.1.0" }
 rustfs-signer = { path = "crates/signer", version = "1.1.0" }
+rustfs-site-replication = { path = "crates/site-replication", version = "1.1.0" }
 rustfs-sse = { path = "crates/sse", version = "1.1.0" }
 rustfs-storage-api = { path = "crates/storage-api", version = "1.1.0" }
+rustfs-table-catalog = { path = "crates/table-catalog", version = "1.1.0" }
+rustfs-table-iceberg = { path = "crates/table-iceberg", version = "1.1.0" }
 rustfs-trusted-proxies = { path = "crates/trusted-proxies", version = "1.1.0" }
 rustfs-targets = { path = "crates/targets", version = "1.1.0" }
 rustfs-test-utils = { path = "crates/test-utils", version = "1.1.0" }
 rustfs-tls-runtime = { path = "crates/tls-runtime", version = "1.1.0" }
 rustfs-utils = { path = "crates/utils", version = "1.1.0" }
+rustfs-vector-lance = { path = "crates/vector-lance", version = "1.1.0" }
 rustfs-zip = { path = "./crates/zip", version = "1.1.0" }
 rustfs-dst-runtime = { path = "vendor/rustfs-dst-runtime", default-features = false }
 rustfs-dst-faults = { path = "vendor/rustfs-dst-faults", default-features = false }
 
-# Pin the gateway and its protocol crates to the same revision.
-rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "c898a296d4f671016ee5abfd16bc1183e11e3c76", version = "0.44.0", default-features = false }
-rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "c898a296d4f671016ee5abfd16bc1183e11e3c76", version = "0.2.0", default-features = false }
+# Keep all Gateway crates on the 0.77.1 release commit for this RustFS release.
+rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "616a8851ea30452e300dc811f8377c5f2b4cddfd", version = "0.51.0", default-features = false }
+rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "616a8851ea30452e300dc811f8377c5f2b4cddfd", version = "0.3.0", default-features = false }
 # The gateway framework itself, consumed for its extension traits by the ring-2
 # adapter. `default-features = false` keeps the `server` feature, and with it the
 # server crate, out of the build.
-rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "c898a296d4f671016ee5abfd16bc1183e11e3c76", version = "0.70.0", default-features = false }
+rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "616a8851ea30452e300dc811f8377c5f2b4cddfd", version = "0.77.1", default-features = false }
 # Test-only: builds the `EffectiveHost` a host-resolution test queries with.
-rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "c898a296d4f671016ee5abfd16bc1183e11e3c76", default-features = false }
-rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "c898a296d4f671016ee5abfd16bc1183e11e3c76", version = "0.67.0", default-features = false }
-rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "c898a296d4f671016ee5abfd16bc1183e11e3c76", version = "0.1.0", default-features = false }
-rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "c898a296d4f671016ee5abfd16bc1183e11e3c76", version = "0.15.0", default-features = false }
+rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "616a8851ea30452e300dc811f8377c5f2b4cddfd", default-features = false }
+rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "616a8851ea30452e300dc811f8377c5f2b4cddfd", version = "0.75.0", default-features = false }
+rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "616a8851ea30452e300dc811f8377c5f2b4cddfd", version = "0.2.0", default-features = false }
+rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "616a8851ea30452e300dc811f8377c5f2b4cddfd", version = "0.16.0", default-features = false }
 
 # Async Runtime and Networking
 async-channel = "2.5.0"
@@ -185,36 +213,37 @@ async-nats = { version = "0.53.0", default-features = false }
 axum = "0.8.9"
 futures = "0.3.34"
 futures-core = "0.3.34"
-futures-lite = "2.6.1"
+futures-lite = "2.7.0"
 futures-util = "0.3.34"
 pollster = "1.0.3"
 pulsar = { default-features = false, version = "=6.9.0" }
 lapin = { default-features = false, version = "4.13.0" }
-hyper = { version = "=1.12.0" } # Keep the HTTP/2 Expect backport below active.
+hyper = { version = "=1.13.1" } # Keep the HTTP/2 Expect backport below active.
 h2 = { version = "0.4.21" }
 hyper-rustls = { default-features = false, version = "0.27.10" }
-hyper-util = { version = "0.1.21" }
+hyper-util = { version = "0.1.22" }
 http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
-memchr = "2.8.3"
+memchr = "2.8.4"
 minlz = "1.2.3"
-reqwest = "0.13.5"
+reqwest = { version = "0.13.5", default-features = false }
 rustfs-kafka-async = { version = "1.5.0" }
 slab = { version = "0.4.12" }
-socket2 = { version = "0.6.5" }
-tokio = { version = "1.54.1" }
+socket2 = { version = "0.6.7" }
+tokio = { version = "1.54.2" }
 tokio-rustls = { default-features = false, version = "0.26.6" }
 tokio-stream = { version = "0.1.19" }
 tokio-test = "0.4.6"
 tokio-util = { version = "0.7.20" }
-tonic = { version = "0.14.9" }
-tonic-prost = { version = "0.14.9" }
-tonic-prost-build = { version = "0.14.9" }
+
+tonic = { version = "=0.14.10", default-features = false }
+tonic-prost = { version = "=0.14.10" }
+tonic-prost-build = { version = "=0.14.10" }
 tower = { version = "0.5.3" }
 tower-http = { version = "0.7.1" }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 quinn = { version = "0.11.12", default-features = false, features = [
       "futures-io",
       "runtime-tokio",
@@ -225,19 +254,19 @@ quinn = { version = "0.11.12", default-features = false, features = [
 apache-avro = { version = "0.23.0", features = ["snappy", "zstandard"] }
 bytes = { version = "1.12.2" }
 csv-core = "0.1.13"
-bytesize = "2.7.0"
+bytesize = "2.9.0"
 byteorder = "1.5.1"
-flatbuffers = "25.12.19"
+flatbuffers = "26.12.11"
 form_urlencoded = "1.2.3"
 prost = "0.14.6"
 quick-xml = "0.42.0"
 rmp = { version = "0.8.15" }
 rmp-serde = { version = "1.3.1" }
-serde = { version = "1.0.229" }
+serde = { version = "1.0.230" }
 serde-value = "0.7.0"
 serde_ignored = { version = "0.1" }
 serde_with = { version = "3", default-features = false, features = ["macros", "std"] }
-serde_json = { version = "1.0.154" }
+serde_json = { version = "1.0.157" }
 serde_urlencoded = "0.7.1"
 
 # Cryptography and Security
@@ -247,7 +276,7 @@ serde_urlencoded = "0.7.1"
 # releases.
 aes-gcm = { version = "0.11.1" }
 argon2 = { version = "0.6.0" }
-aws-lc-rs = { version = "1.19.0", default-features = false }
+aws-lc-rs = { version = "1.20.0", default-features = false }
 blake2 = "0.11.0"
 chacha20poly1305 = { version = "0.11.0" }
 crc-fast = "1.10.0"
@@ -258,7 +287,8 @@ openidconnect = { default-features = false, version = "4.1.0" }
 pbkdf2 = "0.13.0"
 p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8"] }
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
-rustls = { default-features = false, version = "0.23.46" }
+
+rustls = { default-features = false, version = "0.23.49" }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1.16.0"
 x509-parser = "0.18.1"
@@ -269,14 +299,14 @@ zeroize = { version = "1.9.2" }
 proptest = "1"
 
 # Time and Date
-chrono = { version = "0.4.45" }
+chrono = { version = "=0.4.45" }
 humantime = "2.4.0"
-jiff = { version = "1.1.0" }
+jiff = { version = "1.1.1" }
 time = { version = "0.3.55" }
 
 # Database
-deadpool-postgres = { version = "0.14" }
-tokio-postgres = { default-features = false, version = "0.7.18" }
+deadpool-postgres = { version = "0.15" }
+tokio-postgres = { default-features = false, version = "0.7.19" }
 tokio-postgres-rustls = "0.14.0"
 
 # Utilities and Tools
@@ -284,22 +314,23 @@ anyhow = "1.0.105"
 arc-swap = "1.9.5"
 rustfs-tokio-tar = { version = "0.7.1" }
 # Candidate Snowball parser versions exercised by rustfs-zip compatibility fixtures.
-tar-codec = "0.0.18"
-tar-framing = "0.0.18"
+tar-codec = "0.0.21"
+tar-framing = "0.0.21"
 atoi = "3.1.1"
 atomic_enum = "0.3.0"
-aws-config = { version = "1.13.4" }
-aws-credential-types = { version = "1.3.1" }
-aws-sdk-kms = { default-features = false, version = "1.134.0" }
-aws-sdk-s3 = { default-features = false, version = "1.163.0" }
-aws-sdk-sts = { default-features = false, version = "1.130.0" }
+aws-config = { version = "1.14.0" }
+aws-credential-types = { version = "1.3.2" }
+aws-sdk-kms = { default-features = false, version = "1.136.0" }
+aws-sdk-s3 = { default-features = false, version = "1.165.0" }
+aws-sdk-sts = { default-features = false, version = "1.133.0" }
 aws-sdk-s3vectors = { default-features = false, version = "=1.52.0" }
+aws-sdk-s3tables = { default-features = false, version = "=1.83.0" }
 aws-smithy-async = { version = "1.3.1" }
-aws-smithy-http-client = { default-features = false, version = "1.5.3" }
-aws-smithy-runtime-api = { version = "1.22.1" }
-aws-smithy-types = { version = "1.9.5" }
+aws-smithy-http-client = { default-features = false, version = "1.6.1" }
+aws-smithy-runtime-api = { version = "1.23.0" }
+aws-smithy-types = { version = "1.10.0" }
 base64-simd = "0.8.0"
-brotli = "9.1.3"
+brotli = "9.1.5"
 clap = { version = "4.6.10" }
 const-str = { version = "1.1.0" }
 convert_case = "0.12.0"
@@ -308,12 +339,10 @@ crossbeam-queue = "0.3.14"
 crossbeam-channel = "0.5.17"
 crossbeam-deque = "0.8.8"
 crossbeam-utils = "0.8.23"
-datafusion = { default-features = false, version = "56.0.0" }
-derive_builder = "0.20.2"
+datafusion = { default-features = false, version = "=55.3.0" }
 ed25519-dalek = "3.0.0"
-enumset = "1.1.15"
 faster-hex = "2.1.0"
-flate2 = "1.1.11"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 glob = "0.3.4"
 google-cloud-storage = "1.22.0"
 google-cloud-auth = "1.19.0"
@@ -325,19 +354,20 @@ hex-simd = "0.8.0"
 highway = { version = "1.3.0" }
 hostname = "0.4.2"
 ipnetwork = { version = "0.21.1" }
-lance = { version = "=14.0.2", default-features = false }
-lance-arrow = { version = "=14.0.2", default-features = false }
-lance-core = { version = "=14.0.2", default-features = false }
-lance-file = { version = "=14.0.2", default-features = false }
-lance-index = { version = "=14.0.2", default-features = false }
-lance-io = { version = "=14.0.2", default-features = false }
-lance-table = { version = "=14.0.2", default-features = false }
+lance = { version = "=15.0.0", default-features = false }
+lance-core = { version = "=15.0.0", default-features = false }
+lance-file = { version = "=15.0.0", default-features = false }
+lance-index = { version = "=15.0.0", default-features = false }
+lance-io = { version = "=15.0.0", default-features = false }
+lance-table = { version = "=15.0.0", default-features = false }
+lance-tokenizer = { version = "=15.0.0", default-features = false }
+stop-words = "0.10.1"
 lazy_static = "1.5.1"
 libc = "0.2.191"
 cxx = "1"
 cxx-build = "1"
 libsystemd = "0.7.2"
-local-ip-address = "0.6.13"
+local-ip-address = "0.6.15"
 log = "0.4"
 memmap2 = "0.9.12"
 nixl-sys = { git = "https://github.com/houseme/nixl", rev = "cc636c83f13d692e85b67e55aed092413d16fb41" }
@@ -350,7 +380,7 @@ moka = { version = "0.12.16" }
 netif = "0.1.6"
 num_cpus = { version = "1.17.0" }
 nvml-wrapper = "0.13.0"
-object = { version = "=0.41.0", default-features = false }
+object = { version = "=0.41.1", default-features = false }
 object_store_lance = { package = "object_store", version = "=0.14.2", default-features = false }
 parking_lot = "0.13.0"
 same-file = "1.0.6"
@@ -359,38 +389,38 @@ percent-encoding = "2.3.2"
 # Server-side QR rendering for TOTP enrollment, so neither the console nor the
 # CLI needs its own QR encoder. No default features: the image/render backends
 # pull in an image stack this only needs SVG and text output from.
-qrcode-rs = { version = "2.2.1", default-features = false, features = ["std", "svg"] }
+qrcode-rs = { version = "2.2.3", default-features = false, features = ["std", "svg"] }
 pin-project-lite = "0.2.19"
 pretty_assertions = "1.4.1"
-rand = { version = "0.10.4" }
+rand = { version = "0.10.5" }
 ratelimit = "2.0.0"
 rayon = "1.12.0"
-rustfs-erasure-codec = { version = "9.1.0" }
+rustfs-erasure-codec = { version = "9.2.0" }
 reed-solomon-simd = "3.1.0"
 regex = { version = "1.13.2" }
 rumqttc = { package = "rumqttc-next", version = "0.34.0" }
-redis = { version = "1.8.3" }
+redis = { version = "1.8.5", default-features = false }
 rustify = { version = "0.7", default-features = false }
 rustix = { version = "1.1.6" }
 rust-embed = { version = "8.14.0" }
-rustc-hash = { version = "2.1.3" }
+rustc-hash = { version = "2.1.4" }
 serial_test = "4.0.1"
 shadow-rs = { default-features = false, version = "2.0.0" }
-siphasher = "1.0.4"
+siphasher = "1.0.5"
 smallvec = { version = "1.16.6" }
 compact_str = "0.10.0"
 snap = "1.1.2"
 starshard = { version = "2.4.2" }
 strum = { version = "0.28.0" }
-sync_wrapper = "1.0.2"
-sysinfo = "0.40.5"
+sync_wrapper = "1.0.3"
+sysinfo = { version = "0.40.5", default-features = false }
 temp-env = "0.3.6"
 tempfile = "3.27.0"
 test-case = "3.4.1"
 thiserror = "2.0.21"
 tracing = { version = "0.1.44" }
 tracing-appender = "0.2.5"
-tracing-core = "0.1.36"
+tracing-core = "0.1.37"
 tracing-error = "0.2.1"
 tracing-opentelemetry = { version = "0.34.0" }
 tracing-subscriber = { version = "0.3.23" }
@@ -400,18 +430,18 @@ urlencoding = "2.1.3"
 uuid = { version = "1.29.3" }
 vaultrs = { version = "0.8.0" }
 tar = "0.4.46"
-walkdir = "2.5.1"
+walkdir = "3.1.1"
 winapi-util = "0.1.11"
 windows = { version = "0.101.0" }
 windows-sys = "0.101.0"
 xxhash-rust = { version = "0.8.21" }
-zip = "9.9.0"
+zip = { version = "9.9.0", default-features = false, features = ["bzip2", "deflate-flate2-zlib-rs", "deflate64", "lzma", "ppmd", "time", "xz", "zstd"] }
 zstd = "0.14.5"
 
 # Observability and Metrics
 metrics = "0.25.1"
 metrics-util = "0.21"
-dial9 = { version = "0.5.9", default-features = false }
+dial9 = { version = "0.5.10", default-features = false }
 opentelemetry = { version = "0.33.1" }
 opentelemetry-appender-tracing = { version = "0.33.1" }
 opentelemetry-otlp = { version = "0.33.1" }
@@ -422,20 +452,20 @@ opentelemetry-stdout = { version = "0.33.2" }
 pyroscope = { version = "2.1.5" }
 
 # FTP and SFTP
-libunftp = { version = "0.25.1" }
-unftp-core = "0.1.1"
+libunftp = { version = "0.27.1", default-features = false }
+unftp-core = "0.1.2"
 suppaftp = { version = "13.1.0" }
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
-russh = { version = "0.65.4" }
+rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+russh = { version = "0.66.1" }
 russh-sftp = "4.0.0"
 
 # WebDAV
-dav-server = "0.12.0"
+dav-server = { version = "0.12.0", default-features = false }
 
 # Performance Analysis and Memory Profiling
-rustfs-mimalloc = { version = "0.7.6" }
-# Hotpath 0.33 infers type-qualified names for methods without explicit labels or impl_type.
-hotpath = { version = "=0.33.1", default-features = false }
+rustfs-mimalloc = { version = "0.8.0" }
+# Hotpath 0.33+ infers type-qualified names for methods without explicit labels or impl_type.
+hotpath = { version = "=0.34.0", default-features = false }
 # Snapshot testing for output format regression detection
 insta = { version = "1.49" }
 
@@ -455,6 +485,11 @@ debug = "line-tables-only"
 # To further speed up the process, completely disable debug information for dependencies.
 [profile.dev.package."*"]
 debug = false
+
+# CLI provenance tests hash the full debug binary on both sides of the export.
+[profile.dev.package.sha2]
+opt-level = 2
+
 # When you really need to debug, you can enable full debugging information using the `--profile debugging` option.
 [profile.debugging]
 inherits = "dev"
@@ -501,11 +536,20 @@ inherits = "release"
 debug = true
 strip = "none"
 
+# hotpath-cloud benchmarks: symbols for Callgrind, fast uncached builds.
+[profile.hotpath]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = "none"
+
 # Pin upstream fixes until compatible crates.io releases are available.
 [patch.crates-io]
 metrics = { path = "crates/metrics-compat" }
-# Remove after Hyper releases HTTP/2 Expect support (hyperium/hyper#4217).
+# See vendor/hyper/RUSTFS-PATCH.md for the HTTP/2 Expect and HTTP/1 ETag patches.
 hyper = { path = "vendor/hyper" }
+# Remove once lance-namespace-reqwest-client drops reqwest 0.12 / ring (only models::* are used).
+lance-namespace-reqwest-client = { path = "vendor/lance-namespace-reqwest-client" }
 # Remove once async-nats can use a published nkeys release with ed25519-dalek 3 (RUSTSEC-2026-0620).
 nkeys = { path = "vendor/nkeys" }
 # Remove after openidconnect releases an rsa >= 0.10 build (ramosbugs/openidconnect-rs#140).

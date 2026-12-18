@@ -622,6 +622,12 @@ impl NodeService for MinimalLockNodeService {
     ) -> Result<Response<rustfs_protos::proto_gen::node_service::DeleteVersionResponse>, Status> {
         Err(Status::unimplemented("lock-only test server"))
     }
+    async fn undo_failed_overwrite(
+        &self,
+        _request: Request<rustfs_protos::proto_gen::node_service::DeleteVersionRequest>,
+    ) -> Result<Response<rustfs_protos::proto_gen::node_service::DeleteVersionResponse>, Status> {
+        Err(Status::unimplemented("lock-only test server"))
+    }
     async fn pool_meta_native_recovery(
         &self,
         _request: Request<rustfs_protos::proto_gen::node_service::PoolMetaNativeRecoveryRequest>,
@@ -843,6 +849,13 @@ impl NodeService for MinimalLockNodeService {
         &self,
         _request: Request<rustfs_protos::proto_gen::node_service::LoadBucketMetadataRequest>,
     ) -> Result<Response<rustfs_protos::proto_gen::node_service::LoadBucketMetadataResponse>, Status> {
+        Err(Status::unimplemented("lock-only test server"))
+    }
+
+    async fn engine_call(
+        &self,
+        _request: Request<rustfs_protos::proto_gen::node_service::EngineCallRequest>,
+    ) -> Result<Response<rustfs_protos::proto_gen::node_service::EngineCallResponse>, Status> {
         Err(Status::unimplemented("lock-only test server"))
     }
 

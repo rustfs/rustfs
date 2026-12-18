@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{borrow::Borrow, collections::HashMap, fmt, sync::Arc};
 
-use super::replication_filemeta_boundary::metadata_keys;
 use crate::bucket::metadata::BucketMetadata;
 use rustfs_gateway_types::dto::Status;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
@@ -24,8 +23,8 @@ use time::OffsetDateTime;
 use tracing::error;
 
 use super::replication_config_boundary::{
-    ObjectOpts, ReplicationConfigurationExt as _, ReplicationRuleExt as _, invalid_replication_config_status_field,
-    legacy_role_target_arn, site_replication_rule_deployment_id,
+    ObjectOpts, ReplicationConfigurationExt as _, ReplicationRuleExt as _, effective_role_target_arn,
+    invalid_replication_config_status_field, site_replication_rule_deployment_id,
 };
 use super::replication_error_boundary::Result;
 use super::replication_filemeta_boundary::{
@@ -144,7 +143,7 @@ fn validate_delete_replication_config(
             )));
         }
 
-        let role = legacy_role_target_arn(&config.role).unwrap_or_default();
+        let role = effective_role_target_arn(config).unwrap_or_default();
         let mut role_destination = None;
         for rule in &config.rules {
             if rule.status.as_str() == Status::ENABLED.as_str() {
@@ -240,7 +239,7 @@ pub(crate) async fn load_delete_replication_config(
 
 #[allow(
     dead_code,
-    reason = "MinIO-parity replication surface with no caller in this port (backlog#1823)"
+    reason = "instance-scoped delete replication configuration lookup (backlog#1823)"
 )]
 pub(crate) async fn load_delete_replication_config_in(
     ctx: &ReplicationInstanceContext,
@@ -296,17 +295,19 @@ impl ReplicationConfig {
         )
     }
 
+    /// Evaluates existing-object resync using the object and its current admission decision.
     pub async fn resync(
         &self,
-        oi: ObjectInfo,
-        dsc: ReplicateDecision,
+        oi: impl Borrow<ObjectInfo>,
+        dsc: impl Borrow<ReplicateDecision>,
         status: &HashMap<String, ReplicationStatusType>,
     ) -> ResyncDecision {
         if self.is_empty() {
             return ResyncDecision::default();
         }
 
-        let mut dsc = dsc;
+        let oi = oi.borrow();
+        let dsc = dsc.borrow();
 
         if heal_uses_delete_replication_path(oi.delete_marker, &oi.version_purge_status) {
             if !dsc.targets_map.is_empty() {
@@ -334,30 +335,29 @@ impl ReplicationConfig {
                 return ResyncDecision::default();
             }
 
+            let mut dsc = ReplicateDecision::default();
             for (arn, replicate) in targets {
                 dsc.set(ReplicateTargetDecision::new(arn, replicate, false));
             }
 
-            return self.resync_internal(oi, dsc, status);
+            return self.resync_internal(oi, &dsc, status);
         }
-
-        let mut user_defined = (*oi.user_defined).clone();
-        user_defined.remove(metadata_keys::REPLICATION_STATUS);
 
         let dsc = must_replicate(
             oi.bucket.as_str(),
             &oi.name,
-            MustReplicateOptions::new(&user_defined, (*oi.user_tags).clone(), ReplicationType::ExistingObject, false),
+            MustReplicateOptions::new(&oi.user_defined, (*oi.user_tags).clone(), ReplicationType::ExistingObject, false)
+                .without_replication_status_header(),
         )
         .await;
 
-        self.resync_internal(oi, dsc, status)
+        self.resync_internal(oi, &dsc, status)
     }
 
     fn resync_internal(
         &self,
-        oi: ObjectInfo,
-        dsc: ReplicateDecision,
+        oi: &ObjectInfo,
+        dsc: &ReplicateDecision,
         status: &HashMap<String, ReplicationStatusType>,
     ) -> ResyncDecision {
         let Some(remotes) = self.remotes.as_ref() else {

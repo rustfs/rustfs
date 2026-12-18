@@ -30,6 +30,7 @@ use crate::disk::{
 };
 use crate::runtime::sources as runtime_sources;
 use bytes::Bytes;
+use futures::FutureExt as _;
 use metrics::counter;
 use rustfs_filemeta::{FileInfo, ObjectPartInfo, RawFileInfo};
 use rustfs_io_metrics::walk_metrics::LocalWalkGuard;
@@ -48,7 +49,11 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{io::AsyncWrite, sync::RwLock, time};
+use tokio::{
+    io::AsyncWrite,
+    sync::{RwLock, Semaphore},
+    time,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -79,6 +84,53 @@ const EVENT_DISK_RECOVERY_PROBE_STATE: &str = "disk_recovery_probe_state";
 const EVENT_DISK_TIMEOUT_POLICY_FALLBACK: &str = "disk_timeout_policy_fallback";
 const EVENT_DISK_OPERATION_SLOW: &str = "disk_operation_slow";
 const SLOW_DISK_OPERATION_THRESHOLD: Duration = Duration::from_secs(5);
+const LOCAL_DISK_ID_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const LOCAL_DISK_ID_STALL_FAILURE_DELAY: Duration = Duration::from_secs(2);
+const LOCAL_DISK_MAX_IN_FLIGHT_OPS: usize = 128;
+const LOCAL_DISK_SLOT_ACQUIRE_STALL_TIMEOUT: Duration = Duration::from_millis(500);
+const LOCAL_DISK_ABANDONED_OP_COOLDOWN: Duration = Duration::from_millis(500);
+/// Maximum acceptable latency for a local disk recovery probe (write + read + delete).
+/// A healthy XFS/NVMe/HDD probe finishes in <50ms, whereas an 800ms `dm-delay` drive takes
+/// ~2400ms across the 3-op probe. Rejecting slow probes prevents `Offline -> Online` flapping.
+const LOCAL_DISK_RECOVERY_PROBE_MAX_LATENCY: Duration = Duration::from_millis(1_200);
+
+struct DiskOpSlotGuard {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    started: Instant,
+    completed: bool,
+    health: Arc<DiskHealthTracker>,
+    completed_before: u64,
+}
+
+impl Drop for DiskOpSlotGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        // Future was cancelled or timed out before completing. If it ran long enough
+        // to have entered blocking filesystem I/O and no sibling op progressed,
+        // briefly retain its slot permit so cancelled callers cannot pump unbounded
+        // blocking threads into a hung local drive.
+        if self.started.elapsed() >= Duration::from_millis(150)
+            && self.health.completed_ops() == self.completed_before
+            && let Some(permit) = self.permit.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let health = Arc::clone(&self.health);
+            let completed_before = self.completed_before;
+            handle.spawn(async move {
+                let _permit = permit;
+                let deadline = time::Instant::now() + LOCAL_DISK_ABANDONED_OP_COOLDOWN;
+                while time::Instant::now() < deadline {
+                    if health.completed_ops() > completed_before || health.is_faulty() {
+                        break;
+                    }
+                    time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+        }
+    }
+}
 
 fn warn_slow_disk_operation(endpoint: &Endpoint, op: &'static str, elapsed: Duration) {
     warn!(
@@ -412,6 +464,14 @@ tokio::task_local! {
     pub(crate) static DISK_INFO_PROBE_DELAY_FOR_TEST: Duration;
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct DiskIdProbeCompletionPause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    finished: tokio::sync::oneshot::Sender<()>,
+}
+
 fn get_drive_timeout_profile() -> DriveTimeoutProfile {
     #[cfg(test)]
     {
@@ -544,6 +604,15 @@ impl DiskStoreRenameDataExt for LocalDiskWrapper {
 }
 
 impl LocalDiskWrapper {
+    pub(crate) async fn read_all_control_metadata(&self, volume: &str, path: &str) -> Result<Bytes> {
+        self.track_disk_health_with_op(
+            "read_all",
+            || async { self.disk.read_all(volume, path).await },
+            get_drive_metadata_timeout(),
+        )
+        .await
+    }
+
     pub(in crate::disk) async fn delete_version_with_namespace_owner(
         &self,
         volume: &str,
@@ -557,10 +626,9 @@ impl LocalDiskWrapper {
             "delete_version",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(
-                    self.disk
-                        .delete_version_with_namespace_owner(volume, path, fi, force_del_marker, opts, namespace_owner),
-                )
+                self.disk
+                    .delete_version_with_namespace_owner(volume, path, fi, force_del_marker, opts, namespace_owner)
+                    .boxed()
             },
             get_max_timeout_duration(),
         )
@@ -577,7 +645,7 @@ impl LocalDiskWrapper {
         self.track_cleanup_mutation(
             "delete",
             DiskMetricMutation::Delete,
-            || async { Box::pin(self.cleanup_delete(volume, path, opts, namespace_owner)).await },
+            || async { self.cleanup_delete(volume, path, opts, namespace_owner).boxed().await },
             get_max_timeout_duration(),
         )
         .await
@@ -596,11 +664,10 @@ impl LocalDiskWrapper {
             DiskMetricMutation::Delete,
             || async {
                 // Preserve the old DiskAPI future's boxing boundary.
-                Box::pin(
-                    self.disk
-                        .undo_write_with_namespace_owner(volume, path, fi, opts, namespace_owner),
-                )
-                .await
+                self.disk
+                    .undo_write_with_namespace_owner(volume, path, fi, opts, namespace_owner)
+                    .boxed()
+                    .await
             },
             get_max_timeout_duration(),
         )
@@ -644,53 +711,65 @@ impl LocalDiskWrapper {
             namespace_owner,
             ..
         } = guards;
+        let Some(external_guard) = external_guard else {
+            return self
+                .track_rename_observation(
+                    (src_volume, src_path),
+                    fi.clone(),
+                    (dst_volume, dst_path),
+                    namespace_owner,
+                    get_max_timeout_duration(),
+                )
+                .await;
+        };
+
         let operation = self.clone();
         let src_volume = src_volume.to_owned();
         let src_path = src_path.to_owned();
         let fi = fi.clone();
         let dst_volume = dst_volume.to_owned();
         let dst_path = dst_path.to_owned();
-        let timeout_duration = if external_guard.is_some() {
-            // A fenced mutation owns the publication guard until the storage
-            // operation returns. Timing out this waiter would cancel the
-            // LocalDisk future while a spawn_blocking namespace syscall could
-            // still be committing, reopening the movement window. The caller
-            // may drop its waiter; the owned task drains the mutation.
-            Duration::ZERO
-        } else {
-            get_max_timeout_duration()
-        };
-        let observed = run_owned_mutation(external_guard, move || async move {
-            let mut rejected_before_publication = false;
-            let result = operation
-                .track_disk_health_mutation(
-                    "rename_data",
-                    DiskMetricMutation::Write,
-                    || async {
-                        // Preserve the former DiskAPI future's single boxing boundary.
-                        let observed = Box::pin(operation.disk.rename_data_observed(
-                            &src_volume,
-                            &src_path,
-                            &fi,
-                            &dst_volume,
-                            &dst_path,
-                            namespace_owner,
-                        ))
-                        .await;
-                        rejected_before_publication = observed.rejected_before_publication();
-                        observed.result
-                    },
-                    timeout_duration,
-                )
-                .await;
-            // Health tracking must observe the real disk error, not an Ok tuple.
-            Ok(super::RenameDataObservation {
-                result,
-                rejected_before_publication,
-            })
+        // The owned operation must keep the movement guard until physical I/O returns.
+        let observed = run_owned_mutation(Some(external_guard), move || async move {
+            Ok(operation
+                .track_rename_observation((&src_volume, &src_path), fi, (&dst_volume, &dst_path), namespace_owner, Duration::ZERO)
+                .await)
         })
         .await;
         observed.unwrap_or_else(|error| super::RenameDataObservation::unknown(Err(error)))
+    }
+
+    async fn track_rename_observation(
+        &self,
+        source: (&str, &str),
+        fi: FileInfo,
+        destination: (&str, &str),
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        timeout_duration: Duration,
+    ) -> super::RenameDataObservation {
+        let mut rejected_before_publication = false;
+        let result = self
+            .track_disk_health_mutation(
+                "rename_data",
+                DiskMetricMutation::Write,
+                || async {
+                    // Preserve the former DiskAPI future's single boxing boundary.
+                    let observed = self
+                        .disk
+                        .rename_data_observed(source.0, source.1, fi, destination.0, destination.1, namespace_owner)
+                        .boxed()
+                        .await;
+                    rejected_before_publication = observed.rejected_before_publication();
+                    observed.result
+                },
+                timeout_duration,
+            )
+            .await;
+        // Health tracking must observe the real disk error, not an Ok tuple.
+        super::RenameDataObservation {
+            result,
+            rejected_before_publication,
+        }
     }
 }
 
@@ -841,11 +920,119 @@ pub struct DiskHealthTracker {
     pub last_capacity_probe_unix_secs: AtomicI64,
     /// Authoritative atomically published runtime/status pair.
     state_snapshot: AtomicU64,
+    /// Monotonic counter incremented on every non-Online -> Online transition.
+    online_recovery_epoch: AtomicU64,
+    /// Number of active local `monitor_disk_status` tasks managing recovery hysteresis.
+    recovery_monitors_active: AtomicU32,
     transition_lock: std::sync::Mutex<()>,
+    /// Cancellation token cancelled whenever this disk enters `DISK_HEALTH_FAULTY`,
+    /// replaced with a fresh token once the drive recovers. Allows streaming writers
+    /// to wake immediately when a single disk faults (including `Nx1` topologies).
+    faulty_token: std::sync::Mutex<tokio_util::sync::CancellationToken>,
     /// Last authenticated peer boot epoch observed while this drive was Online.
     last_online_boot_epoch: std::sync::Mutex<Option<Uuid>>,
     #[cfg(test)]
     test_forced_offline: AtomicBool,
+}
+
+#[derive(Debug)]
+pub(crate) struct LocalRecoveryMonitorGuard {
+    health: Arc<DiskHealthTracker>,
+}
+
+impl LocalRecoveryMonitorGuard {
+    fn enter(health: Arc<DiskHealthTracker>) -> Self {
+        health.recovery_monitors_active.fetch_add(1, Ordering::AcqRel);
+        Self { health }
+    }
+}
+
+impl Drop for LocalRecoveryMonitorGuard {
+    fn drop(&mut self) {
+        self.health.recovery_monitors_active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalDiskRecoveryProbeOutcome {
+    RecoveredOnline,
+    ProgressedReturning,
+    DegradedSlow,
+    StillFaulty,
+    YieldToReconnect,
+}
+
+fn apply_local_disk_recovery_probe_outcome(
+    health: &DiskHealthTracker,
+    endpoint: &Endpoint,
+    probe_result: Result<()>,
+    probe_elapsed: Duration,
+    max_probe_latency: Duration,
+) -> LocalDiskRecoveryProbeOutcome {
+    match probe_result {
+        Ok(()) if probe_elapsed > max_probe_latency => {
+            health.mark_failure(endpoint, "recovery_probe_slow");
+            warn!(
+                event = EVENT_DISK_RECOVERY_PROBE_STATE,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_DISK,
+                endpoint = %endpoint,
+                state = "still_degraded",
+                probe_elapsed_ms = u64::try_from(probe_elapsed.as_millis()).unwrap_or(u64::MAX),
+                max_probe_latency_ms = u64::try_from(max_probe_latency.as_millis()).unwrap_or(u64::MAX),
+                "Disk recovery probe exceeded latency ceiling; keeping disk quarantined"
+            );
+            LocalDiskRecoveryProbeOutcome::DegradedSlow
+        }
+        Ok(()) => {
+            let state_before = health.runtime_state();
+            let is_online = health.mark_recovery_success(endpoint, "recovery_probe_success");
+            info!(
+                event = EVENT_DISK_RECOVERY_PROBE_STATE,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_DISK,
+                endpoint = %endpoint,
+                state = "probe_succeeded",
+                previous_state = ?state_before,
+                probe_elapsed_ms = u64::try_from(probe_elapsed.as_millis()).unwrap_or(u64::MAX),
+                "Disk recovery probe state changed"
+            );
+            if is_online {
+                info!(
+                    event = EVENT_DISK_RECOVERY_PROBE_STATE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_DISK,
+                    endpoint = %endpoint,
+                    state = "online",
+                    "Disk recovery probe restored disk online"
+                );
+                LocalDiskRecoveryProbeOutcome::RecoveredOnline
+            } else {
+                LocalDiskRecoveryProbeOutcome::ProgressedReturning
+            }
+        }
+        Err(e) => {
+            health.mark_failure(endpoint, "recovery_probe_failed");
+            let yield_to_reconnect = matches!(
+                e,
+                DiskError::DiskNotFound | DiskError::UnformattedDisk | DiskError::VolumeNotFound | DiskError::CorruptedFormat
+            );
+            warn!(
+                event = EVENT_DISK_RECOVERY_PROBE_STATE,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_DISK,
+                endpoint = %endpoint,
+                state = if yield_to_reconnect { "yield_to_reconnect" } else { "still_faulty" },
+                error = ?e,
+                "Disk recovery probe detected disk still faulty"
+            );
+            if yield_to_reconnect {
+                LocalDiskRecoveryProbeOutcome::YieldToReconnect
+            } else {
+                LocalDiskRecoveryProbeOutcome::StillFaulty
+            }
+        }
+    }
 }
 
 fn pack_health_state(runtime_state: RuntimeDriveHealthState, status: u32) -> u64 {
@@ -1169,7 +1356,7 @@ impl DiskOperationMetrics {
         self.record_latency_atomic(now_sec, elapsed);
     }
 
-    #[allow(dead_code, reason = "metrics roll-up with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "combined call-count and latency update (backlog#1823)")]
     fn record(&mut self, now_sec: u64, elapsed: Duration) {
         self.record_call();
         self.record_latency(now_sec, elapsed);
@@ -1295,7 +1482,10 @@ impl DiskHealthTracker {
             last_capacity_free: AtomicU64::new(0),
             last_capacity_probe_unix_secs: AtomicI64::new(0),
             state_snapshot: AtomicU64::new(pack_health_state(RuntimeDriveHealthState::Online, DISK_HEALTH_OK)),
+            online_recovery_epoch: AtomicU64::new(0),
+            recovery_monitors_active: AtomicU32::new(0),
             transition_lock: std::sync::Mutex::new(()),
+            faulty_token: std::sync::Mutex::new(tokio_util::sync::CancellationToken::new()),
             last_online_boot_epoch: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_forced_offline: AtomicBool::new(false),
@@ -1374,11 +1564,39 @@ impl DiskHealthTracker {
         unpack_health_state(self.state_snapshot.load(Ordering::Acquire)).1 == DISK_HEALTH_FAULTY
     }
 
+    /// Returns a cancellation token cancelled as soon as this disk transitions into
+    /// `DISK_HEALTH_FAULTY` (and already cancelled if currently faulty). A fresh
+    /// uncancelled token is issued once the drive recovers.
+    pub(crate) fn faulty_token(&self) -> tokio_util::sync::CancellationToken {
+        self.faulty_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn is_recovery_monitor_active(&self) -> bool {
+        self.recovery_monitors_active.load(Ordering::Acquire) > 0
+    }
+
     fn publish_state(&self, runtime_state: RuntimeDriveHealthState, status: u32) {
-        self.state_snapshot
-            .store(pack_health_state(runtime_state, status), Ordering::Release);
+        let prev_state = unpack_health_state(
+            self.state_snapshot
+                .swap(pack_health_state(runtime_state, status), Ordering::AcqRel),
+        )
+        .0;
         self.runtime_state.store(runtime_state as u32, Ordering::Release);
         self.status.store(status, Ordering::Release);
+        {
+            let mut token = self.faulty_token.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if status == DISK_HEALTH_FAULTY {
+                token.cancel();
+            } else if token.is_cancelled() {
+                *token = tokio_util::sync::CancellationToken::new();
+            }
+        }
+        if prev_state != RuntimeDriveHealthState::Online && runtime_state == RuntimeDriveHealthState::Online {
+            self.online_recovery_epoch.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Set disk as faulty
@@ -1424,6 +1642,10 @@ impl DiskHealthTracker {
 
     pub fn runtime_state(&self) -> RuntimeDriveHealthState {
         unpack_health_state(self.state_snapshot.load(Ordering::Acquire)).0
+    }
+
+    pub fn online_recovery_epoch(&self) -> u64 {
+        self.online_recovery_epoch.load(Ordering::Acquire)
     }
 
     pub fn offline_duration(&self) -> Option<Duration> {
@@ -1786,6 +2008,14 @@ pub struct LocalDiskWrapper {
     retired: CancellationToken,
     /// Disk ID for stale checking
     disk_id: Arc<RwLock<Option<Uuid>>>,
+    /// Single-flight gate for `format.json` identity probes so a hung mount never
+    /// accumulates blocking threads across repeated `is_online()` / stale checks.
+    disk_id_probe_gate: Arc<Semaphore>,
+    #[cfg(test)]
+    disk_id_probe_completion_pause: Arc<std::sync::Mutex<Option<DiskIdProbeCompletionPause>>>,
+    /// Per-drive foreground concurrency cap so a hung local mount cannot spawn
+    /// unbounded Tokio blocking threads under sustained traffic.
+    in_flight_ops_gate: Arc<Semaphore>,
     /// Timeout policy for scanner-sensitive operations, loaded once on wrapper initialization.
     timeout_health_policy: TimeoutHealthPolicy,
     #[cfg(test)]
@@ -1999,6 +2229,10 @@ impl LocalDiskWrapper {
             cancel_token: CancellationToken::new(),
             retired: CancellationToken::new(),
             disk_id: Arc::new(RwLock::new(None)),
+            disk_id_probe_gate: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            disk_id_probe_completion_pause: Arc::new(std::sync::Mutex::new(None)),
+            in_flight_ops_gate: Arc::new(Semaphore::new(LOCAL_DISK_MAX_IN_FLIGHT_OPS)),
             timeout_health_policy: get_drive_timeout_health_policy(),
             #[cfg(test)]
             force_v1_multipart_source_only: Arc::new(AtomicBool::new(false)),
@@ -2226,11 +2460,16 @@ impl LocalDiskWrapper {
         page.finish()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metadata_path_too_long(&self, bucket: &str, key: &str) -> bool {
+        self.disk.metadata_path_too_long(bucket, key)
+    }
+
     pub fn get_object_path_if_local(&self, volume: &str, path: &str) -> crate::disk::error::Result<std::path::PathBuf> {
         self.disk.get_object_path(volume, path)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, feature = "test-util"))]
     pub(crate) fn get_object_path_for_io(&self, volume: &str, path: &str) -> crate::disk::error::Result<std::path::PathBuf> {
         self.disk.get_object_path_for_io(volume, path)
     }
@@ -2245,6 +2484,10 @@ impl LocalDiskWrapper {
 
     pub fn runtime_state(&self) -> RuntimeDriveHealthState {
         self.health.runtime_state()
+    }
+
+    pub fn online_recovery_epoch(&self) -> u64 {
+        self.health.online_recovery_epoch()
     }
 
     pub(crate) fn is_faulty(&self) -> bool {
@@ -2354,18 +2597,37 @@ impl LocalDiskWrapper {
         self.retired.child_token()
     }
 
+    /// Returns `true` when this local disk wrapper is actively quarantined under
+    /// its own recovery monitor (`monitor_disk_status`). Periodic reconnect
+    /// sweeps must skip closing/recreating the wrapper so recovery hysteresis is
+    /// preserved and a gray-failing drive cannot flap `Offline -> Online`.
+    pub(crate) fn is_fault_recovery_active(&self) -> bool {
+        !self.retired.is_cancelled()
+            && !self.cancel_token.is_cancelled()
+            && self.health.is_faulty()
+            && self.health.is_recovery_monitor_active()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enter_fault_recovery_monitor_for_test(&self) -> LocalRecoveryMonitorGuard {
+        self.health.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+        LocalRecoveryMonitorGuard::enter(Arc::clone(&self.health))
+    }
+
+    fn spawn_local_recovery_monitor(disk: Arc<LocalDisk>, health: Arc<DiskHealthTracker>, cancel_token: CancellationToken) {
+        health.increment_waiting();
+        let monitor_guard = LocalRecoveryMonitorGuard::enter(Arc::clone(&health));
+        tokio::spawn(async move {
+            Self::monitor_disk_status(disk, health, cancel_token, monitor_guard).await;
+        });
+    }
+
     fn spawn_recovery_monitor_if_needed(&self) {
         if !self.health_check {
             return;
         }
 
-        self.health.increment_waiting();
-        let health = Arc::clone(&self.health);
-        let disk = Arc::clone(&self.disk);
-        let cancel_token = self.cancel_token.clone();
-        tokio::spawn(async move {
-            Self::monitor_disk_status(disk, health, cancel_token).await;
-        });
+        Self::spawn_local_recovery_monitor(Arc::clone(&self.disk), Arc::clone(&self.health), self.cancel_token.clone());
     }
 
     /// Monitor disk writability periodically
@@ -2418,15 +2680,7 @@ impl LocalDiskWrapper {
                             "Disk health check marked disk faulty"
                         );
 
-                        health.increment_waiting(); // Balance the increment from failed operation
-
-                        let health_clone = Arc::clone(&health);
-                        let disk_clone = disk.clone();
-                        let cancel_clone = cancel_token.clone();
-
-                        tokio::spawn(async move {
-                            Self::monitor_disk_status(disk_clone, health_clone, cancel_clone).await;
-                        });
+                        Self::spawn_local_recovery_monitor(disk.clone(), Arc::clone(&health), cancel_token.clone());
                     }
                 }
             }
@@ -2513,11 +2767,17 @@ impl LocalDiskWrapper {
     }
 
     /// Monitor disk status and try to bring it back online
-    async fn monitor_disk_status(disk: Arc<LocalDisk>, health: Arc<DiskHealthTracker>, cancel_token: CancellationToken) {
+    async fn monitor_disk_status(
+        disk: Arc<LocalDisk>,
+        health: Arc<DiskHealthTracker>,
+        cancel_token: CancellationToken,
+        _monitor_guard: LocalRecoveryMonitorGuard,
+    ) {
         let check_every = get_drive_returning_probe_interval();
         let active_check_timeout = get_drive_active_check_timeout();
 
         let mut interval = time::interval(check_every);
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
@@ -2530,7 +2790,8 @@ impl LocalDiskWrapper {
                     }
 
                     let test_obj = format!("health-check-{}", Uuid::new_v4());
-                    match Self::perform_health_check(
+                    let probe_started = Instant::now();
+                    let probe_result = Self::perform_health_check(
                         disk.clone(),
                         &TEST_BUCKET,
                         &test_obj,
@@ -2538,48 +2799,156 @@ impl LocalDiskWrapper {
                         false,
                         active_check_timeout,
                     )
-                    .await
-                    {
-                        Ok(_) => {
-                            let state_before = health.runtime_state();
-                            let is_online = health.mark_recovery_success(&disk.endpoint(), "recovery_probe_success");
-                            info!(
-                                event = EVENT_DISK_RECOVERY_PROBE_STATE,
-                                component = LOG_COMPONENT_ECSTORE,
-                                subsystem = LOG_SUBSYSTEM_DISK,
-                                endpoint = %disk.endpoint(),
-                                state = "probe_succeeded",
-                                previous_state = ?state_before,
-                                "Disk recovery probe state changed"
-                            );
-                            if !is_online {
-                                continue;
-                            }
-                            info!(
-                                event = EVENT_DISK_RECOVERY_PROBE_STATE,
-                                component = LOG_COMPONENT_ECSTORE,
-                                subsystem = LOG_SUBSYSTEM_DISK,
-                                endpoint = %disk.endpoint(),
-                                state = "online",
-                                "Disk recovery probe restored disk online"
-                            );
+                    .await;
+                    let probe_elapsed = probe_started.elapsed();
+                    match apply_local_disk_recovery_probe_outcome(
+                        &health,
+                        &disk.endpoint(),
+                        probe_result,
+                        probe_elapsed,
+                        LOCAL_DISK_RECOVERY_PROBE_MAX_LATENCY,
+                    ) {
+                        LocalDiskRecoveryProbeOutcome::RecoveredOnline
+                        | LocalDiskRecoveryProbeOutcome::YieldToReconnect => {
                             health.decrement_waiting();
                             return;
                         }
-                        Err(e) => {
-                            health.mark_failure(&disk.endpoint(), "recovery_probe_failed");
-                            warn!(
-                                event = EVENT_DISK_RECOVERY_PROBE_STATE,
-                                component = LOG_COMPONENT_ECSTORE,
-                                subsystem = LOG_SUBSYSTEM_DISK,
-                                endpoint = %disk.endpoint(),
-                                state = "still_faulty",
-                                error = ?e,
-                                "Disk recovery probe detected disk still faulty"
-                            );
+                        LocalDiskRecoveryProbeOutcome::ProgressedReturning
+                        | LocalDiskRecoveryProbeOutcome::DegradedSlow
+                        | LocalDiskRecoveryProbeOutcome::StillFaulty => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bound `LocalDisk::get_disk_id()` with a short timeout and single-flight permit so
+    /// a hung local mount cannot stall `is_online()` or spawn unbounded blocking threads.
+    async fn get_disk_id_bounded(&self, timeout_duration: Duration, fallback_to_cached_on_timeout: bool) -> Result<Option<Uuid>> {
+        let cached_id = {
+            let format_info = self.disk.format_info.read().await;
+            let id = format_info.id;
+            if format_info.file_info.is_some()
+                && id.is_some()
+                && let Some(last_check) = format_info.last_check
+                && last_check.unix_timestamp() + 1 >= ::time::OffsetDateTime::now_utc().unix_timestamp()
+            {
+                return Ok(id);
+            }
+            id
+        };
+
+        let permit = match self.disk_id_probe_gate.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                // Another identity probe is already running (or stalled in kernel I/O).
+                // Avoid queuing extra blocking threads; return cached identity if allowed.
+                if fallback_to_cached_on_timeout {
+                    let fallback = match cached_id {
+                        Some(id) => Some(id),
+                        None => *self.disk_id.read().await,
+                    };
+                    if fallback.is_some() {
+                        return Ok(fallback);
+                    }
+                }
+                match time::timeout(timeout_duration, self.disk_id_probe_gate.clone().acquire_owned()).await {
+                    Ok(Ok(permit)) => {
+                        let format_info = self.disk.format_info.read().await;
+                        if format_info.file_info.is_some()
+                            && format_info.id.is_some()
+                            && let Some(last_check) = format_info.last_check
+                            && last_check.unix_timestamp() + 1 >= ::time::OffsetDateTime::now_utc().unix_timestamp()
+                        {
+                            return Ok(format_info.id);
+                        }
+                        drop(format_info);
+                        permit
+                    }
+                    _ => {
+                        if fallback_to_cached_on_timeout {
+                            let fallback = match cached_id {
+                                Some(id) => Some(id),
+                                None => *self.disk_id.read().await,
+                            };
+                            if fallback.is_some() {
+                                return Ok(fallback);
+                            }
+                        }
+                        return Err(DiskError::Timeout);
+                    }
+                }
+            }
+        };
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let disk = Arc::clone(&self.disk);
+        let health = Arc::clone(&self.health);
+        let health_check = self.health_check;
+        let cancel_token = self.cancel_token.clone();
+        let resource_unit = current_resource_unit();
+        let completed_before = health.completed_ops();
+        #[cfg(test)]
+        let completion_pause = self
+            .disk_id_probe_completion_pause
+            .lock()
+            .expect("probe completion hook lock")
+            .take();
+        tokio::spawn(async move {
+            let res = with_optional_resource_unit(resource_unit, async move {
+                let _permit = permit;
+                let probe = disk.get_disk_id();
+                tokio::pin!(probe);
+                let mut stall_marks = 0u32;
+                let stall_limit = get_drive_suspect_failure_threshold();
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut probe => break res,
+                        _ = time::sleep(LOCAL_DISK_ID_STALL_FAILURE_DELAY), if stall_marks < stall_limit => {
+                            stall_marks += 1;
+                            if health.mark_failure_unless_progressed(
+                                &disk.endpoint(),
+                                "disk_id_probe_stalled",
+                                completed_before,
+                            ) == Some(true)
+                                && health_check
+                                && !cancel_token.is_cancelled()
+                            {
+                                Self::spawn_local_recovery_monitor(
+                                    Arc::clone(&disk),
+                                    Arc::clone(&health),
+                                    cancel_token.clone(),
+                                );
+                            }
                         }
                     }
                 }
+            })
+            .await;
+            let _ = tx.send(res);
+            #[cfg(test)]
+            if let Some(pause) = completion_pause {
+                let _ = pause.arrived.send(());
+                let _ = pause.release.await;
+                let _ = pause.finished.send(());
+            }
+        });
+
+        match time::timeout(timeout_duration, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(DiskError::Unexpected),
+            Err(_) => {
+                if fallback_to_cached_on_timeout {
+                    let fallback = match cached_id {
+                        Some(id) => Some(id),
+                        None => *self.disk_id.read().await,
+                    };
+                    if fallback.is_some() {
+                        return Ok(fallback);
+                    }
+                }
+                Err(DiskError::Timeout)
             }
         }
     }
@@ -2590,7 +2959,7 @@ impl LocalDiskWrapper {
             return Ok(());
         };
 
-        let stored_disk_id = match self.disk.get_disk_id().await? {
+        let stored_disk_id = match self.get_disk_id_bounded(LOCAL_DISK_ID_PROBE_TIMEOUT, true).await? {
             Some(id) => id,
             None => return Ok(()), // Empty disk ID is allowed during initialization
         };
@@ -2804,11 +3173,12 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .delete_recovery_settle(volume, object, transaction, expected_fingerprint, action, namespace_owner)
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -2858,11 +3228,12 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .try_publish_prepared_delete_local_with_budget(volume, object, transaction, namespace_owner, work_budget)
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -2884,7 +3255,7 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .try_finish_and_finalize_prepared_delete_local_with_budget(
                             volume,
@@ -2896,7 +3267,8 @@ impl LocalDiskWrapper {
                             published_state,
                         )
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -2914,11 +3286,12 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .try_publish_prepared_delete_batch_local_with_budget(volume, items, namespace_owner, work_budget)
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -2937,7 +3310,7 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .try_finish_and_finalize_prepared_delete_batch_local_with_budget(
                             volume,
@@ -2947,7 +3320,8 @@ impl LocalDiskWrapper {
                             published_states,
                         )
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -3119,12 +3493,6 @@ impl LocalDiskWrapper {
             return Err(DiskError::FaultyDisk);
         }
 
-        // Check if disk is stale
-        if let Err(err) = self.check_disk_stale().await {
-            self.metrics.record_availability_error();
-            return Err(err);
-        }
-
         let completed_before = self.health.completed_ops();
         let started = Instant::now();
 
@@ -3145,42 +3513,109 @@ impl LocalDiskWrapper {
             timeout
         };
 
-        let io_permit = match timeout.deadline() {
-            Some(deadline) if matches!(timeout, DiskOperationTimeout::Deadline(_)) => {
-                if deadline <= time::Instant::now() {
-                    self.metrics.record_operation_latency(op, started.elapsed());
-                    self.metrics.record_timeout_error();
-                    return Err(DiskError::Timeout);
-                }
-                match time::timeout_at(deadline, self.acquire_disk_io_permit()).await {
-                    Ok(res) => res?,
-                    Err(_) => {
-                        self.metrics.record_operation_latency(op, started.elapsed());
-                        self.metrics.record_timeout_error();
-                        return Err(DiskError::Timeout);
+        // Bound concurrent blocking operations per local drive so a hung XFS mount
+        // cannot accumulate unbounded Tokio blocking threads under traffic.
+        // Fast path: avoid Tokio timer-wheel registration and deadline clock reads when a slot is free.
+        let slot_permit = match self.in_flight_ops_gate.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(tokio::sync::TryAcquireError::Closed) => return Err(DiskError::FaultyDisk),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                let overall_deadline = timeout.deadline();
+                let mut last_completed = completed_before;
+                loop {
+                    let remaining_budget =
+                        overall_deadline.map(|deadline| deadline.saturating_duration_since(time::Instant::now()));
+                    if remaining_budget.is_some_and(|rem| rem.is_zero()) {
+                        break None;
+                    }
+                    let wait = remaining_budget.map_or(LOCAL_DISK_SLOT_ACQUIRE_STALL_TIMEOUT, |rem| {
+                        rem.min(LOCAL_DISK_SLOT_ACQUIRE_STALL_TIMEOUT)
+                    });
+                    match time::timeout(wait, self.in_flight_ops_gate.clone().acquire_owned()).await {
+                        Ok(Ok(permit)) => break Some(permit),
+                        Ok(Err(_)) => return Err(DiskError::FaultyDisk),
+                        Err(_) => {
+                            let now_completed = self.health.completed_ops();
+                            if now_completed > last_completed && !self.health.is_faulty() {
+                                last_completed = now_completed;
+                                continue;
+                            }
+                            break None;
+                        }
                     }
                 }
             }
-            _ => self.acquire_disk_io_permit().await?,
+        };
+        let Some(slot_permit) = slot_permit else {
+            self.metrics.record_operation_latency(op, started.elapsed());
+            self.metrics.record_timeout_error();
+            if timeout_health_action == TimeoutHealthAction::MarkFailure
+                && self
+                    .health
+                    .mark_failure_unless_progressed(&self.endpoint(), "operation_slot_timeout", completed_before)
+                    == Some(true)
+            {
+                self.spawn_recovery_monitor_if_needed();
+            }
+            counter!(
+                "rustfs_drive_op_timeout_total",
+                "endpoint" => self.endpoint().to_string(),
+                "op" => op.to_string()
+            )
+            .increment(1);
+            warn!(
+                event = EVENT_DISK_HEALTH_CHECK_FAILED,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_DISK,
+                endpoint = %self.endpoint(),
+                op,
+                timeout_ms = started.elapsed().as_millis(),
+                reason = "operation_slot_timeout",
+                "Disk operation timed out waiting for local drive I/O slot"
+            );
+            return Err(DiskError::Timeout);
+        };
+        let mut slot_guard = DiskOpSlotGuard {
+            permit: Some(slot_permit),
+            started,
+            completed: false,
+            health: Arc::clone(&self.health),
+            completed_before,
         };
 
-        // Record operation start
-        self.health.last_started.store(current_unix_nanos(), Ordering::Relaxed);
-        let _waiting_guard = self.health.waiting_guard();
-        let _metric_waiting_guard = self.metrics.waiting_guard();
-        let operation = observe_disk_operation(|| self.endpoint(), op, boxed_disk_operation(operation, io_permit));
+        if self.health.is_faulty() {
+            slot_guard.completed = true;
+            self.metrics.record_availability_error();
+            return Err(DiskError::FaultyDisk);
+        }
+
+        let run_operation = async {
+            // Check if disk is stale inside the timeout so a hung filesystem cannot
+            // bypass operation deadlines.
+            self.check_disk_stale().await?;
+
+            let io_permit = self.acquire_disk_io_permit().await?;
+
+            // Record operation start
+            self.health.last_started.store(current_unix_nanos(), Ordering::Relaxed);
+            let _waiting_guard = self.health.waiting_guard();
+            let _metric_waiting_guard = self.metrics.waiting_guard();
+            let operation = observe_disk_operation(|| self.endpoint(), op, boxed_disk_operation(operation, io_permit));
+            operation.await
+        };
 
         // Raw discovery carries its original deadline through both admission
         // stages. Other operations retain their existing per-stage budgets.
         let result = match timeout {
-            DiskOperationTimeout::PerStage(duration) if duration.is_zero() => Some(operation.await),
-            DiskOperationTimeout::PerStage(duration) => time::timeout(duration, operation).await.ok(),
+            DiskOperationTimeout::PerStage(duration) if duration.is_zero() => Some(run_operation.await),
+            DiskOperationTimeout::PerStage(duration) => time::timeout(duration, run_operation).await.ok(),
             DiskOperationTimeout::Deadline(deadline) if deadline <= time::Instant::now() => None,
-            DiskOperationTimeout::Deadline(deadline) => time::timeout_at(deadline, operation).await.ok(),
+            DiskOperationTimeout::Deadline(deadline) => time::timeout_at(deadline, run_operation).await.ok(),
         };
 
         match result {
             Some(operation_result) => {
+                slot_guard.completed = true;
                 self.metrics.record_operation_latency(op, started.elapsed());
                 self.record_result_error_metrics(&operation_result);
                 // Log success; the waiting guard balances every exit path.
@@ -3473,7 +3908,8 @@ impl DiskAPI for LocalDiskWrapper {
     }
 
     async fn get_disk_id(&self) -> Result<Option<Uuid>> {
-        self.with_native_resources(self.disk.get_disk_id()).await?
+        self.with_native_resources(self.get_disk_id_bounded(LOCAL_DISK_ID_PROBE_TIMEOUT, true))
+            .await?
     }
 
     async fn set_disk_id(&self, id: Option<Uuid>) -> Result<()> {
@@ -3506,6 +3942,53 @@ impl DiskAPI for LocalDiskWrapper {
             self.metrics.record_operation_call("disk_info");
             self.metrics.record_availability_error();
             return Err(DiskError::FaultyDisk);
+        }
+
+        // Fast path for cached `disk_info` (`!opts.fresh_capacity`, BUG-NEW-20):
+        // `LocalDisk::disk_info` serves from its in-memory `disk_info_cache` without
+        // blocking disk I/O. Running it through `in_flight_ops_gate` allowed 255 remote
+        // peers' `disk_info` RPCs to saturate local I/O slots, hit 5s `operation_slot_timeout`,
+        // and falsely mark healthy local drives `FaultyDisk` on 256-node / 4,096-drive clusters.
+        if !opts.fresh_capacity {
+            let started = time::Instant::now();
+            self.metrics.record_operation_call("disk_info");
+            let probe = async {
+                self.with_native_resources(async {
+                    self.check_disk_stale().await?;
+                    #[cfg(test)]
+                    if let Ok(delay) = DISK_INFO_PROBE_DELAY_FOR_TEST.try_with(|delay| *delay) {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let result = self.disk.disk_info(opts).await?;
+                    if let Some(current_disk_id) = *self.disk_id.read().await
+                        && Some(current_disk_id) != result.id
+                    {
+                        return Err(DiskError::DiskNotFound);
+                    }
+                    Ok(result)
+                })
+                .await?
+            };
+            let timeout = get_drive_disk_info_timeout();
+            let result = if timeout.is_zero() {
+                probe.await
+            } else {
+                match time::timeout(timeout, probe).await {
+                    Ok(res) => res,
+                    Err(_) => Err(DiskError::Timeout),
+                }
+            };
+            self.metrics.record_operation_latency("disk_info", started.elapsed());
+            self.record_result_error_metrics(&result);
+            if result.is_ok() {
+                self.health.record_operation_success(&self.endpoint(), "disk_info_cached");
+            }
+            return result.map(|mut info| {
+                if opts.metrics {
+                    info.metrics = self.metrics_snapshot();
+                }
+                info
+            });
         }
 
         let result = self
@@ -4018,6 +4501,29 @@ impl DiskAPI for LocalDiskWrapper {
         Ok(Box::new(SlowDiskWriter::new(writer, self.endpoint())))
     }
 
+    async fn create_file_with_cache_reclaim(
+        &self,
+        origvolume: &str,
+        volume: &str,
+        path: &str,
+        file_size: i64,
+        reclaim_cache_on_close: bool,
+    ) -> Result<crate::disk::FileWriter> {
+        let writer = self
+            .track_disk_health_mutation(
+                "create_file",
+                DiskMetricMutation::Write,
+                || async {
+                    self.disk
+                        .create_file_with_cache_reclaim(origvolume, volume, path, file_size, reclaim_cache_on_close)
+                        .await
+                },
+                Duration::ZERO,
+            )
+            .await?;
+        Ok(Box::new(SlowDiskWriter::new(writer, self.endpoint())))
+    }
+
     async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> Result<()> {
         self.track_disk_health_mutation(
             "rename_file",
@@ -4033,7 +4539,7 @@ impl DiskAPI for LocalDiskWrapper {
             "rename_part",
             DiskMetricMutation::Write,
             || async { self.disk.rename_part(src_volume, src_path, dst_volume, dst_path, meta).await },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -4068,7 +4574,7 @@ impl DiskAPI for LocalDiskWrapper {
                     .prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta)
                     .await
             },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -4078,7 +4584,7 @@ impl DiskAPI for LocalDiskWrapper {
             "settle_part_transaction",
             DiskMetricMutation::Write,
             || async { self.disk.settle_part_transaction(volume, path, action).await },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -4170,13 +4676,29 @@ impl DiskAPI for LocalDiskWrapper {
         expected: Option<Bytes>,
         replacement: Option<Bytes>,
     ) -> Result<crate::disk::ConditionalFileUpdate> {
-        self.track_disk_health_mutation(
-            "compare_and_update_file",
-            DiskMetricMutation::Write,
-            || async { self.disk.compare_and_update_file(volume, path, expected, replacement).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        let mut operation_started = false;
+        let result = self
+            .track_disk_health_mutation(
+                "compare_and_update_file",
+                DiskMetricMutation::Write,
+                || {
+                    operation_started = true;
+                    self.disk.compare_and_update_file(volume, path, expected, replacement)
+                },
+                get_max_timeout_duration(),
+            )
+            .await;
+
+        result.map_err(|error| {
+            // Rejections from resource admission, disk health and the stale
+            // ID check precede this closure. Once it runs, only the native CAS
+            // can prove that an error happened before publication.
+            if !operation_started && super::local::SCOPED_CONDITIONAL_FILE_UPDATE.try_with(|_| ()).is_ok() {
+                DiskError::Io(DiskError::conditional_file_not_committed(error.into()))
+            } else {
+                error
+            }
+        })
     }
 
     async fn read_all(&self, volume: &str, path: &str) -> Result<Bytes> {
@@ -4697,13 +5219,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_delete_recovery_deadline_includes_waiting_for_background_admission() {
+    async fn raw_delete_recovery_deadline_includes_waiting_for_drive_slot() {
         let root = tempfile::tempdir().expect("disk root");
         let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
         let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk"));
         let wrapper = LocalDiskWrapper::new(disk, false);
         wrapper.make_volume("bucket").await.expect("create bucket");
 
+        let disk_slots = wrapper
+            .in_flight_ops_gate
+            .clone()
+            .acquire_many_owned(u32::try_from(LOCAL_DISK_MAX_IN_FLIGHT_OPS).expect("drive slot count"))
+            .await
+            .expect("hold every drive operation slot");
         let background = crate::disk::with_background_disk_io(CancellationToken::new(), wrapper.acquire_disk_io_permit())
             .await
             .expect("hold background admission");
@@ -4715,18 +5243,18 @@ mod tests {
         let start = time::Instant::now();
         let discover = wrapper.discover_delete_transactions("bucket", None, None, 1);
         tokio::pin!(discover);
-        assert!(futures::poll!(&mut discover).is_pending(), "the background permit is still held");
+        assert!(futures::poll!(&mut discover).is_pending(), "discovery is waiting for a drive slot");
         time::advance(Duration::from_millis(300)).await;
+        drop(disk_slots);
         assert!(futures::poll!(&mut discover).is_pending(), "the background permit is still held");
         assert!(matches!(discover.await, Err(DiskError::Timeout)));
         assert!(
             (budget..budget + Duration::from_millis(20)).contains(&start.elapsed()),
-            "waiting for background admission must spend the same deadline: {:?}",
+            "waiting for a drive slot must spend the same deadline: {:?}",
             start.elapsed()
         );
         assert_eq!(wrapper.metrics_snapshot().total_errors_timeout, 1);
         assert!(!wrapper.is_faulty(), "a raw discovery admission timeout does not mark the drive faulty");
-        drop(background);
     }
 
     #[tokio::test]
@@ -5108,6 +5636,119 @@ mod tests {
         );
     }
 
+    async fn formatted_identity_probe_wrapper() -> (tempfile::TempDir, Arc<LocalDiskWrapper>, Uuid) {
+        let dir = tempfile::tempdir().expect("identity probe fixture");
+        let mut endpoint = Endpoint::try_from(dir.path().to_str().expect("fixture path")).expect("local endpoint");
+        endpoint.set_pool_index(0);
+        endpoint.set_set_index(0);
+        endpoint.set_disk_index(0);
+        let meta = dir.path().join(RUSTFS_META_BUCKET);
+        tokio::fs::create_dir_all(&meta).await.expect("metadata directory");
+        let mut format = FormatV3::new(1, 1);
+        format.erasure.this = format.erasure.sets[0][0];
+        tokio::fs::write(meta.join(FORMAT_CONFIG_FILE), format.to_json().expect("format bytes"))
+            .await
+            .expect("write format");
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("formatted disk"));
+        disk.format_info.write().await.last_check = None;
+        (dir, Arc::new(LocalDiskWrapper::new(disk, false)), format.erasure.this)
+    }
+
+    #[tokio::test]
+    async fn local_disk_identity_probe_releases_unit_before_publishing_completion() {
+        use crate::disk::io_admission::with_background_resource_unit;
+        use rustfs_concurrency::adaptive::AdaptiveAdmission;
+        use std::num::NonZeroU16;
+
+        for fail in [false, true] {
+            let (_dir, wrapper, expected_id) = formatted_identity_probe_wrapper().await;
+            if fail {
+                tokio::fs::remove_file(wrapper.disk.path().join(RUSTFS_META_BUCKET).join(FORMAT_CONFIG_FILE))
+                    .await
+                    .expect("remove format for the native error result");
+            }
+            let gate = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+            let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+            *wrapper
+                .disk_id_probe_completion_pause
+                .lock()
+                .expect("probe completion hook lock") = Some(DiskIdProbeCompletionPause {
+                arrived: arrived_tx,
+                release: release_rx,
+                finished: finished_tx,
+            });
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                with_background_resource_unit(gate.acquire().await, wrapper.get_disk_id()),
+            )
+            .await;
+            let paused = tokio::time::timeout(Duration::from_secs(5), arrived_rx).await;
+            let retained = gate.snapshot().active;
+            let available = wrapper.disk_id_probe_gate.available_permits();
+            drop(release_tx);
+            let finished = tokio::time::timeout(Duration::from_secs(5), finished_rx).await;
+
+            paused.expect("sender reached completion pause").expect("completion signal");
+            finished.expect("sender cleanup finished").expect("cleanup signal");
+            let result = result.expect("probe response arrives before sender cleanup");
+            if fail {
+                assert_eq!(result.expect_err("missing format must reach the caller"), DiskError::UnformattedDisk);
+            } else {
+                assert_eq!(result.expect("native probe succeeds"), Some(expected_id));
+            }
+            assert_eq!(retained, 0, "completed probe must release its native unit before sending");
+            assert_eq!(available, 1, "completed probe must release its single-flight permit before sending");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_disk_identity_probe_timeout_keeps_unit_until_native_completion() {
+        use crate::disk::io_admission::with_background_resource_unit;
+        use rustfs_concurrency::adaptive::AdaptiveAdmission;
+        use std::num::NonZeroU16;
+
+        let (_dir, wrapper, expected_id) = formatted_identity_probe_wrapper().await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        wrapper.disk.install_format_probe_hook(false, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.blocking_recv();
+        });
+        let gate = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+        let task = tokio::spawn({
+            let wrapper = wrapper.clone();
+            let unit = gate.acquire().await;
+            async move { with_background_resource_unit(unit, wrapper.get_disk_id()).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("native identity probe starts")
+            .expect("native probe signal");
+        let result = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let retained = gate.snapshot().active;
+        let available = wrapper.disk_id_probe_gate.available_permits();
+        drop(release_tx);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while gate.snapshot().active != 0 || wrapper.disk_id_probe_gate.available_permits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completed native probe returns both permits");
+
+        assert_eq!(
+            result
+                .expect("bounded probe returns")
+                .expect("probe task joins")
+                .expect("cached fallback"),
+            Some(expected_id)
+        );
+        assert_eq!(retained, 1, "timeout fallback must retain the ongoing native probe's unit");
+        assert_eq!(available, 0, "timeout fallback must not admit another native probe");
+    }
+
     #[tokio::test]
     async fn local_disk_resource_identity_probes_keep_only_their_native_device_after_cancel() {
         assert_native_identity_probe_cancellation(false).await;
@@ -5125,8 +5766,16 @@ mod tests {
         };
         use std::num::NonZeroU16;
 
+        #[derive(Clone, Copy, Debug)]
+        enum Probe {
+            DiskId,
+            Online,
+            CachedDiskInfo,
+            ColdDiskInfo,
+        }
+
         for read in [false, true] {
-            for online in [false, true] {
+            for probe in [Probe::DiskId, Probe::Online, Probe::CachedDiskInfo, Probe::ColdDiskInfo] {
                 let dir = tempfile::tempdir().expect("format probe fixture");
                 let mut endpoint = Endpoint::try_from(dir.path().to_str().expect("fixture path")).expect("local endpoint");
                 endpoint.set_pool_index(0);
@@ -5136,10 +5785,19 @@ mod tests {
                 tokio::fs::create_dir_all(&meta).await.expect("metadata directory");
                 let mut format = FormatV3::new(1, 1);
                 format.erasure.this = format.erasure.sets[0][0];
+                // Capacity caches capture the ID at open; a cold cache must start before format publication.
+                let cold_disk = if matches!(probe, Probe::ColdDiskInfo) {
+                    Some(Arc::new(LocalDisk::new(&endpoint, false).await.expect("cold disk")))
+                } else {
+                    None
+                };
                 tokio::fs::write(meta.join(FORMAT_CONFIG_FILE), format.to_json().expect("format bytes"))
                     .await
                     .expect("write format");
-                let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("formatted disk"));
+                let disk = match cold_disk {
+                    Some(disk) => disk,
+                    None => Arc::new(LocalDisk::new(&endpoint, false).await.expect("formatted disk")),
+                };
                 {
                     let mut cache = disk.format_info.write().await;
                     cache.last_check = None;
@@ -5154,6 +5812,11 @@ mod tests {
                     let _ = release_rx.blocking_recv();
                 });
                 let wrapper = Arc::new(LocalDiskWrapper::new(disk, false));
+                if matches!(probe, Probe::CachedDiskInfo) {
+                    wrapper.set_disk_id_state(Some(format.erasure.this)).await;
+                } else if matches!(probe, Probe::ColdDiskInfo) {
+                    assert!(wrapper.disk_id.read().await.is_none(), "cold capacity probe has no wrapper identity");
+                }
                 let a = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
                 let b = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
                 let shared = AdaptivePermitSetOwner::new(NonZeroU16::MIN, vec![a.clone(), b.clone()]).expect("catalog");
@@ -5177,10 +5840,17 @@ mod tests {
                     let node = node.clone();
                     async move {
                         let operation = async {
-                            if online {
-                                assert!(wrapper.is_online().await);
-                            } else {
-                                wrapper.get_disk_id().await.expect("disk identity");
+                            match probe {
+                                Probe::DiskId => {
+                                    wrapper.get_disk_id().await.expect("disk identity");
+                                }
+                                Probe::Online => assert!(wrapper.is_online().await),
+                                Probe::CachedDiskInfo | Probe::ColdDiskInfo => {
+                                    wrapper
+                                        .disk_info(&DiskInfoOptions::default())
+                                        .await
+                                        .expect("cached disk info");
+                                }
                             }
                         };
                         if remote {
@@ -5212,7 +5882,7 @@ mod tests {
                 })
                 .await
                 .expect("native probe releases its device");
-                assert_eq!(held, [0, 1, 0], "read={read}, online={online}");
+                assert_eq!(held, [0, 1, 0], "read={read}, probe={probe:?}");
                 assert!(healthy_available);
                 assert_eq!([node.completed(), a.completed(), b.completed()], [Some(0), Some(0), Some(0)]);
                 assert_eq!(wrapper.get_disk_id().await.expect("format remains readable"), Some(format.erasure.this));
@@ -5640,6 +6310,21 @@ mod tests {
                     .await;
                 assert!(matches!(result, Err(DiskError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock));
                 assert!(!polled.get(), "unavailable ownership cannot start native work");
+                let rejected = crate::disk::local::SCOPED_CONDITIONAL_FILE_UPDATE
+                    .scope(
+                        (),
+                        wrapper.compare_and_update_file(
+                            RUSTFS_META_BUCKET,
+                            ".heal-mrf-commit.1.bin",
+                            None,
+                            Some(Bytes::from_static(b"successor")),
+                        ),
+                    )
+                    .await
+                    .expect_err("resource rejection before conditional file publication");
+                assert!(matches!(rejected, DiskError::Io(ref error) if error.kind() == io::ErrorKind::WouldBlock));
+                assert!(rejected.is_conditional_file_not_committed());
+
                 let group = FileInfoVersions::default();
                 let plain = wrapper
                     .delete_versions("bucket", vec![group.clone(); 2], DeleteOptions::default())
@@ -6166,6 +6851,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_local_file_cas_marks_health_and_identity_rejections() {
+        const PATH: &str = ".heal-mrf-commit.1.bin";
+        for stale in [false, true] {
+            let dir = tempfile::tempdir().expect("local CAS fixture");
+            let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 fixture path")).expect("endpoint");
+            let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk"));
+            let wrapper = LocalDiskWrapper::new(Arc::clone(&disk), false);
+            let expected = if stale {
+                {
+                    let mut format_info = disk.format_info.write().await;
+                    format_info.id = Some(Uuid::new_v4());
+                    format_info.file_info = Some(tokio::fs::metadata(dir.path()).await.expect("fixture metadata"));
+                    format_info.last_check = Some(::time::OffsetDateTime::now_utc());
+                }
+                wrapper.set_disk_id_state(Some(Uuid::new_v4())).await;
+                DiskError::DiskNotFound
+            } else {
+                wrapper.health.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+                DiskError::FaultyDisk
+            };
+            let replacement = Bytes::from_static(b"successor");
+            let original = wrapper
+                .compare_and_update_file(RUSTFS_META_BUCKET, PATH, None, Some(replacement.clone()))
+                .await
+                .expect_err("ordinary CAS rejects the same unavailable disk");
+            assert_eq!(original, expected);
+            assert!(!original.is_conditional_file_not_committed());
+
+            let disk = crate::disk::Disk::Local(Box::new(wrapper));
+            let error = disk
+                .compare_and_update_local_file_while_waiting(RUSTFS_META_BUCKET, PATH, None, Some(replacement))
+                .await
+                .expect_err("checkpoint CAS is rejected before the operation starts");
+            assert!(error.is_conditional_file_not_committed(), "{error:?}");
+            assert!(!dir.path().join(RUSTFS_META_BUCKET).join(PATH).exists());
+        }
+    }
+
+    #[tokio::test]
     async fn local_disk_health_wrapper_counts_faulty_precheck_rejections() {
         let dir = tempfile::tempdir().expect("temp dir should be created");
         let endpoint =
@@ -6372,7 +7096,9 @@ mod tests {
         wrapper.make_volume("bucket").await.expect("volume should be created");
         let object_path = disk.get_object_path("bucket", "object").expect("object path");
         // Holding the object's metadata lease parks the disk call before it mutates anything.
-        let metadata_lease = crate::disk::os::acquire_metadata_mutation_lease(&object_path, None).await;
+        let metadata_lease = crate::disk::os::acquire_metadata_mutation_lease(&object_path, None)
+            .await
+            .expect("metadata lease");
 
         let mut delete = Box::pin(wrapper.delete_versions(
             "bucket",
@@ -7575,5 +8301,115 @@ mod tests {
         assert_eq!(health.last_success.load(Ordering::Acquire), 0);
         assert_eq!(health.last_started.load(Ordering::Acquire), 0);
         assert_eq!(health.last_transition_unix_secs.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn recovery_probe_latency_ceiling_keeps_gray_failing_drive_quarantined_and_recovers_fast_probes() {
+        let endpoint = Endpoint::try_from("/tmp/gray-failure-recovery-probe-ceiling").expect("endpoint should parse");
+        let health = DiskHealthTracker::new();
+        health.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+        assert!(health.is_faulty());
+
+        // Slow probe (> 1200ms ceiling, e.g. 800ms dm-delay across 3 ops = 2400ms)
+        // must NOT advance recovery even though the underlying write/read/delete returned Ok(()).
+        for elapsed in [Duration::from_millis(1_201), Duration::from_millis(2_400)] {
+            let outcome = apply_local_disk_recovery_probe_outcome(
+                &health,
+                &endpoint,
+                Ok(()),
+                elapsed,
+                LOCAL_DISK_RECOVERY_PROBE_MAX_LATENCY,
+            );
+            assert_eq!(outcome, LocalDiskRecoveryProbeOutcome::DegradedSlow);
+            assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Offline);
+            assert!(health.is_faulty());
+        }
+
+        // One fast probe advances Offline -> Returning, then a slow probe resets Returning -> Offline.
+        assert_eq!(
+            apply_local_disk_recovery_probe_outcome(
+                &health,
+                &endpoint,
+                Ok(()),
+                Duration::from_millis(25),
+                LOCAL_DISK_RECOVERY_PROBE_MAX_LATENCY,
+            ),
+            LocalDiskRecoveryProbeOutcome::ProgressedReturning
+        );
+        assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Returning);
+        assert!(health.is_faulty());
+        assert_eq!(
+            apply_local_disk_recovery_probe_outcome(
+                &health,
+                &endpoint,
+                Ok(()),
+                Duration::from_millis(1_500),
+                LOCAL_DISK_RECOVERY_PROBE_MAX_LATENCY,
+            ),
+            LocalDiskRecoveryProbeOutcome::DegradedSlow
+        );
+        assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Offline);
+        assert!(health.is_faulty());
+
+        // Once the gray failure clears, 3 consecutive fast probes (< 100ms) restore Online.
+        let threshold = crate::disk::health_state::get_drive_returning_success_threshold();
+        for step in 1..threshold {
+            let outcome = apply_local_disk_recovery_probe_outcome(
+                &health,
+                &endpoint,
+                Ok(()),
+                Duration::from_millis(15),
+                LOCAL_DISK_RECOVERY_PROBE_MAX_LATENCY,
+            );
+            assert_eq!(
+                outcome,
+                LocalDiskRecoveryProbeOutcome::ProgressedReturning,
+                "probe {step} of {threshold} should remain Returning"
+            );
+            assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Returning);
+            assert!(health.is_faulty());
+        }
+        assert_eq!(
+            apply_local_disk_recovery_probe_outcome(
+                &health,
+                &endpoint,
+                Ok(()),
+                Duration::from_millis(15),
+                LOCAL_DISK_RECOVERY_PROBE_MAX_LATENCY,
+            ),
+            LocalDiskRecoveryProbeOutcome::RecoveredOnline
+        );
+        assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Online);
+        assert!(!health.is_faulty());
+
+        // A missing/unformatted replacement disk yields control back to reconnect.
+        health.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+        for err in [
+            DiskError::DiskNotFound,
+            DiskError::UnformattedDisk,
+            DiskError::VolumeNotFound,
+            DiskError::CorruptedFormat,
+        ] {
+            assert_eq!(
+                apply_local_disk_recovery_probe_outcome(
+                    &health,
+                    &endpoint,
+                    Err(err),
+                    Duration::from_millis(5),
+                    LOCAL_DISK_RECOVERY_PROBE_MAX_LATENCY,
+                ),
+                LocalDiskRecoveryProbeOutcome::YieldToReconnect
+            );
+        }
+        assert_eq!(
+            apply_local_disk_recovery_probe_outcome(
+                &health,
+                &endpoint,
+                Err(DiskError::FaultyDisk),
+                Duration::from_secs(5),
+                LOCAL_DISK_RECOVERY_PROBE_MAX_LATENCY,
+            ),
+            LocalDiskRecoveryProbeOutcome::StillFaulty
+        );
     }
 }

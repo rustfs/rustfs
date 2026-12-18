@@ -28,31 +28,27 @@ documentation = "https://docs.rs/rustfs-lifecycle/latest/rustfs_lifecycle/"
 [features]
 default = []
 hotpath = [
-    "hotpath/hotpath",
-    "hotpath/tokio",
     "rustfs-config/hotpath",
     "rustfs-replication/hotpath",
     "rustfs-storage-api/hotpath",
 ]
 hotpath-alloc = [
     "hotpath",
-    "hotpath/hotpath-alloc",
     "rustfs-config/hotpath-alloc",
     "rustfs-replication/hotpath-alloc",
     "rustfs-storage-api/hotpath-alloc",
 ]
 hotpath-cpu = [
     "hotpath",
-    "hotpath/hotpath-cpu",
     "rustfs-config/hotpath-cpu",
     "rustfs-replication/hotpath-cpu",
     "rustfs-storage-api/hotpath-cpu",
 ]
 
 [dependencies]
-hotpath.workspace = true
 async-trait.workspace = true
 metrics.workspace = true
+serde = { workspace = true, features = ["derive"] }
 rustfs-scanner-metrics.workspace = true
 rustfs-config = { workspace = true, features = ["constants"] }
 rustfs-replication.workspace = true
@@ -63,6 +59,7 @@ tracing.workspace = true
 uuid = { workspace = true, features = ["v4", "serde", "fast-rng", "macro-diagnostics"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
 proptest = "1"
 serial_test.workspace = true

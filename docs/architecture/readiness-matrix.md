@@ -16,6 +16,8 @@
 
 The outer gate uses the same HTTP/2 and `application/grpc` predicate as the hybrid router. This includes NodeService, HealControlService, ScannerControlService, and TierMutationControlService while startup is pending. Their registered handlers still enforce RPC signatures, replay protection, storage owners, and operation-specific dependencies. Ordinary HTTP/1 and non-gRPC HTTP/2 requests retain the S3 readiness gate. Reaching the RPC router does not authorize an operation or prove that a storage owner is ready.
 
+Tier Commit replay can use the listener's own storage instance after its local storage initialization completes and before the application context is installed. The authenticated Commit waits within the existing peer RPC budget for that storage owner and uses the same durable intent and configuration proof checks. Prepare and Abort still require the installed application context.
+
 ## Runtime Dependency Matrix
 
 | Dependency | Ready signal | Blocks `FullReady` | Notes |

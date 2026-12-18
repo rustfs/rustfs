@@ -259,12 +259,12 @@ jobs:
             -v /tmp/rustfs-mosquitto.conf:/mosquitto/config/mosquitto.conf:ro \
             eclipse-mosquitto:2 >/dev/null
           for _ in {1..10}; do
-            if ss -tln 2>/dev/null | grep -q ':1883'; then
+            if ss -tln 2>/dev/null | grep ':1883' >/dev/null; then
               break
             fi
             sleep 1
           done
-          ss -tln 2>/dev/null | grep -q ':1883' || {
+          ss -tln 2>/dev/null | grep ':1883' >/dev/null || {
             echo 'mosquitto container is not listening on 1883'
             sudo docker logs rustfs-test-mqtt || true
             exit 1
@@ -454,7 +454,7 @@ jobs:
               failed=1
             fi
           done
-          if ! find "${TIER_ARTIFACTS_DIR}/cases" -maxdepth 1 -type f -name '*.json' -print -quit 2>/dev/null | grep -q .; then
+          if ! find "${TIER_ARTIFACTS_DIR}/cases" -maxdepth 1 -type f -name '*.json' -print -quit 2>/dev/null | grep . >/dev/null; then
             echo "no atomic tier case result was produced" >&2
             failed=1
           fi

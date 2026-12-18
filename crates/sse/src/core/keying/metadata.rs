@@ -14,6 +14,7 @@
 
 //! Encryption metadata as it is stored with the object.
 
+use crate::core::keying::bucket::BucketEnvelope;
 use crate::core::keying::context::encode_minio_kms_context;
 use crate::core::keying::direct::{record_customer_key_nonce, record_wrapped_data_key};
 use crate::core::keying::material::{EncryptionKeyKind, EncryptionMaterial};
@@ -32,6 +33,19 @@ use rustfs_utils::http::object_encryption_keys::{
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
+
+/// S3 Bucket Key request and response header.
+pub const BUCKET_KEY_HEADER: &str = "x-amz-server-side-encryption-bucket-key-enabled";
+
+/// Report whether this object was written using an SSE-KMS Bucket Key.
+/// The marker describes the stored object, not the current bucket default.
+pub fn stored_bucket_key_enabled(metadata: &HashMap<String, String>) -> Option<bool> {
+    (metadata.get(BUCKET_KEY_HEADER).is_some_and(|value| value == "true")
+        && metadata
+            .get("x-amz-server-side-encryption")
+            .is_some_and(|value| value == "aws:kms"))
+    .then_some(true)
+}
 
 /// Two spellings of one encryption metadata key carry different values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +78,7 @@ pub fn normalize_encryption_metadata_case(
     const CANONICAL_KEYS: &[&str] = &[
         "x-amz-server-side-encryption",
         "x-amz-server-side-encryption-aws-kms-key-id",
+        BUCKET_KEY_HEADER,
         "x-amz-server-side-encryption-customer-algorithm",
         "x-amz-server-side-encryption-customer-key-md5",
         SSEC_ORIGINAL_SIZE_HEADER,
@@ -84,29 +99,55 @@ pub fn normalize_encryption_metadata_case(
         MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER,
     ];
 
-    let needs_normalization = metadata.keys().any(|key| {
-        key.len() >= INTERNAL_ENCRYPTION_IV_HEADER.len()
-            && CANONICAL_KEYS
-                .iter()
-                .any(|canonical| key.len() == canonical.len() && key != canonical && key.eq_ignore_ascii_case(canonical))
-    });
-    if !needs_normalization {
+    if metadata.len() <= 8
+        && !metadata.keys().any(|key| {
+            key.len() >= INTERNAL_ENCRYPTION_IV_HEADER.len()
+                && !key.starts_with("x-amz-meta-")
+                && key != "x-rustfs-internal-inline-data"
+                && key != "x-minio-internal-inline-data"
+        })
+    {
+        return Ok(Cow::Borrowed(metadata));
+    }
+
+    let mut aliases = [None; CANONICAL_KEYS.len()];
+    let mut first_conflict = CANONICAL_KEYS.len();
+    for (key, value) in metadata {
+        let key = key.as_str();
+        if key.len() < INTERNAL_ENCRYPTION_IV_HEADER.len() || key.starts_with("x-amz-meta-") {
+            continue;
+        }
+        let Some(index) = CANONICAL_KEYS
+            .iter()
+            .position(|canonical| key.eq_ignore_ascii_case(canonical))
+        else {
+            continue;
+        };
+        let canonical = CANONICAL_KEYS[index];
+        if key == canonical {
+            continue;
+        }
+        if let Some(existing) = aliases[index].or_else(|| metadata.get(canonical)) {
+            if existing != value {
+                first_conflict = first_conflict.min(index);
+            }
+        } else {
+            aliases[index] = Some(value);
+        }
+    }
+
+    // Report conflicts in canonical key order, regardless of map iteration order.
+    if let Some(&key) = CANONICAL_KEYS.get(first_conflict) {
+        return Err(ConflictingEncryptionMetadata { key });
+    }
+    if aliases.iter().all(Option::is_none) {
         return Ok(Cow::Borrowed(metadata));
     }
 
     let mut normalized = metadata.clone();
-    for canonical in CANONICAL_KEYS {
-        let mut matching_values = metadata
-            .iter()
-            .filter_map(|(key, value)| key.eq_ignore_ascii_case(canonical).then_some(value));
-        let Some(value) = matching_values.next() else {
-            continue;
-        };
-        if matching_values.any(|candidate| candidate != value) {
-            return Err(ConflictingEncryptionMetadata { key: canonical });
-        }
-        if !normalized.contains_key(*canonical) {
-            normalized.insert((*canonical).to_string(), value.clone());
+    for (&canonical, value) in CANONICAL_KEYS.iter().zip(aliases) {
+        if let Some(value) = value {
+            normalized.insert(canonical.to_string(), value.clone());
         }
     }
     Ok(Cow::Owned(normalized))
@@ -139,6 +180,9 @@ pub fn encryption_material_to_metadata(material: &EncryptionMaterial) -> Result<
                 .as_deref()
                 .ok_or_else(|| SseError::internal("managed SSE materials must carry an encrypted data key"))?;
             record_managed_scheme(&mut metadata, material);
+            if material.sse_type == SSEType::SseKms && BucketEnvelope::parse(wrapped_data_key)?.is_some() {
+                metadata.insert(BUCKET_KEY_HEADER.to_owned(), "true".to_owned());
+            }
             if material.sse_type == SSEType::SseS3 {
                 rustfs_utils::http::metadata_compat::insert_str(
                     &mut metadata,
@@ -218,9 +262,10 @@ pub fn strip_managed_encryption_metadata(metadata: &mut HashMap<String, String>)
         return;
     }
 
-    const KEYS: [&str; 21] = [
+    const KEYS: &[&str] = &[
         "x-amz-server-side-encryption",
         "x-amz-server-side-encryption-aws-kms-key-id",
+        BUCKET_KEY_HEADER,
         "x-amz-server-side-encryption-customer-algorithm",
         "x-amz-server-side-encryption-customer-key-md5",
         SSEC_ORIGINAL_SIZE_HEADER,
@@ -264,8 +309,16 @@ pub fn mark_encrypted_multipart_metadata(metadata: &mut HashMap<String, String>)
 /// the resolver's fail-closed diagnosis instead of demanding customer keys
 /// they could not use.
 pub fn stored_ssec_metadata(metadata: &HashMap<String, String>) -> bool {
-    !metadata.is_empty()
-        && (metadata.contains_key("x-amz-server-side-encryption-customer-algorithm") || minio_sealed_ssec_metadata(metadata))
+    if metadata.is_empty() {
+        return false;
+    }
+    if metadata.len() <= 8 {
+        return metadata.keys().any(|key| {
+            key == "x-amz-server-side-encryption-customer-algorithm"
+                || (cfg!(feature = "m-compatible") && key == MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER)
+        });
+    }
+    metadata.contains_key("x-amz-server-side-encryption-customer-algorithm") || minio_sealed_ssec_metadata(metadata)
 }
 
 /// True when the object carries MinIO's SSE-C sealed-key slot — the shape that
@@ -278,9 +331,7 @@ pub(crate) fn minio_sealed_ssec_metadata(metadata: &HashMap<String, String>) -> 
 /// Recodes a stored MinIO KMS context value (base64-wrapped JSON) into the
 /// plain-JSON form RustFS stores under [`INTERNAL_ENCRYPTION_CONTEXT_HEADER`].
 ///
-/// Injected into the shared [`normalize_managed_metadata`] because the shared
-/// crate carries no JSON codec; any decode failure returns `None`, which skips
-/// the context mapping exactly like the historical inline `if let Ok` chain.
+/// The shared field lookup skips the alias when recoding fails.
 pub(crate) fn recode_minio_kms_context(value: &str) -> Option<String> {
     let decoded = BASE64_STANDARD.decode_to_vec(value).ok()?;
     let context = serde_json::from_slice::<HashMap<String, String>>(&decoded).ok()?;

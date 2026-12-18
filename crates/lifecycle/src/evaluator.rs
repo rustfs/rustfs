@@ -37,6 +37,7 @@ const EVENT_LIFECYCLE_VERSION_SCAN_SKIPPED: &str = "lifecycle_version_scan_skipp
 pub struct Evaluator {
     policy: Arc<PersistedLifecycleConfiguration>,
     lock_retention: Option<Arc<ObjectLockConfiguration>>,
+    hourly: Option<Arc<crate::HourlyLifecycleConfiguration>>,
 }
 
 impl Evaluator {
@@ -45,7 +46,14 @@ impl Evaluator {
         Self {
             policy,
             lock_retention: None,
+            hourly: None,
         }
+    }
+
+    /// Add the bucket-specific RustFS rules to the same guarded evaluation.
+    pub fn with_hourly(mut self, hourly: Option<Arc<crate::HourlyLifecycleConfiguration>>) -> Self {
+        self.hourly = hourly;
+        self
     }
 
     /// WithLockRetention - sets the lock retention configuration for the evaluator
@@ -78,7 +86,7 @@ impl Evaluator {
 
     /// Whether every rule this evaluator can run is a transition-only action.
     fn only_transition_actions(&self) -> bool {
-        self.policy.has_only_transition_actions()
+        self.hourly.is_none() && self.policy.has_only_transition_actions()
     }
 
     /// Whether lifecycle evaluation has nothing to do for `obj`.
@@ -107,6 +115,9 @@ impl Evaluator {
                 } else {
                     self.policy.eval_inner(obj, now, newer_noncurrent_versions).await
                 };
+                if let Some(hourly) = &self.hourly {
+                    event = hourly.evaluate(obj, event, now, &self.policy);
+                }
                 if !expiration_action_has_valid_target(event.action, obj.version_id, obj.is_latest, obj.delete_marker) {
                     event = Event::default();
                 }
@@ -166,7 +177,7 @@ impl Evaluator {
             }
         }
         for event in &mut events {
-            if event.requires_expiry_policy() {
+            if event.requires_expiry_policy() && event.expiry_policy.is_none() {
                 event.expiry_policy = Some(Arc::clone(&self.policy).into());
             }
         }
@@ -372,6 +383,7 @@ mod tests {
 
     fn expired_marker_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -393,6 +405,7 @@ mod tests {
 
     fn latest_expiration_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -414,6 +427,7 @@ mod tests {
 
     fn latest_transition_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -436,6 +450,7 @@ mod tests {
 
     fn noncurrent_transition_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -458,6 +473,7 @@ mod tests {
 
     fn all_versions_expiration_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -500,6 +516,7 @@ mod tests {
 
     fn noncurrent_expiration_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -521,6 +538,7 @@ mod tests {
 
     fn current_and_noncurrent_expiration_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
         Arc::new(PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
             expiry_updated_at: None,
             rules: vec![PersistedLifecycleRule {
                 status: "Enabled".to_owned(),
@@ -885,6 +903,14 @@ mod tests {
 
         assert!(!Evaluator::new(latest_expiration_lifecycle()).skips_already_transitioned(&transitioned(TRANSITION_COMPLETE)));
         assert!(!Evaluator::new(expired_marker_lifecycle()).skips_already_transitioned(&transitioned(TRANSITION_COMPLETE)));
+
+        let hourly =
+            Evaluator::new(latest_transition_lifecycle()).with_hourly(Some(Arc::new(crate::HourlyLifecycleConfiguration {
+                version: 1,
+                revision: Uuid::new_v4(),
+                rules: vec![],
+            })));
+        assert!(!hourly.skips_already_transitioned(&transitioned(TRANSITION_COMPLETE)));
 
         let mut disabled_expiration = (*latest_expiration_lifecycle()).clone();
         disabled_expiration.rules[0].status = "Disabled".to_owned();

@@ -24,6 +24,7 @@
 
 use super::{access, handler_error};
 use crate::app::metadata_listing::{self, MetadataListing};
+use crate::bucket_engine::dispatch::refuse_unrouted;
 use crate::runtime_sources::ServerContextSlot;
 use rustfs_gateway::{Handler, HandlerResult, Req, Resp, ServiceBuilder};
 use rustfs_gateway_core::dialect::{Dialect, DialectError, DialectOverlay};
@@ -105,6 +106,8 @@ impl Listings {
         super::authorized_then(authorized, deferred, || {
             record_s3_op(O::METRIC);
             async move {
+                // A metadata listing reads the object layer, which holds nothing of an engine bucket.
+                refuse_unrouted(&bucket, O::NAME)?;
                 let body = metadata_listing::answer(&envelope, O::LISTING, bucket).await?;
                 Ok(Resp::new(AdminResponse::bytes("application/xml", body)))
             }

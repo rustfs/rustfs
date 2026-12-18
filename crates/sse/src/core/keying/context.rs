@@ -25,28 +25,19 @@ pub(crate) fn canonical_kms_bucket_path(bucket: &str, key: &str) -> String {
     path_join_buf(&[bucket, key])
 }
 
-pub(crate) fn build_kms_request_context(
-    bucket: &str,
-    key: &str,
-    provided_context: Option<&HashMap<String, String>>,
-) -> HashMap<String, String> {
-    let mut context = provided_context.cloned().unwrap_or_default();
-    context
-        .entry(bucket.to_string())
-        .or_insert_with(|| canonical_kms_bucket_path(bucket, key));
-    context
-}
-
 pub(crate) fn build_object_encryption_context(
     bucket: &str,
     key: &str,
-    provided_context: Option<&HashMap<String, String>>,
+    provided_context: Option<HashMap<String, String>>,
 ) -> ObjectEncryptionContext {
-    let mut context = ObjectEncryptionContext::new(bucket.to_string(), key.to_string());
-    for (ctx_key, ctx_value) in build_kms_request_context(bucket, key, provided_context) {
-        context = context.with_encryption_context(ctx_key, ctx_value);
+    let mut encryption_context = provided_context.unwrap_or_default();
+    encryption_context
+        .entry(bucket.to_owned())
+        .or_insert_with(|| canonical_kms_bucket_path(bucket, key));
+    ObjectEncryptionContext {
+        encryption_context,
+        ..ObjectEncryptionContext::new(bucket.to_owned(), key.to_owned())
     }
-    context
 }
 
 pub(crate) fn encode_minio_kms_context(context: &HashMap<String, String>) -> Result<String, SseError> {

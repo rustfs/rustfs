@@ -1052,6 +1052,9 @@ pub struct DataUsageCacheInfo {
     pub skip_healing: bool,
     #[serde(default, deserialize_with = "crate::lifecycle_cache::deserialize")]
     pub lifecycle: Option<Arc<BucketLifecycleConfiguration>>,
+    /// Loaded for each scan from bucket metadata. Old usage snapshots cannot authorize deletion.
+    #[serde(skip)]
+    pub hourly_lifecycle: Option<Arc<rustfs_lifecycle::HourlyLifecycleConfiguration>>,
     pub replication: Option<Arc<ReplicationConfig>>,
     #[serde(default)]
     pub failed_objects: HashMap<String, u64>,

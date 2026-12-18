@@ -12,27 +12,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pre-body IAM admission for the mounted native admin operations.
+//! Pre-body admission for the mounted native admin operations.
 
 use super::ClaimedHead;
 use crate::admin::handlers::site_replication::reject_site_replicator_on_public_admin;
+use crate::admin::handlers::storage_units::AuthorizedStorageUnitsUpdate;
 use crate::admin::{authenticate_envelope_credentials, validate_admin_request, validate_admin_request_with_bucket};
-use crate::app::{RequestCredentials, RequestEnvelope};
+use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
 use crate::auth::get_session_token;
+use crate::runtime_sources::ServerContextSlot;
 use crate::shared_types::RemoteAddr;
-use http::{HeaderMap, HeaderValue, header};
+use http::{Extensions, HeaderMap, HeaderValue, header};
 use rustfs_gateway::{AuthSchemeRef, AuthzRequest, IdentityOrigin, RequestContext, ResourceShape, Subject};
 use rustfs_gateway_dialect_rustfs_admin::native::ops;
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Result, s3_error};
 use rustfs_trusted_proxies::ClientInfo;
+use std::sync::Arc;
 
 /// Called after the host route admission and path preconditions, before the codec receives the body.
-pub(super) async fn authorize(context: &RequestContext<'_>, request: &AuthzRequest<'_>, head: &ClaimedHead) -> S3Result<()> {
+pub(super) async fn authorize(
+    context: &RequestContext<'_>,
+    request: &AuthzRequest<'_>,
+    head: &ClaimedHead,
+    server_ctx: &Arc<ServerContextSlot>,
+) -> S3Result<()> {
     let identity = request
         .identity
         .filter(|identity| context.auth_scheme() == AuthSchemeRef::SigV4Header && identity.origin() == IdentityOrigin::AccessKey)
         .ok_or_else(|| s3_error!(AccessDenied, "header-signed admin identity required"))?;
+    if request.operation == ops::get_v3_storage_units::NAME {
+        // GET is bodyless. The handler performs the single scoped IAM check
+        // and derives the optional update capability from that caller.
+        permission(request)?;
+        return Ok(());
+    }
     let accepted = context
         .headers()
         .ok_or_else(|| s3_error!(InternalError, "accepted admin headers are unavailable"))?;
@@ -51,6 +65,31 @@ pub(super) async fn authorize(context: &RequestContext<'_>, request: &AuthzReque
     }
     let session = get_session_token(&head.uri, &headers).map(str::to_owned);
     let credentials = RequestCredentials::without_secret_key(identity.access_key_id().to_owned(), session);
+    if request.operation == ops::put_v3_storage_units::NAME {
+        permission(request)?;
+        let transport = context.server_extensions();
+        let mut extensions = Extensions::new();
+        extensions.insert(Arc::clone(server_ctx));
+        if let Some(peer) = transport.get::<Option<RemoteAddr>>() {
+            extensions.insert(*peer);
+        }
+        if let Some(client) = transport.get::<ClientInfo>() {
+            extensions.insert(client.clone());
+        }
+        let envelope = RequestEnvelope::from_parts(
+            RequestHead {
+                method: head.method.clone(),
+                uri: head.uri.clone(),
+                headers,
+                credentials: Some(credentials),
+                region: None,
+                service: Some("s3".to_owned()),
+            },
+            extensions,
+        );
+        let permit = AuthorizedStorageUnitsUpdate::authorize(&envelope).await?;
+        return head.record_storage_units_update(permit);
+    }
     let (credentials, owner) = authenticate_envelope_credentials(&credentials).await?;
     let Permission::Admin { action, bucket } = permission(request)? else {
         return Ok(());
@@ -74,10 +113,46 @@ pub(super) async fn authorize(context: &RequestContext<'_>, request: &AuthzReque
 #[derive(Debug, PartialEq, Eq)]
 enum Permission<'a> {
     Caller,
+    StorageUnitsRead,
+    HourlyLifecycle,
+    ReplicaRepair,
     Admin { action: Action, bucket: Option<&'a str> },
 }
 
 fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
+    if request.operation == ops::get_v3_storage_units::NAME {
+        if request.action == ops::get_v3_storage_units::AUTH.action
+            && request.resource == ResourceShape::Service
+            && matches!(request.subject, Some(Subject::Caller))
+            && request.bucket.is_none()
+            && request.key.is_none()
+            && request.version_id.is_none()
+            && request.route_bucket.is_none()
+            && request.route_key.is_none()
+            && request.copy_source_identity.is_none()
+        {
+            return Ok(Permission::StorageUnitsRead);
+        }
+        return Err(s3_error!(AccessDenied, "unexpected storage units read authorization requirement"));
+    }
+    if request.operation == ops::put_v3_storage_units::NAME {
+        if request.action == ops::put_v3_storage_units::AUTH.action
+            && request.resource == ResourceShape::Service
+            && request.subject.is_none()
+            && request.bucket.is_none()
+            && request.key.is_none()
+            && request.version_id.is_none()
+            && request.route_bucket.is_none()
+            && request.route_key.is_none()
+            && request.copy_source_identity.is_none()
+        {
+            return Ok(Permission::Admin {
+                action: Action::AdminAction(AdminAction::ConfigUpdateAdminAction),
+                bucket: None,
+            });
+        }
+        return Err(s3_error!(AccessDenied, "unexpected storage units update authorization requirement"));
+    }
     if request.operation == ops::post_v4_account_permissions::NAME {
         if request.action == ops::post_v4_account_permissions::AUTH.action
             && request.resource == ResourceShape::Service
@@ -86,6 +161,44 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             return Ok(Permission::Caller);
         }
         return Err(s3_error!(AccessDenied, "permission queries require the caller subject"));
+    }
+    let lifecycle_action = match request.operation {
+        ops::get_v4_buckets_by_bucket_lifecycle_hourly::NAME => Some("s3:GetLifecycleConfiguration"),
+        ops::put_v4_buckets_by_bucket_lifecycle_hourly::NAME => Some("s3:PutLifecycleConfiguration"),
+        _ => None,
+    };
+    if let Some(action) = lifecycle_action {
+        if request.action != action
+            || request.resource != ResourceShape::Bucket
+            || request.bucket.is_none()
+            || request.subject.is_some()
+        {
+            return Err(s3_error!(AccessDenied, "unexpected hourly lifecycle authorization requirement"));
+        }
+        // The handler evaluates the complete S3 policy, including bucket-policy
+        // grants and explicit denials, and binds the result to the bucket incarnation.
+        return Ok(Permission::HourlyLifecycle);
+    }
+    let replica_repair = match request.operation {
+        ops::get_v3_replication_legacy_metadata::NAME => Some(("admin:ReplicationDiff", ResourceShape::Service)),
+        ops::post_v3_replication_legacy_metadata::NAME => Some(("admin:RepairReplicationMetadata", ResourceShape::Service)),
+        ops::post_v3_replication_replica_metadata_by_bucket::NAME => {
+            Some(("admin:RepairReplicationMetadata", ResourceShape::Bucket))
+        }
+        ops::post_v3_replication_replica_tags_by_bucket::NAME => Some(("s3:ReplicateTags", ResourceShape::Bucket)),
+        _ => None,
+    };
+    if let Some((action, shape)) = replica_repair {
+        if request.action != action
+            || request.resource != shape
+            || (shape == ResourceShape::Bucket && request.bucket.is_none())
+            || request.subject.is_some()
+        {
+            return Err(s3_error!(AccessDenied, "unexpected replica repair authorization requirement"));
+        }
+        // The handler authorizes the object and version from the signed
+        // request. A service- or bucket-level policy check cannot substitute.
+        return Ok(Permission::ReplicaRepair);
     }
     let (action, shape) = match request.operation {
         ops::delete_v3_bucket_etag_by_bucket::NAME
@@ -99,6 +212,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         | ops::get_v4_heal_mrf_cluster_responsibilities::NAME
         | ops::get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::NAME
         | ops::post_v4_heal_mrf_cluster_responsibilities_actions::NAME => (AdminAction::HealAdminAction, ResourceShape::Service),
+        ops::get_v3_version_check::NAME => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
         ops::get_v3_pools_maintenance_status::NAME => match request.action {
             "admin:ServerInfo" => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
             "admin:Decommission" => (AdminAction::DecommissionAdminAction, ResourceShape::Service),
@@ -154,6 +268,85 @@ mod tests {
     }
 
     #[test]
+    fn storage_units_read_is_credential_only_and_write_requires_exact_config_update_shape() {
+        use ops::{get_v3_storage_units as get, put_v3_storage_units as put};
+
+        let bucket = BucketName::new("other-bucket").expect("valid bucket name");
+        let mut read = route(get::NAME, get::AUTH, None);
+        read.subject = Some(&Subject::Caller);
+        assert_eq!(permission(&read).unwrap(), Permission::StorageUnitsRead);
+        read.action = put::AUTH.action;
+        assert_eq!(permission(&read).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        read.action = get::AUTH.action;
+        read.subject = None;
+        assert_eq!(permission(&read).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        read.subject = Some(&Subject::Caller);
+        read.bucket = Some(&bucket);
+        assert_eq!(permission(&read).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+
+        let mut write = route(put::NAME, put::AUTH, None);
+        assert_eq!(
+            permission(&write).unwrap(),
+            Permission::Admin {
+                action: Action::AdminAction(AdminAction::ConfigUpdateAdminAction),
+                bucket: None,
+            }
+        );
+        write.action = get::AUTH.action;
+        assert_eq!(permission(&write).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        write.action = put::AUTH.action;
+        write.subject = Some(&Subject::Caller);
+        assert_eq!(permission(&write).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        write.subject = None;
+        write.route_bucket = Some(&bucket);
+        assert_eq!(permission(&write).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+    }
+
+    #[test]
+    fn hourly_lifecycle_routes_require_the_matching_bucket_action() {
+        use ops::{get_v4_buckets_by_bucket_lifecycle_hourly as get, put_v4_buckets_by_bucket_lifecycle_hourly as put};
+
+        let bucket = BucketName::new("runner-cache").expect("valid bucket name");
+        for (operation, auth, wrong_action) in [
+            (get::NAME, get::AUTH, put::AUTH.action),
+            (put::NAME, put::AUTH, get::AUTH.action),
+        ] {
+            let mut request = route(operation, auth, Some(&bucket));
+            assert_eq!(permission(&request).unwrap(), Permission::HourlyLifecycle);
+            request.action = wrong_action;
+            assert_eq!(permission(&request).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+            assert_eq!(permission(&route(operation, auth, None)).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        }
+    }
+
+    #[test]
+    fn replica_repair_keeps_version_authority_with_the_signed_handlers() {
+        use ops::{
+            get_v3_replication_legacy_metadata as preview, post_v3_replication_legacy_metadata as source,
+            post_v3_replication_replica_metadata_by_bucket as metadata, post_v3_replication_replica_tags_by_bucket as tags,
+        };
+
+        let bucket = BucketName::new("destination").expect("valid bucket name");
+        for (operation, auth, bucket) in [
+            (preview::NAME, preview::AUTH, None),
+            (source::NAME, source::AUTH, None),
+            (metadata::NAME, metadata::AUTH, Some(&bucket)),
+            (tags::NAME, tags::AUTH, Some(&bucket)),
+        ] {
+            let mut request = route(operation, auth, bucket);
+            assert_eq!(permission(&request).unwrap(), Permission::ReplicaRepair);
+            request.action = "admin:Heal";
+            assert_eq!(permission(&request).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+            request.action = auth.action;
+            request.subject = Some(&Subject::Caller);
+            assert_eq!(permission(&request).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        }
+        for (operation, auth) in [(metadata::NAME, metadata::AUTH), (tags::NAME, tags::AUTH)] {
+            assert_eq!(permission(&route(operation, auth, None)).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        }
+    }
+
+    #[test]
     fn etag_permissions_use_the_bucket_bound_by_each_operation() {
         for (operation, auth) in [
             (ops::get_v3_bucket_etag_by_bucket::NAME, ops::get_v3_bucket_etag_by_bucket::AUTH),
@@ -183,6 +376,11 @@ mod tests {
     #[test]
     fn service_caller_and_unknown_permissions_stay_fail_closed() {
         for (operation, auth, expected) in [
+            (
+                ops::get_v3_version_check::NAME,
+                ops::get_v3_version_check::AUTH,
+                AdminAction::ServerInfoAdminAction,
+            ),
             (
                 ops::get_v4_heal_mrf_cluster::NAME,
                 ops::get_v4_heal_mrf_cluster::AUTH,
@@ -257,7 +455,7 @@ mod tests {
                     bucket: None,
                 }
             );
-            req.action = "admin:ServerInfo";
+            req.action = "admin:ListUsers";
             assert_eq!(permission(&req).unwrap_err().code(), &S3ErrorCode::AccessDenied);
             req.action = auth.action;
             req.subject = Some(&Subject::Caller);

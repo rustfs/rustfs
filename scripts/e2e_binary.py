@@ -65,7 +65,7 @@ def source_identity():
                 for child in target.rglob("*"):
                     if child.is_dir() and not child.is_symlink():
                         continue
-                    if child.is_dir() or str(child.relative_to(ROOT)) not in paths:
+                    if child.is_dir() or child.relative_to(ROOT).as_posix() not in paths:
                         raise ValueError(f"Directory link contains an unrecorded input: {child}")
                 digest.update(b"directory\0" + str(target.relative_to(ROOT)).encode("utf-8") + b"\0")
                 continue
@@ -108,7 +108,7 @@ def exclusive_binary(binary):
         marker.unlink()
 
 
-def terminate_command(process):
+def terminate_unix_command(process):
     if process.poll() is not None:
         return
     try:
@@ -120,6 +120,22 @@ def terminate_command(process):
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
         process.wait()
+
+
+@contextmanager
+def command_process(command, **options):
+    if os.name == "nt":
+        import e2e_windows_job
+
+        with e2e_windows_job.command_process(command, **options) as process:
+            yield process
+        return
+    with subprocess.Popen(command, start_new_session=True, **options) as process:
+        try:
+            yield process
+        except BaseException:
+            terminate_unix_command(process)
+            raise
 
 
 def verify_embedded_head(binary, expected):
@@ -144,19 +160,16 @@ def build(binary, target_dir, profile, requested, all_bins):
         command.append("--release")
     artifact = None
     build_env = dict(os.environ, RUSTFS_E2E_BUILD_HEAD=before["head"])
-    with subprocess.Popen(command, cwd=ROOT, env=build_env, stdout=subprocess.PIPE, text=True, start_new_session=True) as process:
-        try:
-            for line in process.stdout:
-                message = json.loads(line)
-                if message.get("reason") == "compiler-message":
-                    print(message["message"].get("rendered", ""), end="", file=sys.stderr)
-                if message.get("reason") == "compiler-artifact" and message.get("target", {}).get("name") == "rustfs" and "bin" in message.get("target", {}).get("kind", []):
-                    artifact = message
-            if process.wait() != 0:
-                raise ValueError("RustFS build failed; no E2E identity was recorded")
-        except BaseException:
-            terminate_command(process)
-            raise
+    with command_process(command, cwd=ROOT, env=build_env, stdout=subprocess.PIPE, text=True) as process:
+        lines = process.lines() if os.name == "nt" else process.stdout
+        for line in lines:
+            message = json.loads(line)
+            if message.get("reason") == "compiler-message":
+                print(message["message"].get("rendered", ""), end="", file=sys.stderr)
+            if message.get("reason") == "compiler-artifact" and message.get("target", {}).get("name") == "rustfs" and "bin" in message.get("target", {}).get("kind", []):
+                artifact = message
+        if process.wait() != 0:
+            raise ValueError("RustFS build failed; no E2E identity was recorded")
     if not artifact or Path(artifact.get("executable", "")).resolve() != binary:
         raise ValueError("Cargo did not produce the requested RustFS executable")
     if source_identity() != before:
@@ -213,12 +226,8 @@ def run(binary, profile, requested, command):
         }))
         env = dict(os.environ, CARGO_BIN_EXE_rustfs=str(binary), RUSTFS_BUILD_FEATURES=",".join(record["features"]))
         env[RECEIPT_ENV] = str(receipt)
-        with subprocess.Popen(command, cwd=ROOT, env=env, start_new_session=True) as process:
-            try:
-                status = process.wait()
-            except (KeyboardInterrupt, SystemExit):
-                terminate_command(process)
-                raise
+        with command_process(command, cwd=ROOT, env=env) as process:
+            status = process.wait()
         try:
             if verify(binary, profile, requested) != record:
                 raise ValueError("E2E build identity changed during testing")
@@ -244,6 +253,11 @@ def main():
     binary = (options.binary or target_dir / options.profile / ("rustfs.exe" if os.name == "nt" else "rustfs")).resolve()
     try:
         validate_target_directory(target_dir)
+        # Cargo can reuse newer artifacts from another checkout even at the same HEAD.
+        # Keep the public binary path stable and isolate only external build caches.
+        build_dir = Path(os.environ.get("CARGO_BUILD_BUILD_DIR", target_dir))
+        if ROOT not in build_dir.resolve().parents and "{workspace-path-hash}" not in str(build_dir):
+            os.environ["CARGO_BUILD_BUILD_DIR"] = str(build_dir / "rustfs-e2e" / "{workspace-path-hash}")
         requested = feature_set(options.features)
         if options.mode == "build":
             binary.parent.mkdir(parents=True, exist_ok=True)
@@ -263,4 +277,6 @@ def main():
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
+    if os.name == "nt":
+        signal.signal(signal.SIGBREAK, lambda signum, frame: sys.exit(128 + signum))
     raise SystemExit(main())

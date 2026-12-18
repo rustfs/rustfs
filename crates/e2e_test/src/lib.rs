@@ -185,6 +185,10 @@ mod archive_download_integrity_test;
 #[cfg(test)]
 mod list_objects_v2_pagination_test;
 
+// Signed wire coverage for max-keys above the page ceiling (gateway#1718 pin).
+#[cfg(test)]
+mod signed_list_objects_max_keys_test;
+
 // Regression test for Issue #3107: mc mirror small-bucket listing must not time out.
 #[cfg(test)]
 mod mc_mirror_small_bucket_test;
@@ -452,5 +456,17 @@ mod tier_transition_regression_test;
 // OTLP collector fault isolation and secret-redaction regressions (rustfs/backlog#2679).
 #[cfg(test)]
 mod observability_export_failure_test;
+
+// Ephyra-discovered batch lock duplicate-key self-deadlock regression & 128-way stress (BUG-NEW-1).
+#[cfg(test)]
+mod fast_lock_batch_regression_test;
+
+// Ephyra-discovered OTLP sub-second explicit histogram bucket verification (BUG-NEW-3).
+#[cfg(test)]
+mod otel_histogram_buckets_test;
+
+// Ephyra-methodology seeded stateful S3 reference-model oracle & boundary suite.
+#[cfg(test)]
+mod ephyra_s3_stateful_model_test;
 
 pub mod tls_gen;

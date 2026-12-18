@@ -45,12 +45,12 @@ use super::super::{
     ReplicationObjectBridge, Result, SET_DISK_COMMIT_TAIL_WARN_THRESHOLD_MS, SLASH_SEPARATOR, SUFFIX_ACTUAL_SIZE,
     SUFFIX_COMPRESSION, SUFFIX_COMPRESSION_SIZE, SUFFIX_RESTORE_COPYBACK, SUFFIX_RESTORE_OPERATION_ID,
     SUFFIX_RESTORE_WORKER_LOCK, SetDisks, SmallWritePath, StorageError, TRANSITION_COMPLETE, UpdateMetadataOpts, Uuid,
-    WriteLayout, adaptive_duplex_buffer_size, build_get_object_info, build_inline_bitrot_readers_with_frame_size,
+    WriteLayout, adaptive_get_duplex_capacity, build_get_object_info, build_inline_bitrot_readers_with_frame_size,
     check_object_lock_delete, check_object_lock_for_deletion_with_state, check_object_lock_retention_update,
     classify_get_codec_streaming_object_class, classify_put_write_path, classify_storage_error,
-    collect_inline_data_shard_fileinfos_by_index, contains_key_str, create_bitrot_writer_with_orig_volume, debug,
-    delete_file_info_version_id, disk, ensure_delete_commit_locks_held, error, explicit_delete_removed_marker,
-    finish_set_disk_read_lock, get_codec_streaming_reader_gate_with_plan, get_object_body_cache_hook, get_raw_etag,
+    collect_inline_data_shard_fileinfos_by_index, contains_key_str, debug, delete_file_info_version_id, disk,
+    ensure_delete_commit_locks_held, error, explicit_delete_removed_marker, finish_set_disk_read_lock,
+    get_codec_streaming_reader_gate_with_plan, get_object_body_cache_hook, get_raw_etag,
     get_small_object_direct_memory_decision_with_threshold_and_plan, get_small_object_direct_memory_threshold,
     get_stage_timer_if_enabled, get_str, get_transitioned_object_reader_with_tier_manager, insert_str,
     is_deadlock_detection_enabled, is_err_object_not_found, is_err_version_not_found, is_explicit_null_version,
@@ -58,8 +58,8 @@ use super::super::{
     issue3031_diag_enabled, join_all, known_put_object_storage_size, part_checksum_algorithm, path_join_buf, put_restore_opts,
     record_compression_total_memory, record_get_codec_streaming_gate_decision, record_get_direct_memory_decision,
     record_get_object_pipeline_failure, record_get_object_pipeline_failure_for_path, record_get_object_reader_path_observation,
-    record_get_stage_duration_if_enabled, record_lock_acquire, redelivers_replica_delete_marker_create, reduce_read_quorum_errs,
-    reduce_write_quorum_errs, release_materialized_read_lock, replication_write_may_pass_worm_gate_with_inbound_metadata,
+    record_get_stage_duration_if_enabled, record_lock_acquire, redelivers_replica_delete_marker_create, reduce_write_quorum_errs,
+    release_materialized_read_lock, replication_write_may_pass_worm_gate_with_inbound_metadata,
     republishes_data_movement_delete_marker, require_restore_operation_id, resolve_delete_version_state,
     resolve_tiered_decommission_write_quorum_result, resolve_write_layout, restore_commit_operation_id_from_metadata,
     restore_operation_id_from_metadata, send_event, set_disk_delete_creates_delete_marker,
@@ -724,12 +724,8 @@ fn is_get_mid_size_streaming_enabled() -> bool {
     }
 }
 
-/// Return the object size when the bounded non-duplex reader is safe.
-///
-/// This predicate deliberately has a narrower contract than the general
-/// codec-streaming gate: only a whole, plain, single-part object is eligible.
-/// Ranges, transforms, remote objects, multipart reads, copy-source reads and
-/// special movement/version requests retain their existing legacy semantics.
+/// Return the requested length for the bounded plain single-part reader.
+/// The caller also checks the actual disk topology before admitting a range.
 #[allow(dead_code, reason = "asserted by this file's gate tests")]
 fn get_mid_size_streaming_object_size(
     range: &Option<HTTPRangeSpec>,
@@ -759,7 +755,7 @@ fn get_mid_size_streaming_object_size_with_flags(
     mid_size_enabled: bool,
     codec_base_enabled: bool,
 ) -> Option<usize> {
-    get_mid_size_streaming_object_size_with_flags_and_plan(
+    bounded_streaming_read_len_with_flags_and_plan(
         range,
         object_info,
         opts,
@@ -770,7 +766,7 @@ fn get_mid_size_streaming_object_size_with_flags(
     )
 }
 
-fn get_mid_size_streaming_object_size_with_flags_and_plan(
+fn bounded_streaming_read_len_with_flags_and_plan(
     range: &Option<HTTPRangeSpec>,
     object_info: &ObjectInfo,
     opts: &ObjectOptions,
@@ -782,7 +778,6 @@ fn get_mid_size_streaming_object_size_with_flags_and_plan(
     if !mid_size_enabled
         || !codec_base_enabled
         || !lock_optimization_enabled
-        || range.is_some()
         || opts.part_number.is_some()
         || opts.version_id.is_some()
         || opts.incl_free_versions
@@ -800,6 +795,10 @@ fn get_mid_size_streaming_object_size_with_flags_and_plan(
     let shape = plan.shape()?;
     if !plan.is_plain() {
         return None;
+    }
+    if let Some(range) = range {
+        let len = usize::try_from(range.get_length(object_info.size).ok()?).ok()?;
+        return (1024 * 1024..=4 * 1024 * 1024).contains(&len).then_some(len);
     }
     (GET_MID_SIZE_STREAMING_MIN_SIZE..=GET_MID_SIZE_STREAMING_MAX_SIZE)
         .contains(&shape.object_size)
@@ -830,8 +829,8 @@ use crate::bucket::lifecycle::{
 use crate::bucket::quota::reservation;
 use crate::bucket::replication::{
     DeleteReplicationConfigSnapshot, ReplicationLifecycleBridge, ReplicationStatusType, VersionPurgeStatusType,
-    replication_state_to_filemeta, replication_status_from_filemeta, version_purge_status_from_filemeta,
-    version_purge_status_to_filemeta,
+    object_replication_status, replication_state_to_filemeta, replication_status_from_filemeta,
+    version_purge_status_from_filemeta, version_purge_status_to_filemeta,
 };
 use crate::data_usage::quota_object_size;
 use crate::diagnostics::get::GetObjectFailureReason;
@@ -851,6 +850,7 @@ use crate::disk::format::FormatV3;
 use crate::disk::new_disk;
 use crate::disk::{DataDirDeleteStatus, OldCurrentSize};
 use crate::error::is_err_invalid_upload_id;
+use crate::object_api::ReadPlan;
 #[cfg(test)]
 use crate::object_api::WriteCompletion;
 use crate::object_api::write_commit_context::WriteCommitContext;
@@ -2046,6 +2046,27 @@ mod lifecycle_delete_all_plan_tests {
         );
     }
 
+    #[test]
+    fn put_layout_marker_cleanup_preserves_revision_only_during_data_movement() {
+        use crate::object_api::{ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX, LOGICAL_BODY_REVISION_SUFFIX};
+        use rustfs_utils::http::metadata_compat::{MINIO_INTERNAL_PREFIX, RUSTFS_INTERNAL_PREFIX};
+
+        let layout = format!("{MINIO_INTERNAL_PREFIX}{ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX}").to_ascii_uppercase();
+        let revision = format!("{RUSTFS_INTERNAL_PREFIX}{LOGICAL_BODY_REVISION_SUFFIX}");
+        let user_key = format!("x-amz-meta-{LOGICAL_BODY_REVISION_SUFFIX}");
+        for data_movement in [false, true] {
+            let mut metadata = HashMap::from([
+                (layout.clone(), "old-layout".to_owned()),
+                (revision.clone(), "old-revision".to_owned()),
+                (user_key.clone(), "user-value".to_owned()),
+            ]);
+            clear_inherited_put_layout_markers(&mut metadata, data_movement);
+            assert!(!metadata.contains_key(&layout));
+            assert_eq!(metadata.get(&revision).map(String::as_str), data_movement.then_some("old-revision"));
+            assert_eq!(metadata.get(&user_key).map(String::as_str), Some("user-value"));
+        }
+    }
+
     #[cfg(not(feature = "m-compatible"))]
     #[tokio::test]
     async fn put_object_stamps_the_v2_frame_layout_marker_only_when_enabled() {
@@ -2310,9 +2331,15 @@ pub(in crate::set_disk::ops) fn assign_object_transaction_epoch(
     parts_metadatas: &mut [FileInfo],
 ) -> Uuid {
     let epoch = Uuid::new_v4();
+    let mut epoch_buffer = Uuid::encode_buffer();
+    let epoch_text = epoch.as_hyphenated().encode_lower(&mut epoch_buffer);
     for (disk, file_info) in shuffle_disks.iter().zip(parts_metadatas.iter_mut()) {
         if disk.is_some() {
-            file_info.set_object_transaction_epoch(epoch);
+            insert_str(
+                &mut file_info.metadata,
+                rustfs_utils::http::metadata_compat::SUFFIX_OBJECT_TRANSACTION_EPOCH,
+                epoch_text.to_owned(),
+            );
         }
     }
     epoch
@@ -2369,7 +2396,9 @@ impl OldDataCleanupReceipt {
 }
 
 pub(in crate::set_disk::ops) fn old_data_cleanup_receipt_path(object: &str, old_data_dir: Uuid) -> String {
-    path_join_buf(&[object, &old_data_dir.to_string(), OLD_DATA_CLEANUP_RECEIPT_FILE])
+    let mut uuid_buffer = Uuid::encode_buffer();
+    let old_data_dir = old_data_dir.as_hyphenated().encode_lower(&mut uuid_buffer);
+    path_join_buf(&[object, old_data_dir, OLD_DATA_CLEANUP_RECEIPT_FILE])
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2453,6 +2482,18 @@ fn is_restore_control_metadata(key: &str) -> bool {
             .is_some_and(|remainder| remainder.is_empty())
         || rustfs_utils::http::internal_key_strip_suffix_prefix(key, SUFFIX_RESTORE_COPYBACK)
             .is_some_and(|remainder| remainder.is_empty())
+}
+
+/// How an authorized replication metadata-only self-copy commits onto the
+/// version it rewrites in place.
+enum ReplicationCopyUpdate {
+    /// The version is actively locked and the write passed the replication
+    /// WORM gate: only the LWW-judged categories are committed. Carries the
+    /// version id.
+    Locked(String),
+    /// The version is not locked: the replacement metadata is committed after
+    /// receiver-side LWW against this stored state.
+    Unlocked(Box<ObjectInfo>),
 }
 
 fn copy_overwrite_version_id(opts: &ObjectOptions, source_version: Option<Uuid>) -> Option<String> {
@@ -2566,9 +2607,22 @@ mod restore_metadata_update_tests {
     }
 }
 
-fn erasure_from_file_info(fi: &FileInfo, uses_legacy: bool) -> Result<coding::Erasure> {
-    coding::Erasure::try_new_with_options(fi.erasure.data_blocks, fi.erasure.parity_blocks, fi.erasure.block_size, uses_legacy)
-        .map_err(Error::from)
+fn clear_inherited_put_layout_markers(metadata: &mut HashMap<String, String>, preserve_body_revision: bool) {
+    use rustfs_utils::http::metadata_compat::{remove_str, strip_internal_prefix_preserving_case};
+
+    if preserve_body_revision {
+        remove_str(metadata, crate::object_api::ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX);
+        return;
+    }
+    if metadata.is_empty() {
+        return;
+    }
+    metadata.retain(|key, _| {
+        strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
+            !suffix.eq_ignore_ascii_case(crate::object_api::ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX)
+                && !suffix.eq_ignore_ascii_case(crate::object_api::LOGICAL_BODY_REVISION_SUFFIX)
+        })
+    });
 }
 
 async fn get_object_reader_with_context(
@@ -3068,6 +3122,12 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             );
         }
 
+        if let Some(error) = object_info.replication_purge_read_error(opts.version_id.is_some()) {
+            if read_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
+                return Err(StorageError::SlowDown);
+            }
+            return Err(error);
+        }
         if object_info.delete_marker {
             if opts.version_id.is_none() {
                 return Err(to_object_err(Error::FileNotFound, vec![bucket, object]));
@@ -3118,7 +3178,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         // All remaining local fast paths share this immutable, fail-closed
         // metadata decision. Build it once after empty/remote exits so those
         // requests do not pay for part and transform scans they cannot use.
-        let read_path_plan = ReadPathPlan::new(&object_info, fi);
+        let read_path_plan = ReadPathPlan::from_classification(&object_info, fi, object_class);
 
         // A verified snapshot and a full metadata fanout share one bounded
         // systematic decoder. Recovery keeps the normal erasure reader.
@@ -3255,9 +3315,9 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             record_get_codec_streaming_gate_decision(object_class, decision, size_bucket);
             rustfs_io_metrics::record_get_object_codec_streaming_fallback(GetCodecStreamingFallbackReason::Remote.as_str());
             record_get_object_reader_path_observation(GET_OBJECT_PATH_REMOTE_TRANSITION, object_class, size_bucket);
-            let mut opts = opts.clone();
-            if object_info.parts.len() == 1 {
-                opts.part_number = Some(1);
+            let mut opts = Cow::Borrowed(opts);
+            if object_info.parts.len() == 1 && opts.part_number != Some(1) {
+                opts.to_mut().part_number = Some(1);
             }
             let gr = get_transitioned_object_reader_with_tier_manager(
                 bucket,
@@ -3326,7 +3386,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         if snapshot.has_late_metadata_fanout() {
             // Keep refresh plus the second decode off the default GET poll stack.
             // The allocation is limited to the opt-in late-materialization path.
-            return Box::pin(async move {
+            return async move {
                 let object_size = usize::try_from(object_info.size)
                     .map_err(|_| to_object_err(Error::other("two-phase GET object size is invalid"), vec![bucket, object]))?;
                 let mut output = Vec::with_capacity(object_size);
@@ -3414,7 +3474,8 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                     release_materialized_read_lock(bucket, object, read_lock_guard.take());
                 }
                 Ok(reader)
-            })
+            }
+            .boxed()
             .await;
         }
 
@@ -3436,7 +3497,9 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                 fi,
                 files,
                 disks,
-                snapshot.shuffled_non_inline(),
+                snapshot
+                    .shuffled_non_inline()
+                    .map(|(files, disks)| (files.as_slice(), disks.as_slice())),
                 opts.skip_verify_bitrot,
                 object_class.as_str(),
                 size_bucket,
@@ -3510,23 +3573,36 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             return Ok(reader);
         }
 
-        // Mid-size plain objects use a bounded, non-duplex reader. Keep this
-        // path independent from the general codec-streaming rollout: that
-        // rollout remains off by default because its worker overhead is not a
-        // win for tiny objects. A failed setup degrades to the existing codec
-        // gate/legacy path before any response bytes are returned.
-        if get_mid_size_streaming_object_size_with_flags_and_plan(
-            &range,
-            &object_info,
-            opts,
-            lock_optimization_enabled,
-            is_get_mid_size_streaming_enabled(),
-            is_get_codec_streaming_base_enabled(),
-            read_path_plan,
-        )
-        .is_some()
+        // Local EC:0 ranges can read verified shard bytes directly. Other layouts
+        // and callers that supply a destination sink use their existing readers.
+        let bounded_range_eligible = range.is_none()
+            || (fi.erasure.data_blocks == 1
+                && fi.erasure.parity_blocks == 0
+                && (1..=crate::object_api::BLOCK_SIZE_V2).contains(&fi.erasure.block_size)
+                && opts.get_object_sink.is_none()
+                && matches!(disks, [Some(disk)] if disk.is_local()));
+        if bounded_range_eligible
+            && bounded_streaming_read_len_with_flags_and_plan(
+                &range,
+                &object_info,
+                opts,
+                lock_optimization_enabled,
+                is_get_mid_size_streaming_enabled(),
+                is_get_codec_streaming_base_enabled(),
+                read_path_plan,
+            )
+            .is_some()
         {
-            match Self::get_object_mid_size_reader_with_fileinfo_and_shuffled(
+            let storage_plan =
+                ReadPlan::build_for_request(range.clone(), &object_info, opts, &h, self.ctx.object_encryption_resolver()).await?;
+            let requested_window = if range.is_some() {
+                let length = usize::try_from(storage_plan.storage_length())
+                    .map_err(|_| Error::other("bounded GET length does not fit usize"))?;
+                Some((storage_plan.storage_offset(), length))
+            } else {
+                None
+            };
+            match Self::get_object_bounded_reader_with_fileinfo_and_shuffled(
                 bucket,
                 object,
                 Arc::clone(&self.erasure_cache),
@@ -3541,20 +3617,18 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                 object_class.as_str(),
                 size_bucket,
                 false,
+                requested_window,
             )
             .await?
             {
                 GetCodecStreamingReaderBuildOutcome::Reader(stream) => {
                     record_get_object_reader_path_observation(GET_OBJECT_PATH_MID_SIZE_STREAMING, object_class, size_bucket);
-                    let (mut reader, _offset, _length) =
-                        get_object_reader_with_context(&self.ctx, stream, range, &object_info, opts, &h).await?;
+                    let mut reader = storage_plan.into_object_reader(stream, &object_info)?;
                     reader.body_source = body_source;
                     return Ok(finish_set_disk_read_lock(reader, read_lock_guard.take(), bucket, object));
                 }
                 GetCodecStreamingReaderBuildOutcome::Fallback(_) => {
-                    // The setup found a degraded-but-readable layout. Let the
-                    // established codec gate and then legacy path handle it;
-                    // this preserves whole-request fallback semantics.
+                    // Setup degraded before exposing any response bytes.
                 }
             }
         }
@@ -3628,7 +3702,13 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
 
         record_get_object_reader_path_observation(GET_OBJECT_PATH_LEGACY_DUPLEX, object_class, size_bucket);
 
-        let duplex_buffer_size = adaptive_duplex_buffer_size(object_info.size);
+        let duplex_buffer_size = adaptive_get_duplex_capacity(
+            object_info.size,
+            object_class,
+            opts,
+            disks,
+            crate::set_disk::read_budget::global_in_flight_read_budget(),
+        );
         let (rd, wd) = tokio::io::duplex(duplex_buffer_size);
         debug!(bucket, object, duplex_buffer_size, "Created duplex pipe for object data transfer");
         // A caller-provided sink replaces the pipe's write end: the producer writes
@@ -3763,10 +3843,21 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
     }
 
     async fn put_object(&self, bucket: &str, object: &str, data: &mut PutObjReader, opts: &ObjectOptions) -> Result<ObjectInfo> {
-        self.put_object_with_old_current_size(bucket, object, data, opts)
+        box_set_disk_put_future(move || self.put_object_with_old_current_size(bucket, object, data, opts))
             .await
             .map(|(object_info, _)| object_info)
     }
+}
+
+// Keep the large SetDisks PUT future off the trait wrapper's polling frame.
+#[inline(never)]
+fn box_set_disk_put_future<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
+where
+    F: std::future::Future + Send + 'a,
+{
+    Box::pin(make_future())
 }
 
 /// Where a legacy duplex GET producer writes: the pipe or caller sink as one
@@ -3815,7 +3906,7 @@ async fn run_legacy_producer_segment(
     // The read future is boxed so the producer future stays pointer-sized:
     // `get_object_reader` builds one producer per arm (and per segment), and
     // embedding the whole read pipeline inline there overflows a 2 MiB stack.
-    let read = Box::pin(crate::set_disk::with_get_object_read_policy(
+    let read = crate::set_disk::with_get_object_read_policy(
         context.read_policy,
         SetDisks::get_object_with_shuffled_fileinfo(
             &context.bucket,
@@ -3837,7 +3928,8 @@ async fn run_legacy_producer_segment(
             context.object_class,
             context.size_bucket,
         ),
-    ));
+    )
+    .boxed();
     let read = async move {
         match emitter {
             Some(emitter) => crate::erasure::codec::shard_emit::with_shard_emitter(emitter, read).await,
@@ -4187,18 +4279,6 @@ pub(in crate::set_disk) fn replication_lww_applicable(opts: &ObjectOptions) -> b
             || opts.replication_legalhold_timestamp.is_some())
 }
 
-/// The stored per-category state of a destination version, as compared by
-/// [`merge_replication_metadata_lww`]. `ObjectInfo::from_file_info`
-/// externalizes tags into `user_tags` (stripping the metadata key), so the
-/// tag value is folded back into map form here.
-pub(in crate::set_disk) fn stored_replication_category_metadata(existing: &ObjectInfo) -> HashMap<String, String> {
-    let mut stored = (*existing.user_defined).clone();
-    if !existing.user_tags.is_empty() {
-        stored.insert(rustfs_utils::http::headers::AMZ_OBJECT_TAGGING.to_string(), (*existing.user_tags).clone());
-    }
-    stored
-}
-
 /// Receiver-side last-writer-wins for authorized replication writes
 /// (rustfs/backlog#1953, audit A4/P1-6). Metadata-only replication reuses the
 /// whole-object transports, so in active-active topologies an inbound write
@@ -4225,12 +4305,12 @@ pub(in crate::set_disk) fn stored_replication_category_metadata(existing: &Objec
 /// lock so the stored values compared here are the ones being replaced.
 pub(in crate::set_disk) fn merge_replication_metadata_lww(
     inbound: &mut HashMap<String, String>,
-    existing: &HashMap<String, String>,
+    existing: Option<&ObjectInfo>,
     opts: &ObjectOptions,
 ) -> bool {
     use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
     use rustfs_utils::http::metadata_compat::{
-        SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, get_str,
+        SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, get_str_ref,
         remove_str,
     };
     use time::format_description::well_known::Rfc3339;
@@ -4253,25 +4333,29 @@ pub(in crate::set_disk) fn merge_replication_metadata_lww(
     for (inbound_timestamp, timestamp_suffix, value_keys) in categories {
         let Some(inbound_timestamp) = inbound_timestamp else { continue };
         let is_category_value_key = |key: &str| value_keys.iter().any(|value_key| key.eq_ignore_ascii_case(value_key));
-        let stored_timestamp = get_str(existing, timestamp_suffix).and_then(|value| OffsetDateTime::parse(&value, &Rfc3339).ok());
-        if stored_timestamp.is_some_and(|stored| stored > inbound_timestamp) {
+        if let Some(existing) = existing
+            && let Some(stored_value) = get_str_ref(&existing.user_defined, timestamp_suffix)
+            && OffsetDateTime::parse(stored_value, &Rfc3339).is_ok_and(|stored| stored > inbound_timestamp)
+        {
             inbound.retain(|key, _| !is_category_value_key(key));
             remove_str(inbound, timestamp_suffix);
-            for (key, value) in existing {
+            for (key, value) in existing.user_defined.iter() {
                 if is_category_value_key(key) {
                     inbound.insert(key.clone(), value.clone());
                 }
+            }
+            // ObjectInfo extracts the canonical tag value out of user_defined.
+            if timestamp_suffix == SUFFIX_TAGGING_TIMESTAMP && !existing.user_tags.is_empty() {
+                inbound.insert(AMZ_OBJECT_TAGGING.to_owned(), existing.user_tags.as_str().to_owned());
             }
             // Restore the winning timestamp via insert_str, not a verbatim key
             // copy: a MinIO-written version may carry only the
             // x-minio-internal- key, and the dual-key invariant requires every
             // write to produce both keys.
-            if let Some(stored_value) = get_str(existing, timestamp_suffix) {
-                rustfs_utils::http::insert_str(inbound, timestamp_suffix, stored_value);
-            }
+            rustfs_utils::http::insert_str(inbound, timestamp_suffix, stored_value.to_owned());
             changed = true;
         } else if let Ok(source_authored) = inbound_timestamp.format(&Rfc3339)
-            && get_str(inbound, timestamp_suffix).as_deref() != Some(source_authored.as_str())
+            && get_str_ref(inbound, timestamp_suffix) != Some(source_authored.as_str())
         {
             rustfs_utils::http::insert_str(inbound, timestamp_suffix, source_authored);
             changed = true;
@@ -4295,7 +4379,7 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
 ) -> bool {
     use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
     use rustfs_utils::http::metadata_compat::{
-        SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, get_str,
+        SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, get_str_ref,
         insert_str,
     };
     use time::format_description::well_known::Rfc3339;
@@ -4318,38 +4402,38 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
     for (inbound_timestamp, timestamp_suffix, value_keys) in categories {
         let Some(inbound_timestamp) = inbound_timestamp else { continue };
         let is_category_value_key = |key: &str| value_keys.iter().any(|value_key| key.eq_ignore_ascii_case(value_key));
-        let stored_timestamp = get_str(target, timestamp_suffix).and_then(|value| OffsetDateTime::parse(&value, &Rfc3339).ok());
-        if stored_timestamp.is_some_and(|stored| stored > inbound_timestamp) {
-            if let Some(stored_value) = get_str(target, timestamp_suffix) {
-                let rustfs_key = format!("{}{timestamp_suffix}", rustfs_utils::http::RUSTFS_INTERNAL_PREFIX);
-                let minio_key = format!("{}{timestamp_suffix}", rustfs_utils::http::MINIO_INTERNAL_PREFIX);
-                if target.get(&rustfs_key).map(String::as_str) != Some(stored_value.as_str())
-                    || target.get(&minio_key).map(String::as_str) != Some(stored_value.as_str())
-                {
-                    insert_str(target, timestamp_suffix, stored_value);
-                    changed = true;
-                }
+        if let Some(stored_value) = get_str_ref(target, timestamp_suffix)
+            && OffsetDateTime::parse(stored_value, &Rfc3339).is_ok_and(|stored| stored > inbound_timestamp)
+        {
+            let rustfs_key = format!("{}{timestamp_suffix}", rustfs_utils::http::RUSTFS_INTERNAL_PREFIX);
+            let minio_key = format!("{}{timestamp_suffix}", rustfs_utils::http::MINIO_INTERNAL_PREFIX);
+            if target.get(&rustfs_key).map(String::as_str) != Some(stored_value)
+                || target.get(&minio_key).map(String::as_str) != Some(stored_value)
+            {
+                let stored_value = stored_value.to_owned();
+                insert_str(target, timestamp_suffix, stored_value);
+                changed = true;
             }
             continue;
         }
 
-        let mut next_values: Vec<(&str, String)> = Vec::new();
+        let mut next_values = smallvec::SmallVec::<[(&str, &str); 2]>::new();
         for &canonical_key in value_keys {
             if let Some(value) = inbound.get(canonical_key) {
                 if canonical_key == AMZ_OBJECT_TAGGING && value.is_empty() {
                     continue;
                 }
-                next_values.push((canonical_key, value.clone()));
+                next_values.push((canonical_key, value.as_str()));
             }
         }
         let existing_matches = target.iter().filter(|(key, _)| is_category_value_key(key)).count() == next_values.len()
             && next_values
                 .iter()
-                .all(|(key, value)| target.get(*key).is_some_and(|stored| stored == value));
+                .all(|(key, value)| target.get(*key).is_some_and(|stored| stored.as_str() == *value));
         if !existing_matches {
             target.retain(|key, _| !is_category_value_key(key));
             for (key, value) in next_values {
-                target.insert(key.to_string(), value);
+                target.insert(key.to_owned(), value.to_owned());
             }
             changed = true;
         }
@@ -4369,44 +4453,197 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
     changed
 }
 
+fn replica_metadata_write_context(opts: &ObjectOptions, bucket: &str, object: &str) -> Result<WriteCommitContext> {
+    let context = WriteCommitContext::from_options(opts, bucket, object, false).map_err(|_| Error::PreconditionFailed)?;
+    if !context.acquires_namespace() && !context.has_borrowed_owner() {
+        return Err(Error::PreconditionFailed);
+    }
+    Ok(context)
+}
+
+/// The caller holds the exact version's object write lock.
+fn apply_replica_tag_repair(
+    fi: &mut FileInfo,
+    tags: &str,
+    opts: &ObjectOptions,
+    repair: &crate::object_api::ReplicaTagRepairCondition,
+) -> Result<bool> {
+    use rustfs_utils::http::{SUFFIX_TAGGING_TIMESTAMP, get_consistent_str};
+    use time::format_description::well_known::Rfc3339;
+
+    let stored_etag = get_raw_etag(&fi.metadata);
+    let Some(inbound_clock) = opts.replication_tagging_timestamp.filter(|clock| clock.unix_timestamp() > 0) else {
+        return Err(Error::PreconditionFailed);
+    };
+    if !opts.replication_request
+        || tags.is_empty()
+        || repair.version_id.is_nil()
+        || fi.version_id != Some(repair.version_id)
+        || fi.deleted
+        || fi.mark_deleted
+        || !fi.version_purge_status().is_empty()
+        || object_replication_status(fi, &fi.metadata) != ReplicationStatusType::Replica
+        || repair.etag.trim_matches('"').is_empty()
+        || !crate::bucket::replication::replication_etags_match(Some(stored_etag.as_str()), Some(repair.etag.as_str()))
+    {
+        return Err(Error::PreconditionFailed);
+    }
+    let mut existing_tags = fi
+        .metadata
+        .iter()
+        .filter(|(key, value)| key.eq_ignore_ascii_case(AMZ_OBJECT_TAGGING) && !value.is_empty());
+    if let Some((_, existing)) = existing_tags.next() {
+        if existing.as_str() == tags && existing_tags.next().is_none() {
+            return Ok(false);
+        }
+        return Err(Error::PreconditionFailed);
+    }
+    let Some(local_clock) = get_consistent_str(&fi.metadata, SUFFIX_TAGGING_TIMESTAMP)
+        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
+        .filter(|clock| clock.unix_timestamp() > 0)
+    else {
+        return Err(Error::PreconditionFailed);
+    };
+    if local_clock > inbound_clock {
+        return Err(Error::PreconditionFailed);
+    }
+
+    let tag_update = HashMap::from([(AMZ_OBJECT_TAGGING.to_owned(), tags.to_owned())]);
+    let tag_options = ObjectOptions {
+        replication_tagging_timestamp: Some(inbound_clock),
+        ..Default::default()
+    };
+    Ok(apply_replication_lww_categories_to_locked_metadata(
+        &mut fi.metadata,
+        &tag_update,
+        &tag_options,
+    ))
+}
+
+fn apply_audited_replica_change(
+    fi: &mut FileInfo,
+    bucket: &str,
+    object: &str,
+    evidence: &crate::bucket::replication::LegacyReplicaRepairEvidence,
+    lock_state: &ObjectLockConfigState,
+) -> Result<bool> {
+    use crate::bucket::replication::replication_audit_repair::{
+        AuditedReplicaRepairKind, LegacyChecksumReceipt, crc32, matches_single_put_crc32, plaintext_single_put,
+        replica_user_metadata, snapshot_tags_match, valid_tagging_clock,
+    };
+
+    let info = ObjectInfo::from_file_info(fi, bucket, object, true);
+    if !evidence.target.matches_identity(&info, evidence)
+        || fi.mark_deleted
+        || info.replication_status.as_str() != "REPLICA"
+        || fi.tier_free_version()
+    {
+        return Err(Error::PreconditionFailed);
+    }
+    // Bind the historical comparison to the repaired category. The disk
+    // patch still compares the complete live metadata under its write lease.
+    match &evidence.repair {
+        AuditedReplicaRepairKind::Tags {
+            source_tagging_timestamp,
+            ..
+        } => {
+            let clock = valid_tagging_clock(&info).ok_or(Error::PreconditionFailed)?;
+            if clock.is_some_and(|clock| clock > *source_tagging_timestamp) {
+                return Err(Error::PreconditionFailed);
+            }
+            if clock == Some(*source_tagging_timestamp) && snapshot_tags_match(&evidence.source.tags, &info) {
+                return Ok(false);
+            }
+            if !snapshot_tags_match(&evidence.target.tags, &info)
+                || fi
+                    .metadata
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case(AMZ_OBJECT_TAGGING) && key != AMZ_OBJECT_TAGGING)
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            let tags = crate::bucket::tagging::encode_tags(evidence.source.tags.clone());
+            let inbound = HashMap::from([(AMZ_OBJECT_TAGGING.to_owned(), tags)]);
+            let opts = ObjectOptions {
+                replication_tagging_timestamp: Some(*source_tagging_timestamp),
+                ..Default::default()
+            };
+            let changed = apply_replication_lww_categories_to_locked_metadata(&mut fi.metadata, &inbound, &opts);
+            if changed {
+                let timestamp = source_tagging_timestamp
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .map_err(Error::other)?;
+                rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TAGGING_TIMESTAMP);
+                insert_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TAGGING_TIMESTAMP, timestamp);
+            }
+            Ok(changed)
+        }
+        AuditedReplicaRepairKind::Crc32 { value, target_receipt } => {
+            let ambiguous_lock_metadata = fi.metadata.keys().any(|stored| {
+                [
+                    metadata_keys::OBJECT_LOCK_MODE,
+                    metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE,
+                    metadata_keys::OBJECT_LOCK_LEGAL_HOLD,
+                ]
+                .into_iter()
+                .any(|canonical| stored.eq_ignore_ascii_case(canonical) && stored != canonical)
+            });
+            if !plaintext_single_put(&info)
+                || ambiguous_lock_metadata
+                || check_object_lock_for_deletion_with_state(lock_state, &info, false)?.is_some()
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            let checksum = crc32(value).ok_or(Error::PreconditionFailed)?;
+            let matching_checksum = fi
+                .checksum
+                .as_deref()
+                .is_some_and(|stored| matches_single_put_crc32(stored, &checksum));
+            let mut user_metadata = replica_user_metadata(&info);
+            let mut expected_after = evidence.target.user_metadata.clone();
+            expected_after.remove("crc32");
+            if matching_checksum && user_metadata == expected_after {
+                return Ok(false);
+            }
+            let matches_receipt = match target_receipt {
+                LegacyChecksumReceipt::SinglePutWithoutProtocolChecksum => fi.checksum.is_none(),
+                LegacyChecksumReceipt::SinglePutWithMatchingProtocolCrc32 => matching_checksum,
+            };
+            if !matches_receipt
+                || user_metadata.remove("crc32").as_ref() != Some(value)
+                || user_metadata != expected_after
+                || fi.metadata.remove("crc32").as_ref() != Some(value)
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            if fi.checksum.is_none() {
+                let checksum = checksum.to_bytes(&[]);
+                rustfs_filemeta::project_replica_checksum_metadata(&mut fi.metadata, &checksum);
+                fi.checksum = Some(checksum);
+            }
+            Ok(true)
+        }
+    }
+}
+
 struct CommittedPutOutcome {
     // Namespace publication succeeded even if its writer must retain repair
     // responsibility. Completion errors must not select rollback cleanup.
     completion: Result<(ObjectInfo, Option<OldCurrentSize>)>,
 }
 
-impl SetDisks {
-    /// The caller owns the commit lock. Only new versions need a quorum timestamp from the existing head.
-    pub(super) async fn local_version_commit_time(
-        &self,
-        bucket: &str,
-        object: &str,
-        opts: &ObjectOptions,
-        now: OffsetDateTime,
-    ) -> Result<OffsetDateTime> {
-        if !(opts.versioned || opts.version_suspended)
-            || opts.version_id.is_some()
-            || opts.data_movement
-            || opts.replication_request
-        {
-            return Ok(now);
-        }
-        let lookup = ObjectOptions {
-            no_lock: true,
-            suppress_read_repair: true,
-            ..Default::default()
-        };
-        let previous = match self
-            .get_object_fileinfo_for_object_read(bucket, object, &lookup, false, true)
-            .await
-        {
-            Ok(snapshot) => snapshot.fi().mod_time,
-            Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => None,
-            Err(err) => return Err(to_object_err(err, vec![bucket, object])),
-        };
-        crate::object_api::next_version_mod_time(previous, now)
-    }
+pub(super) struct SinglePoolPutHead {
+    previous: Option<OffsetDateTime>,
+    pub(super) version_id: Option<Uuid>,
+}
 
+impl SinglePoolPutHead {
+    pub(super) fn commit_time(&self) -> Result<OffsetDateTime> {
+        SetDisks::next_version_commit_time(self.previous, OffsetDateTime::now_utc())
+    }
+}
+
+impl SetDisks {
     /// Failure cleanup stays awaited, but shares the same execution budget as
     /// successful PUT continuations when isolation is enabled.
     async fn delete_put_tmp_with_budget(&self, tmp_dir: &str, reservation: &Option<cleanup_runtime::Reservation>) -> Result<()> {
@@ -4531,6 +4768,28 @@ impl SetDisks {
         }
     }
 
+    async fn reclaim_put_old_data_dir(
+        &self,
+        disks: &[Option<DiskStore>],
+        bucket: &str,
+        object: &str,
+        old_dir: Uuid,
+        committed_data_dir: Option<Uuid>,
+        write_quorum: usize,
+    ) {
+        let mut old_dir_buffer = Uuid::encode_buffer();
+        let mut committed_dir_buffer = Uuid::encode_buffer();
+        let old_dir: &str = old_dir.hyphenated().encode_lower(&mut old_dir_buffer);
+        let committed_dir = committed_data_dir
+            .unwrap_or_default()
+            .hyphenated()
+            .encode_lower(&mut committed_dir_buffer);
+        let cleanup = self
+            .commit_rename_data_dir_and_mark_capacity(disks, bucket, object, old_dir, committed_dir, write_quorum)
+            .await;
+        self.report_old_data_dir_cleanup(bucket, object, old_dir, &cleanup);
+    }
+
     async fn cleanup_rename_tail_target(
         &self,
         target: RenameTailCleanup,
@@ -4575,22 +4834,22 @@ impl SetDisks {
             receipt_started,
         );
         let commit_capacity_started = rustfs_io_metrics::put_stage_timer();
+        let mut old_dir_buffer = Uuid::encode_buffer();
+        let mut committed_dir_buffer = Uuid::encode_buffer();
+        let old_dir: &str = target.old_data_dir.hyphenated().encode_lower(&mut old_dir_buffer);
+        let committed_dir = committed_data_dir
+            .unwrap_or_default()
+            .hyphenated()
+            .encode_lower(&mut committed_dir_buffer);
         let cleanup = self
-            .commit_rename_data_dir_and_mark_capacity(
-                &disks,
-                bucket,
-                object,
-                &target.old_data_dir.to_string(),
-                &committed_data_dir.unwrap_or_default().to_string(),
-                1,
-            )
+            .commit_rename_data_dir_and_mark_capacity(&disks, bucket, object, old_dir, committed_dir, 1)
             .await;
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_TARGET_COMMIT_CAPACITY,
             commit_capacity_started,
         );
         let report_started = rustfs_io_metrics::put_stage_timer();
-        self.report_old_data_dir_cleanup(bucket, object, &target.old_data_dir.to_string(), &cleanup);
+        self.report_old_data_dir_cleanup(bucket, object, old_dir, &cleanup);
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_TARGET_REPORT,
             report_started,
@@ -4619,15 +4878,10 @@ impl SetDisks {
             return;
         };
         let path = old_data_cleanup_receipt_path(object, old_data_dir);
-        let futures = disks.iter().filter_map(|disk| {
-            disk.as_ref().map(|disk| {
-                let disk = disk.clone();
-                let encoded = encoded.clone();
-                let bucket = bucket.to_owned();
-                let path = path.clone();
-                async move { disk.write_all(&bucket, &path, encoded).await }
-            })
-        });
+        let futures = disks
+            .iter()
+            .flatten()
+            .map(|disk| disk.write_all(bucket, &path, encoded.clone()));
         for result in join_all(futures).await {
             if let Err(err) = result {
                 debug!(
@@ -4717,6 +4971,67 @@ impl SetDisks {
         Ok(())
     }
 
+    pub(crate) fn next_version_commit_time(previous: Option<OffsetDateTime>, now: OffsetDateTime) -> Result<OffsetDateTime> {
+        let next = match previous {
+            Some(previous) if previous >= now => previous
+                .checked_add(time::Duration::nanoseconds(1))
+                .ok_or_else(|| Error::other("object commit timestamp is exhausted"))?,
+            _ => now,
+        };
+        // xl.meta encodes modification time as signed nanoseconds since the epoch.
+        i64::try_from(next.unix_timestamp_nanos()).map_err(|_| Error::other("object commit timestamp exceeds xl.meta range"))?;
+        Ok(next)
+    }
+
+    pub(super) fn orders_single_pool_versions(bucket: &str, opts: &ObjectOptions, context: &WriteCommitContext) -> bool {
+        (opts.versioned || opts.version_suspended)
+            && opts.mod_time.is_none()
+            && opts.version_id.is_none()
+            && !opts.replication_request
+            && !opts.data_movement
+            && !opts.restore_copyback
+            && !is_meta_bucketname(bucket)
+            && (context.acquires_namespace() || context.has_borrowed_owner())
+    }
+
+    /// Under the namespace write lock, use one uncached head for both the
+    /// condition and the clock floor. A delete marker is absent for If-None-Match
+    /// but still orders the next write.
+    pub(super) async fn single_pool_put_predecessor(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+    ) -> Result<SinglePoolPutHead> {
+        let head = self.versioned_put_head(bucket, object).await;
+        let (previous, version) = match &head {
+            Ok(snapshot) => (snapshot.fi().mod_time, Some(snapshot.fi().version_id.unwrap_or_else(Uuid::nil))),
+            Err(err) if is_err_object_not_found(err) || is_err_version_not_found(err) => (None, None),
+            Err(err) => return Err(err.clone()),
+        };
+        let versions = head.as_ref().map_or(0, |snapshot| snapshot.fi().num_versions);
+        if let Some(conditions) = &opts.http_preconditions {
+            let info = head.map(|h| h.into_object_info(bucket, object, true));
+            if let Some(err) = Self::evaluate_write_precondition(info, conditions, bucket, object, opts) {
+                return Err(err);
+            }
+        }
+        // Estimate the depth after this PUT using the existing locked read.
+        // A failed commit can only affect a later choice of staging layout.
+        if opts.versioned && !opts.version_suspended {
+            let hash = self.get_object_metadata_cache_hash(bucket, object);
+            if versions > 1 {
+                self.versioned_put_history.insert(hash, versions.saturating_add(1));
+            } else {
+                self.versioned_put_history.invalidate(&hash);
+            }
+        }
+        Ok(SinglePoolPutHead {
+            previous,
+            version_id: version,
+        })
+    }
+
     /// `put_object` plus the destination key's previous current-version size,
     /// quorum-reduced from the dst `xl.meta` copies `rename_data` reads while
     /// committing (rustfs/backlog#1009). `None` means unknown (mixed-version
@@ -4768,6 +5083,7 @@ impl SetDisks {
         self.put_object_with_old_current_size_boxed(bucket, object, data, opts, None, Some((store, use_multipool_predecessors)))
     }
 
+    #[inline(never)]
     fn put_object_with_old_current_size_boxed<'a>(
         &'a self,
         bucket: &'a str,
@@ -4776,7 +5092,7 @@ impl SetDisks {
         opts: &'a ObjectOptions,
         publication_fence: Option<RemoteTuplePublicationFence>,
         commit_store: Option<(&'a ECStore, bool)>,
-    ) -> impl Future<Output = Result<(ObjectInfo, Option<OldCurrentSize>)>> + Send + 'a {
+    ) -> futures::future::BoxFuture<'a, Result<(ObjectInfo, Option<OldCurrentSize>)>> {
         Box::pin(self.put_object_with_old_current_size_inner(bucket, object, data, opts, publication_fence, commit_store))
     }
 
@@ -4842,6 +5158,19 @@ impl SetDisks {
 
         let disks = self.get_disks_internal().await;
 
+        // Do not stage a body and schedule rename recovery for a destination
+        // that cannot fit on any disk. Leave mixed or incomplete sets to quorum.
+        #[cfg(target_os = "macos")]
+        if !opts.data_movement
+            && !is_meta_bucketname(bucket)
+            && !disks.is_empty()
+            && disks.iter().all(|disk| {
+                matches!(disk.as_deref(), Some(crate::disk::Disk::Local(local)) if local.metadata_path_too_long(bucket, object))
+            })
+        {
+            return Err(StorageError::FileNameTooLong);
+        }
+
         let mut object_lock_guard = None;
         let mut decommission_object_lock_guard: Vec<crate::store::ObjectLockDiagGuard> = Vec::new();
         let mut decommission_capacity_guard = None;
@@ -4870,7 +5199,10 @@ impl SetDisks {
         // object metadata, even when the caller supplied it through an
         // internal path.
         rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX);
-        rustfs_filemeta::shard_integrity::clear_integrity_metadata(&mut user_defined);
+        if protect_write {
+            // Protected writes replace inherited proofs here. Legacy writes clear them in persist_shard_integrity.
+            rustfs_filemeta::shard_integrity::clear_integrity_metadata(&mut user_defined);
+        }
         if let Some(eval_metadata) = &opts.eval_metadata {
             merge_evaluated_metadata(&mut user_defined, eval_metadata)?;
         }
@@ -4881,7 +5213,7 @@ impl SetDisks {
             // before the first copy of a version is committed; the existing-
             // version branch below may still replace them with newer local
             // state.
-            merge_replication_metadata_lww(&mut user_defined, &HashMap::new(), opts);
+            merge_replication_metadata_lww(&mut user_defined, None, opts);
         }
         // Pending copy-back keeps its recovery identity until finalization.
         if expected_restore_operation_id.is_some()
@@ -4918,7 +5250,7 @@ impl SetDisks {
             layout
         };
 
-        let mut fi = FileInfo::new([bucket, object].join("/").as_str(), data_drives, parity_drives);
+        let mut fi = FileInfo::new_for_object(bucket, object, data_drives, parity_drives);
         if let Some(block_size) = requested_ec_block_size {
             fi.erasure.block_size = block_size;
         }
@@ -4942,13 +5274,7 @@ impl SetDisks {
         // passthrough, data movement) describes some other object identity and
         // this write mints a fresh data_dir. Stamp only when this put actually
         // encrypts its stream locally, which is when the v2 write switch is on.
-        rustfs_utils::http::metadata_compat::remove_str(
-            &mut user_defined,
-            crate::object_api::ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX,
-        );
-        if !opts.data_movement {
-            rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
-        }
+        clear_inherited_put_layout_markers(&mut user_defined, opts.data_movement);
         if crate::io_support::rio::encryption_frame_v2_enabled()
             && !opts.preserve_ciphertext
             && !opts.data_movement
@@ -4962,22 +5288,39 @@ impl SetDisks {
             );
         }
 
-        let mut shuffle_disks = Self::shuffle_disks_owned(disks, &fi.erasure.distribution);
+        // FileInfo::new_for_object generated this cyclic distribution locally.
+        let distribution = &fi.erasure.distribution;
+        let mut shuffle_disks = disks;
+        if distribution.len() == shuffle_disks.len()
+            && let Some(offset) = distribution.first().and_then(|index| index.checked_sub(1))
+            && offset < shuffle_disks.len()
+        {
+            debug_assert!(
+                distribution
+                    .iter()
+                    .copied()
+                    .eq((offset + 1..=shuffle_disks.len()).chain(1..=offset))
+            );
+            shuffle_disks.rotate_right(offset);
+        } else {
+            shuffle_disks = Self::shuffle_disks_owned(shuffle_disks, distribution);
+        }
 
         let tmp_id = Uuid::new_v4();
-        let tmp_dir = tmp_id.to_string();
+        let mut tmp_dir_buffer = Uuid::encode_buffer();
+        let tmp_dir: &str = tmp_id.as_hyphenated().encode_lower(&mut tmp_dir_buffer);
 
-        let (operation_cancellation, mut commit_cancellation_handoff_tx, cancellation_wait) =
-            if let Some(cancellation) = opts.put_object_cancellation.clone() {
-                let (handoff_tx, handoff_rx) = tokio::sync::oneshot::channel();
-                (Some(cancellation.clone()), Some(handoff_tx), Some((cancellation, handoff_rx)))
-            } else {
-                (None, None, None)
-            };
+        let operation_cancellation = opts.put_object_cancellation.as_ref();
+        let (mut commit_cancellation_handoff_tx, cancellation_wait) = if let Some(cancellation) = operation_cancellation {
+            let (handoff_tx, handoff_rx) = tokio::sync::oneshot::channel();
+            (Some(handoff_tx), Some((cancellation, handoff_rx)))
+        } else {
+            (None, None)
+        };
         let mut tmp_cleanup_owned = false;
         let mut staging_cleanup = PutObjectStagingCleanup {
             set: self,
-            tmp_dir: &tmp_dir,
+            tmp_dir,
             reservation: &cleanup_reservation,
             runtime: None,
         };
@@ -4989,14 +5332,14 @@ impl SetDisks {
                 operation_first_poll_delay_started,
             );
             let operation_body_to_commit_submit_started = rustfs_io_metrics::put_stage_timer();
-            let erasure = Arc::new(erasure_from_file_info(&fi, false)?);
+            let erasure = self.erasure_cache.get_for_file_info_with_codec(&fi, false)?;
 
             let put_object_size = known_put_object_storage_size(data.size());
             let shard_file_size_raw = erasure.shard_file_size(put_object_size);
             // Known unprotected streams may span bounded inline frames. The
             // direct encoder remains single-block, and transformed/protected
             // writes keep their existing admission contract.
-            let is_inline_buffer = should_inline_put(
+            let inline_eligible = should_inline_put(
                 &storage_class_config,
                 &erasure,
                 put_object_size,
@@ -5004,6 +5347,23 @@ impl SetDisks {
                 opts.versioned,
                 protect_write,
             );
+            // Inline versions travel with xl.meta on every later rewrite.
+            // Use the previous count only to select the staging layout. The
+            // locked predecessor read below still decides the commit.
+            let is_inline_buffer = if inline_eligible
+                && opts.versioned
+                && !opts.version_suspended
+                && !protect_write
+                && put_object_size > 0
+                && multipool_store.is_none()
+                && write_context.acquires_namespace()
+                && Self::orders_single_pool_versions(bucket, opts, &write_context)
+            {
+                self.versioned_put_history.get(&self.get_object_metadata_cache_hash(bucket, object))
+                    .is_none_or(|count| storage_class_config.versioned_inline_history_fits(shard_file_size_raw, count))
+            } else {
+                inline_eligible
+            };
             let multi_block_inline =
                 is_inline_buffer && usize::try_from(put_object_size).is_ok_and(|size| size > erasure.block_size);
 
@@ -5035,45 +5395,102 @@ impl SetDisks {
             } else {
                 let mut uuid_buffer = Uuid::encode_buffer();
                 let data_dir = data_dir.as_hyphenated().encode_lower(&mut uuid_buffer);
-                [tmp_dir.as_str(), "/", data_dir, part_suffix].concat()
+                [tmp_dir, "/", data_dir, part_suffix].concat()
             };
             let tmp_data_dir = tmp_object.strip_suffix(part_suffix).unwrap_or_default();
             rustfs_io_metrics::record_put_object_path(write_path.metric_label());
             let writer_setup_stage_start = collect_stage_timing.then(Instant::now);
-            let (mut writers, errors) = if direct_inline_commit {
-                let online = join_all(shuffle_disks.iter().map(|disk| async move {
-                    if let Some(disk) = disk {
-                        disk.is_online().await
-                    } else {
-                        false
+            let (mut writers, errors, ready_count) = if direct_inline_commit {
+                const INLINE_ONLINE_CHECK_POST_QUORUM_GRACE: Duration = Duration::from_millis(100);
+                let disk_count = shuffle_disks.len();
+                let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
+                let mut pending = futures::stream::FuturesUnordered::new();
+                let mut ready_count = 0usize;
+                for (slot_idx, disk_op) in shuffle_disks.iter().enumerate() {
+                    let Some(disk) = disk_op else {
+                        errors[slot_idx] = Some(DiskError::DiskNotFound);
+                        continue;
+                    };
+                    if let disk::Disk::Remote(remote) = disk.as_ref() {
+                        // RemoteDisk::is_online only reads its cached health.
+                        if remote.is_faulty() {
+                            errors[slot_idx] = Some(DiskError::DiskNotFound);
+                        } else {
+                            ready_count = ready_count.saturating_add(1);
+                            errors[slot_idx] = None;
+                        }
+                        continue;
                     }
-                }))
-                .await;
-                let mut errors = Vec::with_capacity(online.len());
-                for (disk, is_online) in shuffle_disks.iter_mut().zip(online) {
-                    if is_online {
-                        errors.push(None);
+                    pending.push(async move { (slot_idx, disk.is_online().await) });
+                }
+                let grace_sleep = (ready_count >= write_quorum && !pending.is_empty())
+                    .then(|| tokio::time::sleep(INLINE_ONLINE_CHECK_POST_QUORUM_GRACE));
+                tokio::pin!(grace_sleep);
+                loop {
+                    let next = if let Some(sleep) = grace_sleep.as_mut().as_pin_mut() {
+                        tokio::select! {
+                            biased;
+                            item = futures::StreamExt::next(&mut pending) => item,
+                            _ = sleep => None,
+                        }
                     } else {
-                        *disk = None;
-                        errors.push(Some(DiskError::DiskNotFound));
+                        futures::StreamExt::next(&mut pending).await
+                    };
+                    let Some((slot_idx, is_online)) = next else {
+                        break;
+                    };
+                    if is_online {
+                        ready_count = ready_count.saturating_add(1);
+                        errors[slot_idx] = None;
+                    } else {
+                        errors[slot_idx] = Some(DiskError::DiskNotFound);
+                    }
+                    if grace_sleep.is_none() && ready_count >= write_quorum && !pending.is_empty() {
+                        grace_sleep.set(Some(tokio::time::sleep(INLINE_ONLINE_CHECK_POST_QUORUM_GRACE)));
                     }
                 }
-                (std::iter::repeat_with(|| None).take(shuffle_disks.len()).collect(), errors)
+                drop(pending);
+                for (disk, error) in shuffle_disks.iter_mut().zip(&errors) {
+                    if error.is_some() {
+                        *disk = None;
+                    }
+                }
+                // The inline encoder returns encoded shards directly.
+                (Vec::new(), errors, ready_count)
             } else {
-                const WRITER_SETUP_POST_QUORUM_GRACE: Duration = Duration::from_millis(300);
+                const WRITER_SETUP_POST_QUORUM_GRACE: Duration = Duration::from_millis(1000);
+                // Cold secondary local parity shards (a local parity slot that already
+                // has an earlier local parity slot selected for healthy k+1 verification)
+                // are never read by healthy GETs. Reclaiming their clean pages after
+                // fdatasync keeps hot data + primary verification parity shards in Linux
+                // Page Cache (saving 25% of write cache pressure on 1x4 EC 2+2 and
+                // preventing blk-wbt throttling on memory-constrained nodes).
+                const COLD_PARITY_CACHE_RECLAIM_MIN_SHARD_BYTES: i64 = 4 * 1024 * 1024;
+                let first_local_parity_slot = (erasure.data_shards..shuffle_disks.len()).find(|&idx| {
+                    shuffle_disks
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|disk| disk.is_local())
+                });
                 let tmp_object = tmp_object.as_str();
                 let disk_count = shuffle_disks.len();
                 let mut writers: Vec<Option<crate::erasure::coding::BitrotWriterWrapper>> =
                     std::iter::repeat_with(|| None).take(disk_count).collect();
                 let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
-                let mut pending: futures::stream::FuturesUnordered<_> = shuffle_disks
-                    .iter()
-                    .enumerate()
-                    .map(|(slot_idx, disk_op)| async move {
-                        let outcome = if let Some(disk) = disk_op
-                            && disk.is_online().await
-                        {
-                            match create_bitrot_writer_with_orig_volume(
+                let mut pending = futures::stream::FuturesUnordered::new();
+                for (slot_idx, disk_op) in shuffle_disks.iter().enumerate() {
+                    let Some(disk) = disk_op else {
+                        errors[slot_idx] = Some(DiskError::DiskNotFound);
+                        continue;
+                    };
+                    let reclaim_cold_parity_cache = !is_inline_buffer
+                        && shard_file_size >= COLD_PARITY_CACHE_RECLAIM_MIN_SHARD_BYTES
+                        && slot_idx >= erasure.data_shards
+                        && first_local_parity_slot.is_some_and(|first| slot_idx > first)
+                        && disk.is_local();
+                    pending.push(async move {
+                        let outcome = if disk.is_online().await {
+                            match crate::io_support::bitrot::create_bitrot_writer_with_orig_volume_and_cache_reclaim(
                                 is_inline_buffer,
                                 Some(disk),
                                 bucket,
@@ -5082,6 +5499,7 @@ impl SetDisks {
                                 shard_file_size,
                                 frame_size,
                                 HashAlgorithm::HighwayHash256S,
+                                reclaim_cold_parity_cache,
                             )
                             .await
                             {
@@ -5103,16 +5521,17 @@ impl SetDisks {
                             (None, Some(DiskError::DiskNotFound))
                         };
                         (slot_idx, outcome)
-                    })
-                    .collect();
+                    });
+                }
                 let mut ready_count = 0usize;
-                let mut grace_deadline: Option<tokio::time::Instant> = None;
+                let grace_sleep = None;
+                tokio::pin!(grace_sleep);
                 loop {
-                    let next = if let Some(deadline) = grace_deadline {
+                    let next = if let Some(sleep) = grace_sleep.as_mut().as_pin_mut() {
                         tokio::select! {
                             biased;
                             item = futures::StreamExt::next(&mut pending) => item,
-                            _ = tokio::time::sleep_until(deadline) => None,
+                            _ = sleep => None,
                         }
                     } else {
                         futures::StreamExt::next(&mut pending).await
@@ -5125,12 +5544,12 @@ impl SetDisks {
                     }
                     writers[slot_idx] = writer;
                     errors[slot_idx] = error;
-                    if grace_deadline.is_none() && ready_count >= write_quorum && !pending.is_empty() {
-                        grace_deadline = Some(tokio::time::Instant::now() + WRITER_SETUP_POST_QUORUM_GRACE);
+                    if grace_sleep.is_none() && ready_count >= write_quorum && !pending.is_empty() {
+                        grace_sleep.set(Some(tokio::time::sleep(WRITER_SETUP_POST_QUORUM_GRACE)));
                     }
                 }
                 drop(pending);
-                (writers, errors)
+                (writers, errors, ready_count)
             };
             let writer_setup_elapsed = writer_setup_stage_start.map(|stage_start| stage_start.elapsed());
             let writer_setup_ms = writer_setup_elapsed
@@ -5143,8 +5562,7 @@ impl SetDisks {
                 );
             }
 
-            let nil_count = errors.iter().filter(|&e| e.is_none()).count();
-            if nil_count < write_quorum {
+            if ready_count < write_quorum {
                 error!(
                     event = EVENT_SET_DISK_WRITE,
                     component = LOG_COMPONENT_ECSTORE,
@@ -5152,7 +5570,7 @@ impl SetDisks {
                     bucket,
                     object,
                     write_quorum,
-                    available_writers = nil_count,
+                    available_writers = ready_count,
                     state = "write_quorum_unavailable",
                     error = ?errors,
                     "Set disk write quorum unavailable"
@@ -5173,10 +5591,7 @@ impl SetDisks {
                 return Err(Error::other(format!("not enough disks to write: {errors:?}")));
             }
 
-            let stream = mem::replace(
-                &mut data.stream,
-                HashReader::from_stream(Cursor::new(Vec::new()), 0, 0, None, None, true)?,
-            );
+            let stream = mem::replace(&mut data.stream, HashReader::from_stream(tokio::io::empty(), 0, 0, None, None, true)?);
 
             let small_size_hint = if matches!(write_path, SmallWritePath::Inline | SmallWritePath::SingleBlockNonInline) {
                 usize::try_from(put_object_size).map_err(Error::other)?
@@ -5192,7 +5607,7 @@ impl SetDisks {
                 SmallWritePath::PipelineBatchedLarge => IntegrityEncodeMode::Batched,
                 SmallWritePath::Pipeline => IntegrityEncodeMode::Streaming,
             };
-            let (reader, w_size, inline_shards, integrity) = Arc::clone(&erasure)
+            let (reader, w_size, mut inline_shards, integrity) = Arc::clone(&erasure)
                 .encode_with_shard_integrity(
                     stream,
                     &mut writers,
@@ -5235,7 +5650,8 @@ impl SetDisks {
                 )));
             }
 
-            if contains_key_str(&user_defined, SUFFIX_COMPRESSION) {
+            let is_compressed = contains_key_str(&user_defined, SUFFIX_COMPRESSION);
+            if is_compressed {
                 insert_str(&mut user_defined, SUFFIX_COMPRESSION_SIZE, w_size.to_string());
             }
 
@@ -5244,20 +5660,24 @@ impl SetDisks {
                 .try_get_index()
                 .map(crate::io_support::rio::compression_index_storage_bytes);
 
-            let mut etag = data.stream.try_resolve_etag().unwrap_or_default();
-            if data.stream.encrypted_etag {
-                if opts.preserve_etag.as_ref().is_none_or(|preserved| preserved == &etag) {
-                    insert_str(&mut user_defined, rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG, "v1".to_owned());
-                } else {
-                    rustfs_utils::http::metadata_compat::remove_str(
-                        &mut user_defined,
-                        rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG,
-                    );
+            let etag = if let Some(preserved) = &opts.preserve_etag
+                && !data.stream.encrypted_etag
+            {
+                preserved.clone()
+            } else {
+                let generated = data.stream.try_resolve_etag().unwrap_or_default();
+                if data.stream.encrypted_etag {
+                    if opts.preserve_etag.as_ref().is_none_or(|preserved| preserved == &generated) {
+                        insert_str(&mut user_defined, rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG, "v1".to_owned());
+                    } else {
+                        rustfs_utils::http::metadata_compat::remove_str(
+                            &mut user_defined,
+                            rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG,
+                        );
+                    }
                 }
-            }
-            if let Some(ref tag) = opts.preserve_etag {
-                etag = tag.clone();
-            }
+                opts.preserve_etag.clone().unwrap_or(generated)
+            };
 
             user_defined.insert("etag".to_owned(), etag.clone());
 
@@ -5277,10 +5697,10 @@ impl SetDisks {
             // object's sealed checksum out of band; ignore it on ordinary writes.
             if (opts.replication_request || opts.data_movement)
                 && let Some(cssum) =
-                    rustfs_utils::http::get_header_map(&user_defined, rustfs_utils::http::SUFFIX_REPLICATION_SSEC_CRC)
+                    rustfs_utils::http::get_header_map_ref(&user_defined, rustfs_utils::http::SUFFIX_REPLICATION_SSEC_CRC)
                 && !cssum.is_empty()
             {
-                fi.checksum = base64_simd::STANDARD.decode_to_vec(&cssum).ok().map(bytes::Bytes::from);
+                fi.checksum = base64_simd::STANDARD.decode_to_vec(cssum).ok().map(bytes::Bytes::from);
                 rustfs_utils::http::remove_header_map(&mut user_defined, rustfs_utils::http::SUFFIX_REPLICATION_SSEC_CRC);
             }
 
@@ -5315,6 +5735,7 @@ impl SetDisks {
                 }
             }
 
+            fi.metadata = user_defined;
             let part_integrity = if let Some(integrity) = integrity {
                 Some(if is_inline_buffer {
                     integrity.set_inline_metadata(&mut fi)?;
@@ -5331,23 +5752,13 @@ impl SetDisks {
             } else {
                 None
             };
-            if let Some(inline_proof) =
-                rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY)
-            {
-                insert_str(
-                    &mut user_defined,
-                    rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY,
-                    inline_proof.to_owned(),
-                );
-            }
             if opts.restore_copyback {
                 insert_str(
-                    &mut user_defined,
+                    &mut fi.metadata,
                     SUFFIX_RESTORE_COPYBACK,
                     rustfs_utils::http::metadata_compat::RESTORE_COPYBACK_PROTOCOL_V1.to_string(),
                 );
             }
-            fi.metadata = user_defined;
             let put_tier_free_version_id = if fi.version_id.is_none_or(|id| id.is_nil())
                 && !opts.data_movement
                 && expected_restore_operation_id.is_none()
@@ -5368,16 +5779,15 @@ impl SetDisks {
             fi.versioned = opts.versioned || opts.version_suspended;
             let actual_size_prepopulated = if !opts.replication_request && actual_size >= 0 {
                 let observed_size = u64::try_from(actual_size).map_err(|_| Error::PartMissingOrCorrupt)?;
-                let transformed =
-                    contains_key_str(&fi.metadata, SUFFIX_COMPRESSION) || should_persist_encryption_original_size(&fi.metadata);
-                let server_observed_size = if transformed {
+                let persist_encryption_original_size = should_persist_encryption_original_size(&fi.metadata);
+                let server_observed_size = if is_compressed || persist_encryption_original_size {
                     observed_size
                 } else {
                     observed_size.max(u64::try_from(w_size).map_err(|_| Error::PartMissingOrCorrupt)?)
                 };
                 actual_size = i64::try_from(server_observed_size).map_err(|_| Error::PartMissingOrCorrupt)?;
                 let size_str = server_observed_size.to_string();
-                if should_persist_encryption_original_size(&fi.metadata) {
+                if persist_encryption_original_size {
                     fi.metadata
                         .insert("x-rustfs-encryption-original-size".to_string(), size_str.clone());
                 }
@@ -5398,6 +5808,12 @@ impl SetDisks {
                 .iter()
                 .rposition(Option::is_some)
                 .ok_or_else(|| Error::other("put_object write quorum unavailable after encode"))?;
+            // Apply the encoding's marker once before cloning the metadata for each disk.
+            if is_inline_buffer {
+                fi.set_inline_data();
+            } else {
+                rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_INLINE_DATA);
+            }
             let mut base_file_info = fi;
             let mut parts_metadatas = Vec::with_capacity(shuffle_disks.len());
             for (i, disk) in shuffle_disks.iter().enumerate() {
@@ -5411,28 +5827,25 @@ impl SetDisks {
                 } else {
                     base_file_info.clone()
                 };
+                // The disks are already in shard order. Rename can borrow
+                // this metadata directly when its shard index is assigned.
+                pfi.erasure.index = i + 1;
                 if is_inline_buffer {
-                    if let Some(shards) = inline_shards.as_ref() {
+                    if let Some(shards) = inline_shards.as_mut() {
                         pfi.data = Some(
                             shards
-                                .get(i)
-                                .cloned()
+                                .get_mut(i)
+                                .map(std::mem::take)
                                 .ok_or_else(|| Error::other(format!("inline encoder omitted disk shard {i}")))?,
                         );
-                    } else if let Some(writer) = writers[i].take() {
+                    } else if let Some(writer) = writers.get_mut(i).and_then(Option::take) {
                         pfi.data = Some(writer.into_inline_data().unwrap_or_default());
                     }
-
-                    pfi.set_inline_data();
-                } else {
-                    // Layout belongs to this encoding, not to inherited source metadata.
-                    rustfs_utils::http::remove_str(&mut pfi.metadata, rustfs_utils::http::SUFFIX_INLINE_DATA);
                 }
                 parts_metadatas.push(pfi);
             }
             let committed_version_id = parts_metadatas[response_metadata_slot].version_id;
             let committed_data_dir = parts_metadatas[response_metadata_slot].data_dir;
-            let is_compressed = parts_metadatas[response_metadata_slot].is_compressed();
 
             drop(writers); // drop writers to close all files, this is to prevent FileAccessDenied errors when renaming data
 
@@ -5469,6 +5882,13 @@ impl SetDisks {
                 )
                 .await?;
             }
+
+            let assign_rename_indexes_started = rustfs_io_metrics::put_stage_timer();
+            Self::assign_rename_data_indexes(&mut parts_metadatas);
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_ASSIGN_RENAME_INDEXES,
+                assign_rename_indexes_started,
+            );
 
             // Lock order: lifecycle, metadata transaction, then object namespace.
             // No body reads occur below this point. The snapshot must describe the
@@ -5507,7 +5927,7 @@ impl SetDisks {
                         &self.ctx,
                         bucket,
                         source_bucket_incarnation_id,
-                        opts,
+                        opts.clone(),
                     )
                     .await?,
                 )
@@ -5550,7 +5970,7 @@ impl SetDisks {
                 // new_ns_lock(bucket, bucket) (preventing self-deadlock on key == bucket
                 // and avoiding bucket-namespace contention with concurrent writers).
                 if metadata_sys::needs_commit_metadata_snapshot(&self.ctx, bucket, opts) {
-                    let mut pre_snapshot_opts = opts.clone();
+                    let mut pre_snapshot_opts = commit_opts.into_owned();
                     if let Some(guard) = bucket_lifecycle_guard.as_ref() {
                         guard.attach_to_object_options(&mut pre_snapshot_opts);
                     }
@@ -5559,7 +5979,7 @@ impl SetDisks {
                             &self.ctx,
                             bucket,
                             source_bucket_incarnation_id,
-                            &pre_snapshot_opts,
+                            pre_snapshot_opts,
                         )
                         .await?,
                     );
@@ -5567,13 +5987,15 @@ impl SetDisks {
                 if let Some(store) = multipool_locks {
                     #[cfg(any(test, feature = "test-util"))]
                     notify_put_object_commit_namespace_pending(bucket, object);
-                    decommission_object_lock_guard = Box::pin(store.acquire_physical_object_write_locks(
-                        "put_object_commit",
-                        bucket,
-                        object,
-                        write_context.borrowed_write_guards(bucket, object),
-                    ))
-                    .await?;
+                    decommission_object_lock_guard = store
+                        .acquire_physical_object_write_locks(
+                            "put_object_commit",
+                            bucket,
+                            object,
+                            write_context.borrowed_write_guards(bucket, object),
+                        )
+                        .boxed()
+                        .await?;
                     #[cfg(any(test, feature = "test-util"))]
                     notify_put_object_commit_namespace_acquired(bucket, object);
                 } else if let Some(fence) = publication_fence.take() {
@@ -5582,7 +6004,7 @@ impl SetDisks {
                     #[cfg(any(test, feature = "test-util"))]
                     notify_put_object_commit_namespace_pending(bucket, object);
                     decommission_object_lock_guard
-                        .push(Box::pin(store.acquire_external_commit_namespace(bucket, object, self)).await?);
+                        .push(store.acquire_external_commit_namespace(bucket, object, self).boxed().await?);
                     #[cfg(any(test, feature = "test-util"))]
                     notify_put_object_commit_namespace_acquired(bucket, object);
                 } else {
@@ -5608,15 +6030,17 @@ impl SetDisks {
             let commit_ready_precondition_and_timestamp_started = rustfs_io_metrics::put_stage_timer();
 
             let opts = commit_opts.as_ref();
-            let put_predecessors = if let Some(store) = multipool_store {
-                Some(Box::pin(store.multipool_put_predecessors(bucket, object, opts)).await?)
+            let (put_predecessors, local_head) = if let Some(store) = multipool_store {
+                (Some(store.multipool_put_predecessors(bucket, object, opts).boxed().await?), None)
+            } else if Self::orders_single_pool_versions(bucket, opts, &write_context) {
+                (None, Some(self.single_pool_put_predecessor(bucket, object, opts).boxed().await?))
             } else {
                 if opts.http_preconditions.is_some()
                     && let Some(err) = self.check_write_precondition(bucket, object, opts).await
                 {
                     return Err(err);
                 }
-                None
+                (None, None)
             };
 
             if bucket == RUSTFS_META_BUCKET
@@ -5681,10 +6105,10 @@ impl SetDisks {
             // the same object. Internal callers with an explicit timestamp keep
             // their supplied value.
             if opts.mod_time.is_none() {
-                let now = OffsetDateTime::now_utc();
-                let commit_time = Some(match &put_predecessors {
-                    Some(predecessors) => predecessors.commit_time(now)?,
-                    None => self.local_version_commit_time(bucket, object, opts, now).await?,
+                let commit_time = Some(match (&put_predecessors, &local_head) {
+                    (Some(predecessors), _) => predecessors.commit_time(OffsetDateTime::now_utc())?,
+                    (None, Some(head)) => head.commit_time()?,
+                    (None, None) => OffsetDateTime::now_utc(),
                 });
                 for pfi in &mut parts_metadatas {
                     pfi.mod_time = commit_time;
@@ -5700,9 +6124,10 @@ impl SetDisks {
 
             if let Some(expected) = opts.expected_current_version_id.as_deref() {
                 let expected_version_lookup_started = rustfs_io_metrics::put_stage_timer();
-                let current_version = match &put_predecessors {
-                    Some(predecessors) => predecessors.current().and_then(|info| info.version_id),
-                    None => match self
+                let current_version = match (&put_predecessors, &local_head) {
+                    (Some(predecessors), _) => predecessors.current().and_then(|info| info.version_id),
+                    (None, Some(head)) => head.version_id,
+                    (None, None) => match self
                         .get_object_info(
                             bucket,
                             object,
@@ -5720,7 +6145,8 @@ impl SetDisks {
                         Err(err) => return Err(err),
                     },
                 };
-                if current_version.map(|version| version.to_string()).as_deref() != Some(expected) {
+                let mut version_buffer = Uuid::encode_buffer();
+                if !current_version.is_some_and(|version| version.as_hyphenated().encode_lower(&mut version_buffer) == expected) {
                     return Err(StorageError::PreconditionFailed);
                 }
                 rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -5734,15 +6160,16 @@ impl SetDisks {
             // that version too. The request-layer pre-check reads the latest
             // version, which is not the one replaced when a UUID version or a
             // delete marker sits above a retained null version.
-            let worm_gate_version_id = opts.version_id.clone().or_else(|| {
+            const NIL_VERSION_UUID: &str = "00000000-0000-0000-0000-000000000000";
+            let worm_gate_version_id = opts.version_id.as_deref().or_else(|| {
                 (!opts.versioned
                     && opts
                         .object_lock_config_snapshot
                         .as_ref()
                         .is_some_and(|snapshot| !matches!(snapshot.state(), ObjectLockConfigState::ConfirmedAbsent)))
-                .then(|| Uuid::nil().to_string())
+                .then_some(NIL_VERSION_UUID)
             });
-            if let Some(version_id) = worm_gate_version_id.as_deref()
+            if let Some(version_id) = worm_gate_version_id
                 && !is_meta_bucketname(bucket)
             {
                 let explicit_version_lookup_started = rustfs_io_metrics::put_stage_timer();
@@ -5892,7 +6319,7 @@ impl SetDisks {
                             if !direct_inline_commit {
                                 staging_cleanup.runtime = None;
                                 tmp_cleanup_owned = true;
-                                if let Err(cleanup_err) = self.delete_put_tmp_with_budget(&tmp_dir, &cleanup_reservation).await {
+                                if let Err(cleanup_err) = self.delete_put_tmp_with_budget(tmp_dir, &cleanup_reservation).await {
                                     warn!(
                                         tmp_dir = %tmp_dir,
                                         error = ?cleanup_err,
@@ -5918,12 +6345,13 @@ impl SetDisks {
                         // more recently on this site is kept instead of being
                         // overwritten by the inbound replication metadata.
                         if replication_lww_applicable(opts) {
-                            let stored = stored_replication_category_metadata(existing);
-                            let mut merged = parts_metadatas[response_metadata_slot].metadata.clone();
-                            if merge_replication_metadata_lww(&mut merged, &stored, opts) {
-                                for (pfi, disk) in parts_metadatas.iter_mut().zip(shuffle_disks.iter()) {
+                            let (earlier_slots, response_and_later) = parts_metadatas.split_at_mut(response_metadata_slot);
+                            let response_metadata = &mut response_and_later[0].metadata;
+                            if merge_replication_metadata_lww(response_metadata, Some(existing), opts) {
+                                // The response slot is the last online disk in this layout.
+                                for (pfi, disk) in earlier_slots.iter_mut().zip(&shuffle_disks) {
                                     if disk.is_some() {
-                                        pfi.metadata = merged.clone();
+                                        pfi.metadata = response_metadata.clone();
                                     }
                                 }
                             }
@@ -5931,7 +6359,7 @@ impl SetDisks {
                     }
                     Ok(None) => {}
                     // A null delete marker has no protected payload to replace.
-                    Err(StorageError::MethodNotAllowed) if version_id == Uuid::nil().to_string() => {}
+                    Err(StorageError::MethodNotAllowed) if version_id == NIL_VERSION_UUID => {}
                     Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {}
                     Err(err) => return Err(err),
                 }
@@ -6087,16 +6515,18 @@ impl SetDisks {
                     };
                     replication_quota_size = Some(logical_size.max(physical_size));
                     actual_size = i64::try_from(persisted_size).map_err(|_| Error::PartMissingOrCorrupt)?;
+                    let size_str = persisted_size.to_string();
                     for metadata in &mut parts_metadatas {
-                        insert_str(&mut metadata.metadata, SUFFIX_ACTUAL_SIZE, persisted_size.to_string());
+                        let Some(part) = metadata.parts.first_mut() else {
+                            continue;
+                        };
+                        insert_str(&mut metadata.metadata, SUFFIX_ACTUAL_SIZE, size_str.clone());
                         if should_persist_encryption_original_size(&metadata.metadata) {
                             metadata
                                 .metadata
-                                .insert("x-rustfs-encryption-original-size".to_string(), persisted_size.to_string());
+                                .insert("x-rustfs-encryption-original-size".to_string(), size_str.clone());
                         }
-                        if let Some(part) = metadata.parts.first_mut() {
-                            part.actual_size = actual_size;
-                        }
+                        part.actual_size = actual_size;
                     }
                 }
             } else if actual_size >= 0 && !actual_size_prepopulated {
@@ -6156,7 +6586,7 @@ impl SetDisks {
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_READY_QUOTA_RESERVE,
                 quota_reserve_started,
             );
-            let (commit_disks, quota_fence_tokens) = if quota_mutation_fence {
+            let (mut commit_disks, mut quota_fence_tokens) = if quota_mutation_fence {
                 let quota_mutation_fence_prepare_started = rustfs_io_metrics::put_stage_timer();
                 let prepared = match Self::prepare_quota_mutation_fences(&shuffle_disks, bucket, object, write_quorum).await {
                     Ok((disks, tokens)) => {
@@ -6191,7 +6621,6 @@ impl SetDisks {
             let commit_set = self.clone();
             let commit_bucket = bucket.to_owned();
             let commit_object = object.to_owned();
-            let commit_tmp_dir = tmp_dir.clone();
             let commit_rollback_receipt = rollback_receipt.clone();
             let commit_lock_telemetry = object_lock_guard
                 .as_ref()
@@ -6233,11 +6662,11 @@ impl SetDisks {
             let commit_is_versioned = opts.versioned || opts.version_suspended;
             let commit_versioned = opts.versioned;
             let commit_version_suspended = opts.version_suspended;
-            let commit_version_id = opts.version_id.clone();
+            let commit_restore_version_id = expected_restore_operation_id.and_then(|_| opts.version_id.clone());
             let commit_namespace_lock_fence = opts.namespace_lock_fence.clone();
             let commit_bucket_lifecycle_lock_fence = opts.bucket_lifecycle_lock_fence.clone();
             let commit_capacity_scope_token = opts.capacity_scope_token;
-            let commit_replication_state = replication_state_to_filemeta(&opts.put_replication_state());
+            let commit_replication_state = replication_state_to_filemeta(&opts.put_replication_state_ref());
             let commit_scanner_publication_lease_tokens = scanner_publication_lease_tokens;
             let commit_put_tier_free_version_id = put_tier_free_version_id;
             let commit_tier_free_version_receipt_sink = opts.tier_free_version_receipt_sink.clone();
@@ -6248,7 +6677,7 @@ impl SetDisks {
                 Cow::Owned(opts) => opts.object_lock_config_snapshot,
                 Cow::Borrowed(opts) => opts.object_lock_config_snapshot.clone(),
             };
-            let request_cancellation = operation_cancellation.clone();
+            let request_cancellation = operation_cancellation.cloned();
             let commit_cleanup_reservation = cleanup_reservation.clone();
             tmp_cleanup_owned = true;
             // No await separates this handoff from starting the commit owner.
@@ -6273,6 +6702,8 @@ impl SetDisks {
                     commit_submit_to_closure_enter_started,
                 );
                 let commit_closure_enter_to_first_await_started = rustfs_io_metrics::put_stage_timer();
+                let mut commit_tmp_dir_buffer = Uuid::encode_buffer();
+                let commit_tmp_dir: &str = tmp_id.as_hyphenated().encode_lower(&mut commit_tmp_dir_buffer);
                 let mut _object_lock_guard = commit_object_lock_guard;
                 let mut _decommission_object_lock_guard = commit_decommission_object_lock_guard;
                 let mut _publication_guard = commit_publication_guard;
@@ -6327,23 +6758,25 @@ impl SetDisks {
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_FIRST_FENCE_CHECK,
                         first_fence_check_started,
                     );
-                    let restore_opts = ObjectOptions {
-                        version_id: commit_version_id.clone(),
-                        versioned: commit_versioned,
-                        version_suspended: commit_version_suspended,
-                        no_lock: true,
-                        ..Default::default()
-                    };
                     let restore_verify_started = rustfs_io_metrics::put_stage_timer();
-                    commit_set
-                        .require_current_restore_operation_id(
-                            &commit_bucket,
-                            &commit_object,
-                            &restore_opts,
-                            expected_restore_operation_id,
-                            "put_object_quota_reservation",
-                        )
-                        .await?;
+                    if let Some(operation_id) = expected_restore_operation_id {
+                        let restore_opts = ObjectOptions {
+                            version_id: commit_restore_version_id,
+                            versioned: commit_versioned,
+                            version_suspended: commit_version_suspended,
+                            no_lock: true,
+                            ..Default::default()
+                        };
+                        commit_set
+                            .require_current_restore_operation_id(
+                                &commit_bucket,
+                                &commit_object,
+                                &restore_opts,
+                                Some(operation_id),
+                                "put_object_quota_reservation",
+                            )
+                            .await?;
+                    }
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_RESTORE_VERIFY,
                         restore_verify_started,
@@ -6455,7 +6888,7 @@ impl SetDisks {
                     )
                     .await;
                     if let Err(cleanup_err) = commit_set
-                        .delete_put_tmp_with_budget(&commit_tmp_dir, &commit_cleanup_reservation)
+                        .delete_put_tmp_with_budget(commit_tmp_dir, &commit_cleanup_reservation)
                         .await
                     {
                         warn!(tmp_dir = %commit_tmp_dir, error = ?cleanup_err, "failed to cleanup put_object temporary data");
@@ -6477,11 +6910,13 @@ impl SetDisks {
 
                 let tier_free_version_source_lookup_started = rustfs_io_metrics::put_stage_timer();
                 let all_commit_disks_local = commit_disks.iter().flatten().all(|disk| disk.is_local());
-                let reuse_rename_data_source_for_tier_free_version = tier_free_version_source_reuse_rename_data_enabled()
+                let has_tier_free_version_id = commit_put_tier_free_version_id.is_some();
+                let reuse_rename_data_source_for_tier_free_version = has_tier_free_version_id
+                    && tier_free_version_source_reuse_rename_data_enabled()
                     && (all_commit_disks_local
                         || commit_set.tier_free_version_rename_data_source_capable()
                         || tier_free_version_source_reuse_rename_data_assume_homogeneous_enabled());
-                let mut put_tier_free_version_source = if commit_put_tier_free_version_id.is_some()
+                let mut put_tier_free_version_source = if has_tier_free_version_id
                     && commit_tier_free_version_receipt_sink.is_some()
                     && !tier_free_version_source_lookup_counterfactual_skip_enabled()
                     && !reuse_rename_data_source_for_tier_free_version
@@ -6527,12 +6962,6 @@ impl SetDisks {
                     tier_free_version_source_lookup_started,
                 );
 
-                let assign_rename_indexes_started = rustfs_io_metrics::put_stage_timer();
-                Self::assign_rename_data_indexes(&mut parts_metadatas);
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_ASSIGN_RENAME_INDEXES,
-                    assign_rename_indexes_started,
-                );
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_POST_AWAIT_TO_RENAME,
                     pre_rename_post_await_to_rename_started,
@@ -6541,11 +6970,11 @@ impl SetDisks {
                     rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_BEFORE_RENAME,
                     commit_before_rename_started,
                 );
-                let lock_held_rename_started = rustfs_io_metrics::put_stage_timer();
-                let commit_rename_started = Instant::now();
+                let record_rename_stage = rustfs_io_metrics::put_stage_metrics_enabled();
+                let rename_started = (record_rename_stage || commit_lock_telemetry.is_some()).then(Instant::now);
                 let mut rename_result = SetDisks::rename_data_owned_with_fence(
                     &commit_disks,
-                    (RUSTFS_META_TMP_BUCKET, commit_tmp_dir.as_str()),
+                    (RUSTFS_META_TMP_BUCKET, commit_tmp_dir),
                     parts_metadatas,
                     (&commit_bucket, &commit_object),
                     commit_allows_early_ack,
@@ -6564,17 +6993,23 @@ impl SetDisks {
                     ),
                 )
                 .await;
-                let commit_rename_elapsed = commit_rename_started.elapsed();
-                if rename_result.is_ok()
-                    && let Some((contended, vote_rpcs)) = commit_lock_telemetry
+                if let Some(started) = rename_started
+                    && (record_rename_stage || rename_result.is_ok())
                 {
-                    rustfs_io_metrics::record_commit_lock_held_rename(contended, commit_rename_elapsed);
-                    rustfs_io_metrics::record_commit_vote_rpcs("put_object_commit", contended, u64::from(vote_rpcs));
+                    let elapsed = started.elapsed();
+                    if rename_result.is_ok()
+                        && let Some((contended, vote_rpcs)) = commit_lock_telemetry
+                    {
+                        rustfs_io_metrics::record_commit_lock_held_rename(contended, elapsed);
+                        rustfs_io_metrics::record_commit_vote_rpcs("put_object_commit", contended, u64::from(vote_rpcs));
+                    }
+                    if record_rename_stage {
+                        rustfs_io_metrics::record_put_object_stage_duration(
+                            rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_RENAME,
+                            duration_millis_f64(elapsed),
+                        );
+                    }
                 }
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_RENAME,
-                    lock_held_rename_started,
-                );
                 let commit_after_rename_to_return_started = rustfs_io_metrics::put_stage_timer();
                 let lock_held_rename_result_to_tail_handoff_started = rustfs_io_metrics::put_stage_timer();
                 if let Some(scope) = commit_scanner_publication_scope.as_ref() {
@@ -6633,11 +7068,10 @@ impl SetDisks {
                         let decommission_capacity_guard = _decommission_capacity_guard.take();
                         let heal_set = commit_set.clone();
                         let cleanup_set = commit_set.clone();
-                        let cleanup_tmp_dir = commit_tmp_dir.clone();
                         let tail_quota_fences = quota_mutation_fence.then(|| {
                             (
-                                commit_disks.clone(),
-                                quota_fence_tokens.clone(),
+                                std::mem::take(&mut commit_disks),
+                                std::mem::take(&mut quota_fence_tokens),
                                 commit_bucket.clone(),
                                 commit_object.clone(),
                             )
@@ -6681,10 +7115,9 @@ impl SetDisks {
                             ),
                                   (cleanup_bucket, cleanup_object),
                                   targets,
-                                  old_current_source_all_successful_checked,
-                                  all_online_local_succeeded| {
+                                  tail_summary| {
                                 cleanup_set.observe_tier_free_version_rename_data_source_capability(
-                                    old_current_source_all_successful_checked,
+                                    tail_summary.old_current_source_all_successful_checked,
                                 );
                                 drop(object_lock_guard);
                                 drop(write_context);
@@ -6692,6 +7125,8 @@ impl SetDisks {
                                 drop(bucket_lifecycle_guard);
                                 drop(object_lock_config_snapshot);
                                 cleanup_runtime::run(cleanup_reservation, async move {
+                                    let mut cleanup_tmp_dir_buffer = Uuid::encode_buffer();
+                                    let cleanup_tmp_dir = tmp_id.as_hyphenated().encode_lower(&mut cleanup_tmp_dir_buffer);
                                     let zero_target_cleanup = targets.is_empty();
                                     rustfs_io_metrics::record_put_object_stage_duration(
                                         rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_TARGET_COUNT,
@@ -6714,15 +7149,17 @@ impl SetDisks {
                                         .await;
                                     let tmp_delete_started = rustfs_io_metrics::put_stage_timer();
                                     if zero_target_cleanup
-                                        && (all_online_local_succeeded
+                                        && (tail_summary.all_online_local_succeeded
+                                            || (direct_inline_commit
+                                                && tail_summary.all_slots_converged
+                                                && !issue3031_diag_enabled())
                                             || rename_tail_cleanup_zero_target_tmp_delete_skip_enabled())
                                     {
                                         rustfs_io_metrics::record_put_object_stage_duration(
                                             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_TMP_DELETE_COUNTERFACTUAL_SKIP,
                                             1.0,
                                         );
-                                    } else if let Err(err) =
-                                        cleanup_set.delete_all(RUSTFS_META_TMP_BUCKET, &cleanup_tmp_dir).await
+                                    } else if let Err(err) = cleanup_set.delete_all(RUSTFS_META_TMP_BUCKET, cleanup_tmp_dir).await
                                     {
                                         warn!(tmp_dir = %cleanup_tmp_dir, error = ?err, "failed to cleanup put_object temporary data");
                                     } else if issue3031_diag_enabled() {
@@ -6810,7 +7247,7 @@ impl SetDisks {
                             return Err(err.into());
                         }
                         if let Err(cleanup_err) = commit_set
-                            .delete_put_tmp_with_budget(&commit_tmp_dir, &commit_cleanup_reservation)
+                            .delete_put_tmp_with_budget(commit_tmp_dir, &commit_cleanup_reservation)
                             .await
                         {
                             warn!(tmp_dir = %commit_tmp_dir, error = ?cleanup_err, "failed to cleanup put_object temporary data");
@@ -6836,8 +7273,9 @@ impl SetDisks {
                 {
                     put_tier_free_version_source = rename_commit
                         .old_current_source
-                        .as_ref()
-                        .map(|source| build_get_object_info(source, &commit_bucket, &commit_object, commit_versioned));
+                        // Restored objects can still own a remote payload.
+                        .filter(|source| !source.deleted && source.transition_status == TRANSITION_COMPLETE)
+                        .map(|source| ObjectInfo::from_owned_file_info(source, &commit_bucket, &commit_object, commit_versioned));
                 }
                 let mut fi = rename_commit.committed_file_info;
                 let lock_held_post_rename_started = rustfs_io_metrics::put_stage_timer();
@@ -6974,7 +7412,6 @@ impl SetDisks {
 
                 let mut cleanup_stage_ms: Option<u64> = None;
                 if let Some(old_dir) = op_old_dir {
-                    let committed_dir = committed_data_dir.unwrap_or_default().to_string();
                     let cleanup_stage_start = Instant::now();
                     // backlog#898: reclaiming the dereferenced old data dir is
                     // best-effort and returns a receipt (never `Err`). A failed GC
@@ -6982,38 +7419,31 @@ impl SetDisks {
                     // deliberately do NOT `?`-propagate it into a 503. On residue the
                     // report path emits the leak metric and enqueues a heal.
                     if commit_cleanup_reservation.is_none() {
-                        let cleanup = commit_set
-                            .commit_rename_data_dir_and_mark_capacity(
+                        commit_set
+                            .reclaim_put_old_data_dir(
                                 &cleanup_disks,
                                 &commit_bucket,
                                 &commit_object,
-                                &old_dir.to_string(),
-                                &committed_dir,
+                                old_dir,
+                                committed_data_dir,
                                 write_quorum,
                             )
                             .await;
-                        commit_set.report_old_data_dir_cleanup(&commit_bucket, &commit_object, &old_dir.to_string(), &cleanup);
                     } else {
                         let cleanup_set = commit_set.clone();
                         let cleanup_bucket = commit_bucket.clone();
                         let cleanup_object = commit_object.clone();
                         cleanup_runtime::run(commit_cleanup_reservation.clone(), async move {
-                            let cleanup = cleanup_set
-                                .commit_rename_data_dir_and_mark_capacity(
+                            cleanup_set
+                                .reclaim_put_old_data_dir(
                                     &cleanup_disks,
                                     &cleanup_bucket,
                                     &cleanup_object,
-                                    &old_dir.to_string(),
-                                    &committed_dir,
+                                    old_dir,
+                                    committed_data_dir,
                                     write_quorum,
                                 )
                                 .await;
-                            cleanup_set.report_old_data_dir_cleanup(
-                                &cleanup_bucket,
-                                &cleanup_object,
-                                &old_dir.to_string(),
-                                &cleanup,
-                            );
                         })
                         .await;
                     }
@@ -7111,15 +7541,17 @@ impl SetDisks {
                     );
                 }
 
-                let all_local_disks_cleaned_tmp = all_commit_disks_local
+                let skip_tmp_cleanup = (all_commit_disks_local
                     && online_disks.len() == commit_set.set_drive_count
                     && online_disks.iter().all(Option::is_some)
-                    && !issue3031_diag_enabled();
-                if !tail_owns_tmp_cleanup && !all_local_disks_cleaned_tmp {
+                    && !issue3031_diag_enabled())
+                    || (direct_inline_commit && !needs_immediate_heal && !issue3031_diag_enabled());
+                if !tail_owns_tmp_cleanup && !skip_tmp_cleanup {
                     let cleanup_set = commit_set.clone();
-                    let cleanup_tmp_dir = commit_tmp_dir.clone();
                     cleanup_runtime::spawn(commit_cleanup_reservation.clone(), async move {
-                        if let Err(err) = cleanup_set.delete_all(RUSTFS_META_TMP_BUCKET, &cleanup_tmp_dir).await {
+                        let mut cleanup_tmp_dir_buffer = Uuid::encode_buffer();
+                        let cleanup_tmp_dir = tmp_id.as_hyphenated().encode_lower(&mut cleanup_tmp_dir_buffer);
+                        if let Err(err) = cleanup_set.delete_all(RUSTFS_META_TMP_BUCKET, cleanup_tmp_dir).await {
                             warn!(tmp_dir = %cleanup_tmp_dir, error = ?err, "failed to cleanup put_object temporary data");
                         } else if issue3031_diag_enabled() {
                             warn!(
@@ -7133,7 +7565,8 @@ impl SetDisks {
 
                 let completion = repair_result.map(|()| {
                     let object_info_build_started = rustfs_io_metrics::put_stage_timer();
-                    let mut object_info = ObjectInfo::from_file_info(&fi, &commit_bucket, &commit_object, commit_is_versioned);
+                    let mut object_info =
+                        ObjectInfo::from_owned_file_info(fi, &commit_bucket, &commit_object, commit_is_versioned);
                     object_info.put_usage = put_usage;
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_OBJECT_INFO_BUILD,
@@ -7179,7 +7612,7 @@ impl SetDisks {
                     rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::PutCommitOwner,
                 );
                 let result = tokio::spawn(crate::disk::with_detached_disk_io_context(async move {
-                    let commit = Box::pin(commit(commit_submit_to_closure_enter_started, Some(child_token)));
+                    let commit = commit(commit_submit_to_closure_enter_started, Some(child_token)).boxed();
                     #[cfg(feature = "diagnostic-read-version-caller")]
                     return crate::cluster::rpc::runtime_sources::with_read_version_diagnostic_context(
                         diagnostic_context,
@@ -7205,7 +7638,7 @@ impl SetDisks {
             } else {
                 let commit_task_wait_started = rustfs_io_metrics::put_stage_timer();
                 let commit_submit_to_closure_enter_started = rustfs_io_metrics::put_stage_timer();
-                let result = Box::pin(commit(commit_submit_to_closure_enter_started, None)).await;
+                let result = commit(commit_submit_to_closure_enter_started, None).boxed().await;
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_TASK_WAIT,
                     commit_task_wait_started,
@@ -7216,10 +7649,11 @@ impl SetDisks {
                 );
                 result
             }
-        };
+        }
+        .boxed();
         let operation_select_wait_started = rustfs_io_metrics::put_stage_timer();
         let result: Result<CommittedPutOutcome> = if let Some((cancellation, mut handoff_rx)) = cancellation_wait {
-            tokio::pin!(operation);
+            let mut operation = operation;
             tokio::select! {
                 biased;
                 _ = &mut handoff_rx => operation.await,
@@ -7271,6 +7705,7 @@ impl SetDisks {
             // entry is reclaimed by cleanup_stale_tmp_objects (24h expiry,
             // 5-minute background loop).
             let set_disks = self.clone();
+            let tmp_dir = tmp_dir.to_owned();
             cleanup_runtime::spawn(cleanup_reservation.clone(), async move {
                 if let Err(err) = set_disks.delete_all(RUSTFS_META_TMP_BUCKET, &tmp_dir).await {
                     warn!(tmp_dir = %tmp_dir, error = ?err, "failed to cleanup put_object temporary data");
@@ -7286,7 +7721,7 @@ impl SetDisks {
             // Failure path (quorum loss / rollback): keep the cleanup inline so
             // a failed PUT never returns while its tmp shards are still on disk
             // (state-residue hardening tracked by backlog#864 / backlog#898).
-            if let Err(err) = self.delete_put_tmp_with_budget(&tmp_dir, &cleanup_reservation).await {
+            if let Err(err) = self.delete_put_tmp_with_budget(tmp_dir, &cleanup_reservation).await {
                 warn!(tmp_dir = %tmp_dir, error = ?err, "failed to cleanup put_object temporary data");
             } else if issue3031_diag_enabled() {
                 warn!(
@@ -8319,7 +8754,9 @@ async fn compare_and_save_transition_transaction_if_available(
     let result = if let Some(api) = api {
         // The transition worker already has a deep poll chain. Keep the CAS
         // read/write/receipt future off Tokio's default worker stack.
-        Box::pin(save_transition_transaction_record_if_current(api.clone(), expected, next)).await
+        save_transition_transaction_record_if_current(api.clone(), expected, next)
+            .boxed()
+            .await
     } else {
         #[cfg(test)]
         {
@@ -8503,7 +8940,7 @@ async fn delete_transition_transaction_if_available(
     let result = if let Some(api) = api {
         // Conditional delete now includes a read and terminal receipt; box it
         // for the same transition-worker stack bound as the CAS path above.
-        Box::pin(delete_transition_transaction_record(api.clone(), transaction)).await
+        delete_transition_transaction_record(api.clone(), transaction).boxed().await
     } else {
         Ok(())
     };
@@ -9074,6 +9511,7 @@ struct PutObjectCommitBarrierState {
     object: String,
     pause: PutObjectCommitPause,
     arrived: tokio::sync::Notify,
+    departed: CancellationToken,
     release: tokio::sync::Notify,
     namespace_pending: tokio::sync::Notify,
     namespace_acquired: std::sync::atomic::AtomicBool,
@@ -9096,6 +9534,7 @@ impl PutObjectCommitBarrier {
             object: object.to_string(),
             pause,
             arrived: tokio::sync::Notify::new(),
+            departed: CancellationToken::new(),
             release: tokio::sync::Notify::new(),
             namespace_pending: tokio::sync::Notify::new(),
             namespace_acquired: std::sync::atomic::AtomicBool::new(false),
@@ -9119,6 +9558,13 @@ impl PutObjectCommitBarrier {
         tokio::time::timeout(Duration::from_secs(30), self.state.arrived.notified())
             .await
             .expect("put object should reach the deterministic commit barrier");
+    }
+
+    #[cfg(all(test, feature = "test-util"))]
+    pub(crate) async fn wait_until_cancelled(&self) {
+        tokio::time::timeout(Duration::from_secs(30), self.state.departed.cancelled())
+            .await
+            .expect("the commit owner should drop the pause before release");
     }
 
     pub fn release(&self) {
@@ -9172,6 +9618,7 @@ async fn pause_put_object_commit(bucket: &str, object: &str, pause: PutObjectCom
         }
     };
     if let Some(barrier) = barrier {
+        let _departed = barrier.departed.drop_guard_ref();
         barrier.arrived.notify_one();
         barrier.release.notified().await;
     }
@@ -9936,11 +10383,35 @@ impl SetDisks {
         tags: &str,
         opts: &ObjectOptions,
     ) -> Result<ObjectInfo> {
+        let repair_write_context = opts
+            .replica_tag_repair
+            .as_ref()
+            .map(|_| replica_metadata_write_context(opts, bucket, object))
+            .transpose()?;
         let object_lock_guard = if opts.no_lock {
             None
         } else {
             Some(self.acquire_write_lock_diag(operation, bucket, object).await?)
         };
+        let ensure_lock_held = || {
+            if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
+                || repair_write_context.as_ref().is_some_and(WriteCommitContext::is_lock_lost)
+                || opts
+                    .namespace_lock_fence
+                    .as_ref()
+                    .is_some_and(NamespaceLockFence::is_lock_lost)
+            {
+                return Err(StorageError::NamespaceLockQuorumUnavailable {
+                    mode: operation,
+                    bucket: bucket.to_string(),
+                    object: object.to_string(),
+                    required: 1,
+                    achieved: 0,
+                });
+            }
+            Ok(())
+        };
+        ensure_lock_held()?;
         // Force the full quorum fanout (allow_early_stop=false): `disks` is the
         // write target below, and an early-stop subset would only carry read
         // quorum, failing write quorum on update_object_meta (backlog#872).
@@ -9950,11 +10421,28 @@ impl SetDisks {
             .await?
             .into_owned();
 
-        fi.metadata.insert(AMZ_OBJECT_TAGGING.to_owned(), tags.to_owned());
-        if let Some(eval_metadata) = &opts.eval_metadata
-            && merge_evaluated_metadata(&mut fi.metadata, eval_metadata)?
-        {
-            rebuild_file_info_replication_state(&mut fi);
+        if let Some(repair) = &opts.replica_tag_repair {
+            if !apply_replica_tag_repair(&mut fi, tags, opts, repair)? {
+                ensure_lock_held()?;
+                return Ok(ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended));
+            }
+        } else {
+            let replica_edit =
+                !opts.replication_request && object_replication_status(&fi, &fi.metadata) == ReplicationStatusType::Replica;
+            fi.metadata.insert(AMZ_OBJECT_TAGGING.to_owned(), tags.to_owned());
+            if let Some(eval_metadata) = &opts.eval_metadata
+                && merge_evaluated_metadata(&mut fi.metadata, eval_metadata)?
+            {
+                rebuild_file_info_replication_state(&mut fi);
+            }
+            if replica_edit {
+                // Local edits on a replica remain authoritative even if that
+                // bucket has no outgoing replication rule.
+                let timestamp = OffsetDateTime::now_utc()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .map_err(Error::other)?;
+                insert_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TAGGING_TIMESTAMP, timestamp);
+            }
         }
         fi.acknowledge_data_movement();
 
@@ -9962,20 +10450,143 @@ impl SetDisks {
         pause_object_tagging_commit(bucket, object).await;
         // Fence the read-modify-write before any disk can merge metadata derived
         // from this read after another writer has reacquired the same key.
-        if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: operation,
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
-        }
+        ensure_lock_held()?;
 
         self.update_object_meta(bucket, object, &fi, &disks).await?;
 
         Ok(ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended))
     }
+
+    async fn repair_audited_replica_metadata(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        evidence: &crate::bucket::replication::LegacyReplicaRepairEvidence,
+    ) -> Result<ObjectInfo> {
+        // Multi-pool admission retains the fixed and destination namespace owners.
+        let write_context = replica_metadata_write_context(opts, bucket, object)?;
+        let guard = if write_context.acquires_namespace() {
+            Some(self.acquire_write_lock_diag("audit_replica_metadata", bucket, object).await?)
+        } else {
+            None
+        };
+        let snapshot = opts.object_lock_config_snapshot.as_ref().ok_or(Error::PreconditionFailed)?;
+        let expected_incarnation = evidence.target.bucket_incarnation_id;
+        let read_opts = opts.as_commit_opts();
+        let (selected, copies, disks) = self
+            .get_object_fileinfo_for_metadata_update(bucket, object, &read_opts)
+            .await?
+            .into_owned();
+        self.validate_bucket_incarnation(bucket, expected_incarnation, opts).await?;
+        let mut repaired = selected.clone();
+        let mut before =
+            apply_audited_replica_change(&mut repaired, bucket, object, evidence, snapshot.state())?.then_some(selected);
+        // Only the historical and exactly repaired copies can participate.
+        // The disk compares again under its local metadata mutation lease.
+        for (mut observed, disk) in copies.into_iter().zip(&disks) {
+            if disk.is_none() {
+                continue;
+            }
+            let unmodified = before.is_none().then(|| observed.clone());
+            if apply_audited_replica_change(&mut observed, bucket, object, evidence, snapshot.state())? && before.is_none() {
+                before = unmodified;
+            }
+            if observed.metadata != repaired.metadata || observed.checksum != repaired.checksum {
+                return Err(Error::PreconditionFailed);
+            }
+        }
+        let locks_lost = || {
+            guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
+                || write_context.is_lock_lost()
+                || opts
+                    .namespace_lock_fence
+                    .as_ref()
+                    .is_some_and(NamespaceLockFence::is_lock_lost)
+                || opts
+                    .bucket_lifecycle_lock_fence
+                    .as_ref()
+                    .is_none_or(NamespaceLockFence::is_lock_lost)
+        };
+        if locks_lost() {
+            return Err(Error::PreconditionFailed);
+        }
+        if let Some(before) = before {
+            use crate::bucket::replication::AuditedReplicaRepairKind;
+            use rustfs_filemeta::{ReplicaMetadataChange, ReplicaMetadataPatch, ReplicaMetadataPatchPhase};
+
+            let change = match &evidence.repair {
+                AuditedReplicaRepairKind::Tags {
+                    source_tagging_timestamp,
+                    ..
+                } => ReplicaMetadataChange::Tags {
+                    encoded: repaired
+                        .metadata
+                        .get(AMZ_OBJECT_TAGGING)
+                        .cloned()
+                        .ok_or(Error::PreconditionFailed)?,
+                    authored_timestamp: source_tagging_timestamp
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .map_err(Error::other)?,
+                },
+                AuditedReplicaRepairKind::Crc32 { value, .. } => ReplicaMetadataChange::Crc32 {
+                    artifact: value.clone(),
+                    checksum: repaired.checksum.clone().ok_or(Error::PreconditionFailed)?,
+                },
+            };
+            let mut update = UpdateMetadataOpts {
+                audited_replica_patch: Some(Box::new(ReplicaMetadataPatch {
+                    data_dir: evidence.target.data_dir,
+                    mod_time: evidence.target.object_mtime,
+                    expected_metadata: before.metadata,
+                    expected_checksum: before.checksum,
+                    change,
+                    phase: ReplicaMetadataPatchPhase::Validate,
+                })),
+                ..Default::default()
+            };
+            // A legacy disk receiver cannot turn this envelope into a normal metadata write.
+            let command = FileInfo {
+                version_id: repaired.version_id,
+                erasure: repaired.erasure.clone(),
+                ..Default::default()
+            };
+            self.update_object_meta_with_opts(bucket, object, &command, &disks, &update)
+                .await?;
+            if locks_lost() {
+                return Err(Error::PreconditionFailed);
+            }
+            update.audited_replica_patch.as_mut().ok_or(Error::PreconditionFailed)?.phase = ReplicaMetadataPatchPhase::Apply;
+            self.update_object_meta_with_opts(bucket, object, &command, &disks, &update)
+                .await?;
+            let (_, observed, written_disks) = self
+                .get_object_fileinfo_for_metadata_update(bucket, object, &read_opts)
+                .await?
+                .into_owned();
+            let verified = observed
+                .iter()
+                .zip(written_disks.iter())
+                .filter(|(observed, disk)| {
+                    disk.is_some()
+                        && observed.version_id == repaired.version_id
+                        && observed.data_dir == repaired.data_dir
+                        && observed.mod_time == repaired.mod_time
+                        && observed.metadata == repaired.metadata
+                        && observed.checksum == repaired.checksum
+                })
+                .count();
+            if verified < repaired.write_quorum(self.default_write_quorum()) {
+                return Err(to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]));
+            }
+        } else if disks.iter().flatten().count() < repaired.write_quorum(self.default_write_quorum()) {
+            return Err(to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]));
+        }
+        if locks_lost() {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok(ObjectInfo::from_owned_file_info(repaired, bucket, object, true))
+    }
+
     #[tracing::instrument(level = "trace", skip(self, delete_marker_purge, commit_context))]
     async fn delete_object_version_with_purge(
         &self,
@@ -9986,7 +10597,9 @@ impl SetDisks {
         delete_marker_purge: Option<MrfDeleteMarkerPurge>,
         commit_context: DeleteCommitContext<'_>,
     ) -> Result<()> {
+        // Keep the per-disk delete and rollback futures out of the caller's state.
         self.delete_object_versions_with_purge(bucket, object, None, fi, force_del_marker, delete_marker_purge, commit_context)
+            .boxed()
             .await
     }
 
@@ -10222,7 +10835,9 @@ impl SetDisks {
         }
         #[cfg(test)]
         pause_delete_before_cleanup(bucket).await;
-        commit_context.ensure_transaction_lock_held(bucket, object)?;
+        if !structured_cleanup {
+            commit_context.ensure_transaction_lock_held(bucket, object)?;
+        }
         let mut rollback_futures = Vec::new();
         for (index, err) in errs.iter().enumerate() {
             if structured_cleanup {
@@ -10337,7 +10952,9 @@ impl SetDisks {
         }
 
         join_all(rollback_futures).await;
-        commit_context.ensure_transaction_lock_held(bucket, object)?;
+        if !structured_cleanup {
+            commit_context.ensure_transaction_lock_held(bucket, object)?;
+        }
         drop(namespace_owner);
         if quorum_result.is_ok()
             && errs.iter().any(Option::is_some)
@@ -10350,6 +10967,7 @@ impl SetDisks {
         // An explicit purge can carry deleted=true for the existing marker.
         // It must not create a repair intent that could reintroduce that marker.
         if quorum_result.is_ok()
+            && !is_meta_bucketname(bucket)
             && fi.deleted
             && (fi.mark_deleted || force_del_marker)
             && !fi.tier_free_version()
@@ -10437,7 +11055,7 @@ impl SetDisks {
         object: &'a str,
         latest: &'a ObjectInfo,
         opts: &'a ObjectOptions,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
         Box::pin(self.check_null_version_object_lock_delete_inner(bucket, object, latest.version_id, opts))
     }
 
@@ -10447,7 +11065,7 @@ impl SetDisks {
         object: &'a str,
         latest_version_id: Option<Uuid>,
         opts: &'a ObjectOptions,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
         Box::pin(self.check_null_version_object_lock_delete_inner(bucket, object, latest_version_id, opts))
     }
 
@@ -10567,6 +11185,21 @@ fn null_delete_marker_removal_request(
 /// count and total version-mutation caps (`<= 1000`) without ever splitting a
 /// single key's atomic group across calls.
 fn chunk_delete_version_groups<T>(groups: Vec<T>, mutation_count: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    if groups.len() <= MAX_DELETE_VERSIONS_BATCH_ITEMS
+        && groups
+            .iter()
+            .try_fold(0_usize, |total, group| {
+                let count = total.saturating_add(mutation_count(group));
+                (count <= MAX_DELETE_VERSIONS_BATCH_ITEMS).then_some(count)
+            })
+            .is_some()
+    {
+        return vec![groups];
+    }
+
     let mut chunks = Vec::new();
     let mut current = Vec::new();
     let mut current_mutations = 0usize;
@@ -10748,11 +11381,12 @@ struct BatchDeleteSourceInputs {
     check_opts: ObjectOptions,
     object_lock_check_required: bool,
     replicate_delete: bool,
+    guarded: bool,
     needs_source_read: bool,
 }
 
 fn batch_delete_source_inputs(
-    bucket: &str,
+    is_meta_bucket: bool,
     dobj: &ObjectToDelete,
     opts: &ObjectOptions,
     delete_config_snapshot: &DeleteReplicationConfigSnapshot,
@@ -10779,7 +11413,7 @@ fn batch_delete_source_inputs(
     // persisted object metadata is clean: migrated or corrupt data may
     // still carry an explicit retention or legal hold. Only a real
     // delete-marker creation can skip the object-level WORM check.
-    let object_lock_check_required = !is_meta_bucketname(bucket) && !set_disk_delete_creates_delete_marker(&check_opts);
+    let object_lock_check_required = !is_meta_bucket && !set_disk_delete_creates_delete_marker(&check_opts);
     let replicate_delete = delete_config_snapshot.has_active_rule(&replication_object_name);
     let marker_delete = dobj.version_id.is_none() || dobj.synthetic_version_id;
     let replication_needs_source = replicate_delete
@@ -10803,6 +11437,7 @@ fn batch_delete_source_inputs(
         check_opts,
         object_lock_check_required,
         replicate_delete,
+        guarded,
         needs_source_read,
     }
 }
@@ -10883,7 +11518,6 @@ fn should_prelock_probe_clean_absence(
     dobj: &ObjectToDelete,
     source: &BatchDeleteSourceInputs,
     opts: &ObjectOptions,
-    guarded: bool,
 ) -> bool {
     !is_meta_bucketname(bucket)
         && opts.no_lock
@@ -10896,7 +11530,7 @@ fn should_prelock_probe_clean_absence(
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
         && source.needs_source_read
-        && !guarded
+        && !source.guarded
         && dobj.delete_condition.is_none()
         && dobj.version_id.is_none()
         && !dobj.synthetic_version_id
@@ -11084,6 +11718,17 @@ mod batch_delete_miss_probe {
     }
 }
 
+fn batch_reports_all_missing(keys: &[&str], responses: &[crate::disk::BatchReadVersionResp]) -> bool {
+    responses.len() == keys.len()
+        && responses.iter().zip(keys).enumerate().all(|(index, (response, key))| {
+            response.index == index
+                && response.path == *key
+                && response.version_id.is_empty()
+                && !response.success
+                && response.error_code == DiskError::FileNotFound.to_u32()
+        })
+}
+
 impl SetDisks {
     async fn read_metadata_all_drives_clean_not_found(
         &self,
@@ -11094,6 +11739,31 @@ impl SetDisks {
     ) -> Option<crate::set_disk::core::metadata_read::MetadataFanoutDiagnostics> {
         if self.set_drive_count == 0 || disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
             return None;
+        }
+        // Clean-absence requires FileNotFound on every drive in the set. On
+        // distributed sets, probe one local online drive under a short budget
+        // first so existing objects avoid a redundant remote read_version
+        // fanout while a stalled local drive still falls back promptly.
+        if disks.iter().flatten().any(|disk| !disk.is_local()) {
+            const LOCAL_ABSENCE_PRECHECK_TIMEOUT: Duration = Duration::from_millis(50);
+            if let Some(local_disk) = disks.iter().flatten().find(|disk| {
+                disk.is_local() && disk.runtime_state() == crate::disk::health_state::RuntimeDriveHealthState::Online
+            }) {
+                let probe_opts = crate::disk::ReadOptions {
+                    incl_free_versions,
+                    read_data: false,
+                    healing: false,
+                };
+                match tokio::time::timeout(
+                    LOCAL_ABSENCE_PRECHECK_TIMEOUT,
+                    local_disk.read_version("", bucket, object, "", &probe_opts),
+                )
+                .await
+                {
+                    Ok(Err(DiskError::FileNotFound)) | Err(_) => {}
+                    Ok(_) => return None,
+                }
+            }
         }
         let metadata_read = Self::read_metadata_observed(
             disks,
@@ -11126,6 +11796,44 @@ impl SetDisks {
             && errs.len() == self.set_drive_count
             && errs.iter().all(|err| matches!(err, Some(DiskError::FileNotFound)));
         all_drives_clean_not_found.then_some(metadata_fanout_diagnostics)
+    }
+
+    /// The caller holds every object read lock. Only an explicit FileNotFound
+    /// for each key on every unchanged disk can bypass ordinary quorum reads.
+    pub(crate) async fn batch_confirms_absence(&self, bucket: &str, keys: &[&str]) -> bool {
+        use crate::disk::disk_store::get_drive_metadata_timeout;
+        use crate::disk::{BatchReadVersionItem, BatchReadVersionReq, Disk, ReadOptions};
+
+        let disks = self.get_disks_internal().await;
+        if self.set_drive_count == 0 || disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+            return false;
+        }
+        let req = BatchReadVersionReq {
+            items: keys
+                .iter()
+                .map(|key| BatchReadVersionItem {
+                    org_volume: String::new(),
+                    volume: bucket.to_owned(),
+                    path: (*key).to_owned(),
+                    version_id: String::new(),
+                })
+                .collect(),
+            opts: ReadOptions {
+                read_data: true,
+                ..Default::default()
+            },
+        };
+        let reads = disks.iter().flatten().map(|disk| async {
+            let result = match disk.as_ref() {
+                Disk::Remote(remote) => remote.batch_read_version_for_absence(req.clone()).await,
+                _ => disk.batch_read_version(req.clone()).await,
+            };
+            result.is_ok_and(|responses| batch_reports_all_missing(keys, &responses))
+        });
+        let Ok(results) = tokio::time::timeout(get_drive_metadata_timeout(), futures::future::join_all(reads)).await else {
+            return false;
+        };
+        results.into_iter().all(|absent| absent) && self.disks_unchanged(&disks).await
     }
 
     async fn disks_unchanged(&self, probed: &[Option<DiskStore>]) -> bool {
@@ -11279,10 +11987,11 @@ impl SetDisks {
                 }
                 if !errs.is_empty()
                     && errs.iter().all(Option::is_none)
-                    && let Ok((read_quorum, write_quorum)) =
-                        Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count)
-                    && let (Ok(read_quorum), Ok(write_quorum)) = (usize::try_from(read_quorum), usize::try_from(write_quorum))
-                    && reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum).is_none()
+                    && let Ok(quorum) = Self::evaluate_object_quorum(&parts_metadata, &errs, self.default_parity_count)
+                        .map_err(|failure| failure.into_logged_error(&parts_metadata, &errs))
+                    && let (Ok(read_quorum), Ok(write_quorum)) =
+                        (usize::try_from(quorum.read_quorum), usize::try_from(quorum.write_quorum))
+                    && quorum.require_quorum(read_quorum, DiskError::ErasureReadQuorum).is_ok()
                     && let Ok((_, mut fi)) =
                         Self::select_fileinfo_for_read(bucket, &disks, &parts_metadata, &errs, "", read_quorum, write_quorum)
                 {
@@ -11352,7 +12061,60 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // Self-copy with a data reader: write tier data back locally (de-tiering).
             // Handles `mc cp --storage-class STANDARD obj obj` on a transitioned object.
             if let Some(mut put_reader) = src_info.put_object_reader.take() {
+                // A rewrite replaces the version's payload and metadata, so it
+                // is never admitted onto an actively locked version, even for
+                // an authorized replication request. The narrow lock-category
+                // update a locked replica may take is the metadata-only path's
+                // to make; a rewrite would re-derive payload-bound metadata
+                // (encryption material, tier state) the locked version keeps.
+                // The slot judged is the one `put_object` replaces.
+                let replaced_version_id = dst_opts.version_id.clone().or_else(|| {
+                    (!dst_opts.versioned
+                        && dst_opts
+                            .object_lock_config_snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| !matches!(snapshot.state(), ObjectLockConfigState::ConfirmedAbsent)))
+                    .then(|| Uuid::nil().to_string())
+                });
+                if let Some(version_id) = replaced_version_id
+                    && !is_meta_bucketname(dst_bucket)
+                {
+                    let object_lock_config = dst_opts
+                        .object_lock_config_snapshot
+                        .as_deref()
+                        .ok_or_else(|| Error::other("destructive copy is missing its Object Lock configuration snapshot"))?;
+                    let current = self
+                        .get_object_info(
+                            dst_bucket,
+                            dst_object,
+                            &ObjectOptions {
+                                version_id: Some(version_id),
+                                no_lock: true,
+                                metadata_cache_safe: false,
+                                versioned: dst_opts.versioned,
+                                version_suspended: dst_opts.version_suspended,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    match current {
+                        Ok(existing)
+                            if check_object_lock_for_deletion_with_state(object_lock_config.state(), &existing, false)?
+                                .is_some() =>
+                        {
+                            return Err(StorageError::PrefixAccessDenied(dst_bucket.to_string(), dst_object.to_string()));
+                        }
+                        Ok(_) => {}
+                        Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                // The copy assembled the destination metadata on the source:
+                // content headers, tags, lock state, and the encryption
+                // material sealing the rewritten bytes. The destination
+                // options carry none of it.
                 let mut put_opts = dst_opts.clone();
+                put_opts.user_defined = crate::store::materialized_copy_user_defined(&src_info.user_defined);
                 put_opts.inherit_shard_integrity(src_info);
                 return self.put_object(dst_bucket, dst_object, &mut put_reader, &put_opts).await;
             }
@@ -11482,6 +12244,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 .keys()
                 .any(|key| key.eq_ignore_ascii_case(metadata_keys::RESTORE))
             && restore_metadata_update_preserves_protected_metadata(&fi.metadata, src_info.user_defined.as_ref());
+        let mut replication_update = None;
         if let Some(dst_version_id) = copy_overwrite_version_id(dst_opts, src_info.version_id)
             && !is_meta_bucketname(dst_bucket)
             && !restore_metadata_update
@@ -11495,7 +12258,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     dst_bucket,
                     dst_object,
                     &ObjectOptions {
-                        version_id: Some(dst_version_id),
+                        version_id: Some(dst_version_id.clone()),
                         no_lock: true,
                         metadata_cache_safe: false,
                         versioned: dst_opts.versioned,
@@ -11505,12 +12268,32 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 )
                 .await;
             match current {
-                Ok(existing)
-                    if check_object_lock_for_deletion_with_state(object_lock_config.state(), &existing, false)?.is_some() =>
-                {
-                    return Err(StorageError::PrefixAccessDenied(dst_bucket.to_string(), dst_object.to_string()));
+                Ok(existing) => {
+                    // A metadata-only self-copy of one version is how a
+                    // source without the PUT transport delivers a replicated
+                    // tag / retention / legal-hold change. It is judged like
+                    // the replication PUT; every other copy onto a locked
+                    // version stays rejected.
+                    let replication_metadata_update = dst_opts.replication_request
+                        && src_info.metadata_only
+                        && !src_info.version_only
+                        && existing.version_id.unwrap_or_default() == fi.version_id.unwrap_or_default();
+                    if check_object_lock_for_deletion_with_state(object_lock_config.state(), &existing, false)?.is_some() {
+                        if !replication_metadata_update
+                            || !replication_write_may_pass_worm_gate_with_inbound_metadata(
+                                object_lock_config.state(),
+                                &existing,
+                                dst_opts,
+                                src_info.user_defined.as_ref(),
+                            )?
+                        {
+                            return Err(StorageError::PrefixAccessDenied(dst_bucket.to_string(), dst_object.to_string()));
+                        }
+                        replication_update = Some(ReplicationCopyUpdate::Locked(dst_version_id));
+                    } else if replication_metadata_update && replication_lww_applicable(dst_opts) {
+                        replication_update = Some(ReplicationCopyUpdate::Unlocked(Box::new(existing)));
+                    }
                 }
-                Ok(_) => {}
                 Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {}
                 Err(err) => return Err(err),
             }
@@ -11598,13 +12381,29 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     .map_err(Error::other)?,
             );
         }
+        // Receiver-side LWW, as on the replication PUT: a category changed
+        // more recently on this site is kept, and a winning category's
+        // timestamp is pinned to the source-authored time rather than the
+        // receiver clock the copy handler stamped.
+        if let Some(ReplicationCopyUpdate::Unlocked(existing)) = &replication_update {
+            merge_replication_metadata_lww(&mut replacement_metadata, Some(existing.as_ref()), dst_opts);
+        }
         fi.metadata = replacement_metadata.clone();
 
         let mod_time = match dst_opts.mod_time {
             Some(time) => time,
-            None if src_info.version_only => {
-                self.local_version_commit_time(dst_bucket, dst_object, dst_opts, OffsetDateTime::now_utc())
-                    .await?
+            None if src_info.version_only
+                && (dst_opts.versioned || dst_opts.version_suspended)
+                && dst_opts.version_id.is_none()
+                && !dst_opts.replication_request
+                && !dst_opts.data_movement =>
+            {
+                let previous = match self.versioned_put_head(dst_bucket, dst_object).await {
+                    Ok(head) => head.fi().mod_time,
+                    Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => None,
+                    Err(err) => return Err(err),
+                };
+                Self::next_version_commit_time(previous, OffsetDateTime::now_utc())?
             }
             None => OffsetDateTime::now_utc(),
         };
@@ -11629,6 +12428,49 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 required: 1,
                 achieved: 0,
             });
+        }
+
+        if let Some(ReplicationCopyUpdate::Locked(locked_version_id)) = replication_update {
+            // Same commit as the replication PUT onto a locked version: the
+            // stored version keeps its payload, ETag, `mod_time`, and every
+            // metadata key outside the LWW-judged categories.
+            let (mut locked_fi, _, locked_disks) = self
+                .get_object_fileinfo_for_metadata_update(
+                    dst_bucket,
+                    dst_object,
+                    &ObjectOptions {
+                        version_id: Some(locked_version_id),
+                        no_lock: true,
+                        metadata_cache_safe: false,
+                        versioned: dst_opts.versioned,
+                        version_suspended: dst_opts.version_suspended,
+                        include_part_checksums: true,
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .into_owned();
+            if apply_replication_lww_categories_to_locked_metadata(&mut locked_fi.metadata, &replacement_metadata, dst_opts) {
+                self.update_object_meta_with_opts(
+                    dst_bucket,
+                    dst_object,
+                    &locked_fi,
+                    &locked_disks,
+                    &UpdateMetadataOpts {
+                        replace_user_metadata: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|e| to_object_err(e.into(), vec![dst_bucket, dst_object]))?;
+                self.invalidate_get_object_metadata_cache(dst_bucket, dst_object).await;
+            }
+            return Ok(ObjectInfo::from_file_info(
+                &locked_fi,
+                dst_bucket,
+                dst_object,
+                dst_opts.versioned || dst_opts.version_suspended,
+            ));
         }
 
         if src_info.version_only {
@@ -11730,6 +12572,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         objects: Vec<ObjectToDelete>,
         mut opts: ObjectOptions,
     ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
+        let is_meta_bucket = is_meta_bucketname(bucket);
         opts.ensure_delete_recovery_work_budget();
         let mut del_objects = vec![DeletedObject::default(); objects.len()];
         let mut accounting = vec![None; objects.len()];
@@ -11762,30 +12605,39 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // Preload bucket Object Lock state before acquiring batch object write
         // locks so a batch containing key == bucket cannot self-deadlock on
         // new_ns_lock(bucket, bucket) when metadata_sys performs a cold load.
-        let preloaded_object_lock_config = if !is_meta_bucketname(bucket) && opts.object_lock_config_snapshot.is_none() {
+        let preloaded_object_lock_config = if !is_meta_bucket && opts.object_lock_config_snapshot.is_none() {
             Some(metadata_sys::get_object_lock_config_state_in(&self.ctx, bucket).await)
         } else {
             None
         };
 
         // Acquire locks in batch mode (best effort, matching previous behavior)
-        let mut batch = rustfs_lock::BatchLockRequest::new(self.locker_owner.as_str()).with_all_or_nothing(false);
         // Keyed by the same disk identity `new_ns_lock` uses, so aliases such
         // as `a\b` and `a/b` on Windows share one lock (and one entry here).
         let lock_names: Vec<Cow<'_, str>> = objects
             .iter()
             .map(|dobj| object_name_disk_identity(&dobj.object_name))
             .collect();
-        let mut unique_objects: HashSet<String> = HashSet::new();
-        for lock_name in &lock_names {
-            if unique_objects.insert(lock_name.to_string()) {
-                batch = batch.add_write_lock(ObjectKey::new(bucket, lock_name.to_string()));
+        let mut unique_objects = invalidated_names;
+        let batch = if opts.no_lock {
+            for lock_name in &lock_names {
+                unique_objects.insert(lock_name.as_ref());
             }
-        }
-        let unique_lock_count = batch.requests.len();
+            None
+        } else {
+            let lock_bucket: Arc<str> = Arc::from(bucket);
+            let mut batch = rustfs_lock::BatchLockRequest::new(self.locker_owner.as_str()).with_all_or_nothing(false);
+            for lock_name in &lock_names {
+                if unique_objects.insert(lock_name.as_ref()) {
+                    batch = batch.add_write_lock(ObjectKey::new(Arc::clone(&lock_bucket), lock_name.as_ref()));
+                }
+            }
+            Some(batch)
+        };
+        let unique_lock_count = unique_objects.len();
 
         let mut failed_map = HashMap::new();
-        let mut local_batch_guards: Vec<FastLockGuard> = Vec::with_capacity(batch.requests.len());
+        let mut local_batch_guards: Vec<FastLockGuard> = Vec::new();
         let mut locked_objects = HashSet::new();
 
         // Instance-scoped, not the ambient facade (backlog#1052) — see
@@ -11794,32 +12646,44 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // instance's context would let a second in-process store delete with
         // the wrong versioning semantics or skip the object-lock gate.
         let dist_erasure = self.ctx.is_dist_erasure().await;
-        let mut dist_batch_lock_ids = vec![Vec::new(); self.lockers.len()];
+        let mut dist_batch_lock_ids = Vec::new();
 
         let mut raw_lock_summary = DeleteObjectsStageSummary::new("raw_acquire", objects.len(), unique_lock_count);
-        if opts.no_lock {
-            locked_objects = unique_objects;
-        } else if dist_erasure {
-            (failed_map, locked_objects, dist_batch_lock_ids) = self.acquire_dist_delete_object_locks_batch(&batch).await;
-        } else {
-            let batch_result = self.local_lock_manager.acquire_locks_batch(batch).await;
-            local_batch_guards = batch_result.guards;
-
-            for key in batch_result.successful_locks {
-                locked_objects.insert(key.object.as_ref().to_string());
+        match batch {
+            None => locked_objects = unique_objects.drain().map(Arc::from).collect(),
+            Some(batch) if dist_erasure => {
+                (failed_map, locked_objects, dist_batch_lock_ids) = self.acquire_dist_delete_object_locks_batch(&batch).await;
             }
+            Some(batch) => {
+                let batch_result = self.local_lock_manager.acquire_locks_batch(batch).await;
+                local_batch_guards = batch_result.guards;
 
-            for (key, err) in batch_result.failed_locks {
-                failed_map.insert((key.bucket.as_ref().to_string(), key.object.as_ref().to_string()), format!("{err:?}"));
+                for key in batch_result.successful_locks {
+                    locked_objects.insert(key.object);
+                }
+
+                for (key, err) in batch_result.failed_locks {
+                    failed_map
+                        .entry(key.bucket)
+                        .or_default()
+                        .insert(key.object, format!("{err:?}"));
+                }
             }
         }
+        let mut invalidated_names = unique_objects;
+        invalidated_names.clear();
 
+        let failed_for_bucket = failed_map.get(bucket);
+        let failed_lock_count = failed_for_bucket.map_or(0, HashMap::len);
         if issue3031_diag_enabled() {
-            let failed_lock_count = failed_map.len();
             let locked_object_count = locked_objects.len();
             let dist_lock_id_count = dist_batch_lock_ids.iter().map(Vec::len).sum::<usize>();
             warn!(
                 target: "rustfs_ecstore::set_disk",
+                event = EVENT_SET_DISK_DELETE_OBJECTS_STAGE,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_SET_DISK,
+                state = "raw_acquire",
                 bucket = %bucket,
                 requested_object_count = objects.len(),
                 unique_lock_count,
@@ -11827,26 +12691,28 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 failed_lock_count,
                 dist_erasure,
                 dist_lock_id_count,
-                failed_objects = ?failed_map.keys().collect::<Vec<_>>(),
+                failed_objects = ?failed_for_bucket.into_iter().flat_map(|failures| failures.keys().map(|key| (bucket, key.as_ref()))).collect::<Vec<_>>(),
                 "issue3031_delete_objects_lock_batch_context"
             );
         }
 
-        // Mark failures for objects that could not be locked
-        for (i, lock_name) in lock_names.iter().enumerate() {
-            if let Some(err) = failed_map.get(&(bucket.to_string(), lock_name.to_string())) {
-                del_errs[i] = Some(Error::other(err.to_string()));
-                raw_lock_summary.failed_object_count += 1;
+        // Mark failures for objects that could not be locked.
+        if let Some(failures) = failed_for_bucket {
+            for (i, lock_name) in lock_names.iter().enumerate() {
+                if let Some(err) = failures.get(lock_name.as_ref()) {
+                    del_errs[i] = Some(Error::other(err.to_owned()));
+                    raw_lock_summary.failed_object_count += 1;
+                }
             }
         }
         if !opts.no_lock {
-            raw_lock_summary.failed_group_count = failed_map.len();
+            raw_lock_summary.failed_group_count = failed_lock_count;
             raw_lock_summary.log(self.pool_index, self.set_index, None);
         }
 
         let current_generations_arc = opts.conditional_delete_generations.clone();
         let current_generations = current_generations_arc.as_deref();
-        let object_lock_config = if is_meta_bucketname(bucket) {
+        let object_lock_config = if is_meta_bucket {
             Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))
         } else {
             match opts.object_lock_config_snapshot.clone() {
@@ -11882,7 +12748,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 continue;
             }
             let guarded = current_generations.is_some_and(|generations| generations.contains_key(&dobj.object_name));
-            let source = batch_delete_source_inputs(bucket, dobj, &opts, &delete_config_snapshot, &object_lock_config, guarded);
+            let source =
+                batch_delete_source_inputs(is_meta_bucket, dobj, &opts, &delete_config_snapshot, &object_lock_config, guarded);
             if set_disk_delete_creates_delete_marker(&source.check_opts)
                 && !guarded
                 && !dobj.synthetic_version_id
@@ -11913,13 +12780,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .map(|budget| budget.for_set(self.pool_index, self.set_index));
         let source_limit = set_io.as_ref().map(|io| &io.source_reads);
         let outer_namespace_lock_fence = opts.namespace_lock_fence.clone();
-        let mut prelock_clean_absent_keys: HashSet<String> = HashSet::new();
+        let mut prelock_clean_absent_keys: HashSet<&str> = HashSet::new();
         let mut transaction_guards = std::collections::BTreeMap::new();
-        if !is_meta_bucketname(bucket) {
-            // Every raw batch lock is acquired first. Canonical sorting also
-            // gives aliases of one disk key exactly one transaction owner.
-            let mut keys: std::collections::BTreeSet<_> = locked_objects.iter().cloned().collect();
-
+        if !is_meta_bucket {
             if opts.no_lock
                 && !opts.data_movement
                 && !opts.replication_request
@@ -11935,27 +12798,26 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 // non-owning pools bypass transaction lock quorum traffic entirely.
                 // A disk key is eligible only when every non-errored entry sharing
                 // it satisfies clean-miss preconditions and names the same object.
-                let mut candidates: std::collections::BTreeMap<String, Option<(String, bool, bool)>> =
+                let mut candidates: std::collections::BTreeMap<&str, Option<(&str, bool, bool)>> =
                     std::collections::BTreeMap::new();
                 for (i, dobj) in objects.iter().enumerate() {
                     if del_errs[i].is_some() {
                         continue;
                     }
                     let lock_name = lock_names[i].as_ref();
-                    if !keys.contains(lock_name) {
+                    if !locked_objects.contains(lock_name) {
                         continue;
                     }
-                    let guarded = current_generations.is_some_and(|generations| generations.contains_key(&dobj.object_name));
                     let eligible_target = source_inputs[i].as_ref().and_then(|source| {
-                        should_prelock_probe_clean_absence(bucket, dobj, source, &opts, guarded)
-                            .then(|| (dobj.object_name.clone(), source.check_opts.incl_free_versions))
+                        should_prelock_probe_clean_absence(bucket, dobj, source, &opts)
+                            .then_some((dobj.object_name.as_str(), source.check_opts.incl_free_versions))
                     });
-                    match candidates.get_mut(lock_name) {
-                        None => {
-                            candidates
-                                .insert(lock_name.to_owned(), eligible_target.map(|(name, incl_free)| (name, incl_free, false)));
+                    match candidates.entry(lock_name) {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(eligible_target.map(|(name, incl_free)| (name, incl_free, false)));
                         }
-                        Some(slot) => {
+                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                            let slot = entry.get_mut();
                             if let (Some((existing_name, existing_incl_free, repeated)), Some((name, incl_free))) =
                                 (slot.as_mut(), eligible_target.as_ref())
                                 && existing_name == name
@@ -11968,22 +12830,21 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         }
                     }
                 }
-                let probe_targets: Vec<(String, String, bool, bool)> = candidates
-                    .into_iter()
-                    .filter_map(|(lock_name, target)| {
-                        target.map(|(object_name, incl_free, repeated)| (lock_name, object_name, incl_free, repeated))
-                    })
-                    .collect();
-                if !probe_targets.is_empty() {
-                    let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
-                    let outer_fence_ref = outer_namespace_lock_fence.as_ref();
-                    let probed = futures::stream::iter(probe_targets.into_iter().map(
-                        |(lock_name, object_name, incl_free_versions, repeated_in_batch)| async move {
+                let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
+                let outer_fence_ref = outer_namespace_lock_fence.as_ref();
+                let mut candidates = candidates.into_iter();
+                let probes = futures::stream::iter(std::iter::from_fn(move || {
+                    loop {
+                        let (lock_name, target) = candidates.next()?;
+                        let Some((object_name, incl_free_versions, repeated_in_batch)) = target else {
+                            continue;
+                        };
+                        return Some(async move {
                             let _permit = bulk_delete_io_permit(source_limit).await;
                             let clean_absent = self
                                 .probe_batch_delete_prelock_clean_absence(
                                     bucket,
-                                    &object_name,
+                                    object_name,
                                     incl_free_versions,
                                     recovery_work_budget,
                                     outer_fence_ref,
@@ -11991,16 +12852,15 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                                 )
                                 .await;
                             (lock_name, clean_absent)
-                        },
-                    ))
-                    .buffer_unordered(BULK_DELETE_SOURCE_READS)
-                    .collect::<Vec<_>>()
-                    .await;
-                    for (lock_name, clean_absent) in probed {
-                        if clean_absent {
-                            keys.remove(&lock_name);
-                            prelock_clean_absent_keys.insert(lock_name);
-                        }
+                        });
+                    }
+                }))
+                .buffer_unordered(BULK_DELETE_SOURCE_READS);
+                let mut probes = std::pin::pin!(probes);
+                while let Some((lock_name, clean_absent)) = probes.next().await {
+                    if clean_absent {
+                        locked_objects.remove(lock_name);
+                        prelock_clean_absent_keys.insert(lock_name);
                     }
                 }
             }
@@ -12008,32 +12868,43 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // Batch unresolved keys per peer under one total acquisition budget.
             // Confirmed cleanup precedes retries; each key keeps its own quorum
             // and failure result at the set layer.
-            let key_names: Vec<&str> = keys.iter().map(|key| key.as_str()).collect();
+            // Raw locks already deduplicate the disk identity. Sort the
+            // remaining names so transaction locks keep their canonical order.
+            let mut keys: Vec<_> = locked_objects.iter().collect();
+            keys.sort_unstable();
+            let key_names: Vec<&str> = keys.iter().map(|key| key.as_ref()).collect();
             #[cfg(test)]
             batch_delete_miss_probe::record_transaction_lock_acquire(bucket, &key_names, prelock_clean_absent_keys.len());
             let mut transaction_summary = DeleteObjectsStageSummary::new(
                 "transaction_acquire",
-                lock_names.iter().filter(|name| keys.contains(name.as_ref())).count(),
+                lock_names
+                    .iter()
+                    .filter(|name| locked_objects.contains(name.as_ref()))
+                    .count(),
                 key_names.len(),
             );
             if !key_names.is_empty() {
                 let acquired = self
                     .acquire_delete_transaction_locks_batch(bucket, &key_names, super::super::get_lock_acquire_timeout())
                     .await;
+                let mut failures = smallvec::SmallVec::<[(&str, Error); 1]>::new();
                 for (key, result) in keys.into_iter().zip(acquired) {
                     match result {
                         Ok(guard) => {
                             opts.add_namespace_lock_guard(&guard);
-                            transaction_guards.insert(key, guard);
+                            transaction_guards.insert(Arc::clone(key), guard);
                         }
-                        Err(error) => {
-                            transaction_summary.failed_group_count += 1;
-                            for (index, lock_name) in lock_names.iter().enumerate() {
-                                if lock_name.as_ref() == key {
-                                    del_errs[index] = Some(error.clone());
-                                    transaction_summary.failed_object_count += 1;
-                                }
-                            }
+                        Err(error) => failures.push((key.as_ref(), error)),
+                    }
+                }
+                if !failures.is_empty() {
+                    transaction_summary.failed_group_count = failures.len();
+                    // Failures inherit the canonical ordering of the transaction
+                    // keys. Project each error to every matching request slot.
+                    for (lock_name, result) in lock_names.iter().zip(&mut del_errs) {
+                        if let Ok(index) = failures.binary_search_by_key(&lock_name.as_ref(), |(key, _)| *key) {
+                            *result = Some(failures[index].1.clone());
+                            transaction_summary.failed_object_count += 1;
                         }
                     }
                 }
@@ -12045,9 +12916,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // needs below. These reads are pure quorum lookups under the locks
         // already held; sequencing one metadata fan-out per key made a
         // 1000-key batch pay a full round of drive reads at a time.
-        let mut source_reads: HashMap<usize, BatchDeletePrefetchRead> = HashMap::with_capacity(BULK_DELETE_SOURCE_READS);
+        let mut source_reads = Vec::new();
         let recovery_prefetch_allowed =
-            !is_meta_bucketname(bucket) && !opts.data_movement && !opts.replication_request && opts.http_preconditions.is_none();
+            !is_meta_bucket && !opts.data_movement && !opts.replication_request && opts.http_preconditions.is_none();
         let mut vers_map: HashMap<&str, FileInfoVersions> = HashMap::new();
         let mut skipped_clean_missing = vec![false; objects.len()];
         let mut tier_reference_leases: Vec<(usize, String, Option<TierDestinationId>)> = Vec::new();
@@ -12057,24 +12928,22 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let mut deferred_recovery_indices = Vec::new();
 
         for (i, dobj) in objects.iter().enumerate() {
-            if i.is_multiple_of(BULK_DELETE_SOURCE_READS) {
+            let wave_offset = i % BULK_DELETE_SOURCE_READS;
+            if wave_offset == 0 {
                 source_reads.clear();
                 let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
-                let mut pending = Vec::new();
-                for (i, source) in source_inputs.iter().enumerate().skip(i).take(BULK_DELETE_SOURCE_READS) {
+                let wave_len = (source_inputs.len() - i).min(BULK_DELETE_SOURCE_READS);
+                let pending = (0..wave_len).filter_map(|offset| {
+                    let i = i + offset;
                     if del_errs[i].is_some() || prelock_clean_absent_keys.contains(lock_names[i].as_ref()) {
-                        continue;
+                        return None;
                     }
-                    let Some(source) = source else {
-                        continue;
-                    };
+                    let source = source_inputs[i].as_ref()?;
                     if !source.needs_source_read {
-                        continue;
+                        return None;
                     }
-                    let guarded_prefetch =
-                        current_generations.is_some_and(|generations| generations.contains_key(&objects[i].object_name));
                     let can_check_empty_recovery = recovery_prefetch_allowed
-                        && !guarded_prefetch
+                        && !source.guarded
                         && transaction_guards
                             .get(lock_names[i].as_ref())
                             .is_some_and(|guard| !guard.is_lock_lost());
@@ -12091,40 +12960,44 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     } else {
                         BatchDeleteRecoveryPrefetch::EmptyRecoveryOnly
                     };
-                    let object_name = objects[i].object_name.clone();
+                    let object_name = objects[i].object_name.as_str();
                     let check_opts = &source.check_opts;
                     let prefetch_null_lock_check = source.object_lock_check_required
-                        && !is_meta_bucketname(bucket)
+                        && !is_meta_bucket
                         && check_opts.version_id.is_none()
                         && !set_disk_delete_creates_delete_marker(check_opts)
                         && !check_opts.transition.expire_restored;
-                    pending.push(async move {
+                    Some(async move {
                         let _permit = bulk_delete_io_permit(source_limit).await;
                         let read = self
                             .prefetch_batch_delete_source_read(
                                 bucket,
-                                &object_name,
+                                object_name,
                                 check_opts,
                                 recovery_prefetch,
                                 recovery_work_budget,
                                 prefetch_null_lock_check,
                             )
                             .await;
-                        (i, read)
-                    });
+                        (offset, read)
+                    })
+                });
+                let mut reads = std::pin::pin!(futures::stream::iter(pending).buffer_unordered(BULK_DELETE_SOURCE_READS));
+                while let Some((offset, read)) = reads.next().await {
+                    if source_reads.is_empty() {
+                        source_reads.resize_with(wave_len, || None);
+                    }
+                    source_reads[offset] = Some(read);
                 }
-                let reads = futures::stream::iter(pending)
-                    .buffer_unordered(BULK_DELETE_SOURCE_READS)
-                    .collect::<Vec<_>>()
-                    .await;
-                source_reads.extend(reads);
             }
             if del_errs[i].is_some() {
                 continue;
             }
 
-            let guarded = current_generations.is_some_and(|generations| generations.contains_key(&dobj.object_name));
-            if guarded && dobj.version_id.is_some() {
+            let Some(source) = source_inputs[i].take() else {
+                continue;
+            };
+            if source.guarded && dobj.version_id.is_some() {
                 del_errs[i] = Some(StorageError::InvalidArgument(
                     bucket.to_owned(),
                     dobj.object_name.clone(),
@@ -12132,9 +13005,6 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 ));
                 continue;
             }
-            let Some(source) = source_inputs[i].take() else {
-                continue;
-            };
             let BatchDeleteSourceInputs {
                 replication_object_name,
                 explicit_null_version,
@@ -12144,6 +13014,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 check_opts,
                 object_lock_check_required,
                 replicate_delete,
+                guarded,
                 needs_source_read,
             } = source;
             let BatchDeletePrefetchRead {
@@ -12163,7 +13034,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     prefetched_null_lock_check: None,
                 }
             } else if needs_source_read {
-                match source_reads.remove(&i) {
+                match source_reads.get_mut(wave_offset).and_then(Option::take) {
                     Some(read) => read,
                     None => {
                         let _permit = bulk_delete_io_permit(source_limit).await;
@@ -12197,7 +13068,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 && gerr
                     .as_ref()
                     .is_some_and(|error| is_err_object_not_found(error) || is_err_version_not_found(error))
-                && !is_meta_bucketname(bucket)
+                && !is_meta_bucket
                 && !opts.data_movement
                 && !opts.replication_request
                 && opts.http_preconditions.is_none()
@@ -12210,7 +13081,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 // duplicate of the same name would still report the stale
                 // miss and skip its object-lock check — bypassing retention —
                 // so evict those entries and let the loop re-read them live.
-                source_reads.retain(|index, _| lock_names[*index] != lock_names[i]);
+                let wave_start = i - wave_offset;
+                for (name, read) in lock_names[wave_start..].iter().zip(&mut source_reads) {
+                    if *name == lock_names[i] {
+                        *read = None;
+                    }
+                }
                 let recovery = self
                     .recover_delete_key(
                         bucket,
@@ -12369,12 +13245,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 }
             }
 
-            let mut admitted = dobj.clone();
-            admitted.object_name = replication_object_name;
-            if admitted.synthetic_version_id {
-                admitted.version_id = None;
-            }
-            if replicate_delete {
+            let replication_state = if replicate_delete {
+                let mut admitted = dobj.clone();
+                admitted.object_name = replication_object_name;
+                if admitted.synthetic_version_id {
+                    admitted.version_id = None;
+                }
                 let dsc = ReplicationObjectBridge::check_delete_with_snapshot(
                     &admitted,
                     &goi,
@@ -12391,24 +13267,20 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     }
                     admitted.replicate_decision_str = Some(dsc.to_string());
                 }
-            }
+                admitted.replication_state()
+            } else {
+                dobj.replication_state()
+            };
             let mut vr = FileInfo {
                 name: dobj.object_name.clone(),
                 version_id,
                 idx: i,
-                replication_state_internal: Some(admitted.replication_state()),
+                replication_state_internal: Some(replication_state),
                 ..Default::default()
             };
 
-            let tier_free_version_id = Uuid::new_v4();
-            vr.set_tier_free_version_id(&tier_free_version_id.to_string());
-
-            // Delete
-            // del_objects[i].object_name.clone_from(&vr.name);
-            // del_objects[i].version_id = vr.version_id.map(|v| v.to_string());
-
             if dobj.version_id.is_none() && (version_suspended || versioned) {
-                let time = match crate::object_api::next_version_mod_time(goi.mod_time, OffsetDateTime::now_utc()) {
+                let time = match Self::next_version_commit_time(goi.mod_time, OffsetDateTime::now_utc()) {
                     Ok(time) => time,
                     Err(err) => {
                         del_errs[i] = Some(err);
@@ -12490,19 +13362,6 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 });
             }
 
-            if opts.tier_free_version_receipt_sink.is_some()
-                && !dobj.synthetic_version_id
-                && transitioned_delete_publishes_free_version(&goi, &vr, opts.skip_free_version)
-            {
-                tier_free_version_receipt_candidates.insert(
-                    i,
-                    TierFreeVersionReceiptCandidate {
-                        source: goi,
-                        free_version_id: tier_free_version_id,
-                    },
-                );
-            }
-
             let skip_vers_map_clean_miss = should_skip_clean_missing_vers_map(&BatchDeleteCleanMissEligibility {
                 source_missing,
                 confirmed_no_recovery,
@@ -12519,11 +13378,27 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 older_null_delete_marker,
             });
 
-            // One raw and transaction lock protect one disk identity.
-            if locked_objects.contains(lock_names[i].as_ref()) {
+            // A confirmed clean miss still has the caller's raw lock.
+            let lock_name = lock_names[i].as_ref();
+            if locked_objects.contains(lock_name) || prelock_clean_absent_keys.contains(lock_name) {
                 if skip_vers_map_clean_miss {
                     skipped_clean_missing[i] = true;
                 } else {
+                    let tier_free_version_id = Uuid::new_v4();
+                    let mut uuid_buffer = Uuid::encode_buffer();
+                    vr.set_tier_free_version_id(tier_free_version_id.as_hyphenated().encode_lower(&mut uuid_buffer));
+                    if opts.tier_free_version_receipt_sink.is_some()
+                        && !dobj.synthetic_version_id
+                        && transitioned_delete_publishes_free_version(&goi, &vr, opts.skip_free_version)
+                    {
+                        tier_free_version_receipt_candidates.insert(
+                            i,
+                            TierFreeVersionReceiptCandidate {
+                                source: goi,
+                                free_version_id: tier_free_version_id,
+                            },
+                        );
+                    }
                     let replace_older_null_marker = should_replace_older_null_delete_marker(
                         older_null_delete_marker,
                         version_suspended,
@@ -12582,17 +13457,25 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     }
                 }
             }
-            fi_vers.versions.sort_by_key(|a| a.deleted);
-            fi_vers.versions.retain(|fi| del_errs[fi.idx].is_none());
-
-            if let Some(index) = fi_vers.versions.iter().position(|fi| fi.deleted) {
-                let representative = fi_vers.versions[index].idx;
-                coalesced_markers.extend(
-                    fi_vers.versions[index + 1..]
-                        .iter()
-                        .map(|version| (version.idx, representative)),
-                );
-                fi_vers.versions.truncate(index + 1);
+            let mut first_marker: Option<FileInfo> = None;
+            fi_vers.versions.retain_mut(|version| {
+                if del_errs[version.idx].is_some() {
+                    return false;
+                }
+                if !version.deleted {
+                    return true;
+                }
+                if let Some(marker) = &first_marker {
+                    coalesced_markers.push((version.idx, marker.idx));
+                } else {
+                    first_marker = Some(std::mem::take(version));
+                }
+                false
+            });
+            if let Some(marker) = first_marker {
+                // Keep explicit version mutations in wire order before the
+                // one marker that represents the coalesced requests.
+                fi_vers.versions.push(marker);
             }
 
             if !fi_vers.versions.is_empty() {
@@ -12609,7 +13492,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         );
 
         let rollback_dir = Uuid::new_v4();
-        let namespace_owner = (!is_meta_bucketname(bucket)).then(|| {
+        let namespace_owner = (!is_meta_bucket).then(|| {
             Arc::new((
                 self.ctx.begin_namespace_commit_for_bucket(bucket),
                 Arc::clone(&transaction_guards),
@@ -12691,63 +13574,79 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             fi_vers.versions.retain(|fi| del_errs[fi.idx].is_none());
         }
         vers.retain(|fi_vers| !fi_vers.versions.is_empty());
-        let recovery_tickets: Vec<_> = vers
-            .iter()
-            .map(|group| {
-                (!is_meta_bucketname(bucket))
-                    .then(|| {
-                        self.ctx
-                            .delete_recovery_hints()
-                            .register(crate::store::delete_recovery_runtime::DeleteRecoveryKey {
-                                pool: self.pool_index,
-                                set: self.set_index,
-                                bucket: bucket.to_owned(),
-                                object: group.name.clone(),
-                                incarnation: opts.expected_bucket_incarnation_id,
-                            })
-                    })
-                    .flatten()
-            })
-            .collect();
-        let mut futures = Vec::with_capacity(disks.len());
-        let lock_lost_during_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recovery_tickets: Vec<_> = if is_meta_bucket {
+            Vec::new()
+        } else {
+            vers.iter()
+                .map(|group| {
+                    self.ctx
+                        .delete_recovery_hints()
+                        .register(crate::store::delete_recovery_runtime::DeleteRecoveryKey {
+                            pool: self.pool_index,
+                            set: self.set_index,
+                            bucket: bucket.to_owned(),
+                            object: group.name.clone(),
+                            incarnation: opts.expected_bucket_incarnation_id,
+                        })
+                })
+                .collect()
+        };
+        let prepare_disks = if vers.is_empty() { &[] } else { disks.as_slice() };
+        let lock_lost_during_commit = std::sync::atomic::AtomicBool::new(
+            prepare_disks.is_empty()
+                && !disks.is_empty()
+                && opts
+                    .namespace_lock_fence
+                    .as_ref()
+                    .is_some_and(NamespaceLockFence::is_lock_lost),
+        );
         let requires_bounded_delete_recovery = opts.delete_recovery_work_budget.is_some();
+        let prepare_object_count = vers.iter().map(|group| group.versions.len()).sum();
+        let prepare_generations = (!group_generations.is_empty())
+            .then(|| {
+                vers.iter()
+                    .map(|group| group_generations.get(&group.name).copied())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|generations| generations.iter().any(Option::is_some));
+        let all_groups_guarded = prepare_generations
+            .as_ref()
+            .is_some_and(|generations| generations.iter().all(Option::is_some));
 
-        // let mut errors = Vec::with_capacity(disks.len());
-
-        for (disk_index, disk) in disks.iter().enumerate() {
-            let disk_namespace_owner = namespace_owner.clone();
+        let mut futures = Vec::with_capacity(prepare_disks.len());
+        for (disk_index, disk) in prepare_disks.iter().enumerate() {
+            let namespace_owner = &namespace_owner;
             let group_inputs = &vers;
-            let group_generations = &group_generations;
-            let vers = vers.clone();
-            let namespace_lock_fence = opts.namespace_lock_fence.clone();
-            let lock_lost_during_commit = Arc::clone(&lock_lost_during_commit);
+            let prepare_generations = prepare_generations.as_deref();
+            let namespace_lock_fence = opts.namespace_lock_fence.as_ref();
+            let lock_lost_during_commit = &lock_lost_during_commit;
             futures.push(async move {
-                if namespace_lock_fence.as_ref().is_some_and(NamespaceLockFence::is_lock_lost) {
+                if namespace_lock_fence.is_some_and(NamespaceLockFence::is_lock_lost) {
                     lock_lost_during_commit.store(true, std::sync::atomic::Ordering::Release);
-                    return (0..vers.len()).map(|_| Some(DiskError::DiskOngoingReq)).collect();
+                    return (0..group_inputs.len()).map(|_| Some(DiskError::DiskOngoingReq)).collect();
                 }
-                let mut prepare_summary = DeleteObjectsStageSummary::new(
-                    "prepare",
-                    group_inputs.iter().map(|group| group.versions.len()).sum(),
-                    group_inputs.len(),
-                );
+                let mut prepare_summary = DeleteObjectsStageSummary::new("prepare", prepare_object_count, group_inputs.len());
                 let errors = if let Some(disk) = disk {
+                    let disk_namespace_owner = namespace_owner.clone();
                     let options = DeleteOptions {
                         old_data_dir: Some(rollback_dir),
                         delete_recovery_bucket_incarnation: opts.expected_bucket_incarnation_id,
                         requires_bounded_delete_recovery,
                         ..Default::default()
                     };
-                    if !group_generations.is_empty() && vers.iter().any(|group| group_generations.contains_key(&group.name)) {
-                        let mut guarded = Vec::new();
+                    if let Some(generations) = prepare_generations {
+                        let count = group_inputs.len();
+                        let mut guarded = Vec::with_capacity(if all_groups_guarded { count } else { 0 });
                         let mut ordinary = Vec::new();
                         let mut guarded_indices = Vec::new();
                         let mut ordinary_indices = Vec::new();
-                        let count = vers.len();
-                        for (index, group) in vers.into_iter().enumerate() {
-                            if let Some(&generation) = group_generations.get(&group.name) {
-                                guarded_indices.push(index);
+                        for (index, (group, generation)) in
+                            group_inputs.iter().cloned().zip(generations.iter().copied()).enumerate()
+                        {
+                            if let Some(generation) = generation {
+                                if !all_groups_guarded {
+                                    guarded_indices.push(index);
+                                }
                                 guarded.push(crate::disk::GuardedFileInfoVersions {
                                     group,
                                     expected_current: generation.clone(),
@@ -12757,57 +13656,62 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                                 ordinary.push(group);
                             }
                         }
-                        let mut results = vec![None; count];
-                        let guarded_results = dispatch_delete_versions_guarded_recoverable_chunked(
+                        let mut guarded_results = dispatch_delete_versions_guarded_recoverable_chunked(
                             disk,
                             bucket,
                             guarded,
                             options.clone(),
                             disk_namespace_owner.clone(),
-                            namespace_lock_fence.as_ref(),
-                            &lock_lost_during_commit,
+                            namespace_lock_fence,
+                            lock_lost_during_commit,
                         )
                         .await;
-                        for (index, error) in guarded_indices.into_iter().zip(guarded_results) {
-                            results[index] = error;
-                        }
-                        if !ordinary.is_empty() {
-                            let errors = if is_meta_bucketname(bucket) {
-                                disk.delete_versions(bucket, ordinary, options).await
-                            } else {
-                                dispatch_delete_versions_recoverable_chunked(
-                                    disk,
-                                    bucket,
-                                    ordinary,
-                                    options,
-                                    disk_namespace_owner,
-                                    namespace_lock_fence.as_ref(),
-                                    &lock_lost_during_commit,
-                                )
-                                .await
-                            };
-                            for (index, error) in ordinary_indices.into_iter().zip(errors) {
+                        if all_groups_guarded {
+                            guarded_results.resize_with(count, || None);
+                            guarded_results
+                        } else {
+                            let mut results = vec![None; count];
+                            for (index, error) in guarded_indices.into_iter().zip(guarded_results) {
                                 results[index] = error;
                             }
+                            if !ordinary.is_empty() {
+                                let errors = if is_meta_bucket {
+                                    disk.delete_versions(bucket, ordinary, options).await
+                                } else {
+                                    dispatch_delete_versions_recoverable_chunked(
+                                        disk,
+                                        bucket,
+                                        ordinary,
+                                        options,
+                                        disk_namespace_owner,
+                                        namespace_lock_fence,
+                                        lock_lost_during_commit,
+                                    )
+                                    .await
+                                };
+                                for (index, error) in ordinary_indices.into_iter().zip(errors) {
+                                    results[index] = error;
+                                }
+                            }
+                            results
                         }
-                        results
-                    } else if is_meta_bucketname(bucket) {
-                        disk.delete_versions(bucket, vers, options).await
+                    } else if is_meta_bucket {
+                        disk.delete_versions(bucket, group_inputs.clone(), options).await
                     } else {
                         dispatch_delete_versions_recoverable_chunked(
                             disk,
                             bucket,
-                            vers,
+                            group_inputs.clone(),
                             options,
                             disk_namespace_owner,
-                            namespace_lock_fence.as_ref(),
-                            &lock_lost_during_commit,
+                            namespace_lock_fence,
+                            lock_lost_during_commit,
                         )
                         .await
                     }
                 } else {
-                    let mut errs = Vec::with_capacity(vers.len());
-                    for _ in 0..vers.len() {
+                    let mut errs = Vec::with_capacity(group_inputs.len());
+                    for _ in 0..group_inputs.len() {
                         errs.push(Some(DiskError::DiskNotFound));
                     }
                     errs
@@ -12851,10 +13755,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
 
         let write_quorum = self.set_drive_count / 2 + 1;
-        let missing_group_error = (results.len() < write_quorum).then_some(DiskError::ErasureWriteQuorum);
-        let mut group_by_object = vec![None; objects.len()];
+        let missing_group_error = (disks.len() < write_quorum).then_some(DiskError::ErasureWriteQuorum);
+        let mut group_by_object = if vers.is_empty() {
+            Vec::new()
+        } else {
+            vec![None; objects.len()]
+        };
         let mut group_results = Vec::with_capacity(vers.len());
-        let mut disk_errors = Vec::with_capacity(disks.len());
+        let mut disk_errors = Vec::new();
         for (group_index, group) in vers.iter().enumerate() {
             for version in &group.versions {
                 group_by_object[version.idx] = Some(group_index);
@@ -12866,9 +13774,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             }
             disk_errors.clear();
             disk_errors.extend(results.iter().map(|errors| errors[group_index].clone()));
-            let error = if !is_meta_bucketname(bucket)
-                && disk_errors.iter().flatten().any(super::delete_recovery::unsupported_recovery)
-            {
+            let error = if !is_meta_bucket && disk_errors.iter().flatten().any(super::delete_recovery::unsupported_recovery) {
                 Some(DiskError::UnsupportedDisk)
             } else if disk_errors
                 .iter()
@@ -12886,33 +13792,29 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             if del_errs[obj_idx].is_some() || skipped_clean_missing[obj_idx] {
                 continue;
             }
-            let mut has_err = match group_by_object[obj_idx] {
-                Some(group_index) => group_results[group_index].1.clone(),
-                None => missing_group_error.clone(),
+            let disk_error = match group_by_object.get(obj_idx).copied().flatten() {
+                Some(group_index) => group_results[group_index].1.as_ref(),
+                None => missing_group_error.as_ref(),
             };
-            if let Some(err) = has_err.clone() {
-                let er = err.into();
-                if (is_err_object_not_found(&er) || is_err_version_not_found(&er)) && !del_objects[obj_idx].delete_marker {
-                    has_err = None;
-                }
-            } else {
+            let Some(disk_error) = disk_error else {
                 del_objects[obj_idx].found = true;
+                continue;
+            };
+            if matches!(disk_error, DiskError::FileNotFound | DiskError::FileVersionNotFound)
+                && !del_objects[obj_idx].delete_marker
+            {
+                continue;
             }
-
-            if let Some(err) = has_err {
-                if del_objects[obj_idx].version_id.is_some() {
-                    del_errs[obj_idx] = Some(to_object_err(
-                        err.into(),
-                        vec![
-                            bucket,
-                            &objects[obj_idx].object_name.clone(),
-                            &objects[obj_idx].version_id.unwrap_or_default().to_string(),
-                        ],
-                    ));
-                } else {
-                    del_errs[obj_idx] = Some(to_object_err(err.into(), vec![bucket, &objects[obj_idx].object_name.clone()]));
-                }
-            }
+            let object_name = objects[obj_idx].object_name.as_str();
+            let object_error = disk_error.clone().into();
+            del_errs[obj_idx] = Some(if del_objects[obj_idx].version_id.is_some() {
+                let mut version_buffer = Uuid::encode_buffer();
+                let version_id = objects[obj_idx].version_id.unwrap_or_default();
+                let version = version_id.as_hyphenated().encode_lower(&mut version_buffer);
+                to_object_err(object_error, vec![bucket, object_name, version])
+            } else {
+                to_object_err(object_error, vec![bucket, object_name])
+            });
         }
 
         if lock_lost_during_commit.load(std::sync::atomic::Ordering::Acquire) {
@@ -12942,7 +13844,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         pause_delete_before_cleanup(bucket).await;
 
         let mut published_groups = HashSet::new();
-        if !is_meta_bucketname(bucket) {
+        if !is_meta_bucket {
             let groups = vers.iter().enumerate().filter_map(|(index, group)| {
                 group
                     .versions
@@ -12958,26 +13860,26 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 groups.iter().map(|index| vers[*index].versions.len()).sum(),
                 groups.len(),
             );
-            published_groups.extend(groups.iter().map(|index| vers[*index].name.clone()));
+            published_groups.extend(groups.iter().map(|index| vers[*index].name.as_str()));
             // Journal publish batches Stage 2 + Stage 3 per drive across the window
             // (carrying the shared recovery work budget), falling back per key only
             // for incomplete or non-sole groups.
             let publication_limit = set_io.as_ref().map(|io| &io.journal_publications);
             let write_quorum = self.set_drive_count / 2 + 1;
-            let commit_groups: Vec<_> = groups
-                .iter()
-                .map(|&index| {
-                    let group = &vers[index];
-                    super::delete_recovery::BatchDeleteCommitGroup {
-                        object: group.name.clone(),
-                        recovery_ticket: recovery_tickets[index].clone(),
-                        transaction_guard: transaction_guards
-                            .get(object_name_disk_identity(&group.name).as_ref())
-                            .cloned(),
-                    }
-                })
-                .collect();
-            let fast_states = if commit_groups.len() >= 2 {
+            let fast_states = if groups.len() >= 2 {
+                let commit_groups: Vec<_> = groups
+                    .iter()
+                    .map(|&index| {
+                        let group = &vers[index];
+                        super::delete_recovery::BatchDeleteCommitGroup {
+                            object: group.name.clone(),
+                            recovery_ticket: recovery_tickets[index].clone(),
+                            transaction_guard: transaction_guards
+                                .get(object_name_disk_identity(&group.name).as_ref())
+                                .cloned(),
+                        }
+                    })
+                    .collect();
                 // Cap permits at BULK_DELETE_JOURNAL_PUBLICATIONS / 4 (= 8) so up to 4
                 // concurrent bulk-delete windows never deadlock on the shared semaphore.
                 let batch_permits = u32::try_from(commit_groups.len().min((BULK_DELETE_JOURNAL_PUBLICATIONS / 4).max(1)))
@@ -13009,69 +13911,60 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         fast_receipt_quorum: false,
                         tried_fast_path: false,
                     };
-                    commit_groups.len()
+                    groups.len()
                 ]
             };
-            let fallback_groups: Vec<(usize, bool, bool)> = groups
-                .into_iter()
-                .zip(fast_states)
-                .filter_map(|(index, state)| match state {
-                    super::delete_recovery::BatchDeleteFastCommitState::Done => None,
-                    super::delete_recovery::BatchDeleteFastCommitState::Fallback {
-                        fast_receipt_quorum,
-                        tried_fast_path,
-                    } => Some((index, fast_receipt_quorum, tried_fast_path)),
-                })
-                .collect();
-            let publications = if fallback_groups.is_empty() {
-                Vec::new()
-            } else {
-                futures::stream::iter(fallback_groups.into_iter().map(
-                    |(index, fast_receipt_quorum, tried_fast_path): (usize, bool, bool)| {
-                        let group = &vers[index];
-                        let recovery_ticket = recovery_tickets[index].clone();
-                        let namespace_owner = namespace_owner.clone();
-                        let transaction_guard = transaction_guards
-                            .get(object_name_disk_identity(&group.name).as_ref())
-                            .cloned();
-                        let disks = &disks;
-                        let opts = &opts;
-                        async move {
-                            let _permit = bulk_delete_io_permit(publication_limit).await;
-                            let can_commit = || {
-                                ensure_delete_commit_locks_held(None, bucket, &group.name, opts).is_ok()
-                                    && opts
-                                        .scanner_publication_commit_scope
-                                        .as_ref()
-                                        .is_none_or(|scope| scope.can_commit())
-                            };
-                            let result = self
-                                .publish_delete_commit(
-                                    bucket,
-                                    &group.name,
-                                    rollback_dir,
-                                    disks,
-                                    write_quorum,
-                                    DeleteRecoveryContext {
-                                        work_budget: opts.delete_recovery_work_budget.clone(),
-                                        recovery_ticket,
-                                        namespace_owner,
-                                        transaction_guard,
-                                        skip_fast_path: tried_fast_path,
-                                        initial_fast_receipt_quorum: fast_receipt_quorum,
-                                        ..DeleteRecoveryContext::new(opts.expected_bucket_incarnation_id, &can_commit)
-                                    },
-                                )
-                                .await;
-                            (index, result)
-                        }
-                    },
-                ))
-                .buffer_unordered(BULK_DELETE_JOURNAL_PUBLICATIONS)
-                .collect::<Vec<_>>()
-                .await
-            };
-            for (index, result) in publications {
+            let fallback_groups = groups.into_iter().zip(fast_states).filter_map(|(index, state)| match state {
+                super::delete_recovery::BatchDeleteFastCommitState::Done => None,
+                super::delete_recovery::BatchDeleteFastCommitState::Fallback {
+                    fast_receipt_quorum,
+                    tried_fast_path,
+                } => Some((index, fast_receipt_quorum, tried_fast_path)),
+            });
+            let publications = futures::stream::iter(fallback_groups.map(
+                |(index, fast_receipt_quorum, tried_fast_path): (usize, bool, bool)| {
+                    let group = &vers[index];
+                    let recovery_ticket = recovery_tickets[index].clone();
+                    let namespace_owner = namespace_owner.clone();
+                    let transaction_guard = transaction_guards
+                        .get(object_name_disk_identity(&group.name).as_ref())
+                        .cloned();
+                    let disks = &disks;
+                    let opts = &opts;
+                    async move {
+                        let _permit = bulk_delete_io_permit(publication_limit).await;
+                        let can_commit = || {
+                            ensure_delete_commit_locks_held(None, bucket, &group.name, opts).is_ok()
+                                && opts
+                                    .scanner_publication_commit_scope
+                                    .as_ref()
+                                    .is_none_or(|scope| scope.can_commit())
+                        };
+                        let result = self
+                            .publish_delete_commit(
+                                bucket,
+                                &group.name,
+                                rollback_dir,
+                                disks,
+                                write_quorum,
+                                DeleteRecoveryContext {
+                                    work_budget: opts.delete_recovery_work_budget.clone(),
+                                    recovery_ticket,
+                                    namespace_owner,
+                                    transaction_guard,
+                                    skip_fast_path: tried_fast_path,
+                                    initial_fast_receipt_quorum: fast_receipt_quorum,
+                                    ..DeleteRecoveryContext::new(opts.expected_bucket_incarnation_id, &can_commit)
+                                },
+                            )
+                            .await;
+                        (index, result)
+                    }
+                },
+            ))
+            .buffer_unordered(BULK_DELETE_JOURNAL_PUBLICATIONS);
+            let mut publications = std::pin::pin!(publications);
+            while let Some((index, result)) = publications.next().await {
                 let group = &vers[index];
                 if let Err(error) = result {
                     receipt_summary.record_disk_failure(&error, group.versions.len());
@@ -13086,11 +13979,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let committed_receipt_indices =
             committed_tier_free_version_receipt_indices(&vers, &del_errs, &tier_free_version_receipt_candidates);
         for (group_index, fi_vers) in vers.iter().enumerate() {
-            if published_groups.contains(&fi_vers.name) {
+            let object = fi_vers.name.as_str();
+            if published_groups.contains(object) {
                 continue;
             }
             // delete_versions commits one xl.meta per object group, so rollback must use the same boundary.
             let should_rollback = fi_vers.versions.iter().any(|fi| del_errs[fi.idx].is_some());
+            let transaction_guard = transaction_guards.get(object_name_disk_identity(object).as_ref());
+            let namespace_owner = &namespace_owner;
             for (disk_idx, disk) in disks.iter().enumerate() {
                 // backlog#1158: on rollback, include every online disk so a disk that
                 // staged + applied the delete and then errored is still restored (the
@@ -13104,28 +14000,22 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     continue;
                 };
 
-                let disk = disk.clone();
-                let bucket = bucket.to_string();
-                let object = fi_vers.name.clone();
-                let versions = fi_vers.clone();
-                let disk_namespace_owner = namespace_owner.clone();
-                let transaction_guard = transaction_guards.get(object_name_disk_identity(&object).as_ref()).cloned();
                 rollback_futures.push(async move {
-                    if transaction_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
+                    if transaction_guard.is_some_and(|guard| guard.is_lock_lost()) {
                         return;
                     }
                     if should_rollback {
                         let errs = disk
                             .delete_versions_with_namespace_owner(
-                                &bucket,
-                                vec![versions],
+                                bucket,
+                                vec![fi_vers.clone()],
                                 DeleteOptions {
                                     undo_write: true,
                                     undo_delete: true,
                                     old_data_dir: Some(rollback_dir),
                                     ..Default::default()
                                 },
-                                disk_namespace_owner,
+                                namespace_owner.clone(),
                             )
                             .await;
                         if let Some(err) = errs.into_iter().flatten().next() {
@@ -13141,7 +14031,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         let rollback_path = format!("{object}/{rollback_dir}");
                         if let Err(err) = disk
                             .delete(
-                                &bucket,
+                                bucket,
                                 &rollback_path,
                                 DeleteOptions {
                                     recursive: true,
@@ -13197,7 +14087,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             let objects_ref = &objects;
             let opts_ref = &opts;
             let transaction_guards_ref = &transaction_guards;
-            let reclaim_results = futures::stream::iter(reclaim_groups.into_values().map(|indices: Vec<usize>| {
+            let reclaims = futures::stream::iter(reclaim_groups.into_values().map(|indices: Vec<usize>| {
                 let first_index = indices[0];
                 let object = &objects_ref[first_index].object_name;
                 let transaction_guard = transaction_guards_ref.get(lock_names_ref[first_index].as_ref());
@@ -13214,10 +14104,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     (indices, result)
                 }
             }))
-            .buffer_unordered(DELETE_MISSING_RESIDUE_RECLAIM_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
-            for (indices, result) in reclaim_results {
+            .buffer_unordered(DELETE_MISSING_RESIDUE_RECLAIM_CONCURRENCY);
+            let mut reclaims = std::pin::pin!(reclaims);
+            while let Some((indices, result)) = reclaims.next().await {
                 if let Err(err) = result {
                     for index in indices {
                         del_errs[index] = Some(err.clone());
@@ -13277,8 +14166,10 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 .await;
             match recovery {
                 Ok(recovery) if recovery.pending == 0 && recovery.blocked == 0 => {
-                    let (mut deleted, mut errors, mut receipts) =
-                        Box::pin(self.delete_objects_with_accounting(bucket, vec![object.clone()], opts.clone())).await;
+                    let (mut deleted, mut errors, mut receipts) = self
+                        .delete_objects_with_accounting(bucket, vec![object.clone()], opts.clone())
+                        .boxed()
+                        .await;
                     del_objects[index] = deleted.remove(0);
                     del_errs[index] = errors.remove(0);
                     accounting[index] = receipts.remove(0);
@@ -13293,7 +14184,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .enumerate()
             .filter_map(|(index, purge)| {
                 let purge = purge?;
-                let had_disk_error = group_by_object[index].is_some_and(|group_index| group_results[group_index].0);
+                let had_disk_error = group_by_object
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|group_index| group_results[group_index].0);
                 if del_errs[index].is_some() || !had_disk_error {
                     return None;
                 }
@@ -13790,6 +14685,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
 
         let (mark_delete, mut delete_marker) = resolve_delete_version_state(&opts, &goi, version_found);
+        // A header-addressed creation only authorizes a new marker or an
+        // idempotent re-publication. Check the resolved write under the same
+        // locks that protect the version lookup and commit.
+        if opts.replica_delete_marker_create && (!delete_marker || (version_found && !mark_delete)) {
+            return Err(StorageError::PrefixAccessDenied(bucket.to_owned(), object.to_owned()));
+        }
         let delete_marker_purge = explicit_delete_removed_marker(&opts, &goi, version_found)
             .then_some(delete_marker_purge_candidate)
             .flatten();
@@ -13801,7 +14702,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 && !opts.replication_request
                 && !opts.data_movement =>
             {
-                crate::object_api::next_version_mod_time(goi.mod_time, OffsetDateTime::now_utc())?
+                Self::next_version_commit_time(goi.mod_time, OffsetDateTime::now_utc())?
             }
             None => OffsetDateTime::now_utc(),
         };
@@ -13873,6 +14774,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 delete_marker_purge.clone(),
                 DeleteCommitContext::request(&opts, _lock_guard.as_ref()).with_transaction_guard(transaction_guard.as_ref()),
             )
+            .boxed()
             .await
             .map_err(|e| to_object_err(e, vec![bucket, object]))?;
             if republishes_data_movement_delete_marker(&opts, &goi, version_found)
@@ -14014,17 +14916,21 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
     #[tracing::instrument(level = "trace", skip(self))]
     async fn add_partial(&self, bucket: &str, object: &str, version_id: &str) -> Result<()> {
-        let source_bucket_incarnation_id = if is_meta_bucketname(bucket) {
-            None
-        } else {
-            self.bucket_incarnation_id_from_disk(bucket).await.ok()
-        };
+        if is_meta_bucketname(bucket) {
+            // System metadata repair remains with its writer and deployment fence;
+            // user-bucket durable MRF cannot authorize or discharge it.
+            return Ok(());
+        }
+        let source_bucket_incarnation_id = self.bucket_incarnation_id_from_disk(bucket).await.ok();
         self.add_partial_with_source_incarnation(bucket, object, version_id, source_bucket_incarnation_id)
             .await
     }
 
     #[tracing::instrument(level = "trace", skip(self))]
     async fn put_object_metadata(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
+        if let Some(evidence) = &opts.audited_replica_repair {
+            return self.repair_audited_replica_metadata(bucket, object, opts, evidence).await;
+        }
         let replication_validate_only = opts
             .replication_status_writeback
             .as_ref()
@@ -15060,6 +15966,68 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 }
 
 #[cfg(test)]
+mod batch_absence_tests {
+    use super::*;
+    use crate::disk::BatchReadVersionResp;
+
+    #[test]
+    fn batch_reports_all_missing_requires_exact_negative_evidence() {
+        let keys = ["global", "snapshot", "bucket", "intent"];
+        let missing = keys
+            .iter()
+            .enumerate()
+            .map(|(index, path)| BatchReadVersionResp {
+                index,
+                path: (*path).to_owned(),
+                error_code: DiskError::FileNotFound.to_u32(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        assert!(batch_reports_all_missing(&keys, &missing));
+        assert!(!batch_reports_all_missing(&keys, &missing[..3]));
+        let mut extra = missing.clone();
+        extra.push(missing[0].clone());
+        assert!(!batch_reports_all_missing(&keys, &extra));
+        for mutate in [
+            (|r: &mut BatchReadVersionResp| r.index = 0) as fn(&mut BatchReadVersionResp),
+            |r| r.path = "other".into(),
+            |r| r.version_id = "stale".into(),
+            |r| r.success = true,
+            |r| r.error_code = DiskError::FileCorrupt.to_u32(),
+            |r| r.error_code = DiskError::DiskNotFound.to_u32(),
+            |r| r.error_code = u32::MAX,
+        ] {
+            let mut bad = missing.clone();
+            mutate(&mut bad[2]);
+            assert!(!batch_reports_all_missing(&keys, &bad));
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_confirms_absence_requires_all_disks_and_all_keys() {
+        let (_dirs, disks, set) = hermetic_set_disks_support::hermetic_set_disks_isolated(4).await;
+        let bucket = "batch-absence";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create volume");
+        }
+        let keys = ["global", "snapshot", "bucket", "intent"];
+        assert!(set.batch_confirms_absence(bucket, &keys).await);
+        set.disks.write().await[0] = None;
+        assert!(!set.batch_confirms_absence(bucket, &keys).await);
+        set.disks.write().await[0] = Some(disks[0].clone());
+        set.put_object(
+            bucket,
+            "intent",
+            &mut PutObjReader::from_vec(b"active".to_vec()),
+            &ObjectOptions::default(),
+        )
+        .await
+        .expect("publish control object");
+        assert!(!set.batch_confirms_absence(bucket, &keys).await);
+    }
+}
+
+#[cfg(test)]
 mod erasure_construction_tests {
     use super::*;
     use crate::erasure::coding::ErasureConstructionError;
@@ -15070,7 +16038,7 @@ mod erasure_construction_tests {
         let mut fi = FileInfo::new("object", 2, 2);
         fi.erasure.block_size = 0;
 
-        let error = match erasure_from_file_info(&fi, false) {
+        let error = match crate::set_disk::ErasureCache::new().get_for_file_info_with_codec(&fi, false) {
             Ok(_) => panic!("invalid object erasure metadata must be rejected"),
             Err(error) => error,
         };
@@ -15167,7 +16135,7 @@ mod mid_size_streaming_gate_tests {
 
     #[test]
     #[serial]
-    fn mid_size_streaming_rejects_ranges_and_transformed_objects() {
+    fn bounded_streaming_rejects_tiny_ranges_and_transformed_objects() {
         let (object_info, fi) = plain_metadata(256 * 1024);
         let range = Some(HTTPRangeSpec {
             is_suffix_length: false,
@@ -15288,6 +16256,34 @@ mod object_encryption_resolver_wiring_tests {
     use std::io::Cursor;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn plaintext_put_returns_and_persists_the_preserved_etag() {
+        use super::hermetic_set_disks_support::hermetic_set_disks_isolated;
+
+        let (_temp_dirs, disks, set_disks) = hermetic_set_disks_isolated(4).await;
+        let bucket = "plaintext-preserved-etag";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket volume");
+        }
+        let payload = b"plaintext with a supplied ETag";
+        let etag = "preserved-source-etag";
+        let opts = ObjectOptions {
+            preserve_etag: Some(etag.to_owned()),
+            ..Default::default()
+        };
+        let written = set_disks
+            .put_object(bucket, "object", &mut PutObjReader::from_vec(payload.to_vec()), &opts)
+            .await
+            .expect("store plaintext");
+        let stored = set_disks
+            .get_object_info(bucket, "object", &ObjectOptions::default())
+            .await
+            .expect("read persisted metadata");
+        assert_eq!(written.etag.as_deref(), Some(etag));
+        assert_eq!(stored.etag.as_deref(), Some(etag));
+        assert_eq!(stored.size, payload.len() as i64);
+    }
 
     #[tokio::test]
     async fn encrypted_put_attests_only_etags_produced_by_its_encryption_reader() {
@@ -15856,9 +16852,10 @@ mod replication_quota_safety_tests {
             let mut opts = ObjectOptions::default();
             opts.user_defined
                 .insert(crate::object_api::EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_string(), block_size.to_string());
+            opts.user_defined.insert("x-amz-meta-response".into(), "preserved".into());
             let payload = vec![0x61; 4096];
             let mut reader = PutObjReader::from_vec(payload.clone());
-            set_disks
+            let put_response = set_disks
                 .put_object(bucket, &object, &mut reader, &opts)
                 .await
                 .expect("object with a supported block-size marker should be written");
@@ -15868,6 +16865,21 @@ mod replication_quota_safety_tests {
                 .await
                 .expect("written object metadata should be readable");
             assert_eq!(info.effective_ec_block_size(), Some(block_size));
+            assert_eq!(put_response.effective_ec_block_size(), Some(block_size));
+            assert_eq!(put_response.etag, info.etag);
+            assert_eq!(put_response.parts.len(), 1);
+            assert_eq!(info.parts.len(), 1);
+            let put_part = &put_response.parts[0];
+            let stored_part = &info.parts[0];
+            assert_eq!(put_part.number, stored_part.number);
+            assert_eq!(put_part.size, stored_part.size);
+            assert_eq!(put_part.actual_size, stored_part.actual_size);
+            assert_eq!(put_part.etag, stored_part.etag);
+            assert!(put_part.mod_time.is_some(), "PUT returns its committed part timestamp");
+            assert_eq!(
+                put_response.user_defined.get("x-amz-meta-response").map(String::as_str),
+                Some("preserved")
+            );
             assert!(
                 !info
                     .user_defined
@@ -15914,6 +16926,66 @@ mod replication_quota_safety_tests {
     }
 
     #[tokio::test]
+    async fn put_expected_current_version_requires_canonical_text() {
+        let (_temp_dirs, disks, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "put-version-precondition";
+        let object = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+
+        let version = "315ced55-21a5-472f-9bdb-3806bddbaed1";
+        let mut input = PutObjReader::from_vec(b"previous".to_vec());
+        let original = set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut input,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(version.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write original version");
+        assert_eq!(original.version_id.expect("original version").to_string(), version);
+
+        for (key, expected) in [("missing", version.to_owned()), (object, version.to_ascii_uppercase())] {
+            let mut input = PutObjReader::from_vec(b"update".to_vec());
+            let result = set_disks
+                .put_object(
+                    bucket,
+                    key,
+                    &mut input,
+                    &ObjectOptions {
+                        versioned: true,
+                        expected_current_version_id: Some(expected),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(matches!(result, Err(StorageError::PreconditionFailed)));
+        }
+
+        let mut input = PutObjReader::from_vec(b"replacement".to_vec());
+        let replacement = set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut input,
+                &ObjectOptions {
+                    versioned: true,
+                    expected_current_version_id: Some(version.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("canonical version admits replacement");
+        assert_ne!(replacement.version_id, original.version_id);
+    }
+
+    #[tokio::test]
     async fn replication_put_quota_uses_physical_bytes_as_a_safety_floor() {
         let (_temp_dirs, disks, set_disks) = hermetic_set_disks(4).await;
         let bucket = "replication-put-quota-safety";
@@ -15945,6 +17017,8 @@ mod replication_quota_safety_tests {
             .expect_err("server-observed bytes must prevent a tiny replication quota claim");
         assert!(matches!(err, StorageError::QuotaExceeded { current: 0, limit: 4095 }));
 
+        // The exact-boundary write also has to admit a missing shard slot.
+        set_disks.disks.write().await[0] = None;
         let mut allowed_opts = ObjectOptions {
             replication_request: true,
             user_defined,
@@ -16208,6 +17282,582 @@ mod replication_lww_tests {
         OffsetDateTime::parse(value, &Rfc3339).expect("test timestamp should parse")
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn exact_replica_tag_repair_preserves_locked_version_and_local_deletion() {
+        use crate::object_api::{ReplicaTagRepairCondition, WriteCommitGuard};
+        use sha2::{Digest, Sha256};
+
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "legacy-replica-tag-repair";
+        let object = "object";
+        let version = Uuid::new_v4();
+        let version_id = version.to_string();
+        make_bucket(&disk_stores, bucket).await;
+        let mut seed = inbound_tagging_opts(&version_id, "", T_LOCAL);
+        insert_str(&mut seed.user_defined, rustfs_utils::http::SUFFIX_REPLICA_STATUS, "REPLICA".to_owned());
+        seed.user_defined.extend([
+            (metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned()),
+            (metadata_keys::OBJECT_LOCK_MODE.to_owned(), "COMPLIANCE".to_owned()),
+            (metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_owned(), "2099-01-01T00:00:00Z".to_owned()),
+            ("x-amz-meta-crc32".to_owned(), "customer-value".to_owned()),
+        ]);
+        put_version(&set_disks, bucket, object, &version_id, &seed).await;
+        let read_options = ObjectOptions {
+            version_id: Some(version_id.clone()),
+            versioned: true,
+            ..Default::default()
+        };
+        let mut before = set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &read_options)
+            .await
+            .expect("read the original exact version");
+        let original_digest = Sha256::digest(before.read_all().await.expect("read all original bytes"));
+        let original = before.object_info.clone();
+        drop(before);
+        assert_eq!(original.replication_status.as_str(), "REPLICA");
+        let opts = ObjectOptions {
+            replication_request: true,
+            replication_tagging_timestamp: Some(parse_ts(T_NEW)),
+            replica_tag_repair: Some(ReplicaTagRepairCondition {
+                version_id: version,
+                etag: original.etag.clone().expect("seed ETag"),
+            }),
+            ..read_options.clone()
+        };
+        let fence_only = ObjectOptions {
+            no_lock: true,
+            namespace_lock_fence: Some(NamespaceLockFence::new()),
+            ..opts.clone()
+        };
+        assert!(matches!(
+            set_disks.put_object_tags(bucket, object, "owner=source", &fence_only).await,
+            Err(Error::PreconditionFailed)
+        ));
+
+        let outer = WriteCommitGuard::acquire(
+            &set_disks.new_ns_lock(bucket, object).await.expect("replica object lock"),
+            get_lock_acquire_timeout(),
+        )
+        .await
+        .expect("hold the replica write namespace");
+        let (fence, lost) = NamespaceLockFence::loss_handle_for_test();
+        let mut borrowed = opts.clone();
+        borrowed.add_write_commit_guard(&outer);
+        borrowed.add_namespace_lock_fence(&fence);
+        let barrier = ObjectTaggingCommitBarrier::install(bucket, object);
+        let tagging_set = Arc::clone(&set_disks);
+        let writer = tokio::spawn(async move { tagging_set.put_object_tags(bucket, object, "owner=source", &borrowed).await });
+        barrier.wait_until_paused().await;
+        lost.store(true, Ordering::Release);
+        barrier.release();
+        assert!(matches!(
+            writer.await.expect("tag repair task"),
+            Err(Error::NamespaceLockQuorumUnavailable { .. })
+        ));
+        drop(barrier);
+        drop(outer);
+        assert!(
+            version_info(&set_disks, bucket, object, &version_id)
+                .await
+                .user_tags
+                .is_empty()
+        );
+
+        let tagged = set_disks
+            .put_object_tags(bucket, object, "owner=source", &opts)
+            .await
+            .expect("repair locked replica tags in place");
+        assert_eq!(tagged.version_id, original.version_id);
+        assert_eq!(tagged.etag, original.etag);
+        assert_eq!(tagged.mod_time, original.mod_time);
+        assert_eq!(tagged.checksum, original.checksum);
+        assert_eq!(tagged.user_tags.as_str(), "owner=source");
+        for key in [
+            metadata_keys::OBJECT_LOCK_LEGAL_HOLD,
+            metadata_keys::OBJECT_LOCK_MODE,
+            metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE,
+            "x-amz-meta-crc32",
+        ] {
+            assert_eq!(tagged.user_defined.get(key), original.user_defined.get(key));
+        }
+        assert_eq!(get_str(&tagged.user_defined, SUFFIX_TAGGING_TIMESTAMP).as_deref(), Some(T_NEW));
+        let mut after = set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &read_options)
+            .await
+            .expect("read the repaired exact version");
+        assert_eq!(Sha256::digest(after.read_all().await.expect("read all repaired bytes")), original_digest);
+        drop(after);
+
+        set_disks
+            .delete_object_tags(bucket, object, &read_options)
+            .await
+            .expect("record a local deletion on the replica");
+        assert!(matches!(
+            set_disks.put_object_tags(bucket, object, "owner=source", &opts).await,
+            Err(Error::PreconditionFailed)
+        ));
+        assert!(
+            version_info(&set_disks, bucket, object, &version_id)
+                .await
+                .user_tags
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn replica_tag_repair_refuses_unproved_clock_and_version() {
+        use crate::object_api::ReplicaTagRepairCondition;
+
+        let version = Uuid::new_v4();
+        let mut info = FileInfo::new("replica", 2, 2);
+        info.version_id = Some(version);
+        info.metadata.insert("etag".to_owned(), "content-etag".to_owned());
+        info.replication_state_internal = Some(crate::bucket::replication::replication_state_to_filemeta(
+            &crate::bucket::replication::ReplicationState {
+                replica_status: crate::bucket::replication::ReplicationStatusType::Replica,
+                ..Default::default()
+            },
+        ));
+        let repair = ReplicaTagRepairCondition {
+            version_id: version,
+            etag: "content-etag".to_owned(),
+        };
+        let opts = ObjectOptions {
+            replication_request: true,
+            replication_tagging_timestamp: Some(parse_ts(T_NEW)),
+            ..Default::default()
+        };
+        let original = info.metadata.clone();
+        assert!(matches!(
+            apply_replica_tag_repair(&mut info, "owner=source", &opts, &repair),
+            Err(Error::PreconditionFailed)
+        ));
+        assert_eq!(info.metadata, original);
+        insert_str(&mut info.metadata, SUFFIX_TAGGING_TIMESTAMP, T_LOCAL.to_owned());
+        let original = info.metadata.clone();
+        info.version_id = Some(Uuid::new_v4());
+        assert!(matches!(
+            apply_replica_tag_repair(&mut info, "owner=source", &opts, &repair),
+            Err(Error::PreconditionFailed)
+        ));
+        assert_eq!(info.metadata, original);
+    }
+
+    fn audited_replica_fixture(
+        fi: &FileInfo,
+        repair: crate::bucket::replication::AuditedReplicaRepairKind,
+    ) -> crate::bucket::replication::LegacyReplicaRepairEvidence {
+        use crate::bucket::replication::replication_audit_repair::replica_user_metadata;
+        use crate::bucket::replication::{LegacyReplicaRepairEvidence, LegacyReplicaVersionSnapshot};
+
+        let info = ObjectInfo::from_file_info(fi, "destination", "object", true);
+        let snapshot = |bucket: &str| LegacyReplicaVersionSnapshot {
+            bucket: bucket.to_owned(),
+            bucket_incarnation_id: Uuid::new_v4(),
+            version_id: fi.version_id.expect("fixture is versioned"),
+            data_dir: fi.data_dir.expect("fixture has a payload generation"),
+            etag: info.etag.clone().expect("fixture has an ETag"),
+            object_mtime: fi.mod_time.expect("fixture has a time"),
+            user_metadata: replica_user_metadata(&info),
+            tags: Vec::new(),
+        };
+        let mut source = snapshot("source");
+        source.data_dir = Uuid::new_v4();
+        source.user_metadata.remove("crc32");
+        LegacyReplicaRepairEvidence {
+            key: "object".to_owned(),
+            source_release: "1.0.0-beta.11".to_owned(),
+            source,
+            target: snapshot("destination"),
+            body_size: 12,
+            body_sha256: rustfs_utils::crypto::hex_sha256(b"replica body", str::to_owned),
+            source_target_receipt_id: "legacy-put-receipt".to_owned(),
+            target_receipt_id: "legacy-put-receipt".to_owned(),
+            target_last_category_write_id: "legacy-put-receipt".to_owned(),
+            repair,
+        }
+    }
+
+    fn legacy_replica_file_info() -> FileInfo {
+        let mut fi = FileInfo::new("object", 2, 2);
+        fi.version_id = Some(Uuid::new_v4());
+        fi.data_dir = Some(Uuid::new_v4());
+        fi.mod_time = Some(parse_ts(T_OLD));
+        fi.size = 12;
+        fi.metadata
+            .insert("etag".to_owned(), "d41d8cd98f00b204e9800998ecf8427e".to_owned());
+        fi.metadata.insert("owner".to_owned(), "team".to_owned());
+        fi.metadata
+            .insert(metadata_keys::REPLICATION_STATUS.to_owned(), "REPLICA".to_owned());
+        fi
+    }
+
+    #[test]
+    fn audited_replica_tags_repair_missing_legacy_clock_and_preserve_lock() {
+        use crate::bucket::replication::AuditedReplicaRepairKind;
+        use rustfs_filemeta::{ReplicaMetadataChange, ReplicaMetadataPatch, ReplicaMetadataPatchPhase};
+        use rustfs_gateway_types::cors_tagging::PersistedTag;
+
+        let mut fi = legacy_replica_file_info();
+        fi.metadata
+            .insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned());
+        let mut evidence = audited_replica_fixture(
+            &fi,
+            AuditedReplicaRepairKind::Tags {
+                source_tag_request_id: "historical-tag-write".to_owned(),
+                source_tagging_timestamp: parse_ts(T_NEW),
+            },
+        );
+        evidence.source.tags.push(PersistedTag {
+            key: Some("team".to_owned()),
+            value: Some("storage".to_owned()),
+        });
+        assert!(evidence.is_usable());
+        let mut local_deletion = fi.clone();
+        insert_str(&mut local_deletion.metadata, SUFFIX_TAGGING_TIMESTAMP, "2099-01-01T00:00:00Z".to_owned());
+        let state = ObjectLockConfigState::ConfirmedAbsent;
+        assert!(matches!(
+            apply_audited_replica_change(&mut local_deletion, "destination", "object", &evidence, &state),
+            Err(Error::PreconditionFailed)
+        ));
+
+        let original = fi.clone();
+        assert!(
+            apply_audited_replica_change(&mut fi, "destination", "object", &evidence, &state)
+                .expect("audit proves missing tag set")
+        );
+        assert_eq!(fi.metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("team=storage"));
+        assert_eq!(fi.metadata.get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD).map(String::as_str), Some("ON"));
+        assert_eq!(fi.version_id, original.version_id);
+        assert_eq!(fi.data_dir, original.data_dir);
+        assert_eq!(fi.mod_time, original.mod_time);
+        assert_eq!(fi.checksum, original.checksum);
+        assert!(!apply_audited_replica_change(&mut fi, "destination", "object", &evidence, &state).expect("retry is idempotent"));
+
+        let mut xl_meta = rustfs_filemeta::FileMeta::new();
+        xl_meta
+            .add_version(original)
+            .expect("persist the replica without a tag clock");
+        let observed = xl_meta
+            .find_version(fi.version_id)
+            .expect("read version before repair")
+            .1
+            .into_fileinfo("destination", "object", true)
+            .expect("decode legacy recipient metadata");
+        let disk_patch = ReplicaMetadataPatch {
+            data_dir: evidence.target.data_dir,
+            mod_time: evidence.target.object_mtime,
+            expected_metadata: observed.metadata,
+            expected_checksum: observed.checksum,
+            change: ReplicaMetadataChange::Tags {
+                encoded: "team=storage".to_owned(),
+                authored_timestamp: T_NEW.to_owned(),
+            },
+            phase: ReplicaMetadataPatchPhase::Apply,
+        };
+        assert!(
+            xl_meta
+                .apply_replica_metadata_patch("destination", "object", fi.version_id, &disk_patch)
+                .expect("write only legacy tags and clock")
+        );
+        let stored = xl_meta
+            .find_version(fi.version_id)
+            .expect("find repaired version")
+            .1
+            .into_fileinfo("destination", "object", true)
+            .expect("decode repaired recipient metadata");
+        assert_eq!(stored.metadata, fi.metadata);
+        assert_eq!(stored.data_dir, fi.data_dir);
+    }
+
+    #[test]
+    fn audited_replica_crc32_restores_protocol_metadata_only_on_unlocked_exact_copy() {
+        use crate::bucket::replication::{AuditedReplicaRepairKind, LegacyChecksumReceipt};
+        use rustfs_filemeta::{ReplicaMetadataChange, ReplicaMetadataPatch, ReplicaMetadataPatchPhase};
+        use rustfs_rio::{Checksum, ChecksumType};
+
+        let mut fi = legacy_replica_file_info();
+        let checksum = Checksum::new_from_data(ChecksumType::CRC32, b"replica body").expect("CRC32 fixture");
+        fi.metadata.insert("crc32".to_owned(), checksum.encoded.clone());
+        let repair = || AuditedReplicaRepairKind::Crc32 {
+            value: checksum.encoded.clone(),
+            target_receipt: LegacyChecksumReceipt::SinglePutWithoutProtocolChecksum,
+        };
+        let evidence = audited_replica_fixture(&fi, repair());
+        assert!(evidence.is_usable());
+        let mut legitimate = audited_replica_fixture(&fi, repair());
+        legitimate
+            .source
+            .user_metadata
+            .insert("X-Amz-Meta-CRC32".to_owned(), checksum.encoded.clone());
+        assert!(!legitimate.is_usable(), "the historical sender had a legitimate same-name field");
+        legitimate.source.user_metadata.clear();
+        legitimate.target_last_category_write_id = "later-user-write".to_owned();
+        assert!(!legitimate.is_usable(), "a later same-version write invalidates the receipt");
+
+        let state = ObjectLockConfigState::ConfirmedAbsent;
+        let mut locked = fi.clone();
+        locked
+            .metadata
+            .insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned());
+        let locked_evidence = audited_replica_fixture(&locked, repair());
+        let original = locked.clone();
+        assert!(matches!(
+            apply_audited_replica_change(&mut locked, "destination", "object", &locked_evidence, &state),
+            Err(Error::PreconditionFailed)
+        ));
+        assert_eq!(locked, original);
+
+        let mut xl_meta = rustfs_filemeta::FileMeta::new();
+        let exact_version = fi.version_id;
+        let payload_generation = fi.data_dir;
+        let mod_time = fi.mod_time;
+        xl_meta.add_version(fi.clone()).expect("persist the existing target version");
+        let mut other = fi.clone();
+        other.version_id = Some(Uuid::new_v4());
+        let other_version = other.version_id;
+        xl_meta.add_version(other).expect("persist adjacent version");
+        let other_before = xl_meta
+            .find_version(other_version)
+            .expect("read adjacent version")
+            .1
+            .marshal_msg()
+            .expect("encode adjacent version");
+        let before = xl_meta
+            .find_version(exact_version)
+            .expect("read original disk version")
+            .1
+            .into_fileinfo("destination", "object", true)
+            .expect("decode original disk version");
+        let mut disk_patch = ReplicaMetadataPatch {
+            data_dir: payload_generation.expect("fixture has a data directory"),
+            mod_time: mod_time.expect("fixture has a version time"),
+            expected_metadata: before.metadata.clone(),
+            expected_checksum: before.checksum.clone(),
+            change: ReplicaMetadataChange::Crc32 {
+                artifact: checksum.encoded.clone(),
+                checksum: checksum.to_bytes(&[]),
+            },
+            phase: ReplicaMetadataPatchPhase::Validate,
+        };
+        assert!(
+            !xl_meta
+                .apply_replica_metadata_patch("destination", "object", exact_version, &disk_patch)
+                .expect("preflight decodes the old version without changing it")
+        );
+        disk_patch.phase = ReplicaMetadataPatchPhase::Apply;
+
+        // Model a competing WORM write after the coordinator took its snapshot.
+        let mut concurrent_disk = xl_meta.clone();
+        let mut concurrent_change = before;
+        concurrent_change
+            .metadata
+            .insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned());
+        concurrent_disk
+            .update_object_version(concurrent_change)
+            .expect("persist the concurrent hold");
+        assert!(
+            concurrent_disk
+                .apply_replica_metadata_patch("destination", "object", exact_version, &disk_patch)
+                .is_err()
+        );
+        let concurrent_stored = concurrent_disk
+            .find_version(exact_version)
+            .expect("read the held version")
+            .1
+            .into_fileinfo("destination", "object", true)
+            .expect("read persisted hold");
+        assert_eq!(
+            concurrent_stored
+                .metadata
+                .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
+                .map(String::as_str),
+            Some("ON")
+        );
+        assert_eq!(concurrent_stored.metadata.get("crc32"), Some(&checksum.encoded));
+        assert!(concurrent_stored.checksum.is_none());
+
+        assert!(
+            apply_audited_replica_change(&mut fi, "destination", "object", &evidence, &state)
+                .expect("audit proves CRC32 artifact")
+        );
+        assert!(!apply_audited_replica_change(&mut fi, "destination", "object", &evidence, &state).expect("retry is idempotent"));
+        assert!(
+            xl_meta
+                .apply_replica_metadata_patch("destination", "object", exact_version, &disk_patch)
+                .expect("patch exact metadata on the original version only")
+        );
+        assert!(
+            !xl_meta
+                .apply_replica_metadata_patch("destination", "object", exact_version, &disk_patch)
+                .expect("the disk patch is idempotent")
+        );
+        let stored = xl_meta
+            .find_version(exact_version)
+            .expect("find repaired version")
+            .1
+            .into_fileinfo("destination", "object", true)
+            .expect("read repaired version");
+        assert_eq!(stored.version_id, exact_version);
+        assert_eq!(stored.data_dir, payload_generation);
+        assert_eq!(stored.mod_time, mod_time);
+        assert_eq!(stored.metadata.get("owner").map(String::as_str), Some("team"));
+        assert!(!stored.metadata.contains_key("crc32"));
+        assert_eq!(stored.metadata, fi.metadata);
+        assert_eq!(stored.checksum, Some(checksum.to_bytes(&[])));
+        let other_after = xl_meta
+            .find_version(other_version)
+            .expect("find unchanged adjacent version")
+            .1
+            .marshal_msg()
+            .expect("encode adjacent version");
+        assert_eq!(other_after, other_before);
+    }
+
+    #[test]
+    fn audited_replica_crc32_removes_artifact_without_replacing_matching_protocol_checksum() {
+        use crate::bucket::replication::{AuditedReplicaRepairKind, LegacyChecksumReceipt};
+        use rustfs_filemeta::{ReplicaMetadataChange, ReplicaMetadataPatch, ReplicaMetadataPatchPhase};
+        use rustfs_rio::{Checksum, ChecksumType};
+
+        let mut fi = legacy_replica_file_info();
+        let crc32 = Checksum::new_from_data(ChecksumType::CRC32, b"replica body").expect("CRC32 fixture");
+        let protocol_checksum = Checksum {
+            checksum_type: ChecksumType(ChecksumType::CRC32.0 | ChecksumType::TRAILING.0),
+            ..crc32.clone()
+        }
+        .to_bytes(&[]);
+        fi.metadata.insert("crc32".to_owned(), crc32.encoded.clone());
+        fi.checksum = Some(protocol_checksum.clone());
+        let evidence = audited_replica_fixture(
+            &fi,
+            AuditedReplicaRepairKind::Crc32 {
+                value: crc32.encoded.clone(),
+                target_receipt: LegacyChecksumReceipt::SinglePutWithMatchingProtocolCrc32,
+            },
+        );
+        let state = ObjectLockConfigState::ConfirmedAbsent;
+        let mut absent = fi.clone();
+        absent.checksum = None;
+        let mut different = fi.clone();
+        different.checksum = Some(
+            Checksum::new_from_data(ChecksumType::CRC32, b"different body")
+                .expect("conflicting CRC32 fixture")
+                .to_bytes(&[]),
+        );
+        let mut held = fi.clone();
+        held.metadata
+            .insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned());
+        for mut conflict in [absent, different, held] {
+            let before = conflict.clone();
+            assert!(matches!(
+                apply_audited_replica_change(&mut conflict, "destination", "object", &evidence, &state),
+                Err(Error::PreconditionFailed)
+            ));
+            assert_eq!(conflict, before);
+        }
+
+        let mut disk = rustfs_filemeta::FileMeta::new();
+        disk.add_version(fi.clone()).expect("persist the contaminated version");
+        let version = fi.version_id;
+        let (_, before) = disk.find_version(version).expect("read original disk version");
+        let expected = before
+            .into_fileinfo("destination", "object", true)
+            .expect("decode original version");
+        fi = expected.clone();
+        let patch = ReplicaMetadataPatch {
+            data_dir: expected.data_dir.expect("fixture has a data directory"),
+            mod_time: expected.mod_time.expect("fixture has a version time"),
+            expected_metadata: expected.metadata,
+            expected_checksum: expected.checksum,
+            change: ReplicaMetadataChange::Crc32 {
+                artifact: crc32.encoded,
+                checksum: protocol_checksum.clone(),
+            },
+            phase: ReplicaMetadataPatchPhase::Apply,
+        };
+        assert!(
+            apply_audited_replica_change(&mut fi, "destination", "object", &evidence, &state)
+                .expect("remove only the proven user metadata artifact")
+        );
+        assert!(
+            disk.apply_replica_metadata_patch("destination", "object", version, &patch)
+                .expect("persist repair")
+        );
+        assert!(
+            !disk
+                .apply_replica_metadata_patch("destination", "object", version, &patch)
+                .expect("repeat repair safely")
+        );
+        assert!(
+            !apply_audited_replica_change(&mut fi, "destination", "object", &evidence, &state).expect("repeat admission safely")
+        );
+        let (_, stored) = disk.find_version(version).expect("read repaired version");
+        let stored = stored
+            .into_fileinfo("destination", "object", true)
+            .expect("decode repaired version");
+        assert_eq!(stored.version_id, version);
+        assert_eq!(stored.data_dir, Some(patch.data_dir));
+        assert_eq!(stored.mod_time, Some(patch.mod_time));
+        assert_eq!(stored.checksum, Some(protocol_checksum));
+        assert_eq!(stored.metadata, fi.metadata);
+        assert!(!stored.metadata.contains_key("crc32"));
+    }
+
+    #[test]
+    fn audited_replica_tags_and_crc32_can_be_repaired_in_either_order() {
+        use crate::bucket::replication::{AuditedReplicaRepairKind, LegacyChecksumReceipt};
+        use rustfs_gateway_types::cors_tagging::PersistedTag;
+        use rustfs_rio::{Checksum, ChecksumType};
+
+        let mut original = legacy_replica_file_info();
+        let crc32 = Checksum::new_from_data(ChecksumType::CRC32, b"replica body").expect("CRC32 fixture");
+        original.metadata.insert("crc32".to_owned(), crc32.encoded.clone());
+        original.checksum = Some(crc32.to_bytes(&[]));
+        let mut tags = audited_replica_fixture(
+            &original,
+            AuditedReplicaRepairKind::Tags {
+                source_tag_request_id: "historical-tag-write".to_owned(),
+                source_tagging_timestamp: parse_ts(T_NEW),
+            },
+        );
+        tags.source.tags.push(PersistedTag {
+            key: Some("team".to_owned()),
+            value: Some("storage".to_owned()),
+        });
+        let crc = audited_replica_fixture(
+            &original,
+            AuditedReplicaRepairKind::Crc32 {
+                value: crc32.encoded,
+                target_receipt: LegacyChecksumReceipt::SinglePutWithMatchingProtocolCrc32,
+            },
+        );
+        let state = ObjectLockConfigState::ConfirmedAbsent;
+        for repairs in [[&tags, &crc], [&crc, &tags]] {
+            let mut replica = original.clone();
+            for evidence in repairs {
+                assert!(
+                    apply_audited_replica_change(&mut replica, "destination", "object", evidence, &state)
+                        .expect("repair each category against the same historical receipt")
+                );
+            }
+            for evidence in repairs {
+                assert!(
+                    !apply_audited_replica_change(&mut replica, "destination", "object", evidence, &state)
+                        .expect("repeat each repair after both have committed")
+                );
+            }
+            assert_eq!(replica.version_id, original.version_id);
+            assert_eq!(replica.data_dir, original.data_dir);
+            assert_eq!(replica.mod_time, original.mod_time);
+            assert_eq!(replica.checksum, original.checksum);
+            assert_eq!(replica.metadata.get("owner"), original.metadata.get("owner"));
+            assert_eq!(replica.metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("team=storage"));
+            assert!(!replica.metadata.contains_key("crc32"));
+        }
+    }
+
     async fn make_bucket(disks: &[DiskStore], bucket: &str) {
         for disk in disks {
             disk.make_volume(bucket).await.expect("bucket volume should be created");
@@ -16271,14 +17921,18 @@ mod replication_lww_tests {
         make_bucket(&disk_stores, bucket).await;
         seed_local_tagged_version(&set_disks, bucket, object, &version_id).await;
 
-        put_version(
-            &set_disks,
-            bucket,
-            object,
-            &version_id,
-            &inbound_tagging_opts(&version_id, "site=remote", T_OLD),
-        )
-        .await;
+        let mut incoming = inbound_tagging_opts(&version_id, "site=remote", T_OLD);
+        incoming.write_completion = crate::object_api::WriteCompletion::TailDrained;
+        put_version(&set_disks, bucket, object, &version_id, &incoming).await;
+
+        for disk in &disk_stores {
+            let stored = disk
+                .read_version("", bucket, object, &version_id, &ReadOptions::default())
+                .await
+                .expect("tail-drained PUT must commit metadata on every disk");
+            assert_eq!(stored.metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("site=local"));
+            assert_eq!(get_str(&stored.metadata, SUFFIX_TAGGING_TIMESTAMP).as_deref(), Some(T_LOCAL));
+        }
 
         let info = version_info(&set_disks, bucket, object, &version_id).await;
         assert_eq!(
@@ -16444,17 +18098,21 @@ mod replication_lww_tests {
         let mut inbound = HashMap::new();
         inbound.insert(AMZ_OBJECT_TAGGING.to_string(), "site=remote".to_string());
         insert_str(&mut inbound, SUFFIX_TAGGING_TIMESTAMP, T_OLD.to_string());
-        let existing = HashMap::from([
-            (AMZ_OBJECT_TAGGING.to_string(), "site=local".to_string()),
-            ("X-Minio-Internal-Tagging-Timestamp".to_string(), T_LOCAL.to_string()),
-        ]);
+        let existing = ObjectInfo {
+            user_defined: Arc::new(HashMap::from([
+                (AMZ_OBJECT_TAGGING.to_owned(), "site=shadowed".to_owned()),
+                ("X-Minio-Internal-Tagging-Timestamp".to_owned(), T_LOCAL.to_owned()),
+            ])),
+            user_tags: Arc::new("site=local".to_owned()),
+            ..Default::default()
+        };
         let opts = ObjectOptions {
             replication_request: true,
             replication_tagging_timestamp: Some(parse_ts(T_OLD)),
             ..Default::default()
         };
 
-        assert!(merge_replication_metadata_lww(&mut inbound, &existing, &opts));
+        assert!(merge_replication_metadata_lww(&mut inbound, Some(&existing), &opts));
         assert_eq!(inbound.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("site=local"));
         assert_eq!(
             inbound.get("x-rustfs-internal-tagging-timestamp").map(String::as_str),
@@ -16609,6 +18267,25 @@ mod replication_lww_tests {
     /// retention change) can only reach this site through the authorized
     /// replication write, so the commit-time WORM gate must not reject it
     /// because the destination version is currently locked.
+    #[test]
+    fn locked_replication_tagging_replay_preserves_timestamp_and_can_clear_tags() {
+        let mut target = HashMap::from([(AMZ_OBJECT_TAGGING.to_owned(), "site=local".to_owned())]);
+        insert_str(&mut target, SUFFIX_TAGGING_TIMESTAMP, T_NEW.to_owned());
+        let opts = ObjectOptions {
+            replication_request: true,
+            replication_tagging_timestamp: Some(parse_ts(T_NEW)),
+            ..Default::default()
+        };
+        let mut inbound = target.clone();
+        assert!(!apply_replication_lww_categories_to_locked_metadata(&mut target, &inbound, &opts));
+
+        inbound.insert(AMZ_OBJECT_TAGGING.to_owned(), String::new());
+        assert!(apply_replication_lww_categories_to_locked_metadata(&mut target, &inbound, &opts));
+        assert!(!target.contains_key(AMZ_OBJECT_TAGGING));
+        assert_eq!(get_str(&target, SUFFIX_TAGGING_TIMESTAMP).as_deref(), Some(T_NEW));
+        assert!(!apply_replication_lww_categories_to_locked_metadata(&mut target, &inbound, &opts));
+    }
+
     #[tokio::test]
     async fn inbound_newer_legal_hold_release_updates_locked_version() {
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
@@ -17003,6 +18680,380 @@ mod replication_lww_tests {
             Some("ON")
         );
     }
+
+    /// Options of an inbound replication metadata-only self-copy of
+    /// `version_id` carrying both lock category timestamps.
+    fn replication_copy_opts(version_id: &str, timestamp: &str) -> ObjectOptions {
+        ObjectOptions {
+            replication_request: true,
+            replication_legalhold_timestamp: Some(parse_ts(timestamp)),
+            replication_retention_timestamp: Some(parse_ts(timestamp)),
+            mod_time: Some(parse_ts("2001-01-01T00:00:00Z")),
+            ..versioned_opts(version_id, HashMap::new())
+        }
+    }
+
+    /// The copy source as the S3 handler builds it for a self-copy: the stored
+    /// version's metadata with the request's lock state and one unrelated
+    /// change laid over it.
+    async fn metadata_copy_source(
+        set_disks: &Arc<SetDisks>,
+        bucket: &str,
+        object: &str,
+        version_id: &str,
+        legal_hold: &str,
+        retention: Option<(&str, &str)>,
+    ) -> ObjectInfo {
+        let mut source = version_info(set_disks, bucket, object, version_id).await;
+        source.metadata_only = true;
+        let user_defined = Arc::make_mut(&mut source.user_defined);
+        user_defined.insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(), legal_hold.to_string());
+        user_defined.remove(metadata_keys::OBJECT_LOCK_MODE);
+        user_defined.remove(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE);
+        if let Some((mode, retain_until)) = retention {
+            user_defined.insert(metadata_keys::OBJECT_LOCK_MODE.to_string(), mode.to_string());
+            user_defined.insert(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), retain_until.to_string());
+        }
+        user_defined.insert("x-amz-meta-color".to_string(), "blue".to_string());
+        source
+    }
+
+    /// A MinIO source delivers a retention extension or legal-hold release as
+    /// a metadata-only self-copy. On a locked replica it commits exactly what
+    /// the replication PUT commits: the judged lock categories, nothing else.
+    #[tokio::test]
+    async fn replication_metadata_copy_updates_only_lock_categories_on_locked_version() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-locked-update";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        seed_locked_version(&set_disks, bucket, object, &version_id, T_OLD).await;
+        let seeded = version_info(&set_disks, bucket, object, &version_id).await;
+
+        let mut source = metadata_copy_source(
+            &set_disks,
+            bucket,
+            object,
+            &version_id,
+            "OFF",
+            Some(("COMPLIANCE", "2100-01-01T00:00:00Z")),
+        )
+        .await;
+        let src_opts = versioned_opts(&version_id, HashMap::new());
+        set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &src_opts,
+                &replication_copy_opts(&version_id, T_NEW),
+            )
+            .await
+            .expect("a COMPLIANCE extension with a legal-hold release must reach the locked replica");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(
+            info.user_defined
+                .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
+                .map(String::as_str),
+            Some("OFF")
+        );
+        assert_eq!(
+            info.user_defined
+                .get(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE)
+                .map(String::as_str),
+            Some("2100-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            info.user_defined.get(metadata_keys::OBJECT_LOCK_MODE).map(String::as_str),
+            Some("COMPLIANCE")
+        );
+        assert_eq!(get_str(&info.user_defined, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP).as_deref(), Some(T_NEW));
+        assert_eq!(get_str(&info.user_defined, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP).as_deref(), Some(T_NEW));
+        assert_eq!(info.mod_time, seeded.mod_time, "a locked version keeps its mod_time");
+        assert_eq!(info.etag, seeded.etag, "a locked version keeps its ETag");
+        assert_eq!(info.data_dir, seeded.data_dir, "a locked version keeps its payload");
+        assert!(
+            !info.user_defined.contains_key("x-amz-meta-color"),
+            "metadata outside the judged categories must not change on a locked version"
+        );
+    }
+
+    /// Mutation controls for the locked-version copy: each request differs
+    /// from the admitted one in a single respect and must stay rejected.
+    #[tokio::test]
+    async fn replication_metadata_copy_onto_locked_version_stays_rejected_without_a_valid_decision() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-locked-rejected";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        seed_locked_version(&set_disks, bucket, object, &version_id, T_OLD).await;
+        let other_version_id = Uuid::new_v4().to_string();
+        put_version(
+            &set_disks,
+            bucket,
+            object,
+            &other_version_id,
+            &versioned_opts(&other_version_id, HashMap::new()),
+        )
+        .await;
+        let seeded = version_info(&set_disks, bucket, object, &version_id).await;
+        let extension = Some(("COMPLIANCE", "2100-01-01T00:00:00Z"));
+
+        let not_replication = ObjectOptions {
+            replication_request: false,
+            ..replication_copy_opts(&version_id, T_NEW)
+        };
+        let missing_hold_timestamp = ObjectOptions {
+            replication_legalhold_timestamp: None,
+            ..replication_copy_opts(&version_id, T_NEW)
+        };
+        let missing_retention_timestamp = ObjectOptions {
+            replication_retention_timestamp: None,
+            ..replication_copy_opts(&version_id, T_NEW)
+        };
+        let cases = [
+            ("no replication marker", "OFF", extension, not_replication),
+            ("unjudged legal hold", "OFF", extension, missing_hold_timestamp),
+            ("unjudged retention", "OFF", extension, missing_retention_timestamp),
+            (
+                "shortened COMPLIANCE",
+                "ON",
+                Some(("COMPLIANCE", "2098-01-01T00:00:00Z")),
+                replication_copy_opts(&version_id, T_NEW),
+            ),
+            (
+                "COMPLIANCE downgraded to GOVERNANCE",
+                "ON",
+                Some(("GOVERNANCE", "2100-01-01T00:00:00Z")),
+                replication_copy_opts(&version_id, T_NEW),
+            ),
+            ("removed COMPLIANCE", "ON", None, replication_copy_opts(&version_id, T_NEW)),
+        ];
+        let src_opts = versioned_opts(&version_id, HashMap::new());
+        for (case, legal_hold, retention, dst_opts) in cases {
+            let mut source = metadata_copy_source(&set_disks, bucket, object, &version_id, legal_hold, retention).await;
+            let err = set_disks
+                .copy_object(bucket, object, bucket, object, &mut source, &src_opts, &dst_opts)
+                .await
+                .expect_err(case);
+            assert!(matches!(err, StorageError::PrefixAccessDenied(_, _)), "{case}: unexpected error: {err}");
+        }
+
+        // A different version copied onto the locked one would replace what
+        // the lock protects, whatever lock state the request carries.
+        let mut other_source = metadata_copy_source(&set_disks, bucket, object, &other_version_id, "OFF", extension).await;
+        let err = set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut other_source,
+                &versioned_opts(&other_version_id, HashMap::new()),
+                &replication_copy_opts(&version_id, T_NEW),
+            )
+            .await
+            .expect_err("another version must not be copied onto a locked version");
+        assert!(matches!(err, StorageError::PrefixAccessDenied(_, _)), "unexpected error: {err}");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(
+            info.user_defined, seeded.user_defined,
+            "rejected copies must leave the locked version untouched"
+        );
+        assert_eq!(info.mod_time, seeded.mod_time);
+        assert_eq!(info.etag, seeded.etag);
+    }
+
+    /// A stale replication copy is acknowledged, as the stale replication PUT
+    /// is, without replacing the lock state stored more recently here.
+    #[tokio::test]
+    async fn stale_replication_metadata_copy_keeps_newer_local_lock_state() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-locked-stale";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        let mut local = HashMap::new();
+        local.insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(), "ON".to_string());
+        insert_str(&mut local, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, T_NEW.to_string());
+        put_version(&set_disks, bucket, object, &version_id, &versioned_opts(&version_id, local)).await;
+
+        let mut source = metadata_copy_source(&set_disks, bucket, object, &version_id, "OFF", None).await;
+        let src_opts = versioned_opts(&version_id, HashMap::new());
+        set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &src_opts,
+                &replication_copy_opts(&version_id, T_OLD),
+            )
+            .await
+            .expect("a stale replication copy stays idempotent");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(
+            info.user_defined
+                .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
+                .map(String::as_str),
+            Some("ON"),
+            "a hold applied more recently here must survive a stale release"
+        );
+        assert_eq!(get_str(&info.user_defined, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP).as_deref(), Some(T_NEW));
+    }
+
+    /// The copy handler stamps lock timestamps with the receiver clock. The
+    /// stored timestamp must be the source-authored one, or the next source
+    /// change would be judged against this site's clock.
+    #[tokio::test]
+    async fn replication_metadata_copy_pins_source_timestamps_on_unlocked_version() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-unlocked-pin";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        put_version(&set_disks, bucket, object, &version_id, &versioned_opts(&version_id, HashMap::new())).await;
+
+        let mut source = metadata_copy_source(&set_disks, bucket, object, &version_id, "ON", None).await;
+        insert_str(
+            Arc::make_mut(&mut source.user_defined),
+            SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP,
+            "2031-01-01T00:00:00Z".to_string(),
+        );
+        let src_opts = versioned_opts(&version_id, HashMap::new());
+        set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &src_opts,
+                &replication_copy_opts(&version_id, T_OLD),
+            )
+            .await
+            .expect("a legal hold placed by the source reaches the unlocked replica");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(
+            info.user_defined
+                .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
+                .map(String::as_str),
+            Some("ON")
+        );
+        assert_eq!(get_str(&info.user_defined, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP).as_deref(), Some(T_OLD));
+        assert_eq!(
+            info.user_defined.get("x-amz-meta-color").map(String::as_str),
+            Some("blue"),
+            "an unlocked version still takes the whole replacement metadata"
+        );
+    }
+
+    /// The copy source of a same-version self-copy that rewrites the payload
+    /// (an encrypted or tiered source cannot take the metadata-only commit).
+    async fn rewriting_copy_source(set_disks: &Arc<SetDisks>, bucket: &str, object: &str, version_id: &str) -> ObjectInfo {
+        let mut source = version_info(set_disks, bucket, object, version_id).await;
+        source.metadata_only = false;
+        let tags = source.user_tags.to_string();
+        let user_defined = Arc::make_mut(&mut source.user_defined);
+        user_defined.insert("x-amz-meta-color".to_string(), "blue".to_string());
+        // The copy handler carries the effective tags in the metadata map.
+        if !tags.is_empty() {
+            user_defined.insert(AMZ_OBJECT_TAGGING.to_string(), tags);
+        }
+        source.put_object_reader = Some(PutObjReader::from_vec(b"rewritten-body".to_vec()));
+        source
+    }
+
+    /// A rewriting self-copy onto a version locked only by a legal hold must
+    /// not clear the hold. The rewrite replaces the whole version, so it is
+    /// refused on a locked version instead of being judged from metadata it
+    /// may not carry.
+    #[tokio::test]
+    async fn replication_rewriting_copy_onto_legal_hold_version_is_refused() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-rewrite-held";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        let mut held = HashMap::new();
+        held.insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(), "ON".to_string());
+        insert_str(&mut held, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, T_OLD.to_string());
+        put_version(&set_disks, bucket, object, &version_id, &versioned_opts(&version_id, held)).await;
+        let seeded = version_info(&set_disks, bucket, object, &version_id).await;
+
+        let mut source = rewriting_copy_source(&set_disks, bucket, object, &version_id).await;
+        let err = set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &versioned_opts(&version_id, HashMap::new()),
+                &replication_copy_opts(&version_id, T_NEW),
+            )
+            .await
+            .expect_err("a rewriting copy must not replace a version under legal hold");
+        assert!(matches!(err, StorageError::PrefixAccessDenied(_, _)), "unexpected error: {err}");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(
+            info.user_defined
+                .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
+                .map(String::as_str),
+            Some("ON"),
+            "the legal hold must survive a refused rewrite"
+        );
+        assert_eq!(info.user_defined, seeded.user_defined);
+        assert_eq!(info.etag, seeded.etag);
+        assert_eq!(info.mod_time, seeded.mod_time);
+    }
+
+    /// A rewriting self-copy onto an unlocked version writes the metadata the
+    /// copy assembled, not the destination options' (empty) metadata map:
+    /// dropping it would lose tags, content headers, lock state, and the
+    /// encryption material sealing the rewritten bytes.
+    #[tokio::test]
+    async fn replication_rewriting_copy_onto_unlocked_version_keeps_copy_metadata() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-rewrite-unlocked";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        let mut seeded = HashMap::new();
+        seeded.insert("content-type".to_string(), "text/plain".to_string());
+        seeded.insert(AMZ_OBJECT_TAGGING.to_string(), "team=storage".to_string());
+        put_version(&set_disks, bucket, object, &version_id, &versioned_opts(&version_id, seeded)).await;
+
+        let mut source = rewriting_copy_source(&set_disks, bucket, object, &version_id).await;
+        set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &versioned_opts(&version_id, HashMap::new()),
+                &replication_copy_opts(&version_id, T_NEW),
+            )
+            .await
+            .expect("a rewriting copy reaches an unlocked version");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(info.size, b"rewritten-body".len() as i64, "the rewrite replaces the payload");
+        assert_eq!(info.user_defined.get("x-amz-meta-color").map(String::as_str), Some("blue"));
+        assert_eq!(info.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(info.user_tags.as_str(), "team=storage");
+    }
 }
 
 #[cfg(test)]
@@ -17033,6 +19084,16 @@ mod inline_put_commit_path_tests {
         make_bucket(&disk_stores, bucket).await;
 
         let mut reader = PutObjReader::from_vec(payload.clone());
+        let inherited_integrity_suffixes = [
+            rustfs_filemeta::shard_integrity::SUFFIX_SHARD_INTEGRITY,
+            rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY,
+            rustfs_filemeta::shard_integrity::SUFFIX_UPLOAD_INTEGRITY,
+        ];
+        let mut user_defined = HashMap::new();
+        for suffix in inherited_integrity_suffixes {
+            insert_str(&mut user_defined, suffix, "stale proof".to_owned());
+        }
+        insert_str(&mut user_defined, rustfs_utils::http::SUFFIX_INLINE_DATA, "stale marker".to_owned());
         // This test asserts the committed inline shard on every individual
         // disk. A lock-owning PUT may quorum-ack before its rename tail
         // drains, so keep the setup on the full-fanout commit path.
@@ -17043,6 +19104,8 @@ mod inline_put_commit_path_tests {
                 &mut reader,
                 &ObjectOptions {
                     no_lock: true,
+                    user_defined,
+                    shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
                     ..Default::default()
                 },
             )
@@ -17058,12 +19121,27 @@ mod inline_put_commit_path_tests {
                 .read_version("", bucket, object, "", &read_data)
                 .await
                 .unwrap_or_else(|err| panic!("disk {disk_index} should persist inline metadata: {err}"));
+            assert_eq!(file_info.erasure.index, file_info.erasure.distribution[disk_index]);
             assert!(file_info.inline_data(), "disk {disk_index} should mark the shard inline");
+            for key in ["x-rustfs-internal-inline-data", "x-minio-internal-inline-data"] {
+                assert_eq!(
+                    file_info.metadata.get(key).map(String::as_str),
+                    Some("true"),
+                    "disk {disk_index} should persist the current layout in {key}",
+                );
+            }
+            assert!(file_info.parts[0].integrity.is_none());
+            for suffix in inherited_integrity_suffixes {
+                assert!(!contains_key_str(&file_info.metadata, suffix), "disk {disk_index} retained {suffix}");
+            }
             let inline_data = file_info
                 .data
                 .as_ref()
                 .unwrap_or_else(|| panic!("disk {disk_index} should persist inline bitrot bytes"));
-            let erasure = erasure_from_file_info(&file_info, false).expect("persisted erasure layout should be valid");
+            let erasure = set_disks
+                .erasure_cache
+                .get_for_file_info(&file_info)
+                .expect("persisted erasure layout should be valid");
             let logical_shard_size =
                 usize::try_from(erasure.shard_file_size(payload.len() as i64)).expect("logical shard size should fit usize");
             coding::bitrot_verify(
@@ -17331,6 +19409,10 @@ mod inline_put_commit_path_tests {
                     .await
                     .expect("read persisted layout");
                 assert!(!fi.inline_data(), "external shards must not inherit the inline marker");
+                assert!(
+                    !rustfs_utils::http::contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_INLINE_DATA),
+                    "external shards must clear every spelling of the inline marker"
+                );
                 let generation = fi.data_dir.expect("external metadata must name its data directory");
                 let dir = root.path().join(bucket).join(object).join(generation.to_string());
                 assert!(dir.join("part.1").is_file(), "current generation must retain its shard");
@@ -17404,29 +19486,282 @@ mod inline_put_commit_path_tests {
                     .await
                     .expect("mid-size wiring fixture should commit");
 
-                crate::set_disk::reset_test_get_object_reader_path();
-                let single_inflight_before = crate::set_disk::coding::decode_reader::test_single_inflight_construction_count();
-                let mut reader = set_disks
-                    .get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
-                    .await
-                    .expect("mid-size wiring GET should succeed");
-                let mut restored = Vec::new();
-                reader
-                    .stream
-                    .read_to_end(&mut restored)
-                    .await
-                    .expect("mid-size wiring reader should stream");
+                for suppress_read_repair in [false, true] {
+                    crate::set_disk::reset_test_get_object_reader_path();
+                    let single_inflight_before =
+                        crate::set_disk::coding::decode_reader::test_single_inflight_construction_count();
+                    let opts = ObjectOptions {
+                        suppress_read_repair,
+                        ..Default::default()
+                    };
+                    let mut reader = set_disks
+                        .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                        .await
+                        .expect("mid-size wiring GET should succeed");
+                    let mut restored = Vec::new();
+                    reader
+                        .stream
+                        .read_to_end(&mut restored)
+                        .await
+                        .expect("mid-size wiring reader should stream");
 
-                assert_eq!(restored, payload);
-                assert!(
-                    crate::set_disk::test_get_object_reader_selected_mid_size(),
-                    "full get_object_reader path must select mid-size streaming (path id {})",
-                    crate::set_disk::test_get_object_reader_path_id()
+                    assert_eq!(restored, payload);
+                    assert!(
+                        crate::set_disk::test_get_object_reader_selected_mid_size(),
+                        "full get_object_reader path must select mid-size streaming (path id {})",
+                        crate::set_disk::test_get_object_reader_path_id()
+                    );
+                    assert!(
+                        crate::set_disk::coding::decode_reader::test_single_inflight_construction_count()
+                            > single_inflight_before,
+                        "mid-size get_object_reader wiring must construct SingleInFlight"
+                    );
+                }
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn single_disk_range_streams_verified_bytes_from_a_positioned_shard() {
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+        const MIB: usize = 1024 * 1024;
+        let (roots, disks, set_disks) = crate::set_disk::hermetic_set_disks_isolated(1).await;
+        let bucket = "local-range-reader";
+        let object = "object.bin";
+        let payload: Vec<u8> = (0..6 * MIB + 17).map(|index| (index % 251) as u8).collect();
+        make_bucket(&disks, bucket).await;
+        let length = i64::try_from(payload.len()).expect("fixture length");
+        let closed_start = i64::try_from(MIB + 7).expect("fixture range start");
+        let closed_end = i64::try_from(3 * MIB + 8).expect("fixture range end");
+        let suffix = i64::try_from(2 * MIB + 7).expect("fixture suffix length");
+        let mut writer = PutObjReader::from_vec(payload.clone());
+        let opts = ObjectOptions::default();
+
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_MID_SIZE_STREAMING_ENABLE, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_ENABLE, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_BODY_COMPAT_CONFIRMED, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_HEADER_COMPAT_CONFIRMED, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, Some("off")),
+                (rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE, Some("true")),
+            ],
+            async {
+                set_disks
+                    .put_object(bucket, object, &mut writer, &opts)
+                    .await
+                    .expect("write EC:0 fixture");
+                for mmap in ["true", "false"] {
+                    temp_env::async_with_vars([("RUSTFS_OBJECT_MMAP_READ_ENABLE", Some(mmap))], async {
+                        for (range, expected) in [
+                            (
+                                HTTPRangeSpec {
+                                    start: closed_start,
+                                    end: closed_end,
+                                    is_suffix_length: false,
+                                },
+                                MIB + 7..3 * MIB + 9,
+                            ),
+                            (
+                                HTTPRangeSpec {
+                                    start: -suffix,
+                                    end: -1,
+                                    is_suffix_length: true,
+                                },
+                                payload.len() - (2 * MIB + 7)..payload.len(),
+                            ),
+                        ] {
+                            crate::set_disk::reset_test_get_object_reader_path();
+                            let mut reader = set_disks
+                                .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &opts)
+                                .await
+                                .expect("bounded range GET");
+                            assert!(crate::set_disk::test_get_object_reader_selected_mid_size(), "expected bounded decoder");
+                            assert_eq!(reader.object_info.size, length);
+                            assert_eq!(reader.read_all().await.expect("verified range"), payload[expected]);
+                        }
+                    })
+                    .await;
+                }
+
+                let fi = disks[0]
+                    .read_version("", bucket, object, "", &ReadOptions::default())
+                    .await
+                    .expect("read layout");
+                let block_size = fi.erasure.block_size;
+                let generation = fi.data_dir.expect("non-inline shard");
+                let path = roots[0]
+                    .path()
+                    .join(bucket)
+                    .join(object)
+                    .join(generation.to_string())
+                    .join("part.1");
+                let mut part = tokio::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .await
+                    .expect("open fixture shard");
+                let offset = std::io::SeekFrom::Start(u64::try_from(block_size + block_size / 2).expect("second frame position"));
+                part.seek(offset).await.expect("seek to the second frame");
+                let original = part.read_u8().await.expect("read a payload byte");
+                part.seek(offset).await.expect("rewind one byte");
+                part.write_u8(original ^ 1).await.expect("damage only the second frame");
+                part.flush().await.expect("make corruption visible");
+                drop(part);
+
+                let range = HTTPRangeSpec {
+                    start: 7,
+                    end: closed_end,
+                    is_suffix_length: false,
+                };
+                let mut reader = set_disks
+                    .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &opts)
+                    .await
+                    .expect("corruption in a later frame must not fail setup");
+                let mut body = Vec::new();
+                assert!(reader.stream.read_to_end(&mut body).await.is_err());
+                assert_eq!(body, payload[7..block_size], "only the verified prefix may be returned");
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn single_disk_quantized_range_only_verifies_covering_frames() {
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+        const MIB: usize = 1024 * 1024;
+        const BLOCK: usize = 256 * 1024;
+        const FRAME: usize = 128 * 1024;
+        let (roots, disks, set_disks) = crate::set_disk::hermetic_set_disks_isolated(1).await;
+        let bucket = "local-quantized-range";
+        let object = "object.bin";
+        let payload: Vec<u8> = (0..3 * MIB + 17).map(|index| (index % 251) as u8).collect();
+        make_bucket(&disks, bucket).await;
+        let mut put_opts = ObjectOptions::default();
+        put_opts
+            .user_defined
+            .insert(crate::object_api::EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_owned(), BLOCK.to_string());
+
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_EC_READ_QUANTUM_ENABLE, Some("true")),
+                (rustfs_config::ENV_EC_READ_QUANTUM_FLEET_CONFIRMED, Some("true")),
+                (rustfs_config::ENV_SHARD_INTEGRITY_WRITE, Some("false")),
+                (ENV_RUSTFS_GET_MID_SIZE_STREAMING_ENABLE, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_ENABLE, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_BODY_COMPAT_CONFIRMED, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_HEADER_COMPAT_CONFIRMED, Some("true")),
+                (rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE, Some("true")),
+            ],
+            async {
+                set_disks
+                    .put_object(bucket, object, &mut PutObjReader::from_vec(payload.clone()), &put_opts)
+                    .await
+                    .expect("write quantized EC:0 fixture");
+                let fi = disks[0]
+                    .read_version("", bucket, object, "", &ReadOptions::default())
+                    .await
+                    .expect("read persisted layout");
+                assert_eq!(fi.erasure.block_size, BLOCK);
+                assert_eq!(
+                    crate::object_api::persisted_ec_read_quantum(&fi.metadata, BLOCK, 1, BLOCK).expect("fixture frame geometry"),
+                    Some(FRAME),
                 );
-                assert!(
-                    crate::set_disk::coding::decode_reader::test_single_inflight_construction_count() > single_inflight_before,
-                    "mid-size get_object_reader wiring must construct SingleInFlight"
-                );
+
+                // Damage the first frame of the second stripe. The next frame
+                // of that same stripe is the first one covered by this range.
+                let hash_size = rustfs_utils::HashAlgorithm::HighwayHash256S.size();
+                let damaged_at = (BLOCK / FRAME) * (FRAME + hash_size) + hash_size;
+                let generation = fi.data_dir.expect("non-inline shard");
+                let path = roots[0]
+                    .path()
+                    .join(bucket)
+                    .join(object)
+                    .join(generation.to_string())
+                    .join("part.1");
+                let mut part = tokio::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .await
+                    .expect("open fixture");
+                let offset = std::io::SeekFrom::Start(u64::try_from(damaged_at).expect("fixture offset"));
+                part.seek(offset).await.expect("seek to corrupt frame");
+                let old = part.read_u8().await.expect("read payload byte");
+                part.seek(offset).await.expect("rewind");
+                part.write_u8(old ^ 1).await.expect("damage frame");
+                part.flush().await.expect("make corruption visible");
+                drop(part);
+
+                let range_start = BLOCK + FRAME + 7;
+                let range_end = range_start + MIB + 19;
+                let suffix_length = MIB + 49;
+                for (range, expected) in [
+                    (
+                        HTTPRangeSpec {
+                            start: i64::try_from(range_start).expect("range start"),
+                            end: i64::try_from(range_end - 1).expect("range end"),
+                            is_suffix_length: false,
+                        },
+                        range_start..range_end,
+                    ),
+                    (
+                        HTTPRangeSpec {
+                            start: -i64::try_from(suffix_length).expect("suffix length"),
+                            end: -1,
+                            is_suffix_length: true,
+                        },
+                        payload.len() - suffix_length..payload.len(),
+                    ),
+                ] {
+                    crate::set_disk::reset_test_get_object_reader_path();
+                    let mut reader = set_disks
+                        .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &ObjectOptions::default())
+                        .await
+                        .expect("open bounded frame range");
+                    assert!(crate::set_disk::test_get_object_reader_selected_mid_size());
+                    assert_eq!(reader.read_all().await.expect("verified frame range"), payload[expected]);
+                }
+
+                let memory = crate::disk::BackgroundMemoryBudget::new();
+                memory.set_sampled_limit(0, std::time::Duration::from_secs(30));
+                let (resources, _gates) = crate::disk::test_resource_units(1);
+                crate::disk::with_optional_resource_unit(Some(resources.with_memory_budget(memory.clone())), async {
+                    let range = HTTPRangeSpec {
+                        start: i64::try_from(range_start).expect("scoped range start"),
+                        end: i64::try_from(range_end - 1).expect("scoped range end"),
+                        is_suffix_length: false,
+                    };
+                    let result = match set_disks
+                        .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &ObjectOptions::default())
+                        .await
+                    {
+                        Ok(mut reader) => reader.read_all().await,
+                        Err(error) => Err(error),
+                    };
+                    assert!(result.is_err(), "frame-addressed reads must obey a closed resource budget");
+                })
+                .await;
+                assert_eq!(memory.snapshot().used, 0);
+
+                let range = HTTPRangeSpec {
+                    start: i64::try_from(BLOCK + 7).expect("damaged range start"),
+                    end: i64::try_from(range_end - 1).expect("range end"),
+                    is_suffix_length: false,
+                };
+                let mut reader = set_disks
+                    .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &ObjectOptions::default())
+                    .await
+                    .expect("open damaged shard without reading the response");
+                let mut body = Vec::new();
+                assert!(reader.stream.read_to_end(&mut body).await.is_err());
+                assert!(body.is_empty(), "corrupt first frame must never reach the reader");
             },
         )
         .await;
@@ -17547,7 +19882,7 @@ mod inline_put_commit_path_tests {
     }
 
     #[tokio::test]
-    async fn repeated_gets_reuse_the_set_erasure_shell() {
+    async fn puts_and_gets_reuse_the_set_erasure_shell() {
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
         let bucket = "get-erasure-shell-cache";
         let object = "object.bin";
@@ -17559,7 +19894,11 @@ mod inline_put_commit_path_tests {
             .put_object(bucket, object, &mut reader, &ObjectOptions::default())
             .await
             .expect("non-inline object should commit");
-        assert!(set_disks.erasure_cache.entries.read().is_empty());
+        let write_shell = {
+            let entries = set_disks.erasure_cache.entries.read();
+            assert_eq!(entries.len(), 1);
+            Arc::clone(entries.values().next().expect("PUT should populate the layout cache"))
+        };
 
         for _ in 0..2 {
             let mut object_reader = set_disks
@@ -17573,7 +19912,12 @@ mod inline_put_commit_path_tests {
                 .await
                 .expect("cached-shell GET should stream");
             assert_eq!(restored, payload);
-            assert_eq!(set_disks.erasure_cache.entries.read().len(), 1);
+            let entries = set_disks.erasure_cache.entries.read();
+            assert_eq!(entries.len(), 1);
+            assert!(Arc::ptr_eq(
+                &write_shell,
+                entries.values().next().expect("GET should use the cached layout")
+            ));
         }
     }
 
@@ -17621,6 +19965,100 @@ mod inline_put_commit_path_tests {
             .await
             .expect("inline EC8+4 object should stream");
         assert_eq!(restored, payload);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn versioned_put_limits_repeated_inline_growth_and_keeps_old_versions_readable() {
+        let (_dirs, disks, set) = hermetic_set_disks(4).await;
+        let config = lookup_config_for_pools_without_env(&KVS::new(), &[4]).expect("default storage class");
+        set.set_test_storage_class_config(config);
+        let bucket = "inline-history";
+        let object = "snapshots/head";
+        make_bucket(&disks, bucket).await;
+        let options = ObjectOptions {
+            versioned: true,
+            // The placement checks read each disk directly, including the last rename past quorum.
+            write_completion: WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        let mut versions = Vec::new();
+        for seq in 0..34u8 {
+            let mut reader = PutObjReader::from_vec(vec![seq; 32 * 1024]);
+            let info = set
+                .put_object(bucket, object, &mut reader, &options)
+                .await
+                .expect("write snapshot");
+            versions.push(info.version_id.expect("version identifier").to_string());
+        }
+
+        for disk in &disks {
+            let first = disk
+                .read_version("", bucket, object, &versions[0], &ReadOptions::default())
+                .await
+                .expect("first version");
+            let latest = disk
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("latest version");
+            assert!(first.inline_data());
+            assert_eq!(latest.num_versions, 34);
+            let short = disk
+                .read_version("", bucket, object, &versions[31], &ReadOptions::default())
+                .await
+                .expect("last short-history version");
+            assert!(short.inline_data(), "short histories lost inline placement");
+            let first_external = disk
+                .read_version("", bucket, object, &versions[32], &ReadOptions::default())
+                .await
+                .expect("first version beyond the inline budget");
+            assert!(!first_external.inline_data());
+            assert!(
+                !latest.inline_data(),
+                "the next shard should not keep expanding the shared inline payload"
+            );
+        }
+
+        for (seq, version) in versions.into_iter().enumerate() {
+            let read = ObjectOptions {
+                version_id: Some(version),
+                versioned: true,
+                ..Default::default()
+            };
+            let mut reader = set
+                .get_object_reader(bucket, object, None, HeaderMap::new(), &read)
+                .await
+                .expect("open version");
+            let mut body = Vec::new();
+            reader.stream.read_to_end(&mut body).await.expect("read version");
+            assert_eq!(body, vec![seq as u8; 32 * 1024]);
+        }
+
+        // A different key, a small next shard and an explicit per-shard limit
+        // must all keep their normal placement, even after a deep history.
+        for (key, size) in [("snapshots/new", 32 * 1024), (object, 1024)] {
+            let mut reader = PutObjReader::from_vec(vec![42; size]);
+            set.put_object(bucket, key, &mut reader, &options)
+                .await
+                .expect("small history");
+            let latest = disks[0]
+                .read_version("", bucket, key, "", &ReadOptions::default())
+                .await
+                .expect("latest placement");
+            assert!(latest.inline_data());
+        }
+        let explicit = temp_env::with_var(INLINE_BLOCK_ENV, Some("128KiB"), || lookup_config_for_pools(&KVS::new(), &[4]))
+            .expect("explicit inline budget");
+        set.set_test_storage_class_config(explicit);
+        let mut reader = PutObjReader::from_vec(vec![43; 32 * 1024]);
+        set.put_object(bucket, object, &mut reader, &options)
+            .await
+            .expect("explicit placement");
+        let latest = disks[0]
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("explicit placement");
+        assert!(latest.inline_data());
     }
 
     #[tokio::test]
@@ -17982,6 +20420,9 @@ mod inline_put_commit_path_tests {
         .await
         .expect("write protected inline object");
         let mut changed = false;
+        let suffix = rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY;
+        let rustfs_key = rustfs_utils::http::metadata_compat::internal_key_rustfs(suffix);
+        let minio_key = format!("{}{suffix}", rustfs_utils::http::MINIO_INTERNAL_PREFIX);
         for disk in &disks {
             let mut info = disk
                 .read_version(
@@ -17997,6 +20438,9 @@ mod inline_put_commit_path_tests {
                 .await
                 .expect("read inline shard");
             assert!(info.parts[0].integrity.is_some());
+            let proof = info.metadata.get(&rustfs_key).expect("RustFS inline proof");
+            assert!(!proof.is_empty());
+            assert_eq!(info.metadata.get(&minio_key), Some(proof));
             if info.erasure.index != 1 {
                 continue;
             }
@@ -19217,6 +21661,38 @@ mod metadata_mutation_generation_tests {
             .await
             .expect("the canonicalized generic metadata generation should accept terminal CAS");
         assert_eq!(failed.replication_status_internal.as_deref(), Some("arn:test=FAILED;"));
+    }
+
+    #[tokio::test]
+    async fn replication_proxy_requires_real_absence_on_a_degraded_set() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "replication-proxy-absence";
+        let object = "absent";
+        for disk in &disk_stores {
+            disk.make_volume(bucket).await.expect("bucket exists on every drive");
+        }
+        let opts = ObjectOptions {
+            version_id: Some(Uuid::from_u128(1).to_string()),
+            versioned: true,
+            suppress_read_repair: true,
+            ..Default::default()
+        };
+        let healthy = set_disks
+            .get_object_info_for_replication_proxy(bucket, object, &opts)
+            .await
+            .expect_err("the selected version was never written");
+        assert!(crate::error::is_err_object_not_found(&healthy) || crate::error::is_err_version_not_found(&healthy));
+
+        set_disks.disks.write().await[1..].fill(None);
+        let degraded = set_disks
+            .get_object_info_for_replication_proxy(bucket, object, &opts)
+            .await
+            .expect_err("one definite absence cannot authorize a proxy");
+        assert!(
+            matches!(&degraded, StorageError::InsufficientReadQuorum(bucket_name, object_name)
+                if bucket_name == bucket && object_name == object),
+            "unexpected degraded read error: {degraded}",
+        );
     }
 
     #[tokio::test]
@@ -20967,6 +23443,7 @@ mod transition_commit_failure_tests {
                     parts_metadata,
                     online_disks,
                     shuffled_non_inline: None,
+                    cached_object_info: None,
                     read_quorum: 2,
                     verified_inline_body: None,
                     distributed_fence_proof: None,
@@ -22584,6 +25061,8 @@ mod transition_upload_integrity_tests {
                 &ObjectOptions {
                     user_defined: restore_metadata(operation_id, true),
                     restore_copyback: true,
+                    // The cleanup test inspects every data directory before taking another namespace lock.
+                    write_completion: WriteCompletion::TailDrained,
                     ..Default::default()
                 },
             )
@@ -22728,8 +25207,8 @@ mod transition_upload_integrity_tests {
                 .await
         });
         barrier.wait_until_paused().await;
-        tokio::time::advance(Duration::from_secs(11)).await;
-        tokio::task::yield_now().await;
+        // Run each heartbeat deadline on the paused clock before lease expiry.
+        tokio::time::sleep(Duration::from_secs(11)).await;
         assert!(refresh_calls.load(Ordering::SeqCst) > 0, "restore finalization lock must attempt renewal");
         barrier.release();
 
@@ -23434,6 +25913,14 @@ mod transition_upload_integrity_tests {
         let (ranged_body, ranged_size) = read_transitioned(&set_disks, bucket, object, Some(range), &opts).await;
         assert_eq!(ranged_body, &payload[100..=611]);
         assert_eq!(ranged_size, payload.len() as i64, "a plain ranged read keeps publishing the object size");
+
+        let explicit_part = ObjectOptions {
+            part_number: Some(1),
+            ..opts
+        };
+        let (part_body, part_size) = read_transitioned(&set_disks, bucket, object, None, &explicit_part).await;
+        assert_eq!(part_body, payload);
+        assert_eq!(part_size, payload.len() as i64);
     }
 
     async fn corrupt_beyond_read_quorum(
@@ -23524,8 +26011,7 @@ mod transition_upload_integrity_tests {
             .await
         });
         barrier.wait_until_paused().await;
-        tokio::time::advance(Duration::from_secs(11)).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_secs(11)).await;
         assert!(
             refresh_calls.load(Ordering::SeqCst) > 0,
             "test must drive the real distributed-lock heartbeat before cleanup commit"
@@ -23900,8 +26386,7 @@ mod transition_upload_integrity_tests {
         let transition_set = Arc::clone(&set_disks);
         let transition = tokio::spawn(async move { transition_set.transition_object(bucket, object, &opts).await });
         barrier.wait_until_paused().await;
-        tokio::time::advance(Duration::from_secs(11)).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_secs(11)).await;
         assert!(
             refresh_calls.load(Ordering::SeqCst) > 0,
             "test must drive the real distributed-lock heartbeat before the commit fence"
@@ -24368,8 +26853,7 @@ mod transition_upload_integrity_tests {
                 .await
         });
         barrier.wait_until_paused().await;
-        tokio::time::advance(Duration::from_secs(11)).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_secs(11)).await;
         assert!(
             refresh_calls.load(Ordering::SeqCst) > 0,
             "test must drive the real distributed-lock heartbeat before the tagging commit fence"
@@ -24783,6 +27267,7 @@ mod heterogeneous_pool_put_tests {
                     let stored = disk.read_version("", bucket, object, "", &ReadOptions::default()).await;
                     if index < first_missing {
                         let fi = stored.expect("participating drive should persist object metadata");
+                        assert_eq!(fi.erasure.index, fi.erasure.distribution[index], "{object}, slot {index}");
                         assert_eq!(
                             (fi.erasure.data_blocks, fi.erasure.parity_blocks),
                             (data, parity),
@@ -26201,6 +28686,8 @@ mod put_object_tmp_cleanup_tests {
             }
 
             let rename_tasks = rename_fanout_barrier::observe_tasks(object);
+            // Keep the first tail in its grace period while the second PUT reaches the lock.
+            let grace = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_EARLY_ACK_TAIL_GRACE);
             let rename_barrier = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_RENAME);
             let first_store = Arc::clone(&set_disks);
             let first = tokio::spawn(async move {
@@ -26229,10 +28716,14 @@ mod put_object_tmp_cleanup_tests {
                     .put_object(bucket, object, &mut reader, &ObjectOptions::default())
                     .await
             });
+            second_namespace_barrier.wait_until_paused().await;
+            grace
+                .wait_until_paused_before(tokio::time::Instant::now() + Duration::from_secs(30))
+                .await;
             second_namespace_barrier.release_and_wait_until_namespace_pending().await;
             tokio::task::yield_now().await;
             assert!(
-                !second.is_finished(),
+                !second.is_finished() && !second_namespace_barrier.namespace_acquired(),
                 "second writer must remain blocked until the first early-ACK tail drain releases the namespace lock"
             );
 
@@ -26245,6 +28736,7 @@ mod put_object_tmp_cleanup_tests {
             })
             .await
             .expect("early-ACK tail rename should drain after release");
+            drop(grace);
             second
                 .await
                 .expect("second overwrite task should join")
@@ -26278,6 +28770,9 @@ mod put_object_tmp_cleanup_tests {
                 .into_iter()
                 .collect::<HashSet<_>>();
 
+            // This case exercises a successful tail inside the post-quorum grace period.
+            crate::disk::os::use_current_runtime_for_fsync();
+            tokio::time::pause();
             let mut initial = PutObjReader::from_vec(vec![b'0'; TEST_OBJECT_SIZE]);
             set_disks
                 .put_object(bucket, object, &mut initial, &ObjectOptions::default())
@@ -26419,6 +28914,9 @@ mod put_object_tmp_cleanup_tests {
             let _ = drain_global_dirty_scopes();
             let mut heal_requests = set_disks.capture_test_rename_tail_heals();
 
+            // This case exercises a successful tail inside the post-quorum grace period.
+            crate::disk::os::use_current_runtime_for_fsync();
+            tokio::time::pause();
             let rename_tasks = rename_fanout_barrier::observe_tasks(object);
             let rename_barrier = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_RENAME);
             let put_store = Arc::clone(&set_disks);
@@ -26622,6 +29120,10 @@ mod put_object_tmp_cleanup_tests {
             let mut trackers = Vec::with_capacity(3);
             let mut puts = Vec::with_capacity(3);
             let mut paused_disks = Vec::with_capacity(3);
+            // Keep this schedule on the pre-timeout path while the other two
+            // writes publish metadata. The collector still drains real outcomes.
+            let grace = (completion == WriteCompletion::Quorum)
+                .then(|| rename_fanout_barrier::arm(&objects[0], 0, rename_fanout_barrier::PHASE_EARLY_ACK_TAIL_GRACE));
             let quorum_barrier = (completion == WriteCompletion::Quorum && cancel)
                 .then(|| PutObjectCommitBarrier::install(bucket, &objects[0], PutObjectCommitPause::AfterRenameQuorum));
             let handoff_barrier = (completion == WriteCompletion::Quorum && cancel)
@@ -26710,6 +29212,9 @@ mod put_object_tmp_cleanup_tests {
                 .await
                 .expect("cancelled Quorum continuation installs its tail owner");
             }
+            if let Some(timer) = &grace {
+                timer.wait_until_paused_before(deadline).await;
+            }
             let mut probe = Box::pin(set.acquire_write_lock_diag("seeded_pressure_owner_probe", bucket, &objects[0]));
             assert!(
                 futures::poll!(probe.as_mut()).is_pending(),
@@ -26753,6 +29258,7 @@ mod put_object_tmp_cleanup_tests {
                     .expect("next target writer acquires the namespace"),
             );
             assert_eq!(trackers[0].running(), 0, "target rename owner has drained");
+            drop(grace);
             assert!(
                 barriers[held_pressure]
                     .as_ref()
@@ -27251,6 +29757,22 @@ mod put_object_tmp_cleanup_tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
+    async fn issue_9629_add_partial_and_persist_skip_system_metadata_buckets() {
+        let (_dirs, _disks, set) = hermetic_set_disks(4).await;
+        for meta_bucket in [RUSTFS_META_BUCKET, crate::disk::MIGRATING_META_BUCKET] {
+            assert!(
+                !set.persist_partial_write(meta_bucket, "buckets/.bloomcycle.bin", None, None)
+                    .await,
+                "persist_partial_write must never durably admit {meta_bucket} objects into MRF"
+            );
+            set.add_partial(meta_bucket, "buckets/.bloomcycle.bin", "")
+                .await
+                .expect("add_partial on meta bucket should return Ok without enqueuing MRF");
+        }
     }
 
     #[tokio::test]
@@ -29744,6 +32266,38 @@ mod delete_objects_lock_gating_tests {
     }
 
     #[tokio::test]
+    async fn delete_objects_removes_system_metadata_without_recovery_tickets() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = RUSTFS_META_BUCKET;
+        let object = "test-batch-delete/metadata";
+        for disk in &disk_stores {
+            match disk.make_volume(bucket).await {
+                Ok(()) | Err(DiskError::VolumeExists) => {}
+                Err(err) => panic!("system volume should be available: {err}"),
+            }
+        }
+        put_plain_object(&set_disks, bucket, object).await;
+        let (deleted, errors) = set_disks
+            .delete_objects(
+                bucket,
+                vec![ObjectToDelete {
+                    object_name: object.to_owned(),
+                    ..Default::default()
+                }],
+                ObjectOptions::default(),
+            )
+            .await;
+
+        assert_eq!(deleted[0].object_name, object);
+        assert!(errors[0].is_none(), "system metadata batch delete failed: {errors:?}");
+        let error = set_disks
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect_err("the deleted metadata must no longer exist");
+        assert!(is_err_object_not_found(&error), "unexpected read error after delete: {error}");
+    }
+
+    #[tokio::test]
     async fn delete_objects_reports_mixed_results_per_key() {
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
         let bucket = "hp8-mixed-bucket";
@@ -30360,10 +32914,13 @@ mod delete_objects_lock_gating_tests {
             .await
             .expect("object should be written without locks");
 
-        let objects = vec![ObjectToDelete {
-            object_name: "obj".to_string(),
-            ..Default::default()
-        }];
+        let objects = vec![
+            ObjectToDelete {
+                object_name: "obj".to_string(),
+                ..Default::default()
+            };
+            2
+        ];
         let (_deleted, errs) = set_disks
             .delete_objects(
                 bucket,
@@ -30377,9 +32934,10 @@ mod delete_objects_lock_gating_tests {
             )
             .await;
 
+        assert_eq!(errs.len(), 2);
         assert!(
-            errs[0].is_some(),
-            "the dist gate resolved from the set's own context must fail closed on an empty locker list"
+            errs.iter().all(Option::is_some),
+            "each request for the failed distributed lock must report its error"
         );
         set_disks
             .get_object_info(
@@ -30392,6 +32950,73 @@ mod delete_objects_lock_gating_tests {
             )
             .await
             .expect("object must survive the failed batch delete");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn batch_transaction_lock_failures_reach_duplicate_slots_and_preserve_other_keys() {
+        let (_dirs, disks, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "batch-transaction-lock-failures";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket volume");
+        }
+        for name in ["busy-a", "busy-b", "ready"] {
+            put_plain_object(&set_disks, bucket, name).await;
+        }
+        let _busy_a = set_disks
+            .acquire_delete_transaction_lock(bucket, "busy-a")
+            .await
+            .expect("lock first key");
+        let _busy_b = set_disks
+            .acquire_delete_transaction_lock(bucket, "busy-b")
+            .await
+            .expect("lock second key");
+        let objects = ["busy-b", "ready", "busy-a", "busy-b"]
+            .into_iter()
+            .map(|object_name| ObjectToDelete {
+                object_name: object_name.to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let (_, errors) = temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1"))], async {
+            set_disks
+                .delete_objects(
+                    bucket,
+                    objects,
+                    ObjectOptions {
+                        object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(
+                            ObjectLockConfigState::ConfirmedAbsent,
+                        ))),
+                        ..Default::default()
+                    },
+                )
+                .await
+        })
+        .await;
+        for index in [0, 2, 3] {
+            assert!(
+                matches!(
+                    errors[index],
+                    Some(Error::Lock(
+                        rustfs_lock::LockError::Timeout { .. } | rustfs_lock::LockError::AlreadyLocked { .. }
+                    ))
+                ),
+                "wrong error at slot {index}: {:?}",
+                errors[index]
+            );
+        }
+        assert!(errors[1].is_none(), "uncontended key failed: {:?}", errors[1]);
+        for name in ["busy-a", "busy-b"] {
+            set_disks
+                .get_object_info(bucket, name, &ObjectOptions::default())
+                .await
+                .expect("blocked object remains readable");
+        }
+        let error = set_disks
+            .get_object_info(bucket, "ready", &ObjectOptions::default())
+            .await
+            .expect_err("uncontended object was deleted");
+        assert!(is_err_object_not_found(&error));
     }
 
     #[tokio::test]
@@ -30492,6 +33117,55 @@ mod delete_objects_lock_gating_tests {
             );
         }
         drop(outer_guard);
+    }
+
+    #[tokio::test]
+    async fn distributed_clean_not_found_precheck_short_circuits_on_local_hit_without_remote_rpc() {
+        let (_temp_dirs, mut disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "dist-clean-not-found-short-circuit";
+        let present_key = "dist-clean-not-found-short-circuit-present";
+        let absent_key = "dist-clean-not-found-short-circuit-absent";
+        for disk in &disk_stores {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+        put_plain_object(&set_disks, bucket, present_key).await;
+
+        // Replace slot 3 with an unreachable RemoteDisk (`!is_local()`). When slot 0
+        // (local online drive) already has `present_key`, the clean-absence probe must
+        // return `None` without entering full-set `read_metadata_observed` fanout.
+        let unreachable_ep = Endpoint::try_from("http://127.0.0.1:1/nonexistent-drive").expect("valid remote endpoint");
+        let remote_disk = crate::disk::new_disk(&unreachable_ep, &crate::disk::DiskOption::default())
+            .await
+            .expect("construct remote disk client");
+        assert!(!remote_disk.is_local());
+        disk_stores[3] = remote_disk;
+        let mixed_disks: Vec<Option<DiskStore>> = disk_stores.into_iter().map(Some).collect();
+
+        let calls = crate::set_disk::disk_call_counters::observe(present_key);
+        let present = set_disks
+            .read_metadata_all_drives_clean_not_found(&mixed_disks, bucket, present_key, false)
+            .await;
+        assert!(present.is_none(), "present local object must never report clean absence");
+        assert_eq!(
+            calls.for_disk(crate::set_disk::disk_call_counters::KIND_READ_VERSION, 3),
+            0,
+            "local existence hit must not issue a read_version RPC to the remote slot"
+        );
+        assert_eq!(
+            calls.total(crate::set_disk::disk_call_counters::KIND_READ_VERSION),
+            0,
+            "local existence hit must return before entering full-set read_metadata_observed fanout"
+        );
+
+        let absent_calls = crate::set_disk::disk_call_counters::observe(absent_key);
+        let _ = set_disks
+            .read_metadata_all_drives_clean_not_found(&mixed_disks, bucket, absent_key, false)
+            .await;
+        assert_eq!(
+            absent_calls.for_disk(crate::set_disk::disk_call_counters::KIND_READ_VERSION, 3),
+            1,
+            "absent local object must still consult the remote slot via full-set fanout"
+        );
     }
 
     #[cfg(windows)]
@@ -33888,9 +36562,11 @@ mod degraded_missing_delete_tests {
 
         // 1,000 single-mutation groups stay in one batch.
         let plain: Vec<_> = (0..1000).map(|i| make_group(i, 1)).collect();
+        let original_buffer = plain.as_ptr();
         let plain_chunks = chunk_delete_version_groups(plain, |g| g.versions.len());
         assert_eq!(plain_chunks.len(), 1);
         assert_eq!(plain_chunks[0].len(), 1000);
+        assert_eq!(plain_chunks[0].as_ptr(), original_buffer);
 
         // 1,000 keys where every key carries [remove_null, insert_null_marker] (2,000 mutations)
         // must split into 2 valid guarded payloads of <= 1,000 mutations each.
@@ -34053,6 +36729,51 @@ mod replica_delete_marker_redelivery_tests {
         match set.get_object_info(bucket, key, &current).await {
             Ok(info) => info.delete_marker,
             Err(err) => is_err_object_not_found(&err),
+        }
+    }
+
+    #[tokio::test]
+    async fn replica_marker_creation_rejects_a_data_version_under_the_write_lock() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-marker-collision";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let now = OffsetDateTime::now_utc();
+        let data = put_data_version(&set, bucket, key, now).await;
+        let before = versions_on_every_disk(&disks, bucket, key).await;
+        let error = set
+            .delete_object(bucket, key, replica_marker_create_options(data, now))
+            .await
+            .expect_err("cannot delete data with a marker creation");
+        assert!(matches!(error, StorageError::PrefixAccessDenied(_, _)), "{error:?}");
+        assert_eq!(versions_on_every_disk(&disks, bucket, key).await, before);
+        assert!(!current_is_hidden(&set, bucket, key).await);
+    }
+
+    #[tokio::test]
+    async fn replica_marker_creation_preserves_data_with_a_drive_offline() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-marker-degraded";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let now = OffsetDateTime::now_utc();
+        let data = put_data_version(&set, bucket, key, now - time::Duration::seconds(1)).await;
+        let marker = Uuid::new_v4();
+        disks[0].force_offline_for_test();
+
+        let created = set
+            .delete_object(bucket, key, replica_marker_create_options(marker, now))
+            .await
+            .expect("deliver a marker with write quorum");
+        assert!(created.delete_marker);
+        assert_eq!(created.version_id, Some(marker));
+        assert!(current_is_hidden(&set, bucket, key).await);
+        for versions in versions_on_every_disk(&disks[1..], bucket, key).await {
+            assert_eq!(versions, vec![(Some(marker), VersionType::Delete), (Some(data), VersionType::Object)]);
         }
     }
 
@@ -34352,28 +37073,15 @@ mod batch_delete_clean_miss_tests {
             no_lock: true,
             ..Default::default()
         };
-        let plain_source = batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false);
-        assert!(should_prelock_probe_clean_absence(
-            "bucket",
-            &plain_dobj,
-            &plain_source,
-            &no_lock_opts,
-            false
-        ));
+        let plain_source = batch_delete_source_inputs(false, &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false);
+        assert!(should_prelock_probe_clean_absence("bucket", &plain_dobj, &plain_source, &no_lock_opts,));
         assert!(!should_prelock_probe_clean_absence(
             RUSTFS_META_BUCKET,
             &plain_dobj,
             &plain_source,
             &no_lock_opts,
-            false
         ));
-        assert!(!should_prelock_probe_clean_absence(
-            "bucket",
-            &plain_dobj,
-            &plain_source,
-            &plain_opts,
-            false
-        ));
+        assert!(!should_prelock_probe_clean_absence("bucket", &plain_dobj, &plain_source, &plain_opts,));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &plain_dobj,
@@ -34382,7 +37090,6 @@ mod batch_delete_clean_miss_tests {
                 data_movement: true,
                 ..no_lock_opts.clone()
             },
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
@@ -34392,7 +37099,6 @@ mod batch_delete_clean_miss_tests {
                 replication_request: true,
                 ..no_lock_opts.clone()
             },
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
@@ -34402,7 +37108,6 @@ mod batch_delete_clean_miss_tests {
                 http_preconditions: precond_opts.http_preconditions,
                 ..no_lock_opts.clone()
             },
-            false
         ));
         let movement_gate = Arc::new(tokio::sync::RwLock::new(()));
         let scanner_scope = crate::object_api::ScannerPublicationCommitScope::new_storage_owned(
@@ -34419,7 +37124,6 @@ mod batch_delete_clean_miss_tests {
                 scanner_publication_commit_scope: Some(scanner_scope),
                 ..no_lock_opts.clone()
             },
-            false
         ));
         let (lost_fence, lost_flag) = NamespaceLockFence::loss_handle_for_test();
         lost_flag.store(true, Ordering::Release);
@@ -34431,28 +37135,24 @@ mod batch_delete_clean_miss_tests {
                 namespace_lock_fence: Some(lost_fence),
                 ..no_lock_opts.clone()
             },
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &versioned_dobj,
             &plain_source,
             &no_lock_opts,
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &synthetic_dobj,
             &plain_source,
             &no_lock_opts,
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &identity_dobj,
             &plain_source,
             &no_lock_opts,
-            false
         ));
         let conditional_dobj = ObjectToDelete {
             object_name: "missing".to_owned(),
@@ -34464,44 +37164,39 @@ mod batch_delete_clean_miss_tests {
             &conditional_dobj,
             &plain_source,
             &no_lock_opts,
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &plain_dobj,
-            &plain_source,
+            &batch_delete_source_inputs(false, &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, true),
             &no_lock_opts,
-            true
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &plain_dobj,
             &BatchDeleteSourceInputs {
                 versioned: true,
-                ..batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
+                ..batch_delete_source_inputs(false, &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
             },
             &no_lock_opts,
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &plain_dobj,
             &BatchDeleteSourceInputs {
                 version_suspended: true,
-                ..batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
+                ..batch_delete_source_inputs(false, &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
             },
             &no_lock_opts,
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &plain_dobj,
             &BatchDeleteSourceInputs {
                 replicate_delete: true,
-                ..batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
+                ..batch_delete_source_inputs(false, &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
             },
             &no_lock_opts,
-            false
         ));
     }
 

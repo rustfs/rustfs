@@ -79,6 +79,8 @@ fn build_get_object_body_cache_plan_inner(
         || request.info.delete_marker
         || request.info.version_only
         || request.info.metadata_only
+        // Ecstore serves inline bodies without probing the cache. Filling here would repeat on every GET.
+        || request.info.is_inline_fast_path_eligible()
         // Remote (transitioned) objects are served from the warm tier; the
         // ecstore hook already refuses them (hook.rs is_remote()), so the
         // usecase-layer planner must exclude them too for a uniform contract.
@@ -278,13 +280,23 @@ mod tests {
             ..Default::default()
         };
 
-        for (has_range, part_number, encryption_applied) in [(true, None, false), (false, Some(1), false), (false, None, true)] {
+        let inline = crate::storage::storage_api::StorageObjectInfo {
+            inlined: true,
+            parts: vec![Default::default()].into(),
+            ..info.clone()
+        };
+        for (has_range, part_number, encryption_applied, info) in [
+            (true, None, false, &info),
+            (false, Some(1), false, &info),
+            (false, None, true, &info),
+            (false, None, false, &inline),
+        ] {
             let plan = build_get_object_body_cache_plan(
                 &adapter,
                 GetObjectBodyCacheRequest {
                     bucket: "bucket",
                     key: "object",
-                    info: &info,
+                    info,
                     response_content_length: 4,
                     has_range,
                     part_number,

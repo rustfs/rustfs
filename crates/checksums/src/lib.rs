@@ -45,7 +45,7 @@ pub const MD5_NAME: &str = "md5";
 /// this enum owns the streaming-hash implementations and, via the exhaustive
 /// per-algorithm metadata methods below, the wire names, header names, digest
 /// lengths, and checksum-type capabilities — including the RustFS extensions
-/// (sha512, xxhash3/64/128). The MinIO-port client's `ChecksumMode`
+/// (sha512, xxhash3/64/128). The S3 client's `ChecksumMode`
 /// (crates/s3-client/src/checksum.rs) delegates all per-algorithm dispatch
 /// here through its `algorithm()` bridge. The on-disk xl.meta bitset remains
 /// deliberately separate in `rustfs_rio::ChecksumType`

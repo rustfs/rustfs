@@ -2382,3 +2382,156 @@ async fn test_legal_hold_and_retention_delete_errors_are_exact_and_non_mutating(
 
     info!("✅ Test passed: protected deletes are exact and non-mutating");
 }
+
+#[tokio::test]
+async fn test_delete_objects_preserves_object_lock_access_denied_below_write_quorum()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::chaos::DiskFaultHarness;
+    use aws_sdk_s3::config::retry::RetryConfig;
+
+    init_logging();
+    info!("🧪 Test: DeleteObjects preserves Object Lock AccessDenied below write quorum (2/4 online)");
+
+    // 4 disks => EC 2+2 (read quorum R = 2, write quorum W = 3).
+    let mut harness = DiskFaultHarness::new(4).await?;
+    harness.set_env("RUSTFS_HEALTH_ENDPOINT_ENABLE", "true");
+    harness.start_server().await?;
+
+    let base_client = harness.env.create_s3_client();
+    let client = Client::from_conf(
+        base_client
+            .config()
+            .to_builder()
+            .retry_config(RetryConfig::standard().with_max_attempts(1))
+            .build(),
+    );
+
+    let bucket = "test-object-lock-sub-write-quorum";
+    client
+        .create_bucket()
+        .bucket(bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await?;
+
+    let locked_key = "compliance-locked.bin";
+    let locked_body = b"compliance retained payload below write quorum";
+    let retain_until = future_retain_until(30);
+    let locked_version = put_object_with_retention(
+        &client,
+        bucket,
+        locked_key,
+        locked_body,
+        ObjectLockRetentionMode::Compliance,
+        retain_until,
+    )
+    .await?;
+
+    let normal_key = "normal-unlocked.bin";
+    let normal_body = b"unlocked payload below write quorum";
+    let normal_put = client
+        .put_object()
+        .bucket(bucket)
+        .key(normal_key)
+        .body(ByteStream::from_static(normal_body))
+        .send()
+        .await?;
+    let normal_version = normal_put
+        .version_id()
+        .ok_or("normal PUT in Object Lock bucket must return a version ID")?
+        .to_string();
+
+    // Restart with 2 of 4 disks offline: 2 online >= R=2, < W=3.
+    // On Linux, LocalDisk retains an open root_fd via openat2, so renaming
+    // disk directories without restarting leaves those drives writable.
+    harness.kill_server();
+    harness.take_disk_offline(0)?;
+    harness.take_disk_offline(1)?;
+    harness.start_server_at_read_quorum().await?;
+
+    // Confirm degraded read quorum still serves the locked object before invoking DeleteObjects.
+    let degraded_read = client
+        .get_object()
+        .bucket(bucket)
+        .key(locked_key)
+        .version_id(&locked_version)
+        .send()
+        .await?;
+    assert_eq!(degraded_read.body.collect().await?.into_bytes().as_ref(), locked_body);
+
+    let batch = Delete::builder()
+        .objects(
+            ObjectIdentifier::builder()
+                .key(locked_key)
+                .version_id(&locked_version)
+                .build()?,
+        )
+        .objects(
+            ObjectIdentifier::builder()
+                .key(normal_key)
+                .version_id(&normal_version)
+                .build()?,
+        )
+        .build()?;
+
+    let response = client.delete_objects().bucket(bucket).delete(batch).send().await?;
+
+    assert!(
+        response.deleted().iter().all(|entry| entry.key() != Some(locked_key)),
+        "COMPLIANCE-retained object must never be reported deleted: {response:?}"
+    );
+    assert!(
+        response.deleted().iter().all(|entry| entry.key() != Some(normal_key)),
+        "unlocked object cannot commit below write quorum (2/4 online): {response:?}"
+    );
+
+    let locked_error = response
+        .errors()
+        .iter()
+        .find(|error| error.key() == Some(locked_key))
+        .ok_or_else(|| format!("missing error entry for COMPLIANCE-retained key: {response:?}"))?;
+    assert_eq!(
+        locked_error.code(),
+        Some("AccessDenied"),
+        "COMPLIANCE-retained object must return AccessDenied below write quorum (never ServiceUnavailable/InternalError): {locked_error:?}"
+    );
+
+    let normal_error = response
+        .errors()
+        .iter()
+        .find(|error| error.key() == Some(normal_key))
+        .ok_or_else(|| format!("missing error entry for unlocked key below write quorum: {response:?}"))?;
+    assert_ne!(
+        normal_error.code(),
+        Some("AccessDenied"),
+        "unlocked key below write quorum should fail with a quorum/availability error, not AccessDenied: {normal_error:?}"
+    );
+
+    // Bring disks back online, restart at full quorum, and confirm both objects remain intact.
+    harness.kill_server();
+    harness.bring_disk_online(0)?;
+    harness.bring_disk_online(1)?;
+    harness.restart_server().await?;
+
+    let restored_locked = client
+        .get_object()
+        .bucket(bucket)
+        .key(locked_key)
+        .version_id(&locked_version)
+        .send()
+        .await?;
+    assert_eq!(restored_locked.body.collect().await?.into_bytes().as_ref(), locked_body);
+
+    let restored_normal = client
+        .get_object()
+        .bucket(bucket)
+        .key(normal_key)
+        .version_id(&normal_version)
+        .send()
+        .await?;
+    assert_eq!(restored_normal.body.collect().await?.into_bytes().as_ref(), normal_body);
+
+    harness.kill_server();
+    info!("✅ Test passed: DeleteObjects preserves Object Lock AccessDenied below write quorum");
+    Ok(())
+}

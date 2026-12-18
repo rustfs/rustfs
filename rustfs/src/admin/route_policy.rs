@@ -120,6 +120,7 @@ const LIST_BATCH_JOBS: AdminActionRef = AdminActionRef::new("ListBatchJobsAction
 const DESCRIBE_BATCH_JOB: AdminActionRef = AdminActionRef::new("DescribeBatchJobAction");
 const CANCEL_BATCH_JOB: AdminActionRef = AdminActionRef::new("CancelBatchJobAction");
 const REPLICATION_DIFF: AdminActionRef = AdminActionRef::new("ReplicationDiff");
+const REPAIR_REPLICATION_METADATA: AdminActionRef = AdminActionRef::new("RepairReplicationMetadata");
 const TOP_LOCKS: AdminActionRef = AdminActionRef::new("TopLocksAdminAction");
 const TRACE: AdminActionRef = AdminActionRef::new("TraceAdminAction");
 
@@ -437,6 +438,24 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         SET_TIER,
         RouteRiskLevel::High,
     ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/tier/{tier}/mutation",
+        LIST_TIER,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}",
+        LIST_TIER,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Delete,
+        "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}",
+        SET_TIER,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Delete, "/rustfs/admin/v3/tier/{tiername}", SET_TIER, RouteRiskLevel::High),
     admin(HttpMethod::Put, "/rustfs/admin/v3/tier", SET_TIER, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v3/tier/{tiername}", SET_TIER, RouteRiskLevel::High),
@@ -709,6 +728,8 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Put, "/rustfs/admin/v3/module-switches", CONFIG_UPDATE, RouteRiskLevel::High),
+    admin(HttpMethod::Put, "/rustfs/admin/v3/storage-units", CONFIG_UPDATE, RouteRiskLevel::High),
+    admin(HttpMethod::Get, "/rustfs/admin/v3/version-check", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Get,
         "/rustfs/admin/v4/cluster/snapshot",
@@ -1913,15 +1934,47 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         REPLICATION_DIFF,
         RouteRiskLevel::Sensitive,
     ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/replication/legacy-metadata",
+        REPLICATION_DIFF,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v3/replication/legacy-metadata",
+        REPAIR_REPLICATION_METADATA,
+        RouteRiskLevel::High,
+    ),
 ];
 
 pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v3/replication/replica-tags/{bucket}",
+        DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v3/replication/replica-metadata/{bucket}",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
     deferred(
         HttpMethod::Put,
         "/rustfs/admin/v3/update-group-members",
         DeferredRoutePolicyReason::MultipleActions,
     ),
     deferred(HttpMethod::Get, "/rustfs/admin/v3/accountinfo", DeferredRoutePolicyReason::S3Action),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly",
+        DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
+        HttpMethod::Put,
+        "/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly",
+        DeferredRoutePolicyReason::S3Action,
+    ),
     deferred(
         HttpMethod::Post,
         "/rustfs/admin/v4/account/permissions",
@@ -1940,6 +1993,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         DeferredRoutePolicyReason::ContextualAuthorization,
     ),
     deferred(HttpMethod::Get, "/rustfs/admin/v3/account/mfa", DeferredRoutePolicyReason::CredentialOnly),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/storage-units",
+        DeferredRoutePolicyReason::CredentialOnly,
+    ),
     deferred(
         HttpMethod::Post,
         "/rustfs/admin/v3/account/mfa/enroll",
@@ -2642,6 +2700,16 @@ mod tests {
     }
 
     #[test]
+    fn storage_units_read_is_credential_only_and_write_requires_config_update() {
+        assert_deferred(
+            HttpMethod::Get,
+            "/rustfs/admin/v3/storage-units",
+            DeferredRoutePolicyReason::CredentialOnly,
+        );
+        assert_action(HttpMethod::Put, "/rustfs/admin/v3/storage-units", CONFIG_UPDATE);
+    }
+
+    #[test]
     fn route_policy_requires_config_update_for_scanner_usage_recovery_intent() {
         assert_action(
             HttpMethod::Get,
@@ -2653,6 +2721,20 @@ mod tests {
             "/rustfs/admin/v3/scanner/usage-state/recovery-intents/{intent_id}",
             SERVER_INFO,
         );
+    }
+
+    #[test]
+    fn route_policy_uses_tier_actions_for_mutation_status_and_cancel() {
+        for path in [
+            "/rustfs/admin/v3/tier/{tier}/mutation",
+            "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}",
+        ] {
+            assert_action(HttpMethod::Get, path, LIST_TIER);
+            assert_not_action(HttpMethod::Get, path, SET_TIER);
+        }
+        let cancel = "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}";
+        assert_action(HttpMethod::Delete, cancel, SET_TIER);
+        assert_not_action(HttpMethod::Delete, cancel, LIST_TIER);
     }
 
     #[test]

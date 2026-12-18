@@ -100,10 +100,9 @@ pub fn is_object_encryption_marker(key: &str) -> bool {
 
 /// Reads the logical object size recorded by encryption metadata.
 pub fn get_object_encryption_original_size(metadata: &std::collections::HashMap<String, String>) -> std::io::Result<Option<i64>> {
-    let actual_size = super::get_str(metadata, super::SUFFIX_ACTUAL_SIZE);
     let size = get_case_insensitive(metadata, RUSTFS_ENCRYPTION_ORIGINAL_SIZE)
         .or_else(|| get_case_insensitive(metadata, SSEC_ORIGINAL_SIZE))
-        .or(actual_size.as_deref());
+        .or_else(|| super::get_str_ref(metadata, super::SUFFIX_ACTUAL_SIZE));
 
     let Some(size) = size.filter(|size| !size.is_empty()) else {
         return Ok(None);
@@ -143,14 +142,59 @@ pub fn force_delete_header(headers: &HeaderMap) -> std::io::Result<Option<bool>>
     }
 }
 
+/// Look up `prefix + suffix` on a stack buffer when it fits (avoiding heap allocation on hot paths).
+#[inline]
+fn with_prefixed_key<R>(prefix: &str, suffix: &str, f: impl FnOnce(&str) -> R) -> R {
+    let total = prefix.len() + suffix.len();
+    if total <= 128 {
+        let mut buf = [0u8; 128];
+        buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        buf[prefix.len()..total].copy_from_slice(suffix.as_bytes());
+        // Both `prefix` and `suffix` are valid UTF-8, so their concatenation is valid UTF-8.
+        let key = std::str::from_utf8(&buf[..total]).unwrap_or("");
+        f(key)
+    } else {
+        let mut s = String::with_capacity(total);
+        s.push_str(prefix);
+        s.push_str(suffix);
+        f(&s)
+    }
+}
+
 /// Get header value: tries x-rustfs-{suffix} first, then x-minio-{suffix}. Case-insensitive.
 pub fn get_header<'a>(headers: &'a HeaderMap, suffix: &str) -> Option<Cow<'a, str>> {
-    let rk = rustfs_key(suffix);
-    let mk = minio_key(suffix);
-    headers
-        .get(&rk)
-        .or_else(|| headers.get(&mk))
-        .and_then(|v| v.to_str().ok().map(Cow::Borrowed))
+    if headers.is_empty() {
+        return None;
+    }
+    let val = if headers.len() <= 16 && suffix.is_ascii() {
+        let rustfs_len = RUSTFS_PREFIX.len() + suffix.len();
+        let minio_len = MINIO_PREFIX.len() + suffix.len();
+        let suffix_bytes = suffix.as_bytes();
+        let mut rustfs_val = None;
+        let mut minio_val = None;
+        for (name, value) in headers {
+            let name_bytes = name.as_str().as_bytes();
+            if name_bytes.len() == rustfs_len
+                && name_bytes.starts_with(RUSTFS_PREFIX.as_bytes())
+                && super::metadata_compat::eq_slice_ignore_ascii_case(&name_bytes[RUSTFS_PREFIX.len()..], suffix_bytes)
+            {
+                rustfs_val = Some(value);
+                break;
+            }
+            if minio_val.is_none()
+                && name_bytes.len() == minio_len
+                && name_bytes.starts_with(MINIO_PREFIX.as_bytes())
+                && super::metadata_compat::eq_slice_ignore_ascii_case(&name_bytes[MINIO_PREFIX.len()..], suffix_bytes)
+            {
+                minio_val = Some(value);
+            }
+        }
+        rustfs_val.or(minio_val)
+    } else {
+        with_prefixed_key(RUSTFS_PREFIX, suffix, |k| headers.get(k))
+            .or_else(|| with_prefixed_key(MINIO_PREFIX, suffix, |k| headers.get(k)))
+    };
+    val.and_then(|v| v.to_str().ok().map(Cow::Borrowed))
 }
 
 /// Insert header with both x-rustfs-{suffix} and x-minio-{suffix}.
@@ -167,9 +211,13 @@ pub fn insert_header(headers: &mut HeaderMap, suffix: &str, value: impl AsRef<[u
 
 /// Get from HashMap: tries x-rustfs-{suffix} first, then x-minio-{suffix}.
 pub fn get_header_map(map: &std::collections::HashMap<String, String>, suffix: &str) -> Option<String> {
-    let rk = rustfs_key(suffix);
-    let mk = minio_key(suffix);
-    map.get(&rk).cloned().or_else(|| map.get(&mk).cloned())
+    get_header_map_ref(map, suffix).map(str::to_owned)
+}
+
+/// Borrow the compatibility value, preferring the RustFS spelling.
+pub fn get_header_map_ref<'a>(map: &'a std::collections::HashMap<String, String>, suffix: &str) -> Option<&'a str> {
+    with_prefixed_key(RUSTFS_PREFIX, suffix, |k| map.get(k).map(String::as_str))
+        .or_else(|| with_prefixed_key(MINIO_PREFIX, suffix, |k| map.get(k).map(String::as_str)))
 }
 
 /// Insert into HashMap with both x-rustfs-{suffix} and x-minio-{suffix}.
@@ -188,6 +236,62 @@ pub fn remove_header_map(map: &mut std::collections::HashMap<String, String>, su
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_map_ref_preserves_rustfs_precedence_and_minio_fallback() {
+        let suffix = SUFFIX_REPLICATION_SSEC_CRC;
+        let mut headers = std::collections::HashMap::from([(minio_key(suffix), "minio".to_owned())]);
+        assert_eq!(get_header_map_ref(&headers, suffix), Some("minio"));
+        headers.insert(rustfs_key(suffix), "rustfs".to_owned());
+        let borrowed = get_header_map_ref(&headers, suffix).expect("find RustFS header");
+        assert_eq!(borrowed, "rustfs");
+        assert_eq!(borrowed.as_ptr(), headers[&rustfs_key(suffix)].as_ptr());
+    }
+
+    #[test]
+    fn get_header_small_and_large_maps_preserve_precedence_and_non_utf8_semantics() {
+        for pad_count in [0usize, 5, 20] {
+            let mut headers = HeaderMap::new();
+            for idx in 0..pad_count {
+                let name: http::HeaderName = format!("x-pad-{idx}").parse().expect("header name");
+                headers.insert(name, HeaderValue::from_static("pad"));
+            }
+            assert_eq!(get_header(&headers, "source-proxy-request"), None);
+
+            headers.append("x-minio-source-proxy-request", HeaderValue::from_static("minio-first"));
+            headers.append("x-minio-source-proxy-request", HeaderValue::from_static("minio-second"));
+            assert_eq!(
+                get_header(&headers, "source-proxy-request").as_deref(),
+                Some("minio-first"),
+                "pad={pad_count}"
+            );
+            assert_eq!(
+                get_header(&headers, "Source-Proxy-Request").as_deref(),
+                Some("minio-first"),
+                "mixed-case suffix must match: pad={pad_count}"
+            );
+
+            // Adding RustFS header after MinIO still wins and selects the first RustFS value.
+            headers.append("x-rustfs-source-proxy-request", HeaderValue::from_static("rustfs-first"));
+            headers.append("x-rustfs-source-proxy-request", HeaderValue::from_static("rustfs-second"));
+            assert_eq!(
+                get_header(&headers, "source-proxy-request").as_deref(),
+                Some("rustfs-first"),
+                "pad={pad_count}"
+            );
+
+            // Non-UTF-8 RustFS value must return None rather than falling back to MinIO.
+            headers.insert(
+                "x-rustfs-source-proxy-request",
+                HeaderValue::from_bytes(&[0xff]).expect("opaque header value"),
+            );
+            assert_eq!(
+                get_header(&headers, "source-proxy-request"),
+                None,
+                "non-UTF8 RustFS header must not fall through to MinIO: pad={pad_count}"
+            );
+        }
+    }
 
     #[test]
     fn test_is_encryption_metadata_key() {
@@ -225,6 +329,14 @@ mod tests {
             (RUSTFS_ENCRYPTION_ORIGINAL_SIZE.to_string(), "42".to_string()),
         ]);
         assert_eq!(get_object_encryption_original_size(&metadata).expect("valid size"), Some(42));
+    }
+
+    #[test]
+    fn object_encryption_original_size_uses_the_actual_size_alias_as_a_fallback() {
+        let mut metadata = std::collections::HashMap::from([("X-Minio-Internal-Actual-Size".to_owned(), "42".to_owned())]);
+        assert_eq!(get_object_encryption_original_size(&metadata).expect("valid alias"), Some(42));
+        metadata.insert(RUSTFS_ENCRYPTION_ORIGINAL_SIZE.to_owned(), String::new());
+        assert_eq!(get_object_encryption_original_size(&metadata).expect("empty primary"), None);
     }
 
     #[test]

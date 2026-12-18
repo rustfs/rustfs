@@ -25,8 +25,8 @@ Runtime roles:
 ## 2. Planning and first start
 
 1. Plan endpoints by node, rack, power, and network failure domain. Topology admission is not a high-availability guarantee: a single-node pool loses every shard with its host, and at startup `log_storage_pool_layout` (`rustfs/src/startup_storage.rs`) warns `host_failure_data_unavailable` for every multi-drive pool.
-2. Pick each pool's set width. Pools may differ in width, but each pool must split evenly into sets of one width from `SET_SIZES`; `RUSTFS_ERASURE_SET_DRIVE_COUNT` may pin a width that is already a symmetric divisor, nothing else.
-3. Pick STANDARD and RRS parity per §4, then validate against the narrowest pool, because an explicit parity must fit every pool.
+2. Choose one [stripe width](../architecture/erasure-coding.md) for the cluster. By default the first pool sets the width. Every pool must split into sets of that width and satisfy layout symmetry. An explicit `RUSTFS_ERASURE_SET_DRIVE_COUNT` applies to all pools.
+3. Choose STANDARD and RRS parity at initialization per §4. Keep the stripe width and both resolved parity values fixed for the lifetime of the cluster, including restarts and reloads.
 4. Record the full launch command, endpoint order, pool order, set width, and storage-class variables. They must be identical on every node and on every restart.
 5. Give RustFS exclusive ownership of every endpoint path. For a separate deployment, use independently mounted drives with non-overlapping storage roots and separate service endpoints. Do not point a new deployment at an existing drive root or a directory inside it: the parent deployment owns that entire tree. For example, if `/data/rustfs1` already belongs to a cluster, `/data/rustfs1/test` is not a safe drive for another cluster, even if it starts empty. To test a different topology without changing the original cluster, start it on separate drives or in an isolated lab and copy any test data through S3. Do not write `format.json` by hand to make either deployment start.
 
@@ -57,8 +57,8 @@ A single local path (`rustfs D:\rustfs\data`) is a single-node single-drive depl
 | Variable | Effect | Boundary |
 |---|---|---|
 | `RUSTFS_ERASURE_SET_DRIVE_COUNT` | Pin the set width | Must be a valid symmetric divisor of the pool, at most `MAX_ERASURE_SET_DRIVE_COUNT` (16); cannot change an initialized pool |
-| `RUSTFS_STORAGE_CLASS_STANDARD` | STANDARD parity as `EC:<n>` | Validated per pool; affects new writes only |
-| `RUSTFS_STORAGE_CLASS_RRS` | RRS parity as `EC:<n>` | Validated per pool; an explicit value fails on a single drive, the persisted default `EC:1` resolves to `0` there |
+| `RUSTFS_STORAGE_CLASS_STANDARD` | STANDARD parity as `EC:<n>` | Fixed at initialization across all pools |
+| `RUSTFS_STORAGE_CLASS_RRS` | RRS parity as `EC:<n>` | Fixed at initialization across all pools. On a single drive an explicit value fails and the persisted default `EC:1` resolves to `0` there |
 | `RUSTFS_STORAGE_CLASS_OPTIMIZE` | Set to `degraded_put_parity` to opt in | Increases parity for eligible object PUTs when the writer already knows about offline drives. Unset, `availability`, and `capacity` retain fixed layouts |
 | `RUSTFS_STORAGE_CLASS_INLINE_BLOCK` | Fixed per-shard inline limit (bytesize syntax such as `128KiB`) | Overrides the fixed 128 KiB default in §4.3. Values above 128 KiB log `storage_class_inline_block_large` |
 
@@ -86,7 +86,7 @@ This is a deployment prerequisite, not automatic mixed-version cache invalidatio
 
 ### 4.1 Geometry
 
-Each object is Reed-Solomon coded across the `N` drives of one set into `K` data and `M` parity shards, `N = K + M`; any `K` shards rebuild it. The geometry is stored per object in `xl.meta`, so changing the default later rewrites nothing. Objects hash to a set (`get_hashed_set_index`, [placement-repair-invariants.md](../architecture/placement-repair-invariants.md)) and shards rotate within it; sets never share a failure budget.
+Each object is Reed-Solomon coded across the `N` drives of one set into `K` data and `M` parity shards, `N = K + M`; any `K` shards rebuild it. The geometry is stored per object in `xl.meta`. Objects hash to a set (`get_hashed_set_index`, [placement-repair-invariants.md](../architecture/placement-repair-invariants.md)) and shards rotate within it; sets never share a failure budget.
 
 Default STANDARD parity (`default_parity_count`): 0 for one drive, 1 for 2 to 3, 2 for 4 to 5, 3 for 6 to 7, 4 for 8 to 16. Default RRS parity is 1 (0 on a single drive).
 
@@ -139,7 +139,7 @@ Multipart parts use the object's geometry and write quorum; `CompleteMultipartUp
 
 - Any maintenance that takes a drive or its node offline is a read and write outage for ordinary objects in every set that spans it, for the whole window. Rolling restarts are not transparent.
 - Drive replacement is data loss for that set, not a repair.
-- Raising parity later rewrites nothing; re-upload or server-side copy each object after the change to re-protect it.
+- If you need redundancy later, migrate the objects to a separate cluster initialized with the required parity.
 - Use `EC:0` only where an external layer (RAID, replication, backup, or a re-creatable source) owns durability and availability, and only with an explicit sign-off that one drive loss equals set loss. Production deployments should use `EC:1` or higher; `EC:2` or more per set is the usual floor once a set spans more than one node.
 
 ## 6. Post-start verification
@@ -164,7 +164,7 @@ Data-plane checks: write one STANDARD and one RRS object; GET, HEAD, range GET, 
 
 An existing pool cannot grow in place. Add a pool:
 
-1. Plan its nodes, drives, and failure domain; each new pool needs at least two drive endpoints and its own valid set layout.
+1. Plan nodes, drives, and failure domains so the new pool matches the existing stripe width and both STANDARD and RRS parity values. Reject a parity mismatch even when the widths match. For example, a cluster with eight drives per set can add a pool of four eight-drive sets. A four-drive set is incompatible, even with the same parity.
 2. Prepare empty, RustFS-exclusive paths on every node.
 3. Append the pool to the launch arguments on **every** node, keeping existing pools, their order, endpoints, and set width unchanged. A single-node single-drive deployment cannot expand; migrate through S3 instead.
 4. Restart per [rolling-restart.md](rolling-restart.md) and verify per §6.
@@ -197,6 +197,7 @@ Contract: [decommission-compatibility.md](../architecture/decommission-compatibi
 - A start keeps running on the leader after its caller stops waiting, for example a forwarded start that hits the internode RPC timeout (`RUSTFS_INTERNODE_RPC_TIMEOUT_SECS`, 30 seconds by default) or an admin client that disconnects; this needs a leader running a release that includes it. Only one start runs on a leader at a time: until it finishes, another start request, including a retry, is rejected as already running. That includes its preflight (bucket heals, capacity scans), while `decommission/status` does not yet show the pool active and a cancel reports that the pool is not decommissioning. A start either fails before persisting anything, or records the pool as active in `pool.bin`, has the other nodes reload pool metadata, and starts the worker. If that reload fails the leader rolls the start back and the start fails with `decommission start rollback succeeded`; the pool returns to its state before the start. The rollback clears only the activation that start wrote, and only while `pool.bin` still holds it unchanged: if a worker has already recorded progress or another start has taken over the pool, the rollback is refused rather than clearing a running decommission. A cancel that landed before the rollback does not stop it; the rollback clears the canceled record too, so the pool also returns to its state before the start. A node that had already picked up the rolled back start drops it at its next promotion, bucket completion or progress checkpoint, or, after a fresh start, as soon as it reloads the restored record; until then its worker keeps moving objects, for up to about 30 seconds after the rollback of a retry. Writes for the rolled back start, including a failure mark, are rejected, so the pool keeps the record the rollback restored. This also holds for a retry of a failed or canceled decommission, whose rollback restores that terminal record. When the rollback fails (`rollback_failed` or `rollback_partial` in the leader log), the pool can stay active without a worker, or nodes can disagree about it: the leader's decommission watchdog resumes a missing worker within about 30 seconds once no other decommission worker runs on that node, restarting the leader resumes it otherwise, and other nodes keep their current view until they reload pool metadata, for example on restart. Check `decommission/status` before retrying.
 - Status reads (`pools/list`, `pools/status`, `decommission/status`) never wait for data movement. While movement holds the gates, a node answers from the persisted `pool.bin` and `rebalance.bin` merged into its in-memory view without publishing them; with the gates free it also publishes the refresh, as before.
 - Target mutations serialize on each target pool's capacity mutation gate. `RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY` (default `min(CPU count, 8)`, clamped to 64) and `RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY` (default `min(CPU count, 4)`) trade worker throughput against gate waits. If the log or `capacityBlockedReason` reports `decommission_capacity_gate_busy`, the gate, not free space, is the limit: lower the entry concurrency toward its default rather than raising it toward the cap. The `rustfs_decommission_capacity_gate_retries_total` counter and `rustfs_decommission_capacity_gate_wait_seconds` histogram show how often and how long workers wait.
+- Deferrals are counted by bounded cause in `rustfs_decommission_entry_deferrals_total`; the `rustfs_decommission_objects_decommissioned_total`, `rustfs_decommission_bytes_decommissioned_total`, `rustfs_decommission_objects_failed_total`, and `rustfs_decommission_bytes_failed_total` counters stream settled item outcomes per source pool. All of these are process-local and restart from zero, while `pool.bin` keeps the durable totals.
 
 ```text
 POST /rustfs/admin/v3/pools/decommission?pool=<a>[,<b>]      # by command line

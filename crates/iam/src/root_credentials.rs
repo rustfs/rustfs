@@ -36,5 +36,5 @@ pub(crate) fn token_signing_key() -> Option<String> {
 }
 
 pub(crate) fn is_root_access_key(access_key: &str) -> bool {
-    credentials().is_some_and(|cred| cred.access_key == access_key)
+    crate::sys::effective_root_credentials().is_some_and(|cred| cred.access_key == access_key)
 }

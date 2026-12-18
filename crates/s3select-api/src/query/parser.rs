@@ -48,6 +48,11 @@ pub const MAX_SELECT_SET_OPERATORS: usize = 16;
 /// bounding `CoreFunctionPlanner::plan_compound_identifier` recursion depth.
 pub const MAX_SELECT_FIELD_ACCESS_DEPTH: usize = 64;
 
+/// SQL parser budget shared by the main and legacy S3 Select parsers.
+/// sqlparser 0.62 consumes recursion depth for dotted identifiers, so this
+/// leaves room to reach the separately enforced field-access limit.
+pub const SELECT_SQL_RECURSION_LIMIT: usize = MAX_SELECT_FIELD_ACCESS_DEPTH + 16;
+
 #[derive(Debug, Default)]
 pub struct RustFsDialect;
 

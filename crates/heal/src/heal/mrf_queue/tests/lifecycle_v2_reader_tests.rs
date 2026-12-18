@@ -274,7 +274,7 @@ async fn check_reader_restart(version: u8) {
     let mut last_records = None;
     for restart in 0..3 {
         let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-        let replay = replay_into(&manager, &mut queue, &mut None).await;
+        let replay = replay_into(&manager, &mut queue, &mut None, config.journal_max_bytes).await;
         assert!(replay.source_readable);
         assert_eq!(replay.partial_writes.len(), 3);
         assert_eq!(replay.lifecycle_format_version, version);

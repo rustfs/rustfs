@@ -28,9 +28,10 @@ use crate::admin::runtime_sources::current_object_data_cache;
 use crate::admin::utils::owned_json_response;
 use crate::app::object_data_cache::ObjectDataCacheAdapter;
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
-use rustfs_object_data_cache::{ObjectDataCacheIdentity, ObjectDataCacheInvalidationReason, ObjectDataCacheInvalidationResult};
+use rustfs_object_data_cache::{ObjectDataCacheInvalidationReason, ObjectDataCacheInvalidationResult};
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Result, s3_error};
 use serde::Serialize;
@@ -41,6 +42,8 @@ struct ObjectDataCacheStatsResponse {
     mode: &'static str,
     disabled: bool,
     entries: u64,
+    peak_entries: u64,
+    max_entries: u64,
     lookups: u64,
     hits: u64,
     fills: u64,
@@ -75,12 +78,14 @@ pub fn register_object_data_cache_route(r: &mut S3Router<AdminOperation>) -> std
 
 /// The pre-check keeps these endpoints' historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "missing credentials"));
-    }
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
-    Ok(())
+fn authorize(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "missing credentials"));
+        }
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        Ok(())
+    })
 }
 
 fn query_value(req: &AdminRequest, key: &str) -> Option<String> {
@@ -109,10 +114,13 @@ impl Operation for ObjectDataCacheStatsHandler {
         let response = match current_object_data_cache() {
             Some(adapter) => {
                 let snapshot = adapter.stats();
+                let max_entries = adapter.max_entries();
                 ObjectDataCacheStatsResponse {
                     mode: adapter.mode().as_str(),
                     disabled: adapter.is_disabled(),
                     entries: snapshot.entries,
+                    peak_entries: snapshot.peak_entries,
+                    max_entries,
                     lookups: snapshot.lookups,
                     hits: snapshot.hits,
                     fills: snapshot.fills,
@@ -126,6 +134,8 @@ impl Operation for ObjectDataCacheStatsHandler {
                 mode: "disabled",
                 disabled: true,
                 entries: 0,
+                peak_entries: 0,
+                max_entries: 0,
                 lookups: 0,
                 hits: 0,
                 fills: 0,
@@ -160,12 +170,7 @@ impl Operation for ObjectDataCacheFlushHandler {
         // invalidation; every flush scope reports under it.
         let reason = ObjectDataCacheInvalidationReason::Manual;
         let (scope, result) = match (bucket.as_deref(), object.as_deref()) {
-            (Some(bucket), Some(object)) => (
-                "object",
-                adapter
-                    .invalidate_object(ObjectDataCacheIdentity::new(bucket, object), reason)
-                    .await,
-            ),
+            (Some(bucket), Some(object)) => ("object", adapter.invalidate_object(bucket, object, reason).await),
             (Some(bucket), None) => ("bucket", adapter.invalidate_bucket(bucket, reason).await),
             (None, _) => ("all", adapter.clear(reason).await),
         };

@@ -22,9 +22,10 @@
 //! Callers reserve bytes *before* allocating shard buffers and bind the
 //! resulting [`ReadMemoryPermit`] to the returned [`Bytes`] via
 //! [`Bytes::from_owner`]. Dropping or cancelling the reader (and its last slice)
-//! frees the buffer first and immediately returns the reserved bytes to the
-//! budget. When the budget cannot admit a request, callers fall back to the
-//! streaming reader path.
+//! drops the backing payload first — freeing unpooled allocations immediately or
+//! parking bounded slabs in `EC_VEC_POOL` — and then returns the reserved bytes
+//! to the in-flight budget. When the budget cannot admit a request, callers fall
+//! back to the streaming reader path.
 
 use bytes::Bytes;
 use rustfs_config::{DEFAULT_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES, ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES};
@@ -77,10 +78,34 @@ pub(crate) fn global_in_flight_read_budget() -> &'static Arc<InFlightReadBudget>
     GLOBAL_IN_FLIGHT_READ_BUDGET.get_or_init(|| Arc::new(InFlightReadBudget::new_global()))
 }
 
+/// Maximum single internode HTTP `read_file_stream` request eligible for the
+/// buffered `read_file_mmap_copy` fast path (`1 MiB`).
+pub const INTERNODE_MMAP_READ_MAX_BYTES: usize = 1024 * 1024;
+
+/// Atomically reserve `length` bytes from the internode 50% share of the
+/// process-wide in-flight read budget when `RUSTFS_OBJECT_MMAP_READ_*` allows it.
+///
+/// Multi-megabyte budgets cap concurrent internode fast-path usage at `limit / 2`
+/// so at least half of the process-wide budget remains available for local
+/// `GetObject` reads even under concurrent peer requests.
+pub fn try_reserve_internode_mmap_read_headroom(length: usize) -> Option<InternodeReadHeadroomPermit> {
+    global_in_flight_read_budget().try_reserve_internode_headroom_with_controls(
+        length,
+        crate::io_support::bitrot::object_mmap_read_enabled(),
+        crate::io_support::bitrot::object_mmap_read_max_length(),
+    )
+}
+
+/// Returns currently reserved internode headroom bytes in the process-wide read budget.
+pub fn global_internode_in_flight_read_budget_used_bytes() -> usize {
+    global_in_flight_read_budget().internode_in_flight_bytes()
+}
+
 /// Lock-free byte budget tracking in-flight buffered shard allocations.
 #[derive(Debug)]
 pub(crate) struct InFlightReadBudget {
     in_flight_bytes: AtomicUsize,
+    internode_in_flight_bytes: AtomicUsize,
     limit_override: Option<usize>,
 }
 
@@ -88,6 +113,7 @@ impl InFlightReadBudget {
     fn new_global() -> Self {
         Self {
             in_flight_bytes: AtomicUsize::new(0),
+            internode_in_flight_bytes: AtomicUsize::new(0),
             limit_override: None,
         }
     }
@@ -97,6 +123,7 @@ impl InFlightReadBudget {
     pub(crate) fn with_limit(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             in_flight_bytes: AtomicUsize::new(0),
+            internode_in_flight_bytes: AtomicUsize::new(0),
             limit_override: Some(limit),
         })
     }
@@ -107,9 +134,56 @@ impl InFlightReadBudget {
     }
 
     /// Currently reserved in-flight bytes.
-    #[cfg(test)]
     pub(crate) fn in_flight_bytes(&self) -> usize {
         self.in_flight_bytes.load(Ordering::Acquire)
+    }
+
+    /// Currently reserved internode headroom bytes.
+    pub(crate) fn internode_in_flight_bytes(&self) -> usize {
+        self.internode_in_flight_bytes.load(Ordering::Acquire)
+    }
+
+    /// Atomically reserve `length` bytes against the internode headroom ceiling.
+    pub(crate) fn try_reserve_internode_headroom_with_controls(
+        self: &Arc<Self>,
+        length: usize,
+        enabled: bool,
+        max_length: usize,
+    ) -> Option<InternodeReadHeadroomPermit> {
+        if length == 0 || length > INTERNODE_MMAP_READ_MAX_BYTES || !enabled || length > max_length {
+            return None;
+        }
+        let limit = self.limit();
+        if limit == 0 || length > limit {
+            return None;
+        }
+        let internode_cap = if limit >= 2 * INTERNODE_MMAP_READ_MAX_BYTES {
+            limit / 2
+        } else {
+            limit
+        };
+        if self.in_flight_bytes.load(Ordering::Acquire).checked_add(length)? > limit {
+            return None;
+        }
+        let mut current = self.internode_in_flight_bytes.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(length)?;
+            if next > internode_cap {
+                return None;
+            }
+            match self
+                .internode_in_flight_bytes
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return Some(InternodeReadHeadroomPermit {
+                        budget: Arc::clone(self),
+                        bytes: length,
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Attempt to reserve `bytes` from this budget without blocking.
@@ -151,6 +225,7 @@ impl InFlightReadBudget {
 
     /// Atomically reserve every shard length in `sizes` as an all-or-nothing
     /// batch, returning one independently droppable permit per entry.
+    #[cfg(test)]
     pub(crate) fn try_reserve_batch(self: &Arc<Self>, sizes: &[usize]) -> Option<Vec<ReadMemoryPermit>> {
         let total = sizes.iter().try_fold(0usize, |acc, &size| acc.checked_add(size))?;
         let mut batch_permit = self.try_reserve(total)?;
@@ -160,6 +235,18 @@ impl InFlightReadBudget {
         }
         debug_assert_eq!(batch_permit.bytes, 0, "batch permit must be fully partitioned");
         Some(permits)
+    }
+
+    /// Reserve an equal-sized batch up front and split each permit on demand.
+    /// Dropping the iterator refunds every byte it has not handed off.
+    #[cfg(any(unix, test))]
+    pub(crate) fn try_reserve_uniform_batch(
+        self: &Arc<Self>,
+        size: usize,
+        count: usize,
+    ) -> Option<impl Iterator<Item = ReadMemoryPermit> + use<>> {
+        let mut batch = self.try_reserve(size.checked_mul(count)?)?;
+        Some(std::iter::from_fn(move || batch.split(size)).take(count))
     }
 }
 
@@ -178,6 +265,43 @@ impl ReadMemoryPermit {
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Attempt to charge `additional` extra backing-capacity bytes to this permit
+    /// without blocking. Returns `false` and leaves the permit and budget unchanged
+    /// when admitting `additional` would overflow or exceed the configured ceiling.
+    #[cfg(any(unix, test))]
+    pub(crate) fn try_grow(&mut self, additional: usize) -> bool {
+        if additional == 0 {
+            return true;
+        }
+        let limit = self.budget.limit();
+        if limit == 0 {
+            return false;
+        }
+        let Some(new_permit_bytes) = self.bytes.checked_add(additional) else {
+            return false;
+        };
+        let mut current = self.budget.in_flight_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(additional) else {
+                return false;
+            };
+            if next > limit {
+                return false;
+            }
+            match self
+                .budget
+                .in_flight_bytes
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.bytes = new_permit_bytes;
+                    return true;
+                }
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Carve `amount` bytes off this permit into a child permit while conserving
@@ -229,14 +353,57 @@ impl Drop for ReadMemoryPermit {
 
 /// Owner wrapper passed to [`Bytes::from_owner`].
 ///
-/// Field declaration order is significant: `data` is dropped first so heap
-/// memory is released before `_permit` refunds the global budget.
+/// Field declaration order is significant: `data` is dropped first (releasing
+/// unpooled heap memory or returning bounded slabs to `EC_VEC_POOL`) before
+/// `_permit` refunds the global in-flight read budget.
 struct BudgetedOwner<T> {
     data: T,
     _permit: ReadMemoryPermit,
 }
 
 impl<T: AsRef<[u8]>> AsRef<[u8]> for BudgetedOwner<T> {
+    fn as_ref(&self) -> &[u8] {
+        self.data.as_ref()
+    }
+}
+
+/// RAII reservation of internode fast-path headroom within [`InFlightReadBudget`].
+#[derive(Debug)]
+pub struct InternodeReadHeadroomPermit {
+    budget: Arc<InFlightReadBudget>,
+    bytes: usize,
+}
+
+impl InternodeReadHeadroomPermit {
+    /// Attach this internode headroom permit to `data` without copying so both
+    /// `data`'s backing allocation and this permit live until the last slice drops.
+    pub fn attach_to_bytes(self, data: Bytes) -> Bytes {
+        if data.is_empty() {
+            drop(data);
+            drop(self);
+            return Bytes::new();
+        }
+        Bytes::from_owner(InternodeHeadroomOwner { data, _permit: self })
+    }
+}
+
+impl Drop for InternodeReadHeadroomPermit {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let prev = self.budget.internode_in_flight_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+            debug_assert!(prev >= self.bytes, "internode in-flight read budget underflow");
+        }
+    }
+}
+
+/// Field declaration order drops `data` (and its underlying [`ReadMemoryPermit`])
+/// before refunding the internode headroom counter.
+struct InternodeHeadroomOwner {
+    data: Bytes,
+    _permit: InternodeReadHeadroomPermit,
+}
+
+impl AsRef<[u8]> for InternodeHeadroomOwner {
     fn as_ref(&self) -> &[u8] {
         self.data.as_ref()
     }
@@ -273,6 +440,26 @@ mod tests {
     }
 
     #[test]
+    fn permit_try_grow_charges_backing_capacity_and_rejects_overshoot() {
+        let budget = InFlightReadBudget::with_limit(65_536);
+        let mut permit = budget.try_reserve(4096).expect("initial logical reservation");
+        assert_eq!(budget.in_flight_bytes(), 4096);
+
+        // Grow to a 32 KiB pooled backing capacity: full 32 KiB is charged until drop.
+        assert!(permit.try_grow(32_768 - 4096));
+        assert_eq!(permit.bytes(), 32_768);
+        assert_eq!(budget.in_flight_bytes(), 32_768);
+
+        // Attempting to grow past the 64 KiB ceiling fails cleanly without overshoot.
+        assert!(!permit.try_grow(40_960));
+        assert_eq!(permit.bytes(), 32_768);
+        assert_eq!(budget.in_flight_bytes(), 32_768);
+
+        drop(permit);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[test]
     fn zero_limit_disables_all_reservations_including_empty() {
         let budget = InFlightReadBudget::with_limit(0);
         assert!(budget.try_reserve(0).is_none());
@@ -305,6 +492,23 @@ mod tests {
         assert_eq!(budget.in_flight_bytes(), 80);
 
         drop(permits);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn uniform_batch_releases_unissued_and_issued_memory_separately() {
+        let budget = InFlightReadBudget::with_limit(100);
+        assert!(budget.try_reserve_uniform_batch(usize::MAX, 2).is_none());
+        assert!(budget.try_reserve_uniform_batch(30, 4).is_none());
+        assert_eq!(budget.in_flight_bytes(), 0);
+
+        let mut permits = budget.try_reserve_uniform_batch(20, 4).expect("batch fits");
+        assert_eq!(budget.in_flight_bytes(), 80);
+        let first = permits.next().expect("first permit");
+        assert_eq!(first.bytes(), 20);
+        drop(permits);
+        assert_eq!(budget.in_flight_bytes(), 20);
+        drop(first);
         assert_eq!(budget.in_flight_bytes(), 0);
     }
 
@@ -376,5 +580,123 @@ mod tests {
             handle.join().expect("worker thread must not panic");
         }
         assert_eq!(budget.in_flight_bytes(), 0, "all reservations must be reclaimed");
+    }
+
+    #[test]
+    fn internode_headroom_enforces_half_cap_small_budget_zero_limit_and_max_length() {
+        let zero_budget = InFlightReadBudget::with_limit(0);
+        assert!(
+            zero_budget
+                .try_reserve_internode_headroom_with_controls(16, true, INTERNODE_MMAP_READ_MAX_BYTES)
+                .is_none()
+        );
+
+        // Budgets < 2 MiB allow full limit up to INTERNODE_MMAP_READ_MAX_BYTES.
+        let small_budget = InFlightReadBudget::with_limit(64 * 1024);
+        assert!(
+            small_budget
+                .try_reserve_internode_headroom_with_controls(0, true, INTERNODE_MMAP_READ_MAX_BYTES)
+                .is_none()
+        );
+        assert!(
+            small_budget
+                .try_reserve_internode_headroom_with_controls(16, false, INTERNODE_MMAP_READ_MAX_BYTES)
+                .is_none()
+        );
+        assert!(
+            small_budget
+                .try_reserve_internode_headroom_with_controls(32 * 1024, true, 16 * 1024)
+                .is_none(),
+            "length above RUSTFS_OBJECT_MMAP_READ_MAX_LENGTH must be rejected"
+        );
+        assert!(
+            small_budget
+                .try_reserve_internode_headroom_with_controls(64 * 1024 + 1, true, INTERNODE_MMAP_READ_MAX_BYTES)
+                .is_none()
+        );
+        let full_small = small_budget
+            .try_reserve_internode_headroom_with_controls(64 * 1024, true, INTERNODE_MMAP_READ_MAX_BYTES)
+            .expect("small budget admits full limit");
+        assert_eq!(small_budget.internode_in_flight_bytes(), 64 * 1024);
+        drop(full_small);
+        assert_eq!(small_budget.internode_in_flight_bytes(), 0);
+
+        // Multi-megabyte budgets (>= 2 MiB) cap internode usage at 50% and keep permits across slices.
+        let two_mib = InFlightReadBudget::with_limit(2 * INTERNODE_MMAP_READ_MAX_BYTES);
+        assert!(
+            two_mib
+                .try_reserve_internode_headroom_with_controls(
+                    INTERNODE_MMAP_READ_MAX_BYTES + 1,
+                    true,
+                    2 * INTERNODE_MMAP_READ_MAX_BYTES
+                )
+                .is_none()
+        );
+        let p1 = two_mib
+            .try_reserve_internode_headroom_with_controls(INTERNODE_MMAP_READ_MAX_BYTES, true, 4 * INTERNODE_MMAP_READ_MAX_BYTES)
+            .expect("first 1 MiB fits in 50% of 2 MiB");
+        let mem = two_mib.try_reserve(INTERNODE_MMAP_READ_MAX_BYTES).expect("backing permit");
+        let attached = p1.attach_to_bytes(mem.wrap_vec(vec![0x5Au8; 64]));
+        assert!(
+            two_mib
+                .try_reserve_internode_headroom_with_controls(1, true, 4 * INTERNODE_MMAP_READ_MAX_BYTES)
+                .is_none(),
+            "internode reservation must reject at >50% of 2 MiB budget"
+        );
+        // Local GetObject can still reserve the remaining 1 MiB half!
+        let local_permit = two_mib
+            .try_reserve(INTERNODE_MMAP_READ_MAX_BYTES)
+            .expect("50% local GetObject headroom must remain available");
+        drop(local_permit);
+
+        let slice = attached.slice(8..24);
+        drop(attached);
+        assert_eq!(two_mib.internode_in_flight_bytes(), INTERNODE_MMAP_READ_MAX_BYTES);
+        drop(slice);
+        assert_eq!(two_mib.internode_in_flight_bytes(), 0);
+        assert_eq!(two_mib.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn internode_headroom_atomic_under_concurrent_1mib_contention() {
+        const THREADS: usize = 8;
+        let budget = InFlightReadBudget::with_limit(2 * INTERNODE_MMAP_READ_MAX_BYTES);
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(THREADS);
+
+        for _ in 0..THREADS {
+            let budget = Arc::clone(&budget);
+            let barrier = Arc::clone(&barrier);
+            let admitted = Arc::clone(&admitted);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let permit = budget.try_reserve_internode_headroom_with_controls(
+                    INTERNODE_MMAP_READ_MAX_BYTES,
+                    true,
+                    4 * INTERNODE_MMAP_READ_MAX_BYTES,
+                );
+                if permit.is_some() {
+                    admitted.fetch_add(1, Ordering::AcqRel);
+                }
+                assert!(
+                    budget.internode_in_flight_bytes() <= INTERNODE_MMAP_READ_MAX_BYTES,
+                    "concurrent internode reservations must never exceed 50% of a 2 MiB budget"
+                );
+                // Hold until every thread has attempted admission so they genuinely race.
+                barrier.wait();
+                drop(permit);
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("worker thread must not panic");
+        }
+        assert_eq!(
+            admitted.load(Ordering::Acquire),
+            1,
+            "exactly one concurrent 1 MiB internode read may be admitted under a 2 MiB budget"
+        );
+        assert_eq!(budget.internode_in_flight_bytes(), 0);
     }
 }

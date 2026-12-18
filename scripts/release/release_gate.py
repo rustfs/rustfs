@@ -219,15 +219,16 @@ def validate_plan(plan):
     targets = plan.get("targets")
     if not isinstance(targets, list) or not targets:
         raise GateError(code, "plan targets must be a non-empty list")
-    parsed_targets = []
-    seen_targets = set()
+    parsed_targets = {}
     for entry in targets:
         platform = parse_platform(entry, code, "plan targets")
         target_key = platform_key(platform)
-        if target_key in seen_targets:
+        if target_key in parsed_targets:
             raise GateError(code, f"plan targets duplicate {target_key}")
-        seen_targets.add(target_key)
-        parsed_targets.append(platform)
+        types = entry.get("release_types", release_types)
+        if not isinstance(types, list) or not types or any(t not in release_types for t in types):
+            raise GateError(code, f"invalid release_types for target {target_key}")
+        parsed_targets[target_key] = {**platform, "release_types": types}
 
     features = plan.get("features")
     if not isinstance(features, list) or any(
@@ -307,17 +308,17 @@ def validate_plan(plan):
                 )
         applies_platforms = applies.get("platforms")
         if applies_platforms == "all":
-            lane_platforms = list(parsed_targets)
+            lane_platforms = list(parsed_targets.values())
         elif isinstance(applies_platforms, list) and applies_platforms:
             lane_platforms = []
             for platform_entry in applies_platforms:
                 platform = parse_platform(platform_entry, code, f"plan lane {lane}")
-                if platform_key(platform) not in seen_targets:
+                if platform_key(platform) not in parsed_targets:
                     raise GateError(
                         code,
                         f"plan lane {lane}: platform {platform_key(platform)} is not a declared target",
                     )
-                lane_platforms.append(platform)
+                lane_platforms.append(parsed_targets[platform_key(platform)])
         else:
             raise GateError(
                 code,
@@ -374,7 +375,7 @@ def validate_plan(plan):
     return {
         "plan_id": plan["plan_id"],
         "release_types": release_types,
-        "targets": parsed_targets,
+        "targets": list(parsed_targets.values()),
         "features": features,
         "trusted_pairs": trusted_pairs,
         "lanes": parsed_lanes,
@@ -390,6 +391,8 @@ def expand_required(lanes, release_profile):
         if release_profile not in lane["release_types"]:
             continue
         for platform in lane["platforms"]:
+            if release_profile not in platform["release_types"]:
+                continue
             for case_id in lane["cases"]:
                 required.append(key_dict(lane_name, platform, case_id))
     return required

@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::sys::{LockClock as _, LockInstant, LockRuntime};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Atomic metrics for lock operations
 #[derive(Debug)]
@@ -194,16 +195,23 @@ impl MetricsSnapshot {
 #[derive(Debug)]
 pub struct GlobalMetrics {
     shard_count: usize,
-    start_time: Instant,
+    start_time: LockInstant,
+    runtime: LockRuntime,
     cleanup_runs: AtomicU64,
     total_objects_cleaned: AtomicU64,
 }
 
 impl GlobalMetrics {
     pub fn new(shard_count: usize) -> Self {
+        Self::with_runtime(shard_count, LockRuntime::default())
+    }
+
+    pub(crate) fn with_runtime(shard_count: usize, runtime: LockRuntime) -> Self {
+        let start_time = runtime.now_instant();
         Self {
             shard_count,
-            start_time: Instant::now(),
+            start_time,
+            runtime,
             cleanup_runs: AtomicU64::new(0),
             total_objects_cleaned: AtomicU64::new(0),
         }
@@ -216,7 +224,7 @@ impl GlobalMetrics {
     }
 
     pub fn uptime(&self) -> Duration {
-        self.start_time.elapsed()
+        self.runtime.elapsed(self.start_time)
     }
 
     /// Aggregate metrics from all shards

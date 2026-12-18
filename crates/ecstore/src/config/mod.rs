@@ -64,6 +64,12 @@ impl ConfigSys {
     }
     pub async fn init(&self, api: Arc<ECStore>) -> Result<()> {
         let mut cfg = read_config_without_migrate_with_recovery(api.clone()).await?;
+        let sc_kvs = cfg
+            .get_value(STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER)
+            .unwrap_or_default();
+        let set_drive_counts = crate::storage_api_contracts::admin::StorageAdminApi::set_drive_counts(api.as_ref());
+        let resolved_sc = storageclass::lookup_config_for_pools(&sc_kvs, &set_drive_counts)?;
+        api.enforce_and_persist_erasure_policy_lock(&resolved_sc).await?;
 
         lookup_configs(&mut cfg, api).await?;
 

@@ -39,9 +39,6 @@ use crate::admin::runtime_sources::{
 };
 use crate::admin::storage_api::bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
 use crate::admin::storage_api::bucket::metadata_sys;
-use crate::admin::storage_api::bucket::remote_s3_client::{
-    PathStyle as RemotePathStyle, RemoteCredentials, RemoteS3ClientError, RemoteS3RetryPolicy,
-};
 use crate::admin::storage_api::contract::bucket::{BucketOperations as _, BucketOptions};
 use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::s3::{S3Error, S3ErrorCode, S3Result, error as admin_s3_error};
@@ -52,6 +49,9 @@ use crate::module_switches::{ENV_ON_DEMAND_MIGRATION_ENABLED, on_demand_migratio
 use crate::on_demand_migration::backfill::{
     BackfillCheckpoint, BackfillError, BackfillRequest, BackfillState, SkipExisting, global_backfill_runner,
 };
+use crate::on_demand_migration::remote_client::{
+    PathStyle as RemotePathStyle, RemoteCredentials, RemoteS3ClientError, RemoteS3RetryPolicy,
+};
 use crate::on_demand_migration::source_client::{
     SourceClient, SourceClientSpec, SourceError, SourceProbe, SourceProvider, SourceTimeouts,
 };
@@ -60,6 +60,7 @@ use crate::on_demand_migration::{
     source_backend_spec,
 };
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
@@ -391,18 +392,20 @@ fn bucket_from_params(params: &Params<'_, '_>) -> S3Result<String> {
 }
 
 /// Authorize with `action` and confirm the bucket exists (404 otherwise).
-async fn authorize_for_bucket(req: &AdminRequest, action: AdminAction, bucket: &str) -> S3Result<Credentials> {
-    let cred = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+fn authorize_for_bucket<'a>(req: &'a AdminRequest, action: AdminAction, bucket: &'a str) -> BoxFuture<'a, S3Result<Credentials>> {
+    Box::pin(async move {
+        let cred = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
 
-    let Some(store) = object_store_from_envelope(req.envelope()) else {
-        return Err(admin_s3_error(S3ErrorCode::InternalError, "object store is not initialized"));
-    };
-    store
-        .get_bucket_info(bucket, &BucketOptions::default())
-        .await
-        .map_err(ApiError::from)?;
+        let Some(store) = object_store_from_envelope(req.envelope()) else {
+            return Err(admin_s3_error(S3ErrorCode::InternalError, "object store is not initialized"));
+        };
+        store
+            .get_bucket_info(bucket, &BucketOptions::default())
+            .await
+            .map_err(ApiError::from)?;
 
-    Ok(cred)
+        Ok(cred)
+    })
 }
 
 /// Same mapping as the object zip download: a denied entitlement is
@@ -549,36 +552,41 @@ fn local_endpoints() -> Vec<String> {
 
 /// `(endpoint URL, target bucket)` of every replication target of `bucket`;
 /// a bucket that never had targets configured has none.
-async fn replication_target_endpoints(bucket: &str) -> S3Result<Vec<(String, String)>> {
-    let targets = match metadata_sys::list_bucket_targets(bucket).await {
-        Ok(targets) => targets,
-        Err(StorageError::ConfigNotFound) => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(admin_s3_error(
-                S3ErrorCode::InternalError,
-                format!("failed to read replication targets: {err}"),
-            ));
-        }
-    };
-    Ok(targets
-        .targets
-        .iter()
-        .filter_map(|target| target.url().ok().map(|url| (url.to_string(), target.target_bucket.clone())))
-        .collect())
+fn replication_target_endpoints(bucket: &str) -> BoxFuture<'_, S3Result<Vec<(String, String)>>> {
+    Box::pin(async move {
+        let targets = match metadata_sys::list_bucket_targets(bucket).await {
+            Ok(targets) => targets,
+            Err(StorageError::ConfigNotFound) => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(admin_s3_error(
+                    S3ErrorCode::InternalError,
+                    format!("failed to read replication targets: {err}"),
+                ));
+            }
+        };
+        Ok(targets
+            .targets
+            .iter()
+            .filter_map(|target| target.url().ok().map(|url| (url.to_string(), target.target_bucket.clone())))
+            .collect())
+    })
 }
 
-async fn validate_config(bucket: &str, config: &OnDemandMigrationConfig) -> S3Result<()> {
-    let deployment_id = current_deployment_id().unwrap_or_default();
-    let local_endpoints = local_endpoints();
-    let replication_targets = replication_target_endpoints(bucket).await?;
-    config
-        .validate(ValidationContext {
-            local_bucket: bucket,
-            local_deployment_id: &deployment_id,
-            local_endpoints: &local_endpoints,
-            replication_target_endpoints: &replication_targets,
-        })
-        .map_err(|err| admin_s3_error(S3ErrorCode::InvalidArgument, format!("{err}")))
+fn validate_config<'a>(bucket: &'a str, config: &'a OnDemandMigrationConfig) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        crate::on_demand_migration::ensure_host_installed();
+        let deployment_id = current_deployment_id().unwrap_or_default();
+        let local_endpoints = local_endpoints();
+        let replication_targets = replication_target_endpoints(bucket).await?;
+        config
+            .validate(ValidationContext {
+                local_bucket: bucket,
+                local_deployment_id: &deployment_id,
+                local_endpoints: &local_endpoints,
+                replication_target_endpoints: &replication_targets,
+            })
+            .map_err(|err| admin_s3_error(S3ErrorCode::InvalidArgument, format!("{err}")))
+    })
 }
 
 fn source_provider(config: &OnDemandMigrationConfig) -> SourceProvider {
@@ -663,23 +671,26 @@ pub(crate) fn probe_error(err: &SourceError) -> S3Error {
     )
 }
 
-async fn probe_source(bucket: &str, config: &OnDemandMigrationConfig) -> S3Result<ProbeSummary> {
-    let spec = source_client_spec(config);
-    let client = SourceClient::new(&spec).await.map_err(client_build_error)?;
-    match client.probe().await {
-        Ok(probe) => Ok(ProbeSummary::from(probe)),
-        Err(err) => {
-            warn!(
-                event = EVENT_ADMIN_ON_DEMAND_MIGRATION_CONFIG,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-                bucket = %bucket,
-                probe_error_class = err.class_label(),
-                "on-demand migration source probe failed"
-            );
-            Err(probe_error(&err))
+fn probe_source<'a>(bucket: &'a str, config: &'a OnDemandMigrationConfig) -> BoxFuture<'a, S3Result<ProbeSummary>> {
+    Box::pin(async move {
+        crate::on_demand_migration::ensure_host_installed();
+        let spec = source_client_spec(config);
+        let client = SourceClient::new(&spec).await.map_err(client_build_error)?;
+        match client.probe().await {
+            Ok(probe) => Ok(ProbeSummary::from(probe)),
+            Err(err) => {
+                warn!(
+                    event = EVENT_ADMIN_ON_DEMAND_MIGRATION_CONFIG,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                    bucket = %bucket,
+                    probe_error_class = err.class_label(),
+                    "on-demand migration source probe failed"
+                );
+                Err(probe_error(&err))
+            }
         }
-    }
+    })
 }
 
 fn format_updated_at(updated_at: OffsetDateTime) -> S3Result<String> {
@@ -691,14 +702,16 @@ fn format_updated_at(updated_at: OffsetDateTime) -> S3Result<String> {
 /// Ask every peer to reload the bucket metadata so the new source takes
 /// effect cluster-wide before the periodic refresh. A peer that does not
 /// answer is a warning: the refresh loop converges it.
-pub(crate) async fn reload_peers(context: Option<&AppContext>, bucket: &str) -> Result<(), String> {
-    let Some(notification_sys) = current_notification_system_for_context(context) else {
-        return Ok(());
-    };
-    notification_sys
-        .load_bucket_metadata(bucket)
-        .await
-        .map_err(|err| err.to_string())
+pub(crate) fn reload_peers<'a>(context: Option<&'a AppContext>, bucket: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    Box::pin(async move {
+        let Some(notification_sys) = current_notification_system_for_context(context) else {
+            return Ok(());
+        };
+        notification_sys
+            .load_bucket_metadata(bucket)
+            .await
+            .map_err(|err| err.to_string())
+    })
 }
 
 fn notify_peers_reload(context: Option<Arc<AppContext>>, bucket: String, operation: &'static str) {

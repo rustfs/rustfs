@@ -531,9 +531,30 @@ fn is_iam_role_arn(role: &str) -> bool {
         .is_some_and(|(_, service_and_rest)| service_and_rest.starts_with("iam:"))
 }
 
+fn is_replication_target_arn(arn: &str) -> bool {
+    let trimmed = arn.trim();
+    trimmed.starts_with("arn:rustfs:replication:") || trimmed.starts_with("arn:minio:replication:")
+}
+
 pub fn legacy_role_target_arn(role: &str) -> Option<&str> {
     let trimmed = role.trim();
     (!trimmed.is_empty() && !is_iam_role_arn(trimmed)).then_some(trimmed)
+}
+
+/// Returns `config.role` when it acts as a legacy single-target destination ARN, or `None` when
+/// target resolution should come from `rule.destination.bucket` (e.g., AWS IAM role ARNs or a
+/// non-replication role string paired with `arn:{rustfs|minio}:replication:` rule destinations).
+pub fn effective_role_target_arn(config: &PersistedReplicationConfiguration) -> Option<&str> {
+    let role = legacy_role_target_arn(&config.role)?;
+    if !role.contains(":replication:")
+        && config
+            .rules
+            .iter()
+            .any(|rule| is_replication_target_arn(&rule.destination.bucket))
+    {
+        return None;
+    }
+    Some(role)
 }
 
 // A legacy Role selects the operator's target. Reconciler rules carry the peer
@@ -547,7 +568,7 @@ fn rule_target_arn<'a>(role: Option<&'a str>, rule: &'a PersistedReplicationRule
 }
 
 fn single_role_target(config: &PersistedReplicationConfiguration) -> Option<&str> {
-    let role = legacy_role_target_arn(&config.role)?;
+    let role = effective_role_target_arn(config)?;
     (!config
         .rules
         .iter()
@@ -559,7 +580,7 @@ pub fn replication_target_arns(config: &PersistedReplicationConfiguration) -> Ha
     if let Some(role) = single_role_target(config) {
         return HashSet::from([role.to_string()]);
     }
-    let role = legacy_role_target_arn(&config.role);
+    let role = effective_role_target_arn(config);
     config
         .rules
         .iter()
@@ -577,7 +598,7 @@ pub fn validate_replication_config_target_arns<'a>(
     let configured_arns = configured_arns.into_iter().collect::<HashSet<_>>();
 
     let destination_arns = active_replication_rule_destination_arns(config);
-    if legacy_role_target_arn(&config.role).is_some() && destination_arns.len() > 1 {
+    if effective_role_target_arn(config).is_some() && destination_arns.len() > 1 {
         return Err(ReplicationTargetValidationError::RoleWithMultipleDestinations);
     }
 
@@ -615,6 +636,7 @@ pub enum ReplicationConfigStructureError {
     DuplicateRulePriority,
     RuleIdTooLong,
     AmbiguousRuleFilter,
+    DuplicateFilterTagKey,
     TagFilterWithDeleteMarkerReplication,
 }
 
@@ -627,6 +649,7 @@ impl ReplicationConfigStructureError {
             Self::DuplicateRulePriority => "replication rule Priority must be unique across rules",
             Self::RuleIdTooLong => "replication rule ID cannot be longer than 255 characters",
             Self::AmbiguousRuleFilter => "replication rule Filter must specify only one of Prefix, Tag or And",
+            Self::DuplicateFilterTagKey => "replication rule Filter cannot repeat a Tag key inside And",
             Self::TagFilterWithDeleteMarkerReplication => {
                 "delete marker replication cannot be enabled on a rule with a Tag filter"
             }
@@ -643,7 +666,8 @@ fn filter_and_operator_is_set(and: &PersistedReplicationAnd) -> bool {
 /// one rule, at most [`REPLICATION_CONFIG_MAX_RULES`], non-negative and unique
 /// per-rule priorities (a missing Priority counts as 0, like Go's zero value),
 /// rule IDs within [`REPLICATION_CONFIG_MAX_RULE_ID_LEN`] bytes, a Filter
-/// carrying only one of Prefix/Tag/And, and delete marker replication
+/// carrying only one of Prefix/Tag/And, distinct Tag keys inside `Filter.And`,
+/// and delete marker replication
 /// disabled on rules with a direct `Filter.Tag`. Tags inside `Filter.And` do
 /// NOT trigger the delete-marker check — MinIO only inspects the direct tag,
 /// and `mc replicate add --tags "k1=v1&k2=v2"` (delete-marker replication on
@@ -697,6 +721,20 @@ pub fn validate_replication_config_structure(
                 return Err(ReplicationConfigStructureError::AmbiguousRuleFilter);
             }
 
+            // Every And tag has to match, so two tags sharing a key select no
+            // object at all. A tag without a key matches every object and is
+            // not counted.
+            let mut and_tag_keys = HashSet::new();
+            let has_duplicate_and_tag_key = filter
+                .and
+                .iter()
+                .flat_map(|and| and.tags.iter().flatten())
+                .filter_map(|tag| tag.key.as_deref())
+                .any(|key| !key.is_empty() && !and_tag_keys.insert(key));
+            if has_duplicate_and_tag_key {
+                return Err(ReplicationConfigStructureError::DuplicateFilterTagKey);
+            }
+
             let delete_marker_replication_enabled = rule
                 .delete_marker_replication
                 .as_ref()
@@ -727,7 +765,7 @@ fn actionable_rules_refs<'a>(
     }
 
     let target_arn = obj.target_arn.trim();
-    let role_arn = legacy_role_target_arn(&config.role);
+    let role_arn = effective_role_target_arn(config);
     let mut rules = Vec::with_capacity(config.rules.len());
     let mut decoded_tags: Option<HashMap<String, String>> = None;
 
@@ -779,7 +817,7 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
     fn has_existing_object_replication(&self, arn: &str) -> (bool, bool) {
         let mut has_arn = false;
         let arn = arn.trim();
-        let role_arn = legacy_role_target_arn(&self.role);
+        let role_arn = effective_role_target_arn(self);
 
         for rule in &self.rules {
             if rule.destination.bucket.trim() == arn || rule_target_arn(role_arn, rule) == arn {
@@ -861,7 +899,7 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
         if let Some(role) = single_role_target(self) {
             return HashSet::from([role.to_string()]);
         }
-        let role = legacy_role_target_arn(&self.role);
+        let role = effective_role_target_arn(self);
         self.rules
             .iter()
             .map(|rule| rule_target_arn(role, rule))
@@ -874,7 +912,7 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
         if let Some(role) = single_role_target(self) {
             return vec![role.to_string()];
         }
-        let role = legacy_role_target_arn(&self.role);
+        let role = effective_role_target_arn(self);
 
         // Rule order (priority descending) is the ARN order: callers that
         // iterate targets see the highest-priority destination first.
@@ -893,7 +931,7 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
     }
 
     fn filter_force_delete_target_arns(&self, prefix: &str) -> Vec<String> {
-        let role = legacy_role_target_arn(&self.role);
+        let role = effective_role_target_arn(self);
         let mut selected = BTreeMap::<String, (&PersistedReplicationRule, bool)>::new();
 
         for rule in &self.rules {
@@ -946,7 +984,7 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
             return vec![(role.to_string(), selected.is_some_and(|rule| rule_replicates(rule, obj)))];
         }
 
-        let role = legacy_role_target_arn(&self.role);
+        let role = effective_role_target_arn(self);
         let mut target_indexes: HashMap<&str, usize> = HashMap::new();
         let mut selected_rules: Vec<(&str, &PersistedReplicationRule)> = Vec::new();
         for rule in &rules {
@@ -1202,6 +1240,44 @@ mod tests {
                     PersistedReplicationTag {
                         key: Some("k2".to_string()),
                         value: Some("v2".to_string()),
+                    },
+                ]),
+            }),
+            ..Default::default()
+        });
+
+        assert_eq!(validate_replication_config_structure(&structure_config(vec![rule])), Ok(()));
+    }
+
+    #[test]
+    fn structure_validation_rejects_duplicate_tag_keys_inside_and() {
+        let xml = b"<ReplicationConfiguration><Role></Role><Rule><ID>r1</ID><Status>Enabled</Status><Priority>1</Priority>\
+<DeleteMarkerReplication><Status>Disabled</Status></DeleteMarkerReplication><Filter><And>\
+<Tag><Key>k1</Key><Value>v1</Value></Tag><Tag><Key>k1</Key><Value>v2</Value></Tag></And></Filter>\
+<Destination><Bucket>arn:rustfs:replication:us-east-1:target:bucket</Bucket></Destination></Rule></ReplicationConfiguration>";
+        let config = parse_replication(xml).expect("duplicate-tag config should parse");
+
+        assert_eq!(
+            validate_replication_config_structure(&config),
+            Err(ReplicationConfigStructureError::DuplicateFilterTagKey)
+        );
+    }
+
+    #[test]
+    fn structure_validation_does_not_count_keyless_and_tags_as_duplicates() {
+        let mut rule = replication_rule("rule-1", "arn:target:a");
+        rule.filter = Some(PersistedReplicationFilter {
+            and: Some(PersistedReplicationAnd {
+                prefix: Some("photos/".to_string()),
+                tags: Some(vec![
+                    PersistedReplicationTag { key: None, value: None },
+                    PersistedReplicationTag {
+                        key: Some(String::new()),
+                        value: Some(String::new()),
+                    },
+                    PersistedReplicationTag {
+                        key: Some(String::new()),
+                        value: None,
                     },
                 ]),
             }),
@@ -1521,6 +1597,20 @@ mod tests {
         validate_replication_config_target_arns([arn_a, arn_b], &config)
             .expect("AWS IAM role ARN should delegate target resolution to rule destination ARNs");
         assert_eq!(replication_target_arns(&config), HashSet::from([arn_a.to_string(), arn_b.to_string()]));
+    }
+
+    #[test]
+    fn effective_role_target_arn_delegates_non_replication_role_when_rules_use_replication_arns() {
+        let arn = "arn:minio:replication:us-east-1:target-a:bucket";
+        let config = PersistedReplicationConfiguration {
+            role: "arn:custom:role/replication".to_string(),
+            rules: vec![replication_rule("rule-a", arn)],
+        };
+
+        assert_eq!(effective_role_target_arn(&config), None);
+        validate_replication_config_target_arns([arn], &config)
+            .expect("non-replication role paired with replication destination ARNs should resolve rule destinations");
+        assert_eq!(replication_target_arns(&config), HashSet::from([arn.to_string()]));
     }
 
     #[test]
@@ -2083,6 +2173,62 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(filtered.prefix(), "photos/");
+    }
+
+    // `mc replicate add bucket/logs/` always sends the prefix inside `<And>`
+    // next to an empty `<Filter><Prefix>` and an empty `<Tag>`: minio-go
+    // serializes every field of its filter. The empty `Filter.Prefix` must
+    // not hide `And.Prefix`, or the rule replicates the whole bucket.
+    #[test]
+    fn and_prefix_scopes_matching_next_to_an_empty_filter_prefix() {
+        let xml = br#"
+            <ReplicationConfiguration>
+              <Role></Role>
+              <Rule>
+                <ID>mc-prefix</ID>
+                <Status>Enabled</Status>
+                <Priority>1</Priority>
+                <DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>
+                <DeleteReplication><Status>Enabled</Status></DeleteReplication>
+                <Destination><Bucket>arn:minio:replication::target:bucket</Bucket></Destination>
+                <Filter><Prefix></Prefix><And><Prefix>logs/</Prefix></And><Tag></Tag></Filter>
+                <ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>
+              </Rule>
+            </ReplicationConfiguration>
+        "#;
+        let config = parse_replication(xml).expect("mc-shaped config should parse");
+        assert_eq!(validate_replication_config_structure(&config), Ok(()));
+        assert_eq!(config.rules[0].prefix(), "logs/");
+
+        let object = |name: &str, op_type| ObjectOpts {
+            name: name.to_string(),
+            op_type,
+            ..Default::default()
+        };
+        for op_type in [ReplicationType::Object, ReplicationType::Delete] {
+            assert!(config.replicate(&object("logs/inside.txt", op_type)), "{op_type:?} inside the prefix");
+            assert!(!config.replicate(&object("data/outside.txt", op_type)), "{op_type:?} outside the prefix");
+        }
+        assert_eq!(
+            config.filter_target_arns(&object("logs/inside.txt", ReplicationType::Object)),
+            vec!["arn:minio:replication::target:bucket".to_string()]
+        );
+        assert!(
+            config
+                .filter_target_arns(&object("data/outside.txt", ReplicationType::Object))
+                .is_empty()
+        );
+        assert!(config.has_active_rules("logs/inside.txt", true));
+        assert_eq!(
+            config.filter_force_delete_target_arns("logs/"),
+            vec!["arn:minio:replication::target:bucket".to_string()]
+        );
+        assert!(config.filter_force_delete_target_arns("data/").is_empty());
+
+        // A non-empty `Filter.Prefix` is still the one that applies.
+        let mut direct = config.rules[0].clone();
+        direct.filter.as_mut().expect("filter").prefix = Some("photos/".to_string());
+        assert_eq!(direct.prefix(), "photos/");
     }
 
     #[test]

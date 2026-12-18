@@ -272,7 +272,7 @@ mod tests {
         init_logging();
         info!("dist-13 (a): large-object degraded read with one of four disks offline");
 
-        let mut harness = DiskFaultHarness::new(4).await?;
+        let mut harness = DiskFaultHarness::with_live_removable_disk(4).await?;
         harness.start_server().await?;
         let client = harness.env.create_s3_client();
 
@@ -321,6 +321,7 @@ mod tests {
             "15 MiB multipart object must reconstruct fully with disk0 offline"
         );
 
+        harness.finish_live_removable_test()?;
         Ok(())
     }
 

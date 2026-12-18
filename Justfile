@@ -102,7 +102,7 @@ build-cross-all-pre:
     @echo "🔧 Building all target architectures..."
     @echo "💡 On macOS/Windows, use 'make docker-dev' for reliable multi-arch builds"
     @echo "🔨 Generating protobuf code..."
-    -cargo run --bin gproto
+    -cargo run -p rustfs-protos --features codegen --bin gproto
 
 [doc("build all targets at once")]
 [group("🔨 Build")]

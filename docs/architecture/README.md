@@ -34,6 +34,7 @@ Required headings and strings in these files are asserted by `scripts/check_arch
 |---|---|
 | [s3-vectors-pagination.md](s3-vectors-pagination.md) | changing Vector pagination tokens, session storage, snapshot retention, or expired-result collection |
 | [local-descriptor-cache.md](local-descriptor-cache.md) | changing descriptor cache keys/open modes or invalidation after local mutations |
+| [durability-barriers.md](durability-barriers.md) | you change delete, multipart completion, or shard-integrity code, reorder an `fdatasync`/`fsync` barrier, or explain the cost of strict durability |
 | [erasure-coding.md](erasure-coding.md) | changing anything under `crates/ecstore/src/erasure/`, `crates/filemeta/`, `crates/ecstore/src/set_disk/`, storage-class or layout code, or any decode, quorum, or heal boundary (normative spec) |
 | [placement-repair-invariants.md](placement-repair-invariants.md) | changing anything that resolves an object to a pool, set, or disk, or that admits scanner or heal work |
 | [heal-concurrency-model.md](heal-concurrency-model.md) | changing heal, PUT/multipart commit, delete, lifecycle expiry, or data-movement code that shares the `(bucket, object)` commit surface, or asking whether RustFS needs a persistent healing marker |
@@ -60,6 +61,8 @@ Required headings and strings in these files are asserted by `scripts/check_arch
 | [kms-format-version-policy.md](kms-format-version-policy.md) | adding, evolving, or deprecating a persisted KMS/SSE record format, an object ciphertext stream frame type, or a `/rustfs/admin/v3/kms/*` request/response schema, or before bumping any KMS format version constant |
 | [remote-credential-sealing-adr.md](remote-credential-sealing-adr.md) | adding, reading, or persisting a stored remote credential (replication target, remote tier, on-demand migration source), or needing the sealed-envelope format, the mixed-version rules, or the reason this is worth doing in one deployment and not in another |
 | [tier-stats-contract.md](tier-stats-contract.md) | changing what `GET /rustfs/admin/v3/tier-stats` returns, adding a tier accounting source, or wiring a metric to a remote tier request |
+| [bucket-engines.md](bucket-engines.md) | you add a bucket whose data is not stored by the erasure-coded object layer, give a bucket operations beyond S3, add a per-bucket storage profile, or touch the seams a bucket engine plugs into |
+| [kv-cache-buckets.md](kv-cache-buckets.md) | you design, implement, or review storage for an LLM KV cache in RustFS (the `kv-cache` bucket engine), change the lockless cache-bucket path, or need to know which object-store guarantees a cache bucket gives up and what replaces them |
 | [s3-over-rdma-llm-serving.md](s3-over-rdma-llm-serving.md) | you change the RDMA or NIXL data path, the large-PUT path, or a per-bucket ETag setting, or you build or run a client that loads model weights or offloads KV cache to RustFS over RDMA, such as the SGLang weight loader and HiCache backend |
 
 ## Support and compatibility matrices (release-facing, keep current)

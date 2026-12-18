@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod metadata_repair;
+
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_scope};
 use crate::admin::handlers::site_replication::site_replication_peer_deployment_id_for_endpoint;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -36,10 +38,11 @@ use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOption
 use crate::admin::storage_api::contract::list::ListOperations as _;
 use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::runtime::PeerRestClient;
-use crate::admin::utils::{extract_query_params, read_compatible_admin_body};
+use crate::admin::utils::{extract_query_params, read_compatible_admin_body, read_optional_compatible_admin_body};
 use crate::error::ApiError;
 use crate::server::ADMIN_PREFIX;
 use crate::storage::storage_api::lock_bucket_targets_metadata;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
@@ -110,7 +113,7 @@ enum RemoteTargetWrite {
     Update { expected: Vec<u8> },
 }
 
-async fn persist_remote_target_repair(bucket: &str, target: BucketTarget, incarnation: uuid::Uuid) -> S3Result<String> {
+fn persist_remote_target_repair(bucket: &str, target: BucketTarget, incarnation: uuid::Uuid) -> BoxFuture<'_, S3Result<String>> {
     persist_remote_target_write(
         bucket,
         target,
@@ -119,109 +122,111 @@ async fn persist_remote_target_repair(bucket: &str, target: BucketTarget, incarn
             replace_unreadable: true,
         },
     )
-    .await
 }
 
 /// Merge only into the disk snapshot protected by the metadata transaction.
 /// An update may reuse remote validation only while that target is unchanged.
-async fn persist_remote_target_write(
+fn persist_remote_target_write(
     bucket: &str,
-    mut target: BucketTarget,
+    target: BucketTarget,
     incarnation: uuid::Uuid,
     mode: RemoteTargetWrite,
-) -> S3Result<String> {
-    let mut discarded_unreadable = false;
-    let mut target_error = None;
-    let mut conflict = false;
-    let updated = metadata_sys::update_config_with(bucket, BUCKET_TARGETS_FILE, |metadata| {
-        if metadata.bucket_incarnation_id != incarnation {
-            return Err(StorageError::BucketNotFound(bucket.to_string()));
-        }
-        if target.target_type == BucketTargetType::ReplicationService
-            && !metadata.versioning_config.as_ref().is_some_and(|config| config.enabled())
-        {
-            target_error = Some(BucketTargetError::BucketReplicationSourceNotVersioned {
-                bucket: bucket.to_string(),
-            });
-            return Err(StorageError::other("source bucket versioning changed before target write"));
-        }
-        discarded_unreadable = metadata.bucket_targets_unreadable();
-        if discarded_unreadable
-            && !matches!(
-                &mode,
-                RemoteTargetWrite::Create {
-                    replace_unreadable: true
-                }
-            )
-        {
-            target_error = Some(BucketTargetError::BucketRemoteTargetsUnreadable {
-                bucket: bucket.to_string(),
-            });
-            return Err(StorageError::other("persisted remote targets cannot be decoded"));
-        }
-        let mut targets = metadata.bucket_target_config.clone().unwrap_or_default();
-        let (update, exists) = match &mode {
-            RemoteTargetWrite::Create { .. } => {
-                let (arn, exists) = BucketTargetSys::remote_arn_for_targets(&targets.targets, &target, &target.deployment_id);
-                target.arn = arn;
-                (false, exists)
+) -> BoxFuture<'_, S3Result<String>> {
+    Box::pin(async move {
+        let mut target = target;
+        let mut discarded_unreadable = false;
+        let mut target_error = None;
+        let mut conflict = false;
+        let updated = metadata_sys::update_config_with(bucket, BUCKET_TARGETS_FILE, |metadata| {
+            if metadata.bucket_incarnation_id != incarnation {
+                return Err(StorageError::BucketNotFound(bucket.to_string()));
             }
-            RemoteTargetWrite::Update { expected } => {
-                let current = targets.targets.iter().find(|current| current.arn == target.arn);
-                if current
-                    .map(serde_json::to_vec)
-                    .transpose()
-                    .map_err(StorageError::other)?
-                    .as_ref()
-                    != Some(expected)
-                {
-                    conflict = true;
-                    return Err(StorageError::other("remote target changed during validation"));
-                }
-                (true, false)
+            if target.target_type == BucketTargetType::ReplicationService
+                && !metadata.versioning_config.as_ref().is_some_and(|config| config.enabled())
+            {
+                target_error = Some(BucketTargetError::BucketReplicationSourceNotVersioned {
+                    bucket: bucket.to_string(),
+                });
+                return Err(StorageError::other("source bucket versioning changed before target write"));
             }
-        };
-        if target.arn.is_empty() {
-            target_error = Some(BucketTargetError::BucketRemoteArnInvalid {
-                bucket: bucket.to_string(),
-            });
-            return Err(StorageError::other("remote target ARN is empty"));
+            discarded_unreadable = metadata.bucket_targets_unreadable();
+            if discarded_unreadable
+                && !matches!(
+                    &mode,
+                    RemoteTargetWrite::Create {
+                        replace_unreadable: true
+                    }
+                )
+            {
+                target_error = Some(BucketTargetError::BucketRemoteTargetsUnreadable {
+                    bucket: bucket.to_string(),
+                });
+                return Err(StorageError::other("persisted remote targets cannot be decoded"));
+            }
+            let mut targets = metadata.bucket_target_config.clone().unwrap_or_default();
+            let (update, exists) = match &mode {
+                RemoteTargetWrite::Create { .. } => {
+                    let (arn, exists) = BucketTargetSys::remote_arn_for_targets(&targets.targets, &target, &target.deployment_id);
+                    target.arn = arn;
+                    (false, exists)
+                }
+                RemoteTargetWrite::Update { expected } => {
+                    let current = targets.targets.iter().find(|current| current.arn == target.arn);
+                    if current
+                        .map(serde_json::to_vec)
+                        .transpose()
+                        .map_err(StorageError::other)?
+                        .as_ref()
+                        != Some(expected)
+                    {
+                        conflict = true;
+                        return Err(StorageError::other("remote target changed during validation"));
+                    }
+                    (true, false)
+                }
+            };
+            if target.arn.is_empty() {
+                target_error = Some(BucketTargetError::BucketRemoteArnInvalid {
+                    bucket: bucket.to_string(),
+                });
+                return Err(StorageError::other("remote target ARN is empty"));
+            }
+            if !exists {
+                BucketTargetSys::upsert_target_entry(&mut targets.targets, &target, update).map_err(|error| {
+                    target_error = Some(error);
+                    StorageError::other("remote target merge failed")
+                })?;
+            }
+            serde_json::to_vec(&targets).map_err(StorageError::other)
+        })
+        .await;
+        if conflict {
+            return Err(S3Error::with_message(
+                S3ErrorCode::OperationAborted,
+                "remote target changed during validation; retry the request",
+            ));
         }
-        if !exists {
-            BucketTargetSys::upsert_target_entry(&mut targets.targets, &target, update).map_err(|error| {
-                target_error = Some(error);
-                StorageError::other("remote target merge failed")
-            })?;
+        if let Some(error) = target_error {
+            return Err(map_bucket_target_error(error));
         }
-        serde_json::to_vec(&targets).map_err(StorageError::other)
-    })
-    .await;
-    if conflict {
-        return Err(S3Error::with_message(
-            S3ErrorCode::OperationAborted,
-            "remote target changed during validation; retry the request",
-        ));
-    }
-    if let Some(error) = target_error {
-        return Err(map_bucket_target_error(error));
-    }
-    updated.map_err(ApiError::from)?;
+        updated.map_err(ApiError::from)?;
 
-    // Persistence also publishes the fresh target set under the transaction
-    // guard. Publishing another snapshot here could undo a concurrent repair.
-    if discarded_unreadable {
-        warn!(
-            event = EVENT_ADMIN_REMOTE_TARGET_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            action = "set_remote_target",
-            result = "unreadable_targets_replaced",
-            bucket = %bucket,
-            arn = %target.arn,
-            "admin remote target state"
-        );
-    }
-    Ok(target.arn)
+        // Persistence also publishes the fresh target set under the transaction
+        // guard. Publishing another snapshot here could undo a concurrent repair.
+        if discarded_unreadable {
+            warn!(
+                event = EVENT_ADMIN_REMOTE_TARGET_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                action = "set_remote_target",
+                result = "unreadable_targets_replaced",
+                bucket = %bucket,
+                arn = %target.arn,
+                "admin remote target state"
+            );
+        }
+        Ok(target.arn)
+    })
 }
 
 /// Field groups a `set-remote-target?update=true` request may modify, mirroring
@@ -235,6 +240,8 @@ enum TargetUpdateOp {
     Sync,
     /// Per-target read-proxy opt-out (`disableProxy`).
     Proxy,
+    /// The interval `healthCheckDuration` records for the target.
+    HealthCheck,
     Bandwidth,
     Path,
 }
@@ -244,12 +251,13 @@ fn parse_remote_target_update_ops(queries: &HashMap<String, String>) -> S3Result
         ("creds", TargetUpdateOp::Credentials),
         ("sync", TargetUpdateOp::Sync),
         ("proxy", TargetUpdateOp::Proxy),
+        ("healthcheck", TargetUpdateOp::HealthCheck),
         ("bandwidth", TargetUpdateOp::Bandwidth),
         ("path", TargetUpdateOp::Path),
     ];
     // Present in the MinIO wire contract, but they drive target fields this
     // version rejects as unsupported — fail loudly instead of silently ignoring.
-    const UNSUPPORTED_OPS: &[&str] = &["healthcheck", "edge", "edgeSyncBeforeExpiry"];
+    const UNSUPPORTED_OPS: &[&str] = &["edge", "edgeSyncBeforeExpiry"];
 
     for key in UNSUPPORTED_OPS {
         if queries.get(*key).is_some_and(|value| value == "true") {
@@ -303,8 +311,20 @@ fn reject_site_replication_peer_connection_update(
     ))
 }
 
+/// MinIO's error code for a locked source bucket whose replication destination
+/// has no Object Lock; clients written against MinIO match on it.
+const REPLICATION_DESTINATION_MISSING_LOCK_CODE: &str = "ReplicationDestinationMissingLockError";
+
 fn map_bucket_target_error(err: BucketTargetError) -> S3Error {
     match err {
+        BucketTargetError::BucketRemoteTargetObjectLockNotEnabled { bucket } => {
+            let mut error = S3Error::with_message(
+                S3ErrorCode::Custom(REPLICATION_DESTINATION_MISSING_LOCK_CODE.into()),
+                format!("The replication destination bucket does not have object locking enabled: {bucket}"),
+            );
+            error.set_status_code(StatusCode::BAD_REQUEST);
+            error
+        }
         BucketTargetError::BucketRemoteTargetNotFound { .. }
         | BucketTargetError::BucketRemoteArnTypeInvalid { .. }
         | BucketTargetError::BucketRemoteAlreadyExists { .. }
@@ -628,40 +648,43 @@ pub fn register_replication_route(r: &mut S3Router<AdminOperation>) -> std::io::
         AdminOperation(&ReplicationMrfHandler {}),
     )?;
 
+    metadata_repair::register_routes(r)?;
     Ok(())
 }
 
-async fn validate_replication_admin_request(req: &AdminRequest, action: AdminAction) -> S3Result<Credentials> {
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await
+fn validate_replication_admin_request(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<Credentials>> {
+    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)])
 }
 
-async fn validate_replication_admin_request_with_bucket(
-    req: &AdminRequest,
+fn validate_replication_admin_request_with_bucket<'a>(
+    req: &'a AdminRequest,
     action: AdminAction,
-    bucket: &str,
-) -> S3Result<Credentials> {
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<Credentials>> {
     authorize_admin_envelope_with_scope(req.envelope(), vec![Action::AdminAction(action)], AdminResourceScope::bucket(bucket))
-        .await
 }
-pub(crate) async fn cluster_replication_stats(bucket: &str, context: Option<Arc<AppContext>>) -> BucketStats {
-    let Some(stats) = current_replication_stats_handle_for_context(context.clone()) else {
-        return BucketStats::default();
-    };
 
-    let local = stats.get_latest_replication_stats(bucket).await;
-    let Some(notification_system) = current_notification_system_for_context(context.as_deref()) else {
-        return local;
-    };
+pub(crate) fn cluster_replication_stats(bucket: &str, context: Option<Arc<AppContext>>) -> BoxFuture<'_, BucketStats> {
+    Box::pin(async move {
+        let Some(stats) = current_replication_stats_handle_for_context(context.clone()) else {
+            return BucketStats::default();
+        };
 
-    let (peers, expected_node_count) = unique_replication_peers(&notification_system.peer_clients);
-    let peer_results = futures_util::future::join_all(peers.into_iter().map(|peer| peer.get_bucket_stats(bucket))).await;
-    let mut snapshots = Vec::with_capacity(peer_results.len().saturating_add(1));
-    snapshots.push(local);
-    snapshots.extend(peer_results.into_iter().filter_map(Result::ok));
+        let local = stats.get_latest_replication_stats(bucket).await;
+        let Some(notification_system) = current_notification_system_for_context(context.as_deref()) else {
+            return local;
+        };
 
-    stats
-        .aggregate_bucket_replication_stats(bucket, snapshots, expected_node_count)
-        .await
+        let (peers, expected_node_count) = unique_replication_peers(&notification_system.peer_clients);
+        let peer_results = futures_util::future::join_all(peers.into_iter().map(|peer| peer.get_bucket_stats(bucket))).await;
+        let mut snapshots = Vec::with_capacity(peer_results.len().saturating_add(1));
+        snapshots.push(local);
+        snapshots.extend(peer_results.into_iter().filter_map(Result::ok));
+
+        stats
+            .aggregate_bucket_replication_stats(bucket, snapshots, expected_node_count)
+            .await
+    })
 }
 
 /// Reload the bucket's metadata on every peer so a follow-up
@@ -672,22 +695,28 @@ pub(crate) async fn cluster_replication_stats(bucket: &str, context: Option<Arc<
 /// already persisted and live on this node, and the 15-minute refresh closes
 /// the gap, so a peer that cannot be reached must not turn a completed write
 /// into a failed request.
-async fn notify_remote_target_metadata_reload(bucket: &str, context: Option<Arc<AppContext>>, action: &'static str) {
-    let Some(notification_system) = current_notification_system_for_context(context.as_deref()) else {
-        return;
-    };
-    if let Err(err) = notification_system.load_bucket_metadata(bucket).await {
-        warn!(
-            event = EVENT_ADMIN_REMOTE_TARGET_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            action = action,
-            result = "peer_metadata_reload_failed",
-            bucket = %bucket,
-            error = ?err,
-            "admin remote target state"
-        );
-    }
+fn notify_remote_target_metadata_reload<'a>(
+    bucket: &'a str,
+    context: Option<Arc<AppContext>>,
+    action: &'static str,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let Some(notification_system) = current_notification_system_for_context(context.as_deref()) else {
+            return;
+        };
+        if let Err(err) = notification_system.load_bucket_metadata(bucket).await {
+            warn!(
+                event = EVENT_ADMIN_REMOTE_TARGET_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                action = action,
+                result = "peer_metadata_reload_failed",
+                bucket = %bucket,
+                error = ?err,
+                "admin remote target state"
+            );
+        }
+    })
 }
 
 fn unique_replication_peers(peer_clients: &[Option<PeerRestClient>]) -> (Vec<&PeerRestClient>, u32) {
@@ -969,6 +998,10 @@ impl Operation for SetRemoteTargetHandler {
                     }
                     TargetUpdateOp::Sync => target.replication_sync = remote_target.replication_sync,
                     TargetUpdateOp::Proxy => target.disable_proxy = remote_target.disable_proxy,
+                    // Recorded and listed, as on create. Like MinIO, which
+                    // keeps this value on the target and probes every target
+                    // on one fixed interval, the heartbeat does not read it.
+                    TargetUpdateOp::HealthCheck => target.health_check_duration = remote_target.health_check_duration,
                     TargetUpdateOp::Bandwidth => target.bandwidth_limit = remote_target.bandwidth_limit,
                     TargetUpdateOp::Path => target.path = remote_target.path.clone(),
                 }
@@ -1195,27 +1228,29 @@ impl Operation for RemoveRemoteTargetHandler {
 /// bind it to. The pool reloads and rewrites the status under the bucket
 /// admission lock so other nodes' intents are never clobbered. Buckets with no
 /// resync history are a no-op.
-async fn cancel_active_resync_intent(bucket: &str, arn: &str) -> S3Result<()> {
-    let Some(pool) = current_replication_pool_handle() else {
-        return Ok(());
-    };
-    let canceled = pool
-        .cancel_bucket_resync_for_removed_target(bucket, arn)
-        .await
-        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("Failed to cancel resync: {e}")))?;
-    if let Some(opts) = canceled {
-        info!(
-            event = "replication_resync_intent_canceled",
-            component = "admin",
-            subsystem = "replication",
-            result = "canceled",
-            bucket,
-            arn,
-            resync_id = %opts.resync_id,
-            "canceled active resync intent for removed remote target"
-        );
-    }
-    Ok(())
+fn cancel_active_resync_intent<'a>(bucket: &'a str, arn: &'a str) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let Some(pool) = current_replication_pool_handle() else {
+            return Ok(());
+        };
+        let canceled = pool
+            .cancel_bucket_resync_for_removed_target(bucket, arn)
+            .await
+            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("Failed to cancel resync: {e}")))?;
+        if let Some(opts) = canceled {
+            info!(
+                event = "replication_resync_intent_canceled",
+                component = "admin",
+                subsystem = "replication",
+                result = "canceled",
+                bucket,
+                arn,
+                resync_id = %opts.resync_id,
+                "canceled active resync intent for removed remote target"
+            );
+        }
+        Ok(())
+    })
 }
 
 /// Upper bound on the number of object versions scanned per `POST
@@ -1356,10 +1391,12 @@ impl Operation for ReplicationDiffHandler {
         }
 
         // Optional prefix can be supplied either as a query parameter (MinIO
-        // clients) or, for RustFS clients, as a small JSON body.
+        // clients, which send no body) or, for RustFS clients, as a small JSON
+        // body.
         let mut prefix = queries.get("prefix").cloned().unwrap_or_default();
         let body =
-            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, req.uri().path(), &cred.secret_key).await?;
+            read_optional_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, req.uri().path(), &cred.secret_key)
+                .await?;
         if prefix.is_empty() && !body.trim_ascii().is_empty() {
             match serde_json::from_slice::<ReplicationDiffRequest>(&body) {
                 Ok(parsed) => prefix = parsed.prefix,
@@ -1505,6 +1542,8 @@ struct MrfResponse {
     durable_size: i64,
     #[serde(rename = "PerTargetDurableEntriesAvailable")]
     per_target_durable_entries_available: bool,
+    #[serde(rename = "Head405Retries")]
+    head405_retries: u64,
 }
 
 fn build_mrf_response(
@@ -1592,6 +1631,7 @@ fn build_mrf_response(
         durable_count,
         durable_size,
         per_target_durable_entries_available: durable.available && !missing_target_arns,
+        head405_retries: bucket_stats.replication_stats.head405_retries,
     }
 }
 
@@ -1877,7 +1917,7 @@ mod tests {
         let source = include_str!("replication.rs");
         for (start, end) in [
             ("impl Operation for SetRemoteTargetHandler", "pub struct ListRemoteTargetHandler"),
-            ("impl Operation for RemoveRemoteTargetHandler", "async fn cancel_active_resync_intent"),
+            ("impl Operation for RemoveRemoteTargetHandler", "fn cancel_active_resync_intent"),
         ] {
             let body = source
                 .split(start)
@@ -1898,6 +1938,7 @@ mod tests {
             ("creds", "true"),
             ("sync", "true"),
             ("proxy", "true"),
+            ("healthcheck", "true"),
             ("bandwidth", "true"),
             ("path", "true"),
         ]))
@@ -1908,6 +1949,7 @@ mod tests {
                 TargetUpdateOp::Credentials,
                 TargetUpdateOp::Sync,
                 TargetUpdateOp::Proxy,
+                TargetUpdateOp::HealthCheck,
                 TargetUpdateOp::Bandwidth,
                 TargetUpdateOp::Path
             ]
@@ -1919,9 +1961,32 @@ mod tests {
                 .is_empty()
         );
 
-        let err = parse_remote_target_update_ops(&query_map(&[("update", "true"), ("healthcheck", "true")]))
-            .expect_err("unsupported op must be rejected");
-        assert!(err.to_string().contains("not supported"), "unexpected error: {err}");
+        for unsupported in ["edge", "edgeSyncBeforeExpiry"] {
+            let err = parse_remote_target_update_ops(&query_map(&[("update", "true"), (unsupported, "true")]))
+                .expect_err("unsupported op must be rejected");
+            assert!(err.to_string().contains("not supported"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn healthcheck_update_takes_the_interval_mc_sends_and_reports_it_back() {
+        // `mc replicate update --healthcheck-seconds 30` sends
+        // `?update=true&healthcheck=true` and the interval as Go nanoseconds.
+        let ops = parse_remote_target_update_ops(&query_map(&[("update", "true"), ("healthcheck", "true")]))
+            .expect("the healthcheck op is part of the MinIO update contract");
+        assert_eq!(ops, vec![TargetUpdateOp::HealthCheck]);
+
+        let mut body: serde_json::Value =
+            serde_json::from_str(MADMIN_REPLICATE_UPDATE_BODY).expect("mc replicate update body should parse");
+        body["healthCheckDuration"] = serde_json::json!(30_000_000_000u64);
+        let update = serde_json::from_value::<RemoteTargetRequest>(body)
+            .expect("mc replicate update body should deserialize")
+            .into_update_bucket_target(&ops)
+            .expect("a healthcheck-only update must not require credentials");
+
+        assert_eq!(update.health_check_duration, std::time::Duration::from_secs(30));
+        let listed = super::remote_target_admin_json(&update).expect("admin response should serialize");
+        assert_eq!(listed["healthCheckDuration"], 30_000_000_000u64);
     }
 
     #[test]
@@ -2171,6 +2236,30 @@ mod tests {
         assert_eq!(valid_empty_json["TotalFailedCount"], 0);
         assert_eq!(valid_empty_json["DurableCount"], 0);
         assert_eq!(valid_empty_json["PerTargetDurableEntriesAvailable"], true);
+        assert_eq!(valid_empty_json["Head405Retries"], 0);
+    }
+
+    #[test]
+    fn mrf_response_serializes_head405_retries_separately_from_total_failed() {
+        let mut stats = BucketStats::default();
+        stats.replication_stats.provider_available = true;
+        stats.replication_stats.cluster_complete = true;
+        stats.replication_stats.observed_node_count = 1;
+        stats.replication_stats.expected_node_count = 1;
+        let target = stats.replication_stats.stats.entry("arn-a".to_string()).or_default();
+        target.failed.count = 9;
+        target.failed.size = 900;
+
+        let zero_405 = build_mrf_response("bucket-a".to_string(), &stats, &DurableMrfBacklog::default());
+        let zero_json = serde_json::to_value(zero_405).expect("MRF response should serialize");
+        assert_eq!(zero_json["TotalFailedCount"], 9);
+        assert_eq!(zero_json["Head405Retries"], 0);
+
+        stats.replication_stats.head405_retries = 4;
+        let nonzero_405 = build_mrf_response("bucket-a".to_string(), &stats, &DurableMrfBacklog::default());
+        let nonzero_json = serde_json::to_value(nonzero_405).expect("MRF response should serialize");
+        assert_eq!(nonzero_json["TotalFailedCount"], 9);
+        assert_eq!(nonzero_json["Head405Retries"], 4);
     }
 
     fn sample_durable_backlog() -> DurableMrfBacklog {
@@ -3080,7 +3169,7 @@ mod tests {
 mod target_repair_tests {
     use super::*;
     use crate::admin::runtime_sources::publish_test_app_context;
-    use crate::admin::storage_api::bucket::metadata::BUCKET_VERSIONING_CONFIG;
+    use crate::admin::storage_api::bucket::metadata::{BUCKET_VERSIONING_CONFIG, OBJECT_LOCK_CONFIG};
     use crate::admin::storage_api::bucket::target::BucketTargets;
     use http::Extensions;
     use http_body_util::BodyExt as _;
@@ -3104,6 +3193,14 @@ mod target_repair_tests {
         endpoint: String,
         task: tokio::task::JoinHandle<()>,
         next_request: Arc<std::sync::Mutex<Option<RequestPause>>>,
+    }
+
+    /// How the remote bucket answers a GetObjectLockConfiguration request.
+    #[derive(Clone, Copy)]
+    enum RemoteObjectLock {
+        Enabled,
+        NotConfigured,
+        AccessDenied,
     }
 
     struct RequestPause {
@@ -3135,7 +3232,17 @@ mod target_repair_tests {
     }
 
     impl RemoteTargetServer {
+        /// A remote bucket that must never be asked for its Object Lock
+        /// configuration: such a request fails the validation that sent it.
         async fn start() -> Self {
+            Self::start_answering(None).await
+        }
+
+        async fn start_with_object_lock(object_lock: RemoteObjectLock) -> Self {
+            Self::start_answering(Some(object_lock)).await
+        }
+
+        async fn start_answering(object_lock: Option<RemoteObjectLock>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind remote target");
             let endpoint = listener.local_addr().expect("remote target address").to_string();
             let next_request = Arc::new(std::sync::Mutex::new(None::<RequestPause>));
@@ -3159,15 +3266,34 @@ mod target_repair_tests {
                         pause.reached.send(()).expect("notify request arrival");
                         pause.release.await.expect("release remote response");
                     }
-                    let body = if first_line.starts_with("HEAD /") {
-                        ""
+                    let (status, body) = if first_line.starts_with("HEAD /") {
+                        ("200 OK", "")
                     } else if first_line.starts_with("GET /") && first_line.contains("versioning") {
-                        "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>Enabled</Status></VersioningConfiguration>"
+                        (
+                            "200 OK",
+                            "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>Enabled</Status></VersioningConfiguration>",
+                        )
+                    } else if first_line.starts_with("GET /") && first_line.contains("object-lock") {
+                        match object_lock {
+                            Some(RemoteObjectLock::Enabled) => (
+                                "200 OK",
+                                "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>",
+                            ),
+                            Some(RemoteObjectLock::NotConfigured) => (
+                                "404 Not Found",
+                                "<Error><Code>ObjectLockConfigurationNotFoundError</Code><Message>Object Lock configuration does not exist for this bucket</Message></Error>",
+                            ),
+                            Some(RemoteObjectLock::AccessDenied) => (
+                                "403 Forbidden",
+                                "<Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>",
+                            ),
+                            None => panic!("unexpected remote target request: {first_line}"),
+                        }
                     } else {
                         panic!("unexpected remote target request: {first_line}");
                     };
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     socket
@@ -3556,6 +3682,97 @@ mod target_repair_tests {
                         .await
                         .expect("read rejected versioning repair bytes"),
                     before
+                );
+            }),
+        )
+        .await;
+    }
+
+    /// A source bucket with Object Lock replicates retention and legal holds,
+    /// which only a target bucket with Object Lock keeps. A target is refused
+    /// only when it confirms it has none; an unlocked source asks nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn target_validation_requires_object_lock_on_the_target_of_a_locked_source() {
+        async fn validate(object_lock: RemoteObjectLock) -> Result<(), BucketTargetError> {
+            let server = RemoteTargetServer::start_with_object_lock(object_lock).await;
+            BucketTargetSys::get().validate_target(BUCKET, &server.target()).await
+        }
+
+        temp_env::async_with_vars(
+            TARGET_REPAIR_ENV,
+            Box::pin(async {
+                let (_temp, _env) = test_env().await;
+
+                validate(RemoteObjectLock::NotConfigured)
+                    .await
+                    .expect("unlocked source, unlocked target");
+                validate(RemoteObjectLock::Enabled)
+                    .await
+                    .expect("unlocked source, locked target");
+                validate(RemoteObjectLock::AccessDenied)
+                    .await
+                    .expect("unlocked source never reads the target's Object Lock configuration");
+
+                metadata_sys::update(
+                    BUCKET,
+                    OBJECT_LOCK_CONFIG,
+                    b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>".to_vec(),
+                )
+                .await
+                .expect("enable Object Lock on the source");
+
+                validate(RemoteObjectLock::Enabled)
+                    .await
+                    .expect("locked source, locked target");
+
+                let missing = validate(RemoteObjectLock::NotConfigured)
+                    .await
+                    .expect_err("locked source, unlocked target");
+                assert!(
+                    matches!(&missing, BucketTargetError::BucketRemoteTargetObjectLockNotEnabled { bucket } if bucket == "remote"),
+                    "{missing}"
+                );
+                let missing = map_bucket_target_error(missing);
+                assert_eq!(missing.code(), &S3ErrorCode::Custom(REPLICATION_DESTINATION_MISSING_LOCK_CODE.into()));
+                assert_eq!(missing.status_code(), Some(StatusCode::BAD_REQUEST));
+                assert!(
+                    missing
+                        .message()
+                        .is_some_and(|message| message
+                            .starts_with("The replication destination bucket does not have object locking enabled")),
+                    "{missing:?}"
+                );
+
+                // An unanswered probe is not a confirmed absence: credentials
+                // scoped to replication may lack the read permission, and the
+                // target is accepted as it was before the check existed.
+                validate(RemoteObjectLock::AccessDenied)
+                    .await
+                    .expect("locked source, unreadable target Object Lock configuration");
+
+                // The handler refuses the same pair and registers nothing.
+                let server = RemoteTargetServer::start_with_object_lock(RemoteObjectLock::NotConfigured).await;
+                let refused = repair(&server.target(), "")
+                    .await
+                    .expect_err("set-remote-target must refuse an unlocked target for a locked source");
+                assert_eq!(refused.code(), &S3ErrorCode::Custom(REPLICATION_DESTINATION_MISSING_LOCK_CODE.into()));
+                assert!(
+                    metadata_sys::get_config_from_disk(BUCKET)
+                        .await
+                        .expect("read source metadata")
+                        .bucket_target_config
+                        .is_none_or(|targets| targets.targets.is_empty()),
+                    "a refused target must not be persisted"
+                );
+
+                let server = RemoteTargetServer::start_with_object_lock(RemoteObjectLock::AccessDenied).await;
+                let arn = repair(&server.target(), "")
+                    .await
+                    .expect("set-remote-target must register a target whose Object Lock configuration is unreadable");
+                assert!(
+                    persisted_targets().await.targets.iter().any(|target| target.arn == arn),
+                    "the accepted target must be persisted"
                 );
             }),
         )

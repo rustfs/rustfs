@@ -24,6 +24,7 @@ use crate::{
     admin::router::{AdminOperation, S3Router},
     auth::check_key_valid,
 };
+use futures::future::BoxFuture;
 use http::HeaderMap;
 use http::header::CONTENT_LENGTH;
 use http::header::CONTENT_TYPE;
@@ -403,57 +404,59 @@ fn map_service_account_create_error(error: rustfs_iam::error::Error) -> S3Error 
 
 // The Admin operation owns the local write and site notification together.
 // A disconnected requester can stop waiting without splitting those effects.
-async fn create_and_replicate_service_account<R: Future<Output = S3Result<()>> + Send>(
+fn create_and_replicate_service_account<R: Future<Output = S3Result<()>> + Send + 'static>(
     create: impl Future<Output = S3Result<(StoredCredentials, OffsetDateTime, HashMap<String, serde_json::Value>)>> + Send + 'static,
     replication_policy: Option<String>,
     replication_expiration: Option<OffsetDateTime>,
     replicate: impl FnOnce(SRIAMItem) -> R + Send + 'static,
-) -> S3Result<StoredCredentials> {
-    super::supervise_admin_mutation("service account creation", async move {
-        let (new_cred, updated_at, replication_claims) = create.await?;
-        let (replication_session_policy, oidc_service_account_envelope) =
-            encode_service_account_replication_policy(&replication_claims, replication_policy.as_deref())?;
+) -> BoxFuture<'static, S3Result<StoredCredentials>> {
+    Box::pin(async move {
+        super::supervise_admin_mutation("service account creation", async move {
+            let (new_cred, updated_at, replication_claims) = create.await?;
+            let (replication_session_policy, oidc_service_account_envelope) =
+                encode_service_account_replication_policy(&replication_claims, replication_policy.as_deref())?;
 
-        if let Err(err) = replicate(SRIAMItem {
-            r#type: "service-account".to_string(),
-            svc_acc_change: Some(SRSvcAccChange {
-                create: Some(SRSvcAccCreate {
-                    parent: new_cred.parent_user.clone(),
-                    access_key: new_cred.access_key.clone(),
-                    secret_key: new_cred.secret_key.clone(),
-                    groups: new_cred.groups.clone().unwrap_or_default(),
-                    claims: replication_claims,
-                    session_policy: replication_session_policy,
-                    status: String::new(),
-                    name: new_cred.name.clone().unwrap_or_default(),
-                    description: new_cred.description.clone().unwrap_or_default(),
-                    expiration: replication_expiration,
+            if let Err(err) = replicate(SRIAMItem {
+                r#type: "service-account".to_string(),
+                svc_acc_change: Some(SRSvcAccChange {
+                    create: Some(SRSvcAccCreate {
+                        parent: new_cred.parent_user.clone(),
+                        access_key: new_cred.access_key.clone(),
+                        secret_key: new_cred.secret_key.clone(),
+                        groups: new_cred.groups.clone().unwrap_or_default(),
+                        claims: replication_claims,
+                        session_policy: replication_session_policy,
+                        status: String::new(),
+                        name: new_cred.name.clone().unwrap_or_default(),
+                        description: new_cred.description.clone().unwrap_or_default(),
+                        expiration: replication_expiration,
+                        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                    }),
+                    oidc_service_account_envelope,
                     api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                    ..Default::default()
                 }),
-                oidc_service_account_envelope,
+                updated_at: Some(updated_at),
                 api_version: Some(SITE_REPL_API_VERSION.to_string()),
                 ..Default::default()
-            }),
-            updated_at: Some(updated_at),
-            api_version: Some(SITE_REPL_API_VERSION.to_string()),
-            ..Default::default()
+            })
+            .await
+            {
+                warn!(
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SERVICE_ACCOUNT,
+                    event = EVENT_ADMIN_SERVICE_ACCOUNT_STATE,
+                    access_key = %new_cred.access_key,
+                    action = "create",
+                    result = "site_replication_hook_failed",
+                    error = ?err,
+                    "admin service account state"
+                );
+            }
+            Ok(new_cred)
         })
         .await
-        {
-            warn!(
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SERVICE_ACCOUNT,
-                event = EVENT_ADMIN_SERVICE_ACCOUNT_STATE,
-                access_key = %new_cred.access_key,
-                action = "create",
-                result = "site_replication_hook_failed",
-                error = ?err,
-                "admin service account state"
-            );
-        }
-        Ok(new_cred)
     })
-    .await
 }
 
 pub struct AddServiceAccount {}
@@ -661,12 +664,12 @@ fn can_fallback_view_access_key_info_after_admin_check_failed(
     no_explicit_deny && can_fallback_view_access_key_info(requester, target)
 }
 
-async fn build_info_service_account_resp<T: IamStore>(
-    iam_store: &rustfs_iam::sys::IamSys<T>,
-    account: &StoredCredentials,
+fn build_info_service_account_resp<'a, T: IamStore>(
+    iam_store: &'a rustfs_iam::sys::IamSys<T>,
+    account: &'a StoredCredentials,
     session_policy: Option<rustfs_policy::policy::Policy>,
-) -> S3Result<InfoServiceAccountResp> {
-    access_key_identity::build_info_service_account_resp(iam_store, account, session_policy).await
+) -> BoxFuture<'a, S3Result<InfoServiceAccountResp>> {
+    Box::pin(async move { access_key_identity::build_info_service_account_resp(iam_store, account, session_policy).await })
 }
 
 pub struct UpdateServiceAccount {}

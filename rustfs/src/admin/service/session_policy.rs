@@ -107,6 +107,69 @@ mod tests {
     }
 
     #[test]
+    fn session_policy_accepts_standard_kms_arn() {
+        for (kms_arn, expected_canonical) in [
+            ("arn:aws:kms:us-east-1:123456789012:key/*", "arn:aws:kms:::key/*"),
+            ("arn:aws:kms:*:*:key/*", "arn:aws:kms:::key/*"),
+            ("arn:aws-cn:kms:cn-north-1:123456789012:key/app-key", "arn:aws:kms:::key/app-key"),
+            (
+                "arn:aws-us-gov:kms:us-gov-west-1:123456789012:alias/myalias",
+                "arn:aws:kms:::alias/myalias",
+            ),
+            ("arn:aws:kms:::key/*", "arn:aws:kms:::key/*"),
+        ] {
+            let input = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": ["s3:GetObject", "s3:PutObject"],
+                        "Resource": ["arn:aws:s3:::warehouse/*"]
+                    },
+                    {
+                        "Effect": "Allow",
+                        "Action": ["kms:Decrypt", "kms:GenerateDataKey"],
+                        "Resource": [kms_arn]
+                    }
+                ]
+            });
+
+            let mut claims = HashMap::new();
+            populate_session_policy(&mut claims, &input.to_string())
+                .expect("session policy with standard KMS ARN should be accepted");
+
+            let encoded = claims[SESSION_POLICY_NAME].as_str().expect("encoded session policy");
+            let decoded = base64_simd::URL_SAFE_NO_PAD
+                .decode_to_vec(encoded.as_bytes())
+                .expect("base64url claim");
+            let json: Value = serde_json::from_slice(&decoded).expect("JSON claim");
+            assert_eq!(
+                json["Statement"][1]["Resource"][0].as_str(),
+                Some(expected_canonical),
+                "stored session policy should normalize {kms_arn} to {expected_canonical}"
+            );
+            let policy = Policy::parse_config(&decoded).expect("claim must be readable by the IAM policy parser");
+            assert_eq!(policy.statements.len(), 2);
+        }
+
+        let malformed = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": ["kms:Decrypt"],
+                    "Resource": ["arn:aws:kms:us-east-1:not-an-account:key/*"]
+                }
+            ]
+        });
+        let mut claims = HashMap::new();
+        let error = populate_session_policy(&mut claims, &malformed.to_string())
+            .expect_err("malformed KMS ARN in session policy must be rejected");
+        assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+        assert!(claims.is_empty());
+    }
+
+    #[test]
     fn invalid_policy_is_rejected_as_invalid_request() {
         for input in [
             "not-json",

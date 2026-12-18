@@ -26,11 +26,16 @@
 //! An operation the table serves with no row is denied.
 
 use super::stack::{OriginalS3Authority, OriginalS3Path};
-use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
+use crate::app::{DirectEnvelopeParts, EarlyHandoffEnvelopeParts, RequestCredentials, RequestEnvelope, RequestHead};
 use crate::auth::{get_session_token, keystone_is_owner};
 use crate::runtime_sources::ServerContextSlot;
-use crate::server::gateway_handlers::{OperationTable, metadata_listing, serves};
-use crate::server::gateway_stack::{AuthorizedReadProof, EarlyAuthHandoff, OwnedKeystoneIdentity};
+use crate::server::gateway_handlers::{
+    OperationTable,
+    bucket_config_delete::{self, DeleteBucketLogging, DeleteBucketNotificationConfiguration},
+    bucket_engine::{self, BucketEngineOperation},
+    metadata_listing, serves,
+};
+use crate::server::gateway_stack::{AuthorizedReadProof, EarlyAuthHandoff, EarlyEnvelopeParts, OwnedKeystoneIdentity};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::access::access_owned::bucket_core::authorize_delete_bucket;
 use crate::storage_api::server::http::access::access_owned::object_commit::{has_non_empty_request_tags, write_tagging_action};
@@ -51,7 +56,9 @@ use crate::storage_api::server::http::access::{
     versioned_read_action, versioned_tagging_action,
 };
 use crate::storage_api::server::http::request_context::RequestContext;
-use http::{Extensions, HeaderMap, Method, Uri};
+#[cfg(test)]
+use http::Extensions;
+use http::{HeaderMap, Method, Uri};
 use rustfs_gateway::RequestContext as GatewayRequestContext;
 use rustfs_gateway::dto;
 use rustfs_gateway::{
@@ -116,7 +123,10 @@ impl Authorizer for EarlyAuthorizer {
 impl EarlyAuthorizer {
     async fn decide_route(&self, context: &GatewayRequestContext<'_>, request: &AuthzRequest<'_>) -> Decision {
         let operation = request.operation;
-        let served = serves(self.table, operation) || metadata_listing::NAMES.contains(&operation);
+        let served = serves(self.table, operation)
+            || metadata_listing::NAMES.contains(&operation)
+            || bucket_config_delete::NAMES.contains(&operation)
+            || bucket_engine::NAMES.contains(&operation);
         if let Some(decision) = decision_before_evaluation(served, operation) {
             return decision;
         }
@@ -148,7 +158,7 @@ impl EarlyAuthorizer {
         if !matches!(prepared.caller, Caller::Anonymous) && policy_plugin_ready() {
             // An active OPA plugin is an external HTTP webhook evaluated once per check in the
             // handler, after request body/tag validation and without duplicate outbound queries.
-            handoff_early_auth(context, &self.server_ctx, &mut prepared, raw_query.is_empty(), None);
+            handoff_early_auth(context, &self.server_ctx, prepared, raw_query.is_empty(), None);
             return Decision::Allow;
         }
         // Capture the migration source generation before policy evaluation, matching
@@ -167,7 +177,7 @@ impl EarlyAuthorizer {
         let eval_result = evaluate(&mut route, eval, bucket, key, version.as_deref()).await;
         if eval_result.is_ok() {
             let read_proof = build_authorized_read_proof(eval, &prepared.envelope, bucket, key, version, odm_read_generation);
-            handoff_early_auth(context, &self.server_ctx, &mut prepared, raw_query.is_empty(), read_proof);
+            handoff_early_auth(context, &self.server_ctx, prepared, raw_query.is_empty(), read_proof);
         }
         decision_of(eval_result)
     }
@@ -206,20 +216,27 @@ fn build_authorized_read_proof(
 fn handoff_early_auth(
     context: &GatewayRequestContext<'_>,
     server_ctx: &Arc<ServerContextSlot>,
-    prepared: &mut PreparedRequest,
+    prepared: PreparedRequest,
     unmodified_headers: bool,
     authorized_read: Option<AuthorizedReadProof>,
 ) {
     let Some(handoff) = context.server_extensions().get::<EarlyAuthHandoff>() else {
         return;
     };
-    let access_key = match &prepared.caller {
+    let access_key = match prepared.caller {
         Caller::Anonymous => None,
-        Caller::Signed { access_key } => Some(access_key.clone()),
+        Caller::Signed { access_key } => Some(access_key),
         // Keystone requests skip the handoff slot; `admit` validates the host-verified identity directly.
         Caller::Keystone { .. } => return,
     };
-    let Some(mut req_info) = prepared.envelope.req_info().cloned() else {
+    let EarlyHandoffEnvelopeParts {
+        req_info: Some(mut req_info),
+        headers: raw_headers,
+        request_context,
+        region,
+        service,
+    } = prepared.envelope.into_early_handoff_parts()
+    else {
         return;
     };
     req_info.bucket = None;
@@ -229,13 +246,18 @@ fn handoff_early_auth(
     // When `raw_query` is empty, `hoist_signed_query_params` is a no-op so `prepared.envelope`
     // still holds the exact wire headers built from `header_view.iter_raw()`. Moving it into the
     // handoff avoids cloning the entire HeaderMap a second time in `RequestEnvelope::from_gateway`.
-    let headers = unmodified_headers.then(|| std::mem::take(prepared.envelope.headers_mut()));
+    let envelope_parts = EarlyEnvelopeParts {
+        headers: unmodified_headers.then_some(raw_headers),
+        request_context,
+        region,
+        service,
+    };
     handoff.store(
         Arc::as_ptr(server_ctx) as usize,
         access_key,
-        prepared.session_token.clone(),
+        prepared.session_token,
         req_info,
-        headers,
+        envelope_parts,
         authorized_read,
     );
 }
@@ -290,14 +312,16 @@ fn prepare_request(
             Some(RequestCredentials::without_secret_key(credentials.access_key.clone(), None))
         }
     };
-    let mut extensions = Extensions::new();
-    copy_extension::<Option<RemoteAddr>>(context, &mut extensions);
-    copy_extension::<ClientInfo>(context, &mut extensions);
-    copy_extension::<NativeTlsTransport>(context, &mut extensions);
-    copy_extension::<RequestContext>(context, &mut extensions);
-    extensions.insert(Arc::clone(server_ctx));
-    AccessMarkers::new(request.operation, verified_signature(context.auth_scheme(), &headers, raw_query))
-        .install(&mut extensions);
+    let transport = context.server_extensions();
+    let parts = DirectEnvelopeParts {
+        remote_addr: transport.get::<Option<RemoteAddr>>().and_then(|addr| addr.map(|peer| peer.0)),
+        client_info: transport.get::<ClientInfo>().cloned(),
+        native_tls_transport: transport.get::<NativeTlsTransport>().map(|tls| tls.0),
+        request_context: transport.get::<RequestContext>().cloned(),
+        server_context: Some(Arc::clone(server_ctx)),
+        body_read_control: None,
+        markers: AccessMarkers::new(request.operation, verified_signature(context.auth_scheme(), &headers, raw_query)),
+    };
     let scope = context.verified_scope();
     let head = RequestHead {
         method: Method::GET,
@@ -308,7 +332,7 @@ fn prepare_request(
         service: scope.map(|scope| scope.service().to_owned()),
     };
     Ok(PreparedRequest {
-        envelope: RequestEnvelope::from_parts(head, extensions),
+        envelope: RequestEnvelope::from_direct_parts(head, parts),
         caller,
         session_token,
     })
@@ -413,15 +437,6 @@ fn request_uri(original_path: Option<&OriginalS3Path>, raw_query: &str) -> Resul
     http::uri::PathAndQuery::try_from(format!("{path}?{raw_query}"))
         .map(Uri::from)
         .map_err(|_| ())
-}
-
-fn copy_extension<T>(context: &GatewayRequestContext<'_>, extensions: &mut Extensions)
-where
-    T: Clone + Send + Sync + 'static,
-{
-    if let Some(value) = context.server_extensions().get::<T>() {
-        extensions.insert(value.clone());
-    }
 }
 
 fn arm(route: &mut RouteRequest<'_>, action: Action) {
@@ -802,6 +817,9 @@ impl AuthorizationRequest for RouteRequest<'_> {
     fn audit_denial(&self, auditor: &DenialAuditor, action: &Action, reason: &'static str) {
         AuthorizationRequest::audit_denial(self.inner, auditor, action, reason);
     }
+    fn as_dyn_mut(&mut self) -> &mut dyn AuthorizationRequest {
+        self
+    }
 }
 
 /// How much of the legacy hook this gate runs.
@@ -896,7 +914,9 @@ fn authorization_row(operation: &str) -> Option<Row> {
         | dto::PutObjectLegalHold::NAME
         | dto::PutObjectRetention::NAME
         | dto::CopyObject::NAME
-        | dto::UploadPartCopy::NAME => Row::Remainder,
+        | dto::UploadPartCopy::NAME
+        // The action is the one the bound engine declares for the named operation.
+        | BucketEngineOperation::NAME => Row::Remainder,
         dto::PutObject::NAME => Row::Partial(Eval::PutObject),
         dto::DeleteObject::NAME => Row::Partial(Eval::DeleteObject),
         dto::RestoreObject::NAME => Row::Partial(Eval::RestoreObject),
@@ -916,7 +936,7 @@ fn authorization_row(operation: &str) -> Option<Row> {
             Row::Full(Eval::Bucket(S3Action::GetBucketPolicyAction))
         }
         dto::GetBucketLogging::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketLoggingAction)),
-        dto::PutBucketLogging::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketLoggingAction)),
+        dto::PutBucketLogging::NAME | DeleteBucketLogging::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketLoggingAction)),
         dto::PutBucketAccelerateConfiguration::NAME
         | dto::PutBucketRequestPayment::NAME
         | dto::PutBucketWebsite::NAME
@@ -931,7 +951,9 @@ fn authorization_row(operation: &str) -> Option<Row> {
         dto::GetBucketAcl::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketAclAction)),
         dto::PutBucketAcl::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketAclAction)),
         dto::GetBucketNotificationConfiguration::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketNotificationAction)),
-        dto::PutBucketNotificationConfiguration::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketNotificationAction)),
+        dto::PutBucketNotificationConfiguration::NAME | DeleteBucketNotificationConfiguration::NAME => {
+            Row::Full(Eval::Bucket(S3Action::PutBucketNotificationAction))
+        }
         dto::GetBucketCors::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketCorsAction)),
         dto::PutBucketCors::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketCorsAction)),
         dto::DeleteBucketCors::NAME => Row::Full(Eval::Bucket(S3Action::DeleteBucketCorsAction)),
@@ -1148,6 +1170,7 @@ mod tests {
             dto::PutObjectRetention::NAME,
             dto::CopyObject::NAME,
             dto::UploadPartCopy::NAME,
+            BucketEngineOperation::NAME,
             dto::PutObject::NAME,
             dto::DeleteObject::NAME,
             dto::RestoreObject::NAME,
@@ -1167,6 +1190,8 @@ mod tests {
     fn every_served_operation_has_the_pinned_authorization_class() {
         let mut served: Vec<&str> = rows(OPERATIONS).map(|row| row.name).collect();
         served.extend(metadata_listing::NAMES);
+        served.extend(bucket_config_delete::NAMES);
+        served.extend(bucket_engine::NAMES);
         let served_set: BTreeSet<&str> = served.iter().copied().collect();
         assert_eq!(served.len(), served_set.len(), "an operation is served twice");
 

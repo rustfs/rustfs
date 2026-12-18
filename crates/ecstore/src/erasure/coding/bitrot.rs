@@ -14,7 +14,7 @@
 
 use crate::disk::error::Error as DiskError;
 use crate::erasure::codec::buffer_pool::{get_ec_buffer, return_ec_buffer};
-use crate::erasure::codec::shard_buf::ShardAppend;
+use crate::erasure::codec::shard_buf::{ShardAppend, ShardBuf};
 use pin_project_lite::pin_project;
 use rustfs_utils::{HashAlgorithm, LogThrottle};
 use std::future::poll_fn;
@@ -68,6 +68,12 @@ pub trait ShardSource: AsyncRead + Send + Sync + Unpin {
     /// an `AsyncRead` of `n` bytes would have done, so the two can be mixed.
     fn try_take_block(&mut self, _n: usize) -> Option<bytes::Bytes> {
         None
+    }
+
+    /// Like `try_take_block`, but a deferred reader can first finish opening its source.
+    /// A short or streaming source must return `None` without consuming bytes.
+    fn poll_take_block(&mut self, _cx: &mut Context<'_>, n: usize) -> Poll<std::io::Result<Option<bytes::Bytes>>> {
+        Poll::Ready(Ok(self.try_take_block(n)))
     }
 
     /// Polls one owned chunk when the source supports chunk handoff.
@@ -486,8 +492,6 @@ fn join_error(error: tokio::task::JoinError) -> std::io::Error {
     std::io::Error::other(error)
 }
 
-/// Verifies an owned frame (`hash || data`) on the blocking pool and returns
-/// the verification time; the caller still owns `frame` through the clone.
 /// Verifies an owned frame (`hash || data`) on the blocking pool and appends
 /// its data to `out` there, so the 4 MiB copy runs beside the hash on a
 /// blocking thread instead of serializing with the other shards of the
@@ -647,6 +651,68 @@ where
         Ok(count)
     }
 
+    /// Return verified shard data, sharing its payload when it is one owned
+    /// frame. Streaming sources and multi-frame reads use the ordinary decoder.
+    pub(crate) async fn read_verified_shard(&mut self, want: usize) -> std::io::Result<bytes::Bytes> {
+        if let Some(data) = self.try_verified_frame(want).await? {
+            return Ok(data);
+        }
+
+        let mut data = Vec::new();
+        self.read_appending(&mut data, want).await?;
+        Ok(bytes::Bytes::from(data))
+    }
+
+    pub(crate) fn shareable_source(&self) -> Option<&R> {
+        (self.memory_budget.is_none()
+            && self.frame_size == self.shard_size
+            && self.hash_algo.size() != 0
+            && !rustfs_io_metrics::get_stage_metrics_enabled())
+        .then_some(&self.inner)
+    }
+
+    pub(super) async fn read_shard_buffer(&mut self, out: &mut ShardBuf, want: usize) -> std::io::Result<usize> {
+        // Preserve registered arena placement, instrumented paths, and the
+        // existing memory accounting for background and streaming readers.
+        if !out.is_arena()
+            && self.shareable_source().is_some()
+            && let Some(frame) = self.try_verified_frame(want).await?
+        {
+            out.append_verified(frame);
+            return Ok(want);
+        }
+        self.read_appending(out, want).await
+    }
+
+    async fn try_verified_frame(&mut self, want: usize) -> std::io::Result<Option<bytes::Bytes>> {
+        if want <= self.frame_size {
+            self.begin_read(want)?;
+            let hash_size = self.hash_algo.size();
+            if let Some(frame) = poll_fn(|cx| self.inner.poll_take_block(cx, hash_size + want)).await? {
+                self.last_frame_count = 1;
+                let (frame, verify) = if should_offload_verify(self.skip_verify, frame.len()) {
+                    let algo = self.hash_algo.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let (_, verify) = split_and_verify(&algo, false, &frame)?;
+                        Ok::<_, std::io::Error>((frame, verify))
+                    })
+                    .await
+                    .map_err(join_error)??
+                } else {
+                    let (_, verify) = split_and_verify(&self.hash_algo, self.skip_verify, &frame)?;
+                    (frame, verify)
+                };
+                let data = frame.slice(hash_size..);
+                if let Some(integrity) = &mut self.integrity {
+                    integrity.verify(&data).await?;
+                }
+                self.last_verify_duration = verify;
+                return Ok(Some(data));
+            }
+        }
+        Ok(None)
+    }
+
     async fn read_appending_frame<B: ShardAppend>(&mut self, out: &mut B, want: usize) -> std::io::Result<usize> {
         use bytes::BufMut as _;
         use tokio::io::AsyncReadExt as _;
@@ -768,11 +834,11 @@ where
         };
         if handed_off {
             if self.chunks.len() == 1 && self.buf.is_empty() {
-                let block = &self.chunks[0];
+                let block = self.chunks.pop().expect("one complete frame is available");
                 let verify = if should_offload_verify(self.skip_verify, block.len()) {
-                    verify_and_append_off_thread(&self.hash_algo, block.clone(), hash_size, out).await?
+                    verify_and_append_off_thread(&self.hash_algo, block, hash_size, out).await?
                 } else {
-                    let verify = split_and_verify(&self.hash_algo, self.skip_verify, block)?.1;
+                    let verify = split_and_verify(&self.hash_algo, self.skip_verify, &block)?.1;
                     out.extend_from_slice(&block[hash_size..]);
                     verify
                 };
@@ -1002,7 +1068,7 @@ where
             );
         }
 
-        write_all_vectored_slices(&mut self.inner, &slices).await?;
+        write_all_vectored_slices(&mut self.inner, &mut slices).await?;
         if frames.last().is_some_and(|frame| frame.len() < self.shard_size) {
             self.finished = true;
         }
@@ -1050,7 +1116,7 @@ where
             slice_count += 1;
         }
 
-        write_all_vectored_slices(&mut self.inner, &slices[..slice_count]).await?;
+        write_all_vectored_slices(&mut self.inner, &mut slices[..slice_count]).await?;
         if frames.last().is_some_and(|frame| frame.len() < self.shard_size) {
             self.finished = true;
         }
@@ -1138,91 +1204,26 @@ where
     Ok(())
 }
 
-/// Complete a vectored write even when the sink accepts only a prefix of the
-/// supplied slices.  This is the multi-frame counterpart of
-/// [`write_all_vectored`].
-async fn write_all_vectored_slices<W>(writer: &mut W, slices: &[IoSlice<'_>]) -> std::io::Result<()>
+/// Complete a multi-frame write by advancing the caller's slice descriptors.
+async fn write_all_vectored_slices<W>(writer: &mut W, mut slices: &mut [IoSlice<'_>]) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    if slices.len() <= MAX_STACK_BITROT_SLICES {
-        let mut offsets = [0usize; MAX_STACK_BITROT_SLICES];
-        let mut first = 0usize;
-        while first < slices.len() {
-            let mut pending = [IoSlice::new(&[]); MAX_STACK_BITROT_SLICES];
-            let mut pending_count = 0usize;
-            for (index, slice) in slices[first..].iter().enumerate() {
-                let offset = offsets[first + index];
-                if offset < slice.len() {
-                    pending[pending_count] = IoSlice::new(&slice[offset..]);
-                    pending_count += 1;
-                }
-            }
-            if pending_count == 0 {
-                break;
-            }
-            let written = writer.write_vectored(&pending[..pending_count]).await?;
-            if written == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write bitrot frames"));
-            }
-
-            let mut remaining = written;
-            for index in first..slices.len() {
-                let available = slices[index].len().saturating_sub(offsets[index]);
-                let consumed = available.min(remaining);
-                offsets[index] += consumed;
-                remaining -= consumed;
-                if remaining == 0 {
-                    break;
-                }
-            }
-            while first < slices.len() && offsets[first] == slices[first].len() {
-                first += 1;
-            }
-        }
-        return Ok(());
-    }
-
-    let mut offsets = vec![0usize; slices.len()];
-    let mut pending = Vec::with_capacity(slices.len());
-    let mut first = 0usize;
-    while first < slices.len() {
-        pending.clear();
-        for (index, slice) in slices[first..].iter().enumerate() {
-            let offset = offsets[first + index];
-            if offset < slice.len() {
-                pending.push(IoSlice::new(&slice[offset..]));
-            }
-        }
-        if pending.is_empty() {
-            break;
-        }
-        let written = writer.write_vectored(&pending).await?;
+    IoSlice::advance_slices(&mut slices, 0);
+    while !slices.is_empty() {
+        let written = writer.write_vectored(slices).await?;
         if written == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write bitrot frames"));
         }
-
-        let mut remaining = written;
-        for index in first..slices.len() {
-            let available = slices[index].len().saturating_sub(offsets[index]);
-            let consumed = available.min(remaining);
-            offsets[index] += consumed;
-            remaining -= consumed;
-            if remaining == 0 {
-                break;
-            }
-        }
-        while first < slices.len() && offsets[first] == slices[first].len() {
-            first += 1;
-        }
+        IoSlice::advance_slices(&mut slices, written);
     }
     Ok(())
 }
 
 /// On-disk size of a shard file for a part of `size` data bytes.
 ///
-/// This is a byte-for-byte port of MinIO's `bitrotShardFileSize` and encodes
-/// MinIO's per-algorithm bitrot layout, NOT a uniform "one hash per block" rule:
+/// For compatibility with MinIO shard files, the size calculation depends on
+/// where the algorithm stores its checksums.
 ///
 /// - `HighwayHash256S` / `HighwayHash256SLegacy` are the *streaming* variants.
 ///   They use interleaved per-block bitrot: every `shard_size` block on disk is
@@ -2784,25 +2785,25 @@ mod tests {
             let chunks: Vec<Vec<u8>> = (0..count)
                 .map(|index| vec![b'a' + (index % 26) as u8; index % 3 + 1])
                 .collect();
-            let slices: Vec<IoSlice<'_>> = chunks.iter().map(|chunk| IoSlice::new(chunk)).collect();
+            let mut slices: Vec<IoSlice<'_>> = chunks.iter().map(|chunk| IoSlice::new(chunk)).collect();
             let expected: Vec<u8> = chunks.iter().flatten().copied().collect();
             let mut writer = LimitedVectoredWriter {
                 max_write: 5,
                 writes: Vec::new(),
             };
 
-            write_all_vectored_slices(&mut writer, &slices)
+            write_all_vectored_slices(&mut writer, &mut slices)
                 .await
                 .expect("partial vectored writes should be completed");
             assert_eq!(writer.writes, expected, "slice count {count}");
         }
 
-        let slices = [IoSlice::new(b"hash"), IoSlice::new(b"payload")];
+        let mut slices = [IoSlice::new(&[]), IoSlice::new(b"hash"), IoSlice::new(b"payload")];
         let mut zero_writer = LimitedVectoredWriter {
             max_write: 0,
             writes: Vec::new(),
         };
-        let err = write_all_vectored_slices(&mut zero_writer, &slices)
+        let err = write_all_vectored_slices(&mut zero_writer, &mut slices)
             .await
             .expect_err("zero-byte vectored writes must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
@@ -3225,6 +3226,30 @@ mod tests {
             assert_eq!(via_read, via_append, "{algo:?}: bytes must be identical");
             assert_eq!(via_append, data, "{algo:?}: and equal to what was written");
         }
+    }
+
+    #[tokio::test]
+    async fn verified_shard_shares_owned_payload_and_checks_its_hash() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        let data = [0x57u8; 64];
+        let frame = encode_one_block(&data, data.len(), algo.clone()).await;
+        for shard_size in [data.len(), 2 * data.len()] {
+            let encoded = bytes::Bytes::from(frame.clone());
+            let expected = encoded.slice(algo.size()..);
+            let mut reader = BitrotReader::new_with_frame_size(Cursor::new(encoded), shard_size, data.len(), algo.clone(), false);
+            let result = reader.read_verified_shard(data.len()).await.expect("verified owned payload");
+            assert_eq!(result.as_ref(), data);
+            assert_eq!(result.as_ptr(), expected.as_ptr(), "output reuses the frame allocation");
+        }
+
+        let mut damaged = frame;
+        damaged[algo.size()] ^= 1;
+        let mut reader = BitrotReader::new(Cursor::new(bytes::Bytes::from(damaged)), data.len(), algo, false);
+        let error = reader
+            .read_verified_shard(data.len())
+            .await
+            .expect_err("owned handoff still verifies bitrot");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]
@@ -3739,6 +3764,29 @@ mod tests {
             .expect("fragmented shard must verify");
 
         assert_eq!(output, data);
+    }
+
+    #[tokio::test]
+    async fn chunked_handoff_releases_each_complete_frame_after_verification() {
+        const SHARD: usize = rustfs_config::DEFAULT_BITROT_VERIFY_OFFLOAD_MIN_BYTES;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let mut encoded = Vec::new();
+        {
+            let mut writer = BitrotWriter::new(&mut encoded, SHARD, algo.clone());
+            for byte in [9u8, 17] {
+                writer.write(&vec![byte; SHARD]).await.expect("write frame");
+            }
+        }
+        let frame_size = SHARD + algo.size();
+        let mut reader = BitrotReader::new(FragmentedSource::new(encoded, &[frame_size]), SHARD, algo, false);
+        let mut output = Vec::with_capacity(SHARD);
+        for expected in [9u8, 17] {
+            assert_eq!(reader.read_appending(&mut output, SHARD).await.expect("verify frame"), SHARD);
+            assert_eq!(output.len(), SHARD);
+            assert!(output.iter().all(|byte| *byte == expected));
+            assert!(reader.chunks.is_empty(), "the completed frame should leave the handoff buffer");
+            output.clear();
+        }
     }
 
     #[tokio::test]

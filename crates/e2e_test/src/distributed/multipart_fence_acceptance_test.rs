@@ -16,7 +16,7 @@ use super::harness::{
     TestResult, assert_object_bytes, cluster_admin_ok, configure_node_logs, payload_for, retrying_put, sha256_hex, unique_bucket,
     wait_until,
 };
-use crate::common::{ClusterTopology, RustFSTestClusterEnvironment};
+use crate::common::{ClusterTopology, RustFSTestClusterEnvironment, upgrade_volume_url_path};
 use crate::rpc_fault_proxy::{RpcFaultProxy, RpcPause};
 use crate::storage_api::multipart_fence_acceptance::{LOCK_DIAGNOSTICS_FILTER, RUSTFS_META_MULTIPART_BUCKET};
 use aws_sdk_s3::{
@@ -34,13 +34,15 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 const DEADLINE: Duration = Duration::from_secs(45);
+// Abort can fall back to a durable marker quorum if native cleanup cannot reach quorum.
+const ABORT_VOTES: &[&str] = &["RecoverMultipartSource", "WriteAll"];
 
 async fn fixture(
     drives_per_node: usize,
     storage_class: &str,
     lock_diagnostics: bool,
 ) -> TestResult<(RustFSTestClusterEnvironment, Vec<RpcFaultProxy>, Vec<Client>, String)> {
-    fixture_from_binary(drives_per_node, storage_class, None, lock_diagnostics).await
+    fixture_from_binary(drives_per_node, storage_class, None, lock_diagnostics, "2", None).await
 }
 
 async fn fixture_from_binary(
@@ -48,6 +50,8 @@ async fn fixture_from_binary(
     storage_class: &str,
     binary: Option<&std::path::Path>,
     lock_diagnostics: bool,
+    metadata_timeout_secs: &str,
+    rpc_timeout_secs: Option<&str>,
 ) -> TestResult<(RustFSTestClusterEnvironment, Vec<RpcFaultProxy>, Vec<Client>, String)> {
     let mut cluster =
         RustFSTestClusterEnvironment::with_topology(ClusterTopology::single_pool_multidrive(4, drives_per_node)).await?;
@@ -64,7 +68,7 @@ async fn fixture_from_binary(
             volumes.extend(
                 node.data_dirs
                     .iter()
-                    .map(|root| format!("http://localhost:{}{root}", address.port())),
+                    .map(|root| format!("http://localhost:{}{}", address.port(), upgrade_volume_url_path(root))),
             );
         }
         cluster.set_env("RUSTFS_VOLUMES", volumes.join(" "));
@@ -72,7 +76,7 @@ async fn fixture_from_binary(
     let fault_budgets = [
         ("RUSTFS_OBJECT_LOCK_ACQUIRE_TIMEOUT", "5"),
         ("RUSTFS_OBJECT_LOCK_RPC_TIMEOUT_MS", "3000"),
-        ("RUSTFS_DRIVE_METADATA_TIMEOUT_SECS", "2"),
+        ("RUSTFS_DRIVE_METADATA_TIMEOUT_SECS", metadata_timeout_secs),
         ("RUSTFS_DRIVE_MAX_TIMEOUT_DURATION", "5"),
     ];
     if binary.is_none() {
@@ -91,6 +95,9 @@ async fn fixture_from_binary(
         ("RUST_LOG", "warn"),
     ] {
         cluster.set_env(name, value);
+    }
+    if let Some(timeout) = rpc_timeout_secs {
+        cluster.set_env(rustfs_config::ENV_INTERNODE_RPC_TIMEOUT_SECS, timeout);
     }
     if lock_diagnostics {
         cluster.set_env("RUST_LOG", LOCK_DIAGNOSTICS_FILTER);
@@ -756,7 +763,7 @@ async fn verify_create_after_fault(
             // native Abort with 503 without retiring heads or creating directories.
             let subquorum_pauses = proxies[1..3]
                 .iter()
-                .map(|proxy| proxy.pause(&["RecoverMultipartSource"], usize::MAX, None))
+                .map(|proxy| proxy.pause(ABORT_VOTES, usize::MAX, None))
                 .collect::<Result<Vec<_>, _>>()?;
             let subquorum_err = tokio::time::timeout(
                 DEADLINE,
@@ -852,7 +859,7 @@ async fn verify_create_after_fault(
             );
             let subquorum_pauses = proxies[1..3]
                 .iter()
-                .map(|proxy| proxy.pause(&["RecoverMultipartSource"], usize::MAX, None))
+                .map(|proxy| proxy.pause(ABORT_VOTES, usize::MAX, None))
                 .collect::<Result<Vec<_>, _>>()?;
             let subquorum_err = tokio::time::timeout(
                 DEADLINE,
@@ -1067,10 +1074,9 @@ async fn phase_quorum_matrix(
                         "RenameDataAtIncarnation",
                         "RenameDataWithQuotaFence",
                     ],
-                    // The proxy strictly decodes RecoverMultipartSource and
-                    // matches only DeleteAborted at the exact root below.
+                    // Gate native deletes and fallback marker writes for this upload.
                     // Inspect/Prepare/Commit pass before this closure cut.
-                    "abort" => &["Delete", "RecoverMultipartSource"],
+                    "abort" => &["Delete", "RecoverMultipartSource", "WriteAll"],
                     _ => unreachable!(),
                 }
             };
@@ -1249,6 +1255,31 @@ async fn phase_quorum_matrix(
                     // Uncertified legacy authority has a separate regression.
                     for root in abort_roots.iter().filter(|root| root.exists()) {
                         assert!(!root.join("xl.meta").try_exists()?, "certified Abort must retire each surviving head");
+                    }
+                    if unavailable == unavailable_at_quorum {
+                        // A committed marker makes even a repeated Abort terminal.
+                        let error = clients[0]
+                            .abort_multipart_upload()
+                            .bucket(bucket)
+                            .key(&key)
+                            .upload_id(upload_id)
+                            .send()
+                            .await
+                            .expect_err("acknowledged Abort must remain terminal");
+                        assert_eq!(error.as_service_error().and_then(|err| err.meta().code()), Some("NoSuchUpload"));
+
+                        // Recreate the previous release's view with only native certificates.
+                        let mut markers = 0;
+                        for directory in cluster.nodes.iter().flat_map(|node| &node.data_dirs) {
+                            let marker = Path::new(directory).join(".rustfs.sys/multipart-aborted").join(&scope);
+                            if marker.try_exists()? {
+                                let record = std::fs::read_to_string(&marker)?;
+                                assert!(record.starts_with("aborted-committed-v1:") && record.ends_with(&scope));
+                                std::fs::remove_file(marker)?;
+                                markers += 1;
+                            }
+                        }
+                        assert_eq!(markers, available_votes);
                     }
                     abort_after_fault(&clients[0], bucket, &key, upload_id, false).await?;
                     assert!(abort_roots.iter().all(|root| !root.exists()));
@@ -1495,7 +1526,7 @@ async fn sixteen_shard_multipart_metadata_requires_twelve_votes() -> TestResult 
 #[tokio::test]
 async fn mixed_version_failed_complete_requires_current_coordinator_for_abort() -> TestResult {
     let previous = super::upgrade_test::source_binary()?;
-    let (mut cluster, mut proxies, clients, bucket) = fixture_from_binary(4, "EC:4", Some(&previous), false).await?;
+    let (mut cluster, mut proxies, clients, bucket) = fixture_from_binary(4, "EC:4", Some(&previous), false, "2", None).await?;
     assert!(
         proxies.is_empty(),
         "the genuine previous fleet boots and seeds through its normal direct transport"
@@ -1618,7 +1649,7 @@ async fn mixed_version_failed_complete_requires_current_coordinator_for_abort() 
         let expected: std::collections::HashSet<_> = peer
             .data_dirs
             .iter()
-            .map(|root| format!("http://localhost:{}{root}", address.port()))
+            .map(|root| format!("http://localhost:{}{}", address.port(), upgrade_volume_url_path(root)))
             .collect();
         assert_eq!(
             observer.unsupported_source_inspection_routes(),
@@ -1698,7 +1729,9 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
         capability_sha256: Option<[u8; 32]>,
         abort: Option<AbortRef>,
     }
-    let (mut cluster, proxies, clients, bucket) = fixture(4, "EC:4", false).await?;
+    // With one peer down, sequential RPCs to the paused peer can each consume
+    // the default 30s. Keep those faults inside the unchanged 45s S3 deadline.
+    let (mut cluster, proxies, clients, bucket) = fixture_from_binary(4, "EC:4", None, false, "2", Some("3")).await?;
     let key = "partial-abort";
     let committed = payload_for("committed-before-abort", 4096);
     clients[0]
@@ -1720,12 +1753,12 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
         .send()
         .await?;
     let path = upload_path_scope(&bucket, key, upload_id)?;
-    // Strict proxy decoding matches only DeleteAborted at this exact root.
+    // Withhold the same five votes from native deletes and fallback marker writes.
     // All sixteen sources close and bind the complete certificate first; only
     // then hold five deletes, leaving eleven responses below write quorum twelve.
     let pauses = vec![
-        proxies[1].pause(&["RecoverMultipartSource"], 1, Some(&path))?,
-        proxies[2].pause(&["RecoverMultipartSource"], usize::MAX, Some(&path))?,
+        proxies[1].pause(ABORT_VOTES, 1, Some(&path))?,
+        proxies[2].pause(ABORT_VOTES, usize::MAX, Some(&path))?,
     ];
     let request = clients[0]
         .abort_multipart_upload()
@@ -1838,7 +1871,7 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
     // up (3/4 nodes) while storage-plane verification drops to 8/16 < write_quorum
     // (12), rejecting cleanup with storage_write_quorum without mutating retained evidence.
     cluster.stop_node(3)?;
-    let subquorum_pause = proxies[2].pause(&["RecoverMultipartSource"], usize::MAX, None)?;
+    let subquorum_pause = proxies[2].pause(ABORT_VOTES, usize::MAX, None)?;
     let offline = tokio::time::timeout(
         DEADLINE,
         clients[0]
@@ -1851,6 +1884,10 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
     .await?
     .expect_err("sub-quorum participants cannot be replaced by the certificate");
     assert_unavailable(&offline, "storage_write_quorum", None);
+    assert!(
+        subquorum_pause.hits() >= 4,
+        "expected at least four withheld requests during sub-quorum Abort"
+    );
     subquorum_pause.discard_pending();
     drop(subquorum_pause);
     assert!(
@@ -1946,8 +1983,8 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
         .await?;
     let quorum_path = upload_path_scope(&bucket, quorum_key, quorum_upload_id)?;
     let quorum_pauses = vec![
-        proxies[1].pause(&["RecoverMultipartSource"], 1, Some(&quorum_path))?,
-        proxies[2].pause(&["RecoverMultipartSource"], usize::MAX, Some(&quorum_path))?,
+        proxies[1].pause(ABORT_VOTES, 1, Some(&quorum_path))?,
+        proxies[2].pause(ABORT_VOTES, usize::MAX, Some(&quorum_path))?,
     ];
     let quorum_req = clients[0]
         .abort_multipart_upload()
@@ -2173,11 +2210,12 @@ async fn late_part_packets_preserve_retired_and_fresh_uploads() -> TestResult {
                 "all selected peers originally own the acknowledged part"
             );
             let scope = upload_scope(upload_id)?;
-            // Retain only the original attempt; recovery of the same upload
-            // must be able to issue fresh settlement requests through the gate.
+            // A failed direct settlement retries the commit during recovery.
+            // Keep both packets, then let the later Abort recover the upload.
+            let attempts = if settles { 2 } else { 1 };
             let pauses = proxies[1..3]
                 .iter()
-                .map(|proxy| proxy.pause_late(&[method], 1, &scope))
+                .map(|proxy| proxy.pause_late(&[method], attempts, &scope))
                 .collect::<Result<Vec<_>, _>>()?;
             let replacement = clients[0]
                 .upload_part()
@@ -2192,8 +2230,8 @@ async fn late_part_packets_preserve_retired_and_fresh_uploads() -> TestResult {
                 .await??
                 .expect_err("two retained peers cannot acknowledge part replacement");
             assert_unavailable(&failure, "storage_write_quorum", None);
-            assert!(pauses.iter().all(|pause| pause.hits() == 1 && pause.responses() == 0));
-            let expected_actions = if settles { (1, 0) } else { (0, 0) };
+            assert!(pauses.iter().all(|pause| pause.hits() == attempts && pause.responses() == 0));
+            let expected_actions = if settles { (attempts, 0) } else { (0, 0) };
             assert!(
                 pauses.iter().all(|pause| pause.retained_settle_actions() == expected_actions),
                 "settlement capture must be a real Commit, not Rollback"
@@ -2305,7 +2343,8 @@ async fn late_part_packets_preserve_retired_and_fresh_uploads() -> TestResult {
             assert!(multipart_sources(&cluster, Some(&hash))?.is_empty());
             assert_no_uploads_after_fault(&clients, &bucket).await?;
             eprintln!(
-                "MPU late part: method={method}, recreate_bucket={recreate_bucket}, retired_roots=4, delivered=2, refused={}, successful_replies={}, fresh_sources_unchanged=4, verified_readers=4",
+                "MPU late part: method={method}, recreate_bucket={recreate_bucket}, retired_roots=4, delivered={}, refused={}, successful_replies={}, fresh_sources_unchanged=4, verified_readers=4",
+                pauses.iter().map(RpcPause::responses).sum::<usize>(),
                 pauses.iter().map(RpcPause::refused_mutations).sum::<usize>(),
                 pauses.iter().map(RpcPause::successful_mutation_replies).sum::<usize>()
             );
@@ -2335,11 +2374,24 @@ async fn cancelled_metadata_wait_releases_fence_for_bucket_recreation() -> TestR
     assert_no_uploads(&clients, &bucket).await
 }
 
+// The first exclusive vote queues on one canonical peer. Run the resend there
+// so both terminal coordinators must cross its RPC proxy, even under contention.
+// Match rustfs_lock's fnv1a_64_coordinator_index for this four-node, one-pool fixture.
+fn resend_nodes(upload_path: &str) -> [usize; 4] {
+    let hash = format!("pool-0:{RUSTFS_META_MULTIPART_BUCKET}/{upload_path}")
+        .bytes()
+        .fold(0xcbf29ce484222325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3));
+    let first = hash as usize % 4;
+    std::array::from_fn(|offset| (first + offset) % 4)
+}
+
 #[tokio::test]
 async fn part_resend_owner_serializes_complete_and_abort_after_client_cancellation() -> TestResult {
     use md5::{Digest as _, Md5};
 
-    let (cluster, proxies, clients, bucket) = fixture(1, "EC:2", false).await?;
+    // The observer counts lock responses. Keep the prepared part alive through
+    // the 3 s lock RPC budget and both terminal wait checks.
+    let (cluster, proxies, clients, bucket) = fixture_from_binary(1, "EC:2", None, false, "5", None).await?;
     for cancel_waiter in [false, true] {
         for complete in [false, true] {
             let key = format!("resend-{cancel_waiter}-{complete}");
@@ -2376,11 +2428,13 @@ async fn part_resend_owner_serializes_complete_and_abort_after_client_cancellati
                 .flat_map(|node| &node.data_dirs)
                 .map(|root| std::path::Path::new(root).join(".rustfs.sys/multipart").join(&path))
                 .collect::<Vec<_>>();
-            let pauses = proxies[1..]
+            let peers = resend_nodes(&path);
+            let [part, terminal_node, ..] = peers;
+            let pauses = peers[1..]
                 .iter()
-                .map(|proxy| proxy.pause(&["PreparePartTransaction"], usize::MAX, Some(&scope)))
+                .map(|&node| proxies[node].pause(&["PreparePartTransaction"], usize::MAX, Some(&scope)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let resend = clients[0]
+            let resend = clients[part]
                 .upload_part()
                 .bucket(&bucket)
                 .key(&key)
@@ -2399,8 +2453,8 @@ async fn part_resend_owner_serializes_complete_and_abort_after_client_cancellati
 
             // Observe a real upload-lock attempt on another coordinator, then
             // release this observer while the part transaction remains paused.
-            let admission = proxies[0].pause(&["Lock", "LockBatch"], usize::MAX, Some(&scope))?;
-            let client = clients[1].clone();
+            let admission = proxies[part].pause(&["Lock", "LockBatch"], usize::MAX, Some(&scope))?;
+            let client = clients[terminal_node].clone();
             let terminal_bucket = bucket.clone();
             let terminal_key = key.clone();
             let terminal_upload = upload_id.to_owned();
@@ -2538,11 +2592,13 @@ async fn simultaneous_resend_complete_and_abort(
             .flat_map(|node| &node.data_dirs)
             .map(|root| std::path::Path::new(root).join(".rustfs.sys/multipart").join(&path))
             .collect::<Vec<_>>();
-        let pauses = proxies[1..]
+        let peers = resend_nodes(&path);
+        let [part, complete_node, abort_node, _] = peers;
+        let pauses = peers[1..]
             .iter()
-            .map(|proxy| proxy.pause(&["PreparePartTransaction"], usize::MAX, Some(&scope)))
+            .map(|&node| proxies[node].pause(&["PreparePartTransaction"], usize::MAX, Some(&scope)))
             .collect::<Result<Vec<_>, _>>()?;
-        let resend = clients[0]
+        let resend = clients[part]
             .upload_part()
             .bucket(bucket)
             .key(&key)
@@ -2568,9 +2624,10 @@ async fn simultaneous_resend_complete_and_abort(
         // Ordered rows hold the loser's remote votes so partial lock grants
         // cannot prevent the winner from reaching its quorum.
         let held_locks = if let Some(complete_wins) = preferred_complete {
-            let loser = if complete_wins { 2 } else { 1 };
+            let loser = if complete_wins { abort_node } else { complete_node };
             let owner = proxies[loser].local_addr().to_string();
-            (0..4)
+            peers
+                .into_iter()
                 .filter(|node| *node != loser)
                 .map(|node| proxies[node].pause_upload_lock_owner(&scope, &owner))
                 .collect::<Result<Vec<_>, _>>()?
@@ -2578,7 +2635,7 @@ async fn simultaneous_resend_complete_and_abort(
             Vec::new()
         };
         let admission = if preferred_complete.is_none() {
-            let admission = proxies[0].pause_upload_locks(&scope)?;
+            let admission = proxies[part].pause_upload_locks(&scope)?;
             admission.release();
             Some(admission)
         } else {
@@ -2587,9 +2644,9 @@ async fn simultaneous_resend_complete_and_abort(
         let observer = admission
             .as_ref()
             .or_else(|| held_locks.first())
-            .expect("peer-zero lock observer");
+            .expect("part owner lock observer");
         let start = std::sync::Arc::new(tokio::sync::Barrier::new(3));
-        let complete_request = clients[1]
+        let complete_request = clients[complete_node]
             .complete_multipart_upload()
             .bucket(bucket)
             .key(&key)
@@ -2604,7 +2661,7 @@ async fn simultaneous_resend_complete_and_abort(
             complete_start.wait().await;
             complete_request.send().await
         });
-        let abort_request = clients[2]
+        let abort_request = clients[abort_node]
             .abort_multipart_upload()
             .bucket(bucket)
             .key(&key)
@@ -2616,7 +2673,7 @@ async fn simultaneous_resend_complete_and_abort(
         });
         start.wait().await;
         if let Some(complete_wins) = preferred_complete {
-            let winner = if complete_wins { 1 } else { 2 };
+            let winner = if complete_wins { complete_node } else { abort_node };
             let owner = proxies[winner].local_addr().to_string();
             wait_for_faults(&held_locks, &["Lock", "LockBatch"]).await?;
             wait_until(

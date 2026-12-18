@@ -57,10 +57,10 @@ impl FakeBackend {
     ) -> S3Result<TargetResponse<dto::GetObjectLockConfigurationOutput>> {
         let fault = request_fault(&req);
         apply_non_body_fault(fault.as_ref(), &self.control).await?;
-        let object_lock = lock(&self.store)
+        let (object_lock, default_retention) = lock(&self.store)
             .buckets
             .get(req.input.bucket.as_str())
-            .map(|bucket| bucket.object_lock)
+            .map(|bucket| (bucket.object_lock, bucket.default_retention))
             .ok_or_else(|| s3_error!(NoSuchBucket, "bucket does not exist"))?;
         if !object_lock {
             return Err(s3_error!(
@@ -72,7 +72,13 @@ impl FakeBackend {
             TargetResponse::new(dto::GetObjectLockConfigurationOutput {
                 object_lock_configuration: Some(dto::ObjectLockConfiguration {
                     object_lock_enabled: Some(dto::ObjectLockEnabled::ENABLED),
-                    ..Default::default()
+                    rule: default_retention.then(|| dto::ObjectLockRule {
+                        default_retention: Some(dto::DefaultRetention {
+                            mode: Some(dto::Mode::GOVERNANCE),
+                            days: Some(1),
+                            ..Default::default()
+                        }),
+                    }),
                 }),
             }),
             fault.as_ref(),
@@ -195,8 +201,11 @@ impl FakeBackend {
 
         let mut versions = Vec::new();
         let mut delete_markers = Vec::new();
+        // S3 lists each key's versions newest first, the current one with
+        // `IsLatest`; replica lookups on targets that mint their own ids
+        // depend on that order.
         'keys: for key in keys {
-            for version in bucket_state.objects[key].iter().rev() {
+            for (index, version) in bucket_state.objects[key].iter().enumerate() {
                 if versions.len() + delete_markers.len() >= max_keys {
                     break 'keys;
                 }
@@ -204,6 +213,7 @@ impl FakeBackend {
                     delete_markers.push(dto::DeleteMarkerEntry {
                         key: ObjectKey::new(key.clone()).map_err(S3Error::internal_error)?,
                         version_id: version.version_id.clone().into(),
+                        is_latest: index == 0,
                         last_modified: version.last_modified,
                         ..Default::default()
                     });
@@ -211,6 +221,7 @@ impl FakeBackend {
                     versions.push(dto::ObjectVersion {
                         key: ObjectKey::new(key.clone()).map_err(S3Error::internal_error)?,
                         version_id: version.version_id.clone().into(),
+                        is_latest: index == 0,
                         last_modified: version.last_modified,
                         e_tag: Some(ETag::from_stored(version.e_tag.clone())),
                         size: i64::try_from(version.body.len()).map_err(S3Error::internal_error)?,

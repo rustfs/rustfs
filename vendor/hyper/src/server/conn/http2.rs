@@ -120,6 +120,11 @@ impl<E> Builder<E> {
         }
     }
 
+    /// Returns the executor this builder was created with.
+    pub fn executor(&self) -> &E {
+        &self.exec
+    }
+
     /// Configures the maximum number of pending reset streams allowed before a GOAWAY will be sent.
     ///
     /// This will default to the default value set by the [`h2` crate](https://crates.io/crates/h2).
@@ -291,7 +296,7 @@ impl<E> Builder<E> {
 
     /// Set whether the `date` header should be included in HTTP responses.
     ///
-    /// Note that including the `date` header is recommended by RFC 7231.
+    /// Note that including the `date` header is recommended by RFC 9110.
     ///
     /// Default is true.
     pub fn auto_date_header(&mut self, enabled: bool) -> &mut Self {

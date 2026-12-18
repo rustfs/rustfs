@@ -108,21 +108,17 @@ fn set_object_max_versions_override_for_test(limit: Option<usize>) -> Option<usi
 }
 
 /// Returns the inline data map key for a version_id. "null" for null version.
-pub(crate) fn data_key_for_version(version_id: Option<Uuid>) -> String {
-    if version_id.is_none() || version_id == Some(Uuid::nil()) {
-        NULL_VERSION_ID.to_string()
-    } else {
-        version_id.unwrap_or_default().to_string()
+fn data_key_for_version(version_id: Option<Uuid>, buffer: &mut [u8; uuid::fmt::Hyphenated::LENGTH]) -> &str {
+    match version_id.filter(|id| !id.is_nil()) {
+        Some(id) => id.hyphenated().encode_lower(buffer),
+        None => NULL_VERSION_ID,
     }
 }
 
-#[cfg(test)]
-fn legacy_data_key_for_version(version_id: Option<Uuid>) -> Option<String> {
-    if version_id.is_none() || version_id == Some(Uuid::nil()) {
-        Some(Uuid::nil().to_string())
-    } else {
-        None
-    }
+fn legacy_data_key_for_version(version_id: Option<Uuid>) -> Option<&'static str> {
+    version_id
+        .is_none_or(|id| id.is_nil())
+        .then_some("00000000-0000-0000-0000-000000000000")
 }
 
 pub const TRANSITION_COMPLETE: &str = "complete";
@@ -163,6 +159,38 @@ mod version;
 
 pub use validation::{DetailedVersionStats, VersionStats};
 pub use version::*;
+
+/// Exact disk precondition and narrowly typed edit for an audited replica repair.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicaMetadataPatch {
+    pub data_dir: Uuid,
+    pub mod_time: OffsetDateTime,
+    pub expected_metadata: HashMap<String, String>,
+    pub expected_checksum: Option<Bytes>,
+    pub change: ReplicaMetadataChange,
+    pub phase: ReplicaMetadataPatchPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplicaMetadataPatchPhase {
+    Validate,
+    Apply,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ReplicaMetadataChange {
+    Tags { encoded: String, authored_timestamp: String },
+    Crc32 { artifact: String, checksum: Bytes },
+}
+
+/// Mirror the string metadata entries a live object's FileInfo exposes after
+/// persisting a newly restored checksum in the two binary metadata aliases.
+pub fn project_replica_checksum_metadata(metadata: &mut HashMap<String, String>, checksum: &[u8]) {
+    let value = std::str::from_utf8(checksum).unwrap_or_default().to_owned();
+    rustfs_utils::http::insert_str(metadata, SUFFIX_CRC, value);
+}
 
 // type ScanHeaderVersionFn = Box<dyn Fn(usize, &[u8], &[u8]) -> Result<()>>;
 
@@ -302,8 +330,56 @@ pub struct FileMeta {
     pub meta_ver: u8,
 }
 
-struct FileInfoDecodeOptions {
+/// A removed object can own inline bytes even when it has no data directory.
+#[derive(Clone, Copy, Debug)]
+pub struct VersionCleanup {
+    pub data_dir: Option<Uuid>,
+    version_id: Uuid,
+}
+
+impl VersionCleanup {
+    pub fn remove_inline(self, data: &mut InlineData) -> Result<bool> {
+        data.remove_pair(self.version_id, self.data_dir.unwrap_or(self.version_id), self.version_id.is_nil())
+    }
+}
+
+// The file body supplies its own timestamp. Only a historical lookup
+// needs the immediately newer version's time, even for a long history.
+enum SuccessorTime {
+    Canonical(i64),
+    Decoded(Option<OffsetDateTime>),
+}
+
+impl SuccessorTime {
+    fn decode(self) -> Result<Option<OffsetDateTime>> {
+        match self {
+            Self::Canonical(nanos) => FileMetaVersionHeader::canonical_mod_time(nanos),
+            Self::Decoded(time) => Ok(time),
+        }
+    }
+}
+
+struct FileInfoSelectionHeader {
+    version_id: Option<Uuid>,
+    free: bool,
+    mod_time: SuccessorTime,
+}
+
+impl From<&FileMetaVersionHeader> for FileInfoSelectionHeader {
+    fn from(header: &FileMetaVersionHeader) -> Self {
+        Self {
+            version_id: header.version_id,
+            free: header.free_version(),
+            mod_time: SuccessorTime::Decoded(header.mod_time),
+        }
+    }
+}
+
+const MAX_RETAINED_INLINE_METADATA: usize = 1024;
+
+struct FileInfoDecodeOptions<'a> {
     read_data: bool,
+    inline_owner: Option<&'a Bytes>,
     include_free_versions: bool,
     all_parts: bool,
     include_part_checksums: bool,
@@ -350,33 +426,114 @@ impl FileMeta {
     }
 
     fn find_inline_data_slice(inline_data: &[u8], version_id: Option<Uuid>) -> Result<Option<&[u8]>> {
-        if let Some(vid) = version_id.filter(|v| !v.is_nil()) {
-            let mut buf = Uuid::encode_buffer();
-            let key = vid.hyphenated().encode_lower(&mut buf);
-            InlineData::find_slice_in_raw(inline_data, key)
-        } else {
-            if let Some(data) = InlineData::find_slice_in_raw(inline_data, NULL_VERSION_ID)? {
-                return Ok(Some(data));
-            }
-            InlineData::find_slice_in_raw(inline_data, "00000000-0000-0000-0000-000000000000")
-        }
-    }
-
-    fn find_inline_data_in_slice(inline_data: &[u8], version_id: Option<Uuid>) -> Result<Option<Vec<u8>>> {
-        Ok(Self::find_inline_data_slice(inline_data, version_id)?.map(<[u8]>::to_vec))
+        let mut buf = [0; uuid::fmt::Hyphenated::LENGTH];
+        InlineData::find_slice_in_raw(
+            inline_data,
+            data_key_for_version(version_id, &mut buf),
+            legacy_data_key_for_version(version_id),
+        )
     }
 
     // Find version
     pub fn find_version(&self, vid: Option<Uuid>) -> Result<(usize, FileMetaVersion)> {
+        let index = self.find_version_index(vid).ok_or(Error::FileVersionNotFound)?;
+        Ok((index, self.get_idx(index)?))
+    }
+
+    /// Checks whether the first matching version body can be decoded.
+    pub fn has_decodable_version(&self, vid: Option<Uuid>) -> bool {
+        self.find_version_index(vid).is_some_and(|index| {
+            let version = &self.versions[index];
+            (version.header.version_type == VersionType::Object
+                && FileMetaVersion::inspect_v2_object_slice(&version.meta).is_ok())
+                || version.parse_version_meta().is_ok()
+        })
+    }
+
+    fn find_version_index(&self, vid: Option<Uuid>) -> Option<usize> {
         let vid = vid.unwrap_or_default();
-        for (i, fver) in self.versions.iter().enumerate() {
-            if fver.header.version_id == Some(vid) {
-                let version = self.get_idx(i)?;
-                return Ok((i, version));
+        self.versions
+            .iter()
+            .position(|version| version.header.version_id == Some(vid))
+    }
+
+    /// Compare the exact stored version and edit only its audited fields under the caller's disk metadata lease.
+    /// Returns `Ok(false)` for the exact expected repaired state, and an error for other states.
+    pub fn apply_replica_metadata_patch(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<Uuid>,
+        patch: &ReplicaMetadataPatch,
+    ) -> Result<bool> {
+        use rustfs_utils::http::{AMZ_OBJECT_TAGGING, SUFFIX_TAGGING_TIMESTAMP, insert_str, remove_str};
+
+        let version_id = version_id.filter(|id| !id.is_nil()).ok_or(Error::FileVersionNotFound)?;
+        let (index, mut version) = self.find_version(Some(version_id))?;
+        let observed = version.into_fileinfo(bucket, key, true)?;
+        if observed.deleted
+            || observed.mark_deleted
+            || !observed.version_purge_status().is_empty()
+            || observed.data_dir != Some(patch.data_dir)
+            || observed.mod_time != Some(patch.mod_time)
+        {
+            return Err(Error::FileVersionNotFound);
+        }
+        let mut repaired_metadata = patch.expected_metadata.clone();
+        let mut repaired_checksum = patch.expected_checksum.clone();
+        match &patch.change {
+            ReplicaMetadataChange::Tags {
+                encoded,
+                authored_timestamp,
+            } => {
+                repaired_metadata.insert(AMZ_OBJECT_TAGGING.to_owned(), encoded.clone());
+                remove_str(&mut repaired_metadata, SUFFIX_TAGGING_TIMESTAMP);
+                insert_str(&mut repaired_metadata, SUFFIX_TAGGING_TIMESTAMP, authored_timestamp.clone());
+            }
+            ReplicaMetadataChange::Crc32 { artifact, checksum } => {
+                if repaired_checksum.as_ref().is_some_and(|existing| existing != checksum)
+                    || repaired_metadata.remove("crc32").as_ref() != Some(artifact)
+                {
+                    return Err(Error::FileVersionNotFound);
+                }
+                if repaired_checksum.is_none() {
+                    project_replica_checksum_metadata(&mut repaired_metadata, checksum);
+                }
+                repaired_checksum = Some(checksum.clone());
             }
         }
-
-        Err(Error::FileVersionNotFound)
+        if observed.metadata == repaired_metadata && observed.checksum == repaired_checksum {
+            return Ok(false);
+        }
+        if observed.metadata != patch.expected_metadata || observed.checksum != patch.expected_checksum {
+            return Err(Error::FileVersionNotFound);
+        }
+        let object = version.object.as_mut().ok_or(Error::FileVersionNotFound)?;
+        match &patch.change {
+            ReplicaMetadataChange::Tags {
+                encoded,
+                authored_timestamp,
+            } => {
+                object.meta_user.insert(AMZ_OBJECT_TAGGING.to_owned(), encoded.clone());
+                remove_bytes(&mut object.meta_sys, SUFFIX_TAGGING_TIMESTAMP);
+                insert_bytes(&mut object.meta_sys, SUFFIX_TAGGING_TIMESTAMP, authored_timestamp.as_bytes().to_vec());
+            }
+            ReplicaMetadataChange::Crc32 { artifact, checksum } => {
+                if object.meta_user.remove("crc32").as_ref() != Some(artifact) {
+                    return Err(Error::FileVersionNotFound);
+                }
+                if patch.expected_checksum.is_none() {
+                    insert_bytes(&mut object.meta_sys, SUFFIX_CRC, checksum.to_vec());
+                }
+            }
+        }
+        if patch.phase == ReplicaMetadataPatchPhase::Validate {
+            return Ok(false);
+        }
+        let updated = &mut self.versions[index];
+        updated.header = version.header();
+        updated.meta = version.marshal_msg()?;
+        Ok(true)
     }
 
     pub fn update_object_version(&mut self, fi: FileInfo) -> Result<()> {
@@ -484,8 +641,19 @@ impl FileMeta {
         Ok(())
     }
 
-    pub fn add_version(&mut self, fi: FileInfo) -> Result<()> {
-        if let Some(free_version) = self.overwritten_tier_free_version(&fi)? {
+    pub fn add_version(&mut self, mut fi: FileInfo) -> Result<()> {
+        let version_is_null = fi.version_id.is_none_or(|id| id.is_nil());
+        let has_legacy_tier_hint = version_is_null && contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
+        let free_version = if version_is_null {
+            self.overwritten_tier_free_version(&fi, has_legacy_tier_hint)?
+        } else {
+            None
+        };
+
+        if !version_is_null || has_legacy_tier_hint {
+            rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
+        }
+        if let Some(free_version) = free_version {
             // The replacement and its cleanup owner must share one xl.meta
             // commit. Keep the original intact if either insertion fails.
             let mut next = self.clone();
@@ -497,17 +665,14 @@ impl FileMeta {
         self.add_version_inner(fi)
     }
 
-    fn overwritten_tier_free_version(&self, fi: &FileInfo) -> Result<Option<FileMetaVersion>> {
+    fn overwritten_tier_free_version(&self, fi: &FileInfo, has_legacy_tier_hint: bool) -> Result<Option<FileMetaVersion>> {
         use rustfs_utils::http::{
             SUFFIX_TIER_FV_ID, SUFFIX_TRANSITION_STATUS, SUFFIX_TRANSITION_TIER, SUFFIX_TRANSITION_TIER_DESTINATION_ID,
             SUFFIX_TRANSITIONED_OBJECTNAME, SUFFIX_TRANSITIONED_VERSION_ID, SUFFIX_TRANSITIONED_VERSION_STATE,
             get_consistent_bytes, get_consistent_str, has_internal_suffix, strip_internal_prefix_preserving_case,
         };
 
-        if fi.version_id.is_some_and(|id| !id.is_nil()) {
-            return Ok(None);
-        }
-        let legacy_id = if contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID) {
+        let legacy_id = if has_legacy_tier_hint {
             Some(Uuid::parse_str(
                 get_consistent_str(&fi.metadata, SUFFIX_TIER_FV_ID).ok_or(Error::FileCorrupt)?,
             )?)
@@ -600,9 +765,6 @@ impl FileMeta {
     }
 
     fn add_version_inner(&mut self, mut fi: FileInfo) -> Result<()> {
-        if contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID) {
-            rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
-        }
         // empty version_id means "null" (versioning disabled/suspended)
         if fi.version_id.is_none() {
             fi.version_id = Some(Uuid::nil());
@@ -613,19 +775,20 @@ impl FileMeta {
             return self.add_version_filemata(version);
         }
 
-        let version_key = data_key_for_version(fi.version_id);
-        let mut next_data = self.data.clone();
-
-        if let Some(ref data) = fi.data {
-            next_data.replace(&version_key, data.to_vec())?;
-        } else {
-            let _ = next_data.remove_key(&version_key)?;
-        }
+        let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
+        let version_key = data_key_for_version(fi.version_id, &mut key_buffer);
+        let legacy_key = legacy_data_key_for_version(fi.version_id);
+        let next_data = match fi.data.as_ref() {
+            Some(data) => Some(self.data.with_replaced(version_key, data, legacy_key)?),
+            None => self.data.without_key(version_key, legacy_key)?,
+        };
 
         let version = FileMetaVersion::from(fi);
 
         self.add_version_filemata(version)?;
-        self.data = next_data;
+        if let Some(next_data) = next_data {
+            self.data = next_data;
+        }
 
         Ok(())
     }
@@ -682,7 +845,10 @@ impl FileMeta {
         // by `sorts_before`. Re-sort so an insert leaves the list canonical either
         // way, matching what `set_idx` already does on the replace path. Cheap: after
         // a correctly placed insert the slice is a single sorted run.
-        self.sort_by_mod_time();
+        // A one-entry history was already ordered before the insert.
+        if self.versions.len() > 2 {
+            self.sort_by_mod_time();
+        }
         Ok(())
 
         // if !ver.valid() {
@@ -750,7 +916,7 @@ impl FileMeta {
                 .as_mut()
                 .map(|index| index.delete(&self.versions, request, has_inline_data));
             let result = match indexed {
-                Some(Ok(inline_data::IndexedDelete::Applied(dir))) => Ok(dir),
+                Some(Ok(inline_data::IndexedDelete::Applied(cleanup))) => Ok(cleanup),
                 Some(Err(error)) => Err(error),
                 _ => {
                     if let Some(index) = index.take() {
@@ -760,16 +926,25 @@ impl FileMeta {
                 }
             };
             match result {
-                Ok(data_dir) => {
-                    if let Some(dir) = data_dir {
-                        for key in [request.version_id.unwrap_or_default(), dir] {
+                Ok(cleanup) => {
+                    if let Some(VersionCleanup {
+                        data_dir,
+                        version_id: id,
+                    }) = cleanup
+                    {
+                        if id.is_nil()
+                            && let Some(key) = inline_keys.take(NULL_VERSION_ID.as_bytes())
+                        {
+                            removed_keys.insert(key);
+                        }
+                        for key in std::iter::once(id).chain(data_dir) {
                             let key_bytes = key.hyphenated().encode_lower(&mut uuid_buf).as_bytes();
-                            if inline_keys.remove(key_bytes) {
-                                removed_keys.insert(key_bytes.to_vec());
+                            if let Some(key) = inline_keys.take(key_bytes) {
+                                removed_keys.insert(key);
                             }
                         }
                     }
-                    data_dirs.push(data_dir);
+                    data_dirs.push(cleanup.and_then(|removed| removed.data_dir));
                 }
                 Err(Error::FileNotFound | Error::FileVersionNotFound) if !request.deleted => data_dirs.push(None),
                 Err(err) => {
@@ -791,10 +966,15 @@ impl FileMeta {
     // delete_version deletes version, returns data_dir
     #[tracing::instrument(level = "debug", skip(self))]
     pub fn delete_version(&mut self, fi: &FileInfo) -> Result<Option<Uuid>> {
+        Ok(self.delete_version_with_cleanup(fi)?.and_then(|removed| removed.data_dir))
+    }
+
+    /// Keep inline cleanup separate from physical directory reclamation.
+    pub fn delete_version_with_cleanup(&mut self, fi: &FileInfo) -> Result<Option<VersionCleanup>> {
         self.delete_version_inner(fi, None)
     }
 
-    fn delete_version_inner(&mut self, fi: &FileInfo, has_inline_data: Option<bool>) -> Result<Option<Uuid>> {
+    fn delete_version_inner(&mut self, fi: &FileInfo, has_inline_data: Option<bool>) -> Result<Option<VersionCleanup>> {
         fi.validate_for_delete_operation()?;
 
         let vid = Some(fi.version_id.unwrap_or(Uuid::nil()));
@@ -996,7 +1176,10 @@ impl FileMeta {
             if self.shared_data_dir_count_with_inline_data(summary.version_id, summary.data_dir, has_inline_data, true) > 0 {
                 return Ok(None);
             }
-            return Ok(summary.data_dir);
+            return Ok(Some(VersionCleanup {
+                version_id: fi.version_id.unwrap_or_default(),
+                data_dir: summary.data_dir,
+            }));
         }
 
         let mut ver = self.get_idx(i)?;
@@ -1046,7 +1229,13 @@ impl FileMeta {
             return Ok(None);
         }
 
-        Ok(obj_data_dir)
+        if obj_data_dir.is_none() && (fi.expire_restored || fi.transition_status == TRANSITION_COMPLETE) {
+            return Ok(None);
+        }
+        Ok(Some(VersionCleanup {
+            version_id: fi.version_id.unwrap_or_default(),
+            data_dir: obj_data_dir,
+        }))
     }
 
     pub fn into_fileinfo(
@@ -1064,6 +1253,7 @@ impl FileMeta {
             version_id,
             FileInfoDecodeOptions {
                 read_data,
+                inline_owner: None,
                 include_free_versions,
                 all_parts,
                 include_part_checksums: true,
@@ -1085,6 +1275,7 @@ impl FileMeta {
             version_id,
             FileInfoDecodeOptions {
                 read_data,
+                inline_owner: None,
                 include_free_versions,
                 all_parts: true,
                 include_part_checksums: false,
@@ -1097,17 +1288,27 @@ impl FileMeta {
         volume: &str,
         path: &str,
         version_id: &str,
-        opts: FileInfoDecodeOptions,
+        opts: FileInfoDecodeOptions<'_>,
     ) -> Result<FileInfo> {
         Self::select_and_decode_fileinfo(
             self.versions.len(),
-            self.versions.iter().map(|ver| Ok((ver.header.clone(), ver.meta.as_slice()))),
+            self.versions
+                .iter()
+                .map(|ver| Ok((FileInfoSelectionHeader::from(&ver.header), ver.meta.as_slice()))),
             self.data.as_slice(),
             volume,
             path,
-            version_id,
+            Self::parse_version_selector(version_id)?,
             opts,
         )
+    }
+
+    fn parse_version_selector(version_id: &str) -> Result<Option<Uuid>> {
+        if version_id.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Uuid::parse_str(version_id)?))
+        }
     }
 
     fn decode_fileinfo_from_buf(
@@ -1115,13 +1316,9 @@ impl FileMeta {
         volume: &str,
         path: &str,
         version_id: &str,
-        opts: FileInfoDecodeOptions,
+        opts: FileInfoDecodeOptions<'_>,
     ) -> Result<FileInfo> {
-        let vid = if version_id.is_empty() {
-            None
-        } else {
-            Some(Uuid::parse_str(version_id)?)
-        };
+        let vid = Self::parse_version_selector(version_id)?;
 
         let (meta, inline_buf) = Self::parse_validated_xl_envelope(buf)?;
         let (versions_len, header_ver, meta) = if meta.is_empty() {
@@ -1146,11 +1343,25 @@ impl FileMeta {
         let mut cur = Cursor::new(meta);
         Self::select_and_decode_fileinfo(
             versions_len,
-            (0..versions_len).map(|_| Self::read_next_shallow_slice(meta, &mut cur, header_ver)),
+            (0..versions_len).map(|_| {
+                let (raw, body) = Self::read_next_raw_slices(meta, &mut cur)?;
+                let header = if header_ver == 3
+                    && let Some(fields) = parse_canonical_v3_header_fields(raw)
+                {
+                    FileInfoSelectionHeader {
+                        version_id: Some(Uuid::from_bytes(fields.uuid_bytes)),
+                        free: fields.flags & XL_FLAG_FREE_VERSION != 0,
+                        mod_time: SuccessorTime::Canonical(fields.unix_nanos),
+                    }
+                } else {
+                    FileInfoSelectionHeader::from(&Self::decode_shallow_header(header_ver, raw)?)
+                };
+                Ok((header, body))
+            }),
             inline_buf,
             volume,
             path,
-            version_id,
+            vid,
             opts,
         )
     }
@@ -1161,19 +1372,13 @@ impl FileMeta {
         inline_data: &[u8],
         volume: &str,
         path: &str,
-        version_id: &str,
-        opts: FileInfoDecodeOptions,
+        requested_version: Option<Uuid>,
+        opts: FileInfoDecodeOptions<'_>,
     ) -> Result<FileInfo>
     where
-        I: IntoIterator<Item = Result<(FileMetaVersionHeader, &'a [u8])>>,
+        I: IntoIterator<Item = Result<(FileInfoSelectionHeader, &'a [u8])>>,
     {
-        let vid = {
-            if !version_id.is_empty() {
-                Uuid::parse_str(version_id)?
-            } else {
-                Uuid::nil()
-            }
-        };
+        let vid = requested_version.unwrap_or_default();
         // A nil selector denotes the null version slot, which legacy metadata
         // may encode as either an absent UUID or an explicit nil UUID.
         let matches_version = |actual: Option<Uuid>| {
@@ -1185,7 +1390,7 @@ impl FileMeta {
         };
 
         let mut is_latest = true;
-        let mut succ_mod_time = None;
+        let mut successor: Option<SuccessorTime> = None;
         let mut non_free_versions = versions_len;
 
         let mut found = false;
@@ -1195,7 +1400,7 @@ impl FileMeta {
         for item in versions {
             let (header, ver_meta) = item?;
 
-            if header.free_version() {
+            if header.free {
                 non_free_versions -= 1;
                 if opts.include_free_versions
                     && found_free_version.is_none()
@@ -1233,25 +1438,35 @@ impl FileMeta {
                 continue;
             }
 
-            if !version_id.is_empty() && !matches_version(header.version_id) {
+            if requested_version.is_some() && !matches_version(header.version_id) {
                 is_latest = false;
-                succ_mod_time = header.mod_time;
+                successor = Some(header.mod_time);
                 continue;
             }
 
             found = true;
+            let succ_mod_time = match successor.take() {
+                Some(time) => time.decode()?,
+                None => None,
+            };
 
             found_fi = Some(
                 FileMetaVersion::decode_fileinfo_from_slice(ver_meta, volume, path, opts.all_parts, opts.include_part_checksums)
                     .and_then(|mut fi| {
                         fi.is_latest = is_latest;
 
-                        if let Some(_d) = succ_mod_time {
-                            fi.successor_mod_time = succ_mod_time;
+                        if let Some(time) = succ_mod_time {
+                            fi.successor_mod_time = Some(time);
                         }
 
                         if opts.read_data && fi.inline_data() {
-                            fi.data = Self::find_inline_data_in_slice(inline_data, fi.version_id)?.map(bytes::Bytes::from);
+                            fi.data =
+                                Self::find_inline_data_slice(inline_data, fi.version_id)?.map(|shard| match opts.inline_owner {
+                                    Some(file) if file.len() - shard.len() <= MAX_RETAINED_INLINE_METADATA => {
+                                        file.slice_ref(shard)
+                                    }
+                                    _ => Bytes::copy_from_slice(shard),
+                                });
                         }
 
                         Ok(fi)
@@ -1260,7 +1475,7 @@ impl FileMeta {
         }
 
         if !found {
-            if version_id.is_empty() {
+            if requested_version.is_none() {
                 if opts.include_free_versions
                     && non_free_versions == 0
                     && let Some(free_version) = found_free_version
@@ -1280,7 +1495,7 @@ impl FileMeta {
             return Ok(fi);
         }
 
-        if version_id.is_empty() {
+        if requested_version.is_none() {
             Err(Error::FileNotFound)
         } else {
             Err(Error::FileVersionNotFound)
@@ -1912,6 +2127,26 @@ mod test {
     }
 
     #[test]
+    fn versioned_put_strips_transient_tier_aliases_without_dropping_other_metadata() {
+        let mut info = FileInfo::new("test", 2, 1);
+        info.version_id = Some(Uuid::from_u128(7));
+        info.mod_time = Some(OffsetDateTime::now_utc());
+        info.metadata
+            .insert("X-Minio-Internal-Tier-Free-VersionID".to_owned(), "transient".to_owned());
+        info.metadata
+            .insert("x-rustfs-internal-tier-free-versionID".to_owned(), "transient".to_owned());
+        info.metadata.insert("etag".to_owned(), "kept".to_owned());
+
+        let mut meta = FileMeta::new();
+        meta.add_version(info).expect("write an explicit object version");
+        let read = meta
+            .into_fileinfo("bucket", "test", "", false, false, true)
+            .expect("read back the stored metadata");
+        assert_eq!(read.get_etag().as_deref(), Some("kept"));
+        assert!(!contains_key_str(&read.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID));
+    }
+
+    #[test]
     fn tier_overwrite_rejects_conflicting_or_nil_rpc_intent_without_mutation() {
         for (intent, legacy) in [(Uuid::nil(), None), (Uuid::new_v4(), Some(Uuid::new_v4()))] {
             let (mut meta, _) = tier_overwrite_fixture(crate::TransitionVersionState::Exact);
@@ -2116,6 +2351,28 @@ mod test {
             &transitioned.marshal_msg().expect("marshal free + live object")
         ));
         assert!(FileMeta::bytes_count_toward_listing_limit(b"corrupt-xl-meta"));
+    }
+
+    #[test]
+    fn has_decodable_version_requires_a_readable_matching_body() {
+        let time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid test timestamp");
+        let mut meta = FileMeta::new();
+        let id = Uuid::from_u128(1);
+        let marker = Uuid::from_u128(2);
+        meta.add_version_filemata(version_for_ordering(VersionType::Object, id, time, 1))
+            .expect("add live version");
+        meta.add_version_filemata(version_for_ordering(VersionType::Delete, marker, time, 2))
+            .expect("add delete marker");
+
+        assert!(meta.has_decodable_version(Some(id)));
+        assert!(meta.has_decodable_version(Some(marker)));
+        assert!(!meta.has_decodable_version(Some(Uuid::from_u128(3))));
+        assert!(!meta.has_decodable_version(None));
+
+        let (index, _) = meta.find_version(Some(id)).expect("find original live version");
+        meta.versions[index].meta = vec![0xc1];
+        assert!(!meta.has_decodable_version(Some(id)));
+        assert!(meta.has_decodable_version(Some(marker)));
     }
 
     #[test]
@@ -3009,6 +3266,108 @@ mod test {
         assert_eq!(selected.version_id, None);
     }
 
+    fn check_version_frames(buf: &[u8], offset: u64) {
+        fn read_one<'a>(cur: &mut Cursor<&'a [u8]>) -> Option<&'a [u8]> {
+            let len = rmp::decode::read_bin_len(cur).ok()? as usize;
+            let start = cur.position() as usize;
+            let bytes = cur.get_ref().get(start..start.checked_add(len)?)?;
+            cur.set_position((start + len) as u64);
+            Some(bytes)
+        }
+
+        let mut cur = Cursor::new(buf);
+        cur.set_position(offset);
+        let mut reference = cur.clone();
+        let expected = read_one(&mut reference).and_then(|h| read_one(&mut reference).map(|b| (h, b)));
+        let actual = FileMeta::read_next_raw_slices(buf, &mut cur).ok();
+        assert_eq!(actual, expected);
+        assert_eq!(cur.position(), reference.position());
+    }
+
+    #[test]
+    fn raw_version_slices_keep_frame_boundaries_and_partial_cursor_positions() {
+        for header in [0, 38, 255, 256] {
+            for body in [0, 1, 255, 256, 513, 65536] {
+                let mut bytes = vec![0xff];
+                rmp::encode::write_bin(&mut bytes, &vec![1; header]).expect("header");
+                let split = bytes.len();
+                rmp::encode::write_bin(&mut bytes, &vec![2; body]).expect("body");
+                let end = bytes.len();
+                bytes.extend_from_slice(&[0xc4, 0, 0xc4, 0]);
+                for len in (1..=split + 2).chain(end - 1..=bytes.len()) {
+                    check_version_frames(&bytes[..len], 1);
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn version_frames_match_the_decoder_with_partial_or_invalid_bodies(
+            header in vec(any::<u8>(), 0..300),
+            body in vec(any::<u8>(), 0..600),
+            cut in 0usize..920,
+            marker in any::<u8>(),
+        ) {
+            let mut buf = vec![0; 3];
+            rmp::encode::write_bin(&mut buf, &header).expect("header");
+            let split = buf.len();
+            rmp::encode::write_bin(&mut buf, &body).expect("body");
+            check_version_frames(&buf[..cut.min(buf.len())], 3);
+            buf[split] = marker;
+            check_version_frames(&buf, 3);
+            buf[3] = marker;
+            check_version_frames(&buf, 3);
+        }
+    }
+
+    #[test]
+    fn fileinfo_selection_keeps_successor_times_and_legacy_headers() {
+        let latest = Uuid::from_u128(11);
+        let older = Uuid::from_u128(12);
+        let now = OffsetDateTime::from_unix_timestamp_nanos(1_700_000_000_123_456_789).expect("test timestamp");
+        let mut fm = FileMeta::new();
+        for (idx, id) in [latest, older, Uuid::nil()].into_iter().enumerate() {
+            fm.add_version_filemata(version_for_ordering(
+                VersionType::Object,
+                id,
+                now - time::Duration::seconds(idx as i64),
+                idx as u8,
+            ))
+            .expect("add object version");
+        }
+
+        let raw = fm.marshal_msg().expect("encode version history");
+        for (bytes, selector) in [
+            (raw.as_slice(), String::new()),
+            (raw.as_slice(), older.to_string()),
+            (raw.as_slice(), Uuid::nil().to_string()),
+            (create_legacy_v1_object_xlmeta().expect("legacy object").as_slice(), String::new()),
+        ] {
+            let direct = get_file_info(
+                bytes,
+                "bucket",
+                "object",
+                &selector,
+                FileInfoOpts {
+                    data: true,
+                    include_free_versions: false,
+                    include_part_checksums: true,
+                },
+            )
+            .expect("direct fileinfo");
+            let loaded = FileMeta::load(bytes)
+                .expect("load metadata")
+                .into_fileinfo("bucket", "object", &selector, true, false, true)
+                .expect("materialized fileinfo");
+            assert_eq!(direct, loaded);
+            if selector == older.to_string() {
+                assert_eq!(direct.successor_mod_time, Some(now));
+                assert_eq!(direct.num_versions, 3);
+            }
+        }
+    }
+
     #[test]
     fn nil_version_selector_matches_only_the_null_slot() {
         let mod_time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid test timestamp");
@@ -3097,6 +3456,74 @@ mod test {
     }
 
     #[test]
+    fn owned_read_reuses_only_a_dominant_inline_shard() -> Result<()> {
+        let options = |data| FileInfoOpts {
+            data,
+            include_free_versions: false,
+            include_part_checksums: false,
+        };
+        for (size, spare, shared) in [(65536, 0, true), (65536, 1, true), (65536, 2, false), (2048, 0, false)] {
+            let mut meta = FileMeta::new();
+            let mut fi = FileInfo::new("key", 2, 1);
+            fi.mod_time = Some(OffsetDateTime::from_unix_timestamp(1_700_000_000)?);
+            fi.set_inline_data();
+            fi.data = Some(Bytes::from(vec![0x52; size]));
+            meta.add_version(fi)?;
+            let mut raw = meta.marshal_msg()?;
+            let expected = get_file_info(&raw, "bucket", "key", "", options(true))?;
+            let mut file = Vec::with_capacity(raw.len() + spare);
+            file.extend_from_slice(&raw);
+            let address = file.as_ptr_range();
+            let actual = get_file_info_from_vec(file, "bucket", "key", "", options(true))?;
+            assert_eq!(actual.data, expected.data);
+            assert_eq!(actual.num_versions, expected.num_versions);
+            let shard = actual.data.expect("inline shard");
+            assert_eq!(address.contains(&shard.as_ptr()), shared, "size {size}, spare {spare}");
+            let header = get_file_info_from_vec(raw.clone(), "bucket", "key", "", options(false))?;
+            assert!(header.data.is_none());
+            raw.pop();
+            assert!(matches!(
+                get_file_info_from_vec(raw, "bucket", "key", "", options(true)),
+                Err(Error::FileCorrupt)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn owned_read_does_not_hold_the_other_inline_versions() -> Result<()> {
+        let mut meta = FileMeta::new();
+        for ordinal in 1..=2 {
+            let mut fi = FileInfo::new("key", 2, 1);
+            fi.mod_time = Some(OffsetDateTime::from_unix_timestamp(ordinal)?);
+            fi.version_id = Some(Uuid::from_u128(ordinal as u128));
+            fi.set_inline_data();
+            fi.data = Some(Bytes::from(vec![ordinal as u8; 32 * 1024]));
+            meta.add_version(fi)?;
+        }
+        for (selector, value) in [(Uuid::from_u128(1).to_string(), 1), (String::new(), 2)] {
+            let raw = meta.marshal_msg()?.into_boxed_slice().into_vec();
+            let address = raw.as_ptr_range();
+            let info = get_file_info_from_vec(
+                raw,
+                "bucket",
+                "key",
+                &selector,
+                FileInfoOpts {
+                    data: true,
+                    include_free_versions: false,
+                    include_part_checksums: true,
+                },
+            )?;
+            let shard = info.data.expect("selected shard");
+            assert_eq!(shard.as_ref(), vec![value; 32 * 1024]);
+            assert!(!address.contains(&shard.as_ptr()));
+            assert_eq!(info.num_versions, 2);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_inline_data_handling() {
         // Test inline data handling
         let data = create_xlmeta_with_inline_data().expect("Failed to create inline test data");
@@ -3119,12 +3546,12 @@ mod test {
         fi.set_inline_data();
         fm.add_version(fi).unwrap();
 
-        let current_key = data_key_for_version(Some(Uuid::nil()));
+        let current_key = NULL_VERSION_ID;
         let legacy_key = legacy_data_key_for_version(Some(Uuid::nil())).unwrap();
-        let payload = fm.data.find(current_key.as_str()).unwrap().unwrap();
+        let payload = fm.data.find(current_key).unwrap().unwrap();
 
-        fm.data.remove_key(current_key.as_str()).unwrap();
-        fm.data.replace(legacy_key.as_str(), payload.clone()).unwrap();
+        fm.data.remove_key(current_key).unwrap();
+        fm.data.replace(legacy_key, payload.clone()).unwrap();
 
         let restored = fm.into_fileinfo("bucket", "test", "", true, false, true).unwrap();
 
@@ -3912,6 +4339,23 @@ mod test {
         })
         .expect("delete marker should be added");
 
+        let raw = fm.marshal_msg().expect("encode free version");
+        let latest = get_file_info(
+            &raw,
+            "bucket",
+            "object",
+            "",
+            FileInfoOpts {
+                data: false,
+                include_free_versions: false,
+                include_part_checksums: false,
+            },
+        )
+        .expect("latest marker");
+        assert_eq!(latest.version_id, Some(delete_marker_id));
+        assert!(latest.deleted);
+        assert_eq!(latest.num_versions, 1);
+
         let versions = fm
             .get_file_info_versions("bucket", "object", false)
             .expect("file info versions should parse");
@@ -3975,6 +4419,131 @@ mod test {
     }
 
     #[test]
+    fn inline_replacement_load_skips_only_the_canonical_replaced_entry() {
+        let time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
+        let mut original = FileInfo::new("bucket/object", 2, 2);
+        original.mod_time = Some(time);
+        original.data = Some(Bytes::from_static(b"old"));
+        original.set_inline_data();
+        let mut replacement = original.clone();
+        replacement.mod_time = Some(time + time::Duration::seconds(1));
+        replacement.data = Some(Bytes::from_static(b"new"));
+
+        let mut source = FileMeta::new();
+        source.add_version(original).expect("seed inline object");
+        for preserve_other_key in [false, true] {
+            let mut source = source.clone();
+            if preserve_other_key {
+                source
+                    .data
+                    .replace("other-version", b"keep".to_vec())
+                    .expect("seed other inline key");
+            }
+            let raw = source.marshal_msg().expect("encode old inline object");
+            let mut old = FileMeta::load(&raw).expect("load owned inline data");
+            let mut next = FileMeta::load_for_inline_replacement(&raw, &replacement).expect("load replacement predecessor");
+            assert_eq!(next.data.as_slice().is_empty(), !preserve_other_key);
+
+            old.add_version(replacement.clone()).expect("replace from owned data");
+            next.add_version(replacement.clone())
+                .expect("replace from borrowed predecessor");
+            assert_eq!(next, old);
+        }
+    }
+
+    #[test]
+    fn borrowed_inline_replacement_matches_the_owned_map_across_count_boundaries() -> Result<()> {
+        let start = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
+        let make = |index: i64, value: Bytes| {
+            let mut fi = FileInfo::new("bucket/object", 2, 2);
+            fi.mod_time = Some(start + time::Duration::seconds(index));
+            fi.version_id = Some(Uuid::from_u128(index as u128));
+            fi.set_inline_data();
+            fi.data = Some(value);
+            fi
+        };
+        let mut source = FileMeta::new();
+        for count in 1..=16 {
+            source.add_version(make(count, Bytes::from(vec![7; 256])))?;
+            if !matches!(count, 1 | 15 | 16) {
+                continue;
+            }
+            let raw = source.marshal_msg()?;
+            for index in [0, 1, count + 1] {
+                let replacement = make(index, Bytes::from_static(b"new"));
+                let id = replacement.version_id.unwrap_or_default();
+                let mut owned = FileMeta::load(&raw)?;
+                owned.add_version(replacement.clone())?;
+                let (mut updated, inline) = FileMeta::load_with_borrowed_inline_data(&raw)?;
+                updated.add_version(replacement)?;
+                let written = updated.marshal_msg_with_inline_replacement(inline, id)?;
+                assert_eq!(written, owned.marshal_msg()?);
+                assert_eq!(FileMeta::load(&written)?, owned);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_inline_replacement_keeps_legacy_cleanup_and_rejects_the_wrong_entry() -> Result<()> {
+        let mut previous = InlineData::new();
+        previous.replace("00000000-0000-0000-0000-000000000000", b"legacy".to_vec())?;
+        previous.replace("other", b"keep".to_vec())?;
+        let mut updated = FileMeta::new();
+        updated.data.replace(NULL_VERSION_ID, b"new".to_vec())?;
+        let raw = updated.marshal_msg_with_inline_replacement(previous.as_slice(), Uuid::nil())?;
+        let restored = FileMeta::load(&raw)?;
+        assert_eq!(restored.data.entries()?, 2);
+        assert_eq!(restored.data.find("other")?, Some(b"keep".to_vec()));
+        assert_eq!(restored.data.find(NULL_VERSION_ID)?, Some(b"new".to_vec()));
+        assert!(
+            updated
+                .marshal_msg_with_inline_replacement(previous.as_slice(), Uuid::from_u128(1))
+                .is_err()
+        );
+        assert!(updated.marshal_msg_with_inline_replacement(&[1, 0x81], Uuid::nil()).is_err());
+        updated.data.replace("another", vec![])?;
+        assert!(
+            updated
+                .marshal_msg_with_inline_replacement(previous.as_slice(), Uuid::nil())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_version_key_preserves_null_and_canonical_uuid_spelling() {
+        let id = Uuid::from_u128(0xAABBCCDD_EEFF_1020_3040_5060AABBCCDD);
+        let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
+        assert_eq!(data_key_for_version(Some(id), &mut key_buffer), "aabbccdd-eeff-1020-3040-5060aabbccdd");
+        assert_eq!(data_key_for_version(Some(Uuid::nil()), &mut key_buffer), NULL_VERSION_ID);
+        assert_eq!(data_key_for_version(None, &mut key_buffer), NULL_VERSION_ID);
+    }
+
+    #[test]
+    fn appending_non_inline_version_reuses_existing_inline_bytes() {
+        let mut meta = FileMeta::new();
+        let mut inline = FileInfo::new("test", 2, 1);
+        inline.mod_time = Some(OffsetDateTime::now_utc());
+        inline.set_inline_data();
+        inline.data = Some(Bytes::from_static(b"inline"));
+        meta.add_version(inline).expect("commit original inline version");
+        let original = meta.data.as_slice().as_ptr();
+
+        let mut physical = FileInfo::new("test", 2, 1);
+        physical.mod_time = Some(OffsetDateTime::now_utc() + time::Duration::seconds(1));
+        physical.version_id = Some(Uuid::from_u128(1));
+        physical.size = 1024;
+        meta.add_version(physical).expect("append non-inline version");
+
+        assert_eq!(meta.data.as_slice().as_ptr(), original);
+        assert_eq!(
+            meta.data.find(NULL_VERSION_ID).expect("read original inline version"),
+            Some(b"inline".to_vec())
+        );
+    }
+
+    #[test]
     fn test_add_version_clears_stale_inline_data_for_null_version() {
         let mut fm = FileMeta::new();
 
@@ -3998,7 +4567,7 @@ mod test {
         assert!(latest.data.is_none());
         assert!(
             fm.data
-                .find(data_key_for_version(latest.version_id).as_str())
+                .find(data_key_for_version(latest.version_id, &mut [0; uuid::fmt::Hyphenated::LENGTH]))
                 .unwrap()
                 .is_none()
         );
@@ -4014,14 +4583,14 @@ mod test {
         inline_fi.set_inline_data();
         fm.add_version(inline_fi).unwrap();
 
-        let before = fm.data.find(data_key_for_version(Some(Uuid::nil())).as_str()).unwrap();
+        let before = fm.data.find(NULL_VERSION_ID).unwrap();
         assert_eq!(before, Some(Bytes::from_static(b"inline").to_vec()));
 
         let invalid_disk_fi = crate::fileinfo::FileInfo::new("test", 2, 1);
         let err = fm.add_version(invalid_disk_fi).unwrap_err();
         assert!(err.to_string().contains("file meta version invalid"));
 
-        let after = fm.data.find(data_key_for_version(Some(Uuid::nil())).as_str()).unwrap();
+        let after = fm.data.find(NULL_VERSION_ID).unwrap();
         assert_eq!(after, Some(Bytes::from_static(b"inline").to_vec()));
     }
 

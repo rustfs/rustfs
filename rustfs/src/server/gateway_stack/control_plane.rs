@@ -37,6 +37,7 @@ use crate::storage_api::server::http::access::{ReqInfo, VerifiedSignature};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Uri};
 use http_body::Body as _;
+use pin_project_lite::pin_project;
 use rustfs_gateway::sig::SigService;
 use rustfs_gateway::{
     Authorizer, AuthzRequest, BoxFuture, Decision, Handler, HandlerError, HandlerResult, InputAuthzRequest, InputDecisions,
@@ -64,9 +65,14 @@ use rustfs_gateway_dialect_rustfs_admin::{
 };
 use rustfs_gateway_stream::{ByteStream, PayloadCaps, PayloadRead, PayloadStream, StreamError, TrailingHeaders};
 use rustfs_s3_types::{Body, s3_error};
+use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
+
+use crate::admin::handlers::storage_units::AuthorizedStorageUnitsUpdate;
+
+type StorageUnitsUpdateSlot = Arc<OnceLock<Mutex<Option<AuthorizedStorageUnitsUpdate>>>>;
 
 /// The router whose behaviour this host serves.
 const ROUTER: &str = "https://github.com/rustfs/rustfs/blob/main/rustfs/src/admin/router.rs";
@@ -348,7 +354,10 @@ fn assemble_object_lambda_fallback(
     router: Arc<S3Router<AdminOperation>>,
     host: Arc<Host>,
 ) -> Result<rustfs_gateway::S3Service, GatewayAssemblyError> {
-    let gate = Admission { router };
+    let gate = Admission {
+        router,
+        server_ctx: Arc::clone(&assembly.server_ctx),
+    };
     let authenticator = |authenticator: SigV4Authenticator| {
         authenticator
             .hand_caller_secret_to_handlers()
@@ -383,6 +392,7 @@ pub(super) fn assemble(
 ) -> Result<GatewayStack, GatewayAssemblyError> {
     let gate = Admission {
         router: Arc::clone(&router),
+        server_ctx: Arc::clone(&assembly.server_ctx),
     };
     // Admin handlers read the caller's secret as the legacy stack hands it to every custom route:
     // the MinIO alias seals bodies with it and Object Lambda presigns its source URL with it.
@@ -433,6 +443,29 @@ pub(super) struct ClaimedHead {
     /// Whether the request carried more than one `Authorization` line, which [`attach_head`]
     /// removed before the gateway read the request.
     pub(super) repeated_authorization: bool,
+    // Only a storage-unit PUT has a one-use permit, issued before body decoding.
+    storage_units_update: Option<StorageUnitsUpdateSlot>,
+}
+
+impl ClaimedHead {
+    pub(super) fn record_storage_units_update(&self, permit: AuthorizedStorageUnitsUpdate) -> rustfs_s3_types::S3Result<()> {
+        self.storage_units_update
+            .as_deref()
+            .ok_or_else(|| s3_error!(InternalError, "storage units admission was not attached"))?
+            .set(Mutex::new(Some(permit)))
+            .map_err(|_| s3_error!(InternalError, "storage units update was already admitted"))
+    }
+
+    pub(super) fn take_storage_units_update(&self) -> rustfs_s3_types::S3Result<AuthorizedStorageUnitsUpdate> {
+        self.storage_units_update
+            .as_deref()
+            .and_then(OnceLock::get)
+            .ok_or_else(|| s3_error!(AccessDenied, "storage units update was not admitted"))?
+            .lock()
+            .map_err(|_| s3_error!(InternalError, "storage units admission is unavailable"))?
+            .take()
+            .ok_or_else(|| s3_error!(AccessDenied, "storage units update was not admitted"))
+    }
 }
 
 /// Attaches the head of `request` for the access rule, before the gateway reads anything.
@@ -449,11 +482,87 @@ pub(super) fn attach_head<B>(request: &mut Request<B>) {
         uri: request.uri().clone(),
         headers: request.headers().clone(),
         repeated_authorization,
+        storage_units_update: (request.method() == Method::PUT
+            && matches!(request.uri().path(), "/rustfs/admin/v3/storage-units" | "/minio/admin/v3/storage-units"))
+        .then(|| Arc::new(OnceLock::new())),
     };
     if repeated_authorization {
         request.headers_mut().remove(http::header::AUTHORIZATION);
     }
     request.extensions_mut().insert(head);
+}
+
+/// Whether `request`'s signature fixes its body at zero bytes although neither its head nor its
+/// transport states a length: an HTTP/1 SigV4 header signature over the SHA-256 of the empty
+/// payload, sent without `Content-Length`.
+///
+/// MinIO's admin client sends every body-less `PUT` and `POST` so, as a chunked transfer holding
+/// only the terminal chunk; a site-replication peer bucket operation is one. The RustFS profile
+/// refuses a signed buffered body whose length it cannot know before reading it, so
+/// [`GatewayStack::call`] hands such a request over as a [`SignedEmptyBody`], whose length is known.
+pub(super) fn signs_the_empty_payload_without_a_length<B: http_body::Body>(request: &Request<B>) -> bool {
+    let headers = request.headers();
+    if request.version() >= http::Version::HTTP_2
+        || headers.contains_key(http::header::CONTENT_LENGTH)
+        || request.body().size_hint().exact().is_some()
+    {
+        return false;
+    }
+    let header_signed = headers
+        .get(http::header::AUTHORIZATION)
+        .is_some_and(|authorization| authorization.as_bytes().starts_with(b"AWS4-HMAC-SHA256"));
+    let mut digests = headers.get_all("x-amz-content-sha256").iter();
+    header_signed
+        && matches!(
+            (digests.next(), digests.next()),
+            (Some(digest), None) if digest.as_bytes() == EMPTY_STRING_SHA256_HASH.as_bytes()
+        )
+}
+
+pin_project! {
+    /// A request body that [`signs_the_empty_payload_without_a_length`] holds for: it reports the
+    /// zero length the signature states, and fails on the first byte the transport carries beyond
+    /// it, so no byte the signature does not cover reaches the gateway.
+    pub(super) struct SignedEmptyBody<B> {
+        #[pin]
+        body: B,
+    }
+}
+
+impl<B> SignedEmptyBody<B> {
+    pub(super) fn new(body: B) -> Self {
+        Self { body }
+    }
+}
+
+impl<B> http_body::Body for SignedEmptyBody<B>
+where
+    B: http_body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    type Data = B::Data;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use bytes::Buf as _;
+
+        match std::task::ready!(self.project().body.poll_frame(cx)) {
+            Some(Ok(frame)) if frame.data_ref().is_some_and(|data| data.has_remaining()) => Poll::Ready(Some(Err(
+                "the request body holds bytes although its signature is over the empty payload".into(),
+            ))),
+            Some(Ok(frame)) => Poll::Ready(Some(Ok(frame))),
+            Some(Err(error)) => Poll::Ready(Some(Err(error.into()))),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(0)
+    }
 }
 
 /// The host's authorizer: `S3Router::admit` decides every operation the host serves at the route
@@ -463,6 +572,7 @@ pub(super) fn attach_head<B>(request: &mut Request<B>) {
 /// anonymous one is refused.
 struct Admission {
     router: Arc<S3Router<AdminOperation>>,
+    server_ctx: Arc<ServerContextSlot>,
 }
 
 /// Whether this host has a handler for `operation`.
@@ -504,7 +614,7 @@ impl Admission {
                     .validate_notification_target_params(&head.method, &head.uri)
                     .map_err(handler_error)?;
             }
-            if let Err(error) = native_authority::authorize(context, request, head).await {
+            if let Err(error) = native_authority::authorize(context, request, head, &self.server_ctx).await {
                 if error.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied {
                     return Ok(Decision::Deny);
                 }
@@ -581,21 +691,40 @@ where
         if let Some(info) = request.context().transport_extensions().get::<ReqInfo>() {
             envelope.install_req_info(info.clone());
         }
+        if O::NAME == rustfs_gateway_dialect_rustfs_admin::native::ops::put_v3_storage_units::NAME {
+            let head = request
+                .context()
+                .transport_extensions()
+                .get::<ClaimedHead>()
+                .ok_or_else(|| handler_error(s3_error!(InternalError, "storage units request head is unavailable")))?;
+            let update = head.take_storage_units_update().map_err(handler_error)?;
+            let response = update
+                .apply(request.into_input().into_admin_body(), envelope.headers().get("x-request-id"))
+                .await
+                .map_err(handler_error)?;
+            return respond(response, false);
+        }
         // `Admission` ran `S3Router::admit` on this request before its body was read.
         let body = request.into_input().into_admin_body();
-        let response = match object_lambda_target(envelope.method(), envelope.uri()) {
+        let object_lambda = object_lambda_target(envelope.method(), envelope.uri());
+        let protect_lambda = router.console_enabled() && object_lambda.is_some();
+        let response = match object_lambda {
             Some((bucket, object)) => serve_object_lambda(envelope, &bucket, &object).await,
             None => dispatch(router, envelope, body).await,
         }
         .map_err(handler_error)?;
-        respond(response)
+        respond(response, protect_lambda)
     }
 }
 
 /// The handler's answer as the gateway writes it: its status, its headers except those the
 /// gateway frames itself, and its body streamed with the length it declared.
-fn respond<O: Operation<Output = WireResponse>>(response: AdminResponse) -> HandlerResult<O> {
+fn respond<O: Operation<Output = WireResponse>>(response: AdminResponse, protect_lambda: bool) -> HandlerResult<O> {
     let (status, mut headers, body) = response.into_parts();
+    if protect_lambda {
+        // Filter the upstream headers before the gateway adds its own transport and CORS headers.
+        crate::server::console_response::protect_lambda(status, &mut headers);
+    }
     let declared = headers
         .get(http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())

@@ -40,6 +40,7 @@ use rustfs_utils::http::{
     target_delete_marker_versions,
 };
 use sha2::{Digest as _, Sha256};
+use smallvec::SmallVec;
 
 const MSGPACK_EXT8: u8 = 0xc7;
 const MSGPACK_EXT16: u8 = 0xc8;
@@ -50,6 +51,7 @@ const MSGPACK_TIME_EXT_LEGACY: i8 = 5;
 const MSGPACK_TIME_EXT_OFFICIAL: i8 = -1;
 const MSGPACK_TIME_LEN: u8 = 12;
 const MAX_TRANSITION_VERSION_LEN: usize = 1024;
+const INLINE_METADATA_SORT_ENTRIES: usize = 8;
 
 /// Sentinel signature returned when a version has no computable body (invalid /
 /// missing inner object). Mirrors MinIO's `signatureErr` so such versions never
@@ -546,11 +548,10 @@ fn set_transition_version_state(
     apply_transition_version_state(meta_sys, state, has_state_key);
 }
 
-fn transitioned_version_bytes(fi: &FileInfo) -> Option<Vec<u8>> {
-    fi.transition_version
-        .as_ref()
-        .map(|version| version.as_bytes().to_vec())
-        .or_else(|| fi.transition_version_id.map(|version_id| version_id.as_bytes().to_vec()))
+fn transitioned_version_bytes(version: Option<impl Into<Vec<u8>>>, version_id: Option<Uuid>) -> Option<Vec<u8>> {
+    version
+        .map(Into::into)
+        .or_else(|| version_id.map(|id| id.as_bytes().to_vec()))
 }
 
 fn parse_legacy_erasure_algo(value: &str) -> ErasureAlgo {
@@ -758,8 +759,8 @@ impl FileMetaVersion {
                             }
                             b"MTime" => {
                                 let nanos: i64 = rmp::decode::read_int(&mut cur)?;
-                                s.has_mod_time =
-                                    OffsetDateTime::from_unix_timestamp_nanos(nanos as i128)? != OffsetDateTime::UNIX_EPOCH;
+                                // Signed 64-bit nanoseconds span 1677–2262. Only the epoch decodes as absent.
+                                s.has_mod_time = nanos != 0;
                             }
                             b"MetaSys" => {
                                 (
@@ -1714,6 +1715,15 @@ pub(crate) fn parse_canonical_v3_header_fields(buf: &[u8]) -> Option<CanonicalV3
 }
 
 impl FileMetaVersionHeader {
+    pub(super) fn canonical_mod_time(unix_nanos: i64) -> Result<Option<OffsetDateTime>> {
+        if unix_nanos == 0 {
+            return Ok(None);
+        }
+        let secs = unix_nanos.div_euclid(1_000_000_000);
+        let subsec_nanos = u32::try_from(unix_nanos.rem_euclid(1_000_000_000)).unwrap_or(0);
+        Ok(Some(OffsetDateTime::from_unix_timestamp(secs)?.replace_nanosecond(subsec_nanos)?))
+    }
+
     fn reset_for_unmarshal(&mut self) {
         self.version_id = None;
         self.mod_time = None;
@@ -1803,6 +1813,31 @@ impl FileMetaVersionHeader {
         let mut wr = Vec::with_capacity(42);
         self.encode_to(&mut wr)?;
         Ok(wr)
+    }
+
+    pub(super) fn append_bin_to(&self, wr: &mut Vec<u8>) -> Result<()> {
+        let ty = self.version_type.to_u8();
+        if (ty | self.flags | self.ec_n | self.ec_m) < 0x80 {
+            // Bin8 containing the exact 38-byte layout read by parse_canonical_v3_header_fields.
+            let mut bin = [0; 40];
+            bin[..5].copy_from_slice(&[0xc4, 38, 0x97, 0xc4, 16]);
+            bin[5..21].copy_from_slice(self.version_id.unwrap_or_default().as_bytes());
+            bin[21] = 0xd3;
+            let nanos = self.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH).unix_timestamp_nanos() as i64;
+            bin[22..30].copy_from_slice(&nanos.to_be_bytes());
+            bin[30..32].copy_from_slice(&[0xc4, 4]);
+            bin[32..36].copy_from_slice(&self.signature);
+            bin[36..].copy_from_slice(&[ty, self.flags, self.ec_n, self.ec_m]);
+            wr.extend_from_slice(&bin);
+            return Ok(());
+        }
+
+        // Larger values need a uint8 marker, so backfill the variable length.
+        rmp::encode::write_bin_len(wr, 0)?;
+        let start = wr.len();
+        self.encode_to(wr)?;
+        wr[start - 1] = u8::try_from(wr.len() - start).map_err(Error::other)?;
+        Ok(())
     }
 
     pub fn encode_to<W: std::io::Write>(&self, wr: &mut W) -> Result<()> {
@@ -1895,13 +1930,7 @@ impl FileMetaVersionHeader {
 
     pub fn unmarshal_msg(&mut self, buf: &[u8]) -> Result<u64> {
         if let Some(fields) = parse_canonical_v3_header_fields(buf) {
-            let mod_time = if fields.unix_nanos == 0 {
-                None
-            } else {
-                let secs = fields.unix_nanos.div_euclid(1_000_000_000);
-                let subsec_nanos = u32::try_from(fields.unix_nanos.rem_euclid(1_000_000_000)).unwrap_or(0);
-                Some(OffsetDateTime::from_unix_timestamp(secs)?.replace_nanosecond(subsec_nanos)?)
-            };
+            let mod_time = Self::canonical_mod_time(fields.unix_nanos)?;
             self.version_id = Some(Uuid::from_bytes(fields.uuid_bytes));
             self.mod_time = mod_time;
             self.signature = fields.signature;
@@ -2673,6 +2702,7 @@ impl MetaObject {
 
     fn estimated_encoded_len(&self) -> usize {
         256 + self.part_etags.len().saturating_mul(48)
+            + self.part_indices.iter().map(Bytes::len).sum::<usize>()
             + self.meta_sys.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
             + self.meta_user.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
     }
@@ -2811,9 +2841,10 @@ impl MetaObject {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_sys.len() as u32)?;
-            let mut sorted_meta_sys: Vec<(&String, &Vec<u8>)> = self.meta_sys.iter().collect();
+            let mut sorted_meta_sys: SmallVec<[_; INLINE_METADATA_SORT_ENTRIES]> = SmallVec::with_capacity(self.meta_sys.len());
+            sorted_meta_sys.extend(self.meta_sys.iter());
             sorted_meta_sys.sort_unstable_by_key(|(a, _)| *a);
-            for (k, v) in sorted_meta_sys {
+            for &(k, v) in &sorted_meta_sys {
                 rmp::encode::write_str(wr, k)?;
                 rmp::encode::write_bin(wr, v)?;
             }
@@ -2825,9 +2856,10 @@ impl MetaObject {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_user.len() as u32)?;
-            let mut sorted_meta_user: Vec<(&String, &String)> = self.meta_user.iter().collect();
+            let mut sorted_meta_user: SmallVec<[_; INLINE_METADATA_SORT_ENTRIES]> = SmallVec::with_capacity(self.meta_user.len());
+            sorted_meta_user.extend(self.meta_user.iter());
             sorted_meta_user.sort_unstable_by_key(|(a, _)| *a);
-            for (k, v) in sorted_meta_user {
+            for &(k, v) in &sorted_meta_user {
                 rmp::encode::write_str(wr, k)?;
                 rmp::encode::write_str(wr, v)?;
             }
@@ -3499,7 +3531,7 @@ impl MetaObject {
             SUFFIX_TRANSITIONED_OBJECTNAME,
             fi.transitioned_objname.as_bytes().to_vec(),
         );
-        if let Some(transition_version) = transitioned_version_bytes(fi) {
+        if let Some(transition_version) = transitioned_version_bytes(fi.transition_version.as_deref(), fi.transition_version_id) {
             insert_bytes(&mut self.meta_sys, SUFFIX_TRANSITIONED_VERSION_ID, transition_version);
         } else {
             remove_bytes(&mut self.meta_sys, SUFFIX_TRANSITIONED_VERSION_ID);
@@ -3609,7 +3641,7 @@ impl MetaObject {
 
 impl From<FileInfo> for MetaObject {
     fn from(value: FileInfo) -> Self {
-        let transition_version = transitioned_version_bytes(&value);
+        let transition_version = transitioned_version_bytes(value.transition_version, value.transition_version_id);
         let has_transition_status = !value.transition_status.is_empty();
         let has_transition_version_state_key = has_transition_status
             && rustfs_utils::http::metadata_compat::contains_key_str(&value.metadata, SUFFIX_TRANSITIONED_VERSION_STATE);
@@ -3628,34 +3660,32 @@ impl From<FileInfo> for MetaObject {
             part_indices.push(part.index.unwrap_or_default());
         }
 
-        let mut internal_count = 0usize;
-        let mut user_count = 0usize;
-        for k in value.metadata.keys() {
-            if is_internal_key(k) {
-                if !is_skip_meta_key(k) {
-                    internal_count += 1;
-                }
-            } else {
-                user_count += 1;
-            }
-        }
         let extra_sys = usize::from(has_transition_status) * 4
             + usize::from(!value.transitioned_objname.is_empty()) * 2
             + usize::from(transition_version.is_some()) * 2
             + usize::from(!value.transition_tier.is_empty()) * 2
             + usize::from(value.checksum.is_some()) * 2;
+        // Up to three entries fit in the first table allocation. Avoid a
+        // counting pass when extraction is the only source of entries.
+        let internal_count = if extra_sys == 0 && value.metadata.len() <= 3 {
+            0
+        } else {
+            value
+                .metadata
+                .keys()
+                .filter(|key| is_internal_key(key) && !is_skip_meta_key(key))
+                .count()
+        };
         let mut meta_sys = HashMap::with_capacity(internal_count + extra_sys);
-        let mut meta_user = HashMap::with_capacity(user_count);
-        for (k, v) in value.metadata {
-            if is_internal_key(&k) {
-                if is_skip_meta_key(&k) {
-                    continue;
-                }
-
+        let mut meta_user = value.metadata;
+        for (k, v) in meta_user.extract_if(|key, _| is_internal_key(key)) {
+            if !is_skip_meta_key(&k) {
                 meta_sys.insert(k, v.into_bytes());
-            } else {
-                meta_user.insert(k, v);
             }
+        }
+        // Avoid retaining a large sparse table after removing internal metadata.
+        if meta_user.len() < meta_user.capacity() / 2 {
+            meta_user.shrink_to_fit();
         }
 
         if has_transition_status {
@@ -4049,7 +4079,9 @@ impl From<FileInfo> for MetaDeleteMarker {
                 value.transitioned_objname.as_bytes().to_vec(),
             );
         }
-        if let Some(transition_version) = transitioned_version_bytes(&value) {
+        if let Some(transition_version) =
+            transitioned_version_bytes(value.transition_version.as_deref(), value.transition_version_id)
+        {
             insert_bytes(&mut meta_sys, SUFFIX_TRANSITIONED_VERSION_ID, transition_version);
         }
         if !value.transition_status.is_empty() || value.tier_free_version() {
@@ -4355,19 +4387,32 @@ pub struct FileInfoOpts {
     pub include_part_checksums: bool,
 }
 
+/// Decode a local file and reuse its buffer for a large inline shard. Limit the
+/// retained metadata to 1 KiB and avoid pinning spare capacity on oversized reads.
+pub fn get_file_info_from_vec(buf: Vec<u8>, volume: &str, path: &str, version_id: &str, opts: FileInfoOpts) -> Result<FileInfo> {
+    // A local read reserves one extra byte for EOF. Keep at most one eighth
+    // of the file as metadata, even when the inline shard itself is tiny.
+    if !opts.data || buf.len() < 8 * MAX_RETAINED_INLINE_METADATA || buf.capacity() - buf.len() > 1 {
+        return get_file_info(&buf, volume, path, version_id, opts);
+    }
+    let file = Bytes::from(buf);
+    FileMeta::decode_fileinfo_from_buf(&file, volume, path, version_id, opts.decode_options(Some(&file)))
+}
+
 pub fn get_file_info(buf: &[u8], volume: &str, path: &str, version_id: &str, opts: FileInfoOpts) -> Result<FileInfo> {
-    FileMeta::decode_fileinfo_from_buf(
-        buf,
-        volume,
-        path,
-        version_id,
+    FileMeta::decode_fileinfo_from_buf(buf, volume, path, version_id, opts.decode_options(None))
+}
+
+impl FileInfoOpts {
+    fn decode_options(self, inline_owner: Option<&Bytes>) -> FileInfoDecodeOptions<'_> {
         FileInfoDecodeOptions {
-            read_data: opts.data,
-            include_free_versions: opts.include_free_versions,
+            read_data: self.data,
+            inline_owner,
+            include_free_versions: self.include_free_versions,
             all_parts: true,
-            include_part_checksums: opts.include_part_checksums,
-        },
-    )
+            include_part_checksums: self.include_part_checksums,
+        }
+    }
 }
 
 async fn read_more<R: AsyncRead + Unpin>(
@@ -4574,6 +4619,67 @@ pub fn read_xl_meta_no_data_sync<R: std::io::Read>(reader: &mut R, size: usize) 
 mod tests {
     use super::*;
     use serde::Serialize;
+
+    #[test]
+    fn object_metadata_reserves_space_for_part_index_payloads() {
+        let object = MetaObject {
+            part_indices: vec![Bytes::from(vec![0x5a; 4096]), Bytes::from_static(b"second index")],
+            ..Default::default()
+        };
+        let encoded = object.marshal_msg().expect("encode object with part indices");
+        assert!(encoded.len() <= object.estimated_encoded_len());
+        let mut decoded = MetaObject::default();
+        decoded.unmarshal_msg(&encoded).expect("decode object with part indices");
+        assert_eq!(decoded.part_indices, object.part_indices);
+    }
+
+    #[test]
+    fn object_conversion_keeps_user_and_durable_internal_metadata_separate() {
+        let mut info = FileInfo::new("key", 2, 1);
+        info.set_inline_data();
+        info.metadata.insert("Content-Type".to_owned(), "text/plain".to_owned());
+        info.metadata.insert("x-amz-meta-user".to_owned(), "value".to_owned());
+        info.metadata.insert("X-Minio-Internal-healing".to_owned(), "true".to_owned());
+        info.metadata
+            .insert("x-rustfs-internal-healing".to_owned(), "true".to_owned());
+
+        let object = MetaObject::from(info);
+        assert_eq!(
+            object.meta_user,
+            HashMap::from([
+                ("Content-Type".to_owned(), "text/plain".to_owned()),
+                ("x-amz-meta-user".to_owned(), "value".to_owned()),
+            ])
+        );
+        assert_eq!(object.meta_sys.len(), 2);
+        assert_eq!(get_consistent_bytes(&object.meta_sys, SUFFIX_INLINE_DATA), Some(b"true".as_slice()));
+    }
+
+    #[test]
+    fn object_metadata_sort_is_stable_for_inline_and_heap_scratch() {
+        let object_for = |keys: Vec<usize>| MetaObject {
+            meta_sys: keys
+                .iter()
+                .map(|key| (format!("x-rustfs-internal-fixture-{key:02}"), key.to_string().into_bytes()))
+                .collect(),
+            meta_user: keys
+                .into_iter()
+                .map(|key| (format!("x-amz-meta-fixture-{key:02}"), key.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        for len in [0, 1, INLINE_METADATA_SORT_ENTRIES, INLINE_METADATA_SORT_ENTRIES + 1, 24] {
+            let forward = object_for((0..len).collect());
+            let reverse = object_for((0..len).rev().collect());
+            let encoded = forward.marshal_msg().expect("encode object metadata");
+            assert_eq!(encoded, reverse.marshal_msg().expect("encode in reverse insertion order"));
+
+            let mut decoded = MetaObject::default();
+            assert_eq!(decoded.unmarshal_msg(&encoded).expect("decode object metadata"), encoded.len() as u64);
+            assert_eq!(decoded.meta_sys, forward.meta_sys);
+            assert_eq!(decoded.meta_user, forward.meta_user);
+        }
+    }
 
     #[test]
     fn delete_marker_conversion_preserves_only_durable_internal_metadata() {
@@ -5121,6 +5227,33 @@ mod tests {
     }
 
     #[test]
+    fn shallow_header_bin_matches_the_messagepack_encoder() -> Result<()> {
+        let check = |header: FileMetaVersionHeader| -> Result<()> {
+            let mut expected = vec![0xaa];
+            rmp::encode::write_bin(&mut expected, &header.marshal_msg()?)?;
+            let mut actual = vec![0xaa];
+            header.append_bin_to(&mut actual)?;
+            assert_eq!(actual, expected, "{header:?}");
+            Ok(())
+        };
+
+        check(FileMetaVersionHeader::default())?;
+        check(sample_header())?;
+        for (flags, ec_n, ec_m) in [(127, 127, 127), (128, 1, 2), (3, 128, 4), (5, 6, 128), (255, 255, 255)] {
+            check(FileMetaVersionHeader {
+                version_id: Some(Uuid::nil()),
+                mod_time: Some(OffsetDateTime::from_unix_timestamp_nanos(-1)?),
+                version_type: VersionType::Delete,
+                flags,
+                ec_n,
+                ec_m,
+                ..sample_header()
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn version_header_unmarshal_v3_round_trips_current_layout() {
         let expected = sample_header();
         let encoded = expected.marshal_msg().unwrap();
@@ -5475,6 +5608,24 @@ mod tests {
             rustfs_utils::http::metadata_compat::get_consistent_str(&decoded.metadata, SUFFIX_TRANSITIONED_VERSION_STATE,),
             Some("unknown")
         );
+    }
+
+    #[test]
+    fn object_conversion_reuses_owned_transition_version_bytes() {
+        let version = "opaque-remote-generation".to_owned();
+        let storage = version.as_ptr();
+        let info = FileInfo {
+            transition_version: Some(version),
+            transition_version_id: Some(Uuid::from_u128(7)),
+            ..Default::default()
+        };
+
+        let object = MetaObject::from(info);
+        assert_eq!(
+            get_consistent_bytes(&object.meta_sys, SUFFIX_TRANSITIONED_VERSION_ID),
+            Some(b"opaque-remote-generation".as_slice()),
+        );
+        assert!(object.meta_sys.values().any(|value| value.as_ptr() == storage));
     }
 
     #[test]
@@ -6625,6 +6776,27 @@ mod tests {
 
         assert_eq!(decoded, stat);
         assert!(decoded.mod_time.is_none(), "absent mod_time must not become Some(UNIX_EPOCH)");
+    }
+
+    #[test]
+    fn inspect_v2_object_slice_agrees_with_full_decoder_at_mtime_boundaries() {
+        for nanos in [i64::MIN, -1_000_000_001, -1, 0, 1, 999_999_999, i64::MAX] {
+            let mut object = signed_object();
+            object.mod_time = Some(OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos)).expect("i64 nanoseconds fit"));
+            let bytes = FileMetaVersion {
+                version_type: VersionType::Object,
+                object: Some(object),
+                ..Default::default()
+            }
+            .marshal_msg()
+            .expect("encode timestamp");
+            let mut decoded = FileMetaVersion::default();
+            decoded.unmarshal_msg(&bytes).expect("decode timestamp");
+            assert_eq!(FileMetaVersion::try_from(bytes.as_slice()).is_ok(), nanos != 0);
+            let time = decoded.object.expect("versioned object").mod_time;
+            assert_eq!(time.map(|t| t.unix_timestamp_nanos()), (nanos != 0).then_some(i128::from(nanos)));
+            assert_eq!(FileMetaVersion::inspect_v2_object_slice(&bytes).is_ok(), time.is_some(), "nanos={nanos}");
+        }
     }
 
     #[test]

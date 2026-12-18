@@ -14,7 +14,7 @@ use std::sync::Arc;
 use rustix::fs::{Dir, FileType as NativeType, Mode, OFlags, SeekFrom};
 use sha2::{Digest, Sha256};
 
-use super::{DirEntry, DirectoryAnchor, EntrySource, PositionedEntry};
+use super::{DirEntry, DirectoryAnchor, EntryFileType, EntrySource, PositionedEntry};
 
 // Darwin's dirent does not expose Linux d_off. Use the kernel buffer's start
 // position and verify the consumed prefix of that buffer on a fresh handle.
@@ -195,7 +195,7 @@ impl Reader {
                 continue;
             }
             let name = OsStr::from_bytes(bytes);
-            let file_type = self.file_type(raw.file_type(), name);
+            let file_type = self.file_type(raw.file_type(), name).map(EntryFileType::Os);
             return Some(Ok(DirEntry {
                 source: EntrySource::Positioned(Arc::new(PositionedEntry {
                     parent: self.parent.clone(),

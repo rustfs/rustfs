@@ -29,6 +29,8 @@ observations: check `capacity_stale_drives` and `capacity_missing_drives` before
 interpreting it. The existing cluster offline count includes drives not currently
 observed online; use global per-drive runtime states to distinguish unknown.
 
+The admin `GET /rustfs/admin/v3/datausageinfo` response includes `total_capacity_status` for the STANDARD usable total and `used_free_capacity_status` for its usage measurements. `live` denotes complete current measurements, `cached` denotes complete coverage with some historical measurements, `partial` denotes an observed subtotal, and `unknown` denotes unavailable measurements. An observer can retain provisioned bytes previously measured for matching drive slots after a peer's detailed inventory has expired. Used and free bytes use only samples that still have usage measurements, so their sum can be smaller than the provisioned total during an outage.
+
 ## Configure the pipeline
 
 Give every node of a deployment the same stable, unique resource attribute:

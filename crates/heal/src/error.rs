@@ -177,6 +177,10 @@ impl Error {
     }
 
     pub(crate) fn dangling_delete_retry_not_before(&self) -> Option<std::time::SystemTime> {
+        self.dangling_delete_retry_not_before_at(std::time::SystemTime::now())
+    }
+
+    pub(crate) fn dangling_delete_retry_not_before_at(&self, now: std::time::SystemTime) -> Option<std::time::SystemTime> {
         if let Self::DanglingDeleteDeferred { retry_not_before } = self {
             return std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(*retry_not_before));
         }
@@ -186,7 +190,7 @@ impl Error {
             Self::Io(error) => DiskError::io_error_dangling_delete_retry_after(error),
             _ => None,
         }?;
-        std::time::SystemTime::now().checked_add(after)
+        now.checked_add(after)
     }
 
     pub(crate) fn is_dangling_delete_grace(&self) -> bool {

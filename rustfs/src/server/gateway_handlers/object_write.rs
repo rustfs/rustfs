@@ -14,15 +14,17 @@
 
 //! PutObject gateway registration and native request/response projection.
 
-use super::{OpRow, Served, preserve_opaque_header, row};
+use super::{OpRow, Served, bucket_engine, preserve_opaque_header, row};
 use crate::app::RequestEnvelope;
 use crate::app::multipart_usecase::{DefaultMultipartUsecase, UploadPartTarget, UploadPartWriteInput, UploadPartWriteOutput};
 use crate::app::object::FrameTrailers;
 use crate::app::object_usecase::{DefaultObjectUsecase, PutObjectWriteInput, PutObjectWriteOutput};
+use crate::bucket_engine::dispatch::bound_bucket;
 use crate::runtime_sources::AppContext;
 use crate::storage_api::server::http::access::access_owned::object_write::{
     PutObjectAuthorization, authorize_put_object, authorize_upload_part,
 };
+use futures::future::BoxFuture;
 use rustfs_gateway::{Req, Resp, dto};
 use rustfs_gateway_types::{ChecksumAlgorithm, Timestamp};
 use rustfs_s3_ops::S3Operation;
@@ -34,7 +36,7 @@ pub(super) const ROWS: &[OpRow] = &[row::<dto::PutObject>(), row::<dto::UploadPa
 impl Served for dto::PutObject {
     const METRIC: S3Operation = S3Operation::PutObject;
 
-    fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> impl std::future::Future<Output = S3Result<()>> + Send {
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
         let input = request.input();
         let bucket = input.bucket.as_str().to_owned();
         let key = input.key.as_str().to_owned();
@@ -43,7 +45,7 @@ impl Served for dto::PutObject {
         let specific_etag = input.if_match.as_deref().is_some_and(|value| value.trim() != "*");
         let legal_hold = input.object_lock_legal_hold_status.is_some();
         let retention = input.object_lock_mode.is_some() || input.object_lock_retain_until_date.is_some();
-        async move {
+        Box::pin(async move {
             let server = envelope
                 .server_context()
                 .cloned()
@@ -59,46 +61,61 @@ impl Served for dto::PutObject {
                 post: false,
             };
             authorize_put_object(envelope, &server, facts, |_| Ok(())).await
-        }
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let retain_until = put_object_retain_until(&request)?;
-        let mut input = native_input(request.into_input(), retain_until);
-        input.version_id = request_version_id(&envelope);
-        if let Some(algorithm) = trailer_checksum_algorithm(&envelope)? {
-            input.checksum_algorithm = Some(algorithm.wire_name().to_owned());
-            input.capture_frame_trailers();
-        }
-        let output = DefaultObjectUsecase::with_context(context)
-            .execute_put_object(envelope, input)
-            .await?;
-        native_output(output)
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+                return bucket_engine::put_object(&bound, &envelope, request.into_input()).await;
+            }
+            let retain_until = put_object_retain_until(&request)?;
+            let mut input = native_input(request.into_input(), retain_until);
+            input.version_id = request_version_id(&envelope);
+            if let Some(algorithm) = trailer_checksum_algorithm(&envelope)? {
+                input.checksum_algorithm = Some(algorithm.wire_name().to_owned());
+                input.capture_frame_trailers();
+            }
+            let output = DefaultObjectUsecase::with_context(context)
+                .execute_put_object(envelope, input)
+                .await?;
+            native_output(output)
+        })
     }
 }
 
 impl Served for dto::UploadPart {
     const METRIC: S3Operation = S3Operation::UploadPart;
 
-    fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> impl std::future::Future<Output = S3Result<()>> + Send {
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
         let input = request.input();
         let bucket = input.bucket.as_str().to_owned();
         let key = input.key.as_str().to_owned();
-        async move {
+        Box::pin(async move {
             let server = envelope
                 .server_context()
                 .cloned()
                 .ok_or_else(|| s3_error!(InternalError, "server context is not initialized"))?;
             authorize_upload_part(envelope, &server, &bucket, &key).await
-        }
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let input = native_part_input(request.into_input(), trailer_checksum_algorithm(&envelope)?);
-        let output = DefaultMultipartUsecase::with_context(context)
-            .execute_upload_part_with_audit(envelope, input)
-            .await?;
-        native_part_output(output)
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = native_part_input(request.into_input(), trailer_checksum_algorithm(&envelope)?);
+            let output = DefaultMultipartUsecase::with_context(context)
+                .execute_upload_part_with_audit(envelope, input)
+                .await?;
+            native_part_output(output)
+        })
     }
 }
 
@@ -254,6 +271,7 @@ fn native_input(input: dto::PutObjectInput, retain_until: Option<time::OffsetDat
         sse_customer_key: input.sse_customer_key.map(|value| value.expose_secret().to_owned()),
         sse_customer_key_md5: input.sse_customer_key_md5,
         ssekms_key_id: input.ssekms_key_id,
+        bucket_key_enabled: input.bucket_key_enabled,
         content_md5: input.content_md5,
         object_lock_legal_hold_status: input.object_lock_legal_hold_status.map(|value| value.as_str().to_owned()),
         object_lock_mode: input.object_lock_mode.map(|value| value.as_str().to_owned()),

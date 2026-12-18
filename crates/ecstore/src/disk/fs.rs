@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::dir_listing_cache::with_namespace_change;
 use std::{
     fs::Metadata,
     path::{Path, PathBuf},
@@ -111,7 +112,21 @@ pub async fn open_file(path: impl AsRef<Path>, mode: FileMode) -> io::Result<Fil
                 &path,
             );
         }
-        options.open(path).map(File::from_std)
+        if mode & O_CREATE == 0 {
+            return options.open(path).map(File::from_std);
+        }
+        // Creating an entry is a namespace mutation. The ticket lives in this
+        // closure, so it lasts until the open returns even if the caller is
+        // cancelled while the open is queued or running.
+        with_namespace_change([path.as_path()], || {
+            #[cfg(all(test, not(windows)))]
+            super::os::prepared_publication_test_hooks::run(
+                super::os::prepared_publication_test_hooks::Stage::NativeCreateOpen,
+                &path,
+            );
+            options.open(&path)
+        })
+        .map(File::from_std)
     })
     .await
 }
@@ -136,7 +151,7 @@ pub fn lstat_std(path: impl AsRef<Path>) -> io::Result<Metadata> {
 }
 
 pub fn create_dir_all_std(path: &Path) -> io::Result<()> {
-    match std::fs::create_dir(path) {
+    with_namespace_change([path], || match std::fs::create_dir(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -151,7 +166,7 @@ pub fn create_dir_all_std(path: &Path) -> io::Result<()> {
             std::fs::create_dir_all(path)
         }
         Err(e) => Err(e),
-    }
+    })
 }
 
 pub async fn make_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
@@ -198,10 +213,12 @@ pub async fn remove(path: impl AsRef<Path>) -> io::Result<()> {
 pub async fn remove_all(path: impl AsRef<Path>) -> io::Result<()> {
     // Try remove_file first; fall back to remove_dir_all if it's a directory
     let path = path.as_ref().to_path_buf();
-    native_io(move || match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if is_dir_error(&path, &e) => std::fs::remove_dir_all(&path),
-        Err(e) => Err(e),
+    native_io(move || {
+        with_namespace_change([path.as_path()], || match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if is_dir_error(&path, &e) => std::fs::remove_dir_all(&path),
+            Err(e) => Err(e),
+        })
     })
     .await
 }
@@ -210,41 +227,43 @@ pub async fn remove_all(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn remove_std(path: impl AsRef<Path>) -> io::Result<()> {
     // Try remove_file first; fall back to remove_dir if it's a directory
     let path = path.as_ref();
-    match std::fs::remove_file(path) {
+    with_namespace_change([path], || match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if is_dir_error(path, &e) => std::fs::remove_dir(path),
         Err(e) => Err(e),
-    }
+    })
 }
 
 pub fn remove_all_std(path: impl AsRef<Path>) -> io::Result<()> {
     let path = path.as_ref();
-    let meta = std::fs::metadata(path)?;
-    if meta.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
+    with_namespace_change([path], || {
+        let meta = std::fs::metadata(path)?;
+        if meta.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        }
+    })
 }
 
 #[cfg(test)]
 pub async fn mkdir(path: impl AsRef<Path>) -> io::Result<()> {
     super::os::record_native_publication(path.as_ref());
     let path = path.as_ref().to_path_buf();
-    native_io(move || std::fs::create_dir(path)).await
+    native_io(move || with_namespace_change([path.as_path()], || std::fs::create_dir(&path))).await
 }
 
 pub async fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     super::os::record_native_publication(to.as_ref());
     let from = from.as_ref().to_path_buf();
     let to = to.as_ref().to_path_buf();
-    native_io(move || std::fs::rename(from, to)).await
+    native_io(move || with_namespace_change([from.as_path(), to.as_path()], || std::fs::rename(&from, &to))).await
 }
 
 #[cfg(any(not(windows), test))]
 pub fn rename_std(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     super::os::record_native_publication(to.as_ref());
-    std::fs::rename(from, to)
+    with_namespace_change([from.as_ref(), to.as_ref()], || std::fs::rename(from.as_ref(), to.as_ref()))
 }
 
 // Only successful probes are cached. A missed bucket can be created at any time.

@@ -67,10 +67,7 @@ impl<P: Provider + Default> Credentials<P> {
         Ok(self.creds.clone())
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity credential surface with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "manual credential refresh trigger (backlog#1823)")]
     fn expire(&mut self) {
         self.force_refresh = true;
     }
@@ -139,7 +136,7 @@ impl Provider for Static {
 pub struct STSError {
     #[allow(
         dead_code,
-        reason = "MinIO-parity STS error detail that this port never reads back (backlog#1823)"
+        reason = "STS error type retained alongside the displayed code and message (backlog#1823)"
     )]
     pub r#type: String,
     pub code: String,
@@ -151,7 +148,7 @@ pub struct ErrorResponse {
     pub sts_error: STSError,
     #[allow(
         dead_code,
-        reason = "MinIO-parity STS error detail that this port never reads back (backlog#1823)"
+        reason = "STS request ID retained alongside the displayed code and message (backlog#1823)"
     )]
     pub request_id: String,
 }

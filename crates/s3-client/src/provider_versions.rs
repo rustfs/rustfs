@@ -48,7 +48,7 @@ impl RemoteVersion {
         }
     }
 
-    #[allow(dead_code, reason = "MinIO-parity accessor with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "exact version ID lookup for version-specific requests (backlog#1823)")]
     pub fn exact_request_id(&self) -> Result<Option<&str>, Error> {
         match self {
             Self::Unknown => Err(Error::new(

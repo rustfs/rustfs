@@ -15,6 +15,7 @@
 // #730: disk abstractions still carry staged health and direct-I/O migration paths.
 
 pub(crate) mod cleanup_runtime;
+pub(crate) mod dir_listing_cache;
 pub mod disk_store;
 #[cfg(feature = "dst")]
 pub mod dst_sim;
@@ -273,6 +274,27 @@ pub(crate) fn as_lazy_local_file_writer_mut(writer: &mut dyn DiskFileWriter) -> 
     inner_any.downcast_mut::<local::LazyLocalFileWriter>()
 }
 
+/// Returns `true` when the current task is outside any background resource scope
+/// so foreground `FileWriter`s (`LazyLocalFileWriter` and foreground `O_DIRECT`)
+/// can coalesce small network chunks via [`write_file_writer_bytes`] without
+/// allocating uncharged staging memory during background jobs.
+pub fn can_coalesce_file_writer_bytes(_writer: &mut FileWriter) -> bool {
+    current_resource_unit().is_none()
+}
+
+/// Write an owned `Bytes` chunk to a `FileWriter`, handing ownership directly to
+/// `LazyLocalFileWriter::write_all_bytes` when backed by a local disk so staging
+/// writes avoid `AsyncWrite::poll_write`'s intermediate `Bytes::copy_from_slice`.
+pub async fn write_file_writer_bytes(writer: &mut FileWriter, payload: Bytes) -> std::io::Result<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    if let Some(local) = as_lazy_local_file_writer_mut(writer.as_mut()) {
+        return local.write_all_bytes(payload).await;
+    }
+    tokio::io::AsyncWriteExt::write_all(writer, &payload).await
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotLeaseToken(Uuid);
 
@@ -365,6 +387,28 @@ pub enum Disk {
 }
 
 impl Disk {
+    /// Compare and update a local checkpoint file with cancellation fenced
+    /// under the same directory lock as publication. Disk wrapper rejections
+    /// before the operation starts carry the not-committed marker. A timeout
+    /// after the operation starts may still require readback.
+    ///
+    /// # Errors
+    /// Returns a disk error on failed publication or use on a remote disk.
+    pub async fn compare_and_update_local_file_while_waiting(
+        &self,
+        volume: &str,
+        path: &str,
+        expected: Option<Bytes>,
+        replacement: Option<Bytes>,
+    ) -> Result<ConditionalFileUpdate> {
+        if !self.is_local() {
+            return Err(DiskError::MethodNotAllowed);
+        }
+        local::SCOPED_CONDITIONAL_FILE_UPDATE
+            .scope((), self.compare_and_update_file(volume, path, expected, replacement))
+            .await
+    }
+
     /// Open format metadata through the control transport, including before shard I/O is available.
     pub(crate) async fn read_format_control(&self, volume: &str, path: &str) -> Result<FileReader> {
         match self {
@@ -375,6 +419,41 @@ impl Disk {
         }
     }
 
+    /// Read a small control/transaction metadata file through the control transport
+    /// using the metadata timeout instead of the bulk-channel drive timeout.
+    pub(crate) async fn read_all_control_metadata(&self, volume: &str, path: &str) -> Result<Bytes> {
+        match self {
+            Self::Local(disk) => disk.read_all_control_metadata(volume, path).await,
+            Self::Remote(disk) => disk.read_all_control_metadata(volume, path).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.read_all(volume, path).await,
+        }
+    }
+
+    /// Read a shard-integrity index header with metadata timeout and remote peer health accounting.
+    pub(crate) async fn read_part_integrity_header(&self, volume: &str, path: &str, length: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::Remote(disk) => disk.read_part_integrity_header(volume, path, length).await,
+            Self::Local(_) => {
+                let mut reader = self.read_file_stream(volume, path, 0, length).await?;
+                let mut header = vec![0u8; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut header)
+                    .await
+                    .map_err(DiskError::from)?;
+                Ok(header)
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => {
+                let mut reader = self.read_file_stream(volume, path, 0, length).await?;
+                let mut header = vec![0u8; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut header)
+                    .await
+                    .map_err(DiskError::from)?;
+                Ok(header)
+            }
+        }
+    }
+
     /// Physical ownership belongs to the node hosting the local attachment.
     pub fn physical_admission(&self) -> Option<Arc<PhysicalDiskBinding>> {
         match self {
@@ -382,6 +461,26 @@ impl Disk {
             Self::Remote(_) => None,
             #[cfg(feature = "dst")]
             Self::Sim(_) => None,
+        }
+    }
+
+    /// Returns true when the volume contains only directories. Checks the volume
+    /// without removing anything. Unreadable or unverified volumes return an error.
+    pub async fn is_bucket_directory_empty(&self, volume: &str) -> Result<bool> {
+        crate::storage_api_contracts::bucket::StorageBucketId::try_new(volume.to_owned()).map_err(DiskError::other)?;
+        match self {
+            Self::Local(disk) => {
+                disk.track_disk_health_with_op(
+                    "inspect_bucket_empty",
+                    || async { disk.get_disk().is_bucket_directory_empty(volume).await },
+                    disk_store::get_max_timeout_duration(),
+                )
+                .await
+            }
+
+            Self::Remote(disk) => disk.is_bucket_directory_empty(volume).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.is_bucket_directory_empty(volume).await,
         }
     }
 
@@ -674,6 +773,33 @@ impl Disk {
                 })
             }
         }
+    }
+
+    pub async fn try_publish_prepared_delete_for_rpc(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+    ) -> Result<Option<(DeleteRecoveryJournal, bool, bool)>> {
+        self.try_publish_prepared_delete_local(volume, object, transaction, None, None)
+            .await
+            .map(|opt| {
+                opt.map(|(journal, sole, satisfied, state)| {
+                    drop(state);
+                    (journal, sole, satisfied)
+                })
+            })
+    }
+
+    pub async fn try_finish_and_finalize_prepared_delete_for_rpc(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+        journal: &DeleteRecoveryJournal,
+    ) -> Result<bool> {
+        self.try_finish_and_finalize_prepared_delete_local(volume, object, transaction, journal, None, None, None)
+            .await
     }
 
     pub async fn try_publish_prepared_delete_batch_for_rpc(
@@ -1478,6 +1604,27 @@ impl DiskAPI for Disk {
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
+    async fn create_file_with_cache_reclaim(
+        &self,
+        origvolume: &str,
+        volume: &str,
+        path: &str,
+        file_size: i64,
+        reclaim_cache_on_close: bool,
+    ) -> Result<FileWriter> {
+        match self {
+            Disk::Local(local_disk) => {
+                local_disk
+                    .create_file_with_cache_reclaim(origvolume, volume, path, file_size, reclaim_cache_on_close)
+                    .await
+            }
+            Disk::Remote(remote_disk) => remote_disk.create_file(origvolume, volume, path, file_size).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.create_file(origvolume, volume, path, file_size).await,
+        }
+    }
+
+    #[tracing::instrument(level = "trace", skip_all)]
     async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> Result<()> {
         match self {
             Disk::Local(local_disk) => local_disk.rename_file(src_volume, src_path, dst_volume, dst_path).await,
@@ -1784,6 +1931,10 @@ impl Disk {
             #[cfg(feature = "dst")]
             Self::Sim(disk) => {
                 let _owner = namespace_owner;
+                if opts.original_overwrite.is_some() || opts.expected_overwrite.is_some() {
+                    // The simulation adapter exposes only unconditional DeleteVersion.
+                    return Err(error::DiskError::UnsupportedDisk);
+                }
                 disk.delete_version(volume, path, fi, false, opts).await
             }
         }
@@ -1946,6 +2097,15 @@ impl Disk {
         }
     }
 
+    pub fn online_recovery_epoch(&self) -> u64 {
+        match self {
+            Disk::Local(local_disk) => local_disk.online_recovery_epoch(),
+            Disk::Remote(remote_disk) => remote_disk.online_recovery_epoch(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => 0,
+        }
+    }
+
     pub fn is_faulty(&self) -> bool {
         match self {
             Disk::Local(local_disk) => local_disk.is_faulty(),
@@ -1961,9 +2121,27 @@ impl Disk {
         }
     }
 
-    pub(crate) async fn probe_quorum_recovery_if_faulty(&self) -> bool {
+    pub(crate) fn is_quorum_recovery_bypassed(&self) -> bool {
         match self {
-            Disk::Remote(remote_disk) => remote_disk.probe_quorum_recovery_if_faulty().await,
+            Disk::Remote(remote_disk) => remote_disk.is_quorum_recovery_bypassed(),
+            Disk::Local(_) => false,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => false,
+        }
+    }
+
+    pub(crate) fn remote_peer_addr(&self) -> Option<&str> {
+        match self {
+            Disk::Remote(remote_disk) => Some(remote_disk.peer_addr()),
+            Disk::Local(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
+        }
+    }
+
+    pub(crate) async fn probe_quorum_recovery_if_bypassed(&self) -> bool {
+        match self {
+            Disk::Remote(remote_disk) => remote_disk.probe_quorum_recovery_if_bypassed().await,
             Disk::Local(_) => false,
             #[cfg(feature = "dst")]
             Disk::Sim(_) => false,
@@ -2097,7 +2275,7 @@ impl Disk {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, feature = "test-util"))]
     pub(crate) fn get_object_path_for_io_if_local(
         &self,
         volume: &str,
@@ -2391,6 +2569,16 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
 
     async fn append_file(&self, volume: &str, path: &str) -> Result<FileWriter>;
     async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> Result<FileWriter>;
+    async fn create_file_with_cache_reclaim(
+        &self,
+        origvolume: &str,
+        volume: &str,
+        path: &str,
+        file_size: i64,
+        _reclaim_cache_on_close: bool,
+    ) -> Result<FileWriter> {
+        self.create_file(origvolume, volume, path, file_size).await
+    }
     // ReadFileStream
     async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> Result<()>;
     async fn rename_file_durable(&self, _src_volume: &str, _src_path: &str, _dst_volume: &str, _dst_path: &str) -> Result<()> {
@@ -2580,16 +2768,27 @@ where
                     success: false,
                     file_info: FileInfo::default(),
                     error: err.to_string(),
-                    error_code: err.to_u32(),
+                    error_code: err.peer_wire_code(),
                 },
             }
         })
         .buffer_unordered(parallelism)
         .collect::<Vec<_>>()
         .await;
-    responses.sort_unstable_by_key(|response| response.index);
+    restore_batch_read_version_order(&mut responses);
 
     Ok(responses)
+}
+
+pub(crate) fn restore_batch_read_version_order(responses: &mut [BatchReadVersionResp]) {
+    // Callers supply a permutation of the request indices. Each swap places
+    // a response at its final index.
+    for index in 0..responses.len() {
+        while responses[index].index != index {
+            let destination = responses[index].index;
+            responses.swap(index, destination);
+        }
+    }
 }
 
 fn batch_read_version_server_parallelism() -> usize {
@@ -2608,6 +2807,8 @@ pub struct UpdateMetadataOpts {
     pub replace_user_metadata: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_reconcile: Option<Box<TransitionStateReconcileCondition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audited_replica_patch: Option<Box<rustfs_filemeta::ReplicaMetadataPatch>>,
 }
 
 /// An exact-copy precondition for the single-version tier repair protocol.
@@ -2679,10 +2880,7 @@ pub struct DiskInfo {
 }
 
 #[derive(Clone, Debug, Default)]
-#[allow(
-    dead_code,
-    reason = "MinIO-parity disk info shape with no constructor in this port (backlog#1823)"
-)]
+#[allow(dead_code, reason = "disk capacity and filesystem information structure (backlog#1823)")]
 pub struct Info {
     pub total: u64,
     pub free: u64,
@@ -2904,6 +3102,10 @@ pub struct WalkDirOptions {
     /// Older peers ignore this additive field, so consumers must also filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifier_tree_leaf: Option<String>,
+
+    /// Include private directory-progress records for an internal recursive walk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_directory_progress: bool,
 }
 
 pub(crate) fn is_identifier_tree_component(value: &str) -> bool {
@@ -3005,6 +3207,44 @@ pub struct RenameDataResp {
     pub old_current_source: Option<FileInfo>,
 }
 
+/// Produced only by a coordinator whose successful and indeterminate rename slots
+/// together fell short of write quorum. The raw digests also fence changes to other
+/// versions and to the inline data carried inside xl.meta.
+pub const OVERWRITE_ABORT_RECEIPT: &str = "xl.meta.overwrite-aborted";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverwriteRollbackProof {
+    live: [u8; 32],
+    backup: [u8; 32],
+}
+
+impl OverwriteRollbackProof {
+    pub fn from_metadata(live: &[u8], backup: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            live: Sha256::digest(live).into(),
+            backup: Sha256::digest(backup).into(),
+        }
+    }
+
+    pub fn receipt(&self) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        bytes[..32].copy_from_slice(&self.live);
+        bytes[32..].copy_from_slice(&self.backup);
+        bytes
+    }
+}
+
+/// An acknowledged rename slot always checks its generation before Undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalOverwriteUndo {
+    /// Indeterminate peers may have reached write quorum. Issue no retry evidence.
+    CheckGeneration,
+    /// Every possible publication together was below write quorum.
+    RecordAbort,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeleteOptions {
     pub recursive: bool,
@@ -3028,6 +3268,11 @@ pub struct DeleteOptions {
     /// Keep `recursive` false so an older peer cannot widen this operation.
     #[serde(default)]
     pub orphan_data_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_overwrite: Option<OriginalOverwriteUndo>,
+    /// Deferred repair must compare both full metadata files under the publication lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_overwrite: Option<OverwriteRollbackProof>,
 }
 
 pub const DELETE_RECOVERY_PROTOCOL_VERSION: u32 = 1;
@@ -3062,6 +3307,8 @@ pub(crate) fn validate_delete_recovery_options(opts: &DeleteOptions) -> Result<(
         || opts.immediate
         || opts.orphan_data_dir
         || opts.expected_delete_marker.is_some()
+        || opts.original_overwrite.is_some()
+        || opts.expected_overwrite.is_some()
         || opts.delete_recovery_bucket_incarnation.is_some_and(|id| id.is_nil())
     {
         return Err(DiskError::FileCorrupt);
@@ -3109,6 +3356,17 @@ pub struct DeleteRecoveryJournal {
 }
 
 impl DeleteRecoveryJournal {
+    fn is_superseded_null_generation(local: &DeleteRecoveryVersionIdentity, original: &DeleteRecoveryVersionIdentity) -> bool {
+        local.version_id.is_none_or(|id| id.is_nil())
+            && original.version_id.is_none_or(|id| id.is_nil())
+            && !local.deleted
+            && !original.deleted
+            && matches!(
+                (local.mod_time, original.mod_time),
+                (Some(local_mod), Some(original_mod)) if local_mod < original_mod
+            )
+    }
+
     /// Checks source generations only; the coordinator must supply a certified
     /// decision and the receiver must retain its namespace/incarnation fences.
     pub(crate) fn matches_adoption_source(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
@@ -3132,10 +3390,105 @@ impl DeleteRecoveryJournal {
                 return !id.is_nil() && !locals.contains_key(&id);
             };
             match locals.get(&id) {
-                Some(local) => local == original,
+                Some(local) => {
+                    local == original || (id.is_nil() && !request.deleted && Self::is_superseded_null_generation(local, original))
+                }
                 None => !id.is_nil(),
             }
         })
+    }
+
+    /// Returns true when adopting `self` against `current` relies on superseding a strictly older
+    /// unversioned null generation (e.g. a drive that missed an overwrite during a partition before
+    /// the newer generation was quorum-deleted). Callers must verify the local null object carries
+    /// no ObjectLock or tiering protection before removing it.
+    pub(crate) fn uses_superseded_null_adoption(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
+        let mut originals = std::collections::HashMap::with_capacity(self.original_versions.len());
+        for version in &self.original_versions {
+            originals.entry(version.version_id.unwrap_or_default()).or_insert(version);
+        }
+        let mut locals = std::collections::HashMap::with_capacity(current.len());
+        for version in current {
+            locals.entry(version.version_id.unwrap_or_default()).or_insert(version);
+        }
+        self.requests.iter().any(|request| {
+            if request.deleted {
+                return false;
+            }
+            let id = request.version_id.unwrap_or_default();
+            if !id.is_nil() {
+                return false;
+            }
+            matches!(
+                (locals.get(&id), originals.get(&id)),
+                (Some(local), Some(original))
+                    if local != original && Self::is_superseded_null_generation(local, original)
+            )
+        })
+    }
+
+    /// Only a single certified versioned marker creation supports historical replay.
+    pub(crate) fn historical_marker_request(&self) -> Option<(&FileInfo, &DeleteRecoveryVersionIdentity)> {
+        let [request] = self.requests.as_slice() else { return None };
+        let origin = self.original_versions.first()?;
+        let incarnation = self.bucket_incarnation.filter(|id| !id.is_nil())?;
+        let marker_id = request.version_id.filter(|id| !id.is_nil())?;
+        let origin_id = origin.version_id.filter(|id| !id.is_nil())?;
+        if self.protocol_version != DELETE_RECOVERY_PROTOCOL_VERSION
+            || self.original_digest.is_none()
+            || self.target_digest.is_none()
+            || !self.data_dirs.is_empty()
+            || !self.deleted_versions.is_empty()
+            || !request.mark_deleted
+            || !request.is_canonical_delete_marker()
+            || request.tier_free_version()
+            || !request.version_purge_status().is_empty()
+            || request.delete_marker_incarnation() != Some(incarnation)
+            || origin.deleted
+            || origin_id == marker_id
+            || origin.mod_time? >= request.mod_time?
+            || self
+                .original_versions
+                .iter()
+                .any(|version| version.version_id == Some(marker_id))
+        {
+            return None;
+        }
+        Some((request, origin))
+    }
+
+    pub(crate) fn historical_marker_identity(&self) -> Option<DeleteRecoveryVersionIdentity> {
+        let (request, _) = self.historical_marker_request()?;
+        let mut metadata = rustfs_filemeta::FileMeta::new();
+        if metadata.delete_version(request).ok()?.is_some() {
+            return None;
+        }
+        let [version] = metadata.versions.as_slice() else { return None };
+        let info = version.into_fileinfo(&self.volume, &self.object, true).ok()?;
+        DeleteRecoveryVersionIdentity::from_file_info(info).ok()
+    }
+
+    pub(crate) fn matches_historical_marker_source(
+        &self,
+        current: &[DeleteRecoveryVersionIdentity],
+        marker: &DeleteRecoveryVersionIdentity,
+    ) -> bool {
+        let Some((request, origin)) = self.historical_marker_request() else { return false };
+        if !marker.deleted
+            || marker.data_dir.is_some()
+            || marker.version_id != request.version_id
+            || marker.mod_time != request.mod_time
+            || !current
+                .first()
+                .and_then(|head| head.mod_time)
+                .zip(marker.mod_time)
+                .is_some_and(|(head, timestamp)| head > timestamp)
+            || !current.contains(origin)
+        {
+            return false;
+        }
+        let mut matching_id = current.iter().filter(|version| version.version_id == marker.version_id);
+        matching_id.next().is_none_or(|version| version == marker) && matching_id.next().is_none()
     }
 
     /// Matches immutable local preparation intent against an independently
@@ -3262,7 +3615,13 @@ pub enum DeleteRecoveryAction {
     FinalizeCommit,
     Rollback,
     DiscardLegacy,
-    AdoptCommit { authority: Box<DeleteRecoveryJournal> },
+    AdoptCommit {
+        authority: Box<DeleteRecoveryJournal>,
+    },
+    AdoptHistoricalMarker {
+        authority: Box<DeleteRecoveryJournal>,
+        marker: DeleteRecoveryVersionIdentity,
+    },
 }
 
 /// A complete inventory or a work-limit refusal. No public discovery cursor is allocated.
@@ -3381,6 +3740,15 @@ pub enum DeleteRecoveryRpcOperation {
     Exists {
         object: String,
     },
+    TryPublishPrepared {
+        object: String,
+        transaction: Uuid,
+    },
+    TryFinishAndFinalizePrepared {
+        object: String,
+        transaction: Uuid,
+        journal: Box<DeleteRecoveryJournal>,
+    },
     TryPublishPreparedBatch {
         items: Vec<PreparedDeleteBatchItem>,
         max_entries: Option<u32>,
@@ -3389,6 +3757,7 @@ pub enum DeleteRecoveryRpcOperation {
         items: Vec<FinishPreparedDeleteBatchItem>,
         max_entries: Option<u32>,
     },
+    InspectBucketEmpty,
 }
 
 impl DeleteRecoveryRpcOperation {
@@ -3423,15 +3792,16 @@ impl DeleteRecoveryRpcOperation {
     pub fn max_wire_payload_bytes(&self) -> usize {
         match self {
             Self::SettleBounded(BoundedDeleteRecoverySettlement {
-                action: DeleteRecoveryAction::AdoptCommit { .. },
+                action: DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. },
                 ..
             })
             | Self::ApplyVersion { .. }
             | Self::ApplyVersions { .. }
+            | Self::TryFinishAndFinalizePrepared { .. }
             | Self::TryPublishPreparedBatch { .. }
             | Self::TryFinishAndFinalizePreparedBatch { .. }
             | Self::Settle {
-                action: DeleteRecoveryAction::AdoptCommit { .. },
+                action: DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. },
                 ..
             } => rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES,
             _ => rustfs_protos::DELETE_RECOVERY_MAX_CONTROL_PAYLOAD_BYTES,
@@ -3456,6 +3826,8 @@ pub enum DeleteRecoveryRpcReply {
     Evidence {
         present: bool,
     },
+    TryPublishedPrepared(Option<(Box<DeleteRecoveryJournal>, bool, bool)>),
+    TryFinishedAndFinalizedPrepared(bool),
     TryPublishedPreparedBatch {
         results: Vec<Option<TryPublishedPreparedBatchEntry>>,
         visited: u32,
@@ -3465,6 +3837,9 @@ pub enum DeleteRecoveryRpcReply {
         results: Vec<bool>,
         visited: u32,
         work_limit_exceeded: bool,
+    },
+    BucketEmpty {
+        empty: bool,
     },
 }
 
@@ -3554,10 +3929,23 @@ pub fn conv_part_err_to_int(err: &Option<Error>) -> usize {
         Some(DiskError::FileNotFound) | Some(DiskError::FileVersionNotFound) => CHECK_PART_FILE_NOT_FOUND,
         Some(DiskError::FileCorrupt) => CHECK_PART_FILE_CORRUPT,
         Some(DiskError::VolumeNotFound) => CHECK_PART_VOLUME_NOT_FOUND,
-        Some(DiskError::DiskNotFound) => CHECK_PART_DISK_NOT_FOUND,
-        // A timed-out read yielded no integrity evidence. The I/O path already
-        // reports the timeout; repeating it for every part amplifies an outage.
-        Some(DiskError::Timeout) => CHECK_PART_UNKNOWN,
+        // Transient unreachable/offline drive errors map to the existing wire-compatible
+        // `CHECK_PART_DISK_NOT_FOUND` code so partitioned or stalled peers are treated as
+        // offline (non-actionable for dangling cleanup, excluded as reconstruction sources,
+        // and counted as offline) without emitting unclassified-error warning storms.
+        Some(
+            DiskError::DiskNotFound
+            | DiskError::Timeout
+            | DiskError::FaultyDisk
+            | DiskError::FaultyRemoteDisk
+            | DiskError::DiskOngoingReq
+            | DiskError::RemoteClientUnavailable(_),
+        ) => CHECK_PART_DISK_NOT_FOUND,
+        Some(DiskError::Io(io_err))
+            if error_conv::is_hardware_or_mount_io_error(io_err) || error_conv::is_timeout_io_error(io_err) =>
+        {
+            CHECK_PART_DISK_NOT_FOUND
+        }
         None => CHECK_PART_SUCCESS,
         _ => {
             tracing::warn!(
@@ -3893,6 +4281,44 @@ mod tests {
     }
 
     #[test]
+    fn batch_read_version_restores_request_order_without_mixing_results() {
+        for count in [0, 1, 4, 16, BATCH_READ_VERSION_MAX_ITEMS] {
+            let mut responses: Vec<_> = (0..count)
+                .map(|index| BatchReadVersionResp {
+                    index,
+                    path: format!("object-{index}"),
+                    version_id: format!("version-{index}"),
+                    success: index % 2 == 0,
+                    error_code: if index % 2 == 0 { 0 } else { DiskError::FileNotFound.to_u32() },
+                    ..Default::default()
+                })
+                .collect();
+            if count > 1 {
+                responses.rotate_right(1);
+                responses.swap(0, count / 2);
+            }
+
+            restore_batch_read_version_order(&mut responses);
+
+            assert_eq!(responses.len(), count);
+            for (index, response) in responses.iter().enumerate() {
+                assert_eq!(response.index, index);
+                assert_eq!(response.path, format!("object-{index}"));
+                assert_eq!(response.version_id, format!("version-{index}"));
+                assert_eq!(response.success, index % 2 == 0);
+                assert_eq!(
+                    response.error_code,
+                    if response.success {
+                        0
+                    } else {
+                        DiskError::FileNotFound.to_u32()
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn batch_read_version_server_parallelism_defaults_to_conservative_four() {
         temp_env::with_var(ENV_BATCH_READ_VERSION_SERVER_PARALLELISM, None::<&str>, || {
             assert_eq!(batch_read_version_server_parallelism(), 4);
@@ -3947,10 +4373,20 @@ mod tests {
     #[test]
     fn test_conv_part_err_to_int() {
         assert_eq!(conv_part_err_to_int(&None), CHECK_PART_SUCCESS);
-        assert_eq!(
-            conv_part_err_to_int(&Some(Error::from(DiskError::DiskNotFound))),
-            CHECK_PART_DISK_NOT_FOUND
-        );
+        for offline_err in [
+            DiskError::DiskNotFound,
+            DiskError::Timeout,
+            DiskError::FaultyDisk,
+            DiskError::FaultyRemoteDisk,
+            DiskError::DiskOngoingReq,
+            DiskError::RemoteClientUnavailable("peer partitioned".to_owned()),
+        ] {
+            assert_eq!(
+                conv_part_err_to_int(&Some(offline_err.clone())),
+                CHECK_PART_DISK_NOT_FOUND,
+                "unreachable drive error {offline_err:?} should classify as CHECK_PART_DISK_NOT_FOUND"
+            );
+        }
         assert_eq!(
             conv_part_err_to_int(&Some(Error::from(DiskError::VolumeNotFound))),
             CHECK_PART_VOLUME_NOT_FOUND
@@ -3959,9 +4395,77 @@ mod tests {
             conv_part_err_to_int(&Some(Error::from(DiskError::FileNotFound))),
             CHECK_PART_FILE_NOT_FOUND
         );
+        assert_eq!(
+            conv_part_err_to_int(&Some(Error::from(DiskError::FileVersionNotFound))),
+            CHECK_PART_FILE_NOT_FOUND
+        );
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::FileCorrupt))), CHECK_PART_FILE_CORRUPT);
-        assert_eq!(conv_part_err_to_int(&Some(DiskError::Timeout)), CHECK_PART_UNKNOWN);
+        #[cfg(unix)]
+        assert_eq!(
+            conv_part_err_to_int(&Some(Error::from(DiskError::Io(std::io::Error::from_raw_os_error(libc::EIO))))),
+            CHECK_PART_DISK_NOT_FOUND
+        );
+        assert_eq!(
+            conv_part_err_to_int(&Some(Error::from(DiskError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "disk timeout"
+            ))))),
+            CHECK_PART_DISK_NOT_FOUND
+        );
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::Unexpected))), CHECK_PART_UNKNOWN);
+    }
+
+    #[test]
+    fn conv_part_err_to_int_timeout_does_not_emit_unclassified_warning() {
+        use std::sync::{Arc, Mutex};
+        use tracing::{Event, Level, Subscriber, field::Visit};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        #[derive(Debug, Default)]
+        struct RecordedEvent {
+            level: Option<Level>,
+            event: Option<String>,
+        }
+
+        impl Visit for RecordedEvent {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "event" {
+                    self.event = Some(value.to_owned());
+                }
+            }
+
+            fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+        }
+
+        struct CaptureLayer(Arc<Mutex<Vec<RecordedEvent>>>);
+
+        impl<S: Subscriber> Layer<S> for CaptureLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                let mut record = RecordedEvent {
+                    level: Some(*event.metadata().level()),
+                    ..Default::default()
+                };
+                event.record(&mut record);
+                self.0.lock().expect("capture lock").push(record);
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Registry::default().with(CaptureLayer(Arc::clone(&captured)));
+
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(conv_part_err_to_int(&Some(DiskError::Timeout)), CHECK_PART_DISK_NOT_FOUND);
+            assert_eq!(
+                conv_part_err_to_int(&Some(DiskError::RemoteClientUnavailable("peer offline".to_owned()))),
+                CHECK_PART_DISK_NOT_FOUND
+            );
+            assert_eq!(conv_part_err_to_int(&Some(DiskError::Unexpected)), CHECK_PART_UNKNOWN);
+        });
+
+        let events = captured.lock().expect("capture lock");
+        assert_eq!(events.len(), 1, "only unclassified DiskError::Unexpected should emit a warning");
+        assert_eq!(events[0].level, Some(Level::WARN));
+        assert_eq!(events[0].event.as_deref(), Some(EVENT_DISK_PART_ERR_UNCLASSIFIED));
     }
 
     /// Test has_part_err function
@@ -3996,6 +4500,7 @@ mod tests {
             timeout_ms: Some(10_000),
             stall_timeout_ms: Some(20_000),
             identifier_tree_leaf: None,
+            report_directory_progress: false,
         };
 
         assert_eq!(opts.bucket, "test-bucket");
@@ -4028,6 +4533,20 @@ mod tests {
         let decoded: WalkDirOptions = serde_json::from_value(encoded).expect("old peer options should deserialize");
 
         assert!(!decoded.skip_hidden_prefix_check);
+    }
+
+    #[test]
+    fn walk_dir_options_directory_progress_is_an_optional_peer_field() {
+        let mut options = WalkDirOptions::default();
+        let wire = serde_json::to_value(&options).expect("default walk options should serialize");
+        assert!(wire.get("report_directory_progress").is_none());
+        let decoded: WalkDirOptions = serde_json::from_value(wire).expect("legacy walk options should deserialize");
+        assert!(!decoded.report_directory_progress);
+
+        options.report_directory_progress = true;
+        let wire = serde_json::to_value(&options).expect("opt-in walk options should serialize");
+        let decoded: WalkDirOptions = serde_json::from_value(wire).expect("opt-in walk options should deserialize");
+        assert!(decoded.report_directory_progress);
     }
 
     #[test]
@@ -4093,6 +4612,28 @@ mod tests {
         assert_eq!(from_messagepack.base_dir, options.base_dir);
     }
 
+    #[test]
+    fn overwrite_rollback_proof_binds_both_metadata_files_on_json_and_msgpack() {
+        let proof = OverwriteRollbackProof::from_metadata(b"current", b"predecessor");
+        let opts = DeleteOptions {
+            undo_write: true,
+            old_data_dir: Some(Uuid::new_v4()),
+            expected_overwrite: Some(proof.clone()),
+            ..Default::default()
+        };
+        let json: DeleteOptions = serde_json::from_slice(&serde_json::to_vec(&opts).expect("write JSON")).expect("read JSON");
+        let packed: DeleteOptions =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&opts).expect("write msgpack")).expect("read msgpack");
+        assert_eq!(json.expected_overwrite.as_ref(), Some(&proof));
+        assert_eq!(packed.expected_overwrite.as_ref(), Some(&proof));
+        assert_ne!(proof, OverwriteRollbackProof::from_metadata(b"concurrent PUT", b"predecessor"));
+        assert_ne!(proof, OverwriteRollbackProof::from_metadata(b"current", b"other backup"));
+        let old = serde_json::to_value(DeleteOptions::default()).expect("legacy fields");
+        assert!(old.get("original_overwrite").is_none() && old.get("expected_overwrite").is_none());
+        let legacy: DeleteOptions = serde_json::from_value(old).expect("read legacy opts");
+        assert!(legacy.original_overwrite.is_none() && legacy.expected_overwrite.is_none());
+    }
+
     /// Test DeleteOptions structure
     #[test]
     fn test_delete_options() {
@@ -4107,6 +4648,7 @@ mod tests {
             recoverable_delete: false,
             requires_bounded_delete_recovery: true,
             orphan_data_dir: false,
+            ..Default::default()
         };
 
         let wire = serde_json::to_value(&opts).expect("encode legacy wire options");
@@ -4842,6 +5384,31 @@ mod delete_recovery_adoption_tests {
         journal.original_versions[0].version_id = None;
         assert!(!journal.matches_adoption_source(&[]), "null absence does not establish its generation");
         assert!(journal.matches_adoption_source(std::slice::from_ref(&journal.original_versions[0])));
+        // Strictly older unversioned null generation (e.g. a drive that missed an overwrite during a
+        // partition prior to a quorum delete) must be adoptable, whereas newer or equal-timestamp
+        // foreign null generations must remain rejected as real conflicts.
+        let mut older_null = journal.original_versions[0].clone();
+        older_null.mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5));
+        older_null.metadata_digest = [9; 32];
+        journal.original_versions[0].mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10));
+        assert!(
+            journal.matches_adoption_source(std::slice::from_ref(&older_null)),
+            "strictly older superseded null generation must be adoptable"
+        );
+        assert!(journal.uses_superseded_null_adoption(std::slice::from_ref(&older_null)));
+        let mut newer_null = journal.original_versions[0].clone();
+        newer_null.mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(15));
+        newer_null.metadata_digest = [8; 32];
+        assert!(
+            !journal.matches_adoption_source(std::slice::from_ref(&newer_null)),
+            "newer null generation must remain rejected as a live conflict"
+        );
+        let mut same_time_foreign_null = journal.original_versions[0].clone();
+        same_time_foreign_null.metadata_digest = [7; 32];
+        assert!(
+            !journal.matches_adoption_source(std::slice::from_ref(&same_time_foreign_null)),
+            "same-timestamp foreign null generation must remain rejected"
+        );
         journal.requests.clear();
         assert!(!journal.matches_adoption_source(&journal.original_versions));
 
@@ -4903,6 +5470,22 @@ mod orphan_data_dir_protocol_tests {
             rustfs_protos::decode_delete_recovery_payload::<OlderOperation>(&encoded).is_err(),
             "an older peer must reject existence probing instead of reporting absence"
         );
+    }
+
+    #[test]
+    fn bucket_empty_probe_requires_an_explicit_reply() {
+        let operation = rmp_serde::to_vec_named(&DeleteRecoveryRpcOperation::InspectBucketEmpty).expect("encode bucket probe");
+        assert!(matches!(
+            rustfs_protos::decode_delete_recovery_payload::<DeleteRecoveryRpcOperation>(&operation).expect("decode bucket probe"),
+            DeleteRecoveryRpcOperation::InspectBucketEmpty
+        ));
+        for empty in [false, true] {
+            let reply = rmp_serde::to_vec_named(&DeleteRecoveryRpcReply::BucketEmpty { empty }).expect("encode bucket reply");
+            assert!(matches!(
+                rustfs_protos::decode_delete_recovery_payload::<DeleteRecoveryRpcReply>(&reply).expect("decode bucket reply"),
+                DeleteRecoveryRpcReply::BucketEmpty { empty: decoded } if decoded == empty
+            ));
+        }
     }
 
     #[test]

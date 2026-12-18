@@ -29,12 +29,12 @@ workspace = true
 
 [features]
 default = []
-hotpath = ["hotpath/hotpath", "rustfs-filemeta/hotpath"]
+hotpath = ["dep:hotpath", "hotpath/hotpath", "rustfs-filemeta/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc", "rustfs-filemeta/hotpath-alloc"]
 hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu", "rustfs-filemeta/hotpath-cpu"]
 
 [dependencies]
-hotpath.workspace = true
+hotpath = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 rmp-serde = { workspace = true }
 rustfs-filemeta = { workspace = true }

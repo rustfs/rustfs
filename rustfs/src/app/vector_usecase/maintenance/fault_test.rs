@@ -818,11 +818,7 @@ impl MaintenanceDriver {
             if *job.attempt() == 0 {
                 continue;
             }
-            let stages: &[&str] = match job.kind() {
-                VectorMaintenanceKind::AnnBuild => &["ann-build"],
-                VectorMaintenanceKind::Compaction => &["reserve-fragments", "rewrite"],
-                _ => &[],
-            };
+            let stages: &[&str] = job.kind().engine_stages();
             for &stage in stages {
                 if !budget.try_start_call() {
                     return Err(TableCatalogStoreError::Unavailable("stage inspection budget exhausted".into()).into());

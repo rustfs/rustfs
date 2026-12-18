@@ -12,6 +12,7 @@ use crate::app::storage_api::managed::HealOpts;
 use crate::app::storage_api::object_usecase::{ECStore, StorageObjectOptions};
 use crate::app::storage_api::vector_usecase::{OperationHelper, StorageError};
 use crate::table_catalog::*;
+use futures::FutureExt as _;
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -159,690 +160,737 @@ impl NativeRecoveryAudit {
 }
 
 impl MaintenanceExecutor {
-    pub(super) async fn inspect_retirement_recovery(
+    pub(super) fn inspect_retirement_recovery(
         &self,
         catalog: Arc<Catalog>,
         resource: VectorMaintenanceResourceV1,
         job_id: Uuid,
         expected_revision: Uuid,
         control: VectorMaintenanceControl,
-    ) -> Result<(), VectorMaintenanceExecutionError> {
-        control.check_admission()?;
-        if control.dispatch_guard().is_ok() {
-            return Err(conflict("retirement inspection requires an unguarded preparation phase"));
-        }
-        self.source
-            .authorize_actions(&self.source.identity, &resource, &[S3VectorsAction::DeleteVectorsAction])
-            .await?;
-        let identity = resource.identity()?;
-        let inspection = catalog
-            .inspect_vector_retirement_job_recovery(&identity, job_id, expected_revision, &self.source.identity)
-            .await?;
-        if inspection.job().job().resource() != &resource || inspection.resource().resource() != &identity {
-            return Err(conflict("retirement inspection resource changed"));
-        }
-        let bytes = serde_json::to_vec(inspection.progress())
-            .map_err(maintenance_execution_error)?
-            .len()
-            .saturating_mul(2)
-            .saturating_add(
-                inspection
-                    .requests()
-                    .len()
-                    .saturating_mul(std::mem::size_of::<VectorRetirementRecoveryRequest>()),
-            );
-        let _memory = control.reserve_memory(u64::try_from(bytes).map_err(maintenance_execution_error)?)?;
-        self.gc_state.forget_terminal(inspection.progress());
-        let terminal =
-            inspection.requests().is_empty() && *inspection.progress().state() == VectorRetirementProgressState::Completed;
-        let original_completion = if terminal {
-            None
-        } else {
-            let mut completions = {
-                let completed = self.gc_state.completed.lock();
-                inspection
-                    .progress()
-                    .targets()
-                    .iter()
-                    .filter_map(|target| target.dispatch().as_ref())
-                    .filter(|dispatch| {
-                        dispatch.job_id() == inspection.job().job().job_id()
-                            && dispatch.attempt() == inspection.job().job().attempt()
-                    })
-                    .filter_map(|dispatch| completed.get(dispatch.dispatch_id()).map(|entry| entry.completion.clone()))
-                    .collect::<Vec<_>>()
-            };
-            if let Some(lease) = inspection.job().job().lease()
-                && let Some(attempt) = self.gc_state.completed_attempts.lock().get(lease.lease_id())
-            {
-                completions.push(attempt.completion.clone());
-            }
-            Some(inspection.merge_owned_completions(&completions)?)
-        };
-        let mut evidence = Vec::with_capacity(inspection.requests().len());
-        for request in inspection.requests() {
+    ) -> BoxFuture<'_, Result<(), VectorMaintenanceExecutionError>> {
+        async move {
             control.check_admission()?;
-            let previous = request
-                .prior_dispatch()
-                .as_ref()
-                .and_then(|dispatch| self.gc_state.completed.lock().get(dispatch.dispatch_id()).cloned());
-            if request.prior_dispatch().is_some() && previous.is_none() {
-                return Err(conflict("prior native owner completion is unknown"));
-            }
-            let admitted = self
-                .authorize_inspection_target(&resource, request, job_id, expected_revision)
-                .await?;
-            let io = control.acquire_io().await?;
-            let bucket = identity
-                .vector_bucket()
-                .ok_or_else(|| conflict("retirement requires a Vector bucket"))?;
-            run_admitted_native_recovery(
-                self.app.object_store(),
-                bucket.storage_bucket_id().as_str().to_owned(),
-                request.target().object_key().clone(),
-                bucket.incarnation().as_uuid(),
-                admitted,
-                io,
-                None,
-            )
-            .await?;
-            control.check_admission()?;
-            let admitted = self
-                .authorize_inspection_target(&resource, request, job_id, expected_revision)
-                .await?;
-            let observed = observe_recovered_target(self.app.object_store(), bucket, request.target().object_key()).await;
-            admitted.complete(observed.is_ok());
-            evidence.push(VectorRetirementReadmissionEvidence::try_from_native_recovery(
-                request.clone(),
-                [0, 0, 0],
-                observed?,
-                previous.map(|entry| entry.completion),
-            )?);
-        }
-        control.check_admission()?;
-        self.source
-            .authorize_actions(&self.source.identity, &resource, &[S3VectorsAction::DeleteVectorsAction])
-            .await?;
-        let original_lease = inspection.job().job().lease().as_ref().map(|lease| *lease.lease_id());
-        let resolved = catalog
-            .resolve_vector_retirement_job_recovery(inspection, evidence, original_completion)
-            .await?;
-        if matches!(
-            resolved.job().state(),
-            VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::RetryScheduled
-        ) && let Some(lease_id) = original_lease
-        {
-            self.gc_state.completed_attempts.lock().remove(&lease_id);
-        }
-        Ok(())
-    }
-
-    async fn authorize_inspection_target(
-        &self,
-        resource: &VectorMaintenanceResourceV1,
-        request: &VectorRetirementRecoveryRequest,
-        job_id: Uuid,
-        expected_revision: Uuid,
-    ) -> Result<NativeRecoveryAudit, VectorMaintenanceExecutionError> {
-        let access = access_for(request.resource(), request.target().object_key())?;
-        access
-            .check(request.target().object_key(), ManagedObjectOperation::Delete)
-            .map_err(maintenance_execution_error)?;
-        let audit = ManagedMaintenanceAuditContext::new_preparation(
-            self.identity.clone(),
-            Uuid::new_v4(),
-            ManagedMaintenancePreparationPurpose::RecoveryPlanning,
-            "vector-maintenance-preparation".into(),
-            self.worker_boot_id,
-            None,
-        );
-        let envelope = audit.envelope(&access, request.target().object_key());
-        let helper = OperationHelper::audit_only_named_from_view(&envelope.audit_view(), "ManagedMaintenanceRecovery")
-            .with_audit_tags(audit.tags())
-            .with_audit_tags(HashMap::from([
-                ("maintenanceRecoveryJobId".to_owned(), job_id.to_string().into()),
-                ("maintenanceRecoveryJobRevision".to_owned(), expected_revision.to_string().into()),
-            ]));
-        let authorized = async {
-            if &resource.identity()? != request.resource() {
-                return Err(conflict("retirement inspection target resource changed"));
+            if control.dispatch_guard().is_ok() {
+                return Err(conflict("retirement inspection requires an unguarded preparation phase"));
             }
             self.source
-                .authorize_actions(&self.source.identity, resource, &[S3VectorsAction::DeleteVectorsAction])
+                .authorize_actions(&self.source.identity, &resource, &[S3VectorsAction::DeleteVectorsAction])
                 .await?;
-            let (identity, _) = resolve_identity(&self.app, self.identity.account())
-                .await
-                .map_err(maintenance_execution_error)?;
-            if identity != self.identity {
-                return Err(conflict("maintenance identity changed during recovery authorization"));
+            let identity = resource.identity()?;
+            let inspection = catalog
+                .inspect_vector_retirement_job_recovery(&identity, job_id, expected_revision, &self.source.identity)
+                .await?;
+            if inspection.job().job().resource() != &resource || inspection.resource().resource() != &identity {
+                return Err(conflict("retirement inspection resource changed"));
             }
-            Ok(())
-        }
-        .await;
-        match authorized {
-            Ok(()) => Ok(NativeRecoveryAudit(helper)),
-            Err(error) => {
-                let result: rustfs_s3_types::S3Result<()> =
-                    Err(rustfs_s3_types::s3_error!(AccessDenied, "retirement recovery authorization failed"));
-                let _ = helper.complete_owned(&result, http::StatusCode::OK, &http::HeaderMap::new());
-                Err(error)
-            }
-        }
-    }
-
-    async fn authorize_gc_key(
-        &self,
-        catalog: Arc<Catalog>,
-        guard: Arc<VectorMaintenanceDispatchGuard>,
-        work: &VectorMaintenanceWork,
-        key: &str,
-    ) -> Result<NativeRecoveryAudit, VectorMaintenanceExecutionError> {
-        let access = access_for(guard.lease().resource(), key)?;
-        let snapshot = catalog.read_vector_maintenance_authorization_with_guard(&guard).await?;
-        let encryption = managed_encryption(&snapshot.definition().effective_encryption);
-        let audit = audit_for(work, &self.identity);
-        let envelope = audit.envelope(&access, key);
-        let helper = OperationHelper::audit_only_named_from_view(&envelope.audit_view(), "ManagedMaintenanceRecovery")
-            .with_audit_tags(audit.tags());
-        let authorizer = MaintenanceObjectAuthorizer::new(self.app.clone(), catalog, guard, self.identity.clone());
-        match authorizer
-            .authorize_resource(&access, ManagedObjectOperation::Delete, key, &encryption, &audit)
-            .await
-        {
-            Ok(_) => Ok(NativeRecoveryAudit(helper)),
-            Err(error) => {
-                let code = match &error {
-                    ManagedObjectError::Api(error) => error.code.clone(),
-                    _ => rustfs_s3_types::S3ErrorCode::AccessDenied,
+            let bytes = serde_json::to_vec(inspection.progress())
+                .map_err(maintenance_execution_error)?
+                .len()
+                .saturating_mul(2)
+                .saturating_add(
+                    inspection
+                        .requests()
+                        .len()
+                        .saturating_mul(std::mem::size_of::<VectorRetirementRecoveryRequest>()),
+                );
+            let _memory = control.reserve_memory(u64::try_from(bytes).map_err(maintenance_execution_error)?)?;
+            self.gc_state.forget_terminal(inspection.progress());
+            let terminal =
+                inspection.requests().is_empty() && *inspection.progress().state() == VectorRetirementProgressState::Completed;
+            let original_completion = if terminal {
+                None
+            } else {
+                let mut completions = {
+                    let completed = self.gc_state.completed.lock();
+                    inspection
+                        .progress()
+                        .targets()
+                        .iter()
+                        .filter_map(|target| target.dispatch().as_ref())
+                        .filter(|dispatch| {
+                            dispatch.job_id() == inspection.job().job().job_id()
+                                && dispatch.attempt() == inspection.job().job().attempt()
+                        })
+                        .filter_map(|dispatch| completed.get(dispatch.dispatch_id()).map(|entry| entry.completion.clone()))
+                        .collect::<Vec<_>>()
                 };
-                let result: rustfs_s3_types::S3Result<()> = Err(rustfs_s3_types::S3Error::with_message(code, error.to_string()));
-                let _ = helper.complete_owned(&result, http::StatusCode::OK, &http::HeaderMap::new());
-                Err(maintenance_execution_error(error))
-            }
-        }
-    }
-
-    async fn publish_gc_retirement(
-        &self,
-        catalog: Arc<Catalog>,
-        guard: Arc<VectorMaintenanceDispatchGuard>,
-        work: &VectorMaintenanceWork,
-        control: &VectorMaintenanceControl,
-        prepared: PreparedVectorRetirement,
-    ) -> Result<CatalogMetadataRef, VectorMaintenanceExecutionError> {
-        let first = prepared
-            .targets()
-            .first()
-            .ok_or_else(|| conflict("retirement plan has no targets"))?;
-        let admission = self
-            .authorize_gc_key(catalog.clone(), guard.clone(), work, first.object_key())
-            .await?;
-        let result = async {
-            let snapshot = catalog.read_vector_maintenance_authorization_with_guard(&guard).await?;
-            let resource = guard.lease().resource();
-            let access = ManagedObjectAccess::try_from_parts(
-                resource
-                    .vector_bucket()
-                    .ok_or_else(|| conflict("retirement requires a Vector bucket"))?
-                    .clone(),
-                resource.table_id().clone(),
-                resource.dataset_prefix(),
-                BTreeSet::from([
-                    ManagedObjectOperation::Get,
-                    ManagedObjectOperation::Head,
-                    ManagedObjectOperation::Range,
-                ]),
-            )
-            .map_err(maintenance_execution_error)?;
-            let authorizer = Arc::new(MaintenanceObjectAuthorizer::new(
-                self.app.clone(),
-                catalog.clone(),
-                guard.clone(),
-                self.identity.clone(),
-            ));
-            let context = ManagedObjectContext::from_maintenance(
-                access,
-                managed_encryption(&snapshot.definition().effective_encryption),
-                Arc::new(ManagedMaintenanceContext::new(audit_for(work, &self.identity), authorizer)),
-            )
-            .map_err(maintenance_execution_error)?;
-            let reader = super::super::managed_objects::maintenance_dispatch_candidate_reader(
-                self.app.clone(),
-                context,
-                guard.clone(),
-                self.limits,
-            )
-            .map_err(maintenance_execution_error)?;
-            let reader = Arc::new(super::super::dataset::CandidateReader::with_owned_maintenance_reader(
-                control.clone().with_dispatch(guard.clone()),
-                reader,
-            ));
-            let bound = catalog.with_vector_managed_candidate_reader(reader)?;
-            bound
-                .publish_vector_retirement(
-                    &guard,
-                    prepared,
-                    Uuid::new_v4(),
-                    Uuid::new_v4(),
-                    CatalogCommitId::try_new(Uuid::new_v4().to_string())?,
-                )
-                .await
-                .map_err(Into::into)
-        }
-        .await;
-        admission.complete(result.is_ok());
-        result
-    }
-
-    pub(super) async fn execute_gc(
-        &self,
-        catalog: Arc<Catalog>,
-        work: VectorMaintenanceWork,
-        control: VectorMaintenanceControl,
-    ) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
-        control.check_admission()?;
-        let guard = Arc::new(control.dispatch_guard()?.clone());
-        self.source
-            .authorize_actions_with_guard(&catalog, &guard, &[S3VectorsAction::DeleteVectorsAction])
-            .await?;
-        let authorization = match catalog.read_vector_retirement_authorization_with_guard(&guard).await? {
-            Some(reference) => reference,
-            None => {
-                let plan = work
-                    .snapshot()
-                    .job()
-                    .input()
-                    .plan_ref()
-                    .as_ref()
-                    .ok_or_else(|| conflict("GC task has no exact plan"))?;
-                let plan = CatalogMetadataRef::try_from(plan)?;
-                let prepared = catalog.read_prepared_vector_retirement_with_guard(&guard, &plan).await?;
-                self.publish_gc_retirement(catalog.clone(), guard.clone(), &work, &control, prepared)
-                    .await?
-            }
-        };
-        loop {
-            control.check_admission()?;
-            let progress = catalog.read_vector_retirement_progress(&guard, &authorization).await?;
-            self.gc_state.forget_terminal(&progress);
-            if *progress.state() == VectorRetirementProgressState::Completed {
-                return completed_retirement(&catalog, &guard, &work, &authorization).await;
-            }
-            let target = progress
-                .targets()
-                .iter()
-                .find(|target| {
-                    !matches!(
-                        target.state(),
-                        VectorRetirementTargetState::DeleteCommitted | VectorRetirementTargetState::AbsentAfterRecovery
-                    )
-                })
-                .ok_or_else(|| conflict("retirement progress state differs from targets"))?;
-            if *target.state() != VectorRetirementTargetState::Pending {
-                return Ok(unresolved());
-            }
-            let resources = self.gc_state.reserve(&work, &control)?;
-            let admission = catalog
-                .begin_vector_retirement_delete(&guard, &authorization, *target.ordinal(), *progress.revision(), Uuid::new_v4())
-                .await?;
-            match admission {
-                VectorRetirementDispatchAdmission::Recorded => continue,
-                VectorRetirementDispatchAdmission::NeedsRecovery => return Ok(unresolved()),
-                VectorRetirementDispatchAdmission::Ready(permit) => {
-                    if !self
-                        .execute_retirement_permit(catalog.clone(), &work, &control, *permit, resources)
-                        .await?
-                    {
-                        return Ok(unresolved());
-                    }
+                if let Some(lease) = inspection.job().job().lease()
+                    && let Some(attempt) = self.gc_state.completed_attempts.lock().get(lease.lease_id())
+                {
+                    completions.push(attempt.completion.clone());
                 }
-            }
-        }
-    }
-
-    pub(super) async fn execute_delete_recovery(
-        &self,
-        catalog: Arc<Catalog>,
-        work: VectorMaintenanceWork,
-        control: VectorMaintenanceControl,
-    ) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
-        control.check_admission()?;
-        let guard = control.dispatch_guard()?;
-        let source = work
-            .snapshot()
-            .job()
-            .input()
-            .source()
-            .as_ref()
-            .ok_or_else(|| conflict("delete recovery source is missing"))?;
-        match source.kind() {
-            VectorMaintenanceSourceKind::DeleteIntent => {
-                self.source
-                    .authorize_actions_with_guard(&catalog, guard, &[S3VectorsAction::DeleteVectorsAction])
-                    .await?;
-                catalog.recover_vector_index_deletion_with_dispatch(guard).await?;
-                let output = catalog.copy_vector_maintenance_completed_source_with_guard(guard).await?;
-                Ok(VectorMaintenanceExecutionOutcome::Completed {
-                    result: Box::new(VectorMaintenanceResultV1::try_for_work(
-                        &work,
-                        VectorMaintenanceResultEffect::Recovered,
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        vec![(&output).into()],
-                        None,
-                    )?),
-                })
-            }
-            VectorMaintenanceSourceKind::RetirementAuthorization => {
-                let authorization = catalog
-                    .read_vector_retirement_authorization_with_guard(guard)
-                    .await?
-                    .ok_or_else(|| conflict("retirement recovery has no published authorization"))?;
-                let progress = catalog.read_vector_retirement_progress(guard, &authorization).await?;
-                self.gc_state.forget_terminal(&progress);
-                if *progress.state() != VectorRetirementProgressState::Completed {
-                    return Ok(unresolved());
-                }
-                completed_retirement(&catalog, guard, &work, &authorization).await
-            }
-            _ => Err(conflict("delete recovery source kind is invalid")),
-        }
-    }
-
-    pub(super) async fn recover_native_work(
-        &self,
-        catalog: Arc<Catalog>,
-        work: VectorMaintenanceWork,
-        control: VectorMaintenanceControl,
-    ) -> Result<(), VectorMaintenanceExecutionError> {
-        if *work.snapshot().job().kind() != VectorMaintenanceKind::DeleteRecovery {
-            return Ok(());
-        }
-        let source = work
-            .snapshot()
-            .job()
-            .input()
-            .source()
-            .as_ref()
-            .ok_or_else(|| conflict("delete recovery source is missing"))?;
-        if *source.kind() != VectorMaintenanceSourceKind::RetirementAuthorization {
-            return Ok(());
-        }
-        if control.dispatch_guard().is_ok() {
-            return Err(conflict("native recovery requires an unguarded worker phase"));
-        }
-        let resources = self.gc_state.reserve_with_native_tracking(&work, &control, true)?;
-        let owner = VectorMaintenanceRecoveryOwner::new(work.lease());
-        let result = self
-            .recover_native_attempt(catalog.clone(), &work, &control, &owner, &resources)
-            .await;
-        if result.is_err()
-            && let Ok(guard) = catalog.begin_vector_maintenance_dispatch(work.lease()).await
-            && let Ok(completion) = owner.complete(&guard)
-        {
-            self.gc_state
-                .completed_attempts
-                .lock()
-                .insert(work.lease().lease_id(), CompletedDelete { completion, resources });
-        }
-        result
-    }
-
-    async fn recover_native_attempt(
-        &self,
-        catalog: Arc<Catalog>,
-        work: &VectorMaintenanceWork,
-        control: &VectorMaintenanceControl,
-        owner: &VectorMaintenanceRecoveryOwner,
-        resources: &Arc<CompletionResources>,
-    ) -> Result<(), VectorMaintenanceExecutionError> {
-        loop {
-            control.check_admission()?;
-            self.source
-                .authorize_actions(
-                    work.lease().execution_identity(),
-                    work.snapshot().job().resource(),
-                    &[S3VectorsAction::DeleteVectorsAction],
-                )
-                .await?;
-            let (request, admitted, previous) = {
-                let guard = Arc::new(catalog.begin_vector_maintenance_dispatch(work.lease()).await?);
-                let requests = catalog.prepare_vector_retirement_recovery(&guard).await?;
-                let Some(request) = requests.into_iter().next() else { return Ok(()) };
+                Some(inspection.merge_owned_completions(&completions)?)
+            };
+            let mut evidence = Vec::with_capacity(inspection.requests().len());
+            for request in inspection.requests() {
+                control.check_admission()?;
                 let previous = request
                     .prior_dispatch()
                     .as_ref()
-                    .and_then(|prior| self.gc_state.completed.lock().get(prior.dispatch_id()).cloned());
+                    .and_then(|dispatch| self.gc_state.completed.lock().get(dispatch.dispatch_id()).cloned());
                 if request.prior_dispatch().is_some() && previous.is_none() {
                     return Err(conflict("prior native owner completion is unknown"));
                 }
                 let admitted = self
+                    .authorize_inspection_target(&resource, request, job_id, expected_revision)
+                    .await?;
+                let io = control.acquire_io().await?;
+                let bucket = identity
+                    .vector_bucket()
+                    .ok_or_else(|| conflict("retirement requires a Vector bucket"))?;
+                run_admitted_native_recovery(
+                    self.app.object_store(),
+                    bucket.storage_bucket_id().as_str().to_owned(),
+                    request.target().object_key().clone(),
+                    bucket.incarnation().as_uuid(),
+                    admitted,
+                    io,
+                    None,
+                )
+                .await?;
+                control.check_admission()?;
+                let admitted = self
+                    .authorize_inspection_target(&resource, request, job_id, expected_revision)
+                    .await?;
+                let observed = observe_recovered_target(self.app.object_store(), bucket, request.target().object_key()).await;
+                admitted.complete(observed.is_ok());
+                evidence.push(VectorRetirementReadmissionEvidence::try_from_native_recovery(
+                    request.clone(),
+                    [0, 0, 0],
+                    observed?,
+                    previous.map(|entry| entry.completion),
+                )?);
+            }
+            control.check_admission()?;
+            self.source
+                .authorize_actions(&self.source.identity, &resource, &[S3VectorsAction::DeleteVectorsAction])
+                .await?;
+            let original_lease = inspection.job().job().lease().as_ref().map(|lease| *lease.lease_id());
+            let resolved = catalog
+                .resolve_vector_retirement_job_recovery(inspection, evidence, original_completion)
+                .await?;
+            if matches!(
+                resolved.job().state(),
+                VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::RetryScheduled
+            ) && let Some(lease_id) = original_lease
+            {
+                self.gc_state.completed_attempts.lock().remove(&lease_id);
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn authorize_inspection_target<'a>(
+        &'a self,
+        resource: &'a VectorMaintenanceResourceV1,
+        request: &'a VectorRetirementRecoveryRequest,
+        job_id: Uuid,
+        expected_revision: Uuid,
+    ) -> BoxFuture<'a, Result<NativeRecoveryAudit, VectorMaintenanceExecutionError>> {
+        async move {
+            let access = access_for(request.resource(), request.target().object_key())?;
+            access
+                .check(request.target().object_key(), ManagedObjectOperation::Delete)
+                .map_err(maintenance_execution_error)?;
+            let audit = ManagedMaintenanceAuditContext::new_preparation(
+                self.identity.clone(),
+                Uuid::new_v4(),
+                ManagedMaintenancePreparationPurpose::RecoveryPlanning,
+                "vector-maintenance-preparation".into(),
+                self.worker_boot_id,
+                None,
+            );
+            let envelope = audit.envelope(&access, request.target().object_key());
+            let helper = OperationHelper::audit_only_named_from_view(&envelope.audit_view(), "ManagedMaintenanceRecovery")
+                .with_audit_tags(audit.tags())
+                .with_audit_tags(HashMap::from([
+                    ("maintenanceRecoveryJobId".to_owned(), job_id.to_string().into()),
+                    ("maintenanceRecoveryJobRevision".to_owned(), expected_revision.to_string().into()),
+                ]));
+            let authorized = async {
+                if &resource.identity()? != request.resource() {
+                    return Err(conflict("retirement inspection target resource changed"));
+                }
+                self.source
+                    .authorize_actions(&self.source.identity, resource, &[S3VectorsAction::DeleteVectorsAction])
+                    .await?;
+                let (identity, _) = resolve_identity(&self.app, self.identity.account())
+                    .await
+                    .map_err(maintenance_execution_error)?;
+                if identity != self.identity {
+                    return Err(conflict("maintenance identity changed during recovery authorization"));
+                }
+                Ok(())
+            }
+            .await;
+            match authorized {
+                Ok(()) => Ok(NativeRecoveryAudit(helper)),
+                Err(error) => {
+                    let result: rustfs_s3_types::S3Result<()> =
+                        Err(rustfs_s3_types::s3_error!(AccessDenied, "retirement recovery authorization failed"));
+                    let _ = helper.complete_owned(&result, http::StatusCode::OK, &http::HeaderMap::new());
+                    Err(error)
+                }
+            }
+        }
+        .boxed()
+    }
+
+    fn authorize_gc_key<'a>(
+        &'a self,
+        catalog: Arc<Catalog>,
+        guard: Arc<VectorMaintenanceDispatchGuard>,
+        work: &'a VectorMaintenanceWork,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<NativeRecoveryAudit, VectorMaintenanceExecutionError>> {
+        async move {
+            let access = access_for(guard.lease().resource(), key)?;
+            let snapshot = catalog.read_vector_maintenance_authorization_with_guard(&guard).await?;
+            let encryption = managed_encryption(&snapshot.definition().effective_encryption);
+            let audit = audit_for(work, &self.identity);
+            let envelope = audit.envelope(&access, key);
+            let helper = OperationHelper::audit_only_named_from_view(&envelope.audit_view(), "ManagedMaintenanceRecovery")
+                .with_audit_tags(audit.tags());
+            let authorizer = MaintenanceObjectAuthorizer::new(self.app.clone(), catalog, guard, self.identity.clone());
+            match authorizer
+                .authorize_resource(&access, ManagedObjectOperation::Delete, key, &encryption, &audit)
+                .await
+            {
+                Ok(_) => Ok(NativeRecoveryAudit(helper)),
+                Err(error) => {
+                    let code = match &error {
+                        ManagedObjectError::Api(error) => error.code.clone(),
+                        _ => rustfs_s3_types::S3ErrorCode::AccessDenied,
+                    };
+                    let result: rustfs_s3_types::S3Result<()> =
+                        Err(rustfs_s3_types::S3Error::with_message(code, error.to_string()));
+                    let _ = helper.complete_owned(&result, http::StatusCode::OK, &http::HeaderMap::new());
+                    Err(maintenance_execution_error(error))
+                }
+            }
+        }
+        .boxed()
+    }
+
+    fn publish_gc_retirement<'a>(
+        &'a self,
+        catalog: Arc<Catalog>,
+        guard: Arc<VectorMaintenanceDispatchGuard>,
+        work: &'a VectorMaintenanceWork,
+        control: &'a VectorMaintenanceControl,
+        prepared: PreparedVectorRetirement,
+    ) -> BoxFuture<'a, Result<CatalogMetadataRef, VectorMaintenanceExecutionError>> {
+        async move {
+            let first = prepared
+                .targets()
+                .first()
+                .ok_or_else(|| conflict("retirement plan has no targets"))?;
+            let admission = self
+                .authorize_gc_key(catalog.clone(), guard.clone(), work, first.object_key())
+                .await?;
+            let result = async {
+                let snapshot = catalog.read_vector_maintenance_authorization_with_guard(&guard).await?;
+                let resource = guard.lease().resource();
+                let access = ManagedObjectAccess::try_from_parts(
+                    resource
+                        .vector_bucket()
+                        .ok_or_else(|| conflict("retirement requires a Vector bucket"))?
+                        .clone(),
+                    resource.table_id().clone(),
+                    resource.dataset_prefix(),
+                    BTreeSet::from([
+                        ManagedObjectOperation::Get,
+                        ManagedObjectOperation::Head,
+                        ManagedObjectOperation::Range,
+                    ]),
+                )
+                .map_err(maintenance_execution_error)?;
+                let authorizer = Arc::new(MaintenanceObjectAuthorizer::new(
+                    self.app.clone(),
+                    catalog.clone(),
+                    guard.clone(),
+                    self.identity.clone(),
+                ));
+                let context = ManagedObjectContext::from_maintenance(
+                    access,
+                    managed_encryption(&snapshot.definition().effective_encryption),
+                    Arc::new(ManagedMaintenanceContext::new(audit_for(work, &self.identity), authorizer)),
+                )
+                .map_err(maintenance_execution_error)?;
+                let reader = super::super::managed_objects::maintenance_dispatch_candidate_reader(
+                    self.app.clone(),
+                    context,
+                    guard.clone(),
+                    self.limits,
+                )
+                .map_err(maintenance_execution_error)?;
+                let reader = Arc::new(super::super::dataset::CandidateReader::with_owned_maintenance_reader(
+                    control.clone().with_dispatch(guard.clone()),
+                    reader,
+                ));
+                let bound = catalog.with_vector_managed_candidate_reader(reader)?;
+                bound
+                    .publish_vector_retirement(
+                        &guard,
+                        prepared,
+                        Uuid::new_v4(),
+                        Uuid::new_v4(),
+                        CatalogCommitId::try_new(Uuid::new_v4().to_string())?,
+                    )
+                    .await
+                    .map_err(Into::into)
+            }
+            .await;
+            admission.complete(result.is_ok());
+            result
+        }
+        .boxed()
+    }
+
+    pub(super) fn execute_gc(
+        &self,
+        catalog: Arc<Catalog>,
+        work: VectorMaintenanceWork,
+        control: VectorMaintenanceControl,
+    ) -> BoxFuture<'_, Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError>> {
+        async move {
+            control.check_admission()?;
+            let guard = Arc::new(control.dispatch_guard()?.clone());
+            self.source
+                .authorize_actions_with_guard(&catalog, &guard, &[S3VectorsAction::DeleteVectorsAction])
+                .await?;
+            let authorization = match catalog.read_vector_retirement_authorization_with_guard(&guard).await? {
+                Some(reference) => reference,
+                None => {
+                    let plan = work
+                        .snapshot()
+                        .job()
+                        .input()
+                        .plan_ref()
+                        .as_ref()
+                        .ok_or_else(|| conflict("GC task has no exact plan"))?;
+                    let plan = CatalogMetadataRef::try_from(plan)?;
+                    let prepared = catalog.read_prepared_vector_retirement_with_guard(&guard, &plan).await?;
+                    self.publish_gc_retirement(catalog.clone(), guard.clone(), &work, &control, prepared)
+                        .await?
+                }
+            };
+            loop {
+                control.check_admission()?;
+                let progress = catalog.read_vector_retirement_progress(&guard, &authorization).await?;
+                self.gc_state.forget_terminal(&progress);
+                if *progress.state() == VectorRetirementProgressState::Completed {
+                    return completed_retirement(&catalog, &guard, &work, &authorization).await;
+                }
+                let target = progress
+                    .targets()
+                    .iter()
+                    .find(|target| {
+                        !matches!(
+                            target.state(),
+                            VectorRetirementTargetState::DeleteCommitted | VectorRetirementTargetState::AbsentAfterRecovery
+                        )
+                    })
+                    .ok_or_else(|| conflict("retirement progress state differs from targets"))?;
+                if *target.state() != VectorRetirementTargetState::Pending {
+                    return Ok(unresolved());
+                }
+                let resources = self.gc_state.reserve(&work, &control)?;
+                let admission = catalog
+                    .begin_vector_retirement_delete(
+                        &guard,
+                        &authorization,
+                        *target.ordinal(),
+                        *progress.revision(),
+                        Uuid::new_v4(),
+                    )
+                    .await?;
+                match admission {
+                    VectorRetirementDispatchAdmission::Recorded => continue,
+                    VectorRetirementDispatchAdmission::NeedsRecovery => return Ok(unresolved()),
+                    VectorRetirementDispatchAdmission::Ready(permit) => {
+                        if !self
+                            .execute_retirement_permit(catalog.clone(), &work, &control, *permit, resources)
+                            .await?
+                        {
+                            return Ok(unresolved());
+                        }
+                    }
+                }
+            }
+        }
+        .boxed()
+    }
+
+    pub(super) fn execute_delete_recovery(
+        &self,
+        catalog: Arc<Catalog>,
+        work: VectorMaintenanceWork,
+        control: VectorMaintenanceControl,
+    ) -> BoxFuture<'_, Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError>> {
+        async move {
+            control.check_admission()?;
+            let guard = control.dispatch_guard()?;
+            let source = work
+                .snapshot()
+                .job()
+                .input()
+                .source()
+                .as_ref()
+                .ok_or_else(|| conflict("delete recovery source is missing"))?;
+            match source.kind() {
+                VectorMaintenanceSourceKind::DeleteIntent => {
+                    self.source
+                        .authorize_actions_with_guard(&catalog, guard, &[S3VectorsAction::DeleteVectorsAction])
+                        .await?;
+                    catalog.recover_vector_index_deletion_with_dispatch(guard).await?;
+                    let output = catalog.copy_vector_maintenance_completed_source_with_guard(guard).await?;
+                    Ok(VectorMaintenanceExecutionOutcome::Completed {
+                        result: Box::new(VectorMaintenanceResultV1::try_for_work(
+                            &work,
+                            VectorMaintenanceResultEffect::Recovered,
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            vec![(&output).into()],
+                            None,
+                        )?),
+                    })
+                }
+                VectorMaintenanceSourceKind::RetirementAuthorization => {
+                    let authorization = catalog
+                        .read_vector_retirement_authorization_with_guard(guard)
+                        .await?
+                        .ok_or_else(|| conflict("retirement recovery has no published authorization"))?;
+                    let progress = catalog.read_vector_retirement_progress(guard, &authorization).await?;
+                    self.gc_state.forget_terminal(&progress);
+                    if *progress.state() != VectorRetirementProgressState::Completed {
+                        return Ok(unresolved());
+                    }
+                    completed_retirement(&catalog, guard, &work, &authorization).await
+                }
+                _ => Err(conflict("delete recovery source kind is invalid")),
+            }
+        }
+        .boxed()
+    }
+
+    pub(super) fn recover_native_work(
+        &self,
+        catalog: Arc<Catalog>,
+        work: VectorMaintenanceWork,
+        control: VectorMaintenanceControl,
+    ) -> BoxFuture<'_, Result<(), VectorMaintenanceExecutionError>> {
+        async move {
+            if *work.snapshot().job().kind() != VectorMaintenanceKind::DeleteRecovery {
+                return Ok(());
+            }
+            let source = work
+                .snapshot()
+                .job()
+                .input()
+                .source()
+                .as_ref()
+                .ok_or_else(|| conflict("delete recovery source is missing"))?;
+            if *source.kind() != VectorMaintenanceSourceKind::RetirementAuthorization {
+                return Ok(());
+            }
+            if control.dispatch_guard().is_ok() {
+                return Err(conflict("native recovery requires an unguarded worker phase"));
+            }
+            let resources = self.gc_state.reserve_with_native_tracking(&work, &control, true)?;
+            let owner = VectorMaintenanceRecoveryOwner::new(work.lease());
+            let result = self
+                .recover_native_attempt(catalog.clone(), &work, &control, &owner, &resources)
+                .await;
+            if result.is_err()
+                && let Ok(guard) = catalog.begin_vector_maintenance_dispatch(work.lease()).await
+                && let Ok(completion) = owner.complete(&guard)
+            {
+                self.gc_state
+                    .completed_attempts
+                    .lock()
+                    .insert(work.lease().lease_id(), CompletedDelete { completion, resources });
+            }
+            result
+        }
+        .boxed()
+    }
+
+    fn recover_native_attempt<'a>(
+        &'a self,
+        catalog: Arc<Catalog>,
+        work: &'a VectorMaintenanceWork,
+        control: &'a VectorMaintenanceControl,
+        owner: &'a VectorMaintenanceRecoveryOwner,
+        resources: &'a Arc<CompletionResources>,
+    ) -> BoxFuture<'a, Result<(), VectorMaintenanceExecutionError>> {
+        async move {
+            loop {
+                control.check_admission()?;
+                self.source
+                    .authorize_actions(
+                        work.lease().execution_identity(),
+                        work.snapshot().job().resource(),
+                        &[S3VectorsAction::DeleteVectorsAction],
+                    )
+                    .await?;
+                let (request, admitted, previous) = {
+                    let guard = Arc::new(catalog.begin_vector_maintenance_dispatch(work.lease()).await?);
+                    let requests = catalog.prepare_vector_retirement_recovery(&guard).await?;
+                    let Some(request) = requests.into_iter().next() else { return Ok(()) };
+                    let previous = request
+                        .prior_dispatch()
+                        .as_ref()
+                        .and_then(|prior| self.gc_state.completed.lock().get(prior.dispatch_id()).cloned());
+                    if request.prior_dispatch().is_some() && previous.is_none() {
+                        return Err(conflict("prior native owner completion is unknown"));
+                    }
+                    let admitted = self
+                        .authorize_gc_key(catalog.clone(), guard.clone(), work, request.target().object_key())
+                        .await?;
+                    guard.check_held()?;
+                    (request, admitted, previous)
+                };
+                // ECStore acquires its own lifecycle fence after the application guards are released.
+                let io = control.acquire_io().await?;
+                let bucket = request
+                    .resource()
+                    .vector_bucket()
+                    .ok_or_else(|| conflict("retirement bucket is missing"))?;
+                run_admitted_native_recovery(
+                    self.app.object_store(),
+                    bucket.storage_bucket_id().as_str().to_owned(),
+                    request.target().object_key().clone(),
+                    bucket.incarnation().as_uuid(),
+                    admitted,
+                    io,
+                    Some((owner.begin_native_operation(Uuid::new_v4())?, resources.clone())),
+                )
+                .await?;
+                control.check_admission()?;
+                let guard = Arc::new(catalog.begin_vector_maintenance_dispatch(work.lease()).await?);
+                let admitted = self
                     .authorize_gc_key(catalog.clone(), guard.clone(), work, request.target().object_key())
                     .await?;
-                guard.check_held()?;
-                (request, admitted, previous)
-            };
-            // ECStore acquires its own lifecycle fence after the application guards are released.
-            let io = control.acquire_io().await?;
+                let observed = self.recovered_target_metadata(&guard, &request).await;
+                admitted.complete(observed.is_ok());
+                let observed = observed?;
+                let progress = catalog
+                    .read_vector_retirement_progress(&guard, request.authorization_ref())
+                    .await?;
+                let evidence = VectorRetirementReadmissionEvidence::try_from_native_recovery(
+                    request.clone(),
+                    [0, 0, 0],
+                    observed,
+                    previous.as_ref().map(|value| value.completion.clone()),
+                )?;
+                let resources = match &previous {
+                    Some(previous) => previous.resources.clone(),
+                    None => self.gc_state.reserve(work, control)?,
+                };
+                let readmission = catalog
+                    .recover_vector_retirement_delete(&guard, *progress.revision(), Uuid::new_v4(), evidence, owner)
+                    .await?;
+                let current_control = control.clone().with_dispatch(guard.clone());
+                let complete = match readmission {
+                    VectorRetirementDispatchAdmission::Recorded => true,
+                    VectorRetirementDispatchAdmission::NeedsRecovery => false,
+                    VectorRetirementDispatchAdmission::Ready(permit) => {
+                        self.execute_retirement_permit(catalog.clone(), work, &current_control, *permit, resources)
+                            .await?
+                    }
+                };
+                if let Some(prior) = request.prior_dispatch() {
+                    self.gc_state.completed.lock().remove(prior.dispatch_id());
+                }
+                if !complete {
+                    return Err(conflict("retirement deletion remains unresolved"));
+                }
+            }
+        }
+        .boxed()
+    }
+
+    fn recovered_target_metadata<'a>(
+        &'a self,
+        guard: &'a VectorMaintenanceDispatchGuard,
+        request: &'a VectorRetirementRecoveryRequest,
+    ) -> BoxFuture<'a, Result<Option<TableCatalogObjectMetadata>, VectorMaintenanceExecutionError>> {
+        async move {
+            if guard.lease().resource() != request.resource() {
+                return Err(conflict("recovery resource changed"));
+            }
             let bucket = request
                 .resource()
                 .vector_bucket()
                 .ok_or_else(|| conflict("retirement bucket is missing"))?;
-            run_admitted_native_recovery(
-                self.app.object_store(),
-                bucket.storage_bucket_id().as_str().to_owned(),
-                request.target().object_key().clone(),
-                bucket.incarnation().as_uuid(),
-                admitted,
-                io,
-                Some((owner.begin_native_operation(Uuid::new_v4())?, resources.clone())),
-            )
-            .await?;
-            control.check_admission()?;
-            let guard = Arc::new(catalog.begin_vector_maintenance_dispatch(work.lease()).await?);
-            let admitted = self
-                .authorize_gc_key(catalog.clone(), guard.clone(), work, request.target().object_key())
-                .await?;
-            let observed = self.recovered_target_metadata(&guard, &request).await;
-            admitted.complete(observed.is_ok());
-            let observed = observed?;
-            let progress = catalog
-                .read_vector_retirement_progress(&guard, request.authorization_ref())
-                .await?;
-            let evidence = VectorRetirementReadmissionEvidence::try_from_native_recovery(
-                request.clone(),
-                [0, 0, 0],
-                observed,
-                previous.as_ref().map(|value| value.completion.clone()),
-            )?;
-            let resources = match &previous {
-                Some(previous) => previous.resources.clone(),
-                None => self.gc_state.reserve(work, control)?,
+            let mut options = StorageObjectOptions {
+                expected_bucket_incarnation_id: Some(bucket.incarnation().as_uuid()),
+                ..Default::default()
             };
-            let readmission = catalog
-                .recover_vector_retirement_delete(&guard, *progress.revision(), Uuid::new_v4(), evidence, owner)
-                .await?;
-            let current_control = control.clone().with_dispatch(guard.clone());
-            let complete = match readmission {
-                VectorRetirementDispatchAdmission::Recorded => true,
-                VectorRetirementDispatchAdmission::NeedsRecovery => false,
-                VectorRetirementDispatchAdmission::Ready(permit) => {
-                    self.execute_retirement_permit(catalog.clone(), work, &current_control, *permit, resources)
-                        .await?
+            guard.lifecycle_owner().attach_to_object_options(&mut options);
+            options.add_namespace_lock_guard(&guard.dispatch_owner());
+            for signal in guard.retained_loss_signals() {
+                options.add_namespace_lock_lost_signal(signal);
+            }
+            let result = self
+                .app
+                .object_store()
+                .get_object_info_for_delete(bucket.storage_bucket_id().as_str(), request.target().object_key(), &options)
+                .await;
+            #[cfg(test)]
+            let result = if tests::take_recovery_metadata_failure(request.target().object_key()) {
+                Err(StorageError::ErasureReadQuorum)
+            } else {
+                result
+            };
+            guard.check_held()?;
+            match result {
+                Ok(info) if !info.delete_marker && info.version_id.is_none() => Ok(Some(TableCatalogObjectMetadata {
+                    body_revision: info.logical_body_revision(),
+                    etag: info.etag,
+                    mod_time: info.mod_time,
+                    size: u64::try_from(info.size).map_err(maintenance_execution_error)?,
+                })),
+                Ok(_) => Err(conflict("recovery found an unexpected object version")),
+                Err(StorageError::ObjectNotFound(bucket_name, key))
+                    if bucket_name == bucket.storage_bucket_id().as_str() && key == *request.target().object_key() =>
+                {
+                    Ok(None)
                 }
-            };
-            if let Some(prior) = request.prior_dispatch() {
-                self.gc_state.completed.lock().remove(prior.dispatch_id());
-            }
-            if !complete {
-                return Err(conflict("retirement deletion remains unresolved"));
+                Err(error) => Err(maintenance_execution_error(error)),
             }
         }
+        .boxed()
     }
 
-    async fn recovered_target_metadata(
-        &self,
-        guard: &VectorMaintenanceDispatchGuard,
-        request: &VectorRetirementRecoveryRequest,
-    ) -> Result<Option<TableCatalogObjectMetadata>, VectorMaintenanceExecutionError> {
-        if guard.lease().resource() != request.resource() {
-            return Err(conflict("recovery resource changed"));
-        }
-        let bucket = request
-            .resource()
-            .vector_bucket()
-            .ok_or_else(|| conflict("retirement bucket is missing"))?;
-        let mut options = StorageObjectOptions {
-            expected_bucket_incarnation_id: Some(bucket.incarnation().as_uuid()),
-            ..Default::default()
-        };
-        guard.lifecycle_owner().attach_to_object_options(&mut options);
-        options.add_namespace_lock_guard(&guard.dispatch_owner());
-        for signal in guard.retained_loss_signals() {
-            options.add_namespace_lock_lost_signal(signal);
-        }
-        let result = self
-            .app
-            .object_store()
-            .get_object_info_for_delete(bucket.storage_bucket_id().as_str(), request.target().object_key(), &options)
-            .await;
-        #[cfg(test)]
-        let result = if tests::take_recovery_metadata_failure(request.target().object_key()) {
-            Err(StorageError::ErasureReadQuorum)
-        } else {
-            result
-        };
-        guard.check_held()?;
-        match result {
-            Ok(info) if !info.delete_marker && info.version_id.is_none() => Ok(Some(TableCatalogObjectMetadata {
-                body_revision: info.logical_body_revision(),
-                etag: info.etag,
-                mod_time: info.mod_time,
-                size: u64::try_from(info.size).map_err(maintenance_execution_error)?,
-            })),
-            Ok(_) => Err(conflict("recovery found an unexpected object version")),
-            Err(StorageError::ObjectNotFound(bucket_name, key))
-                if bucket_name == bucket.storage_bucket_id().as_str() && key == *request.target().object_key() =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(maintenance_execution_error(error)),
-        }
-    }
-
-    async fn execute_retirement_permit(
-        &self,
+    fn execute_retirement_permit<'a>(
+        &'a self,
         catalog: Arc<Catalog>,
-        work: &VectorMaintenanceWork,
-        control: &VectorMaintenanceControl,
+        work: &'a VectorMaintenanceWork,
+        control: &'a VectorMaintenanceControl,
         permit: VectorRetirementDispatchPermit,
         resources: Arc<CompletionResources>,
-    ) -> Result<bool, VectorMaintenanceExecutionError> {
-        control.check_admission()?;
-        let io = control.acquire_io().await?;
-        let guard = permit.dispatch_guard().clone();
-        let snapshot = catalog.read_vector_maintenance_authorization_with_guard(&guard).await?;
-        let access = access_for(guard.lease().resource(), permit.target().object_key())?;
-        let context = ManagedObjectContext::from_maintenance(
-            access.clone(),
-            managed_encryption(&snapshot.definition().effective_encryption),
-            Arc::new(ManagedMaintenanceContext::new(
-                audit_for(work, &self.identity),
-                Arc::new(MaintenanceObjectAuthorizer::new(
-                    self.app.clone(),
-                    catalog.clone(),
-                    Arc::new(guard.clone()),
-                    self.identity.clone(),
+    ) -> BoxFuture<'a, Result<bool, VectorMaintenanceExecutionError>> {
+        async move {
+            control.check_admission()?;
+            let io = control.acquire_io().await?;
+            let guard = permit.dispatch_guard().clone();
+            let snapshot = catalog.read_vector_maintenance_authorization_with_guard(&guard).await?;
+            let access = access_for(guard.lease().resource(), permit.target().object_key())?;
+            let context = ManagedObjectContext::from_maintenance(
+                access.clone(),
+                managed_encryption(&snapshot.definition().effective_encryption),
+                Arc::new(ManagedMaintenanceContext::new(
+                    audit_for(work, &self.identity),
+                    Arc::new(MaintenanceObjectAuthorizer::new(
+                        self.app.clone(),
+                        catalog.clone(),
+                        Arc::new(guard.clone()),
+                        self.identity.clone(),
+                    )),
                 )),
-            )),
-        )
-        .map_err(maintenance_execution_error)?;
-        let authorization = permit.authorization_ref().clone();
-        let ordinal = *permit.ordinal();
-        let dispatch_id = *permit.dispatch_id();
-        let target = permit.target();
-        let mapped = ManagedRetirementDeletePermit::from_verified_dispatch(ManagedRetirementDeletePermitParts {
-            access,
-            target: ManagedRetiredObject {
-                key: target.object_key().clone(),
-                body_revision: *target.body_revision(),
-                mod_time: target.mod_time().as_ref().map(VectorObjectTimeV1::to_time).transpose()?,
-                content_length: *target.content_length(),
-                version_id: *target.version_id(),
-                delete_marker: *target.delete_marker(),
-            },
-            retirement_id: *permit.retirement_id(),
-            retirement_revision: *permit.retirement_revision(),
-            job_id: *permit.job_id(),
-            job_revision: *permit.job_revision(),
-            attempt: u32::from(*permit.attempt()),
-            lease_id: *permit.lease_id(),
-            worker_id: permit.worker_id().clone(),
-            worker_boot_id: *permit.worker_boot_id(),
-            dispatch_id,
-            ordinal,
-            execution_identity: ManagedMaintenanceIdentityRef::new(
-                permit.execution_identity().account().to_owned(),
-                *permit.execution_identity().user_generation(),
-            ),
-            lifecycle_owner: permit.lifecycle_owner(),
-            dispatch_owner: permit.dispatch_owner(),
-            retained_guard_owner: guard.retained_owner(),
-            retained_guard_loss_signals: guard.retained_loss_signals(),
-        })
-        .map_err(maintenance_execution_error)?;
-        let app = self.app.clone();
-        let state = self.gc_state.clone();
-        // The admitted mutation and its receipt recording retain their real owners and budget
-        // even when the application waiter disappears.
-        tokio::spawn(async move {
-            let _io = io;
-            let outcome = DefaultObjectUsecase::with_context(Some(app))
-                .delete_retired_object(context, mapped)
-                .await
-                .map_err(maintenance_execution_error)?;
-            guard.check_held()?;
-            let completion =
-                VectorMaintenanceOwnedCompletion::try_from_completed_operations(guard.lease(), vec![dispatch_id], Vec::new())?;
-            state
-                .completed
-                .lock()
-                .insert(dispatch_id, CompletedDelete { completion, resources });
-            let (observation, complete, error) = match outcome {
-                ManagedDeleteOutcome::DeleteCommitted { accounting } => (
-                    VectorRetirementDeleteObservation::Committed(VectorDeleteAccountingV1::try_new(
-                        accounting.size,
-                        accounting.version_id,
-                        accounting.removed_current_object,
-                    )?),
-                    true,
-                    None,
+            )
+            .map_err(maintenance_execution_error)?;
+            let authorization = permit.authorization_ref().clone();
+            let ordinal = *permit.ordinal();
+            let dispatch_id = *permit.dispatch_id();
+            let target = permit.target();
+            let mapped = ManagedRetirementDeletePermit::from_verified_dispatch(ManagedRetirementDeletePermitParts {
+                access,
+                target: ManagedRetiredObject {
+                    key: target.object_key().clone(),
+                    body_revision: *target.body_revision(),
+                    mod_time: target.mod_time().as_ref().map(VectorObjectTimeV1::to_time).transpose()?,
+                    content_length: *target.content_length(),
+                    version_id: *target.version_id(),
+                    delete_marker: *target.delete_marker(),
+                },
+                retirement_id: *permit.retirement_id(),
+                retirement_revision: *permit.retirement_revision(),
+                job_id: *permit.job_id(),
+                job_revision: *permit.job_revision(),
+                attempt: u32::from(*permit.attempt()),
+                lease_id: *permit.lease_id(),
+                worker_id: permit.worker_id().clone(),
+                worker_boot_id: *permit.worker_boot_id(),
+                dispatch_id,
+                ordinal,
+                execution_identity: ManagedMaintenanceIdentityRef::new(
+                    permit.execution_identity().account().to_owned(),
+                    *permit.execution_identity().user_generation(),
                 ),
-                ManagedDeleteOutcome::NeedsRecovery { error } => (
-                    VectorRetirementDeleteObservation::Unknown(VectorMaintenanceFailureCode::UnknownOutcome),
-                    false,
-                    error,
-                ),
-            };
-            let progress = catalog.read_vector_retirement_progress(&guard, &authorization).await?;
-            catalog
-                .record_vector_retirement_delete(&guard, &authorization, ordinal, dispatch_id, *progress.revision(), observation)
-                .await?;
-            if complete {
-                state.completed.lock().remove(&dispatch_id);
-            }
-            if let Some(error) = error {
-                return Err(maintenance_execution_error(error));
-            }
-            Ok::<_, VectorMaintenanceExecutionError>(complete)
-        })
-        .await
-        .map_err(VectorMaintenanceExecutionError::Join)?
+                lifecycle_owner: permit.lifecycle_owner(),
+                dispatch_owner: permit.dispatch_owner(),
+                retained_guard_owner: guard.retained_owner(),
+                retained_guard_loss_signals: guard.retained_loss_signals(),
+            })
+            .map_err(maintenance_execution_error)?;
+            let app = self.app.clone();
+            let state = self.gc_state.clone();
+            // The admitted mutation and its receipt recording retain their real owners and budget
+            // even when the application waiter disappears.
+            tokio::spawn(async move {
+                let _io = io;
+                let outcome = DefaultObjectUsecase::with_context(Some(app))
+                    .delete_retired_object(context, mapped)
+                    .await
+                    .map_err(maintenance_execution_error)?;
+                guard.check_held()?;
+                let completion = VectorMaintenanceOwnedCompletion::try_from_completed_operations(
+                    guard.lease(),
+                    vec![dispatch_id],
+                    Vec::new(),
+                )?;
+                state
+                    .completed
+                    .lock()
+                    .insert(dispatch_id, CompletedDelete { completion, resources });
+                let (observation, complete, error) = match outcome {
+                    ManagedDeleteOutcome::DeleteCommitted { accounting } => (
+                        VectorRetirementDeleteObservation::Committed(VectorDeleteAccountingV1::try_new(
+                            accounting.size,
+                            accounting.version_id,
+                            accounting.removed_current_object,
+                        )?),
+                        true,
+                        None,
+                    ),
+                    ManagedDeleteOutcome::NeedsRecovery { error } => (
+                        VectorRetirementDeleteObservation::Unknown(VectorMaintenanceFailureCode::UnknownOutcome),
+                        false,
+                        error,
+                    ),
+                };
+                let progress = catalog.read_vector_retirement_progress(&guard, &authorization).await?;
+                catalog
+                    .record_vector_retirement_delete(
+                        &guard,
+                        &authorization,
+                        ordinal,
+                        dispatch_id,
+                        *progress.revision(),
+                        observation,
+                    )
+                    .await?;
+                if complete {
+                    state.completed.lock().remove(&dispatch_id);
+                }
+                if let Some(error) = error {
+                    return Err(maintenance_execution_error(error));
+                }
+                Ok::<_, VectorMaintenanceExecutionError>(complete)
+            })
+            .await
+            .map_err(VectorMaintenanceExecutionError::Join)?
+        }
+        .boxed()
     }
 }
 
-async fn run_admitted_native_recovery(
+fn run_admitted_native_recovery(
     store: Arc<ECStore>,
     bucket: String,
     key: String,
@@ -850,99 +898,111 @@ async fn run_admitted_native_recovery(
     admission: NativeRecoveryAudit,
     io: OwnedSemaphorePermit,
     operation: Option<(VectorMaintenanceRecoveryOperation, Arc<CompletionResources>)>,
-) -> Result<(), VectorMaintenanceExecutionError> {
-    tokio::spawn(async move {
-        let _io = io;
-        let result = recover_exact_journal(store, &bucket, &key, incarnation).await;
-        admission.complete(result.is_ok());
-        result?;
-        if let Some((operation, _resources)) = operation {
-            operation.complete()?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(VectorMaintenanceExecutionError::Join)?
-}
-
-async fn observe_recovered_target(
-    store: Arc<ECStore>,
-    bucket: &crate::app::storage_api::managed::BucketHandle,
-    key: &str,
-) -> Result<Option<TableCatalogObjectMetadata>, VectorMaintenanceExecutionError> {
-    let owner = store
-        .acquire_bucket_incarnation_fence(bucket.storage_bucket_id().as_str(), bucket.incarnation().as_uuid())
-        .await
-        .map_err(maintenance_execution_error)?;
-    let mut options = StorageObjectOptions {
-        expected_bucket_incarnation_id: Some(bucket.incarnation().as_uuid()),
-        ..Default::default()
-    };
-    owner.attach_to_object_options(&mut options);
-    let observed = store
-        .get_object_info_for_delete(bucket.storage_bucket_id().as_str(), key, &options)
-        .await;
-    if owner.is_lock_lost() {
-        return Err(conflict("recovery metadata protection was lost"));
-    }
-    match observed {
-        Ok(info) if !info.delete_marker && info.version_id.is_none() => Ok(Some(TableCatalogObjectMetadata {
-            body_revision: info.logical_body_revision(),
-            etag: info.etag,
-            mod_time: info.mod_time,
-            size: u64::try_from(info.size).map_err(maintenance_execution_error)?,
-        })),
-        Ok(_) => Err(conflict("recovery found an unexpected object version")),
-        Err(StorageError::ObjectNotFound(name, object)) if name == bucket.storage_bucket_id().as_str() && object == key => {
-            Ok(None)
-        }
-        Err(error) => Err(maintenance_execution_error(error)),
-    }
-}
-
-async fn recover_exact_journal(
-    store: Arc<ECStore>,
-    bucket: &str,
-    key: &str,
-    incarnation: Uuid,
-) -> Result<(), VectorMaintenanceExecutionError> {
-    match store
-        .recover_delete_transactions_at_incarnation(bucket, Some(key), Some(incarnation), &HealOpts::default())
-        .await
-    {
-        Ok(None) => Ok(()),
-        Ok(Some(item))
-            if item.bucket == bucket
-                && item.object == key
-                && item.delete_recovery.is_some_and(|status| !status.has_unresolved()) =>
-        {
+) -> BoxFuture<'static, Result<(), VectorMaintenanceExecutionError>> {
+    async move {
+        tokio::spawn(async move {
+            let _io = io;
+            let result = recover_exact_journal(store, &bucket, &key, incarnation).await;
+            admission.complete(result.is_ok());
+            result?;
+            if let Some((operation, _resources)) = operation {
+                operation.complete()?;
+            }
             Ok(())
-        }
-        Ok(Some(_)) => Err(conflict("exact native journal recovery remains unresolved")),
-        Err(error) => Err(maintenance_execution_error(error)),
+        })
+        .await
+        .map_err(VectorMaintenanceExecutionError::Join)?
     }
+    .boxed()
 }
 
-async fn completed_retirement(
-    catalog: &Catalog,
-    guard: &VectorMaintenanceDispatchGuard,
-    work: &VectorMaintenanceWork,
-    authorization: &CatalogMetadataRef,
-) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
-    let output = catalog
-        .copy_vector_retirement_completed_progress(guard, authorization)
-        .await?;
-    Ok(VectorMaintenanceExecutionOutcome::Completed {
-        result: Box::new(VectorMaintenanceResultV1::try_for_work(
-            work,
-            VectorMaintenanceResultEffect::Retired,
-            Vec::new(),
-            Vec::new(),
-            vec![authorization.into()],
-            vec![(&output).into()],
-            None,
-        )?),
-    })
+fn observe_recovered_target<'a>(
+    store: Arc<ECStore>,
+    bucket: &'a crate::app::storage_api::managed::BucketHandle,
+    key: &'a str,
+) -> BoxFuture<'a, Result<Option<TableCatalogObjectMetadata>, VectorMaintenanceExecutionError>> {
+    async move {
+        let owner = store
+            .acquire_bucket_incarnation_fence(bucket.storage_bucket_id().as_str(), bucket.incarnation().as_uuid())
+            .await
+            .map_err(maintenance_execution_error)?;
+        let mut options = StorageObjectOptions {
+            expected_bucket_incarnation_id: Some(bucket.incarnation().as_uuid()),
+            ..Default::default()
+        };
+        owner.attach_to_object_options(&mut options);
+        let observed = store
+            .get_object_info_for_delete(bucket.storage_bucket_id().as_str(), key, &options)
+            .await;
+        if owner.is_lock_lost() {
+            return Err(conflict("recovery metadata protection was lost"));
+        }
+        match observed {
+            Ok(info) if !info.delete_marker && info.version_id.is_none() => Ok(Some(TableCatalogObjectMetadata {
+                body_revision: info.logical_body_revision(),
+                etag: info.etag,
+                mod_time: info.mod_time,
+                size: u64::try_from(info.size).map_err(maintenance_execution_error)?,
+            })),
+            Ok(_) => Err(conflict("recovery found an unexpected object version")),
+            Err(StorageError::ObjectNotFound(name, object)) if name == bucket.storage_bucket_id().as_str() && object == key => {
+                Ok(None)
+            }
+            Err(error) => Err(maintenance_execution_error(error)),
+        }
+    }
+    .boxed()
+}
+
+fn recover_exact_journal<'a>(
+    store: Arc<ECStore>,
+    bucket: &'a str,
+    key: &'a str,
+    incarnation: Uuid,
+) -> BoxFuture<'a, Result<(), VectorMaintenanceExecutionError>> {
+    async move {
+        match store
+            .recover_delete_transactions_at_incarnation(bucket, Some(key), Some(incarnation), &HealOpts::default())
+            .await
+        {
+            Ok(None) => Ok(()),
+            Ok(Some(item))
+                if item.bucket == bucket
+                    && item.object == key
+                    && item.delete_recovery.is_some_and(|status| !status.has_unresolved()) =>
+            {
+                Ok(())
+            }
+            Ok(Some(_)) => Err(conflict("exact native journal recovery remains unresolved")),
+            Err(error) => Err(maintenance_execution_error(error)),
+        }
+    }
+    .boxed()
+}
+
+fn completed_retirement<'a>(
+    catalog: &'a Catalog,
+    guard: &'a VectorMaintenanceDispatchGuard,
+    work: &'a VectorMaintenanceWork,
+    authorization: &'a CatalogMetadataRef,
+) -> BoxFuture<'a, Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError>> {
+    async move {
+        let output = catalog
+            .copy_vector_retirement_completed_progress(guard, authorization)
+            .await?;
+        Ok(VectorMaintenanceExecutionOutcome::Completed {
+            result: Box::new(VectorMaintenanceResultV1::try_for_work(
+                work,
+                VectorMaintenanceResultEffect::Retired,
+                Vec::new(),
+                Vec::new(),
+                vec![authorization.into()],
+                vec![(&output).into()],
+                None,
+            )?),
+        })
+    }
+    .boxed()
 }
 
 #[cfg(test)]

@@ -13,8 +13,7 @@
 // limitations under the License.
 
 use crate::compress_index::{Index, TryGetIndex};
-use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use pin_project_lite::pin_project;
 use rand::Rng;
 pub use rustfs_config::{DEFAULT_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE, ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE};
@@ -121,6 +120,45 @@ fn v2_frame_aad(header: &[u8; 8], block_index: usize) -> [u8; 16] {
     aad
 }
 
+/// AES-256-GCM of the frame format, backed by aws-lc-rs.
+///
+/// The algorithm, key, nonces, associated data and 16-byte tag are exactly
+/// those of the `aes-gcm` crate this replaced, so every existing object reads
+/// back unchanged and the bytes written are identical. aws-lc-rs is the
+/// implementation rustls already links into the server, and on x86_64 and
+/// aarch64 it runs AES-GCM several times faster per core.
+struct FrameCipher(LessSafeKey);
+
+impl FrameCipher {
+    fn new(key: &[u8; 32]) -> Self {
+        Self(LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, key).expect("a 32-byte key is a valid AES-256 key"),
+        ))
+    }
+
+    /// Ciphertext followed by the tag.
+    fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(plaintext.len() + GCM_TAG_LEN);
+        out.extend_from_slice(plaintext);
+        self.0
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), &mut out)
+            .map_err(|_| Error::other("encrypt error: AES-256-GCM seal failed"))?;
+        Ok(out)
+    }
+
+    /// Plaintext of `ciphertext` (which ends with the tag), or an error when it
+    /// does not authenticate under this key, nonce and associated data.
+    fn decrypt(&self, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, aws_lc_rs::error::Unspecified> {
+        let mut buf = ciphertext.to_vec();
+        let plaintext_len = self
+            .0
+            .open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), &mut buf)?
+            .len();
+        buf.truncate(plaintext_len);
+        Ok(buf)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SegmentNonceAnnouncement {
     segment_nonce: [u8; 12],
@@ -134,7 +172,7 @@ pin_project! {
     pub struct EncryptReader<R> {
         #[pin]
         pub inner: R,
-        cipher: Aes256Gcm,
+        cipher: FrameCipher,
         base_nonce: [u8; 12], // 96-bit base nonce for GCM
         buffer: Vec<u8>,
         buffer_pos: usize,
@@ -157,7 +195,7 @@ where
     pub fn new(inner: R, key: [u8; 32], nonce: [u8; 12]) -> Self {
         Self {
             inner,
-            cipher: Aes256Gcm::new_from_slice(&key).expect("key"),
+            cipher: FrameCipher::new(&key),
             base_nonce: nonce,
             buffer: Vec::new(),
             buffer_pos: 0,
@@ -238,14 +276,12 @@ where
 /// Build one frame: header, plaintext-length uvarint, ciphertext. For v2
 /// frames the header and frame index are the AEAD associated data.
 fn build_frame(
-    cipher: &Aes256Gcm,
+    cipher: &FrameCipher,
     nonce_bytes: &[u8; 12],
     type_byte: u8,
     block_index: usize,
     plaintext: &[u8],
 ) -> std::io::Result<Vec<u8>> {
-    let nonce = Nonce::try_from(nonce_bytes.as_slice()).map_err(|_| Error::other("invalid nonce length"))?;
-    let nonce = &nonce;
     let crc = {
         let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
         hasher.update(plaintext);
@@ -266,19 +302,9 @@ fn build_frame(
     header[7] = ((crc >> 24) & 0xFF) as u8;
 
     let ciphertext = match type_byte {
-        FRAME_TYPE_V1 => cipher.encrypt(nonce, plaintext),
-        _ => {
-            let aad = v2_frame_aad(&header, block_index);
-            cipher.encrypt(
-                nonce,
-                Payload {
-                    msg: plaintext,
-                    aad: &aad,
-                },
-            )
-        }
-    }
-    .map_err(|e| Error::other(format!("encrypt error: {e}")))?;
+        FRAME_TYPE_V1 => cipher.encrypt(nonce_bytes, &[], plaintext)?,
+        _ => cipher.encrypt(nonce_bytes, &v2_frame_aad(&header, block_index), plaintext)?,
+    };
 
     let mut out = Vec::with_capacity(8 + int_len + ciphertext.len());
     out.extend_from_slice(&header);
@@ -340,7 +366,7 @@ fn segment_nonce_tag_nonce(segment_base: &[u8; 12]) -> [u8; 12] {
 /// 16-byte AES-256-GCM tag of the empty message authenticating header, nonce,
 /// session base nonce, mode, and part number.
 fn build_segment_nonce_frame(
-    cipher: &Aes256Gcm,
+    cipher: &FrameCipher,
     segment_base: &[u8; 12],
     segment_nonce: &[u8; 12],
     session_base_nonce: &[u8; 12],
@@ -348,11 +374,8 @@ fn build_segment_nonce_frame(
 ) -> std::io::Result<Vec<u8>> {
     let header = segment_nonce_frame_header(segment_nonce);
     let tag_nonce = segment_nonce_tag_nonce(segment_base);
-    let nonce = Nonce::try_from(tag_nonce.as_slice()).map_err(|_| Error::other("invalid nonce length"))?;
     let aad = segment_nonce_aad(&header, segment_nonce, session_base_nonce, part_number);
-    let tag = cipher
-        .encrypt(&nonce, Payload { msg: &[], aad: &aad })
-        .map_err(|e| Error::other(format!("encrypt error: {e}")))?;
+    let tag = cipher.encrypt(&tag_nonce, &aad, &[])?;
 
     let mut out = Vec::with_capacity(SEGMENT_NONCE_FRAME_TOTAL_LEN);
     out.extend_from_slice(&header);
@@ -367,7 +390,7 @@ fn build_segment_nonce_frame(
 /// Verify a segment-nonce (`0x03`) frame payload (the 29 bytes after the
 /// 8-byte header) and return the derived segment base nonce.
 fn parse_segment_nonce_frame(
-    cipher: &Aes256Gcm,
+    cipher: &FrameCipher,
     header: &[u8; 8],
     payload: &[u8],
     session_base_nonce: &[u8; 12],
@@ -399,10 +422,9 @@ fn parse_segment_nonce_frame(
         None => segment_nonce,
     };
     let tag_nonce = segment_nonce_tag_nonce(&segment_base);
-    let nonce = Nonce::try_from(tag_nonce.as_slice()).map_err(|_| Error::other("invalid nonce length"))?;
     let aad = segment_nonce_aad(header, &segment_nonce, session_base_nonce, part_number);
     cipher
-        .decrypt(&nonce, Payload { msg: tag, aad: &aad })
+        .decrypt(&tag_nonce, &aad, tag)
         .map_err(|_| invalid("segment nonce frame failed authentication"))?;
 
     let expected_crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
@@ -440,7 +462,7 @@ pub fn authenticate_segment_nonce_frame(
     if frame.len() != SEGMENT_NONCE_FRAME_TOTAL_LEN {
         return Err(Error::new(std::io::ErrorKind::InvalidData, "invalid segment nonce frame length"));
     }
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| Error::other("invalid key length"))?;
+    let cipher = FrameCipher::new(&key);
     let (header_slice, payload) = frame.split_at(8);
     let header: &[u8; 8] = header_slice
         .try_into()
@@ -570,7 +592,6 @@ where
                     }
                     // Encrypt the chunk
                     let block_nonce = derive_block_nonce(this.base_nonce, *this.block_index);
-                    let nonce = Nonce::try_from(block_nonce.as_slice()).map_err(|_| Error::other("invalid nonce length"))?;
                     let plaintext = &this.read_buffer[..n];
                     let plaintext_len = plaintext.len();
                     let crc = {
@@ -578,10 +599,7 @@ where
                         hasher.update(plaintext);
                         hasher.finalize() as u32
                     };
-                    let ciphertext = this
-                        .cipher
-                        .encrypt(&nonce, plaintext)
-                        .map_err(|e| Error::other(format!("encrypt error: {e}")))?;
+                    let ciphertext = this.cipher.encrypt(&block_nonce, &[], plaintext)?;
                     let int_len = put_uvarint_len(plaintext_len as u64);
                     let clen = int_len + ciphertext.len() + 4;
                     // Header: 8 bytes
@@ -690,7 +708,7 @@ pin_project! {
     pub struct DecryptReader<R> {
         #[pin]
         pub inner: R,
-        cipher: Aes256Gcm,
+        cipher: FrameCipher,
         base_nonce: [u8; 12], // Base nonce recorded in object metadata
         current_nonce_base: [u8; 12], // Active base nonce for the current encrypted segment
         multipart_mode: bool,
@@ -730,7 +748,7 @@ where
     pub fn new(inner: R, key: [u8; 32], nonce: [u8; 12]) -> Self {
         Self {
             inner,
-            cipher: Aes256Gcm::new_from_slice(&key).expect("key"),
+            cipher: FrameCipher::new(&key),
             base_nonce: nonce,
             current_nonce_base: nonce,
             multipart_mode: false,
@@ -783,7 +801,7 @@ where
 
         Self {
             inner,
-            cipher: Aes256Gcm::new_from_slice(&key).expect("key"),
+            cipher: FrameCipher::new(&key),
             base_nonce,
             current_nonce_base: initial_nonce,
             multipart_mode: true,
@@ -1142,27 +1160,20 @@ where
             }
             let ciphertext = &ciphertext_buf[uvarint_len as usize..];
             let block_nonce = derive_block_nonce(this.current_nonce_base, *this.block_index);
-            let nonce = Nonce::try_from(block_nonce.as_slice()).map_err(|_| Error::other("invalid nonce length"))?;
             let plaintext = if *this.current_frame_type != FRAME_TYPE_V1 {
                 // v2: the header and frame index are associated data, the nonce
                 // derivation is exactly the modern scheme, and there are no
                 // legacy fallbacks — any mismatch is tampering, not history.
                 let aad = v2_frame_aad(this.header_buf, *this.block_index);
                 this.cipher
-                    .decrypt(
-                        &nonce,
-                        Payload {
-                            msg: ciphertext,
-                            aad: &aad,
-                        },
-                    )
+                    .decrypt(&block_nonce, &aad, ciphertext)
                     .map_err(|_| Error::new(std::io::ErrorKind::InvalidData, "v2 encrypted frame failed authentication"))?
             } else if *this.explicit_segment_nonce {
                 // A segment that announced its nonce has no historical nonce
                 // layout to fall back to, so it is locked to the current layout
                 // from frame 0.
                 this.cipher
-                    .decrypt(&nonce, ciphertext)
+                    .decrypt(&block_nonce, &[], ciphertext)
                     .map_err(|error| Error::new(std::io::ErrorKind::InvalidData, format!("decrypt error: {error}")))?
             } else {
                 let legacy_part_nonce = if *this.multipart_mode {
@@ -1171,12 +1182,8 @@ where
                     *this.base_nonce
                 };
                 let legacy_block_nonce = derive_block_nonce(&legacy_part_nonce, *this.block_index);
-                let legacy_part_nonce =
-                    Nonce::try_from(legacy_part_nonce.as_slice()).map_err(|_| Error::other("invalid nonce length"))?;
-                let legacy_block_nonce =
-                    Nonce::try_from(legacy_block_nonce.as_slice()).map_err(|_| Error::other("invalid nonce length"))?;
                 let layouts = [
-                    (V1NonceLayout::Current, &nonce),
+                    (V1NonceLayout::Current, &block_nonce),
                     (V1NonceLayout::LegacyBlock, &legacy_block_nonce),
                     (V1NonceLayout::ReusedPart, &legacy_part_nonce),
                 ];
@@ -1190,7 +1197,7 @@ where
                     if layout == V1NonceLayout::ReusedPart && !*this.legacy_nonce_fallback {
                         continue;
                     }
-                    match this.cipher.decrypt(candidate_nonce, ciphertext) {
+                    match this.cipher.decrypt(candidate_nonce, &[], ciphertext) {
                         Ok(value) => {
                             plaintext = Some((value, layout));
                             break;
@@ -1305,7 +1312,7 @@ fn derive_nonce_offset(base: &[u8; 12], start: usize, offset: usize) -> [u8; 12]
 
 #[cfg(test)]
 mod tests {
-    use aes_gcm::aead::Aead;
+    use aes_gcm::aead::{Aead, Payload};
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
     use std::io::Cursor;
     use std::pin::Pin;
@@ -1830,6 +1837,63 @@ mod tests {
         }
 
         assert_eq!(decrypted, data);
+    }
+
+    /// Frames written through aws-lc-rs open with the independent `aes-gcm`
+    /// implementation the format was defined with, frame by frame, under the
+    /// documented nonce and associated-data derivation: nodes that still run
+    /// the previous build read new objects, and the reverse direction is
+    /// covered by the tests that build legacy frames with `aes-gcm`.
+    #[tokio::test]
+    async fn written_frames_open_with_an_independent_aes_gcm_implementation() {
+        let mut key = [0u8; 32];
+        let mut nonce = [0u8; 12];
+        rand::rng().fill_bytes(&mut key);
+        rand::rng().fill_bytes(&mut nonce);
+        let data = vec![0x3Cu8; ENCRYPTION_BLOCK_SIZE * 2 + 100];
+        let independent = Aes256Gcm::new_from_slice(&key).expect("valid key");
+
+        for v2 in [false, true] {
+            let reader = Cursor::new(data.clone());
+            let mut encrypted = Vec::new();
+            if v2 {
+                EncryptReader::new_v2(reader, key, nonce).read_to_end(&mut encrypted).await
+            } else {
+                EncryptReader::new(reader, key, nonce).read_to_end(&mut encrypted).await
+            }
+            .expect("operation should succeed");
+
+            let (mut pos, mut index, mut plaintext) = (0, 0, Vec::new());
+            loop {
+                let header: [u8; 8] = encrypted[pos..pos + 8].try_into().expect("frame header");
+                if header[0] == FRAME_TYPE_END {
+                    break;
+                }
+                let len = (header[1] as usize) | ((header[2] as usize) << 8) | ((header[3] as usize) << 16);
+                let payload = &encrypted[pos + 8..pos + 8 + len - 4];
+                let (_, uvarint_len) = rustfs_utils::uvarint(payload);
+                let block_nonce = derive_block_nonce(&nonce, index);
+                let aad = if header[0] == FRAME_TYPE_V1 {
+                    Vec::new()
+                } else {
+                    v2_frame_aad(&header, index).to_vec()
+                };
+                let frame = independent
+                    .decrypt(
+                        &Nonce::try_from(block_nonce.as_slice()).expect("valid nonce"),
+                        Payload {
+                            msg: &payload[uvarint_len as usize..],
+                            aad: &aad,
+                        },
+                    )
+                    .expect("aes-gcm opens the frame");
+                plaintext.extend_from_slice(&frame);
+                pos += 8 + len - 4;
+                index += 1;
+            }
+            assert_eq!(plaintext, data, "v2 = {v2}");
+            assert_eq!(index, 3, "v2 = {v2}");
+        }
     }
 
     #[tokio::test]

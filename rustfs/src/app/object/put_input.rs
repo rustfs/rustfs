@@ -49,6 +49,7 @@ pub(crate) struct PutObjectWriteInput {
     pub(crate) sse_customer_key: Option<String>,
     pub(crate) sse_customer_key_md5: Option<String>,
     pub(crate) ssekms_key_id: Option<String>,
+    pub(crate) bucket_key_enabled: Option<bool>,
     pub(crate) content_md5: Option<String>,
     pub(crate) object_lock_legal_hold_status: Option<String>,
     pub(crate) object_lock_mode: Option<String>,

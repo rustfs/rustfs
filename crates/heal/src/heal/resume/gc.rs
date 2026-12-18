@@ -24,7 +24,6 @@ use metrics::counter;
 use std::{
     collections::BTreeMap,
     path::{Component, Path},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::io::AsyncReadExt;
 
@@ -34,6 +33,7 @@ use super::{
     REPLACEMENT_INTENT_SEAL_FILE, RESUME_CHECKPOINT_FILE, RESUME_PROGRESS_FILE, RESUME_STATE_FILE, ResumeCheckpoint, ResumeState,
     checkpoint::CURRENT_CHECKPOINT_SCHEMA,
 };
+use crate::sys::HealRuntime;
 use crate::{Error, Result};
 
 const DEFAULT_ENTRY_BUDGET: usize = 256;
@@ -85,14 +85,24 @@ pub(crate) struct ResumeGc {
     /// Alternate the first namespace so a full ordinary page cannot starve
     /// replacement recovery when the list API has no continuation token.
     recovery_first: bool,
+    runtime: HealRuntime,
 }
 
 impl ResumeGc {
+    pub(crate) fn with_runtime(runtime: HealRuntime) -> Self {
+        Self {
+            config: ResumeGcConfig::default(),
+            recovery_first: false,
+            runtime,
+        }
+    }
+
     #[cfg(test)]
     fn with_config(config: ResumeGcConfig) -> Self {
         Self {
             config,
             recovery_first: false,
+            runtime: HealRuntime::prod(),
         }
     }
 
@@ -111,7 +121,7 @@ impl ResumeGc {
             return Ok(report);
         }
 
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let now = self.runtime.now_unix_secs();
         let mut bytes_read = 0usize;
         let recovery_first = self.recovery_first;
         self.recovery_first = !self.recovery_first;

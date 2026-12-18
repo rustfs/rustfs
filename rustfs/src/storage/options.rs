@@ -22,14 +22,9 @@ use rustfs_utils::http::{
     SUFFIX_SOURCE_MTIME, SUFFIX_SOURCE_PROXY_REQUEST, SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP,
     SUFFIX_SOURCE_REPLICATION_REQUEST, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP,
     SUFFIX_SOURCE_REPLICATION_TAGGING_TIMESTAMP, SUFFIX_SOURCE_VERSION_ID, SUFFIX_TAGGING_TIMESTAMP, get_header,
-    header_compat::{MINIO_ENCRYPTION_PREFIX, RUSTFS_ENCRYPTION_PREFIX},
-    insert_header_map, insert_str,
-    metadata_compat::{MINIO_INTERNAL_PREFIX, RUSTFS_INTERNAL_PREFIX, starts_with_ignore_ascii_case},
+    insert_header_map, insert_str, metadata_compat::starts_with_ignore_ascii_case,
 };
-use rustfs_utils::http::{
-    AMZ_META_UNENCRYPTED_CONTENT_LENGTH, AMZ_META_UNENCRYPTED_CONTENT_MD5, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER,
-    AMZ_OBJECT_LOCK_MODE_LOWER, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
-};
+use rustfs_utils::http::{AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER, AMZ_OBJECT_LOCK_MODE_LOWER, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER};
 
 use crate::auth::UNSIGNED_PAYLOAD;
 use crate::auth::UNSIGNED_PAYLOAD_TRAILER;
@@ -37,6 +32,7 @@ use rustfs_policy::service_type::ServiceType;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
 use rustfs_utils::http::AMZ_CONTENT_SHA256;
+use rustfs_utils::obj::{LEGACY_INTERNAL_METADATA_PREFIX, USER_METADATA_PREFIXES, s3_user_metadata_key};
 use rustfs_utils::path::is_dir_object;
 use std::collections::HashMap;
 use tracing::error;
@@ -191,6 +187,17 @@ fn normalize_trimmed_version_id(
     }
 }
 
+/// A replica may supply the identity of a new marker in the source header.
+/// A query version, null slot or recursive delete retains version-delete authorization.
+pub(crate) fn replica_delete_marker_create(query_version: Option<&str>, headers: &HeaderMap) -> bool {
+    query_version.is_none()
+        && get_header(headers, SUFFIX_SOURCE_DELETEMARKER).as_deref() == Some("true")
+        && get_header(headers, SUFFIX_SOURCE_VERSION_ID)
+            .and_then(|id| Uuid::parse_str(id.trim()).ok())
+            .is_some_and(|id| !id.is_nil())
+        && matches!(rustfs_utils::http::force_delete_header(headers), Ok(None | Some(false)))
+}
+
 /// Like [`del_opts`], but derives versioning state from an already-fetched
 /// configuration so batch callers (DeleteObjects) resolve the bucket's
 /// versioning once per request instead of once per key.
@@ -210,7 +217,7 @@ pub fn del_opts_with_versioning(
     } else {
         None
     };
-    let version_from_source_header = source_header_version.is_some();
+    let creates_marker = replication_request_authorized && replica_delete_marker_create(vid.as_deref(), headers);
     let vid = source_header_version.or(vid);
     let synthetic_version_id = is_dir_object(object) && vid.is_none();
 
@@ -249,10 +256,7 @@ pub fn del_opts_with_versioning(
         && get_header(headers, SUFFIX_SOURCE_DELETEMARKER)
             .map(|v| v.as_ref() == "true")
             .unwrap_or_default();
-    // A marker named only by the source-version header is a creation: a
-    // version purge addresses the version in the `versionId` query. With the
-    // query present the delete-marker header does not tell the two apart.
-    opts.replica_delete_marker_create = opts.delete_marker && version_from_source_header;
+    opts.replica_delete_marker_create = creates_marker;
 
     fill_conditional_writes_opts_from_header(headers, &mut opts)?;
 
@@ -816,12 +820,11 @@ fn archive_content_encoding_strict_mode() -> bool {
     rustfs_utils::get_env_bool(ENV_REJECT_ARCHIVE_CONTENT_ENCODING, false)
 }
 
-const USER_METADATA_PREFIXES: &[&str] = &["x-amz-meta-", "x-rustfs-meta-", "x-minio-meta-"];
 const CANONICAL_USER_METADATA_PREFIX: &str = "x-amz-meta-";
 
 /// Keys a client must not be able to materialize as bare stored metadata.
 ///
-/// Must stay symmetric with [`should_skip_object_metadata_key`]: every prefix the
+/// Must stay symmetric with [`s3_user_metadata_key`]: every prefix the
 /// read side strips as internal must be namespaced here on the write side, or a
 /// client PUT of `x-amz-meta-<internal-key>` lands on disk as the internal key
 /// itself (e.g. `x-rustfs-encryption-algorithm`, which the KMS
@@ -837,10 +840,6 @@ fn is_reserved_user_metadata_key(key: &str) -> bool {
         || starts_with_ignore_ascii_case(key, "x-rustfs-")
         || starts_with_ignore_ascii_case(key, "x-minio-")
 }
-
-/// Stored keys under this prefix are internal metadata of early releases. The
-/// read side never returns them as user metadata.
-const LEGACY_INTERNAL_METADATA_PREFIX: &str = "x-amz-meta-internal-";
 
 /// The key user metadata `key` (the header name behind `x-amz-meta-`) is stored under.
 ///
@@ -943,94 +942,41 @@ pub fn extract_metadata_from_mime_with_object_name(
     }
 }
 
-fn should_skip_object_metadata_key(key: &str, value: &str, excluded_headers: &[&str]) -> bool {
-    const X_AMZ_PREFIX: &str = "x-amz-";
-
-    // Skip internal/reserved metadata (x-rustfs-internal-* or x-minio-internal-*)
-    if starts_with_ignore_ascii_case(key, RUSTFS_INTERNAL_PREFIX) || starts_with_ignore_ascii_case(key, MINIO_INTERNAL_PREFIX) {
-        return true;
-    }
-
-    // Skip internal encryption metadata (x-rustfs-encryption-* or x-minio-encryption-*)
-    if starts_with_ignore_ascii_case(key, RUSTFS_ENCRYPTION_PREFIX) || starts_with_ignore_ascii_case(key, MINIO_ENCRYPTION_PREFIX)
-    {
-        return true;
-    }
-
-    // Skip empty object lock values
-    if value.is_empty()
-        && (key.eq_ignore_ascii_case(AMZ_OBJECT_LOCK_MODE_LOWER)
-            || key.eq_ignore_ascii_case(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER))
-    {
-        return true;
-    }
-
-    if key.eq_ignore_ascii_case(AMZ_META_UNENCRYPTED_CONTENT_MD5) || key.eq_ignore_ascii_case(AMZ_META_UNENCRYPTED_CONTENT_LENGTH)
-    {
-        return true;
-    }
-
-    if excluded_headers.iter().any(|excluded| key.eq_ignore_ascii_case(excluded)) {
-        return true;
-    }
-
-    // User metadata is stored without the x-amz-meta- prefix by extract_metadata_from_mime.
-    starts_with_ignore_ascii_case(key, X_AMZ_PREFIX)
+#[cfg(test)]
+pub(crate) fn filter_object_metadata(metadata: &HashMap<String, String>) -> Option<HashMap<String, String>> {
+    let visible: HashMap<_, _> = metadata
+        .iter()
+        .filter_map(|(key, value)| Some((s3_user_metadata_key(key)?.to_owned(), value.clone())))
+        .collect();
+    (!visible.is_empty()).then_some(visible)
 }
 
-pub(crate) fn filter_object_metadata(metadata: &HashMap<String, String>) -> Option<HashMap<String, String>> {
-    // HTTP headers that should NOT be returned in the Metadata field.
-    // These headers are returned as separate response headers, not user metadata.
-    const EXCLUDED_HEADERS: &[&str] = &[
-        "content-type",
-        "content-disposition",
-        "content-encoding",
-        "content-language",
-        "cache-control",
-        "expires",
-        "etag",
-        "x-amz-storage-class",
-        "x-amz-tagging",
-        "x-amz-replication-status",
-        "x-amz-server-side-encryption",
-        "x-amz-server-side-encryption-customer-algorithm",
-        "x-amz-server-side-encryption-customer-key-md5",
-        "x-amz-server-side-encryption-aws-kms-key-id",
-    ];
-
-    let mut filtered_metadata = None;
-    for (k, v) in metadata {
-        if starts_with_ignore_ascii_case(k, LEGACY_INTERNAL_METADATA_PREFIX)
-            || k.eq_ignore_ascii_case(AMZ_META_UNENCRYPTED_CONTENT_MD5)
-            || k.eq_ignore_ascii_case(AMZ_META_UNENCRYPTED_CONTENT_LENGTH)
-        {
-            continue;
-        }
-
-        if let Some(key) = USER_METADATA_PREFIXES.iter().find_map(|prefix| {
-            k.get(..prefix.len())
-                .filter(|head| head.eq_ignore_ascii_case(prefix))
-                .map(|_| &k[prefix.len()..])
-        }) {
-            if !key.is_empty() {
-                filtered_metadata
-                    .get_or_insert_with(HashMap::new)
-                    .insert(key.to_owned(), v.clone());
+pub(crate) fn collect_object_metadata_btree(
+    metadata: std::sync::Arc<HashMap<String, String>>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut visible = std::collections::BTreeMap::new();
+    match std::sync::Arc::try_unwrap(metadata) {
+        Ok(owned) => {
+            for (mut key, value) in owned {
+                if let Some(name) = s3_user_metadata_key(&key) {
+                    // The visible name is either the full key or its unprefixed suffix.
+                    let prefix = key.len() - name.len();
+                    if prefix != 0 {
+                        key.drain(..prefix);
+                    }
+                    visible.insert(key, value);
+                }
             }
-            continue;
         }
-
-        if should_skip_object_metadata_key(k, v, EXCLUDED_HEADERS) {
-            continue;
+        Err(shared) => {
+            for (key, value) in shared.iter() {
+                if let Some(name) = s3_user_metadata_key(key) {
+                    visible.insert(name.to_owned(), value.clone());
+                }
+            }
         }
-
-        // Include user-defined metadata (keys like "meta1", "custom-key", etc.)
-        filtered_metadata
-            .get_or_insert_with(HashMap::new)
-            .insert(k.clone(), v.clone());
     }
-
-    filtered_metadata
+    visible
 }
 
 /// Detects content type from object name based on file extension.
@@ -1287,8 +1233,8 @@ mod tests {
         get_complete_multipart_upload_opts_with_replication_authorization, get_default_opts, get_opts,
         has_replication_retention_update, is_reserved_user_metadata_key, namespace_reserved_user_metadata,
         parse_copy_source_range, preserve_unclassified_user_metadata, put_opts, put_opts_from_headers,
-        put_opts_from_headers_with_replication_authorization, put_opts_with_replication_authorization,
-        should_skip_object_metadata_key, validate_archive_content_encoding,
+        put_opts_from_headers_with_replication_authorization, put_opts_with_replication_authorization, s3_user_metadata_key,
+        validate_archive_content_encoding,
     };
     use http::{HeaderMap, HeaderValue};
     use rustfs_s3_types::S3ErrorCode;
@@ -1512,6 +1458,10 @@ mod tests {
         let purge = derive(Some(marker), &purge, true);
         assert!(!purge.delete_marker);
         assert!(!purge.replica_delete_marker_create);
+
+        let mut force = creation.clone();
+        insert_header(&mut force, SUFFIX_FORCE_DELETE, "true");
+        assert!(!derive(None, &force, true).replica_delete_marker_create);
 
         // The headers grant nothing without replication authorization.
         assert!(!derive(None, &creation, false).replica_delete_marker_create);
@@ -2806,6 +2756,52 @@ mod tests {
     }
 
     #[test]
+    fn response_metadata_reuses_bare_and_prefixed_fields_without_exposing_internal_keys() {
+        let metadata = HashMap::from([
+            ("project".to_owned(), "test".to_owned()),
+            ("X-Minio-Meta-Origin".to_owned(), "legacy".to_owned()),
+            ("x-rustfs-meta-id".to_owned(), "native".to_owned()),
+            ("x-amz-meta-db".to_owned(), "v1".to_owned()),
+            ("x-amz-meta-internal-ignored".to_owned(), "hidden".to_owned()),
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("x-amz-meta-".to_owned(), "empty suffix".to_owned()),
+        ]);
+        let before = metadata
+            .iter()
+            .map(|(k, v)| (k.clone(), (k.as_ptr(), v.as_ptr())))
+            .collect::<HashMap<_, _>>();
+        let visible = super::collect_object_metadata_btree(std::sync::Arc::new(metadata));
+        assert_eq!(visible.len(), 4);
+        for (stored, name, value) in [
+            ("project", "project", "test"),
+            ("X-Minio-Meta-Origin", "Origin", "legacy"),
+            ("x-rustfs-meta-id", "id", "native"),
+            ("x-amz-meta-db", "db", "v1"),
+        ] {
+            let (key, field) = visible.get_key_value(name).expect("visible field");
+            assert_eq!(field, value);
+            assert_eq!((key.as_ptr(), field.as_ptr()), before[stored], "copied {stored}");
+        }
+    }
+
+    #[test]
+    fn response_metadata_keeps_the_same_winner_for_duplicate_user_names() {
+        let metadata = HashMap::from([
+            ("colour".to_owned(), "red".to_owned()),
+            ("x-amz-meta-colour".to_owned(), "green".to_owned()),
+            ("x-minio-meta-colour".to_owned(), "blue".to_owned()),
+        ]);
+        let old = filter_object_metadata(&metadata).expect("user metadata");
+        let shared = std::sync::Arc::new(metadata.clone());
+        let copy = super::collect_object_metadata_btree(std::sync::Arc::clone(&shared));
+        assert_eq!(copy.get("colour"), old.get("colour"));
+        assert_eq!(*shared, metadata);
+        let visible = super::collect_object_metadata_btree(std::sync::Arc::new(metadata));
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible.get("colour"), old.get("colour"));
+    }
+
+    #[test]
     fn test_filter_object_metadata_excludes_standard_headers() {
         let mut metadata = HashMap::new();
         metadata.insert("content-type".to_string(), "application/octet-stream".to_string());
@@ -2858,9 +2854,9 @@ mod tests {
             "x-amz-object-lock-retain-until-date",
             "X-AMZ-OBJECT-LOCK-RETAIN-UNTIL-DATE",
         ] {
-            assert!(should_skip_object_metadata_key(key, "", &[]), "{key:?} must be skipped");
+            assert!(s3_user_metadata_key(key).is_none(), "{key:?} must be skipped");
         }
-        assert!(!should_skip_object_metadata_key("object-lock-mode", "", &[]));
+        assert_eq!(s3_user_metadata_key("object-lock-mode"), Some("object-lock-mode"));
     }
 
     /// Guards the switch to `rustfs_utils::http::starts_with_ignore_ascii_case`:
@@ -2869,8 +2865,6 @@ mod tests {
     /// through to the user-metadata path instead of being swallowed as internal.
     #[test]
     fn test_internal_prefix_matching_is_case_insensitive_and_length_aware() {
-        const NO_EXCLUSIONS: &[&str] = &[];
-
         for key in [
             "X-RustFS-Internal-Healing",
             "x-rustfs-internal-healing",
@@ -2880,7 +2874,7 @@ mod tests {
             "X-Amz-Storage-Class",
         ] {
             assert!(
-                should_skip_object_metadata_key(key, "value", NO_EXCLUSIONS),
+                s3_user_metadata_key(key).is_none(),
                 "{key} must be classified as internal/reserved regardless of casing"
             );
             assert!(is_reserved_user_metadata_key(key), "{key} must stay reserved on the write side");
@@ -2900,7 +2894,7 @@ mod tests {
             "x-am",
         ] {
             assert!(
-                !should_skip_object_metadata_key(key, "value", NO_EXCLUSIONS),
+                s3_user_metadata_key(key).is_some(),
                 "{key:?} is shorter than any internal prefix and must not be skipped"
             );
         }

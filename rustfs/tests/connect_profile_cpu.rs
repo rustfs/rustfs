@@ -12,19 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod connect {
-    pub use rustfs::connect::DeviceIdentity;
-}
-
-#[allow(dead_code)]
-#[path = "../src/connect/diagnostics/profile_cpu.rs"]
-mod profile_cpu;
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(not(feature = "pyroscope"))]
-use profile_cpu::ProfileReasonCode;
-use profile_cpu::{
+use rustfs_connect::diagnostics::ProfileReasonCode;
+use rustfs_connect::diagnostics::{
     CPU_PROFILE_CAPABILITY, LocalProfileConsent, MAX_PROFILE_DURATION, ProfileCaptureRequest, ProfileError, ProfileOutcome,
     ProfileProvenance, capture_cpu_profile,
 };

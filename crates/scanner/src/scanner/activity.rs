@@ -189,6 +189,18 @@ impl ScannerRetryBackoff {
     }
 }
 
+pub(super) fn scanner_deferred_retry_interval(
+    backoff: ScannerRetryBackoff,
+    runtime_config: &ScannerRuntimeConfig,
+) -> Option<Duration> {
+    let cycle_interval = runtime_config.cycle_interval.max(Duration::from_secs(1));
+    let retry_interval = backoff.retry_interval(cycle_interval)?;
+    if runtime_config.cycle_interval_source != ScannerRuntimeConfigSource::Default {
+        return Some(cycle_interval);
+    }
+    Some(retry_interval)
+}
+
 pub(super) fn scanner_superseded_retry_interval(
     backoff: ScannerRetryBackoff,
     runtime_config: &ScannerRuntimeConfig,

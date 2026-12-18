@@ -42,6 +42,7 @@ use crate::admin::service::caller_identity::{CallerIdentity, OidcProfileFields, 
 use crate::admin::storage_api::s3::{self, S3ErrorCode, S3Result};
 use crate::admin::utils::read_compatible_admin_body;
 use crate::auth::constant_time_eq;
+use futures::future::BoxFuture;
 use http::StatusCode;
 use hyper::Method;
 use matchit::Params;
@@ -513,26 +514,29 @@ fn secret_key_rotation_item(access_key: &str, secret_key: &str, status: AccountS
 /// matching the other IAM site-replication hooks. `status` and `updated_at`
 /// come from the persisting write itself, so the item carries exactly the
 /// state that was stored.
-async fn broadcast_secret_key_rotation(
+fn broadcast_secret_key_rotation<'a>(
     action: &'static str,
-    access_key: &str,
-    secret_key: &str,
+    access_key: &'a str,
+    secret_key: &'a str,
     status: AccountStatus,
     updated_at: OffsetDateTime,
-) {
-    if let Err(err) = site_replication_iam_change_hook(secret_key_rotation_item(access_key, secret_key, status, updated_at)).await
-    {
-        warn!(
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_ACCOUNT,
-            event = EVENT_ADMIN_ACCOUNT_STATE,
-            action,
-            access_key = %MaskedAccessKey(access_key),
-            result = "site_replication_hook_failed",
-            error = ?err,
-            "admin account state"
-        );
-    }
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        if let Err(err) =
+            site_replication_iam_change_hook(secret_key_rotation_item(access_key, secret_key, status, updated_at)).await
+        {
+            warn!(
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_ACCOUNT,
+                event = EVENT_ADMIN_ACCOUNT_STATE,
+                action,
+                access_key = %MaskedAccessKey(access_key),
+                result = "site_replication_hook_failed",
+                error = ?err,
+                "admin account state"
+            );
+        }
+    })
 }
 
 /// Reject a new secret that would be useless or a no-op.

@@ -28,11 +28,12 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use rustfs_credentials::Credentials;
 use rustfs_data_usage::{BucketUsageInfo, DataUsageInfo};
+use rustfs_keystone::KEYSTONE_CREDENTIALS;
 use rustfs_protocols::swift::bulk::{
     ArchiveFormat, BulkDeleteResponse, BulkExtractLimits, BulkExtractResponse, handle_bulk_delete, handle_bulk_extract,
     handle_bulk_extract_with_limits,
@@ -40,16 +41,18 @@ use rustfs_protocols::swift::bulk::{
 use rustfs_protocols::swift::container::{ContainerMapper, get_container_metadata, list_objects, update_container_metadata};
 use rustfs_protocols::swift::dlo::handle_dlo_register;
 use rustfs_protocols::swift::formpost::{generate_signature, handle_formpost};
-use rustfs_protocols::swift::handler::SwiftRequestBody;
+use rustfs_protocols::swift::handler::{SwiftRequestBody, SwiftService};
 use rustfs_protocols::swift::object::{
     copy_object, delete_object, get_object, head_object, put_object, put_object_with_max_size, put_object_with_metadata,
 };
 use rustfs_protocols::swift::slo::handle_slo_put;
 use rustfs_protocols::swift::{MetadataUpdate, SwiftError};
+use rustfs_s3_types::Body as S3Body;
 use rustfs_test_utils::TestECStoreEnv;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Barrier;
+use tower::ServiceExt;
 
 mod ecstore_test_compat;
 use ecstore_test_compat::{invalidate_data_usage_snapshot_cache, store_data_usage_in_backend};
@@ -64,6 +67,60 @@ fn keystone_credentials(project_id: &str) -> Credentials {
         claims: Some(claims),
         ..Default::default()
     }
+}
+
+fn keystone_user_credentials(project_id: &str, user_id: &str) -> Credentials {
+    let mut claims = HashMap::new();
+    claims.insert("keystone_project_id".to_string(), json!(project_id));
+    claims.insert("keystone_user_id".to_string(), json!(user_id));
+    claims.insert("keystone_roles".to_string(), json!(["member"]));
+
+    Credentials {
+        access_key: format!("keystone:{user_id}"),
+        claims: Some(claims),
+        ..Default::default()
+    }
+}
+
+type TestHttpBody = UnsyncBoxBody<Bytes, std::io::Error>;
+
+async fn send_swift_http(
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body_bytes: Vec<u8>,
+    creds: Option<Credentials>,
+) -> (StatusCode, Vec<u8>) {
+    let fallback = tower::service_fn(|_req: Request<TestHttpBody>| async {
+        Ok::<_, std::convert::Infallible>(
+            Response::builder()
+                .status(StatusCode::IM_A_TEAPOT)
+                .body(S3Body::empty())
+                .expect("fallback response"),
+        )
+    });
+    let service = SwiftService::new(true, None, fallback);
+
+    let mut builder = Request::builder().method(method).uri(uri);
+    for &(name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    let body: TestHttpBody =
+        UnsyncBoxBody::new(Full::new(Bytes::from(body_bytes)).map_err(|never: std::convert::Infallible| match never {}));
+    let req = builder.body(body).expect("build test Swift HTTP request");
+
+    let resp = KEYSTONE_CREDENTIALS
+        .scope(creds, async move { service.oneshot(req).await.expect("SwiftService call") })
+        .await;
+    let status = resp.status();
+    let payload = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect Swift HTTP body")
+        .to_bytes()
+        .to_vec();
+    (status, payload)
 }
 
 async fn seed_empty_usage_snapshot(env: &TestECStoreEnv, buckets: &[String]) {
@@ -165,6 +222,9 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
             "quota-dlo",
             "quota-copy-src",
             "quota-copy-dst",
+            "acl-readonly",
+            "acl-writable",
+            "acl-user-scoped",
         ];
         let mut buckets = Vec::with_capacity(containers.len());
         for c in containers {
@@ -183,6 +243,8 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
         Box::pin(scenario_slo_put_atomic_two_object_quota(&account, &creds)).await;
         Box::pin(scenario_dlo_register_quota(&account, &creds)).await;
         Box::pin(scenario_copy_object_destination_quota(&account, &creds)).await;
+        Box::pin(ghsa_j5h3_bulk_delete_enforces_container_write_acls(project_id, &account, &creds)).await;
+        Box::pin(ghsa_j5h3_bulk_extract_enforces_container_write_acls(project_id, &account, &creds)).await;
     }));
     runtime.block_on(handle).expect("hardening integration task panicked");
 }
@@ -694,4 +756,313 @@ async fn scenario_copy_object_destination_quota(account: &str, creds: &Credentia
     .await
     .expect_err("credential-less put_object_with_metadata must be rejected");
     assert!(matches!(err, SwiftError::Unauthorized(_)));
+}
+
+/// GHSA-j5h3-x9gm-6wg3 regression: Swift `?bulk-delete` (`DELETE` and `POST`) must
+/// enforce `X-Container-Write` ACLs per target container before reaching storage,
+/// including mixed authorized + unauthorized containers in one batch and user-scoped
+/// (`AUTH_<project>:<user_id>`) write grants.
+async fn ghsa_j5h3_bulk_delete_enforces_container_write_acls(project_id: &str, account: &str, creds: &Credentials) {
+    let protected_payload = b"must-not-be-deleted".to_vec();
+
+    // Seed protected object in `acl-readonly` and deletable objects in `acl-writable`.
+    let (status, _) = send_swift_http(
+        Method::PUT,
+        &format!("/v1/{account}/acl-readonly/protected.txt"),
+        &[("content-length", &protected_payload.len().to_string())],
+        protected_payload.clone(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    for name in ["allowed-1.txt", "allowed-2.txt"] {
+        let (status, _) = send_swift_http(
+            Method::PUT,
+            &format!("/v1/{account}/acl-writable/{name}"),
+            &[("content-length", "7")],
+            b"allowed".to_vec(),
+            Some(creds.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    // Restrict `acl-readonly` write access to a different project while allowing public read.
+    let (status, _) = send_swift_http(
+        Method::POST,
+        &format!("/v1/{account}/acl-readonly"),
+        &[
+            ("x-container-read", ".r:*"),
+            ("x-container-write", "AUTH_a_different_project"),
+        ],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Negative controls: ordinary PUT and ordinary DELETE on `acl-readonly` are denied with 403.
+    let (status, _) = send_swift_http(
+        Method::PUT,
+        &format!("/v1/{account}/acl-readonly/ordinary-write.txt"),
+        &[("content-length", "7")],
+        b"blocked".to_vec(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = send_swift_http(
+        Method::DELETE,
+        &format!("/v1/{account}/acl-readonly/protected.txt"),
+        &[],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 1. Single-container bulk delete via both DELETE and POST must deny `/acl-readonly/protected.txt`
+    //    and leave the stored bytes untouched.
+    for method in [Method::DELETE, Method::POST] {
+        let (status, body) = send_swift_http(
+            method.clone(),
+            &format!("/v1/{account}?bulk-delete"),
+            &[("content-type", "text/plain")],
+            b"/acl-readonly/protected.txt\n".to_vec(),
+            Some(creds.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{method} ?bulk-delete returns JSON summary");
+        let parsed: BulkDeleteResponse = serde_json::from_slice(&body).expect("parse bulk-delete JSON");
+        assert_eq!(parsed.number_deleted, 0, "{method} ?bulk-delete must not delete protected object");
+        assert_eq!(parsed.errors.len(), 1, "{method} ?bulk-delete must record per-path 403 error");
+        assert_eq!(parsed.errors[0][0], "/acl-readonly/protected.txt");
+        assert!(
+            parsed.errors[0][1].contains("403 Forbidden"),
+            "expected 403 Forbidden error entry, got {:?}",
+            parsed.errors
+        );
+        assert_eq!(parsed.response_status, "400 Bad Request");
+    }
+
+    // 2. Mixed batch spanning writable + read-only containers deletes only authorized targets.
+    let mixed_body = "/acl-writable/allowed-1.txt\n/acl-readonly/protected.txt\n/acl-writable/allowed-2.txt\n";
+    let (status, body) = send_swift_http(
+        Method::DELETE,
+        &format!("/v1/{account}?bulk-delete"),
+        &[("content-type", "text/plain")],
+        mixed_body.as_bytes().to_vec(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mixed: BulkDeleteResponse = serde_json::from_slice(&body).expect("parse mixed bulk-delete JSON");
+    assert_eq!(mixed.number_deleted, 2, "authorized writable objects must be deleted");
+    assert_eq!(mixed.errors.len(), 1, "unauthorized readonly object must be rejected");
+    assert_eq!(mixed.errors[0][0], "/acl-readonly/protected.txt");
+    assert!(mixed.errors[0][1].contains("403 Forbidden"));
+
+    assert!(matches!(
+        head_object(account, "acl-writable", "allowed-1.txt", creds).await,
+        Err(SwiftError::NotFound(_))
+    ));
+    assert!(matches!(
+        head_object(account, "acl-writable", "allowed-2.txt", creds).await,
+        Err(SwiftError::NotFound(_))
+    ));
+
+    let (get_status, remaining_bytes) = send_swift_http(
+        Method::GET,
+        &format!("/v1/{account}/acl-readonly/protected.txt"),
+        &[],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(get_status, StatusCode::OK);
+    assert_eq!(remaining_bytes, protected_payload, "protected object payload must survive bulk-delete");
+
+    // 3. Same-project user-scoped `X-Container-Write: AUTH_<project>:alice`:
+    //    `bob` is denied on `?bulk-delete`, while positive control `alice` succeeds.
+    let alice = keystone_user_credentials(project_id, "alice");
+    let bob = keystone_user_credentials(project_id, "bob");
+
+    put_object(
+        account,
+        "acl-user-scoped",
+        "team-doc.txt",
+        &alice,
+        Cursor::new(b"alice-owned".to_vec()),
+        &headers_with_len(11),
+    )
+    .await
+    .expect("seed user-scoped object");
+
+    let user_write_acl = format!("{account}:alice");
+    let (status, _) = send_swift_http(
+        Method::POST,
+        &format!("/v1/{account}/acl-user-scoped"),
+        &[("x-container-write", &user_write_acl)],
+        Vec::new(),
+        Some(alice.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Unauthorized project peer `bob` is denied on `?bulk-delete`.
+    let (status, body) = send_swift_http(
+        Method::DELETE,
+        &format!("/v1/{account}?bulk-delete"),
+        &[],
+        b"/acl-user-scoped/team-doc.txt\n".to_vec(),
+        Some(bob),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let bob_res: BulkDeleteResponse = serde_json::from_slice(&body).expect("parse bob bulk-delete JSON");
+    assert_eq!(bob_res.number_deleted, 0);
+    assert_eq!(bob_res.errors.len(), 1);
+    assert!(bob_res.errors[0][1].contains("403 Forbidden"));
+    assert!(head_object(account, "acl-user-scoped", "team-doc.txt", &alice).await.is_ok());
+
+    // Positive control: `alice` is granted write access by `X-Container-Write` and deletes cleanly.
+    let (status, body) = send_swift_http(
+        Method::POST,
+        &format!("/v1/{account}?bulk-delete"),
+        &[],
+        b"/acl-user-scoped/team-doc.txt\n".to_vec(),
+        Some(alice.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let alice_res: BulkDeleteResponse = serde_json::from_slice(&body).expect("parse alice bulk-delete JSON");
+    assert_eq!(alice_res.number_deleted, 1);
+    assert!(alice_res.errors.is_empty());
+    assert_eq!(alice_res.response_status, "200 OK");
+    assert!(matches!(
+        head_object(account, "acl-user-scoped", "team-doc.txt", &alice).await,
+        Err(SwiftError::NotFound(_))
+    ));
+}
+
+/// GHSA-j5h3-x9gm-6wg3 regression: Swift `PUT /v1/{account}/{container}?extract-archive={format}`
+/// and direct `handle_bulk_extract` must enforce container write ACLs before extracting
+/// or overwriting any archive entry, while succeeding when `X-Container-Write` grants access.
+async fn ghsa_j5h3_bulk_extract_enforces_container_write_acls(project_id: &str, account: &str, creds: &Credentials) {
+    let original_protected = b"must-not-be-deleted".to_vec();
+    let attack_tar = make_tar(&[
+        ("protected.txt", b"must-not-be-written"),
+        ("injected.txt", b"unauthorized-new-file"),
+    ])
+    .await;
+
+    // 1. HTTP `PUT ?extract-archive=tar` (and with extra query params) on `acl-readonly`
+    //    must fail closed with 403 Forbidden without overwriting `protected.txt` or creating `injected.txt`.
+    for uri in [
+        format!("/v1/{account}/acl-readonly?extract-archive=tar"),
+        format!("/v1/{account}/acl-readonly?extra=1&extract-archive=tar"),
+    ] {
+        let (status, _) = send_swift_http(
+            Method::PUT,
+            &uri,
+            &[("content-type", "application/x-tar")],
+            attack_tar.clone(),
+            Some(creds.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "bulk extract must return 403 on {uri}");
+    }
+
+    // Direct library entry point `handle_bulk_extract` must also enforce container write ACLs.
+    let direct_err = handle_bulk_extract(account, "acl-readonly", ArchiveFormat::Tar, attack_tar.clone(), creds)
+        .await
+        .expect_err("direct handle_bulk_extract must reject read-only container");
+    assert!(matches!(direct_err, SwiftError::Forbidden(_)), "expected Forbidden, got {direct_err:?}");
+
+    // Verify neither overwrite nor creation occurred in `acl-readonly`.
+    let (get_status, protected_bytes) = send_swift_http(
+        Method::GET,
+        &format!("/v1/{account}/acl-readonly/protected.txt"),
+        &[],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(get_status, StatusCode::OK);
+    assert_eq!(
+        protected_bytes, original_protected,
+        "protected.txt must not be overwritten by denied bulk archive extraction"
+    );
+    assert!(matches!(
+        head_object(account, "acl-readonly", "injected.txt", creds).await,
+        Err(SwiftError::NotFound(_))
+    ));
+
+    // 2. User-scoped `X-Container-Write: AUTH_<project>:alice` on `acl-user-scoped`:
+    //    `bob` is denied with 403, while `alice` succeeds with 201 Created.
+    let alice = keystone_user_credentials(project_id, "alice");
+    let bob = keystone_user_credentials(project_id, "bob");
+    let valid_tar = make_tar(&[("a.txt", b"alpha"), ("dir/b.txt", b"bravo")]).await;
+
+    let (bob_status, _) = send_swift_http(
+        Method::PUT,
+        &format!("/v1/{account}/acl-user-scoped?extract-archive=tar"),
+        &[("content-type", "application/x-tar")],
+        valid_tar.clone(),
+        Some(bob),
+    )
+    .await;
+    assert_eq!(bob_status, StatusCode::FORBIDDEN);
+    assert!(matches!(
+        head_object(account, "acl-user-scoped", "a.txt", &alice).await,
+        Err(SwiftError::NotFound(_))
+    ));
+
+    // Positive control 1: `alice` matches `AUTH_<project>:alice` write ACL.
+    let (alice_status, alice_body) = send_swift_http(
+        Method::PUT,
+        &format!("/v1/{account}/acl-user-scoped?extract-archive=tar"),
+        &[("content-type", "application/x-tar")],
+        valid_tar.clone(),
+        Some(alice.clone()),
+    )
+    .await;
+    assert_eq!(alice_status, StatusCode::CREATED);
+    let extracted: BulkExtractResponse = serde_json::from_slice(&alice_body).expect("parse alice bulk-extract JSON");
+    assert_eq!(extracted.number_files_created, 2);
+    assert!(extracted.errors.is_empty());
+
+    let mut reader = get_object(account, "acl-user-scoped", "dir/b.txt", &alice, None)
+        .await
+        .expect("GET extracted dir/b.txt");
+    let mut read_back = Vec::new();
+    reader.stream.read_to_end(&mut read_back).await.expect("read dir/b.txt");
+    assert_eq!(read_back, b"bravo");
+
+    // Positive control 2: granting account-level `X-Container-Write: AUTH_<project>` on `acl-readonly`
+    // re-enables `?extract-archive=tar`.
+    let (post_status, _) = send_swift_http(
+        Method::POST,
+        &format!("/v1/{account}/acl-readonly"),
+        &[("x-container-read", ".r:*"), ("x-container-write", account)],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(post_status, StatusCode::NO_CONTENT);
+
+    let (ok_status, ok_body) = send_swift_http(
+        Method::PUT,
+        &format!("/v1/{account}/acl-readonly?extract-archive=tar"),
+        &[("content-type", "application/x-tar")],
+        valid_tar,
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::CREATED);
+    let ok_parsed: BulkExtractResponse = serde_json::from_slice(&ok_body).expect("parse positive control bulk-extract JSON");
+    assert_eq!(ok_parsed.number_files_created, 2);
+    assert!(ok_parsed.errors.is_empty());
 }

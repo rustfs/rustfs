@@ -15,6 +15,7 @@
 //! Read-only coordinator observations from the configured members of this deployment.
 use crate::admin::runtime_sources::AppContext;
 use crate::admin::storage_api::metrics::{CollectMetricsOpts, MetricType, collect_local_metrics};
+use futures::future::BoxFuture;
 use futures::{StreamExt, stream};
 use jiff::Timestamp;
 use rustfs_madmin::metrics::{ScannerAttemptSample, ScannerNodeSample};
@@ -136,64 +137,66 @@ fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Opt
     }
 }
 
-async fn probe(context: &AppContext) -> Summary {
-    let Some(endpoints) = context.endpoints().handle() else { return summarize(0, &[], None) };
-    let nodes = endpoints.get_nodes();
-    let total = nodes.len();
-    let notification = context.notification_system().handle();
-    let deadline = Instant::now() + PROBE_WINDOW;
-    let mut samples = stream::iter(nodes)
-        .map(|node| {
-            let notification = notification.as_deref();
-            async move {
-                let opts = CollectMetricsOpts::default();
-                let host = if node.grid_host.is_empty() && node.is_local {
-                    "local".to_owned()
-                } else {
-                    node.grid_host
-                };
-                let fetch = async {
-                    if node.is_local {
-                        collect_local_metrics(MetricType::SCANNER_SUMMARY, &opts).await.scanner_node
+fn probe(context: &AppContext) -> BoxFuture<'_, Summary> {
+    Box::pin(async move {
+        let Some(endpoints) = context.endpoints().handle() else { return summarize(0, &[], None) };
+        let nodes = endpoints.get_nodes();
+        let total = nodes.len();
+        let notification = context.notification_system().handle();
+        let deadline = Instant::now() + PROBE_WINDOW;
+        let mut samples = stream::iter(nodes)
+            .map(|node| {
+                let notification = notification.as_deref();
+                async move {
+                    let opts = CollectMetricsOpts::default();
+                    let host = if node.grid_host.is_empty() && node.is_local {
+                        "local".to_owned()
                     } else {
-                        notification?
-                            .peer_client_for_grid_host(&host)?
-                            .get_metrics(MetricType::SCANNER_SUMMARY, &opts)
-                            .await
-                            .ok()?
-                            .scanner_node
-                    }
-                };
-                let sample = timeout_at(deadline, fetch).await.ok().flatten()?;
-                Some((host, sample))
-            }
-        })
-        .buffer_unordered(PROBE_CONCURRENCY)
-        .filter_map(|sample| async { sample })
-        .collect::<Vec<_>>()
-        .await;
-    // Require distinct configured identities, even if a malformed endpoint table
-    // contains overlapping aliases. Missing coverage cannot establish idleness.
-    samples.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let responses = samples.len();
-    samples.dedup_by(|a, b| a.0 == b.0);
-    if responses != samples.len() {
-        return summarize(total, &samples, None);
-    }
-    let fence = if let Some(store) = crate::admin::runtime_sources::current_object_store_handle_for_context(Some(context)) {
-        timeout_at(deadline + FENCE_WINDOW, rustfs_scanner::scanner::read_scanner_status_fence(store))
-            .await
-            .ok()
-            .and_then(Result::ok)
-    } else {
-        None
-    };
-    let durable = fence.map(|(epoch, record)| DurableCycle {
-        epoch,
-        cycle: record.next,
-        last_success_at: record.last_success_at(),
-    });
-    summarize(total, &samples, durable)
+                        node.grid_host
+                    };
+                    let fetch = async {
+                        if node.is_local {
+                            collect_local_metrics(MetricType::SCANNER_SUMMARY, &opts).await.scanner_node
+                        } else {
+                            notification?
+                                .peer_client_for_grid_host(&host)?
+                                .get_metrics(MetricType::SCANNER_SUMMARY, &opts)
+                                .await
+                                .ok()?
+                                .scanner_node
+                        }
+                    };
+                    let sample = timeout_at(deadline, fetch).await.ok().flatten()?;
+                    Some((host, sample))
+                }
+            })
+            .buffer_unordered(PROBE_CONCURRENCY)
+            .filter_map(|sample| async { sample })
+            .collect::<Vec<_>>()
+            .await;
+        // Require distinct configured identities, even if a malformed endpoint table
+        // contains overlapping aliases. Missing coverage cannot establish idleness.
+        samples.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let responses = samples.len();
+        samples.dedup_by(|a, b| a.0 == b.0);
+        if responses != samples.len() {
+            return summarize(total, &samples, None);
+        }
+        let fence = if let Some(store) = crate::admin::runtime_sources::current_object_store_handle_for_context(Some(context)) {
+            timeout_at(deadline + FENCE_WINDOW, rustfs_scanner::scanner::read_scanner_status_fence(store))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        let durable = fence.map(|(epoch, record)| DurableCycle {
+            epoch,
+            cycle: record.next,
+            last_success_at: record.last_success_at(),
+        });
+        summarize(total, &samples, durable)
+    })
 }
 
 struct Cache {
@@ -203,34 +206,36 @@ struct Cache {
 
 /// Concurrent Console refreshes share a cancellable, bounded fan-out. Never reuse a
 /// sample from another server context or refresh its observation timestamp on a hit.
-pub(super) async fn read(context: Option<Arc<AppContext>>) -> Summary {
-    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-    let Some(context) = context else { return summarize(0, &[], None) };
-    let owner = Arc::downgrade(&context);
-    let observation = {
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let cached = cache.as_ref().filter(|entry| {
-            entry.owner.ptr_eq(&owner) && entry.observation.get().is_none_or(|(time, _)| time.elapsed() < REUSE_WINDOW)
-        });
-        if let Some(entry) = cached {
-            Arc::clone(&entry.observation)
-        } else {
-            let observation = Arc::new(OnceCell::new());
-            *cache = Some(Cache {
-                owner,
-                observation: Arc::clone(&observation),
+pub(super) fn read(context: Option<Arc<AppContext>>) -> BoxFuture<'static, Summary> {
+    Box::pin(async move {
+        static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+        let Some(context) = context else { return summarize(0, &[], None) };
+        let owner = Arc::downgrade(&context);
+        let observation = {
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let cached = cache.as_ref().filter(|entry| {
+                entry.owner.ptr_eq(&owner) && entry.observation.get().is_none_or(|(time, _)| time.elapsed() < REUSE_WINDOW)
             });
-            observation
-        }
-    };
-    observation
-        .get_or_init(|| async {
-            let summary = probe(&context).await;
-            (Instant::now(), summary)
-        })
-        .await
-        .1
-        .clone()
+            if let Some(entry) = cached {
+                Arc::clone(&entry.observation)
+            } else {
+                let observation = Arc::new(OnceCell::new());
+                *cache = Some(Cache {
+                    owner,
+                    observation: Arc::clone(&observation),
+                });
+                observation
+            }
+        };
+        observation
+            .get_or_init(|| async {
+                let summary = probe(&context).await;
+                (Instant::now(), summary)
+            })
+            .await
+            .1
+            .clone()
+    })
 }
 
 #[cfg(test)]

@@ -64,11 +64,13 @@ class InlineDockerLabTests(unittest.TestCase):
             for service in spec["services"].values():
                 service["environment"]["RUSTFS_INTERNODE_RPC_MSGPACK_ONLY"] = "true"
                 service["environment"]["RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED"] = "true"
+                service["environment"]["RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY"] = "true"
             result = lab.customize_spec(spec, 0, mode)
             for node in LAB.NODES:
                 environment = result["services"][node]["environment"]
                 self.assertEqual(environment["RUSTFS_INTERNODE_RPC_MSGPACK_ONLY"], enabled)
                 self.assertEqual(environment["RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED"], enabled)
+                self.assertEqual(environment["RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY"], enabled)
                 self.assertEqual(environment["RUSTFS_ERASURE_SHARD_BYTES"], "0")
         with self.assertRaisesRegex(ValueError, "RPC mode"):
             lab.customize_spec(compose_fixture(), 0, "unknown")

@@ -15,12 +15,13 @@
 use crate::storage_api::startup::lifecycle::ECStore;
 use crate::{
     connect::runtime::shutdown_connect_runtimes,
-    server::{ServiceStateManager, ShutdownHandle, start_persisted_event_notifier_reconciler, wait_for_shutdown},
+    server::{ServiceStateManager, ShutdownHandle, ShutdownSignal, start_persisted_event_notifier_reconciler},
     startup_iam::{IamBootstrapDisposition, publish_ready_for_iam_bootstrap},
     startup_runtime_sources,
     startup_services::StartupServiceRuntime,
     startup_shutdown::{StartupShutdownServices, run_startup_shutdown_sequence},
 };
+use futures::FutureExt as _;
 use rustfs_common::GlobalReadiness;
 use rustfs_object_capacity::capacity_manager::CapacityBackgroundTasks;
 use rustfs_scanner::{init_scanner_with_recovery, scanner::SCANNER_PRODUCTION_SHUTDOWN_GRACE};
@@ -117,7 +118,7 @@ pub(crate) struct StartupRuntimeLifecycle {
 }
 
 #[derive(Debug)]
-struct StartupShutdownFailure {
+pub(crate) struct StartupShutdownFailure {
     capacity: Option<Error>,
     maintenance: Option<Error>,
     fronts: Option<crate::startup_shutdown::FrontShutdownFailure>,
@@ -125,6 +126,12 @@ struct StartupShutdownFailure {
 }
 
 impl StartupShutdownFailure {
+    pub(crate) fn http12_retirement_timed_out(&self) -> bool {
+        self.fronts
+            .as_ref()
+            .is_some_and(|failure| failure.http12_retirement_timed_out())
+    }
+
     fn into_result(self) -> Result<()> {
         if self.capacity.is_none() && self.maintenance.is_none() && self.fronts.is_none() && self.observability.is_none() {
             return Ok(());
@@ -192,170 +199,175 @@ impl std::error::Error for StartupShutdownFailure {
 
 pub(crate) async fn run_startup_runtime_lifecycle(
     lifecycle: StartupRuntimeLifecycle,
+    shutdown: impl Future<Output = ShutdownSignal> + Send,
     #[cfg(feature = "internode-transport")] peer_control: &mut Option<
         Arc<crate::storage_api::startup::storage::InstalledControlService>,
     >,
 ) -> Result<()> {
-    let StartupRuntimeLifecycle {
-        server_address,
-        server_ctx,
-        state_manager,
-        s3_shutdown_tx,
-        console_shutdown_tx,
-        capacity_tasks,
-        service_runtime,
-        store,
-        shutdown_token,
-        readiness,
-    } = lifecycle;
-    let StartupServiceRuntime {
-        vector_maintenance,
-        table_maintenance,
-        table_rename_recovery,
-        oidc_recovery,
-        optional_runtimes,
-        heartbeat,
-        inventory,
-        local_trace_capture,
-        iam_bootstrap,
-        enable_scanner,
-    } = service_runtime;
+    async move {
+        let StartupRuntimeLifecycle {
+            server_address,
+            server_ctx,
+            state_manager,
+            s3_shutdown_tx,
+            console_shutdown_tx,
+            capacity_tasks,
+            service_runtime,
+            store,
+            shutdown_token,
+            readiness,
+        } = lifecycle;
+        let StartupServiceRuntime {
+            vector_maintenance,
+            table_maintenance,
+            table_rename_recovery,
+            oidc_recovery,
+            optional_runtimes,
+            heartbeat,
+            inventory,
+            local_trace_capture,
+            iam_bootstrap,
+            enable_scanner,
+        } = service_runtime;
 
-    info!(
-        target: "rustfs::main::run",
-        event = EVENT_SERVER_READY,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        version = %crate::version::get_version(),
-        server_address = %server_address,
-        started_at = %jiff::ZonedDateTime::now(),
-        iam_bootstrap = ?iam_bootstrap,
-        "RustFS server ready"
-    );
-    publish_ready_for_iam_bootstrap(iam_bootstrap, readiness.as_ref(), Some(state_manager.as_ref())).await?;
-    startup_runtime_sources::publish_init_time_now().await;
-    let event_notifier_reconciler = start_persisted_event_notifier_reconciler(store.clone(), shutdown_token.clone());
+        info!(
+            target: "rustfs::main::run",
+            event = EVENT_SERVER_READY,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            version = %crate::version::get_version(),
+            server_address = %server_address,
+            started_at = %jiff::ZonedDateTime::now(),
+            iam_bootstrap = ?iam_bootstrap,
+            "RustFS server ready"
+        );
+        publish_ready_for_iam_bootstrap(iam_bootstrap, readiness.as_ref(), Some(state_manager.as_ref())).await?;
+        startup_runtime_sources::publish_init_time_now().await;
+        let event_notifier_reconciler = start_persisted_event_notifier_reconciler(store.clone(), shutdown_token.clone());
 
-    let scanner_cleanup = init_scanner_with_recovery(shutdown_token.clone(), store.clone(), enable_scanner).await;
-    let dynamic_store = store.dynamic_handle();
-    drop(store);
+        let scanner_cleanup = init_scanner_with_recovery(shutdown_token.clone(), store.clone(), enable_scanner).await;
+        let dynamic_store = store.dynamic_handle();
+        drop(store);
 
-    #[cfg(unix)]
-    let sighup_reload_task = {
-        let cancel = shutdown_token.clone();
-        tokio::spawn(async move {
-            let mut stream = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-                Ok(stream) => stream,
-                Err(err) => {
-                    tracing::warn!(
-                        target: "rustfs::main::run",
-                        event = "sighup_listener_init_failed",
-                        component = LOG_COMPONENT_MAIN,
-                        subsystem = LOG_SUBSYSTEM_STARTUP,
-                        error = %err,
-                        "Failed to register SIGHUP zero-downtime reload listener"
-                    );
-                    return;
-                }
-            };
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    maybe_sig = stream.recv() => {
-                        if maybe_sig.is_none() {
-                            break;
+        #[cfg(unix)]
+        let sighup_reload_task = {
+            let cancel = shutdown_token.clone();
+            tokio::spawn(async move {
+                let mut stream = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "rustfs::main::run",
+                            event = "sighup_listener_init_failed",
+                            component = LOG_COMPONENT_MAIN,
+                            subsystem = LOG_SUBSYSTEM_STARTUP,
+                            error = %err,
+                            "Failed to register SIGHUP zero-downtime reload listener"
+                        );
+                        return;
+                    }
+                };
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        maybe_sig = stream.recv() => {
+                            if maybe_sig.is_none() {
+                                break;
+                            }
+                            crate::pool_reload::handle_sighup_hot_reload().await;
                         }
-                        crate::pool_reload::handle_sighup_hot_reload().await;
                     }
                 }
-            }
-        })
-    };
+            })
+        };
 
-    let shutdown_signal = wait_for_shutdown().await;
-    let (capacity_report, maintenance_result, front_result) = run_startup_shutdown_sequence(
-        &state_manager,
-        shutdown_signal,
-        s3_shutdown_tx,
-        console_shutdown_tx,
-        optional_runtimes,
-        StartupShutdownServices {
-            vector_maintenance: Some(vector_maintenance),
-            capacity: capacity_tasks,
-            table_maintenance,
-            scanner_cleanup,
-            store: dynamic_store,
-            readiness,
-            table_rename_recovery,
-            #[cfg(feature = "internode-transport")]
-            peer_control: peer_control.take(),
-        },
-        shutdown_token,
-    )
-    .await;
-    #[cfg(unix)]
-    if let Err(err) = sighup_reload_task.await {
-        tracing::warn!(
+        let shutdown_signal = shutdown.await;
+        let (capacity_report, maintenance_result, front_result) = run_startup_shutdown_sequence(
+            &state_manager,
+            shutdown_signal,
+            s3_shutdown_tx,
+            console_shutdown_tx,
+            optional_runtimes,
+            StartupShutdownServices {
+                vector_maintenance: Some(vector_maintenance),
+                capacity: capacity_tasks,
+                table_maintenance,
+                scanner_cleanup,
+                store: dynamic_store,
+                readiness,
+                table_rename_recovery,
+                #[cfg(feature = "internode-transport")]
+                peer_control: peer_control.take(),
+            },
+            shutdown_token,
+        )
+        .await;
+        #[cfg(unix)]
+        if let Err(err) = sighup_reload_task.await {
+            tracing::warn!(
+                target: "rustfs::main::run",
+                event = EVENT_SERVER_SHUTDOWN_STATE,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                result = "sighup_reload_task_join_failed",
+                error = %err,
+                "SIGHUP reload listener task failed to join"
+            );
+        }
+        crate::pool_reload::unregister_runtime(&server_ctx);
+        if let Some(recovery) = oidc_recovery
+            && let Err(error) = recovery.await
+        {
+            tracing::warn!(
+                event = EVENT_SERVER_SHUTDOWN_STATE,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                result = "oidc_discovery_recovery_join_failed",
+                error = %error,
+                "OIDC discovery recovery task failed to join"
+            );
+        }
+        shutdown_connect_runtimes(heartbeat, inventory).await;
+        if let Some(runtime) = local_trace_capture {
+            runtime.shutdown().await;
+        }
+        if let Err(err) = event_notifier_reconciler.await {
+            tracing::warn!(
+                target: "rustfs::main::run",
+                event = "notify_runtime_reconcile",
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "join_failed",
+                reason = if err.is_cancelled() { "task_cancelled" } else { "task_panicked" },
+                "Persisted notification runtime reconciler task failed to join"
+            );
+        }
+
+        let capacity_error = capacity_report.finish().await.err();
+
+        info!(
             target: "rustfs::main::run",
             event = EVENT_SERVER_SHUTDOWN_STATE,
             component = LOG_COMPONENT_MAIN,
             subsystem = LOG_SUBSYSTEM_STARTUP,
-            result = "sighup_reload_task_join_failed",
-            error = %err,
-            "SIGHUP reload listener task failed to join"
+            state = ?state_manager.current_state(),
+            result = "stopped",
+            "RustFS server stopped"
         );
+        let observability_error = startup_runtime_sources::shutdown_observability_guard()
+            .err()
+            .map(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>);
+        StartupShutdownFailure {
+            capacity: capacity_error,
+            maintenance: maintenance_result.err(),
+            fronts: front_result.into_result().err().map(|failure| *failure),
+            observability: observability_error,
+        }
+        .into_result()
     }
-    crate::pool_reload::unregister_runtime(&server_ctx);
-    if let Some(recovery) = oidc_recovery
-        && let Err(error) = recovery.await
-    {
-        tracing::warn!(
-            event = EVENT_SERVER_SHUTDOWN_STATE,
-            component = LOG_COMPONENT_MAIN,
-            subsystem = LOG_SUBSYSTEM_STARTUP,
-            result = "oidc_discovery_recovery_join_failed",
-            error = %error,
-            "OIDC discovery recovery task failed to join"
-        );
-    }
-    shutdown_connect_runtimes(heartbeat, inventory).await;
-    if let Some(runtime) = local_trace_capture {
-        runtime.shutdown().await;
-    }
-    if let Err(err) = event_notifier_reconciler.await {
-        tracing::warn!(
-            target: "rustfs::main::run",
-            event = "notify_runtime_reconcile",
-            component = LOG_COMPONENT_MAIN,
-            subsystem = LOG_SUBSYSTEM_STARTUP,
-            state = "join_failed",
-            reason = if err.is_cancelled() { "task_cancelled" } else { "task_panicked" },
-            "Persisted notification runtime reconciler task failed to join"
-        );
-    }
-
-    let capacity_error = capacity_report.finish().await.err();
-
-    info!(
-        target: "rustfs::main::run",
-        event = EVENT_SERVER_SHUTDOWN_STATE,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = ?state_manager.current_state(),
-        result = "stopped",
-        "RustFS server stopped"
-    );
-    let observability_error = startup_runtime_sources::shutdown_observability_guard()
-        .err()
-        .map(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>);
-    StartupShutdownFailure {
-        capacity: capacity_error,
-        maintenance: maintenance_result.err(),
-        fronts: front_result.into_result().err().map(|failure| *failure),
-        observability: observability_error,
-    }
-    .into_result()
+    .boxed()
+    .await
 }
 
 pub(crate) async fn wait_for_scanner_cleanup(cleanup: tokio::task::JoinHandle<()>) -> bool {
@@ -707,12 +719,7 @@ mod tests {
     #[tokio::test]
     async fn startup_http12_deadline_keeps_typed_child_and_later_cleanup_errors() {
         let (tx, _rx) = tokio::sync::broadcast::channel(1);
-        let task = tokio::spawn(crate::server::test_retire_http12_scope(
-            async {
-                panic!("expected HTTP scoped child panic");
-            },
-            tokio::time::Instant::now(),
-        ));
+        let task = tokio::spawn(crate::server::test_retire_http12_scope_with_panicked_child());
         let mut s3 = Some(crate::server::ShutdownHandle::new_http12(tx, task));
         let mut console = None;
         let mut optional = Vec::new();

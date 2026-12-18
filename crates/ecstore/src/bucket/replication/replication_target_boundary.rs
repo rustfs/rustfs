@@ -37,11 +37,14 @@ use rustfs_utils::http::{
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use url::Url;
 
+#[cfg(test)]
+pub(crate) use crate::bucket::bucket_target_sys::TargetCapabilities;
 pub(crate) use crate::bucket::bucket_target_sys::{
-    AdvancedPutOptions, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions, PutObjectPartOptions,
-    RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity, ReplicaLocation,
-    S3ClientError, TargetClient, resolve_read_api_version_id,
+    AdvancedPutOptions, EncryptedReplicaShape, HeadObjectSdkError, ListObjectVersionsSdkError, PutObjectOptions,
+    PutObjectPartOptions, RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity,
+    ReplicaLocation, ReplicaTagRepairError, S3ClientError, TargetClient, resolve_read_api_version_id,
 };
 pub(crate) use crate::bucket::target::{BucketTarget, BucketTargets};
 pub use rustfs_replication::SsecPassthroughCapability;
@@ -170,7 +173,7 @@ pub(crate) fn ssec_passthrough_evidence_present(head: &HeadObjectOutput) -> bool
 /// Bind the configured destination to the same endpoint representation as its live client.
 pub(crate) fn configured_delete_retry_target(target: &BucketTarget) -> DeleteRetryTarget {
     DeleteRetryTarget {
-        fingerprint: delete_retry_target_fingerprint(
+        fingerprint: destination_fingerprint(
             &RemoteS3EndpointSpec::from(target).endpoint_url(),
             &target.target_bucket,
             target.deployment_id.trim(),
@@ -181,11 +184,51 @@ pub(crate) fn configured_delete_retry_target(target: &BucketTarget) -> DeleteRet
 }
 
 pub(crate) fn delete_retry_target_matches(recorded: &DeleteRetryTarget, target: &TargetClient) -> bool {
-    recorded.fingerprint
-        == delete_retry_target_fingerprint(&target.endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure)
+    replication_destination_matches(&recorded.fingerprint, target)
 }
 
-fn delete_retry_target_fingerprint(endpoint: &str, bucket: &str, deployment: &str, secure: bool) -> [u8; 32] {
+/// Whether a persisted destination fingerprint still names `target`.
+///
+/// A scheme-default port may be spelled either way in a stored endpoint
+/// (`https://host:443` or `https://host`), and the stored spelling can change
+/// while records are pending, for example when site replication rewrites its
+/// peer targets. Both spellings address the same destination on the wire, so a
+/// record fingerprinted from either one still matches. Records keep whatever
+/// fingerprint they were written with.
+pub(crate) fn replication_destination_matches(recorded: &[u8; 32], target: &TargetClient) -> bool {
+    *recorded == replication_destination_fingerprint(target)
+        || respell_scheme_default_port(&target.endpoint).is_some_and(|endpoint| {
+            *recorded == destination_fingerprint(&endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure)
+        })
+}
+
+/// `endpoint` with its scheme-default port spelled the other way
+/// (`https://host:443` <-> `https://host`). `None` when the endpoint has a
+/// non-default port, no known default, or does not parse.
+fn respell_scheme_default_port(endpoint: &str) -> Option<String> {
+    let url = Url::parse(endpoint).ok()?;
+    if url.port().is_some() {
+        return None;
+    }
+    let default_port = url.port_or_known_default()?;
+    let (scheme, rest) = endpoint.split_once("://")?;
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let explicit_port = format!(":{default_port}");
+    let authority = match authority.strip_suffix(&explicit_port) {
+        Some(bare) => bare.to_owned(),
+        None => format!("{authority}{explicit_port}"),
+    };
+    Some(format!("{scheme}://{authority}{tail}"))
+}
+
+pub(crate) fn replication_destination_fingerprint(target: &TargetClient) -> [u8; 32] {
+    *target
+        .capabilities
+        .destination_fingerprint
+        .get_or_init(|| destination_fingerprint(&target.endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure))
+}
+
+fn destination_fingerprint(endpoint: &str, bucket: &str, deployment: &str, secure: bool) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update([u8::from(secure)]);
     for part in [endpoint, bucket, deployment] {
@@ -199,6 +242,12 @@ fn delete_retry_target_fingerprint(endpoint: &str, bucket: &str, deployment: &st
 pub(crate) struct ReplicationTargetStore;
 
 impl ReplicationTargetStore {
+    pub(crate) async fn replica_metadata_client(
+        target: &crate::bucket::target::BucketTarget,
+    ) -> std::result::Result<TargetClient, BucketTargetError> {
+        BucketTargetSys::get().get_remote_target_client_internal(target).await
+    }
+
     pub(crate) async fn list_bucket_targets(bucket: &str) -> std::result::Result<BucketTargets, BucketTargetError> {
         BucketTargetSys::get().list_bucket_targets(bucket).await
     }
@@ -211,8 +260,8 @@ impl ReplicationTargetStore {
         BucketTargetSys::get().is_target_offline(target_client).await
     }
 
-    pub(crate) async fn mark_target_offline(target_client: &Arc<TargetClient>) {
-        BucketTargetSys::get().mark_target_offline(target_client).await
+    pub(crate) async fn mark_target_offline_if_unreachable(target_client: &Arc<TargetClient>) {
+        BucketTargetSys::get().mark_target_offline_if_unreachable(target_client).await
     }
 
     #[cfg(test)]
@@ -257,17 +306,77 @@ fn name_source_kms_key_for_site_peer(options: &mut PutObjectOptions, object_info
 pub(crate) fn replication_put_object_options_for_target(
     target: &TargetClient,
     object_info: &ObjectInfo,
+    native_version_adoption: bool,
 ) -> Result<(PutObjectOptions, bool)> {
     let (mut options, is_multipart) = replication_put_object_options(&target.storage_class, object_info)?;
     if target.is_site_replication_peer() {
         name_source_kms_key_for_site_peer(&mut options, object_info);
+    } else if !native_version_adoption {
+        target.mark_replica_source_version(&mut options, &object_info.user_defined);
     }
     Ok((options, is_multipart))
 }
 
+/// The checksum a multipart replica is rebuilt with: what its
+/// CreateMultipartUpload announces and the value each UploadPart carries.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReplicationMultipartChecksums {
+    pub(crate) algorithm: rustfs_rio::ChecksumType,
+    /// `COMPOSITE` or `FULL_OBJECT`, as the source object records it.
+    pub(crate) object_type: &'static str,
+    /// One value per entry of `ObjectInfo::parts`, in the same order.
+    pub(crate) parts: Vec<String>,
+}
+
+/// Read the checksums the parts of a multipart source object were uploaded
+/// with, for a source whose plaintext parts go on the wire unchanged.
+///
+/// A target that is told the upload's checksum algorithm rejects every part
+/// that arrives without one, so the result is all or nothing: `None` unless
+/// the object records exactly one algorithm and a value of it for every part.
+/// Only the five algorithms every S3 implementation types in `CompletedPart`
+/// qualify; a target that does not know a newer one would refuse the upload.
+pub(crate) fn replication_multipart_checksums(object_info: &ObjectInfo) -> Option<ReplicationMultipartChecksums> {
+    use rustfs_utils::http::AMZ_CHECKSUM_TYPE;
+
+    if object_info.checksum.as_ref().is_none_or(|record| record.is_empty())
+        || object_info.parts.is_empty()
+        || object_info.is_encrypted()
+        || replication_object_is_ssec_encrypted(&object_info.user_defined)
+    {
+        return None;
+    }
+
+    let (object_checksums, _) = object_info.decrypt_checksums(0, &HeaderMap::new()).ok()?;
+    let object_type = object_checksums.get(AMZ_CHECKSUM_TYPE).map_or("", String::as_str);
+    let mut names = object_checksums.keys().filter(|name| name.as_str() != AMZ_CHECKSUM_TYPE);
+    let (Some(name), None) = (names.next(), names.next()) else {
+        return None;
+    };
+    let algorithm = rustfs_rio::ChecksumType::from_string_with_obj_type(name, object_type);
+    if !algorithm.is_set() || !algorithm.is_s3s_typed() {
+        return None;
+    }
+
+    let parts = object_info
+        .parts
+        .iter()
+        .map(|part| {
+            let (mut part_checksums, _) = object_info.decrypt_checksums(part.number, &HeaderMap::new()).ok()?;
+            part_checksums.remove(name).filter(|value| !value.is_empty())
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    Some(ReplicationMultipartChecksums {
+        algorithm: algorithm.base(),
+        object_type: algorithm.obj_type(),
+        parts,
+    })
+}
+
 pub(crate) fn replication_put_object_options(sc: &str, object_info: &ObjectInfo) -> Result<(PutObjectOptions, bool)> {
     use base64_simd::STANDARD as BASE64_STANDARD;
-    use rustfs_utils::http::{AMZ_CHECKSUM_TYPE, AMZ_CHECKSUM_TYPE_FULL_OBJECT};
+    use rustfs_utils::http::{AMZ_CHECKSUM_ALGO, AMZ_CHECKSUM_TYPE, AMZ_CHECKSUM_TYPE_FULL_OBJECT};
 
     let mut meta = HashMap::new();
     let source_encryption = classify_replication_source_encryption(&object_info.user_defined);
@@ -376,11 +485,18 @@ pub(crate) fn replication_put_object_options(sc: &str, object_info: &ObjectInfo)
             // name here made `PutObjectOptions::header()` send it as user
             // metadata (`x-amz-meta-crc32`), so no replica ever carried the
             // source checksum (rustfs/backlog#2340). The object-level record
-            // describes one PUT body: a multipart replica is rebuilt part by
-            // part, and its CreateMultipartUpload must not announce a checksum
-            // the parts do not carry, so the record is forwarded on the
-            // single-PUT route only (MinIO `getCRCMeta` parity).
-            if !is_multipart {
+            // describes one PUT body, so its value is forwarded on the
+            // single-PUT route only. A multipart replica is rebuilt part by
+            // part: its CreateMultipartUpload announces the algorithm and
+            // type, each UploadPart then carries the checksum of its part, and
+            // the target derives the object value from those. The announcement
+            // is withheld when a part has no checksum to send.
+            if is_multipart {
+                if let Some(checksums) = replication_multipart_checksums(object_info) {
+                    meta.insert(AMZ_CHECKSUM_ALGO.to_string(), checksums.algorithm.to_string());
+                    meta.insert(AMZ_CHECKSUM_TYPE.to_string(), checksums.object_type.to_string());
+                }
+            } else {
                 for (key, value) in checksum_meta.iter() {
                     if key == AMZ_CHECKSUM_TYPE {
                         continue;
@@ -626,12 +742,70 @@ mod tests {
     use aws_smithy_types::DateTime;
     use rustfs_replication::content_matches_by_etag;
     use rustfs_utils::http::{
-        SSEC_ALGORITHM_HEADER, SSEC_KEY_MD5_HEADER, SUFFIX_REPLICATION_ACTUAL_OBJECT_SIZE, SUFFIX_REPLICATION_SSEC_CRC,
-        SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP, get_header_map,
+        AMZ_CHECKSUM_ALGO, AMZ_CHECKSUM_TYPE, SSEC_ALGORITHM_HEADER, SSEC_KEY_MD5_HEADER, SUFFIX_REPLICATION_ACTUAL_OBJECT_SIZE,
+        SUFFIX_REPLICATION_SSEC_CRC, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP, get_header_map,
     };
     use std::sync::Arc;
     use time::Duration;
     use uuid::Uuid;
+
+    fn target_client_with_endpoint(endpoint: String, secure: bool) -> TargetClient {
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .build();
+        TargetClient {
+            source_bucket: "source".to_owned(),
+            capabilities: Default::default(),
+            upload_slots: None,
+            endpoint,
+            credentials: None,
+            bucket: "target".to_owned(),
+            storage_class: String::new(),
+            disable_proxy: false,
+            arn: "arn:replication:target".to_owned(),
+            reset_id: String::new(),
+            site_peer_deployment_id: String::new(),
+            secure,
+            health_check_duration: std::time::Duration::from_secs(5),
+            replicate_sync: false,
+            client: Arc::new(aws_sdk_s3::Client::from_conf(config)),
+            timeouts: Default::default(),
+        }
+    }
+
+    #[test]
+    fn destination_identity_tolerates_the_scheme_default_port_spelling() {
+        let stored = |endpoint: &str| BucketTarget {
+            endpoint: endpoint.to_owned(),
+            target_bucket: "target".to_owned(),
+            secure: endpoint.starts_with("https://"),
+            ..Default::default()
+        };
+        for (recorded, live, matches) in [
+            ("https://host.example:443", "https://host.example", true),
+            ("https://host.example", "https://host.example:443", true),
+            ("http://host.example:80", "http://host.example", true),
+            ("http://host.example", "http://host.example:80", true),
+            ("https://[::1]:443", "https://[::1]", true),
+            ("https://host.example:443/prefix", "https://host.example/prefix", true),
+            ("https://host.example:443", "https://host.example:443", true),
+            ("https://host.example:443", "https://other.example", false),
+            ("https://host.example:443", "https://host.example:9443", false),
+            ("https://host.example:9443", "https://host.example", false),
+            ("http://host.example:443", "http://host.example", false),
+            ("https://host.example:80", "https://host.example", false),
+        ] {
+            let record = configured_delete_retry_target(&stored(recorded));
+            let live = stored(live);
+            let target = target_client_with_endpoint(RemoteS3EndpointSpec::from(&live).endpoint_url(), live.secure);
+            assert_eq!(
+                delete_retry_target_matches(&record, &target),
+                matches,
+                "record from {recorded}, target now {}",
+                live.endpoint
+            );
+        }
+    }
 
     #[test]
     fn replication_source_etag_is_comparable_only_for_plaintext_sources() {
@@ -693,6 +867,115 @@ mod tests {
                 "{mutated:?} must not read as the SSE key"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mrf_retention_rejection_only_blocks_the_original_destination() {
+        use super::super::replication_filemeta_boundary::{MrfOpKind, MrfReplicateEntry};
+        use super::super::replication_pool::admitted_mrf_replicate_object;
+        use super::super::replication_resync_boundary::{decode_mrf_file, encode_mrf_file};
+        use crate::bucket::target::Credentials;
+        use rustfs_utils::http::{
+            AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER, SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX, insert_str,
+        };
+
+        let bucket = format!("retention-journal-{}", Uuid::new_v4());
+        let arn = "arn:minio:replication::test:retention-target";
+        let target = BucketTarget {
+            arn: arn.to_owned(),
+            endpoint: "retention-original.invalid:9000".to_owned(),
+            target_bucket: "original-destination".to_owned(),
+            region: "us-east-1".to_owned(),
+            credentials: Some(Credentials {
+                access_key: "access".to_owned(),
+                secret_key: "secret".to_owned(),
+                session_token: None,
+                expiration: None,
+            }),
+            ..Default::default()
+        };
+        let targets = BucketTargetSys::get();
+        targets
+            .update_all_targets(
+                &bucket,
+                Some(&BucketTargets {
+                    targets: vec![target.clone()],
+                }),
+            )
+            .await;
+        let original_client = targets
+            .get_remote_target_client_by_arn(&bucket, arn)
+            .await
+            .expect("published original client");
+        let fingerprint = replication_destination_fingerprint(&original_client);
+        let deadline = "2001-01-01T00:00:00Z";
+        let mut metadata = HashMap::from([(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_owned(), deadline.to_owned())]);
+        insert_str(
+            &mut metadata,
+            &format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}{arn}"),
+            format!("{}|{deadline}", rustfs_utils::crypto::hex(fingerprint)),
+        );
+        let object = ObjectInfo {
+            bucket: bucket.clone(),
+            name: "retained-object".to_owned(),
+            version_id: Some(Uuid::new_v4()),
+            user_defined: Arc::new(metadata),
+            replication_status_internal: Some(format!("{arn}=FAILED;")),
+            ..Default::default()
+        };
+        let entries = [MrfOpKind::Object, MrfOpKind::Metadata].map(|op| MrfReplicateEntry {
+            op,
+            bucket: bucket.clone(),
+            object: object.name.clone(),
+            version_id: object.version_id,
+            target_arns: vec![arn.to_owned()],
+            ..Default::default()
+        });
+        let journal = encode_mrf_file(&entries).expect("encode journal entries");
+        let entries = decode_mrf_file(&journal).expect("read the stored journal entries");
+        for entry in &entries {
+            let replay = admitted_mrf_replicate_object(object.clone(), entry, entry.op.replication_type()).await;
+            assert!(replay.admitted_target_arns().is_empty(), "the original destination rejected {entry:?}");
+        }
+
+        let mut rotated = target;
+        rotated.credentials.as_mut().expect("test credentials").secret_key = "rotated".to_owned();
+        let moved_bucket = BucketTarget {
+            target_bucket: "replacement-destination".to_owned(),
+            ..rotated.clone()
+        };
+        let moved_endpoint = BucketTarget {
+            endpoint: "retention-replacement.invalid:9000".to_owned(),
+            ..rotated.clone()
+        };
+        for (description, target, expected) in [
+            ("credential rotation", rotated.clone(), Vec::new()),
+            ("bucket change", moved_bucket, vec![arn.to_owned()]),
+            ("original bucket restored", rotated, Vec::new()),
+            ("endpoint change", moved_endpoint, vec![arn.to_owned()]),
+        ] {
+            let endpoint = format!("http://{}", target.endpoint);
+            let target_bucket = target.target_bucket.clone();
+            targets
+                .update_all_targets(&bucket, Some(&BucketTargets { targets: vec![target] }))
+                .await;
+            let published = targets
+                .get_remote_target_client_by_arn(&bucket, arn)
+                .await
+                .unwrap_or_else(|| panic!("{description}: publish the target under the same ARN"));
+            assert_eq!(published.endpoint, endpoint, "{description}");
+            assert_eq!(published.bucket, target_bucket, "{description}");
+            assert_eq!(
+                published.credentials.as_ref().map(|creds| creds.secret_key.as_str()),
+                Some("rotated"),
+                "{description}"
+            );
+            for entry in &entries {
+                let replay = admitted_mrf_replicate_object(object.clone(), entry, entry.op.replication_type()).await;
+                assert_eq!(replay.admitted_target_arns(), expected, "{description}: {:?}", entry.op);
+            }
+        }
+        targets.update_all_targets(&bucket, None).await;
     }
 
     /// Serialize an object-level checksum record the way
@@ -998,6 +1281,152 @@ mod tests {
                 assert!(record_is_multipart, "the composite checksum must carry its own multipart signal");
                 assert!(is_multipart, "{name}: a composite record can still promote the legacy route to MPU");
             }
+        }
+    }
+
+    /// A multipart object as `complete_multipart_upload` records it: parts
+    /// numbered `part_numbers`, and a checksum record that lists every part's
+    /// digest (MULTIPART | INCLUDES_MULTIPART). Returns the object and the
+    /// checksum each part was uploaded with.
+    fn multipart_object_with_part_checksums(
+        algorithm: &str,
+        object_type: &str,
+        part_numbers: &[usize],
+    ) -> (ObjectInfo, Vec<String>) {
+        let checksum_type = rustfs_rio::ChecksumType::from_string_with_obj_type(algorithm, object_type);
+        assert!(checksum_type.is_set(), "{algorithm} {object_type} must be a valid checksum type");
+        let mut record_type = checksum_type;
+        record_type
+            .merge(rustfs_rio::ChecksumType::MULTIPART)
+            .merge(rustfs_rio::ChecksumType::INCLUDES_MULTIPART);
+
+        let mut full_object = rustfs_rio::Checksum {
+            checksum_type,
+            ..Default::default()
+        };
+        let mut combined = Vec::new();
+        let mut part_checksums = Vec::new();
+        let mut parts = Vec::new();
+        for number in part_numbers {
+            let data = format!("payload of part {number}");
+            let size = i64::try_from(data.len()).expect("part size");
+            let part = rustfs_rio::Checksum::new_from_data(checksum_type, data.as_bytes()).expect("part checksum");
+            if checksum_type.full_object_requested() {
+                full_object
+                    .add_part(&part, size)
+                    .expect("add part to the full-object checksum");
+            }
+            combined.extend_from_slice(&part.raw);
+            part_checksums.push(part.encoded);
+            parts.push(ObjectPartInfo {
+                number: *number,
+                size: data.len(),
+                actual_size: size,
+                ..Default::default()
+            });
+        }
+        let record = if checksum_type.full_object_requested() {
+            full_object.checksum_type = record_type;
+            full_object
+        } else {
+            rustfs_rio::Checksum::new_from_data(record_type, &combined).expect("composite checksum")
+        };
+        let object_info = ObjectInfo {
+            etag: Some(format!("0123456789abcdef0123456789abcdef-{}", part_numbers.len())),
+            checksum: Some(record.to_bytes(&combined)),
+            parts: Arc::new(parts),
+            ..Default::default()
+        };
+        (object_info, part_checksums)
+    }
+
+    /// A multipart replica is rebuilt part by part, so its checksum can only
+    /// reach the target as an algorithm announced on CreateMultipartUpload
+    /// plus one value per part. Without the announcement the replica of a
+    /// checksummed multipart object carried no checksum at all.
+    #[test]
+    fn multipart_object_announces_the_checksum_its_parts_carry() {
+        for (algorithm, object_type, name) in [
+            ("sha256", "COMPOSITE", "SHA256"),
+            ("crc32", "COMPOSITE", "CRC32"),
+            ("crc32", "FULL_OBJECT", "CRC32"),
+            ("crc64nvme", "FULL_OBJECT", "CRC64NVME"),
+        ] {
+            // Part numbers need not be contiguous; values are looked up by position.
+            let (object_info, part_checksums) = multipart_object_with_part_checksums(algorithm, object_type, &[1, 3]);
+
+            let (options, is_multipart) = replication_put_object_options("STANDARD", &object_info).expect("build put options");
+            assert!(is_multipart, "{algorithm} {object_type}: the object keeps the multipart route");
+
+            let headers = options.header();
+            let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+            assert_eq!(header(AMZ_CHECKSUM_ALGO), Some(name), "{algorithm} {object_type}");
+            assert_eq!(header(AMZ_CHECKSUM_TYPE), Some(object_type), "{algorithm} {object_type}");
+            assert!(
+                headers.keys().all(|key| !key.as_str().starts_with("x-amz-checksum-")
+                    || key.as_str() == AMZ_CHECKSUM_ALGO
+                    || key.as_str() == AMZ_CHECKSUM_TYPE),
+                "{algorithm} {object_type}: CreateMultipartUpload announces the algorithm, never an object value: {headers:?}"
+            );
+
+            let checksums = replication_multipart_checksums(&object_info).expect("part checksums");
+            assert_eq!(checksums.algorithm.key(), rustfs_rio::ChecksumType::from_string(algorithm).key());
+            assert_eq!(checksums.object_type, object_type);
+            assert_eq!(
+                checksums.parts, part_checksums,
+                "{algorithm} {object_type}: one value per part, in part order"
+            );
+        }
+    }
+
+    /// A target that is told the algorithm rejects a part that arrives without
+    /// a checksum, so the announcement is all or nothing.
+    #[test]
+    fn multipart_object_without_a_checksum_for_every_part_announces_none() {
+        let announces = |object_info: &ObjectInfo| {
+            let (options, _) = replication_put_object_options("STANDARD", object_info).expect("build put options");
+            options.header().keys().any(|key| key.as_str().starts_with("x-amz-checksum-"))
+        };
+
+        let (complete, _) = multipart_object_with_part_checksums("sha256", "COMPOSITE", &[1, 2]);
+        assert!(announces(&complete), "control: a record that lists every part is announced");
+
+        // One more stored part than the record lists.
+        let mut missing_part = complete.clone();
+        let mut parts = missing_part.parts.as_ref().clone();
+        parts.push(ObjectPartInfo {
+            number: 3,
+            size: 4,
+            actual_size: 4,
+            ..Default::default()
+        });
+        missing_part.parts = Arc::new(parts);
+        assert!(!announces(&missing_part), "a part without a recorded checksum");
+        assert!(replication_multipart_checksums(&missing_part).is_none());
+
+        // A record that carries the object value only.
+        let mut no_part_list = complete.clone();
+        no_part_list.checksum = Some(full_object_multipart_checksum_record());
+        assert!(!announces(&no_part_list), "a record without per-part checksums");
+
+        // Algorithms without a CompletedPart field stay unannounced: a target
+        // that does not know them would refuse the upload.
+        let (additional, _) = multipart_object_with_part_checksums("sha512", "COMPOSITE", &[1, 2]);
+        assert!(!announces(&additional), "an additional algorithm");
+
+        // Transformed sources keep their existing transports.
+        for (name, metadata) in replication_route_metadata() {
+            if name == "plain" || name == "compressed" {
+                continue;
+            }
+            let mut transformed = complete.clone();
+            transformed.user_defined = metadata;
+            let (options, _) = replication_put_object_options("STANDARD", &transformed).expect("build put options");
+            assert!(
+                !options.user_metadata.contains_key(AMZ_CHECKSUM_ALGO) && !options.user_metadata.contains_key(AMZ_CHECKSUM_TYPE),
+                "{name}: no plaintext part checksum is announced"
+            );
+            assert!(replication_multipart_checksums(&transformed).is_none(), "{name}");
         }
     }
 

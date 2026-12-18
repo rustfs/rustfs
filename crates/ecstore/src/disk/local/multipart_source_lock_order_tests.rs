@@ -45,7 +45,11 @@ async fn legacy_mpi_residue_under_metadata_ownership_never_waits_for_source_rw_o
     let logical = disk
         .get_object_path(RUSTFS_META_MULTIPART_BUCKET, &path)
         .expect("configured metadata key");
-    let metadata: Option<Arc<dyn Send + Sync>> = Some(os::acquire_metadata_mutation_lease(&logical, None).await);
+    let metadata: Option<Arc<dyn Send + Sync>> = Some(
+        os::acquire_metadata_mutation_lease(&logical, None)
+            .await
+            .expect("metadata lease"),
+    );
     let options = DeleteOptions {
         recursive: true,
         immediate: true,

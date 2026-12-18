@@ -23,6 +23,7 @@ use crate::admin::runtime_sources::{
     current_kms_runtime_service_manager, current_notification_system, current_or_init_kms_runtime_service_manager,
 };
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use hyper::{HeaderMap, Method, StatusCode};
 use matchit::Params;
@@ -32,9 +33,11 @@ use rustfs_s3_types::{Body, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
-async fn kms_encryption_service_from_context() -> Option<std::sync::Arc<rustfs_kms::ObjectEncryptionService>> {
-    let manager = kms_service_manager_from_context();
-    manager.get_encryption_service().await
+fn kms_encryption_service_from_context() -> BoxFuture<'static, Option<std::sync::Arc<rustfs_kms::ObjectEncryptionService>>> {
+    Box::pin(async move {
+        let manager = kms_service_manager_from_context();
+        manager.get_encryption_service().await
+    })
 }
 
 fn kms_service_manager_from_context() -> std::sync::Arc<rustfs_kms::KmsServiceManager> {
@@ -73,12 +76,14 @@ fn kms_clear_cache_actions() -> Vec<Action> {
 ///
 /// The pre-check keeps these endpoints' historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize_kms_management_request(req: &AdminRequest, actions: Vec<Action>) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    }
-    authorize_admin_envelope(req.envelope(), actions).await?;
-    Ok(())
+fn authorize_kms_management_request(req: &AdminRequest, actions: Vec<Action>) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
+        authorize_admin_envelope(req.envelope(), actions).await?;
+        Ok(())
+    })
 }
 
 /// Response of `POST /kms/clear-cache`.
@@ -137,29 +142,31 @@ const LOCAL_NODE_HOST: &str = "local";
 const UNKNOWN_PEER_HOST: &str = "<unknown>";
 
 /// Collect the configuration fingerprint of this node and of every peer.
-async fn collect_cluster_config_status() -> KmsClusterConfigStatus {
-    let mut nodes = vec![KmsNodeConfigStatus {
-        host: LOCAL_NODE_HOST.to_string(),
-        config_fingerprint: current_kms_config_fingerprint().await,
-        error: None,
-    }];
+fn collect_cluster_config_status() -> BoxFuture<'static, KmsClusterConfigStatus> {
+    Box::pin(async move {
+        let mut nodes = vec![KmsNodeConfigStatus {
+            host: LOCAL_NODE_HOST.to_string(),
+            config_fingerprint: current_kms_config_fingerprint().await,
+            error: None,
+        }];
 
-    if let Some(notification_sys) = current_notification_system() {
-        for peer in notification_sys.kms_config_fingerprints().await {
-            nodes.push(KmsNodeConfigStatus {
-                host: if peer.host.is_empty() {
-                    UNKNOWN_PEER_HOST.to_string()
-                } else {
-                    peer.host
-                },
-                config_fingerprint: peer.fingerprint,
-                error: peer.err.map(|err| err.to_string()),
-            });
+        if let Some(notification_sys) = current_notification_system() {
+            for peer in notification_sys.kms_config_fingerprints().await {
+                nodes.push(KmsNodeConfigStatus {
+                    host: if peer.host.is_empty() {
+                        UNKNOWN_PEER_HOST.to_string()
+                    } else {
+                        peer.host
+                    },
+                    config_fingerprint: peer.fingerprint,
+                    error: peer.err.map(|err| err.to_string()),
+                });
+            }
         }
-    }
 
-    let consistent = cluster_config_is_consistent(&nodes);
-    KmsClusterConfigStatus { consistent, nodes }
+        let consistent = cluster_config_is_consistent(&nodes);
+        KmsClusterConfigStatus { consistent, nodes }
+    })
 }
 
 /// Whether every node was observed running the same KMS configuration.

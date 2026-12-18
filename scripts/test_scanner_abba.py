@@ -21,8 +21,7 @@ from unittest.mock import Mock, patch
 import scanner_abba as harness
 
 
-def fake_adapter():
-    action, request_path, output_path = sys.argv[1:]
+def fake_adapter(action, request_path, output_path):
     request = harness.read_json(Path(request_path))
     fault = os.environ.get("SCANNER_ABBA_TEST_FAULT", "")
     if fault == "stubborn-child" and action in ("prepare", "measure"):
@@ -135,6 +134,12 @@ def wait_for_marker(marker):
     raise AssertionError("fixture child did not become ready")
 
 
+def fixture_time():
+    # The adapter shebang can select Python 3.9 on Darwin, where time.monotonic()
+    # starts at a different epoch in every process.
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
 def child_released(marker, timeout=1):
     deadline = time.monotonic() + timeout
     with marker.open("r+") as stream:
@@ -148,7 +153,7 @@ def child_released(marker, timeout=1):
                     expiry = float(record.removesuffix(";ready"))
                 except ValueError as error:
                     raise AssertionError("fixture deadline unavailable") from error
-                if not math.isfinite(expiry) or time.monotonic() >= expiry:
+                if not math.isfinite(expiry) or fixture_time() >= expiry:
                     raise AssertionError("fixture deadline unavailable or expired")
                 return True
             except BlockingIOError:
@@ -303,11 +308,19 @@ class ScannerAbbaTest(unittest.TestCase):
         request = self.root / "request.json"
         harness.write_json(request, {})
         marker = self.root / "stubborn.pid"
+        wait = harness.OwnedCommand.wait
+
+        def wait_after_ready(command, timeout):
+            # Interpreter startup must not consume the timeout before the child ignores TERM.
+            wait_for_marker(marker)
+            self.assertFalse(child_released(marker, timeout=0), "worker must hold its lock before timeout")
+            return wait(command, timeout)
+
         try:
-            with patch.dict(os.environ, {"SCANNER_ABBA_TEST_FAULT": "stubborn-child"}):
+            with patch.dict(os.environ, {"SCANNER_ABBA_TEST_FAULT": "stubborn-child"}), \
+                    patch.object(harness.OwnedCommand, "wait", wait_after_ready):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     harness.invoke(self.adapter, "measure", request, 3)
-            wait_for_marker(marker)
             self.assertFalse(marker.with_name(marker.name + ".release").exists())
             self.assertTrue(child_released(marker), "TERM-exited parent left its TERM-ignoring child alive")
         finally:
@@ -353,7 +366,7 @@ class ScannerAbbaTest(unittest.TestCase):
 
     def test_invalid_fixture_deadline_does_not_count_as_cleaned_up(self):
         marker = self.root / "stubborn.pid"
-        for value in ("invalid;ready", "nan;ready", str(time.monotonic() - 1) + ";ready", "1.2"):
+        for value in ("invalid;ready", "nan;ready", str(fixture_time() - 1) + ";ready", "1.2"):
             with self.subTest(value=value):
                 marker.write_text(value)
                 with self.assertRaisesRegex(AssertionError, "fixture deadline"):
@@ -490,14 +503,24 @@ class ScannerAbbaTest(unittest.TestCase):
                 self.assertEqual(report["status"], "failed")
                 self.assertTrue(list((self.root / "out").glob("*/stop.json")))
 
+    def run_comparison(self, fault):
+        # Only the synthetic metrics change here. Keep real processes for the
+        # complete matrix and the adapter failure and cleanup tests.
+        def command(argv, log):
+            self.assertEqual(argv[0], str(self.adapter))
+            return Mock(**{"wait.return_value": fake_adapter(*argv[1:])})
+
+        with patch.object(harness, "OwnedCommand", command):
+            return self.run_harness(fault)
+
     def test_noise_is_inconclusive_and_nonzero(self):
         with patch.object(harness, "SCENARIOS", ("cold-hot",)):
-            self.assertEqual(self.run_harness("noise"), 3)
+            self.assertEqual(self.run_comparison("noise"), 3)
         self.assertEqual(harness.read_json(self.root / "out/report.json")["status"], "inconclusive")
 
     def test_noisy_running_heal_does_not_claim_pacing_benefit(self):
         with patch.object(harness, "SCENARIOS", ("running-heal",)):
-            self.assertEqual(self.run_harness("noise"), 3)
+            self.assertEqual(self.run_comparison("noise"), 3)
         comparisons = harness.read_json(self.root / "out/report.json")["comparisons"]
         build = next(comparison for comparison in comparisons if comparison["comparison"] == "build")
         self.assertEqual(build["w10"]["status"], "inconclusive")
@@ -520,14 +543,14 @@ class ScannerAbbaTest(unittest.TestCase):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 self.root = Path(directory)
                 with patch.object(harness, "SCENARIOS", ("running-heal",)):
-                    self.assertEqual(self.run_harness(fault), 0)
+                    self.assertEqual(self.run_comparison(fault), 0)
                 comparisons = harness.read_json(self.root / "out/report.json")["comparisons"]
                 build = next(comparison for comparison in comparisons if comparison["comparison"] == "build")
                 self.assertEqual(build["w10"]["status"], expected)
 
     def test_running_heal_w11_status_requires_latency_lock_and_bounded_rss(self):
         with patch.object(harness, "SCENARIOS", ("running-heal",)):
-            self.assertEqual(self.run_harness("w11-benefit"), 0)
+            self.assertEqual(self.run_comparison("w11-benefit"), 0)
         comparisons = harness.read_json(self.root / "out/report.json")["comparisons"]
         build = next(comparison for comparison in comparisons if comparison["comparison"] == "build")
         self.assertEqual(build["w11"]["status"], "observed")
@@ -537,29 +560,29 @@ class ScannerAbbaTest(unittest.TestCase):
 
     def test_missing_first_publication_is_inconclusive(self):
         with patch.object(harness, "SCENARIOS", ("cold-hot",)):
-            self.assertEqual(self.run_harness("no-publication"), 3)
+            self.assertEqual(self.run_comparison("no-publication"), 3)
 
     def test_performance_regressions_fail(self):
         for fault in ("p1-regression", "p2-regression", "latency-regression"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 self.root = Path(directory)
                 with patch.object(harness, "SCENARIOS", ("cold-hot",)):
-                    self.assertEqual(self.run_harness(fault), 1)
+                    self.assertEqual(self.run_comparison(fault), 1)
 
     def test_exact_threshold_boundaries_pass(self):
         with patch.object(harness, "SCENARIOS", ("cold-hot",)):
-            self.assertEqual(self.run_harness("exact-thresholds"), 0)
+            self.assertEqual(self.run_comparison("exact-thresholds"), 0)
 
     def test_just_over_threshold_fails(self):
         with patch.object(harness, "SCENARIOS", ("cold-hot",)):
-            self.assertEqual(self.run_harness("just-over-threshold"), 1)
+            self.assertEqual(self.run_comparison("just-over-threshold"), 1)
 
     def test_p1_fractional_boundary(self):
         for fault, expected in (("p1-exact-fraction", 0), ("p1-over-fraction", 1)):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 self.root = Path(directory)
                 with patch.object(harness, "SCENARIOS", ("cold-hot",)):
-                    self.assertEqual(self.run_harness(fault), expected)
+                    self.assertEqual(self.run_comparison(fault), expected)
 
     def test_live_collector_rejects_missing_or_failed_node_metrics(self):
         telemetry = self.root / "telemetry"
@@ -654,7 +677,7 @@ class ScannerAbbaTest(unittest.TestCase):
 
     def test_unstable_p1_work_control_is_inconclusive(self):
         with patch.object(harness, "SCENARIOS", ("cold-hot",)):
-            self.assertEqual(self.run_harness("unstable-p1-control"), 3)
+            self.assertEqual(self.run_comparison("unstable-p1-control"), 3)
         comparison = harness.read_json(self.root / "out/report.json")["comparisons"][0]
         self.assertEqual(comparison["status"], "inconclusive")
         self.assertGreater(comparison["p1"]["repeatability_drift"], 0.05)
@@ -1085,11 +1108,11 @@ if __name__ == "__main__":
         release = marker.with_name(marker.name + ".release")
         with marker.open("w+") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
-            deadline = time.monotonic() + 30
+            deadline = fixture_time() + 30
             ready = (repr(deadline) + ";ready").encode("ascii")
             if os.write(stream.fileno(), ready) != len(ready):
                 raise OSError("short fixture marker write")
-            while time.monotonic() < deadline:
+            while fixture_time() < deadline:
                 try:
                     if release.exists():
                         break
@@ -1098,5 +1121,5 @@ if __name__ == "__main__":
                 time.sleep(0.05)
         sys.exit(0)
     if len(sys.argv) == 4 and sys.argv[1] in ("prepare", "measure", "oracle", "stop"):
-        sys.exit(fake_adapter())
+        sys.exit(fake_adapter(*sys.argv[1:]))
     unittest.main()

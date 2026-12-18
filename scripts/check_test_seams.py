@@ -84,6 +84,7 @@ SEAMS = {
         seam_file="rustfs/src/app/test_seams/put_object.rs",
         owners=(
             "rustfs/src/app/object/put.rs",
+            "rustfs/src/app/object/put_tests.rs",
             "rustfs/src/app/lifecycle_transition_api_test/put.rs",
         ),
         # PostObject reaches the PutObject use case; its body tests are PutObject's own.
@@ -565,6 +566,15 @@ class SelfTest(unittest.TestCase):
     def test_owner_test_and_production_calls_pass(self):
         self.write("rustfs/src/app/object/put.rs", "fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn t() { u.execute_put_object(&fs, r); }\n}\n")
         self.assertEqual(self.run_check(), [])
+
+    def test_extracted_put_owner_tests_can_call_put_directly(self):
+        self.write("rustfs/src/app/object/put.rs", '#[cfg(test)]\n#[path = "put_tests.rs"]\nmod tests;\n')
+        self.write("rustfs/src/app/object/put_tests.rs", "fn helper() { u.execute_put_object(&fs, r); }\n")
+        self.assertEqual(self.run_check(), [])
+
+    def test_other_object_owner_tests_must_use_put_seam(self):
+        self.write("rustfs/src/app/object/get.rs", "#[cfg(test)]\nfn helper() { u.execute_put_object(&fs, r); }\n")
+        self.assertRegex(self.run_check()[0], r"object/get\.rs:2: test calls execute_put_object directly")
 
     def path_module(self, attributes: str = "", body: str = "fn prod() { u.execute_gateway_get_object(r); }\n"):
         self.write("rustfs/src/app/storage.rs", attributes + '#[path = "moved/mod.rs"]\nmod relocated;\n')

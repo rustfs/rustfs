@@ -25,16 +25,17 @@
 //! values the gateway carried through unchanged.
 
 use crate::app::object::request_body::BodyReadControl;
-use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
+use crate::app::{DirectEnvelopeParts, RequestCredentials, RequestEnvelope, RequestHead};
 use crate::auth::get_session_token;
 use crate::runtime_sources::ServerContextSlot;
 use crate::server::gateway_stack::{EarlyAuthHandoff, OwnedKeystoneIdentity};
+use crate::server::stack::OriginalS3Path;
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::access::{AccessMarkers, VerifiedSignature};
 use crate::storage_api::server::http::request_context::RequestContext;
-use http::{Extensions, HeaderMap, HeaderValue, Uri};
+use http::{HeaderMap, HeaderValue, Uri};
 use rustfs_gateway::sig::{SigFamily, SigLocation};
-use rustfs_gateway::{IdentityOrigin, RequestContextView, RequestPrincipal, TransportExtensions};
+use rustfs_gateway::{IdentityOrigin, RequestContextView, RequestPrincipal};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 use rustfs_trusted_proxies::ClientInfo;
 use std::sync::Arc;
@@ -57,11 +58,21 @@ impl RequestEnvelope {
         signature: VerifiedSignature,
     ) -> S3Result<Self> {
         let uri = request_uri(context)?;
-        let mut headers = if context.raw_query().is_empty()
-            && let Some(handed) = context
-                .transport_extensions()
+        let transport = context.transport_extensions();
+        // Bind envelope-part reuse to both the server context and authenticated access key
+        // (skipping Keystone host-token identities, which never populate the handoff).
+        let handoff_access_key = if context.header_token_principal().is_some() {
+            None
+        } else {
+            Some(context.principal().map(RequestPrincipal::access_key_id))
+        };
+        let mut early_parts = handoff_access_key.and_then(|access_key| {
+            transport
                 .get::<EarlyAuthHandoff>()
-                .and_then(|handoff| handoff.take_headers(Arc::as_ptr(server_ctx) as usize))
+                .and_then(|handoff| handoff.take_envelope_parts(Arc::as_ptr(server_ctx) as usize, access_key))
+        });
+        let mut headers = if context.raw_query().is_empty()
+            && let Some(handed) = early_parts.as_mut().and_then(|parts| parts.headers.take())
         {
             handed
         } else {
@@ -98,26 +109,38 @@ impl RequestEnvelope {
             },
         };
 
-        let mut extensions = Extensions::new();
-        let transport = context.transport_extensions();
-        copy_payload::<Option<RemoteAddr>>(transport, &mut extensions);
-        copy_payload::<ClientInfo>(transport, &mut extensions);
-        copy_payload::<NativeTlsTransport>(transport, &mut extensions);
-        copy_payload::<RequestContext>(transport, &mut extensions);
-        copy_payload::<BodyReadControl>(transport, &mut extensions);
-        extensions.insert(Arc::clone(server_ctx));
-        AccessMarkers::new(context.operation(), signature).install(&mut extensions);
+        let request_context = early_parts
+            .as_mut()
+            .and_then(|parts| parts.request_context.take())
+            .or_else(|| transport.get::<RequestContext>().cloned());
+        let parts = DirectEnvelopeParts {
+            remote_addr: transport.get::<Option<RemoteAddr>>().and_then(|addr| addr.map(|peer| peer.0)),
+            client_info: transport.get::<ClientInfo>().cloned(),
+            native_tls_transport: transport.get::<NativeTlsTransport>().map(|tls| tls.0),
+            request_context,
+            server_context: Some(Arc::clone(server_ctx)),
+            body_read_control: transport.get::<BodyReadControl>().cloned(),
+            markers: AccessMarkers::new(context.operation(), signature),
+        };
 
         let scope = context.verified_scope();
+        let region = early_parts
+            .as_mut()
+            .and_then(|p| p.region.take())
+            .or_else(|| scope.map(|s| s.region().to_owned()));
+        let service = early_parts
+            .as_mut()
+            .and_then(|p| p.service.take())
+            .or_else(|| scope.map(|s| s.service().to_owned()));
         let head = RequestHead {
             method: context.method().clone(),
             uri,
             headers,
             credentials,
-            region: scope.map(|scope| scope.region().to_owned()),
-            service: scope.map(|scope| scope.service().to_owned()),
+            region,
+            service,
         };
-        let mut envelope = Self::from_parts(head, extensions);
+        let mut envelope = Self::from_direct_parts(head, parts);
         if context.operation() == "PostObject" {
             envelope.mark_gateway_post();
         }
@@ -142,16 +165,23 @@ pub(super) fn keystone_identity(context: &RequestContextView) -> S3Result<&Owned
 /// The request target as it arrived: the raw path and query, with the scheme and authority when
 /// the transport carried them (an absolute-form target, or HTTP/2).
 fn request_uri(context: &RequestContextView) -> S3Result<Uri> {
-    let path_and_query = match context.raw_query() {
-        "" => context.raw_path().to_owned(),
-        query => format!("{}?{query}", context.raw_path()),
-    };
+    if context.raw_query().is_empty()
+        && context.target_scheme().is_none()
+        && context.target_authority().is_none()
+        && let Some(orig) = context.transport_extensions().get::<OriginalS3Path>()
+        && orig.0.as_str() == context.raw_path()
+    {
+        return Ok(Uri::from(orig.0.clone()));
+    }
     let builder = match (context.target_scheme(), context.target_authority()) {
         (Some(scheme), Some(authority)) => Uri::builder().scheme(scheme).authority(authority),
         _ => Uri::builder(),
     };
+    let builder = match context.raw_query() {
+        "" => builder.path_and_query(context.raw_path()),
+        query => builder.path_and_query(format!("{}?{query}", context.raw_path())),
+    };
     builder
-        .path_and_query(path_and_query)
         .build()
         .map_err(|_| unreadable("the accepted request target is not a URI"))
 }
@@ -198,13 +228,6 @@ fn request_credentials(access_key: &str, secret_key: Option<&[u8]>, session_toke
 /// A request fact the edge cannot carry, which is never the caller's fault.
 fn unreadable(message: &'static str) -> S3Error {
     S3Error::with_message(S3ErrorCode::InternalError, message)
-}
-
-/// Copies the payload of type `T` a layer in front of the gateway attached, when one did.
-fn copy_payload<T: Clone + Send + Sync + 'static>(transport: &TransportExtensions, extensions: &mut Extensions) {
-    if let Some(payload) = transport.get::<T>() {
-        extensions.insert(payload.clone());
-    }
 }
 
 #[cfg(test)]
@@ -591,5 +614,81 @@ mod tests {
         let error = request_credentials("AKIAENVELOPE", Some(&[0xff, 0xfe]), None).expect_err("not text");
 
         assert_eq!(error.code(), &S3ErrorCode::InternalError);
+    }
+
+    #[test]
+    fn direct_parts_match_from_parts_and_handoff_round_trips_without_loss() {
+        let server_ctx = ServerContextSlot::new();
+        let peer = SocketAddr::from(PEER);
+        let client_info = ClientInfo::direct(SocketAddr::new(IpAddr::from(CLIENT), 443));
+        let req_ctx = request_context(REQUEST_ID);
+        let markers = AccessMarkers::new(
+            "CreateMultipartUpload",
+            VerifiedSignature {
+                sigv4: true,
+                presigned: true,
+            },
+        );
+
+        let mut ext = http::Extensions::new();
+        ext.insert(Some(RemoteAddr(peer)));
+        ext.insert(client_info.clone());
+        ext.insert(NativeTlsTransport(true));
+        ext.insert(req_ctx.clone());
+        ext.insert(Arc::clone(&server_ctx));
+        markers.install(&mut ext);
+
+        let make_head = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::HOST, HeaderValue::from_static("localhost"));
+            RequestHead {
+                method: Method::POST,
+                uri: "/bucket/key".parse().expect("uri"),
+                headers,
+                credentials: Some(RequestCredentials::without_secret_key("AKIA1".to_owned(), Some("tok".to_owned()))),
+                region: Some("us-east-1".to_owned()),
+                service: Some("s3".to_owned()),
+            }
+        };
+
+        let via_ext = RequestEnvelope::from_parts(make_head(), ext);
+        let via_direct = RequestEnvelope::from_direct_parts(
+            make_head(),
+            DirectEnvelopeParts {
+                remote_addr: Some(peer),
+                client_info: Some(client_info),
+                native_tls_transport: Some(true),
+                request_context: Some(req_ctx),
+                server_context: Some(Arc::clone(&server_ctx)),
+                body_read_control: None,
+                markers,
+            },
+        );
+
+        assert_eq!(via_direct.method(), via_ext.method());
+        assert_eq!(via_direct.uri(), via_ext.uri());
+        assert_eq!(via_direct.headers(), via_ext.headers());
+        assert_eq!(via_direct.region(), via_ext.region());
+        assert_eq!(via_direct.service(), via_ext.service());
+        assert_eq!(via_direct.remote_addr(), via_ext.remote_addr());
+        assert_eq!(
+            via_direct.client_info().map(|info| info.real_ip),
+            via_ext.client_info().map(|info| info.real_ip)
+        );
+        assert_eq!(via_direct.native_tls_transport(), via_ext.native_tls_transport());
+        assert_eq!(
+            via_direct.request_context().map(|c| c.request_id.as_str()),
+            via_ext.request_context().map(|c| c.request_id.as_str())
+        );
+        assert!(via_direct.verified_sigv4().is_some());
+        assert!(via_direct.verified_presigned().is_some());
+        assert!(via_direct.multipart_staging_operation().is_some());
+
+        let handed = via_direct.into_early_handoff_parts();
+        assert!(handed.req_info.is_none());
+        assert_eq!(handed.headers.get(http::header::HOST), Some(&HeaderValue::from_static("localhost")));
+        assert_eq!(handed.request_context.as_ref().map(|c| c.request_id.as_str()), Some(REQUEST_ID));
+        assert_eq!(handed.region.as_deref(), Some("us-east-1"));
+        assert_eq!(handed.service.as_deref(), Some("s3"));
     }
 }

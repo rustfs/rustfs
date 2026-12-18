@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::core::keying::context::{build_kms_request_context, encode_minio_kms_context};
-use crate::core::keying::direct::generate_ssec_nonce;
+use crate::core::keying::context::encode_minio_kms_context;
+use crate::core::keying::direct::{generate_ssec_nonce, read_stored_ssec_nonce};
 use crate::core::keying::material::{DecryptionMaterial, EncryptionKeyKind, EncryptionMaterial};
 use crate::core::keying::metadata::{
     encryption_material_to_metadata, mark_encrypted_multipart_metadata, recode_minio_kms_context,
@@ -28,7 +28,7 @@ use crate::core::s3::headers::{
     project_sse_read_response_headers, requested_sse_kms_key_id, validate_sse_headers_for_read, validate_sse_headers_for_write,
 };
 use crate::core::s3::scheme::{is_managed_sse, resolve_effective_kms_key_id, resolve_stored_kms_key_id};
-use crate::core::s3::ssec::{SsecParams, md5_base64, validate_ssec_for_read, validate_ssec_params, verify_ssec_key_match};
+use crate::core::s3::ssec::{md5_base64, validate_ssec_for_read, validate_ssec_params, verify_ssec_key_match};
 use crate::core::write::ManagedEncryptionRequest;
 use crate::core::write::{
     EncryptionRequest, PrepareEncryptionRequest, apply_managed_encryption_material, apply_managed_encryption_material_inner,
@@ -294,6 +294,7 @@ async fn sse_kms_write_without_a_key_id_is_refused_like_the_keyed_form() {
                 let error = apply_managed_encryption_material(
                     &HOST,
                     ManagedEncryptionRequest {
+                        bucket_key_enabled: false,
                         bucket: "finance",
                         key: "ledger.csv",
                         server_side_encryption: String::from(AMZ_ENCRYPTION_KMS),
@@ -401,7 +402,7 @@ async fn configure_test_global_local_kms() -> Arc<rustfs_kms::KmsServiceManager>
 
 #[tokio::test]
 async fn resolve_stored_kms_key_id_prefers_the_stored_id() {
-    assert_eq!(resolve_stored_kms_key_id(&HOST, Some("app-key".to_string())).await, "app-key");
+    assert_eq!(resolve_stored_kms_key_id(&HOST, Some("app-key")).await, "app-key");
 }
 
 #[test]
@@ -415,6 +416,46 @@ fn normalize_encryption_metadata_case_accepts_lowercase_minio_internal_keys() {
     assert_eq!(
         normalized.get(MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER),
         Some(&"sealed-key".to_string())
+    );
+}
+
+#[test]
+fn encryption_metadata_case_normalization_preserves_values_and_conflict_order() {
+    use crate::core::keying::metadata::normalize_encryption_metadata_case;
+    use std::borrow::Cow;
+
+    let canonical = INTERNAL_ENCRYPTION_IV_HEADER;
+    let uppercase = canonical.to_ascii_uppercase();
+    let titlecase = String::from("X-Rustfs-Encryption-Iv");
+    let unrelated = String::from("x-amz-meta-x-rustfs-encryption-iv");
+    let mut metadata = HashMap::from([
+        (uppercase, String::from("nonce")),
+        (titlecase.clone(), String::from("nonce")),
+        (unrelated.clone(), String::from("user-value")),
+    ]);
+    let normalized = normalize_encryption_metadata_case(&metadata).expect("matching aliases normalize");
+    assert_eq!(normalized.get(canonical).map(String::as_str), Some("nonce"));
+    assert_eq!(normalized.get(&unrelated).map(String::as_str), Some("user-value"));
+    assert_eq!(normalized.len(), metadata.len() + 1);
+
+    metadata.insert(canonical.to_owned(), String::from("nonce"));
+    assert!(matches!(normalize_encryption_metadata_case(&metadata), Ok(Cow::Borrowed(_))));
+    metadata.insert(titlecase, String::from("different-nonce"));
+    assert_eq!(
+        normalize_encryption_metadata_case(&metadata)
+            .expect_err("conflicting nonce")
+            .key,
+        canonical
+    );
+
+    let mode = "x-amz-server-side-encryption";
+    metadata.insert(mode.to_owned(), String::from("AES256"));
+    metadata.insert(mode.to_ascii_uppercase(), String::from("aws:kms"));
+    assert_eq!(
+        normalize_encryption_metadata_case(&metadata)
+            .expect_err("conflicting mode")
+            .key,
+        mode
     );
 }
 
@@ -656,8 +697,43 @@ fn test_generate_ssec_nonce() {
     // Different inputs should produce different nonce
     assert_ne!(nonce1, nonce3);
 
-    // Nonce should be exactly 12 bytes
-    assert_eq!(nonce1.len(), 12);
+    assert_eq!(nonce1, [0xe1, 0x52, 0x9c, 0xd7, 0x3e, 0xa6, 0xa0, 0x38, 0xc2, 0x03, 0x69, 0x29]);
+}
+
+#[test]
+fn direct_ssec_nonce_keeps_stored_alias_precedence_and_legacy_fallback() {
+    use rustfs_utils::http::object_encryption_keys::MINIO_INTERNAL_ENCRYPTION_IV_HEADER;
+
+    let bucket = "legacy-bucket";
+    let key = "dir/对象-é";
+    let legacy_nonce = [0x1f, 0xdf, 0x66, 0xf3, 0x71, 0x84, 0xb3, 0xf0, 0x85, 0x1e, 0x08, 0x89];
+    let minio_nonce = [0x62; 12];
+    let rustfs_nonce = [0x24; 12];
+    let mut metadata = HashMap::from([(
+        MINIO_INTERNAL_ENCRYPTION_IV_HEADER.to_owned(),
+        BASE64_STANDARD.encode_to_string(minio_nonce),
+    )]);
+    assert_eq!(read_stored_ssec_nonce(&metadata, bucket, key), minio_nonce);
+
+    let mut written = HashMap::new();
+    crate::core::keying::direct::record_customer_key_nonce(&mut written, rustfs_nonce);
+    assert_eq!(
+        written.get(INTERNAL_ENCRYPTION_IV_HEADER),
+        written.get(MINIO_INTERNAL_ENCRYPTION_IV_HEADER)
+    );
+    assert_eq!(read_stored_ssec_nonce(&written, bucket, key), rustfs_nonce);
+
+    metadata.insert(INTERNAL_ENCRYPTION_IV_HEADER.to_owned(), BASE64_STANDARD.encode_to_string(rustfs_nonce));
+    assert_eq!(read_stored_ssec_nonce(&metadata, bucket, key), rustfs_nonce);
+
+    for encoded in [
+        String::from("not-base64"),
+        BASE64_STANDARD.encode_to_string([0; 11]),
+        BASE64_STANDARD.encode_to_string([0; 13]),
+    ] {
+        metadata.insert(INTERNAL_ENCRYPTION_IV_HEADER.to_owned(), encoded);
+        assert_eq!(read_stored_ssec_nonce(&metadata, bucket, key), legacy_nonce);
+    }
 }
 
 #[test]
@@ -665,16 +741,10 @@ fn test_validate_ssec_params_success() {
     let key = BASE64_STANDARD.encode_to_string([42u8; 32]);
     let key_md5 = md5_base64([42u8; 32]);
 
-    let params = SsecParams {
-        algorithm: "AES256".to_string(),
-        key,
-        key_md5,
-    };
-
-    let result = validate_ssec_params(params);
+    let result = validate_ssec_params("AES256", &key, &key_md5);
     assert!(result.is_ok());
     let validated = result.unwrap();
-    assert_eq!(validated.key_bytes, [42u8; 32]);
+    assert_eq!(validated, [42u8; 32]);
 }
 
 #[test]
@@ -682,13 +752,7 @@ fn test_validate_ssec_params_wrong_algorithm() {
     let key = BASE64_STANDARD.encode_to_string([42u8; 32]);
     let key_md5 = md5_base64([42u8; 32]);
 
-    let params = SsecParams {
-        algorithm: "AES128".to_string(), // Wrong algorithm
-        key,
-        key_md5,
-    };
-
-    let result = validate_ssec_params(params);
+    let result = validate_ssec_params("AES128", &key, &key_md5);
     assert!(result.is_err());
 }
 
@@ -697,14 +761,24 @@ fn test_validate_ssec_params_wrong_key_length() {
     let key = BASE64_STANDARD.encode_to_string([42u8; 16]); // Only 16 bytes
     let key_md5 = md5_base64([42u8; 16]);
 
-    let params = SsecParams {
-        algorithm: "AES256".to_string(),
-        key,
-        key_md5,
-    };
-
-    let result = validate_ssec_params(params);
+    let result = validate_ssec_params("AES256", &key, &key_md5);
     assert!(result.is_err());
+}
+
+#[test]
+fn validate_ssec_params_distinguishes_malformed_base64_from_the_wrong_length() {
+    let key_md5 = md5_base64([0u8; 32]);
+    for key in ["?AAA", "AB==", "AA===", "AA=A"] {
+        let error = validate_ssec_params("AES256", key, &key_md5).expect_err("invalid Base64 must fail first");
+        assert_eq!(error.code, S3ErrorCode::InvalidRequest);
+        assert_eq!(error.message, "Invalid SSE-C key: not valid Base64.");
+    }
+    for key_len in [0, 31, 33, 96] {
+        let key = BASE64_STANDARD.encode_to_string(vec![0; key_len]);
+        let error = validate_ssec_params("AES256", &key, &key_md5).expect_err("valid Base64 of the wrong length");
+        assert_eq!(error.code, S3ErrorCode::InvalidRequest);
+        assert_eq!(error.message, format!("SSE-C key must be 32 bytes (256 bits), got {key_len} bytes."));
+    }
 }
 
 #[test]
@@ -712,13 +786,7 @@ fn test_validate_ssec_params_wrong_md5() {
     let key = BASE64_STANDARD.encode_to_string([42u8; 32]);
     let key_md5 = BASE64_STANDARD.encode_to_string([99u8; 16]); // Wrong MD5
 
-    let params = SsecParams {
-        algorithm: "AES256".to_string(),
-        key,
-        key_md5,
-    };
-
-    let result = validate_ssec_params(params);
+    let result = validate_ssec_params("AES256", &key, &key_md5);
     assert!(result.is_err());
 }
 
@@ -1211,11 +1279,9 @@ async fn rewrap_object_metadata_replaces_every_stored_envelope_copy() {
     assert_eq!(*sent_envelope, envelope, "the decoded stored envelope must reach the provider");
     assert_eq!(bucket, "bucket");
     assert_eq!(object_key, "dir/object");
-    assert_eq!(
-        *sent_context,
-        build_kms_request_context("bucket", "dir/object", Some(&client_context)),
-        "the context must be rebuilt exactly as the managed decrypt path rebuilds it"
-    );
+    let mut expected_context = client_context;
+    expected_context.insert("bucket".to_owned(), "bucket/dir/object".to_owned());
+    assert_eq!(*sent_context, expected_context, "rewrap must preserve the object and caller context");
 
     reset_sse_dek_provider();
 }
@@ -1783,9 +1849,49 @@ fn test_encrypt_dek_writes_json_with_random_nonces() {
     assert_eq!(envelope_a.version, crate::kms::local::LOCAL_SSE_DEK_FORMAT_VERSION);
     assert_eq!(envelope_b.version, crate::kms::local::LOCAL_SSE_DEK_FORMAT_VERSION);
     assert_ne!(envelope_a.nonce, envelope_b.nonce, "each DEK wrap should use a distinct nonce");
+    let nonce: [u8; 12] = BASE64_STANDARD
+        .decode_to_vec(envelope_a.nonce)
+        .expect("base64 nonce")
+        .try_into()
+        .expect("12-byte nonce");
+    let wire: serde_json::Value = serde_json::from_str(&encrypted_a).expect("local DEK envelope");
+    let ciphertext = wire["ciphertext"].as_str().expect("ciphertext field");
+    let previous_format = Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk))
+        .encrypt(&Nonce::from(nonce), dek.as_slice())
+        .expect("encrypt with appended tag");
+    assert_eq!(
+        BASE64_STANDARD.decode_to_vec(ciphertext).expect("base64 ciphertext"),
+        previous_format,
+        "the persisted envelope must still contain ciphertext followed by the authentication tag",
+    );
     assert_eq!(
         TestSseDekProvider::decrypt_dek(&encrypted_a, cmk).expect("first JSON envelope should decrypt"),
         dek
+    );
+}
+
+#[tokio::test]
+async fn local_provider_cipher_stays_bound_to_its_master_key() {
+    let context = ObjectEncryptionContext::new("bucket".to_owned(), "object".to_owned());
+    let key_a = [0x31; 32];
+    let writer = TestSseDekProvider::new_with_key(key_a);
+    let other = TestSseDekProvider::new_with_key([0x42; 32]);
+
+    let (data_key, envelope) = writer.generate_sse_dek(&context, "default").await.expect("wrap with key A");
+    let stored_envelope = std::str::from_utf8(&envelope).expect("stored JSON envelope");
+    assert_eq!(
+        TestSseDekProvider::decrypt_dek(stored_envelope, key_a).expect("open with stateless API"),
+        data_key.plaintext_key,
+    );
+    assert!(other.decrypt_sse_dek(&envelope, "default", &context).await.is_err());
+
+    let old_envelope = TestSseDekProvider::encrypt_dek(data_key.plaintext_key, key_a).expect("wrap with stateless API");
+    assert_eq!(
+        writer
+            .decrypt_sse_dek(old_envelope.as_bytes(), "default", &context)
+            .await
+            .expect("open with cached cipher"),
+        data_key.plaintext_key,
     );
 }
 
@@ -1806,6 +1912,43 @@ fn test_decrypt_dek_accepts_legacy_zero_nonce_payload() {
 
     let decrypted = TestSseDekProvider::decrypt_dek(&legacy_payload, cmk).expect("legacy payload should remain decryptable");
     assert_eq!(decrypted, dek);
+}
+
+#[test]
+fn test_decrypt_dek_rejects_invalid_lengths_and_wrong_key() {
+    for (nonce_len, ciphertext_len, field) in [
+        (11, 48, "nonce"),
+        (13, 48, "nonce"),
+        (12, 47, "ciphertext"),
+        (12, 49, "ciphertext"),
+    ] {
+        let envelope = serde_json::json!({
+            "version": crate::kms::local::LOCAL_SSE_DEK_FORMAT_VERSION,
+            "nonce": BASE64_STANDARD.encode_to_string(vec![0; nonce_len]),
+            "ciphertext": BASE64_STANDARD.encode_to_string(vec![0; ciphertext_len]),
+        })
+        .to_string();
+        let error = TestSseDekProvider::decrypt_dek(&envelope, [0x55; 32]).expect_err("invalid field length");
+        assert_eq!(error.code, S3ErrorCode::InternalError);
+        assert_eq!(error.message, INTERNAL_ERROR_MESSAGE);
+        assert_eq!(
+            error.source.as_deref().expect("length error source").to_string(),
+            format!("Invalid {field} length"),
+        );
+    }
+
+    let envelope = TestSseDekProvider::encrypt_dek([0x33; 32], [0x44; 32]).expect("wrap with the correct key");
+    let error = TestSseDekProvider::decrypt_dek(&envelope, [0x55; 32]).expect_err("wrong key must fail authentication");
+    assert_eq!(error.code, S3ErrorCode::InternalError);
+    assert_eq!(error.message, INTERNAL_ERROR_MESSAGE);
+    assert!(
+        error
+            .source
+            .as_deref()
+            .expect("authentication error source")
+            .to_string()
+            .contains("Failed to decrypt DEK")
+    );
 }
 
 #[test]
@@ -1835,6 +1978,8 @@ async fn test_sse_encryption_fails_closed_without_local_sse_master_key() {
             ("RUSTFS_SSE_S3_MASTER_KEY", None::<&str>),
         ],
         async {
+            let config_error = TestSseDekProvider::validate_config().expect_err("missing local SSE master key");
+            assert_eq!(config_error.code, S3ErrorCode::InvalidRequest);
             let err = sse_encryption(
                 &HOST,
                 EncryptionRequest {
@@ -1875,6 +2020,8 @@ async fn test_sse_encryption_fails_closed_with_invalid_local_sse_master_key() {
             ("RUSTFS_SSE_S3_MASTER_KEY", Some("not-base64")),
         ],
         async {
+            let config_error = TestSseDekProvider::validate_config().expect_err("invalid local SSE master key");
+            assert_eq!(config_error.code, S3ErrorCode::InvalidRequest);
             let err = sse_encryption(
                 &HOST,
                 EncryptionRequest {
@@ -2106,12 +2253,38 @@ impl FakeAwsKms {
     }
 }
 
-/// Run `test` with the global KMS service on the AWS backend, pointed at a
-/// [`FakeAwsKms`], and no SSE provider injected — the wiring a deployment
-/// with `RUSTFS_KMS_BACKEND=aws` and no local master key has.
+/// A server whose KMS service is the one its manager runs, and nothing else.
+///
+/// The service reaches the code under test only through this host. A test
+/// using it registers no process-wide provider, so a test running beside it
+/// cannot send requests to its KMS.
+struct KmsServiceHost(Arc<rustfs_kms::KmsServiceManager>);
+
+#[async_trait]
+impl crate::host::SseHost for KmsServiceHost {
+    async fn encryption_service(&self) -> Option<Arc<rustfs_kms::service::ObjectEncryptionService>> {
+        self.0.get_encryption_service().await
+    }
+
+    fn kms_service_manager(&self) -> Option<Arc<rustfs_kms::KmsServiceManager>> {
+        Some(self.0.clone())
+    }
+
+    async fn bucket_encryption(&self, bucket: &str) -> Result<Option<crate::host::BucketEncryption>, SseError> {
+        HOST.bucket_encryption(bucket).await
+    }
+
+    fn kms_key_authorizer(&self) -> &dyn KmsKeyAuthorizer {
+        &NoPolicySubsystem
+    }
+}
+
+/// Run `test` against a host whose KMS service runs on the AWS backend,
+/// pointed at a [`FakeAwsKms`], and no SSE provider injected — the wiring a
+/// deployment with `RUSTFS_KMS_BACKEND=aws` and no local master key has.
 async fn with_aws_kms_backend<F, Fut>(test: F)
 where
-    F: FnOnce(Arc<FakeAwsKms>) -> Fut,
+    F: FnOnce(Arc<FakeAwsKms>, Arc<KmsServiceHost>) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     let _guard = lock_sse_test_state().await;
@@ -2140,14 +2313,12 @@ where
                 panic!("the AWS constructor must create an AWS backend configuration");
             };
             aws.endpoint_url = Some(fake.endpoint.clone());
-            let manager = rustfs_kms::init_global_kms_service_manager();
+            // A private manager: the process-wide one refuses to leave the
+            // local backend once another test in this process configured it.
+            let manager = Arc::new(rustfs_kms::KmsServiceManager::new());
             manager.reconfigure(config).await.expect("start the AWS KMS backend");
-            let provider = KmsSseDekProvider::new_with_service_manager(manager.clone())
-                .await
-                .expect("kms provider should initialize from the AWS-backed manager");
-            crate::kms::provider::set_sse_dek_provider_for_test(Arc::new(provider));
 
-            test(fake.clone()).await;
+            test(fake.clone(), Arc::new(KmsServiceHost(manager.clone()))).await;
 
             manager.stop().await.expect("stop the AWS KMS backend");
         },
@@ -2173,10 +2344,11 @@ fn aws_sse_kms_write() -> EncryptionRequest<'static> {
 }
 
 async fn read_managed_object(
+    host: &dyn crate::host::SseHost,
     metadata: &HashMap<String, String>,
 ) -> Result<crate::core::keying::material::DecryptionMaterial, SseError> {
     sse_decryption(
-        &HOST,
+        host,
         DecryptionRequest {
             bucket: "bucket",
             key: "dir/object",
@@ -2198,8 +2370,8 @@ async fn read_managed_object(
 /// asked to decrypt.
 #[tokio::test]
 async fn sse_kms_object_written_through_the_aws_backend_reads_back() {
-    with_aws_kms_backend(|aws| async move {
-        let material = sse_encryption(&HOST, aws_sse_kms_write())
+    with_aws_kms_backend(|aws, host| async move {
+        let material = sse_encryption(host.as_ref(), aws_sse_kms_write())
             .await
             .expect("sse-kms encryption")
             .expect("managed sse-kms material");
@@ -2215,7 +2387,7 @@ async fn sse_kms_object_written_through_the_aws_backend_reads_back() {
             "the stored data key must identify itself as KMS-wrapped"
         );
 
-        let decrypted = read_managed_object(&metadata)
+        let decrypted = read_managed_object(host.as_ref(), &metadata)
             .await
             .expect("an object written through the AWS backend must decrypt");
 
@@ -2233,8 +2405,8 @@ async fn sse_kms_object_written_through_the_aws_backend_reads_back() {
 /// route has to hold there too.
 #[tokio::test]
 async fn sse_kms_object_with_a_bare_aws_data_key_reads_back() {
-    with_aws_kms_backend(|aws| async move {
-        let material = sse_encryption(&HOST, aws_sse_kms_write())
+    with_aws_kms_backend(|aws, host| async move {
+        let material = sse_encryption(host.as_ref(), aws_sse_kms_write())
             .await
             .expect("sse-kms encryption")
             .expect("managed sse-kms material");
@@ -2263,7 +2435,7 @@ async fn sse_kms_object_with_a_bare_aws_data_key_reads_back() {
         assert!(replaced > 0, "the stored data key must have been replaced");
         assert!(!rustfs_kms::is_data_key_envelope(&bare));
 
-        let decrypted = read_managed_object(&metadata)
+        let decrypted = read_managed_object(host.as_ref(), &metadata)
             .await
             .expect("an object carrying a bare AWS data key must decrypt");
 
@@ -2301,7 +2473,7 @@ async fn bare_data_key_stays_with_the_local_provider_without_an_aws_backend() {
             (INTERNAL_ENCRYPTION_KEY_ID_HEADER.to_string(), "test-key".to_string()),
         ]);
 
-        let error = read_managed_object(&metadata)
+        let error = read_managed_object(&HOST, &metadata)
             .await
             .expect_err("a bare blob has no owner without a KMS");
 
@@ -2407,6 +2579,7 @@ async fn test_managed_encryption_preserves_provider_unavailable_error() {
     let error = match apply_managed_encryption_material(
         &HOST,
         ManagedEncryptionRequest {
+            bucket_key_enabled: false,
             bucket: "bucket",
             key: "object",
             server_side_encryption: String::from(AMZ_ENCRYPTION_AES),
@@ -2599,6 +2772,90 @@ fn test_validate_ssec_for_read_spoofed_md5() {
 }
 
 #[test]
+fn read_header_validation_preserves_sse_family_precedence() {
+    use rustfs_utils::http::object_encryption_keys::MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER;
+
+    const CUSTOMER: &str = "x-amz-server-side-encryption-customer-algorithm";
+    const MANAGED: &str = "x-amz-server-side-encryption";
+    const HEADER_NAMES: [&str; 6] = [
+        CUSTOMER,
+        "x-amz-server-side-encryption-customer-key",
+        "x-amz-server-side-encryption-customer-key-md5",
+        MANAGED,
+        "x-amz-server-side-encryption-aws-kms-key-id",
+        "x-amz-server-side-encryption-context",
+    ];
+    let objects = [
+        (HashMap::new(), false, false),
+        (HashMap::from([(MANAGED.to_owned(), "AES256".to_owned())]), false, true),
+        (HashMap::from([(CUSTOMER.to_owned(), "AES256".to_owned())]), true, false),
+        (
+            HashMap::from([
+                (CUSTOMER.to_owned(), "AES256".to_owned()),
+                (MANAGED.to_owned(), "AES256".to_owned()),
+            ]),
+            true,
+            true,
+        ),
+        (
+            HashMap::from([(MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER.to_owned(), "sealed".to_owned())]),
+            cfg!(feature = "m-compatible"),
+            false,
+        ),
+    ];
+
+    for (metadata, object_ssec, object_managed) in objects {
+        for mask in 0..(1 << HEADER_NAMES.len()) {
+            for unrelated in [0, 65] {
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::RANGE, http::HeaderValue::from_static("bytes=0-9"));
+                headers.insert("x-amz-server-side-encryption-future", http::HeaderValue::from_static("ignored"));
+                headers.insert(crate::BUCKET_KEY_HEADER, http::HeaderValue::from_static("true"));
+                for index in 0..unrelated {
+                    let name: http::HeaderName = format!("x-fixture-{index}").parse().expect("valid fixture name");
+                    headers.insert(name, http::HeaderValue::from_static("ignored"));
+                }
+                for (bit, header) in HEADER_NAMES.iter().enumerate() {
+                    if mask & (1 << bit) != 0 {
+                        headers.insert(*header, http::HeaderValue::from_static("present"));
+                    }
+                }
+
+                let req_ssec = mask & 0b000111 != 0;
+                let req_managed = mask & 0b111000 != 0;
+                let expected = match (object_ssec, object_managed, req_ssec, req_managed) {
+                    (true, _, _, true) => Some((
+                        S3ErrorCode::InvalidArgument,
+                        "Server-side encryption headers cannot be used with an object encrypted using SSE-C.",
+                    )),
+                    (false, true, true, _) => Some((
+                        S3ErrorCode::InvalidArgument,
+                        "SSE-C headers cannot be used with an object encrypted using server-side managed encryption.",
+                    )),
+                    (false, false, true, _) => Some((
+                        S3ErrorCode::InvalidRequest,
+                        "The object was stored without SSE-C. The correct SSE-C parameters must not be provided.",
+                    )),
+                    (false, _, false, true) => Some((
+                        S3ErrorCode::InvalidArgument,
+                        "The object is not encrypted with server-side encryption. Do not provide server-side encryption headers.",
+                    )),
+                    _ => None,
+                };
+                let actual = validate_sse_headers_for_read(&metadata, &headers);
+                if let Some((code, message)) = expected {
+                    let error = actual.expect_err("incompatible headers must fail");
+                    assert_eq!(error.code, code, "header mask {mask:06b}");
+                    assert_eq!(error.message, message, "header mask {mask:06b}");
+                } else {
+                    actual.expect("compatible headers must pass this check");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_validate_sse_headers_for_read_rejects_kms_on_plain_object() {
     let mut headers = HeaderMap::new();
     headers.insert("x-amz-server-side-encryption", http::HeaderValue::from_static("aws:kms"));
@@ -2670,24 +2927,14 @@ fn test_validate_sse_headers_for_read_rejects_sse_on_ssec_object() {
 fn test_validate_ssec_params_returns_invalid_request_on_bad_algorithm() {
     let key = BASE64_STANDARD.encode_to_string([42u8; 32]);
     let key_md5 = md5_base64([42u8; 32]);
-    let params = SsecParams {
-        algorithm: "AES128".to_string(),
-        key,
-        key_md5,
-    };
-    let err = validate_ssec_params(params).unwrap_err();
+    let err = validate_ssec_params("AES128", &key, &key_md5).unwrap_err();
     assert_eq!(err.code, S3ErrorCode::InvalidRequest);
 }
 
 #[test]
 fn test_validate_ssec_params_returns_invalid_request_on_bad_md5() {
     let key = BASE64_STANDARD.encode_to_string([42u8; 32]);
-    let params = SsecParams {
-        algorithm: "AES256".to_string(),
-        key,
-        key_md5: BASE64_STANDARD.encode_to_string([99u8; 16]),
-    };
-    let err = validate_ssec_params(params).unwrap_err();
+    let err = validate_ssec_params("AES256", &key, &BASE64_STANDARD.encode_to_string([99u8; 16])).unwrap_err();
     assert_eq!(err.code, S3ErrorCode::InvalidRequest);
 }
 
@@ -3205,7 +3452,7 @@ async fn install_test_kms_provider(key_name: &str) {
 
     reset_sse_dek_provider();
     let manager = configure_test_global_local_kms().await;
-    manager
+    let created = manager
         .get_encryption_service()
         .await
         .expect("encryption service should exist")
@@ -3217,8 +3464,13 @@ async fn install_test_kms_provider(key_name: &str) {
             tags: HashMap::new(),
             origin: None,
         })
-        .await
-        .expect("kms test key should be created");
+        .await;
+    // The key directory lives as long as the process, so an earlier test in
+    // the same process may already have created this key.
+    match created {
+        Ok(_) | Err(rustfs_kms::KmsError::KeyAlreadyExists { .. }) => {}
+        Err(error) => panic!("kms test key should be created: {error:?}"),
+    }
     let provider = KmsSseDekProvider::new_with_service_manager(manager)
         .await
         .expect("kms provider should initialize from the configured test manager");
@@ -3334,6 +3586,7 @@ async fn sse_kms_objects_stored_with_a_bucket_keyed_context_stay_readable() {
     let material = apply_managed_encryption_material_inner(
         &HOST,
         ManagedEncryptionRequest {
+            bucket_key_enabled: false,
             bucket: "finance",
             key: "ledger.csv",
             server_side_encryption: String::from(AMZ_ENCRYPTION_KMS),
@@ -3570,7 +3823,7 @@ fn read_response_projection_uses_shared_managed_metadata_compatibility() {
     let context_json = r#"{"tenant":"s3-select"}"#;
     let context = BASE64_STANDARD.encode_to_string(context_json);
     let key_id = "arn:aws:kms:us-east-1:123456789012:key/select";
-    let kms_metadata = HashMap::from([
+    let mut kms_metadata = HashMap::from([
         (
             rustfs_utils::http::headers::AMZ_SERVER_SIDE_ENCRYPTION.to_string(),
             rustfs_utils::http::headers::AMZ_ENCRYPTION_KMS.to_string(),
@@ -3603,6 +3856,22 @@ fn read_response_projection_uses_shared_managed_metadata_compatibility() {
             .get(crate::core::s3::headers::X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT)
             .expect("SSE-KMS context"),
         context.as_str()
+    );
+
+    // Keep the canonical JSON bytes when there is also a malformed MinIO alias.
+    let canonical_context = r#"{ "tenant": "native" }"#;
+    kms_metadata.insert(
+        rustfs_utils::http::object_encryption_keys::INTERNAL_ENCRYPTION_CONTEXT_HEADER.to_owned(),
+        canonical_context.to_owned(),
+    );
+    kms_metadata.insert(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER.to_owned(), "invalid-base64!".to_owned());
+    let headers = project_sse_read_response_headers(&kms_metadata, None, None)
+        .expect("canonical context takes precedence over a malformed alias");
+    assert_eq!(
+        headers
+            .get(crate::core::s3::headers::X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT)
+            .expect("SSE-KMS context"),
+        BASE64_STANDARD.encode_to_string(canonical_context).as_str()
     );
 
     let s3_metadata = HashMap::from([
@@ -3956,6 +4225,14 @@ fn stored_envelope_master_key_version_reads_both_metadata_families() {
         envelope,
     )]);
     assert_eq!(crate::core::audit::stored_envelope_master_key_version(&metadata), Some(2));
+
+    let mut conflicting = metadata;
+    conflicting.insert(INTERNAL_ENCRYPTION_KEY_HEADER.to_owned(), "not a DEK envelope".to_owned());
+    assert_eq!(
+        crate::core::audit::stored_envelope_master_key_version(&conflicting),
+        None,
+        "a present RustFS header takes precedence over a valid MinIO alias",
+    );
 
     assert_eq!(crate::core::audit::stored_envelope_master_key_version(&HashMap::new()), None);
 }

@@ -60,7 +60,7 @@ pub(crate) async fn current_local_node_name() -> String {
 }
 
 pub(crate) fn try_current_local_node_name() -> Option<String> {
-    rustfs_common::try_get_global_local_node_name()
+    rustfs_common::try_get_global_local_node_name().or_else(crate::pool_reload::bootstrap_local_node_name)
 }
 
 pub(crate) fn current_action_credentials() -> Option<Credentials> {

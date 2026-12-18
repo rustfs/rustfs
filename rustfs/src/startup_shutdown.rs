@@ -23,6 +23,7 @@ use crate::{
     },
     startup_runtime_sources,
 };
+use futures::FutureExt as _;
 use rustfs_heal::shutdown_ahm_services;
 use rustfs_notify::NotificationLifecycleTransition;
 use rustfs_object_capacity::capacity_manager::CapacityBackgroundTasks;
@@ -51,6 +52,7 @@ const EVENT_EVENT_NOTIFIER_SHUTDOWN: &str = "event_notifier_shutdown";
 const EVENT_PROFILING_SHUTDOWN: &str = "profiling_shutdown";
 const EVENT_SERVER_SHUTDOWN_STATE: &str = "server_shutdown_state";
 const DETACHED_MUTATION_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const BUCKET_ENGINE_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn join_failure_reason(error: &tokio::task::JoinError) -> &'static str {
     if error.is_cancelled() {
@@ -198,6 +200,97 @@ fn background_shutdown_steps(enable_scanner: bool, enable_heal: bool) -> Vec<Bac
         steps.push(BackgroundShutdownStep::Ahm);
     }
     steps
+}
+
+struct BackgroundShutdownOutcome {
+    scanner_stopped: bool,
+    heal_handoff_complete: bool,
+}
+
+async fn run_background_shutdown_steps<StopScanner, WaitScanner, WaitScannerFut, StopAhm, StopAhmFut, E>(
+    steps: &[BackgroundShutdownStep],
+    mut scanner_cleanup: Option<tokio::task::JoinHandle<()>>,
+    mut stop_scanner: StopScanner,
+    mut wait_scanner_cleanup: WaitScanner,
+    mut stop_ahm: StopAhm,
+) -> BackgroundShutdownOutcome
+where
+    StopScanner: FnMut(),
+    WaitScanner: FnMut(tokio::task::JoinHandle<()>) -> WaitScannerFut,
+    WaitScannerFut: Future<Output = bool>,
+    StopAhm: FnMut() -> StopAhmFut,
+    StopAhmFut: Future<Output = std::result::Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let mut scanner_stopped = true;
+    let mut heal_handoff_complete = true;
+    for step in steps {
+        match step {
+            BackgroundShutdownStep::DataScanner => {
+                info!(
+                    target: "rustfs::main::handle_shutdown",
+                    event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STARTUP,
+                    service = "data_scanner",
+                    state = "stopping",
+                    "Background service shutdown started"
+                );
+                stop_scanner();
+                if let Some(cleanup) = scanner_cleanup.take() {
+                    scanner_stopped = wait_scanner_cleanup(cleanup).await;
+                }
+            }
+            BackgroundShutdownStep::Ahm => {
+                if let Some(cleanup) = scanner_cleanup.take() {
+                    scanner_stopped = wait_scanner_cleanup(cleanup).await;
+                }
+                info!(
+                    target: "rustfs::main::handle_shutdown",
+                    event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STARTUP,
+                    service = "ahm",
+                    state = "stopping",
+                    "Background service shutdown started"
+                );
+                if let Err(error) = stop_ahm().await {
+                    heal_handoff_complete = false;
+                    warn!(
+                        target: "rustfs::main::handle_shutdown",
+                        event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STARTUP,
+                        service = "ahm",
+                        state = "handoff_failed",
+                        error = %error,
+                        "Heal shutdown handoff failed; retaining unclean-shutdown markers"
+                    );
+                }
+            }
+        }
+    }
+
+    if steps.is_empty() {
+        if let Some(cleanup) = scanner_cleanup.take() {
+            scanner_stopped = wait_scanner_cleanup(cleanup).await;
+        }
+        info!(
+            target: "rustfs::main::handle_shutdown",
+            event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            service = "ahm",
+            state = "skipped",
+            reason = "disabled",
+            "Background service shutdown skipped"
+        );
+    }
+
+    BackgroundShutdownOutcome {
+        scanner_stopped,
+        heal_handoff_complete,
+    }
 }
 
 /// Observe detached work after front-task joins and maintenance cleanup.
@@ -477,7 +570,7 @@ impl FrontObservation {
 
     fn allows_marker_clear(&self) -> bool {
         matches!(self, Self::NotConfigured)
-            || matches!(self, Self::Observed(Ok(ShutdownReceipt::Http12ChildrenRetired(outcome))) if outcome.verified_scope_complete())
+            || matches!(self, Self::Observed(Ok(ShutdownReceipt::Http12ChildrenRetired(outcome))) if outcome.allows_marker_clear())
     }
 }
 
@@ -521,7 +614,10 @@ impl FrontShutdownReport {
     }
 
     pub(crate) fn into_result(self) -> Result<(), Box<FrontShutdownFailure>> {
-        if self.allows_marker_clear() {
+        let incomplete_leaf_proof = !self.producers_retired();
+        let s3 = self.s3.error();
+        let console = self.console.error();
+        if !incomplete_leaf_proof && s3.is_none() && console.is_none() && self.optional.is_empty() {
             return Ok(());
         }
         let deadline_missed = [&self.s3, &self.console]
@@ -533,10 +629,9 @@ impl FrontShutdownReport {
                 .peer_error
                 .as_ref()
                 .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
-        let incomplete_leaf_proof = !self.producers_retired();
         Err(Box::new(FrontShutdownFailure {
-            s3: self.s3.error(),
-            console: self.console.error(),
+            s3,
+            console,
             optional: self.optional,
             #[cfg(feature = "internode-transport")]
             peer_error: self.peer_error,
@@ -544,6 +639,18 @@ impl FrontShutdownReport {
             incomplete_leaf_proof,
         }))
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_http12_front_disposition(
+    outcome: crate::server::Http12ShutdownOutcome,
+) -> (Result<(), Box<FrontShutdownFailure>>, bool) {
+    let (shutdown, _receiver) = tokio::sync::broadcast::channel(1);
+    let mut s3 = Some(ShutdownHandle::new_http12(shutdown, tokio::spawn(async move { outcome })));
+    let mut report = FrontShutdownReport::default();
+    join_startup_fronts(&mut s3, &mut None, &mut Vec::new(), &mut report).await;
+    let clears_marker = report.allows_marker_clear();
+    (report.into_result(), clears_marker)
 }
 
 #[derive(Debug)]
@@ -560,6 +667,13 @@ pub(crate) struct FrontShutdownFailure {
 impl FrontShutdownFailure {
     pub(crate) fn deadline_missed(&self) -> bool {
         self.deadline_missed
+    }
+
+    pub(crate) fn http12_retirement_timed_out(&self) -> bool {
+        [&self.s3, &self.console]
+            .into_iter()
+            .flatten()
+            .any(ShutdownWaitError::http12_retirement_timed_out)
     }
 }
 
@@ -644,277 +758,255 @@ pub(crate) struct StartupShutdownServices {
 pub(crate) async fn run_startup_shutdown_sequence(
     state_manager: &ServiceStateManager,
     shutdown_signal: ShutdownSignal,
-    mut s3_shutdown_handle: Option<ShutdownHandle>,
-    mut console_shutdown_handle: Option<ShutdownHandle>,
+    s3_shutdown_handle: Option<ShutdownHandle>,
+    console_shutdown_handle: Option<ShutdownHandle>,
     optional_runtimes: OptionalRuntimeServices,
     background_tasks: StartupShutdownServices,
     ctx: CancellationToken,
 ) -> (CapacityShutdownReport, std::io::Result<()>, FrontShutdownReport) {
-    let StartupShutdownServices {
-        vector_maintenance,
-        #[cfg(feature = "internode-transport")]
-        peer_control,
-        capacity: capacity_tasks,
-        table_maintenance,
-        scanner_cleanup,
-        store,
-        readiness,
-        table_rename_recovery,
-    } = background_tasks;
-    ctx.cancel();
+    async move {
+        let mut s3_shutdown_handle = s3_shutdown_handle;
+        let mut console_shutdown_handle = console_shutdown_handle;
+        let StartupShutdownServices {
+            vector_maintenance,
+            #[cfg(feature = "internode-transport")]
+            peer_control,
+            capacity: capacity_tasks,
+            table_maintenance,
+            scanner_cleanup,
+            store,
+            readiness,
+            table_rename_recovery,
+        } = background_tasks;
+        ctx.cancel();
 
-    // Stop long-lived peer/disk background monitors while the runtime and tracing
-    // subscriber are still alive, so the `tracing::Span` each monitor holds is
-    // dropped here instead of during worker-thread TLS destruction at runtime
-    // teardown (which can panic in the fmt layer's `on_close`; see issue #4264).
-    crate::storage_api::startup::shutdown::shutdown_background_monitors();
+        // Stop long-lived peer/disk background monitors while the runtime and tracing
+        // subscriber are still alive, so the `tracing::Span` each monitor holds is
+        // dropped here instead of during worker-thread TLS destruction at runtime
+        // teardown (which can panic in the fmt layer's `on_close`; see issue #4264).
+        crate::storage_api::startup::shutdown::shutdown_background_monitors();
 
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = EVENT_SHUTDOWN_SIGNAL_RECEIVED,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        signal = shutdown_signal.log_label(),
-        "Shutdown signal received"
-    );
-    state_manager.update(ServiceState::Stopping);
-    readiness.disarm_startup_hold();
-
-    if let Some(handle) = &s3_shutdown_handle {
-        handle.signal();
-    }
-    if let Some(handle) = &console_shutdown_handle {
-        handle.signal();
-    }
-
-    let mut optional_runtime_shutdowns = prepare_optional_runtime_shutdowns(optional_runtimes);
-    for handle in &optional_runtime_shutdowns {
-        handle.signal();
-    }
-
-    // HTTP listeners have been signalled. A detached data worker may still own
-    // a disk writer, so collect its shutdown result before stopping audit and
-    // notification services or certifying a clean shutdown.
-    #[cfg(feature = "internode-transport")]
-    let peer_error = if let Some(control) = peer_control {
-        control
-            .shutdown(std::time::Instant::now() + std::time::Duration::from_secs(10))
-            .await
-            .err()
-    } else {
-        None
-    };
-
-    let mut capacity_report = CapacityShutdownReport {
-        configured: capacity_tasks.is_some(),
-        timed_out: false,
-        result: None,
-        pending: capacity_tasks.map(|tasks| Box::pin(tasks.shutdown()) as _),
-    };
-    capacity_report.observe_deadline().await;
-
-    let enable_scanner = get_env_bool_with_aliases(ENV_SCANNER_ENABLED, &[ENV_SCANNER_ENABLED_DEPRECATED], true);
-    let enable_heal = get_env_bool_with_aliases(ENV_HEAL_ENABLED, &[ENV_HEAL_ENABLED_DEPRECATED], true);
-
-    let mut heal_handoff_complete = true;
-    let background_steps = background_shutdown_steps(enable_scanner, enable_heal);
-    for step in &background_steps {
-        match step {
-            BackgroundShutdownStep::DataScanner => {
-                info!(
-                    target: "rustfs::main::handle_shutdown",
-                    event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
-                    component = LOG_COMPONENT_MAIN,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    service = "data_scanner",
-                    state = "stopping",
-                    "Background service shutdown started"
-                );
-                shutdown_background_services();
-            }
-            BackgroundShutdownStep::Ahm => {
-                info!(
-                    target: "rustfs::main::handle_shutdown",
-                    event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
-                    component = LOG_COMPONENT_MAIN,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    service = "ahm",
-                    state = "stopping",
-                    "Background service shutdown started"
-                );
-                if let Err(error) = shutdown_ahm_services().await {
-                    heal_handoff_complete = false;
-                    warn!(
-                        target: "rustfs::main::handle_shutdown",
-                        event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
-                        component = LOG_COMPONENT_MAIN,
-                        subsystem = LOG_SUBSYSTEM_STARTUP,
-                        service = "ahm",
-                        state = "handoff_failed",
-                        error = %error,
-                        "Heal shutdown handoff failed; retaining unclean-shutdown markers"
-                    );
-                }
-            }
-        }
-    }
-
-    if background_steps.is_empty() {
         info!(
             target: "rustfs::main::handle_shutdown",
-            event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+            event = EVENT_SHUTDOWN_SIGNAL_RECEIVED,
             component = LOG_COMPONENT_MAIN,
             subsystem = LOG_SUBSYSTEM_STARTUP,
-            service = "ahm",
-            state = "skipped",
-            reason = "disabled",
-            "Background service shutdown skipped"
+            signal = shutdown_signal.log_label(),
+            "Shutdown signal received"
         );
-    }
+        state_manager.update(ServiceState::Stopping);
+        readiness.disarm_startup_hold();
 
-    // Persist in-memory compression totals to backend before subsystems shut down.
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = "compression_total_persist",
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = "persisting",
-        "Compression total persist started"
-    );
-    crate::storage_api::startup::shutdown::store_compression_total_in_backend().await;
+        if let Some(handle) = &s3_shutdown_handle {
+            handle.signal();
+        }
+        if let Some(handle) = &console_shutdown_handle {
+            handle.signal();
+        }
 
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = "stopping",
-        "Event notifier shutdown started"
-    );
-    if let Err(err) = shutdown_event_notifier().await {
-        error!(
+        let mut optional_runtime_shutdowns = prepare_optional_runtime_shutdowns(optional_runtimes);
+        for handle in &optional_runtime_shutdowns {
+            handle.signal();
+        }
+
+        // Engines stop their workers after the listeners stop accepting requests
+        // and before background services and the runtime go away.
+        crate::bucket_engine::shutdown(BUCKET_ENGINE_SHUTDOWN_TIMEOUT).await;
+
+        // HTTP listeners have been signalled. A detached data worker may still own
+        // a disk writer, so collect its shutdown result before stopping audit and
+        // notification services or certifying a clean shutdown.
+        #[cfg(feature = "internode-transport")]
+        let peer_error = if let Some(control) = peer_control {
+            control
+                .shutdown(std::time::Instant::now() + std::time::Duration::from_secs(10))
+                .await
+                .err()
+        } else {
+            None
+        };
+
+        let mut capacity_report = CapacityShutdownReport {
+            configured: capacity_tasks.is_some(),
+            timed_out: false,
+            result: None,
+            pending: capacity_tasks.map(|tasks| Box::pin(tasks.shutdown()) as _),
+        };
+        capacity_report.observe_deadline().await;
+
+        let enable_scanner = get_env_bool_with_aliases(ENV_SCANNER_ENABLED, &[ENV_SCANNER_ENABLED_DEPRECATED], true);
+        let enable_heal = get_env_bool_with_aliases(ENV_HEAL_ENABLED, &[ENV_HEAL_ENABLED_DEPRECATED], true);
+
+        let background_steps = background_shutdown_steps(enable_scanner, enable_heal);
+        let BackgroundShutdownOutcome {
+            scanner_stopped,
+            heal_handoff_complete,
+        } = run_background_shutdown_steps(
+            &background_steps,
+            scanner_cleanup,
+            shutdown_background_services,
+            crate::startup_lifecycle::wait_for_scanner_cleanup,
+            shutdown_ahm_services,
+        )
+        .await;
+
+        // Persist in-memory compression totals to backend before subsystems shut down.
+        info!(
+            target: "rustfs::main::handle_shutdown",
+            event = "compression_total_persist",
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            state = "persisting",
+            "Compression total persist started"
+        );
+        crate::storage_api::startup::shutdown::store_compression_total_in_backend().await;
+
+        info!(
             target: "rustfs::main::handle_shutdown",
             event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
             component = LOG_COMPONENT_MAIN,
             subsystem = LOG_SUBSYSTEM_STARTUP,
-            state = "stop_failed",
-            error = %err,
-            "Event notifier shutdown failed"
+            state = "stopping",
+            "Event notifier shutdown started"
         );
-    }
+        if let Err(err) = shutdown_event_notifier().await {
+            error!(
+                target: "rustfs::main::handle_shutdown",
+                event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "stop_failed",
+                error = %err,
+                "Event notifier shutdown failed"
+            );
+        }
 
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = EVENT_AUDIT_SYSTEM_STATE,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = "stopping",
-        "Audit runtime stopping"
-    );
-    match stop_audit_system().await {
-        Ok(_) => info!(
+        info!(
             target: "rustfs::main::handle_shutdown",
             event = EVENT_AUDIT_SYSTEM_STATE,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            state = "stopping",
+            "Audit runtime stopping"
+        );
+        match stop_audit_system().await {
+            Ok(_) => info!(
+                target: "rustfs::main::handle_shutdown",
+                event = EVENT_AUDIT_SYSTEM_STATE,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "stopped",
+                "Audit runtime stopped"
+            ),
+            Err(e) => error!(
+                target: "rustfs::main::handle_shutdown",
+                event = EVENT_AUDIT_SYSTEM_STATE,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "stop_failed",
+                error = %e,
+                "Audit runtime failed to stop"
+            ),
+        }
+
+        info!(
+            target: "rustfs::main::handle_shutdown",
+            event = EVENT_PROFILING_SHUTDOWN,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            state = "stopping",
+            "Profiling shutdown started"
+        );
+        crate::startup_runtime_hooks::shutdown_profiling_runtime();
+
+        info!(
+            target: "rustfs::main::handle_shutdown",
+            event = EVENT_SERVER_SHUTDOWN_STATE,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            state = "stopping",
+            "RustFS server stopping"
+        );
+        let mut front_failures = FrontShutdownReport {
+            #[cfg(feature = "internode-transport")]
+            peer_error,
+            ..Default::default()
+        };
+        join_startup_fronts(
+            &mut s3_shutdown_handle,
+            &mut console_shutdown_handle,
+            &mut optional_runtime_shutdowns,
+            &mut front_failures,
+        )
+        .await;
+        let front_result = front_failures;
+        let (maintenance_result, recovery_result, vector_result) = tokio::join!(
+            stop_catalog_background_task(table_maintenance),
+            stop_catalog_background_task(table_rename_recovery),
+            stop_catalog_background_task(vector_maintenance),
+        );
+        let maintenance_result = maintenance_result.and(recovery_result).and(vector_result);
+        // Unknown front leaves cannot authorize the downstream fence. A retired HTTP
+        // scope may finish cleanup after a late/failed receipt, while its marker stays dirty.
+        finish_detached_mutations_and_clear_unclean_shutdown_markers(
+            heal_handoff_complete && scanner_stopped && capacity_report.allows_marker_clear(),
+            &maintenance_result,
+            &front_result,
+            DETACHED_MUTATION_SHUTDOWN_TIMEOUT,
+            wait_for_detached_mutations,
+            async {
+                if rustfs_utils::get_env_bool(rustfs_config::ENV_SCANNER_READ_ONLY_HANDOFF, false)
+                    && store.current().scanner_namespace_mutation_generation() == 0
+                    && rustfs_scanner::scanner_process_was_read_only()
+                {
+                    let owner = rustfs_common::get_global_local_node_name().await;
+                    if let Err(error) = rustfs_heal::heal::save_read_only_scanner_handoff(
+                        &owner,
+                        rustfs_scanner::scanner_checkpoint_instance_id(),
+                    )
+                    .await
+                    {
+                        warn!(
+                            event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+                            component = LOG_COMPONENT_MAIN,
+                            subsystem = LOG_SUBSYSTEM_STARTUP,
+                            state = "scanner_handoff_failed",
+                            error = %error,
+                            "Scanner shutdown receipt was not saved"
+                        );
+                    }
+                } else {
+                    rustfs_heal::heal::clear_unclean_shutdown_markers().await;
+                }
+            },
+        )
+        .await;
+        let remaining_lock_releases = rustfs_lock::wait_for_pending_lock_releases(std::time::Duration::from_millis(2500)).await;
+        if remaining_lock_releases > 0 {
+            warn!(
+                target: "rustfs::main::handle_shutdown",
+                event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                service = "pending_lock_releases",
+                state = "drain_incomplete",
+                remaining = remaining_lock_releases,
+                "Timed out draining background distributed lock releases before shutdown"
+            );
+        }
+        state_manager.update(ServiceState::Stopped);
+        info!(
+            target: "rustfs::main::handle_shutdown",
+            event = EVENT_SERVER_SHUTDOWN_STATE,
             component = LOG_COMPONENT_MAIN,
             subsystem = LOG_SUBSYSTEM_STARTUP,
             state = "stopped",
-            "Audit runtime stopped"
-        ),
-        Err(e) => error!(
-            target: "rustfs::main::handle_shutdown",
-            event = EVENT_AUDIT_SYSTEM_STATE,
-            component = LOG_COMPONENT_MAIN,
-            subsystem = LOG_SUBSYSTEM_STARTUP,
-            state = "stop_failed",
-            error = %e,
-            "Audit runtime failed to stop"
-        ),
+            "RustFS server stopped"
+        );
+        (capacity_report, maintenance_result, front_result)
     }
-
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = EVENT_PROFILING_SHUTDOWN,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = "stopping",
-        "Profiling shutdown started"
-    );
-    crate::startup_runtime_hooks::shutdown_profiling_runtime();
-
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = EVENT_SERVER_SHUTDOWN_STATE,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = "stopping",
-        "RustFS server stopping"
-    );
-    let mut front_failures = FrontShutdownReport {
-        #[cfg(feature = "internode-transport")]
-        peer_error,
-        ..Default::default()
-    };
-    join_startup_fronts(
-        &mut s3_shutdown_handle,
-        &mut console_shutdown_handle,
-        &mut optional_runtime_shutdowns,
-        &mut front_failures,
-    )
-    .await;
-    let front_result = front_failures;
-    let (maintenance_result, recovery_result, vector_result) = tokio::join!(
-        stop_catalog_background_task(table_maintenance),
-        stop_catalog_background_task(table_rename_recovery),
-        stop_catalog_background_task(vector_maintenance),
-    );
-    let maintenance_result = maintenance_result.and(recovery_result).and(vector_result);
-    let scanner_stopped = match scanner_cleanup {
-        Some(cleanup) => crate::startup_lifecycle::wait_for_scanner_cleanup(cleanup).await,
-        None => true,
-    };
-    // Unknown front leaves cannot authorize the downstream fence. A retired HTTP
-    // scope may finish cleanup after a late/failed receipt, while its marker stays dirty.
-    finish_detached_mutations_and_clear_unclean_shutdown_markers(
-        heal_handoff_complete && scanner_stopped && capacity_report.allows_marker_clear(),
-        &maintenance_result,
-        &front_result,
-        DETACHED_MUTATION_SHUTDOWN_TIMEOUT,
-        wait_for_detached_mutations,
-        async {
-            if rustfs_utils::get_env_bool(rustfs_config::ENV_SCANNER_READ_ONLY_HANDOFF, false)
-                && store.current().scanner_namespace_mutation_generation() == 0
-                && rustfs_scanner::scanner_process_was_read_only()
-            {
-                let owner = rustfs_common::get_global_local_node_name().await;
-                if let Err(error) =
-                    rustfs_heal::heal::save_read_only_scanner_handoff(&owner, rustfs_scanner::scanner_checkpoint_instance_id())
-                        .await
-                {
-                    warn!(
-                        event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
-                        component = LOG_COMPONENT_MAIN,
-                        subsystem = LOG_SUBSYSTEM_STARTUP,
-                        state = "scanner_handoff_failed",
-                        error = %error,
-                        "Scanner shutdown receipt was not saved"
-                    );
-                }
-            } else {
-                rustfs_heal::heal::clear_unclean_shutdown_markers().await;
-            }
-        },
-    )
-    .await;
-    state_manager.update(ServiceState::Stopped);
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = EVENT_SERVER_SHUTDOWN_STATE,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = "stopped",
-        "RustFS server stopped"
-    );
-    (capacity_report, maintenance_result, front_result)
+    .boxed()
+    .await
 }
 
 async fn run_embedded_runtime_cleanup(mut cleanup: EmbeddedRuntimeCleanup) {
@@ -1454,6 +1546,72 @@ mod tests {
         assert!(background_shutdown_steps(false, false).is_empty());
     }
 
+    #[tokio::test]
+    async fn background_shutdown_waits_for_scanner_cleanup_before_stopping_ahm() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let (cleanup_entered_tx, cleanup_entered_rx) = tokio::sync::oneshot::channel();
+        let (release_cleanup_tx, release_cleanup_rx) = tokio::sync::oneshot::channel();
+        let (ahm_entered_tx, mut ahm_entered_rx) = tokio::sync::oneshot::channel();
+        let cleanup = tokio::spawn(async move {
+            let _ = cleanup_entered_tx.send(());
+            let _ = release_cleanup_rx.await;
+        });
+
+        let stop_events = Arc::clone(&events);
+        let wait_events = Arc::clone(&events);
+        let ahm_events = Arc::clone(&events);
+        let mut ahm_tx = Some(ahm_entered_tx);
+        let shutdown = tokio::spawn(async move {
+            super::run_background_shutdown_steps(
+                &background_shutdown_steps(true, true),
+                Some(cleanup),
+                move || {
+                    stop_events.lock().unwrap().push("stop_scanner");
+                },
+                move |handle| {
+                    let wait_events = Arc::clone(&wait_events);
+                    async move {
+                        let stopped = handle.await.is_ok();
+                        wait_events.lock().unwrap().push("scanner_cleanup_done");
+                        stopped
+                    }
+                },
+                move || {
+                    let ahm_events = Arc::clone(&ahm_events);
+                    let tx = ahm_tx.take();
+                    async move {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        ahm_events.lock().unwrap().push("stop_ahm");
+                        Ok::<(), &'static str>(())
+                    }
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), cleanup_entered_rx)
+            .await
+            .expect("scanner cleanup task should start")
+            .expect("scanner cleanup signal");
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(ahm_entered_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
+            "AHM shutdown must wait until scanner cleanup completes"
+        );
+
+        release_cleanup_tx.send(()).expect("release scanner cleanup");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .expect("background shutdown should finish")
+            .expect("background shutdown task should not panic");
+
+        assert!(outcome.scanner_stopped);
+        assert!(outcome.heal_handoff_complete);
+        assert_eq!(*events.lock().unwrap(), vec!["stop_scanner", "scanner_cleanup_done", "stop_ahm"]);
+    }
+
     async fn finish_shutdown_with_marker(
         marker: &std::path::Path,
         heal_handoff_complete: bool,
@@ -1873,12 +2031,7 @@ mod tests {
     #[tokio::test]
     async fn http12_retired_late_failure_allows_cleanup_but_never_clears_marker() {
         let (tx, _rx) = broadcast::channel(1);
-        let task = tokio::spawn(crate::server::test_retire_http12_scope(
-            async {
-                panic!("expected original scoped HTTP child failure");
-            },
-            tokio::time::Instant::now(),
-        ));
+        let task = tokio::spawn(crate::server::test_retire_http12_scope_with_panicked_child());
         let mut s3 = Some(ShutdownHandle::new_http12(tx, task));
         let mut console = None;
         let mut optional = Vec::new();
@@ -1918,6 +2071,21 @@ mod tests {
                 .expect("original child JoinError")
                 .is::<tokio::task::JoinError>()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http12_confirmed_forced_retirement_allows_exit_and_preserves_recovery_marker() {
+        let (tx, _rx) = broadcast::channel(1);
+        let task = tokio::spawn(crate::server::test_retire_http12_scope(
+            std::future::pending(),
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        ));
+        let mut s3 = Some(ShutdownHandle::new_http12(tx, task));
+        let mut report = super::FrontShutdownReport::default();
+        super::join_startup_fronts(&mut s3, &mut None, &mut Vec::new(), &mut report).await;
+        assert!(report.producers_retired(), "every cancelled child actually joined");
+        assert!(!report.allows_marker_clear(), "interrupted request work requires the next startup audit");
+        assert!(report.into_result().is_ok(), "confirmed forced retirement is a successful operator stop");
     }
     #[cfg(feature = "webdav")]
     #[tokio::test]

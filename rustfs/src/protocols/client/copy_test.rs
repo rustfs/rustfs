@@ -225,6 +225,7 @@ macro_rules! optional_input_facts {
             "tagging": $input.tagging,
             "website_redirect_location": $input.website_redirect_location,
             "ssekms_key_id": $input.ssekms_key_id,
+            "bucket_key_enabled": $input.bucket_key_enabled,
             "sse_customer_algorithm": $input.sse_customer_algorithm,
             "sse_customer_key": $input.sse_customer_key,
             "sse_customer_key_md5": $input.sse_customer_key_md5,
@@ -280,6 +281,7 @@ fn assert_copy_input(native: gateway_dto::CopyObjectInput, expected: Result<Copy
 
 fn copy_output_facts(tag: Option<&str>) -> CopyObjectWriteOutput {
     CopyObjectWriteOutput {
+        bucket_key_enabled: None,
         e_tag: tag.map(str::to_owned),
         last_modified: Some(time::OffsetDateTime::from_unix_timestamp_nanos(1_700_000_000_123_456_789).expect("instant")),
         copy_source_version_id: None,
@@ -419,6 +421,13 @@ fn protocol_copy_input_projection_matches_legacy() {
                 .map_err(|()| format!("{field}: not an entity-tag condition the s3s input can hold"));
             assert_copy_input(request, expected);
         }
+    }
+    for bucket_key_enabled in [None, Some(false), Some(true)] {
+        let mut request = input();
+        request.bucket_key_enabled = bucket_key_enabled;
+        let mut expected = expected_write_input();
+        expected.bucket_key_enabled = bucket_key_enabled;
+        assert_copy_input(request, Ok(expected));
     }
     for value in ["", "value"] {
         let mut request = input();

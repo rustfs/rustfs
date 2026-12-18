@@ -106,6 +106,7 @@ pub const SUFFIX_REPLICATION_DELETE_MARKER_VERSION_ARN_PREFIX: &str = "replicati
 /// Per-target data-version ids, one key per target ARN: the version a
 /// replication target that mints its own ids assigned to this object version
 /// (rustfs/backlog#2340). Absent on targets that adopt the source id.
+pub const SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX: &str = "replication-expired-retention-";
 pub const SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX: &str = "replication-target-version-";
 
 // On-demand migration provenance. Written by the migration write-back onto
@@ -412,24 +413,68 @@ pub(super) fn matches_either_internal_key_ignore_ascii_case(key: &str, suffix: &
 }
 
 pub fn get_str(map: &HashMap<String, String>, suffix: &str) -> Option<String> {
+    get_str_ref(map, suffix).map(str::to_owned)
+}
+
+/// Borrow a compatibility value, preferring the canonical RustFS key, then MinIO.
+pub fn get_str_ref<'a>(map: &'a HashMap<String, String>, suffix: &str) -> Option<&'a str> {
     if map.is_empty() {
         return None;
     }
-    if let Some(v) = with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.get(k1).cloned()) {
+    if map.len() <= 8 && suffix.is_ascii() {
+        let rustfs_len = RUSTFS_INTERNAL_PREFIX.len() + suffix.len();
+        let minio_len = MINIO_INTERNAL_PREFIX.len() + suffix.len();
+        let mut exact_minio = None;
+        let mut icase_fallback = None;
+        for (key, value) in map {
+            let key_len = key.len();
+            if key_len != rustfs_len && key_len != minio_len {
+                continue;
+            }
+            if key_len == rustfs_len && key.starts_with(RUSTFS_INTERNAL_PREFIX) && &key[RUSTFS_INTERNAL_PREFIX.len()..] == suffix
+            {
+                return Some(value.as_str());
+            }
+            if key_len == minio_len && key.starts_with(MINIO_INTERNAL_PREFIX) && &key[MINIO_INTERNAL_PREFIX.len()..] == suffix {
+                exact_minio = Some(value.as_str());
+                continue;
+            }
+            if icase_fallback.is_none() && matches_either_internal_key_ignore_ascii_case(key, suffix) {
+                icase_fallback = Some(value.as_str());
+            }
+        }
+        return exact_minio.or(icase_fallback);
+    }
+    if let Some(v) = with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.get(k1).map(String::as_str)) {
         return Some(v);
     }
-    if let Some(v) = with_internal_key(MINIO_INTERNAL_PREFIX, suffix, |k2| map.get(k2).cloned()) {
+    if let Some(v) = with_internal_key(MINIO_INTERNAL_PREFIX, suffix, |k2| map.get(k2).map(String::as_str)) {
         return Some(v);
     }
     // Rare fallback: case-insensitive scan for non-canonical key casing.
     map.iter()
         .find(|(key, _)| matches_either_internal_key_ignore_ascii_case(key, suffix))
-        .map(|(_, value)| value.clone())
+        .map(|(_, value)| value.as_str())
 }
 
-fn get_consistent_value<'a, V: AsRef<[u8]>>(map: &'a HashMap<String, V>, suffix: &str) -> Option<&'a V> {
+/// One or more internal metadata aliases have empty or conflicting values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InconsistentMetadataAliases;
+
+impl std::fmt::Display for InconsistentMetadataAliases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("internal metadata aliases are empty or disagree")
+    }
+}
+
+impl std::error::Error for InconsistentMetadataAliases {}
+
+fn get_consistent_value<'a, V: AsRef<[u8]>>(
+    map: &'a HashMap<String, V>,
+    suffix: &str,
+) -> Result<Option<&'a V>, InconsistentMetadataAliases> {
     if map.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut value = None;
     for (key, candidate) in map {
@@ -437,23 +482,39 @@ fn get_consistent_value<'a, V: AsRef<[u8]>>(map: &'a HashMap<String, V>, suffix:
             continue;
         }
         if candidate.as_ref().is_empty() || value.is_some_and(|current: &V| current.as_ref() != candidate.as_ref()) {
-            return None;
+            return Err(InconsistentMetadataAliases);
         }
         value = Some(candidate);
     }
-    value
+    Ok(value)
 }
 
 /// Returns a non-empty value when every compatibility key present for `suffix` agrees.
 /// A single RustFS or MinIO key is accepted for backward compatibility; conflicting or empty
 /// values return `None` so callers at destructive boundaries can fail closed.
 pub fn get_consistent_str<'a>(map: &'a HashMap<String, String>, suffix: &str) -> Option<&'a str> {
-    get_consistent_value(map, suffix).map(String::as_str)
+    try_get_consistent_str(map, suffix).ok().flatten()
+}
+
+/// Read matching non-empty alias values, returning `Ok(None)` for an absent suffix.
+///
+/// # Errors
+/// Returns an error when any matching alias is empty or matching aliases disagree.
+pub fn try_get_consistent_str<'a>(
+    map: &'a HashMap<String, String>,
+    suffix: &str,
+) -> Result<Option<&'a str>, InconsistentMetadataAliases> {
+    get_consistent_value(map, suffix).map(|value| value.map(String::as_str))
 }
 
 pub fn contains_key_str(map: &HashMap<String, String>, suffix: &str) -> bool {
     if map.is_empty() {
         return false;
+    }
+    if map.len() <= 8 && suffix.is_ascii() {
+        return map
+            .keys()
+            .any(|key| matches_either_internal_key_ignore_ascii_case(key, suffix));
     }
     if with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.contains_key(k1)) {
         return true;
@@ -463,6 +524,17 @@ pub fn contains_key_str(map: &HashMap<String, String>, suffix: &str) -> bool {
     }
     map.keys()
         .any(|key| matches_either_internal_key_ignore_ascii_case(key, suffix))
+}
+
+/// Remove all case-insensitive aliases and return their value if they agree and are non-empty.
+pub fn take_consistent_str(map: &mut HashMap<String, String>, suffix: &str) -> Option<String> {
+    let mut aliases = map.extract_if(|key, _| matches_either_internal_key_ignore_ascii_case(key, suffix));
+    let (_, value) = aliases.next()?;
+    let mut consistent = !value.is_empty();
+    for (_, alias) in aliases {
+        consistent &= alias == value;
+    }
+    consistent.then_some(value)
 }
 
 pub fn remove_str(map: &mut HashMap<String, String>, suffix: &str) {
@@ -492,7 +564,7 @@ pub fn get_bytes(map: &HashMap<String, Vec<u8>>, suffix: &str) -> Option<Vec<u8>
 
 /// Byte-valued counterpart of [`get_consistent_str`].
 pub fn get_consistent_bytes<'a>(map: &'a HashMap<String, Vec<u8>>, suffix: &str) -> Option<&'a [u8]> {
-    get_consistent_value(map, suffix).map(Vec::as_slice)
+    get_consistent_value(map, suffix).ok().flatten().map(Vec::as_slice)
 }
 
 pub fn contains_key_bytes(map: &HashMap<String, Vec<u8>>, suffix: &str) -> bool {
@@ -609,6 +681,36 @@ mod tests {
     }
 
     #[test]
+    fn small_and_large_map_lookup_preserves_exact_and_icase_precedence() {
+        for pad_count in [0usize, 3, 12] {
+            let mut map = HashMap::new();
+            for idx in 0..pad_count {
+                map.insert(format!("x-amz-meta-pad-{idx}"), "p".to_owned());
+            }
+            assert!(!contains_key_str(&map, SUFFIX_ACTUAL_SIZE));
+            assert_eq!(get_str_ref(&map, SUFFIX_ACTUAL_SIZE), None);
+
+            map.insert("X-Rustfs-Internal-Actual-Size".to_owned(), "icase".to_owned());
+            assert!(contains_key_str(&map, SUFFIX_ACTUAL_SIZE));
+            assert_eq!(get_str_ref(&map, SUFFIX_ACTUAL_SIZE), Some("icase"), "pad={pad_count}");
+
+            map.insert("x-minio-internal-actual-size".to_owned(), "minio-exact".to_owned());
+            assert_eq!(
+                get_str_ref(&map, SUFFIX_ACTUAL_SIZE),
+                Some("minio-exact"),
+                "exact MinIO beats mixed-case alias: pad={pad_count}"
+            );
+
+            map.insert("x-rustfs-internal-actual-size".to_owned(), "rustfs-exact".to_owned());
+            assert_eq!(
+                get_str_ref(&map, SUFFIX_ACTUAL_SIZE),
+                Some("rustfs-exact"),
+                "exact RustFS beats MinIO and mixed-case alias: pad={pad_count}"
+            );
+        }
+    }
+
+    #[test]
     fn test_has_internal_suffix() {
         assert!(has_internal_suffix("x-rustfs-internal-purgestatus", SUFFIX_PURGESTATUS));
         assert!(has_internal_suffix("X-Minio-Internal-purgestatus", SUFFIX_PURGESTATUS));
@@ -711,6 +813,20 @@ mod tests {
             "identity-b".to_string(),
         );
         assert_eq!(get_consistent_str(&metadata, SUFFIX_TRANSITION_TIER_DESTINATION_ID), None);
+    }
+
+    #[test]
+    fn strict_consistent_str_distinguishes_absent_and_invalid_aliases() {
+        let suffix = SUFFIX_TRANSITION_TIER_DESTINATION_ID;
+        let mut metadata = HashMap::from([("x-amz-meta-transition-tier-destination-id".to_owned(), String::new())]);
+        assert_eq!(try_get_consistent_str(&metadata, suffix), Ok(None));
+        let minio_key = "X-Minio-Internal-Transition-Tier-Destination-Id".to_owned();
+        metadata.insert(minio_key.clone(), String::new());
+        assert_eq!(try_get_consistent_str(&metadata, suffix), Err(InconsistentMetadataAliases));
+        metadata.insert(minio_key, "identity-a".to_owned());
+        assert_eq!(try_get_consistent_str(&metadata, suffix), Ok(Some("identity-a")));
+        metadata.insert(internal_key_rustfs(suffix), "identity-b".to_owned());
+        assert_eq!(try_get_consistent_str(&metadata, suffix), Err(InconsistentMetadataAliases));
     }
 
     #[test]

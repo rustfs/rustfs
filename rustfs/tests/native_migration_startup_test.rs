@@ -70,6 +70,7 @@ async fn prepare_or_verify_fixture(root: &Path, seed: bool) {
     let env = rustfs_test_utils::TestECStoreEnv::builder()
         .base_dir(root)
         .disk_count(4)
+        .use_volume_pool_identity()
         .build()
         .await;
     if seed {

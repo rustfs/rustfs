@@ -61,6 +61,7 @@ use crate::{
     layout::endpoints::EndpointServerPools,
     object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader, ScannerPublicationCommitScope},
 };
+use futures::FutureExt as _;
 use futures::future::join_all;
 use http::HeaderMap;
 use lazy_static::lazy_static;
@@ -95,6 +96,11 @@ pub(crate) const BUCKET_DELETE_XLMETA_DIAGNOSTIC_MAX_BYTES: u64 = 1024 * 1024;
 pub(crate) const BUCKET_DELETE_DIAGNOSTIC_MAX_ENTRIES: usize = 4_096;
 pub(crate) const BUCKET_DELETE_DIAGNOSTIC_MAX_ELAPSED: Duration = Duration::from_millis(100);
 
+#[cfg(test)]
+tokio::task_local! {
+    static EXPIRE_FIRST_BUCKET_DELETE_SCAN: std::cell::Cell<bool>;
+}
+
 #[derive(Debug)]
 pub(crate) struct BucketDeleteDiagnosticBudget {
     deadline: Option<tokio::time::Instant>,
@@ -126,6 +132,13 @@ impl BucketDeleteDiagnosticBudget {
     }
 
     fn deadline(&mut self) -> tokio::time::Instant {
+        #[cfg(test)]
+        if EXPIRE_FIRST_BUCKET_DELETE_SCAN
+            .try_with(|used| !used.replace(true))
+            .unwrap_or(false)
+        {
+            self.max_elapsed = Duration::ZERO;
+        }
         let max_elapsed = self.max_elapsed;
         *self.deadline.get_or_insert_with(|| tokio::time::Instant::now() + max_elapsed)
     }
@@ -437,6 +450,7 @@ pub(crate) use bucket::await_bucket_namespace_operation;
 pub use bucket_fence::BucketIncarnationFenceGuard;
 pub(crate) mod delete_recovery_runtime;
 mod heal;
+pub use crate::set_disk::{HistoricalMarkerHealReport, HistoricalMarkerHealRequest, HistoricalMarkerHealTransaction};
 pub use heal::{HealObjectAbsenceProof, HealObjectStorageResult};
 pub(crate) use heal::{bucket_heal_scope, bucket_heal_scope_for_object};
 mod heal_walk;
@@ -451,7 +465,7 @@ mod object;
 pub use object::DeleteAfterObjectLockSnapshotBarrier;
 pub(crate) use object::{
     DecommissionFixedReadAnchor, ObjectLockDiagGuard, RemoteTuplePublicationCommitGuard, RemoteTuplePublicationFence,
-    SourceCleanupMutationFence, tiered_data_movement_source_matches,
+    SourceCleanupMutationFence, materialized_copy_user_defined, tiered_data_movement_source_matches,
 };
 pub use object::{
     PrepareSelectObjectSnapshotError, PreparedGetObjectReader, SelectObjectSnapshot, SelectObjectSnapshotReadError,
@@ -473,7 +487,7 @@ pub use peer::{
     BootstrapLocalTarget, all_local_disk, all_local_disk_path, find_local_disk_by_ref, find_local_disk_by_ref_for_rpc,
     find_local_disk_by_ref_for_scanner_rpc, get_disk_infos, init_local_disks, init_local_disks_with_instance_ctx,
     init_lock_clients, prewarm_local_disk_id_map, prewarm_local_disk_id_map_with_instance_ctx,
-    refresh_local_disks_for_topology_reload, refresh_lock_clients,
+    refresh_local_disks_for_topology_reload, refresh_lock_clients, stage_prefix_local_disks_preserving_rpc_map,
 };
 pub use reload::{
     CandidateDiskFormatState, CandidateDiskProbe, CandidateDiskProbeReport, DynamicECStoreHandle, PoolGeometrySummary,
@@ -800,20 +814,57 @@ impl ECStore {
         self.pools.iter().flat_map(|pool| pool.disk_set.iter().cloned()).collect()
     }
 
+    /// Maximum sets per pool that replicate scanner pause-backlog across every set.
+    /// Ultra-wide pools (`> 32` sets, e.g. 64..256 sets on 256-node / 4,096-drive
+    /// deployments) default to a deterministic 3-set spread cohort (`0`, `len/2`,
+    /// `len-1`) while dynamically expanding to full membership whenever a legacy
+    /// commit/stable proof references sets outside that cohort.
+    pub const SCANNER_PAUSE_BACKLOG_COHORT_POOL_THRESHOLD: usize = 32;
+
+    /// Deterministic bounded cohort for an ultra-wide pool (`> 32` sets).
+    /// Pools with up to 32 sets retain every set unchanged.
+    pub fn select_scanner_pause_backlog_cohort_sets(
+        disk_set: &[Arc<crate::set_disk::SetDisks>],
+    ) -> Vec<Arc<crate::set_disk::SetDisks>> {
+        if disk_set.len() <= Self::SCANNER_PAUSE_BACKLOG_COHORT_POOL_THRESHOLD {
+            return disk_set.to_vec();
+        }
+        let mid = disk_set.len() / 2;
+        let last = disk_set.len() - 1;
+        vec![
+            Arc::clone(&disk_set[0]),
+            Arc::clone(&disk_set[mid]),
+            Arc::clone(&disk_set[last]),
+        ]
+    }
+
+    /// Retain every member named by existing pause-backlog commit proofs.
+    /// Callers may probe `select_scanner_pause_backlog_cohort_sets` first and
+    /// fall back to all sets whenever legacy membership is discovered.
+    pub(crate) fn select_scanner_pause_backlog_pool_sets(
+        disk_set: &[Arc<crate::set_disk::SetDisks>],
+    ) -> Vec<Arc<crate::set_disk::SetDisks>> {
+        disk_set.to_vec()
+    }
+
     /// Erasure sets that may receive scanner pause-backlog replicas.
     ///
     /// An actively decommissioning or already decommissioned source pool is
     /// excluded so an operational record acknowledged during movement always
     /// has a copy on storage that remains in the cluster. The record is kept
     /// separate from pool and rebalance metadata.
-    pub async fn scanner_pause_backlog_writable_set_disks(&self) -> Vec<Arc<crate::set_disk::SetDisks>> {
-        let pool_meta = self.pool_meta.read().await;
-        self.pools
-            .iter()
-            .enumerate()
-            .filter(|(pool_index, _)| pool_meta.scanner_pause_backlog_pool_writable(*pool_index))
-            .flat_map(|(_, pool)| pool.disk_set.iter().cloned())
-            .collect()
+    pub fn scanner_pause_backlog_writable_set_disks(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Vec<Arc<crate::set_disk::SetDisks>>> {
+        Box::pin(async move {
+            let pool_meta = self.pool_meta.read().await;
+            self.pools
+                .iter()
+                .enumerate()
+                .filter(|(pool_index, _)| pool_meta.scanner_pause_backlog_pool_writable(*pool_index))
+                .flat_map(|(_, pool)| Self::select_scanner_pause_backlog_pool_sets(&pool.disk_set))
+                .collect()
+        })
     }
 
     /// Get server configuration (delegates to global)
@@ -853,9 +904,11 @@ impl ECStore {
 
     /// Recover this instance's weak metadata owner without accepting a
     /// process-global store belonging to another scanner or test fixture.
-    pub async fn scanner_usage_watch_store_handle(&self) -> Option<Arc<Self>> {
-        let owner = crate::bucket::metadata_sys::object_store_if_initialized_in(&self.ctx).await?;
-        std::ptr::eq(self, owner.as_ref()).then_some(owner)
+    pub fn scanner_usage_watch_store_handle(&self) -> futures::future::BoxFuture<'_, Option<Arc<Self>>> {
+        Box::pin(async move {
+            let owner = crate::bucket::metadata_sys::object_store_if_initialized_in(&self.ctx).await?;
+            std::ptr::eq(self, owner.as_ref()).then_some(owner)
+        })
     }
 
     /// Get the global endpoints
@@ -949,51 +1002,57 @@ impl ECStore {
     /// Query named buckets against their current storage-owned incarnation.
     /// Unknown identities, expired tokens and resource pressure remain explicit
     /// Unknown entries; absence from a dirty list never creates a clean proof.
-    pub async fn scanner_usage_watch(
-        &self,
-        requests: &[crate::runtime::usage_watch::ScannerUsageWatchRequest],
-    ) -> Vec<crate::runtime::usage_watch::ScannerUsageWatchObservation> {
-        use crate::runtime::usage_watch::ScannerUsageWatchObservation;
-        let mut observations = Vec::with_capacity(requests.len().min(32));
-        if requests.len() > 32 {
-            return observations;
-        }
-        let local_map = self.ctx.local_disk_map();
-        let local_disks = local_map.read().await;
-        let bindings_complete = !local_disks.is_empty()
-            && local_disks.values().all(|disk| {
-                disk.as_ref().is_some_and(|disk| match disk.as_ref() {
-                    crate::disk::Disk::Local(wrapper) => wrapper.get_disk().usage_watch_binding.matches(&self.ctx.usage_watches),
-                    crate::disk::Disk::Remote(_) => false,
-                    #[cfg(feature = "dst")]
-                    crate::disk::Disk::Sim(_) => false,
-                })
-            });
-        drop(local_disks);
-        for request in requests {
-            if request.release {
-                // Retirement needs the exact saved token, not current bucket
-                // metadata. Deleted buckets must not retain scarce watch slots.
-                self.ctx.usage_watches.observe(self.id, request);
+    pub fn scanner_usage_watch<'a>(
+        &'a self,
+        requests: &'a [crate::runtime::usage_watch::ScannerUsageWatchRequest],
+    ) -> futures::future::BoxFuture<'a, Vec<crate::runtime::usage_watch::ScannerUsageWatchObservation>> {
+        Box::pin(async move {
+            use crate::runtime::usage_watch::ScannerUsageWatchObservation;
+            let mut observations = Vec::with_capacity(requests.len().min(32));
+            if requests.len() > 32 {
+                return observations;
+            }
+            let local_map = self.ctx.local_disk_map();
+            let local_disks = local_map.read().await;
+            let bindings_complete = !local_disks.is_empty()
+                && local_disks.values().all(|disk| {
+                    disk.as_ref().is_some_and(|disk| match disk.as_ref() {
+                        crate::disk::Disk::Local(wrapper) => {
+                            wrapper.get_disk().usage_watch_binding.matches(&self.ctx.usage_watches)
+                        }
+                        crate::disk::Disk::Remote(_) => false,
+                        #[cfg(feature = "dst")]
+                        crate::disk::Disk::Sim(_) => false,
+                    })
+                });
+            drop(local_disks);
+            for request in requests {
+                if request.release {
+                    // Retirement needs the exact saved token, not current bucket
+                    // metadata. Deleted buckets must not retain scarce watch slots.
+                    self.ctx.usage_watches.observe(self.id, request);
+                    observations.push(ScannerUsageWatchObservation {
+                        bucket: request.bucket.clone(),
+                        known: None,
+                    });
+                    continue;
+                }
+                let current = self.bucket_incarnation_id_from_disk(&request.bucket).await;
+                let known = match current {
+                    Ok(incarnation)
+                        if bindings_complete && incarnation == request.bucket_incarnation && !incarnation.is_nil() =>
+                    {
+                        self.ctx.usage_watches.observe(self.id, request)
+                    }
+                    _ => None,
+                };
                 observations.push(ScannerUsageWatchObservation {
                     bucket: request.bucket.clone(),
-                    known: None,
+                    known,
                 });
-                continue;
             }
-            let current = self.bucket_incarnation_id_from_disk(&request.bucket).await;
-            let known = match current {
-                Ok(incarnation) if bindings_complete && incarnation == request.bucket_incarnation && !incarnation.is_nil() => {
-                    self.ctx.usage_watches.observe(self.id, request)
-                }
-                _ => None,
-            };
-            observations.push(ScannerUsageWatchObservation {
-                bucket: request.bucket.clone(),
-                known,
-            });
-        }
-        observations
+            observations
+        })
     }
 
     /// Invalidate session proofs after replay or an unsupported producer mode
@@ -1014,9 +1073,11 @@ impl ECStore {
         }
     }
 
-    pub async fn scanner_data_movement_active(&self) -> bool {
-        let (decommission, rebalance) = tokio::join!(self.is_decommission_running(), self.is_rebalance_started());
-        decommission || rebalance
+    pub fn scanner_data_movement_active(&self) -> futures::future::BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let (decommission, rebalance) = tokio::join!(self.is_decommission_running(), self.is_rebalance_started());
+            decommission || rebalance
+        })
     }
 
     /// Return the storage-owned movement state and generation as one
@@ -1024,14 +1085,16 @@ impl ECStore {
     /// the state locks (cancelers, pool metadata, then rebalance metadata),
     /// matching the transition writer order and preventing a terminal state
     /// from being reported with the preceding generation.
-    pub async fn scanner_data_movement_activity(&self) -> (bool, bool, u64) {
-        let operation_gate = self.ctx.data_movement_operation_gate();
-        let _operation_guard = operation_gate.read_owned().await;
-        let (active, blocked) = self.scanner_data_movement_snapshot_locked().await;
-        let blocked =
-            blocked || self.ctx.data_movement_operation_epoch_exhausted() || self.ctx.data_movement_generation_exhausted();
-        self.ctx.set_scanner_publication_state(blocked);
-        (active, blocked, self.ctx.data_movement_generation())
+    pub fn scanner_data_movement_activity(&self) -> futures::future::BoxFuture<'_, (bool, bool, u64)> {
+        Box::pin(async move {
+            let operation_gate = self.ctx.data_movement_operation_gate();
+            let _operation_guard = operation_gate.read_owned().await;
+            let (active, blocked) = self.scanner_data_movement_snapshot_locked().await;
+            let blocked =
+                blocked || self.ctx.data_movement_operation_epoch_exhausted() || self.ctx.data_movement_generation_exhausted();
+            self.ctx.set_scanner_publication_state(blocked);
+            (active, blocked, self.ctx.data_movement_generation())
+        })
     }
 
     pub fn scanner_data_movement_generation(&self) -> u64 {
@@ -1041,11 +1104,13 @@ impl ECStore {
     /// Derive the cross-node scope from persisted movement metadata, excluding
     /// local admission/wakeup counters. Writers capture this under their
     /// movement permit; diagnostic readers validate it before and after I/O.
-    pub async fn scanner_durable_data_movement_generation(&self) -> Option<u64> {
-        let pool_meta = self.pool_meta.read().await.clone();
-        let rebalance_meta = self.rebalance_meta.read().await.clone();
-        let generation = durable_scanner_data_movement_generation(&pool_meta, rebalance_meta.as_ref());
-        (generation != u64::MAX).then_some(generation)
+    pub fn scanner_durable_data_movement_generation(&self) -> futures::future::BoxFuture<'_, Option<u64>> {
+        Box::pin(async move {
+            let pool_meta = self.pool_meta.read().await.clone();
+            let rebalance_meta = self.rebalance_meta.read().await.clone();
+            let generation = durable_scanner_data_movement_generation(&pool_meta, rebalance_meta.as_ref());
+            (generation != u64::MAX).then_some(generation)
+        })
     }
 
     pub fn scanner_data_movement_generation_exhausted(&self) -> bool {
@@ -1067,10 +1132,12 @@ impl ECStore {
     /// authoritative usage snapshot back (rustfs/rustfs#8494). The scanner
     /// publication leases below are movement-only for the same reason
     /// (rustfs/rustfs#8305).
-    pub async fn scanner_data_usage_publication_blocked(&self) -> bool {
-        let operation_gate = self.ctx.data_movement_operation_gate();
-        let _operation_guard = operation_gate.read_owned().await;
-        self.scanner_data_usage_publication_snapshot_blocked().await
+    pub fn scanner_data_usage_publication_blocked(&self) -> futures::future::BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let operation_gate = self.ctx.data_movement_operation_gate();
+            let _operation_guard = operation_gate.read_owned().await;
+            self.scanner_data_usage_publication_snapshot_blocked().await
+        })
     }
 
     /// Whether an ordinary namespace commit (a PUT rename fanout, including a
@@ -1082,10 +1149,12 @@ impl ECStore {
         self.ctx.namespace_commits_pending()
     }
 
-    pub async fn scanner_data_movement_pause_status(&self) -> ScannerDataMovementPauseStatus {
-        let operation_gate = self.ctx.data_movement_operation_gate();
-        let _operation_guard = operation_gate.read_owned().await;
-        self.scanner_data_movement_pause_snapshot().await
+    pub fn scanner_data_movement_pause_status(&self) -> futures::future::BoxFuture<'_, ScannerDataMovementPauseStatus> {
+        Box::pin(async move {
+            let operation_gate = self.ctx.data_movement_operation_gate();
+            let _operation_guard = operation_gate.read_owned().await;
+            self.scanner_data_movement_pause_snapshot().await
+        })
     }
 
     async fn scanner_data_usage_publication_snapshot_blocked(&self) -> bool {
@@ -1163,70 +1232,83 @@ impl ECStore {
     /// per-instance gate used by decommission side effects and transitions.
     /// The epoch is sampled while the read guard is held, so a transition
     /// cannot cross this admission without waiting for the commit to finish.
-    pub async fn scanner_data_usage_publication_read_guard(&self) -> (tokio::sync::OwnedRwLockReadGuard<()>, u64) {
-        let operation_gate = self.ctx.data_movement_operation_gate();
-        let operation_guard = operation_gate.read_owned().await;
-        let epoch = self.ctx.data_movement_operation_epoch();
-        (operation_guard, epoch)
+    pub fn scanner_data_usage_publication_read_guard(
+        &self,
+    ) -> futures::future::BoxFuture<'_, (tokio::sync::OwnedRwLockReadGuard<()>, u64)> {
+        Box::pin(async move {
+            let operation_gate = self.ctx.data_movement_operation_gate();
+            let operation_guard = operation_gate.read_owned().await;
+            let epoch = self.ctx.data_movement_operation_epoch();
+            (operation_guard, epoch)
+        })
     }
 
     /// Acquire the movement gate and inspect the movement owner once. The
     /// state inspection is performed after acquiring the read guard so a
     /// transition cannot update its durable state between the check and the
     /// publication commit.
-    pub async fn scanner_data_usage_publication_admission_guard(&self) -> Option<(tokio::sync::OwnedRwLockReadGuard<()>, u64)> {
-        let operation_gate = self.ctx.data_movement_operation_gate();
-        let operation_guard = operation_gate.read_owned().await;
-        if self.ctx.data_movement_operation_epoch_exhausted() || self.ctx.data_movement_generation_exhausted() {
-            return None;
-        }
-        if self.scanner_data_usage_publication_snapshot_blocked().await {
-            return None;
-        }
+    #[allow(clippy::type_complexity)]
+    pub fn scanner_data_usage_publication_admission_guard(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Option<(tokio::sync::OwnedRwLockReadGuard<()>, u64)>> {
+        Box::pin(async move {
+            let operation_gate = self.ctx.data_movement_operation_gate();
+            let operation_guard = operation_gate.read_owned().await;
+            if self.ctx.data_movement_operation_epoch_exhausted() || self.ctx.data_movement_generation_exhausted() {
+                return None;
+            }
+            if self.scanner_data_usage_publication_snapshot_blocked().await {
+                return None;
+            }
 
-        Some((operation_guard, self.ctx.data_movement_operation_epoch()))
+            Some((operation_guard, self.ctx.data_movement_operation_epoch()))
+        })
     }
 
     /// Acquire a storage-owned scanner publication scope. Unlike the legacy
     /// admission helper, the movement permit is owned by the returned scope
     /// and therefore survives cancellation of the scanner coordinator while
     /// the actual metadata mutation drains.
-    pub async fn scanner_data_usage_publication_commit_scope(
+    pub fn scanner_data_usage_publication_commit_scope(
         &self,
         expected_movement_epoch: u64,
         safe_deadline: tokio::time::Instant,
         remote_lease_tokens: Vec<Uuid>,
-    ) -> Option<ScannerPublicationCommitScope> {
-        let (movement_permit, epoch) = self.scanner_data_usage_publication_admission_guard().await?;
-        if epoch != expected_movement_epoch {
-            return None;
-        }
-        Some(ScannerPublicationCommitScope::new_storage_owned(
-            epoch,
-            safe_deadline,
-            remote_lease_tokens,
-            movement_permit,
-        ))
+    ) -> futures::future::BoxFuture<'_, Option<ScannerPublicationCommitScope>> {
+        Box::pin(async move {
+            let (movement_permit, epoch) = self.scanner_data_usage_publication_admission_guard().await?;
+            if epoch != expected_movement_epoch {
+                return None;
+            }
+            Some(ScannerPublicationCommitScope::new_storage_owned(
+                epoch,
+                safe_deadline,
+                remote_lease_tokens,
+                movement_permit,
+            ))
+        })
     }
 
-    pub async fn scanner_data_usage_publication_commit_scope_with_release_flag(
+    pub fn scanner_data_usage_publication_commit_scope_with_release_flag(
         &self,
         expected_movement_epoch: u64,
         safe_deadline: tokio::time::Instant,
         remote_lease_tokens: Vec<Uuid>,
         lease_release_safe: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Option<ScannerPublicationCommitScope> {
-        let (movement_permit, epoch) = self.scanner_data_usage_publication_admission_guard().await?;
-        if epoch != expected_movement_epoch {
-            return None;
-        }
-        Some(ScannerPublicationCommitScope::new_storage_owned_with_release_flag(
-            epoch,
-            safe_deadline,
-            remote_lease_tokens,
-            movement_permit,
-            lease_release_safe,
-        ))
+    ) -> futures::future::BoxFuture<'_, Option<ScannerPublicationCommitScope>> {
+        Box::pin(async move {
+            let (movement_permit, epoch) = self.scanner_data_usage_publication_admission_guard().await?;
+            if epoch != expected_movement_epoch {
+                return None;
+            }
+            Some(ScannerPublicationCommitScope::new_storage_owned_with_release_flag(
+                epoch,
+                safe_deadline,
+                remote_lease_tokens,
+                movement_permit,
+                lease_release_safe,
+            ))
+        })
     }
 
     /// Capture the current publication epoch without holding the movement
@@ -1256,80 +1338,81 @@ impl ECStore {
     /// scanner publication.  The guard remains in the context's lease table,
     /// so a local movement writer cannot pass the peer while its authoritative
     /// PUT is in flight.
-    pub async fn acquire_scanner_publication_lease(
+    pub fn acquire_scanner_publication_lease(
         &self,
         expected_generation: u64,
         ttl: std::time::Duration,
-    ) -> Result<(Uuid, u64)> {
+    ) -> futures::future::BoxFuture<'_, Result<(Uuid, u64)>> {
         self.acquire_scanner_publication_lease_with_purpose(expected_generation, ttl, false)
-            .await
     }
 
-    pub async fn acquire_scanner_publication_lease_with_purpose(
+    pub fn acquire_scanner_publication_lease_with_purpose(
         &self,
         expected_generation: u64,
         ttl: std::time::Duration,
         observational_only: bool,
-    ) -> Result<(Uuid, u64)> {
-        if ttl != crate::runtime::instance::SCANNER_PUBLICATION_LEASE_TTL {
-            return Err(Error::other("scanner publication lease TTL is not supported"));
-        }
+    ) -> futures::future::BoxFuture<'_, Result<(Uuid, u64)>> {
+        Box::pin(async move {
+            if ttl != crate::runtime::instance::SCANNER_PUBLICATION_LEASE_TTL {
+                return Err(Error::other("scanner publication lease TTL is not supported"));
+            }
 
-        let purpose = if observational_only {
-            ScannerPublicationLeasePurpose::Observational
-        } else {
-            ScannerPublicationLeasePurpose::Authoritative
-        };
-        // Both purposes fence data movement only. An ordinary namespace commit
-        // on this node is not a reason to withhold the lease: the bucket it
-        // writes is shaded for the coordinator's next cycle, and a commit
-        // pending at every lease attempt would otherwise keep a continuously
-        // written peer from ever granting one (rustfs/rustfs#8305). The
-        // namespace generation is still recorded on an authoritative lease
-        // for diagnostics, and generation exhaustion still fails closed.
-        let observed_namespace_generation = self.scanner_namespace_mutation_generation();
-        let operation_gate = self.ctx.data_movement_operation_gate();
-        let operation_guard = operation_gate.read_owned().await;
-        if self.ctx.data_movement_generation_exhausted()
-            || self.ctx.data_movement_operation_epoch_exhausted()
-            || self.ctx.data_movement_generation() != expected_generation
-            || observed_namespace_generation == u64::MAX
-        {
-            return Err(Error::other("scanner publication lease generation is stale"));
-        }
-        if self.scanner_data_movement_snapshot_locked().await.1 {
-            return Err(Error::other("scanner publication lease is blocked by data movement"));
-        }
+            let purpose = if observational_only {
+                ScannerPublicationLeasePurpose::Observational
+            } else {
+                ScannerPublicationLeasePurpose::Authoritative
+            };
+            // Both purposes fence data movement only. An ordinary namespace commit
+            // on this node is not a reason to withhold the lease: the bucket it
+            // writes is shaded for the coordinator's next cycle, and a commit
+            // pending at every lease attempt would otherwise keep a continuously
+            // written peer from ever granting one (rustfs/rustfs#8305). The
+            // namespace generation is still recorded on an authoritative lease
+            // for diagnostics, and generation exhaustion still fails closed.
+            let observed_namespace_generation = self.scanner_namespace_mutation_generation();
+            let operation_gate = self.ctx.data_movement_operation_gate();
+            let operation_guard = operation_gate.read_owned().await;
+            if self.ctx.data_movement_generation_exhausted()
+                || self.ctx.data_movement_operation_epoch_exhausted()
+                || self.ctx.data_movement_generation() != expected_generation
+                || observed_namespace_generation == u64::MAX
+            {
+                return Err(Error::other("scanner publication lease generation is stale"));
+            }
+            if self.scanner_data_movement_snapshot_locked().await.1 {
+                return Err(Error::other("scanner publication lease is blocked by data movement"));
+            }
 
-        let namespace_generation = (!observational_only).then_some(observed_namespace_generation);
+            let namespace_generation = (!observational_only).then_some(observed_namespace_generation);
 
-        let token = Uuid::new_v4();
-        let expires_at = tokio::time::Instant::now() + ttl;
-        if !self
-            .ctx
-            .install_scanner_publication_lease(
-                token,
-                expires_at,
-                expected_generation,
-                namespace_generation,
-                purpose,
-                operation_guard,
-            )
-            .await
-        {
-            return Err(Error::other("scanner publication lease capacity is exhausted"));
-        }
+            let token = Uuid::new_v4();
+            let expires_at = tokio::time::Instant::now() + ttl;
+            if !self
+                .ctx
+                .install_scanner_publication_lease(
+                    token,
+                    expires_at,
+                    expected_generation,
+                    namespace_generation,
+                    purpose,
+                    operation_guard,
+                )
+                .await
+            {
+                return Err(Error::other("scanner publication lease capacity is exhausted"));
+            }
 
-        let context = Arc::clone(&self.ctx);
-        tokio::spawn(async move {
-            tokio::time::sleep_until(expires_at).await;
-            context.expire_scanner_publication_lease(token, expires_at).await;
-        });
-        Ok((token, expected_generation))
+            let context = Arc::clone(&self.ctx);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(expires_at).await;
+                context.expire_scanner_publication_lease(token, expires_at).await;
+            });
+            Ok((token, expected_generation))
+        })
     }
 
-    pub async fn release_scanner_publication_lease(&self, token: Uuid) -> bool {
-        self.ctx.remove_scanner_publication_lease(token).await
+    pub fn release_scanner_publication_lease(&self, token: Uuid) -> futures::future::BoxFuture<'_, bool> {
+        Box::pin(async move { self.ctx.remove_scanner_publication_lease(token).await })
     }
 
     /// Revalidate a previously acquired remote publication lease immediately
@@ -1337,43 +1420,49 @@ impl ECStore {
     /// guard makes the movement snapshot and token lookup one storage-owned
     /// admission; a restarted context has no old token and therefore fails
     /// closed even if its generation counter has returned to zero.
-    pub async fn validate_scanner_publication_lease(&self, token: Uuid, expected_generation: u64) -> Result<()> {
+    pub fn validate_scanner_publication_lease(
+        &self,
+        token: Uuid,
+        expected_generation: u64,
+    ) -> futures::future::BoxFuture<'_, Result<()>> {
         self.validate_scanner_publication_lease_with_purpose(token, expected_generation, false)
-            .await
     }
 
-    pub async fn validate_scanner_publication_lease_with_purpose(
+    pub fn validate_scanner_publication_lease_with_purpose(
         &self,
         token: Uuid,
         expected_generation: u64,
         observational_only: bool,
-    ) -> Result<()> {
-        let expected_purpose = if observational_only {
-            ScannerPublicationLeasePurpose::Observational
-        } else {
-            ScannerPublicationLeasePurpose::Authoritative
-        };
-        let _operation_guard = self
-            .acquire_scanner_publication_lease_guard_with_target(token, None, true, Some(expected_purpose))
-            .await?;
-        if self.ctx.data_movement_generation_exhausted()
-            || self.ctx.data_movement_operation_epoch_exhausted()
-            || self.ctx.data_movement_generation() != expected_generation
-        {
-            return Err(Error::other("scanner publication lease generation is stale"));
-        }
-        if self.scanner_data_movement_snapshot_locked().await.1 {
-            return Err(Error::other("scanner publication lease is blocked by data movement"));
-        }
-        let Some((lease_generation, _, _)) = self.ctx.scanner_publication_lease_generations(token).await else {
-            return Err(Error::other("scanner publication lease is unknown or expired"));
-        };
-        // Ordinary namespace commits neither block nor stale a lease; only the
-        // movement generation and generation exhaustion do.
-        if lease_generation != self.ctx.data_movement_generation() || self.scanner_namespace_mutation_generation() == u64::MAX {
-            return Err(Error::other("scanner publication lease generation is stale"));
-        }
-        Ok(())
+    ) -> futures::future::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let expected_purpose = if observational_only {
+                ScannerPublicationLeasePurpose::Observational
+            } else {
+                ScannerPublicationLeasePurpose::Authoritative
+            };
+            let _operation_guard = self
+                .acquire_scanner_publication_lease_guard_with_target(token, None, true, Some(expected_purpose))
+                .await?;
+            if self.ctx.data_movement_generation_exhausted()
+                || self.ctx.data_movement_operation_epoch_exhausted()
+                || self.ctx.data_movement_generation() != expected_generation
+            {
+                return Err(Error::other("scanner publication lease generation is stale"));
+            }
+            if self.scanner_data_movement_snapshot_locked().await.1 {
+                return Err(Error::other("scanner publication lease is blocked by data movement"));
+            }
+            let Some((lease_generation, _, _)) = self.ctx.scanner_publication_lease_generations(token).await else {
+                return Err(Error::other("scanner publication lease is unknown or expired"));
+            };
+            // Ordinary namespace commits neither block nor stale a lease; only the
+            // movement generation and generation exhaustion do.
+            if lease_generation != self.ctx.data_movement_generation() || self.scanner_namespace_mutation_generation() == u64::MAX
+            {
+                return Err(Error::other("scanner publication lease generation is stale"));
+            }
+            Ok(())
+        })
     }
 
     /// Acquire the target-side read guard bound to a previously granted lease.
@@ -1381,33 +1470,37 @@ impl ECStore {
     /// the complete rename/write operation.  A lease token is process-owned;
     /// restart, expiry, generation changes, or blocked movement all reject it
     /// before the target disk is touched.
-    pub async fn acquire_scanner_publication_lease_guard(
+    pub fn acquire_scanner_publication_lease_guard(
         &self,
         token: Uuid,
-    ) -> Result<Arc<tokio::sync::OwnedRwLockReadGuard<()>>> {
-        self.acquire_scanner_publication_lease_guard_with_target(
-            token,
-            None,
-            false,
-            Some(ScannerPublicationLeasePurpose::Authoritative),
-        )
-        .await
+    ) -> futures::future::BoxFuture<'_, Result<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>> {
+        Box::pin(async move {
+            self.acquire_scanner_publication_lease_guard_with_target(
+                token,
+                None,
+                false,
+                Some(ScannerPublicationLeasePurpose::Authoritative),
+            )
+            .await
+        })
     }
 
-    pub async fn acquire_scanner_publication_lease_guard_for_rename(
-        &self,
+    pub fn acquire_scanner_publication_lease_guard_for_rename<'a>(
+        &'a self,
         token: Uuid,
-        volume: &str,
-        path: &str,
-    ) -> Result<Arc<tokio::sync::OwnedRwLockReadGuard<()>>> {
-        let target = format!(
-            "{}/{}",
-            crate::disk::BUCKET_META_PREFIX,
-            rustfs_data_usage::DATA_USAGE_OBSERVED_OBJECT_NAME
-        );
-        let target = (volume == RUSTFS_META_BUCKET && path == target).then_some((volume, path));
-        self.acquire_scanner_publication_lease_guard_with_target(token, target, false, None)
-            .await
+        volume: &'a str,
+        path: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>> {
+        Box::pin(async move {
+            let target = format!(
+                "{}/{}",
+                crate::disk::BUCKET_META_PREFIX,
+                rustfs_data_usage::DATA_USAGE_OBSERVED_OBJECT_NAME
+            );
+            let target = (volume == RUSTFS_META_BUCKET && path == target).then_some((volume, path));
+            self.acquire_scanner_publication_lease_guard_with_target(token, target, false, None)
+                .await
+        })
     }
 
     async fn acquire_scanner_publication_lease_guard_with_target(
@@ -1555,7 +1648,7 @@ impl ECStore {
         data: &mut PutObjReader,
         opts: &ObjectOptions,
     ) -> Result<(ObjectInfo, Option<crate::disk::OldCurrentSize>)> {
-        let result = self.handle_put_object(bucket, object, data, opts).await;
+        let result = box_store_handler(move || self.handle_put_object(bucket, object, data, opts)).await;
         if result.is_ok() {
             list_objects::observe_scanner_namespace_mutations(bucket, 1);
         }
@@ -1573,11 +1666,12 @@ impl ECStore {
         src_opts: &ObjectOptions,
         dst_opts: &ObjectOptions,
     ) -> Result<(ObjectInfo, Option<crate::disk::OldCurrentSize>)> {
-        let (oi, old_current_size) = box_copy_object_handler(move || {
+        let (oi, old_current_size) = box_store_handler(move || {
             self.handle_copy_object(src_bucket, src_object, dst_bucket, dst_object, src_info, src_opts, dst_opts)
         })
         .await?;
-        let result = Box::pin(enqueue_transition_after_write(self, Ok(oi), LcEventSrc::S3CopyObject, dst_opts))
+        let result = enqueue_transition_after_write(self, Ok(oi), LcEventSrc::S3CopyObject, dst_opts)
+            .boxed()
             .await
             .map(|oi| (oi, old_current_size));
         if result.is_ok() {
@@ -1604,7 +1698,7 @@ impl BucketOperations for ECStore {
 
     #[instrument(level = "trace", skip(self))]
     async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
-        Box::pin(self.handle_make_bucket(bucket, opts)).await
+        self.handle_make_bucket(bucket, opts).await
     }
 
     #[instrument(level = "trace", skip(self))]
@@ -1617,15 +1711,17 @@ impl BucketOperations for ECStore {
     }
     #[instrument(level = "trace", skip(self))]
     async fn delete_bucket(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
-        Box::pin(self.handle_delete_bucket(bucket, opts)).await
+        self.handle_delete_bucket(bucket, opts).await
     }
 }
 
-// Keep the large inherent COPY future out of the trait wrapper's polling frame.
+// Keep large inherent store futures out of wrapper polling frames.
 #[inline(never)]
-fn box_copy_object_handler<F>(make_future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>>
+fn box_store_handler<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
 where
-    F: std::future::Future,
+    F: std::future::Future + Send + 'a,
 {
     Box::pin(make_future())
 }
@@ -1641,6 +1737,10 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
 
     async fn get_object_info(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.handle_get_object_info(bucket, object, opts).await
+    }
+
+    async fn try_confirm_objects_absent(&self, bucket: &str, objects: &[&str]) -> bool {
+        self.try_confirm_metadata_absent(bucket, objects).await
     }
 
     async fn get_object_info_for_delete(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
@@ -1881,8 +1981,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
         data: &mut PutObjReader,
         opts: &ObjectOptions,
     ) -> Result<PartInfo> {
-        self.handle_put_object_part(bucket, object, upload_id, part_id, data, opts)
-            .await
+        box_store_handler(move || self.handle_put_object_part(bucket, object, upload_id, part_id, data, opts)).await
     }
 
     #[instrument(level = "trace", skip(self))]
@@ -2020,6 +2119,11 @@ impl crate::storage_api_contracts::admin::StorageAdminApi for ECStore {
     #[instrument(skip(self))]
     fn set_drive_counts(&self) -> Vec<usize> {
         self.handle_set_drive_counts()
+    }
+
+    fn locked_erasure_policy(&self) -> Option<(usize, usize, usize)> {
+        self.locked_erasure_policy()
+            .map(|policy| (policy.stripe_width, policy.standard_parity, policy.rrs_parity))
     }
 }
 

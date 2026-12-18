@@ -20,282 +20,297 @@ use crate::storage::storage_api::rpc_consumer::node_service::{
     DiskError, StoragePeerS3ClientExt as _, decode_heal_bucket_rpc_options, reload_bucket_metadata,
     remove_bucket_metadata_if_absent,
 };
+use futures::future::BoxFuture;
 use rustfs_protos::proto_gen::node_service::*;
 use tonic::{Request, Response, Status};
 use tracing::debug;
 use uuid::Uuid;
 
 impl NodeService {
-    pub(super) async fn handle_delete_bucket_metadata(
-        &self,
+    pub(super) fn handle_delete_bucket_metadata<'a>(
+        &'a self,
         request: Request<DeleteBucketMetadataRequest>,
-    ) -> Result<Response<DeleteBucketMetadataResponse>, Status> {
-        let request = request.into_inner();
-        let bucket = request.bucket;
-        if bucket.is_empty() {
-            return Ok(Response::new(DeleteBucketMetadataResponse {
-                success: false,
-                error_info: Some("bucket name is missing".to_string()),
-            }));
-        }
+    ) -> BoxFuture<'a, Result<Response<DeleteBucketMetadataResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            let bucket = request.bucket;
+            if bucket.is_empty() {
+                return Ok(Response::new(DeleteBucketMetadataResponse {
+                    success: false,
+                    error_info: Some("bucket name is missing".to_string()),
+                }));
+            }
 
-        // Drop the bucket's cached metadata only if the namespace is still
-        // absent. A delayed delete notification must not erase metadata for a
-        // same-name bucket that has already been recreated.
-        let Some(store) = self.resolve_object_store() else {
-            return Ok(Response::new(DeleteBucketMetadataResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-            }));
-        };
-        match remove_bucket_metadata_if_absent(store, &bucket).await {
-            Ok(_) => Ok(Response::new(DeleteBucketMetadataResponse {
-                success: true,
-                error_info: None,
-            })),
-            Err(err) => Ok(Response::new(DeleteBucketMetadataResponse {
-                success: false,
-                error_info: Some(err.to_string()),
-            })),
-        }
-    }
-
-    pub(super) async fn handle_load_bucket_metadata(
-        &self,
-        request: Request<LoadBucketMetadataRequest>,
-    ) -> Result<Response<LoadBucketMetadataResponse>, Status> {
-        let request = request.into_inner();
-        let scanner_maintenance_change = request.scanner_maintenance_change;
-        let bucket = request.bucket;
-        if bucket.is_empty() {
-            return Ok(Response::new(LoadBucketMetadataResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("bucket name is missing".to_string()),
-            }));
-        }
-
-        let Some(store) = self.resolve_object_store() else {
-            return Ok(Response::new(LoadBucketMetadataResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
-        };
-
-        match reload_bucket_metadata(store, &bucket).await {
-            Ok(()) => {
-                if scanner_maintenance_change {
-                    rustfs_scanner::record_scanner_maintenance_change(&bucket);
-                }
-                Ok(Response::new(LoadBucketMetadataResponse {
-                    error_code: None,
+            // Drop the bucket's cached metadata only if the namespace is still
+            // absent. A delayed delete notification must not erase metadata for a
+            // same-name bucket that has already been recreated.
+            let Some(store) = self.resolve_object_store() else {
+                return Ok(Response::new(DeleteBucketMetadataResponse {
+                    success: false,
+                    error_info: Some("errServerNotInitialized".to_string()),
+                }));
+            };
+            match remove_bucket_metadata_if_absent(store, &bucket).await {
+                Ok(_) => Ok(Response::new(DeleteBucketMetadataResponse {
                     success: true,
                     error_info: None,
-                }))
-            }
-            Err(err) => Ok(Response::new(LoadBucketMetadataResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            })),
-        }
-    }
-
-    pub(super) async fn handle_delete_bucket(
-        &self,
-        request: Request<DeleteBucketRequest>,
-    ) -> Result<Response<DeleteBucketResponse>, Status> {
-        debug!("delete bucket");
-
-        let request = request.into_inner();
-        let options = if request.options.is_empty() {
-            DeleteBucketOptions::default()
-        } else {
-            match serde_json::from_str::<DeleteBucketOptions>(&request.options) {
-                Ok(options) => options,
-                Err(err) => {
-                    return Ok(Response::new(DeleteBucketResponse {
-                        success: false,
-                        error: Some(DiskError::other(format!("decode DeleteBucketOptions failed: {err}")).into()),
-                    }));
-                }
-            }
-        };
-        match self.local_peer.delete_bucket(&request.bucket, &options).await {
-            Ok(_) => Ok(Response::new(DeleteBucketResponse {
-                success: true,
-                error: None,
-            })),
-            Err(err) => Ok(Response::new(DeleteBucketResponse {
-                success: false,
-                error: Some(err.into()),
-            })),
-        }
-    }
-
-    pub(super) async fn handle_get_bucket_info(
-        &self,
-        request: Request<GetBucketInfoRequest>,
-    ) -> Result<Response<GetBucketInfoResponse>, Status> {
-        debug!("get bucket info");
-
-        let request = request.into_inner();
-        let options = match serde_json::from_str::<BucketOptions>(&request.options) {
-            Ok(options) => options,
-            Err(err) => {
-                return Ok(Response::new(GetBucketInfoResponse {
+                })),
+                Err(err) => Ok(Response::new(DeleteBucketMetadataResponse {
                     success: false,
-                    bucket_info: String::new(),
-                    error: Some(DiskError::other(format!("decode BucketOptions failed: {err}")).into()),
+                    error_info: Some(err.to_string()),
+                })),
+            }
+        })
+    }
+
+    pub(super) fn handle_load_bucket_metadata<'a>(
+        &'a self,
+        request: Request<LoadBucketMetadataRequest>,
+    ) -> BoxFuture<'a, Result<Response<LoadBucketMetadataResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            let scanner_maintenance_change = request.scanner_maintenance_change;
+            let bucket = request.bucket;
+            if bucket.is_empty() {
+                return Ok(Response::new(LoadBucketMetadataResponse {
+                    error_code: None,
+                    success: false,
+                    error_info: Some("bucket name is missing".to_string()),
                 }));
             }
-        };
-        match self.local_peer.get_bucket_info(&request.bucket, &options).await {
-            Ok(bucket_info) => {
-                let bucket_info = match serde_json::to_string(&bucket_info) {
-                    Ok(bucket_info) => bucket_info,
+
+            let Some(store) = self.resolve_object_store() else {
+                return Ok(Response::new(LoadBucketMetadataResponse {
+                    success: false,
+                    error_info: Some("errServerNotInitialized".to_string()),
+                    error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
+                }));
+            };
+
+            match reload_bucket_metadata(store, &bucket).await {
+                Ok(()) => {
+                    if scanner_maintenance_change {
+                        rustfs_scanner::record_scanner_maintenance_change(&bucket);
+                    }
+                    Ok(Response::new(LoadBucketMetadataResponse {
+                        error_code: None,
+                        success: true,
+                        error_info: None,
+                    }))
+                }
+                Err(err) => Ok(Response::new(LoadBucketMetadataResponse {
+                    error_code: None,
+                    success: false,
+                    error_info: Some(err.to_string()),
+                })),
+            }
+        })
+    }
+
+    pub(super) fn handle_delete_bucket<'a>(
+        &'a self,
+        request: Request<DeleteBucketRequest>,
+    ) -> BoxFuture<'a, Result<Response<DeleteBucketResponse>, Status>> {
+        Box::pin(async move {
+            debug!("delete bucket");
+
+            let request = request.into_inner();
+            let options = if request.options.is_empty() {
+                DeleteBucketOptions::default()
+            } else {
+                match serde_json::from_str::<DeleteBucketOptions>(&request.options) {
+                    Ok(options) => options,
                     Err(err) => {
-                        return Ok(Response::new(GetBucketInfoResponse {
+                        return Ok(Response::new(DeleteBucketResponse {
                             success: false,
-                            bucket_info: String::new(),
-                            error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                            error: Some(DiskError::other(format!("decode DeleteBucketOptions failed: {err}")).into()),
                         }));
                     }
-                };
-
-                Ok(Response::new(GetBucketInfoResponse {
+                }
+            };
+            match self.local_peer.delete_bucket(&request.bucket, &options).await {
+                Ok(_) => Ok(Response::new(DeleteBucketResponse {
                     success: true,
-                    bucket_info,
-                    error: None,
-                }))
-            }
-
-            Err(err) => Ok(Response::new(GetBucketInfoResponse {
-                success: false,
-                bucket_info: String::new(),
-                error: Some(err.into()),
-            })),
-        }
-    }
-
-    pub(super) async fn handle_make_bucket(
-        &self,
-        request: Request<MakeBucketRequest>,
-    ) -> Result<Response<MakeBucketResponse>, Status> {
-        debug!("make bucket");
-
-        let request = request.into_inner();
-        let options = match serde_json::from_str::<MakeBucketOptions>(&request.options) {
-            Ok(options) => options,
-            Err(err) => {
-                return Ok(Response::new(MakeBucketResponse {
-                    success: false,
-                    error: Some(DiskError::other(format!("decode MakeBucketOptions failed: {err}")).into()),
-                }));
-            }
-        };
-        match self.local_peer.make_bucket(&request.name, &options).await {
-            Ok(_) => Ok(Response::new(MakeBucketResponse {
-                success: true,
-                error: None,
-            })),
-            Err(err) => Ok(Response::new(MakeBucketResponse {
-                success: false,
-                error: Some(err.into()),
-            })),
-        }
-    }
-
-    pub(super) async fn handle_list_bucket(
-        &self,
-        request: Request<ListBucketRequest>,
-    ) -> Result<Response<ListBucketResponse>, Status> {
-        debug!("list bucket");
-
-        let request = request.into_inner();
-        let options = match serde_json::from_str::<BucketOptions>(&request.options) {
-            Ok(options) => options,
-            Err(err) => {
-                return Ok(Response::new(ListBucketResponse {
-                    success: false,
-                    bucket_infos: Vec::new(),
-                    error: Some(DiskError::other(format!("decode BucketOptions failed: {err}")).into()),
-                }));
-            }
-        };
-        match self.local_peer.list_bucket(&options).await {
-            Ok(bucket_infos) => match encode_bucket_infos(&bucket_infos) {
-                Ok(bucket_infos) => Ok(Response::new(ListBucketResponse {
-                    success: true,
-                    bucket_infos,
                     error: None,
                 })),
+                Err(err) => Ok(Response::new(DeleteBucketResponse {
+                    success: false,
+                    error: Some(err.into()),
+                })),
+            }
+        })
+    }
+
+    pub(super) fn handle_get_bucket_info<'a>(
+        &'a self,
+        request: Request<GetBucketInfoRequest>,
+    ) -> BoxFuture<'a, Result<Response<GetBucketInfoResponse>, Status>> {
+        Box::pin(async move {
+            debug!("get bucket info");
+
+            let request = request.into_inner();
+            let options = match serde_json::from_str::<BucketOptions>(&request.options) {
+                Ok(options) => options,
+                Err(err) => {
+                    return Ok(Response::new(GetBucketInfoResponse {
+                        success: false,
+                        bucket_info: String::new(),
+                        error: Some(DiskError::other(format!("decode BucketOptions failed: {err}")).into()),
+                    }));
+                }
+            };
+            match self.local_peer.get_bucket_info(&request.bucket, &options).await {
+                Ok(bucket_info) => {
+                    let bucket_info = match serde_json::to_string(&bucket_info) {
+                        Ok(bucket_info) => bucket_info,
+                        Err(err) => {
+                            return Ok(Response::new(GetBucketInfoResponse {
+                                success: false,
+                                bucket_info: String::new(),
+                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
+                            }));
+                        }
+                    };
+
+                    Ok(Response::new(GetBucketInfoResponse {
+                        success: true,
+                        bucket_info,
+                        error: None,
+                    }))
+                }
+
+                Err(err) => Ok(Response::new(GetBucketInfoResponse {
+                    success: false,
+                    bucket_info: String::new(),
+                    error: Some(err.into()),
+                })),
+            }
+        })
+    }
+
+    pub(super) fn handle_make_bucket<'a>(
+        &'a self,
+        request: Request<MakeBucketRequest>,
+    ) -> BoxFuture<'a, Result<Response<MakeBucketResponse>, Status>> {
+        Box::pin(async move {
+            debug!("make bucket");
+
+            let request = request.into_inner();
+            let options = match serde_json::from_str::<MakeBucketOptions>(&request.options) {
+                Ok(options) => options,
+                Err(err) => {
+                    return Ok(Response::new(MakeBucketResponse {
+                        success: false,
+                        error: Some(DiskError::other(format!("decode MakeBucketOptions failed: {err}")).into()),
+                    }));
+                }
+            };
+            match self.local_peer.make_bucket(&request.name, &options).await {
+                Ok(_) => Ok(Response::new(MakeBucketResponse {
+                    success: true,
+                    error: None,
+                })),
+                Err(err) => Ok(Response::new(MakeBucketResponse {
+                    success: false,
+                    error: Some(err.into()),
+                })),
+            }
+        })
+    }
+
+    pub(super) fn handle_list_bucket<'a>(
+        &'a self,
+        request: Request<ListBucketRequest>,
+    ) -> BoxFuture<'a, Result<Response<ListBucketResponse>, Status>> {
+        Box::pin(async move {
+            debug!("list bucket");
+
+            let request = request.into_inner();
+            let options = match serde_json::from_str::<BucketOptions>(&request.options) {
+                Ok(options) => options,
+                Err(err) => {
+                    return Ok(Response::new(ListBucketResponse {
+                        success: false,
+                        bucket_infos: Vec::new(),
+                        error: Some(DiskError::other(format!("decode BucketOptions failed: {err}")).into()),
+                    }));
+                }
+            };
+            match self.local_peer.list_bucket(&options).await {
+                Ok(bucket_infos) => match encode_bucket_infos(&bucket_infos) {
+                    Ok(bucket_infos) => Ok(Response::new(ListBucketResponse {
+                        success: true,
+                        bucket_infos,
+                        error: None,
+                    })),
+                    Err(err) => Ok(Response::new(ListBucketResponse {
+                        success: false,
+                        bucket_infos: Vec::new(),
+                        error: Some(err.into()),
+                    })),
+                },
+
                 Err(err) => Ok(Response::new(ListBucketResponse {
                     success: false,
                     bucket_infos: Vec::new(),
                     error: Some(err.into()),
                 })),
-            },
-
-            Err(err) => Ok(Response::new(ListBucketResponse {
-                success: false,
-                bucket_infos: Vec::new(),
-                error: Some(err.into()),
-            })),
-        }
+            }
+        })
     }
 
-    pub(super) async fn handle_heal_bucket(
-        &self,
+    pub(super) fn handle_heal_bucket<'a>(
+        &'a self,
         request: Request<HealBucketRequest>,
-    ) -> Result<Response<HealBucketResponse>, Status> {
-        debug!("heal bucket");
-        let request = request.into_inner();
-        let (options, fenced_pools) = match decode_heal_bucket_rpc_options(&request.options) {
-            Ok(options) => options,
-            Err(err) => {
-                return Ok(Response::new(HealBucketResponse {
-                    success: false,
-                    error: Some(DiskError::other(format!("decode HealOpts failed: {err}")).into()),
-                }));
-            }
-        };
-
-        let result = if request.bucket_incarnation_id.is_empty() {
-            self.local_peer
-                .heal_bucket_with_fence(&request.bucket, &options, &fenced_pools)
-                .await
-        } else {
-            let expected = Uuid::from_slice(&request.bucket_incarnation_id)
-                .ok()
-                .filter(|id| !id.is_nil())
-                .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
-            let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
-                return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
+    ) -> BoxFuture<'a, Result<Response<HealBucketResponse>, Status>> {
+        Box::pin(async move {
+            debug!("heal bucket");
+            let request = request.into_inner();
+            let (options, fenced_pools) = match decode_heal_bucket_rpc_options(&request.options) {
+                Ok(options) => options,
+                Err(err) => {
+                    return Ok(Response::new(HealBucketResponse {
+                        success: false,
+                        error: Some(DiskError::other(format!("decode HealOpts failed: {err}")).into()),
+                    }));
+                }
             };
-            store
-                .heal_local_bucket_at_incarnation(
-                    &request.bucket,
-                    expected,
-                    &options,
-                    fenced_pools,
-                    self.local_peer.pools.clone(),
-                )
-                .await
-                .map_err(|error| DiskError::other(error.to_string()))
-        };
-        match result {
-            Ok(_) => Ok(Response::new(HealBucketResponse {
-                success: true,
-                error: None,
-            })),
 
-            Err(err) => Ok(Response::new(HealBucketResponse {
-                success: false,
-                error: Some(err.into()),
-            })),
-        }
+            let result = if request.bucket_incarnation_id.is_empty() {
+                self.local_peer
+                    .heal_bucket_with_fence(&request.bucket, &options, &fenced_pools)
+                    .await
+            } else {
+                let expected = Uuid::from_slice(&request.bucket_incarnation_id)
+                    .ok()
+                    .filter(|id| !id.is_nil())
+                    .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
+                let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
+                    return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
+                };
+                store
+                    .heal_local_bucket_at_incarnation(
+                        &request.bucket,
+                        expected,
+                        &options,
+                        fenced_pools,
+                        self.local_peer.pools.clone(),
+                    )
+                    .await
+                    .map_err(|error| DiskError::other(error.to_string()))
+            };
+            match result {
+                Ok(_) => Ok(Response::new(HealBucketResponse {
+                    success: true,
+                    error: None,
+                })),
+
+                Err(err) => Ok(Response::new(HealBucketResponse {
+                    success: false,
+                    error: Some(err.into()),
+                })),
+            }
+        })
     }
 }
 

@@ -669,6 +669,7 @@ async fn select_parity(server: RustFSServer) {
     for (name, sse) in [(SELECT_FIXTURE_KEY, false), ("encrypted.csv", true)] {
         let headers = if sse { request_headers.as_slice() } else { &[] };
         let (parts, body) = select_wire(&server, name, SELECT_REQUEST, headers, root).await;
+        assert_eq!(parts.headers.get_all(http::header::CONTENT_TYPE).iter().count(), 1);
         assert_eq!(
             parts.headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
             Some("application/vnd.amazon.event-stream")
@@ -696,6 +697,7 @@ async fn select_parity(server: RustFSServer) {
     }
 
     let (parts, body) = select_wire(&server, "large.csv", SELECT_REQUEST, &[], root).await;
+    assert_eq!(parts.headers.get_all(http::header::CONTENT_TYPE).iter().count(), 1);
     assert_eq!(
         parts.headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
         Some("application/vnd.amazon.event-stream")

@@ -24,6 +24,7 @@ use crate::storage::storage_api::rpc_consumer::nixl_read::{
     Disk, DiskAPI as _, NIXL_BYTES_HEADER, NIXL_METADATA_HEADER, WRITE_FILE_NIXL_PATH, check_and_record_signed_rpc_nonce,
     find_local_disk_by_ref_for_rpc,
 };
+use futures::future::BoxFuture;
 use http::{HeaderValue, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use rustfs_io_metrics::internode_metrics::{INTERNODE_OPERATION_PUT_FILE_STREAM, INTERNODE_TRANSPORT_BACKEND_RDMA};
@@ -53,8 +54,8 @@ pub(crate) fn nixl_server() -> Option<Arc<rustfs_nixl::NixlServer>> {
 /// writer writes its trailing sub-alignment bytes only on shutdown, so a
 /// segment closed with a flush loses its tail (as the TCP put-file path,
 /// this shuts the writer down).
-async fn finish_segment_file<W: AsyncWrite + Unpin>(file: &mut W) -> std::io::Result<()> {
-    file.shutdown().await
+fn finish_segment_file<'a, W: AsyncWrite + Unpin + Send + 'a>(file: &'a mut W) -> BoxFuture<'a, std::io::Result<()>> {
+    Box::pin(async move { file.shutdown().await })
 }
 
 const EVENT_NIXL_INTERNODE_READ: &str = "nixl_internode_read";
@@ -200,94 +201,96 @@ fn validate_final_write_size(
     Ok(())
 }
 
-pub(crate) async fn handle_read_file_nixl(req: Request<Incoming>) -> Response<Body> {
-    let query: NixlReadQuery = match serde_urlencoded::from_str(req.uri().query().unwrap_or_default()) {
-        Ok(query) => query,
-        Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_query", error),
-    };
-    let Some(server) = nixl_server() else {
-        return reply(StatusCode::SERVICE_UNAVAILABLE, "nixl transport is not running on this node");
-    };
+pub(crate) fn handle_read_file_nixl(req: Request<Incoming>) -> BoxFuture<'static, Response<Body>> {
+    Box::pin(async move {
+        let query: NixlReadQuery = match serde_urlencoded::from_str(req.uri().query().unwrap_or_default()) {
+            Ok(query) => query,
+            Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_query", error),
+        };
+        let Some(server) = nixl_server() else {
+            return reply(StatusCode::SERVICE_UNAVAILABLE, "nixl transport is not running on this node");
+        };
 
-    // The metadata travels unsigned in a header; require it and bind it to the
-    // signed digest so neither a replayed request nor a stripped header can
-    // redirect the transfer to another endpoint or an S3 client registration.
-    let (metadata, expected_digest) = match extract_verified_metadata(req.headers(), &query.nixl_agent, &query.nixl_md) {
-        Ok(verified) => verified,
-        Err(refusal) => return refusal.into_response(),
-    };
-    let token = match RdmaToken::for_internode(&query.nixl_agent, metadata, expected_digest, &query.nixl_buffer) {
-        Ok(token) => token,
-        Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_nixl_token", error),
-    };
-    if query.length == 0 || query.length as u64 > token.buffer_len || query.length > server.chunk_bytes() {
-        return refuse(StatusCode::BAD_REQUEST, "bad_length", query.length);
-    }
+        // The metadata travels unsigned in a header; require it and bind it to the
+        // signed digest so neither a replayed request nor a stripped header can
+        // redirect the transfer to another endpoint or an S3 client registration.
+        let (metadata, expected_digest) = match extract_verified_metadata(req.headers(), &query.nixl_agent, &query.nixl_md) {
+            Ok(verified) => verified,
+            Err(refusal) => return refusal.into_response(),
+        };
+        let token = match RdmaToken::for_internode(&query.nixl_agent, metadata, expected_digest, &query.nixl_buffer) {
+            Ok(token) => token,
+            Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_nixl_token", error),
+        };
+        if query.length == 0 || query.length as u64 > token.buffer_len || query.length > server.chunk_bytes() {
+            return refuse(StatusCode::BAD_REQUEST, "bad_length", query.length);
+        }
 
-    let disk = match find_local_disk_by_ref_for_rpc(&query.disk).await {
-        Ok(Some(disk)) => disk,
-        Ok(None) => return refuse(StatusCode::BAD_REQUEST, "disk_not_found", &query.disk),
-        Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "background storage admission deferred"),
-    };
-    let Disk::Local(local) = disk.as_ref() else {
-        return refuse(StatusCode::BAD_REQUEST, "disk_not_local", &query.disk);
-    };
-    let path = match local.get_object_path_if_local(&query.volume, &query.path) {
-        Ok(path) => path,
-        Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_path", error),
-    };
+        let disk = match find_local_disk_by_ref_for_rpc(&query.disk).await {
+            Ok(Some(disk)) => disk,
+            Ok(None) => return refuse(StatusCode::BAD_REQUEST, "disk_not_found", &query.disk),
+            Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "background storage admission deferred"),
+        };
+        let Disk::Local(local) = disk.as_ref() else {
+            return refuse(StatusCode::BAD_REQUEST, "disk_not_local", &query.disk);
+        };
+        let path = match local.get_object_path_if_local(&query.volume, &query.path) {
+            Ok(path) => path,
+            Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_path", error),
+        };
 
-    let chunk = match server.reserve(STAGING_WAIT).await {
-        Ok(chunk) => chunk,
-        Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "staging_exhausted", error),
-    };
-    let (offset, length, key) = (query.offset, query.length, query.path.clone());
-    let read = tokio::task::spawn_blocking(move || -> std::io::Result<rustfs_nixl::StagingChunk> {
-        use std::os::unix::fs::FileExt;
-        let mut chunk = chunk;
-        let file = super::open_shard_contained(&path, &key)?;
-        let spare = chunk.spare_mut().map_err(std::io::Error::other)?;
-        let dst = &mut spare[..length];
-        let mut filled = 0;
-        while filled < dst.len() {
-            let n = file.read_at(&mut dst[filled..], offset + filled as u64)?;
-            if n == 0 {
-                break;
+        let chunk = match server.reserve(STAGING_WAIT).await {
+            Ok(chunk) => chunk,
+            Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "staging_exhausted", error),
+        };
+        let (offset, length, key) = (query.offset, query.length, query.path.clone());
+        let read = tokio::task::spawn_blocking(move || -> std::io::Result<rustfs_nixl::StagingChunk> {
+            use std::os::unix::fs::FileExt;
+            let mut chunk = chunk;
+            let file = super::open_shard_contained(&path, &key)?;
+            let spare = chunk.spare_mut().map_err(std::io::Error::other)?;
+            let dst = &mut spare[..length];
+            let mut filled = 0;
+            while filled < dst.len() {
+                let n = file.read_at(&mut dst[filled..], offset + filled as u64)?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
             }
-            filled += n;
-        }
-        chunk.advance(filled).map_err(std::io::Error::other)?;
-        Ok(chunk)
-    })
-    .await;
-    let chunk = match read {
-        Ok(Ok(chunk)) => chunk,
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut response = reply(StatusCode::NOT_FOUND, "file not found");
-            response.headers_mut().insert(
-                rustfs_rio::INTERNODE_DISK_ERROR_HEADER,
-                HeaderValue::from_static(rustfs_rio::INTERNODE_FILE_NOT_FOUND),
-            );
-            return response;
-        }
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            return refuse(StatusCode::FORBIDDEN, "path_outside_volume", error);
-        }
-        Ok(Err(error)) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "read_failed", error),
-        Err(error) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "read_task_failed", error),
-    };
+            chunk.advance(filled).map_err(std::io::Error::other)?;
+            Ok(chunk)
+        })
+        .await;
+        let chunk = match read {
+            Ok(Ok(chunk)) => chunk,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut response = reply(StatusCode::NOT_FOUND, "file not found");
+                response.headers_mut().insert(
+                    rustfs_rio::INTERNODE_DISK_ERROR_HEADER,
+                    HeaderValue::from_static(rustfs_rio::INTERNODE_FILE_NOT_FOUND),
+                );
+                return response;
+            }
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return refuse(StatusCode::FORBIDDEN, "path_outside_volume", error);
+            }
+            Ok(Err(error)) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "read_failed", error),
+            Err(error) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "read_task_failed", error),
+        };
 
-    let landed = chunk.len();
-    if landed > 0
-        && let Err(error) = server.write_to_client_owned(&query.path, &token, 0, chunk).await
-    {
-        return refuse(StatusCode::BAD_GATEWAY, "nixl_write_failed", error);
-    }
-    let mut response = reply(StatusCode::OK, "");
-    response
-        .headers_mut()
-        .insert(NIXL_BYTES_HEADER, HeaderValue::from(landed as u64));
-    response
+        let landed = chunk.len();
+        if landed > 0
+            && let Err(error) = server.write_to_client_owned(&query.path, &token, 0, chunk).await
+        {
+            return refuse(StatusCode::BAD_GATEWAY, "nixl_write_failed", error);
+        }
+        let mut response = reply(StatusCode::OK, "");
+        response
+            .headers_mut()
+            .insert(NIXL_BYTES_HEADER, HeaderValue::from(landed as u64));
+        response
+    })
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -310,89 +313,91 @@ struct NixlWriteQuery {
 /// agent (NIXL READ) and write it at the end of the file through the same
 /// disk writer the TCP path uses. The nonce is recorded so a replayed request
 /// is refused; the signature covers the buffers and the metadata digest.
-pub(crate) async fn handle_write_file_nixl(req: Request<Incoming>) -> Response<Body> {
-    let query: NixlWriteQuery = match serde_urlencoded::from_str(req.uri().query().unwrap_or_default()) {
-        Ok(query) => query,
-        Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_query", error),
-    };
-    if let Err(offset) = validate_segment_offset(query.append, query.nixl_offset) {
-        return refuse(StatusCode::BAD_REQUEST, "bad_offset", offset);
-    }
-    if let Err(error) = check_and_record_signed_rpc_nonce(
-        req.headers(),
-        query.nixl_nonce,
-        WRITE_FILE_NIXL_PATH,
-        INTERNODE_OPERATION_PUT_FILE_STREAM,
-        INTERNODE_TRANSPORT_BACKEND_RDMA,
-    ) {
-        return refuse(StatusCode::FORBIDDEN, "nonce_rejected", error);
-    }
-    let Some(server) = nixl_server() else {
-        return reply(StatusCode::SERVICE_UNAVAILABLE, "nixl transport is not running on this node");
-    };
-    let (metadata, expected_digest) = match extract_verified_metadata(req.headers(), &query.nixl_agent, &query.nixl_md) {
-        Ok(verified) => verified,
-        Err(refusal) => return refusal.into_response(),
-    };
-    let mut tokens = Vec::new();
-    for descriptor in query.nixl_buffers.split(',').filter(|descriptor| !descriptor.is_empty()) {
-        match RdmaToken::for_internode(&query.nixl_agent, metadata, expected_digest, descriptor) {
-            Ok(token) if token.buffer_len as usize <= server.chunk_bytes() => tokens.push(token),
-            Ok(token) => return refuse(StatusCode::BAD_REQUEST, "buffer_too_large", token.buffer_len),
-            Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_nixl_token", error),
+pub(crate) fn handle_write_file_nixl(req: Request<Incoming>) -> BoxFuture<'static, Response<Body>> {
+    Box::pin(async move {
+        let query: NixlWriteQuery = match serde_urlencoded::from_str(req.uri().query().unwrap_or_default()) {
+            Ok(query) => query,
+            Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_query", error),
+        };
+        if let Err(offset) = validate_segment_offset(query.append, query.nixl_offset) {
+            return refuse(StatusCode::BAD_REQUEST, "bad_offset", offset);
         }
-    }
-
-    let disk = match find_local_disk_by_ref_for_rpc(&query.disk).await {
-        Ok(Some(disk)) => disk,
-        Ok(None) => return refuse(StatusCode::BAD_REQUEST, "disk_not_found", &query.disk),
-        Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "background storage admission deferred"),
-    };
-    let opened = if query.append {
-        disk.append_file(&query.volume, &query.path).await
-    } else {
-        disk.create_file("", &query.volume, &query.path, query.size).await
-    };
-    let mut file = match opened {
-        Ok(file) => file,
-        Err(error) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "open_failed", error),
-    };
-
-    let mut written: u64 = 0;
-    for token in &tokens {
-        let len = token.buffer_len as usize;
-        let chunk = match server.reserve(STAGING_WAIT).await {
-            Ok(chunk) => chunk,
-            Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "staging_exhausted", error),
-        };
-        let read_started = rustfs_io_metrics::put_stage_timer();
-        let chunk = match server.read_from_client_owned(&query.path, token, 0, len, chunk).await {
-            Ok(chunk) => chunk,
-            Err(error) => return refuse(StatusCode::BAD_GATEWAY, "nixl_read_failed", error),
-        };
-        rustfs_io_metrics::record_put_object_stage_duration_from("nixl_write_file_read", read_started);
-        let staged = match chunk.staged() {
-            Ok(staged) => staged,
-            Err(error) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "staging_view_failed", error),
-        };
-        let write_started = rustfs_io_metrics::put_stage_timer();
-        if let Err(error) = file.write_all(staged).await {
-            return refuse(StatusCode::INTERNAL_SERVER_ERROR, "write_failed", error);
+        if let Err(error) = check_and_record_signed_rpc_nonce(
+            req.headers(),
+            query.nixl_nonce,
+            WRITE_FILE_NIXL_PATH,
+            INTERNODE_OPERATION_PUT_FILE_STREAM,
+            INTERNODE_TRANSPORT_BACKEND_RDMA,
+        ) {
+            return refuse(StatusCode::FORBIDDEN, "nonce_rejected", error);
         }
-        rustfs_io_metrics::record_put_object_stage_duration_from("nixl_write_file_write", write_started);
-        written += len as u64;
-    }
-    if let Err(detail) = validate_final_write_size(query.append, query.last, query.size, query.nixl_offset, written) {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, "size_mismatch", detail);
-    }
-    let finish_started = rustfs_io_metrics::put_stage_timer();
-    if let Err(error) = finish_segment_file(&mut file).await {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, "finish_failed", error);
-    }
-    rustfs_io_metrics::record_put_object_stage_duration_from("nixl_write_file_finish", finish_started);
-    let mut response = reply(StatusCode::OK, "");
-    response.headers_mut().insert(NIXL_BYTES_HEADER, HeaderValue::from(written));
-    response
+        let Some(server) = nixl_server() else {
+            return reply(StatusCode::SERVICE_UNAVAILABLE, "nixl transport is not running on this node");
+        };
+        let (metadata, expected_digest) = match extract_verified_metadata(req.headers(), &query.nixl_agent, &query.nixl_md) {
+            Ok(verified) => verified,
+            Err(refusal) => return refusal.into_response(),
+        };
+        let mut tokens = Vec::new();
+        for descriptor in query.nixl_buffers.split(',').filter(|descriptor| !descriptor.is_empty()) {
+            match RdmaToken::for_internode(&query.nixl_agent, metadata, expected_digest, descriptor) {
+                Ok(token) if token.buffer_len as usize <= server.chunk_bytes() => tokens.push(token),
+                Ok(token) => return refuse(StatusCode::BAD_REQUEST, "buffer_too_large", token.buffer_len),
+                Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_nixl_token", error),
+            }
+        }
+
+        let disk = match find_local_disk_by_ref_for_rpc(&query.disk).await {
+            Ok(Some(disk)) => disk,
+            Ok(None) => return refuse(StatusCode::BAD_REQUEST, "disk_not_found", &query.disk),
+            Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "background storage admission deferred"),
+        };
+        let opened = if query.append {
+            disk.append_file(&query.volume, &query.path).await
+        } else {
+            disk.create_file("", &query.volume, &query.path, query.size).await
+        };
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(error) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "open_failed", error),
+        };
+
+        let mut written: u64 = 0;
+        for token in &tokens {
+            let len = token.buffer_len as usize;
+            let chunk = match server.reserve(STAGING_WAIT).await {
+                Ok(chunk) => chunk,
+                Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "staging_exhausted", error),
+            };
+            let read_started = rustfs_io_metrics::put_stage_timer();
+            let chunk = match server.read_from_client_owned(&query.path, token, 0, len, chunk).await {
+                Ok(chunk) => chunk,
+                Err(error) => return refuse(StatusCode::BAD_GATEWAY, "nixl_read_failed", error),
+            };
+            rustfs_io_metrics::record_put_object_stage_duration_from("nixl_write_file_read", read_started);
+            let staged = match chunk.staged() {
+                Ok(staged) => staged,
+                Err(error) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "staging_view_failed", error),
+            };
+            let write_started = rustfs_io_metrics::put_stage_timer();
+            if let Err(error) = file.write_all(staged).await {
+                return refuse(StatusCode::INTERNAL_SERVER_ERROR, "write_failed", error);
+            }
+            rustfs_io_metrics::record_put_object_stage_duration_from("nixl_write_file_write", write_started);
+            written += len as u64;
+        }
+        if let Err(detail) = validate_final_write_size(query.append, query.last, query.size, query.nixl_offset, written) {
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, "size_mismatch", detail);
+        }
+        let finish_started = rustfs_io_metrics::put_stage_timer();
+        if let Err(error) = finish_segment_file(&mut file).await {
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, "finish_failed", error);
+        }
+        rustfs_io_metrics::record_put_object_stage_duration_from("nixl_write_file_finish", finish_started);
+        let mut response = reply(StatusCode::OK, "");
+        response.headers_mut().insert(NIXL_BYTES_HEADER, HeaderValue::from(written));
+        response
+    })
 }
 
 #[cfg(test)]

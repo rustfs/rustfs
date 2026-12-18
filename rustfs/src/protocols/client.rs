@@ -27,6 +27,7 @@ use crate::shared_types::RemoteAddr;
 #[cfg(feature = "webdav")]
 use crate::storage_api::protocols::client::capacity;
 use crate::storage_api::protocols::client::{MultipartStagingOperation, ReqInfo, RequestContext, authorize_request};
+use futures::FutureExt as _;
 use http::{HeaderMap, Method};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use rustfs_credentials;
@@ -331,7 +332,10 @@ impl ProtocolStorageClient {
             crate::auth::check_key_valid_with_context("", session.access_key(), Some(context.as_ref())).await?;
         let mut envelope =
             self.protocol_authorization_envelope(session, action, bucket, object, listing, (credentials, is_owner))?;
-        authorize_request(&mut envelope, protocol_policy_action(action)).await
+        authorize_request(&mut envelope, protocol_policy_action(action)).await?;
+        // The protocol gateways call the object use cases directly, and the object layer holds
+        // none of an engine-bound bucket's data.
+        crate::bucket_engine::dispatch::refuse_unrouted(bucket, "protocol gateway access")
     }
 
     /// The request the policy engine judges for one protocol operation: the session's peer,
@@ -701,49 +705,55 @@ impl rustfs_protocols::common::client::s3::StorageBackend for ProtocolStorageCli
         request_headers: &HeaderMap,
         secure_transport: bool,
     ) -> rustfs_s3_types::S3Result<Option<SessionCapacityView>> {
-        // List buckets under the session's own authorization so the view
-        // never covers buckets the caller cannot see.
-        let listing = self
-            .list_buckets_for_session(session_context, request_headers, secure_transport)
-            .await?;
+        async move {
+            // List buckets under the session's own authorization so the view
+            // never covers buckets the caller cannot see.
+            let listing = self
+                .list_buckets_for_session(session_context, request_headers, secure_transport)
+                .await?;
 
-        let store = current_object_store_handle();
-        let listed = listing.buckets;
-        let mut buckets = Vec::with_capacity(listed.len());
-        for bucket in listed {
-            let name = bucket.name.as_str().to_owned();
-            let quota_limit = match capacity::get_quota_config(&name).await {
-                Ok((config, _)) => config.get_quota_limit(),
-                // No quota configured, or the bucket was deleted between the
-                // listing and this read: either way it has no limit.
-                Err(e) if matches!(e, capacity::BucketConfigError::ConfigNotFound) || capacity::is_err_bucket_not_found(&e) => {
-                    None
-                }
-                Err(e) => {
-                    return Err(rustfs_s3_types::S3Error::with_message(
-                        rustfs_s3_types::S3ErrorCode::InternalError,
-                        format!("Failed to read bucket quota config: {e}"),
-                    ));
-                }
-            };
-            let usage = match capacity::get_bucket_usage_memory(&name).await {
-                Some(usage) => Some(usage),
-                // Degraded windows (pre-v2 upgrade, or a bucket no complete
-                // scanner cycle has covered) fall back to the last persisted
-                // scanner snapshot; absent everywhere means unknown, which the
-                // aggregation reports as zero.
-                None => match &store {
-                    Some(store) => capacity::lookup_degraded_bucket_usage_baseline(store.clone(), &name).await,
-                    None => None,
-                },
-            };
-            buckets.push(BucketCapacity { quota_limit, usage });
+            let store = current_object_store_handle();
+            let listed = listing.buckets;
+            let mut buckets = Vec::with_capacity(listed.len());
+            for bucket in listed {
+                let name = bucket.name.as_str().to_owned();
+                let quota_limit = match capacity::get_quota_config(&name).await {
+                    Ok((config, _)) => config.get_quota_limit(),
+                    // No quota configured, or the bucket was deleted between the
+                    // listing and this read: either way it has no limit.
+                    Err(e)
+                        if matches!(e, capacity::BucketConfigError::ConfigNotFound) || capacity::is_err_bucket_not_found(&e) =>
+                    {
+                        None
+                    }
+                    Err(e) => {
+                        return Err(rustfs_s3_types::S3Error::with_message(
+                            rustfs_s3_types::S3ErrorCode::InternalError,
+                            format!("Failed to read bucket quota config: {e}"),
+                        ));
+                    }
+                };
+                let usage = match capacity::get_bucket_usage_memory(&name).await {
+                    Some(usage) => Some(usage),
+                    // Degraded windows (pre-v2 upgrade, or a bucket no complete
+                    // scanner cycle has covered) fall back to the last persisted
+                    // scanner snapshot; absent everywhere means unknown, which the
+                    // aggregation reports as zero.
+                    None => match &store {
+                        Some(store) => capacity::lookup_degraded_bucket_usage_baseline(store.clone(), &name).await,
+                        None => None,
+                    },
+                };
+                buckets.push(BucketCapacity { quota_limit, usage });
+            }
+
+            Ok(Some(SessionCapacityView {
+                buckets,
+                cluster_usable: cluster_usable_capacity().await,
+            }))
         }
-
-        Ok(Some(SessionCapacityView {
-            buckets,
-            cluster_usable: cluster_usable_capacity().await,
-        }))
+        .boxed()
+        .await
     }
 
     async fn create_bucket(
@@ -1068,7 +1078,10 @@ impl rustfs_protocols::common::client::s3::StorageBackend for ProtocolStorageCli
             &envelope.audit_view(),
             rustfs_s3_ops::S3Operation::UploadPartCopy,
         );
-        let result = Box::pin(self.owned_multipart_usecase().execute_upload_part_copy_owned(envelope, input))
+        let result = self
+            .owned_multipart_usecase()
+            .execute_upload_part_copy_owned(envelope, input)
+            .boxed()
             .await
             .map_err(owned::copy_error);
         let _helper = helper.complete_owned(&result, http::StatusCode::OK, &HeaderMap::new());
@@ -2607,7 +2620,9 @@ mod listing_tests {
                     ("negative", r#"InvalidArgument:Some(400):Some("Invalid max keys")"#.to_owned(), 1),
                     ("token", r#"InvalidArgument:Some(400):Some("Invalid continuation token")"#.to_owned(), 1),
                     ("zero", "ok:0:0:false".to_owned(), 1),
-                    ("large", "ok:1000:3:false".to_owned(), 1),
+                    // The protocol path echoes the requested max-keys while the
+                    // storage page stays capped at 1000 entries.
+                    ("large", "ok:1001:3:false".to_owned(), 1),
                 ]
             );
             for credentials in [

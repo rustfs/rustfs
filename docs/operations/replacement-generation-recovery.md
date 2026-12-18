@@ -30,6 +30,10 @@ does not collect a referenced authority.
 
 ## Retry budget
 
+Targeted automatic replacement does not inherit the ordinary heal task execution deadline (`RUSTFS_HEAL_TASK_TIMEOUT_SECS`). Long rebuilds can continue under the same generation and retain their checkpoint. Cancellation still takes effect at safe boundaries and storage failures still use the rebuild-attempt budget.
+
+On upgrade, an exhausted rebuild whose recorded failure is exactly `Heal task timeout` can receive one retry. Recovery confirms the original mount identities and generation markers under the target locks, checks for a completion proof, and rewinds the checkpoint before publishing the retry. An absent target must come back with its recorded mount identity. A different mount or a conflicting marker stays blocked for inspection. Keep the fixed version on the recovering node through verification and marker cleanup.
+
 `max_retries` counts rebuild attempts only. A rebuild attempt starts after the
 target is formatted and the generation is `rebuilding`; a failure in that phase
 consumes one attempt, and a pass that ends with failed or skipped versions
@@ -163,6 +167,14 @@ The gate keeps at most 4096 identities and resets on process restart. At
 capacity it preserves existing suppression windows and demotes further new
 identities, with one aggregate capacity warning per 15 minutes; those failures
 remain visible in task status and counters.
+
+## Recover selected historical delete markers
+
+Use `POST /rustfs/admin/v3/heal/{bucket}/{object}?historicalMarkerRecovery=true` with the heal administrative permission. The bucket and object in the JSON body must match the URI exactly. The JSON body identifies the exact `bucket`, `object`, `pool`, `set`, bucket `incarnation`, and one to sixteen distinct `transactionIds`. These UUIDs identify delete transactions, independently of S3 version IDs.
+
+Set `dryRun` to `true` for preflight. The response reports each selected UUID as ready, finished, or blocked with a reason. It includes a `fingerprint` only when every selected UUID has sufficient evidence. Apply the same selection with `dryRun: false` and that value in `expectedFingerprint`. Changed evidence requires a new dry run. When the historical marker approval file is configured, each selected transaction that needs a write also requires its exact incarnation and UUID entry.
+
+Recovery checks every disk and reads sibling journals to account for purge evidence. An unselected sibling in the prepared or quorum-committed state on any disk blocks recovery until ordinary delete recovery settles it. Only selected transactions can be finished. The merge preserves the current version and every other generation, and retains commit receipts until ordinary recovery can safely reclaim them. A disk or transport failure during apply can leave partial progress. Run another dry-run to check the current evidence and resume the same selection.
 
 ## Schema 5/6 maintenance migration
 

@@ -100,7 +100,7 @@ fn allow_all() -> Value {
 
 #[test]
 #[serial_test::serial]
-fn vector_real_iam_user_group_and_policy_refresh_for_all_21_actions() {
+fn vector_real_iam_user_group_and_policy_refresh_for_all_actions() {
     run_large_stack_test("vector-real-iam-all-actions", || async {
         for group_only in [false, true] {
             let (app, credentials, policy_name) = install_real_iam_user(allow_all(), group_only).await;

@@ -50,20 +50,46 @@ pub fn reduce_write_quorum_errs(errors: &[Option<Error>], ignored_errs: &[Error]
     reduce_quorum_errs(errors, ignored_errs, quorun, Error::ErasureWriteQuorum)
 }
 
-pub fn reduce_read_quorum_errs(errors: &[Option<Error>], ignored_errs: &[Error], quorun: usize) -> Option<Error> {
-    reduce_quorum_errs(errors, ignored_errs, quorun, Error::ErasureReadQuorum)
+pub fn reduce_read_quorum_errs(errors: &[Option<Error>], ignored_errs: &[Error], quorum: usize) -> Option<Error> {
+    read_quorum_successes(errors, ignored_errs, quorum).err()
 }
 
-pub fn reduce_quorum_errs(errors: &[Option<Error>], ignored_errs: &[Error], quorun: usize, quorun_err: Error) -> Option<Error> {
-    let (max_count, err) = reduce_errs(errors, ignored_errs);
-    if max_count >= quorun { err } else { Some(quorun_err) }
+/// Count successful replies when they win the vote and meet the threshold.
+pub(crate) fn read_quorum_successes(errors: &[Option<Error>], ignored_errs: &[Error], quorum: usize) -> Result<usize, Error> {
+    reduce_quorum_successes(errors, ignored_errs, quorum, Error::ErasureReadQuorum)
+}
+
+pub fn reduce_quorum_errs(errors: &[Option<Error>], ignored_errs: &[Error], quorum: usize, quorum_err: Error) -> Option<Error> {
+    reduce_quorum_successes(errors, ignored_errs, quorum, quorum_err).err()
+}
+
+fn reduce_quorum_successes(
+    errors: &[Option<Error>],
+    ignored_errs: &[Error],
+    quorum: usize,
+    quorum_err: Error,
+) -> Result<usize, Error> {
+    let (count, error) = reduce_errs_ref(errors, ignored_errs);
+    if count < quorum {
+        return Err(quorum_err);
+    }
+    match error {
+        Some(error) => Err(error.clone()),
+        None => Ok(count),
+    }
 }
 
 pub fn reduce_errs(errors: &[Option<Error>], ignored_errs: &[Error]) -> (usize, Option<Error>) {
-    let nil_error = Error::other("nil".to_string());
+    let (count, err) = reduce_errs_ref(errors, ignored_errs);
+    (count, err.cloned())
+}
 
-    // First count the number of None values (treated as nil errors)
-    let nil_count = errors.iter().filter(|e| e.is_none()).count();
+fn reduce_errs_ref<'a>(errors: &'a [Option<Error>], ignored_errs: &[Error]) -> (usize, Option<&'a Error>) {
+    let successes = errors.iter().filter(|error| error.is_none()).count();
+    // Success wins ties, so even identical failures cannot win from here.
+    if successes >= errors.len() - successes {
+        return (successes, None);
+    }
 
     let err_counts = errors
         .iter()
@@ -72,29 +98,13 @@ pub fn reduce_errs(errors: &[Option<Error>], ignored_errs: &[Error]) -> (usize, 
             if is_ignored_err(ignored_errs, e) {
                 return acc;
             }
-            *acc.entry(e.clone()).or_insert(0) += 1;
+            *acc.entry(e).or_insert(0) += 1;
             acc
         });
 
-    // Find the most frequent non-nil error
-    let (best_err, best_count) = err_counts
-        .into_iter()
-        .max_by(|(_, c1), (_, c2)| c1.cmp(c2))
-        .unwrap_or((nil_error, 0));
-
-    // Guard against the empty/all-ignored case: when there is no real error and
-    // no nil value, the seeded placeholder `nil_error` must not leak out as the
-    // dominant error. Return the `None` sentinel so callers (e.g. write-quorum
-    // failure summaries and their metric labels) treat it as "no dominant error".
-    if best_count == 0 && nil_count == 0 {
-        return (0, None);
-    }
-
-    // Compare nil errors with the top non-nil error and prefer the nil error
-    if nil_count > best_count || (nil_count == best_count && nil_count > 0) {
-        (nil_count, None)
-    } else {
-        (best_count, Some(best_err))
+    match err_counts.into_iter().max_by_key(|(_, count)| *count) {
+        Some((error, count)) if count > successes => (count, Some(error)),
+        _ => (successes, None),
     }
 }
 
@@ -372,9 +382,7 @@ mod tests {
 
     #[test]
     fn test_reduce_errs_all_ignored_returns_none() {
-        // All disks return an ignored error (e.g. every disk offline): err_counts
-        // ends up empty and nil_count == 0. The synthetic "nil" placeholder must
-        // not leak; the function must return the (0, None) sentinel.
+        // An empty vote count is distinct from a successful disk.
         let errors = vec![
             Some(Error::DiskNotFound),
             Some(Error::DiskNotFound),
@@ -387,7 +395,6 @@ mod tests {
 
     #[test]
     fn test_reduce_errs_empty_slice_returns_none() {
-        // Empty slice: no errors and no nil values -> (0, None), not the placeholder.
         let errors: Vec<Option<Error>> = vec![];
         let ignored: Vec<Error> = vec![];
         let (count, err) = reduce_errs(&errors, &ignored);
@@ -425,12 +432,21 @@ mod tests {
 
     #[test]
     fn test_reduce_errs_nil_tiebreak() {
-        // Error::Nil and another error have the same count, should prefer Nil
         let e1 = err_io("a");
-        let errors = vec![Some(e1.clone()), None, Some(e1), None]; // e1:2, Nil:2
+        let errors = vec![Some(e1.clone()), None, Some(e1), None];
         let ignored = vec![];
         let (count, err) = reduce_errs(&errors, &ignored);
         assert_eq!(count, 2);
-        assert_eq!(err, None); // None means Error::Nil is preferred
+        assert_eq!(err, None);
+    }
+
+    #[test]
+    fn successful_tie_still_requires_write_quorum() {
+        let errors: [_; 16] = std::array::from_fn(|slot| (slot >= 8).then_some(Error::Timeout));
+        assert_eq!(reduce_write_quorum_errs(&errors, OBJECT_OP_IGNORED_ERRS, 8), None);
+        assert_eq!(
+            reduce_write_quorum_errs(&errors, OBJECT_OP_IGNORED_ERRS, 9),
+            Some(Error::ErasureWriteQuorum)
+        );
     }
 }

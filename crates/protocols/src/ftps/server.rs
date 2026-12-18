@@ -210,6 +210,8 @@ where
                 let server_config = crate::common::tls::server_config(resolver, self.config.ca_file.as_deref())
                     .map_err(|error| FtpsInitError::InvalidConfig(format!("Invalid client CA configuration: {error}")))?;
 
+                // libunftp replaces the cache with per-control-connection storage so TLS 1.3
+                // tickets can be reused by successive protected data connections.
                 server_builder = server_builder.ftps_manual::<std::path::PathBuf>(Arc::new(server_config));
 
                 if self.config.ftps_required || self.config.ca_file.is_some() {

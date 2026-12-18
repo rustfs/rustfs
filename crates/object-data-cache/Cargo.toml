@@ -50,7 +50,7 @@ bytes = { workspace = true, optional = true, features = ["serde"] }
 metrics = { workspace = true, optional = true }
 moka = { workspace = true, optional = true, features = ["future"] }
 starshard = { workspace = true, optional = true, features = ["rayon", "async", "serde"] }
-sysinfo = { workspace = true, optional = true }
+sysinfo = { workspace = true, optional = true, features = ["system"] }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["sync", "time", "fs", "rt-multi-thread"] }
 tracing = { workspace = true, optional = true }

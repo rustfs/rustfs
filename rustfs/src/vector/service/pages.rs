@@ -3,8 +3,11 @@
 
 use super::*;
 use crate::table_catalog::CatalogObjectKey;
+use futures::future::BoxFuture;
 use std::num::NonZeroU64;
 use zeroize::Zeroizing;
+
+type ResumedPageSession<B> = (PaginationSession, VectorSnapshot<B>, u64);
 
 impl<B: TableCatalogObjectBackend> VectorService<B> {
     pub(super) fn page_binding(
@@ -25,15 +28,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             &bound.entry.definition().effective_encryption,
         ))?;
         let request = match context.request() {
-            Request::QueryVectors(input) => pagination::digest(&(
-                "QueryVectors",
-                input.top_k,
-                &input.query_vector,
-                &input.filter,
-                input.query_mode.unwrap_or(dto::IndexMode::Enhanced),
-                input.return_metadata.unwrap_or(false),
-                input.return_distance.unwrap_or(false),
-            ))?,
+            Request::QueryVectors(input) => query_request_digest(input)?,
             Request::ListVectors(input) => pagination::digest(&(
                 "ListVectors",
                 input.segment_count.unwrap_or(1),
@@ -69,69 +64,92 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         })?)
     }
 
-    pub(super) async fn persist_page_session(
-        &self,
-        context: &dyn VectorRequestAccess,
-        bound: &BoundIndex<B>,
-        session: &PaginationSession,
-    ) -> Result<(), VectorServiceError> {
-        let managed = context
-            .managed_query_results(bound.guard.clone(), bound.entry.definition())
-            .await?;
-        let key = session_key(&managed.access, &session.id())?;
-        let bytes = session.encode()?;
-        managed
-            .objects
-            .create_only(&managed.access, &key, bytes::Bytes::from_owner(bytes))
-            .await?;
-        bound.guard.check_held()?;
-        if context.pagination_now() >= session.state.expires_at {
-            return Err(PaginationError::invalid_token().into());
-        }
-        Ok(())
+    pub(super) fn persist_page_session<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        bound: &'a BoundIndex<B>,
+        session: &'a PaginationSession,
+    ) -> BoxFuture<'a, Result<(), VectorServiceError>> {
+        Box::pin(async move {
+            let managed = context
+                .managed_query_results(bound.guard.clone(), bound.entry.definition())
+                .await?;
+            let key = session_key(&managed.access, &session.id())?;
+            let bytes = session.encode()?;
+            managed
+                .objects
+                .create_only(&managed.access, &key, bytes::Bytes::from_owner(bytes))
+                .await?;
+            bound.guard.check_held()?;
+            if context.pagination_now() >= session.state.expires_at {
+                return Err(PaginationError::invalid_token().into());
+            }
+            Ok(())
+        })
     }
 
-    pub(super) async fn resume_page_session(
-        &self,
-        context: &dyn VectorRequestAccess,
-        bound: &BoundIndex<B>,
-        value: &str,
-        binding: &SessionBinding,
-    ) -> Result<(PaginationSession, VectorSnapshot<B>, u64), VectorServiceError> {
-        let token = ParsedToken::parse(value).map_err(|_| PaginationError::invalid_token())?;
-        let managed = context
-            .managed_query_results(bound.guard.clone(), bound.entry.definition())
-            .await?;
-        let key = session_key(&managed.access, token.session_id())?;
-        let metadata = managed
-            .objects
-            .head(&managed.access, &key)
-            .await
-            .map_err(session_read_error)?;
-        if metadata.size > pagination::MAX_SESSION_BYTES as u64 || metadata.body_revision.is_none() {
-            return Err(PaginationError::CorruptSession.into());
-        }
-        let record = managed
-            .objects
-            .get(&managed.access, &key, None, metadata.body_revision)
-            .await
-            .map_err(session_read_error)?;
-        let bytes = Zeroizing::new(record.data);
-        let session = PaginationSession::decode(&bytes, token.session_id())?;
-        let position = session
-            .verify(&token, binding, context.pagination_now())
-            .map_err(|_| PaginationError::invalid_token())?;
-        let version = NonZeroU64::new(session.state.snapshot_version).ok_or(PaginationError::CorruptSession)?;
-        let snapshot = bound
-            .engine
-            .open_committed_version(&bound.access, bound.guard.resource_identity(), version)
-            .await
-            .map_err(snapshot_reopen_error)?;
-        if snapshot.snapshot_digest() != session.state.snapshot_digest {
-            return Err(PaginationError::CorruptSession.into());
-        }
-        bound.guard.check_held()?;
-        Ok((session, snapshot, position))
+    pub(super) fn resume_page_session<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        bound: &'a BoundIndex<B>,
+        value: &'a str,
+        binding: &'a SessionBinding,
+    ) -> BoxFuture<'a, Result<ResumedPageSession<B>, VectorServiceError>> {
+        Box::pin(async move {
+            let token = ParsedToken::parse(value).map_err(|_| PaginationError::invalid_token())?;
+            let managed = context
+                .managed_query_results(bound.guard.clone(), bound.entry.definition())
+                .await?;
+            let key = session_key(&managed.access, token.session_id())?;
+            let metadata = managed
+                .objects
+                .head(&managed.access, &key)
+                .await
+                .map_err(session_read_error)?;
+            if metadata.size > pagination::MAX_SESSION_BYTES as u64 || metadata.body_revision.is_none() {
+                return Err(PaginationError::CorruptSession.into());
+            }
+            let record = managed
+                .objects
+                .get(&managed.access, &key, None, metadata.body_revision)
+                .await
+                .map_err(session_read_error)?;
+            let bytes = Zeroizing::new(record.data);
+            let session = PaginationSession::decode(&bytes, token.session_id())?;
+            let position = session
+                .verify(&token, binding, context.pagination_now())
+                .map_err(|_| PaginationError::invalid_token())?;
+            let version = NonZeroU64::new(session.state.snapshot_version).ok_or(PaginationError::CorruptSession)?;
+            let snapshot = bound
+                .engine
+                .open_committed_version(&bound.access, bound.guard.resource_identity(), version)
+                .await
+                .map_err(snapshot_reopen_error)?;
+            if snapshot.snapshot_digest() != session.state.snapshot_digest {
+                return Err(PaginationError::CorruptSession.into());
+            }
+            bound.guard.check_held()?;
+            Ok((session, snapshot, position))
+        })
+    }
+}
+
+fn query_request_digest(input: &dto::QueryVectorsInput) -> Result<[u8; 32], PaginationError> {
+    // Preserve the vector-only tuple used for outstanding sessions, including the default projections.
+    let vector = (
+        "QueryVectors",
+        input.top_k,
+        &input.query_vector,
+        &input.filter,
+        input.query_mode.unwrap_or(dto::IndexMode::Enhanced),
+        input.return_metadata.unwrap_or(false),
+        input.query_vector.is_some() && input.return_distance.unwrap_or(false),
+    );
+    if let Some(fields) = &input.query_texts {
+        let fields: std::collections::BTreeMap<_, _> = fields.iter().map(|q| (&q.metadata_key, &q.text)).collect();
+        pagination::digest(&(vector, fields, input.return_scores.unwrap_or(false)))
+    } else {
+        pagination::digest(&vector)
     }
 }
 
@@ -162,6 +180,29 @@ fn snapshot_reopen_error(error: VectorManifestError) -> VectorServiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vector_only_request_digest_accepts_legacy_tokens_with_either_scores_projection() {
+        let mut input: dto::QueryVectorsInput = serde_json::from_value(serde_json::json!({
+            "indexName":"vectors","vectorBucketName":"bucket","topK":101,"queryVector":{"float32":[1.0]},
+            "returnDistance":true,
+        }))
+        .unwrap();
+        let legacy = pagination::digest(&(
+            "QueryVectors",
+            101,
+            dto::VectorData { float32: vec![1.0] },
+            Option::<Value>::None,
+            dto::IndexMode::Enhanced,
+            false,
+            true,
+        ))
+        .unwrap();
+        for scores in [None, Some(false), Some(true)] {
+            input.return_scores = scores;
+            assert_eq!(query_request_digest(&input).unwrap(), legacy);
+        }
+    }
 
     #[test]
     fn retired_snapshot_version_maps_to_invalid_pagination_token() {

@@ -17,88 +17,57 @@
 use crate::core::keying::metadata::{minio_sealed_ssec_metadata, stored_ssec_metadata};
 use crate::core::s3::scheme::{DEFAULT_SSE_ALGORITHM, SUPPORT_SSE_ALGORITHMS};
 use crate::error::SseError;
-use base64_simd::STANDARD as BASE64_STANDARD;
+use base64_simd::{AsOut, STANDARD as BASE64_STANDARD};
 use md5::{Digest as Md5Digest, Md5};
 use rustfs_s3_types::S3ErrorCode;
 use std::collections::HashMap;
 use tracing::error;
 
-fn md5_bytes(input: impl AsRef<[u8]>) -> [u8; 16] {
+fn md5_bytes(input: &[u8]) -> [u8; 16] {
     let mut hasher = Md5::new();
-    hasher.update(input.as_ref());
+    hasher.update(input);
     hasher.finalize().into()
 }
 
+#[cfg(test)]
 pub(crate) fn md5_base64(input: impl AsRef<[u8]>) -> String {
-    BASE64_STANDARD.encode_to_string(md5_bytes(input))
+    BASE64_STANDARD.encode_to_string(md5_bytes(input.as_ref()))
 }
 
-/// Validated SSE-C parameters
-#[derive(Debug, Clone)]
-pub(crate) struct ValidatedSsecParams {
-    /// Encryption algorithm (always "AES256" for SSE-C)
-    pub algorithm: String,
-    /// Decoded encryption key bytes (32 bytes for AES-256)
-    pub key_bytes: [u8; 32],
-    /// Base64-encoded MD5 of the key
-    pub key_md5: String,
-}
-
-/// SSE-C parameters from client request
-#[derive(Debug, Clone)]
-pub(crate) struct SsecParams {
-    /// Encryption algorithm
-    pub algorithm: String,
-    /// Base64-encoded encryption key
-    pub key: String,
-    /// Base64-encoded MD5 of the key
-    pub key_md5: String,
-}
-
-/// Validate SSE-C parameters from client request
-///
-/// Validates:
-/// 1. Algorithm is "AES256"
-/// 2. Key is valid Base64 and exactly 32 bytes
-/// 3. MD5 hash matches the key
-///
-/// # Returns
-/// `ValidatedSsecParams` with decoded key bytes
-pub(crate) fn validate_ssec_params(params: SsecParams) -> Result<ValidatedSsecParams, SseError> {
-    if !SUPPORT_SSE_ALGORITHMS.contains(&params.algorithm.as_str()) {
+/// Validate the algorithm, decode the customer key, and verify its supplied MD5.
+pub(crate) fn validate_ssec_params(algorithm: &str, key: &str, key_md5: &str) -> Result<[u8; 32], SseError> {
+    if !SUPPORT_SSE_ALGORITHMS.contains(&algorithm) {
         return Err(ssec_invalid_request(&format!(
             "Unsupported SSE-C algorithm. Only {DEFAULT_SSE_ALGORITHM} is supported."
         )));
     }
 
-    let key_bytes = BASE64_STANDARD.decode_to_vec(&params.key).map_err(|e| {
+    let invalid_base64 = |e| {
         error!("Failed to decode SSE-C key: {}", e);
         ssec_invalid_request("Invalid SSE-C key: not valid Base64.")
-    })?;
-
-    if key_bytes.len() != 32 {
+    };
+    let encoded = key.as_bytes();
+    let decoded_len = BASE64_STANDARD.decoded_length(encoded).map_err(invalid_base64)?;
+    let mut key_bytes = [0; 32];
+    if decoded_len != key_bytes.len() {
+        // Preserve the invalid-Base64 error when the encoding and lengths both fail.
+        BASE64_STANDARD.check(encoded).map_err(invalid_base64)?;
         return Err(ssec_invalid_request(&format!(
-            "SSE-C key must be 32 bytes (256 bits), got {} bytes.",
-            key_bytes.len()
+            "SSE-C key must be 32 bytes (256 bits), got {decoded_len} bytes."
         )));
     }
+    BASE64_STANDARD
+        .decode(encoded, key_bytes.as_mut_slice().as_out())
+        .map_err(invalid_base64)?;
 
-    let computed_md5 = md5_base64(&key_bytes);
-    if computed_md5 != params.key_md5 {
+    let mut encoded_md5 = [0; BASE64_STANDARD.encoded_length(16)];
+    if BASE64_STANDARD.encode_as_str(&md5_bytes(&key_bytes), encoded_md5.as_mut_slice().as_out()) != key_md5 {
         return Err(ssec_invalid_request(
             "The calculated MD5 hash of the key did not match the hash that was provided.",
         ));
     }
 
-    let key_array: [u8; 32] = key_bytes
-        .try_into()
-        .map_err(|_| ssec_invalid_request("SSE-C key must be exactly 32 bytes."))?;
-
-    Ok(ValidatedSsecParams {
-        algorithm: params.algorithm,
-        key_bytes: key_array,
-        key_md5: params.key_md5,
-    })
+    Ok(key_bytes)
 }
 
 /// Verify SSE-C key matches the stored metadata.
@@ -133,6 +102,16 @@ pub(crate) fn stored_ssec_algorithm(metadata: &HashMap<String, String>) -> &str 
         .unwrap_or("AES256")
 }
 
+fn require_ssec_key<'r>(key: Option<&'r String>, key_md5: Option<&'r String>) -> Result<(&'r String, &'r String), SseError> {
+    match (key, key_md5) {
+        (Some(key), Some(key_md5)) => Ok((key, key_md5)),
+        _ => Err(ssec_invalid_request(
+            "The object was stored using a form of Server Side Encryption. \
+             The correct parameters must be provided to retrieve the object.",
+        )),
+    }
+}
+
 /// The customer key and MD5 of a read of an SSE-C object, once both are present and
 /// the MD5 matches what the object recorded.
 ///
@@ -143,15 +122,7 @@ pub(crate) fn require_matching_ssec_key<'r>(
     sse_customer_key: Option<&'r String>,
     sse_customer_key_md5: Option<&'r String>,
 ) -> Result<(&'r String, &'r String), SseError> {
-    let (key, key_md5) = match (sse_customer_key, sse_customer_key_md5) {
-        (Some(k), Some(md5)) => (k, md5),
-        _ => {
-            return Err(ssec_invalid_request(
-                "The object was stored using a form of Server Side Encryption. \
-                 The correct parameters must be provided to retrieve the object.",
-            ));
-        }
-    };
+    let (key, key_md5) = require_ssec_key(sse_customer_key, sse_customer_key_md5)?;
 
     // Verify that the provided key MD5 matches the stored MD5 for security
     let stored_md5 = metadata.get("x-amz-server-side-encryption-customer-key-md5");
@@ -181,30 +152,11 @@ pub fn validate_ssec_for_read(
         return Ok(());
     }
 
-    let (key, key_md5) = match (sse_customer_key, sse_customer_key_md5) {
-        (Some(k), Some(md5)) => (k, md5),
-        _ => {
-            return Err(ssec_invalid_request(
-                "The object was stored using a form of Server Side Encryption. \
-                 The correct parameters must be provided to retrieve the object.",
-            ));
-        }
-    };
+    let (key, key_md5) = require_ssec_key(sse_customer_key, sse_customer_key_md5)?;
 
-    // Full param validation: decode key, verify 32 bytes, recompute MD5
-    // from actual key bytes and compare to the client-provided MD5 header.
-    let algorithm = metadata
-        .get("x-amz-server-side-encryption-customer-algorithm")
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_SSE_ALGORITHM.to_string());
-    let validated = validate_ssec_params(SsecParams {
-        algorithm,
-        key: key.to_string(),
-        key_md5: key_md5.clone(),
-    })?;
-
+    validate_ssec_params(stored_ssec_algorithm(metadata), key, key_md5)?;
     let stored_md5 = metadata.get("x-amz-server-side-encryption-customer-key-md5");
-    verify_ssec_key_match(&validated.key_md5, stored_md5, minio_sealed_ssec_metadata(metadata))
+    verify_ssec_key_match(key_md5, stored_md5, minio_sealed_ssec_metadata(metadata))
 }
 
 /// Build an `SseError` with `InvalidRequest` (HTTP 400) for SSE-C related errors.

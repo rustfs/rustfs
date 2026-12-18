@@ -18,6 +18,7 @@ use crate::table_catalog::{
     VectorEffectiveEncryptionV1, VectorIndexDefinitionV1, VectorMaintenanceDispatchGuard,
 };
 use crate::vector::lance::{LanceManifestError, ManagedDatasetMultipart, ManagedManifestObjects, ManifestIoLimits};
+use futures::{FutureExt as _, future::BoxFuture};
 use std::{collections::BTreeMap, future::Future, ops::Range, sync::Arc};
 
 #[derive(Clone)]
@@ -499,7 +500,7 @@ pub(super) fn maintenance_dispatch_candidate_reader(
     }))
 }
 
-async fn run_managed_bridge_mutation<T, F>(operation: F) -> Result<T, LanceManifestError>
+fn run_managed_bridge_mutation<T, F>(operation: F) -> BoxFuture<'static, Result<T, LanceManifestError>>
 where
     T: Send + 'static,
     F: Future<Output = Result<T, LanceManifestError>> + Send + 'static,
@@ -510,12 +511,14 @@ where
         rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
         operation,
     );
-    spawn_traced_join(operation)
-        .await
-        .map_err(|source| LanceManifestError::Storage {
+    let handle = spawn_traced_join(operation);
+    async move {
+        handle.await.map_err(|source| LanceManifestError::Storage {
             operation: "join Managed Dataset mutation",
             source: Box::new(source),
         })?
+    }
+    .boxed()
 }
 
 #[derive(Clone)]
@@ -552,92 +555,98 @@ impl ManagedObjectMultipartSession {
         LanceManifestError::ReferenceMismatch { reason }
     }
 
-    async fn complete_owned(&self, expected_parts: u16) -> Result<TableCatalogObjectMetadata, LanceManifestError> {
-        self.objects.check_access(self.objects.context.access())?;
-        let _lifecycle_guard = self.lifecycle_lock.lock().await;
-        let (receipts, total, completed) = {
-            let mut state = self.state.lock();
-            if expected_parts == 0
-                || state.aborted
-                || !state.in_flight.is_empty()
-                || state.completing.is_some_and(|count| count != expected_parts)
-            {
-                return Err(Self::invalid("multipart completion differs from its admitted upload"));
-            }
-            if state.parts.len() != usize::from(expected_parts) {
-                return Err(Self::invalid("multipart completion requires every part in 1..N"));
-            }
-            let mut total = 0_u64;
-            let mut receipts = Vec::with_capacity(usize::from(expected_parts));
-            for number in 1..=expected_parts {
-                let (receipt, size) = state
-                    .parts
-                    .get(&number)
-                    .ok_or_else(|| Self::invalid("multipart completion is missing an accepted part receipt"))?;
-                if receipt.part_num != usize::from(number) || receipt.etag.as_ref().is_none_or(String::is_empty) {
-                    return Err(Self::invalid("multipart receipt does not identify its accepted part"));
+    fn complete_owned(&self, expected_parts: u16) -> BoxFuture<'_, Result<TableCatalogObjectMetadata, LanceManifestError>> {
+        async move {
+            self.objects.check_access(self.objects.context.access())?;
+            let _lifecycle_guard = self.lifecycle_lock.lock().await;
+            let (receipts, total, completed) = {
+                let mut state = self.state.lock();
+                if expected_parts == 0
+                    || state.aborted
+                    || !state.in_flight.is_empty()
+                    || state.completing.is_some_and(|count| count != expected_parts)
+                {
+                    return Err(Self::invalid("multipart completion differs from its admitted upload"));
                 }
-                total = total
-                    .checked_add(*size)
-                    .ok_or_else(|| Self::invalid("multipart byte count overflow"))?;
-                receipts.push(receipt.clone());
+                if state.parts.len() != usize::from(expected_parts) {
+                    return Err(Self::invalid("multipart completion requires every part in 1..N"));
+                }
+                let mut total = 0_u64;
+                let mut receipts = Vec::with_capacity(usize::from(expected_parts));
+                for number in 1..=expected_parts {
+                    let (receipt, size) = state
+                        .parts
+                        .get(&number)
+                        .ok_or_else(|| Self::invalid("multipart completion is missing an accepted part receipt"))?;
+                    if receipt.part_num != usize::from(number) || receipt.etag.as_ref().is_none_or(String::is_empty) {
+                        return Err(Self::invalid("multipart receipt does not identify its accepted part"));
+                    }
+                    total = total
+                        .checked_add(*size)
+                        .ok_or_else(|| Self::invalid("multipart byte count overflow"))?;
+                    receipts.push(receipt.clone());
+                }
+                if state.completed.is_none() {
+                    state.completing = Some(expected_parts);
+                }
+                (receipts, total, state.completed.clone())
+            };
+            if let Some(completed) = &completed {
+                let revision = completed
+                    .body_revision
+                    .filter(|revision| !revision.is_nil())
+                    .ok_or_else(|| Self::invalid("completed multipart has no exact body revision"))?;
+                let info = self
+                    .objects
+                    .usecase
+                    .managed_confirm_completed_multipart_upload(&self.upload, revision)
+                    .await
+                    .map_err(|error| {
+                        ManagedLanceObjects::error("confirm completed Managed Dataset multipart", self.key.as_str(), error)
+                    })?;
+                let metadata = ManagedLanceObjects::metadata(info)?;
+                if &metadata != completed || metadata.size != total {
+                    return Err(Self::invalid("multipart completion replay changed the committed identity"));
+                }
+                self.objects.check_access(self.objects.context.access())?;
+                return Ok(metadata);
             }
-            if state.completed.is_none() {
-                state.completing = Some(expected_parts);
-            }
-            (receipts, total, state.completed.clone())
-        };
-        if let Some(completed) = &completed {
-            let revision = completed
-                .body_revision
-                .filter(|revision| !revision.is_nil())
-                .ok_or_else(|| Self::invalid("completed multipart has no exact body revision"))?;
             let info = self
                 .objects
                 .usecase
-                .managed_confirm_completed_multipart_upload(&self.upload, revision)
+                .managed_complete_multipart_upload(&self.upload, receipts)
                 .await
-                .map_err(|error| {
-                    ManagedLanceObjects::error("confirm completed Managed Dataset multipart", self.key.as_str(), error)
-                })?;
+                .map_err(|error| ManagedLanceObjects::error("complete Managed Dataset multipart", self.key.as_str(), error))?;
             let metadata = ManagedLanceObjects::metadata(info)?;
-            if &metadata != completed || metadata.size != total {
-                return Err(Self::invalid("multipart completion replay changed the committed identity"));
+            if metadata.size != total || metadata.body_revision.is_none() {
+                return Err(Self::invalid("completed multipart metadata differs from its accepted parts"));
             }
+            self.state.lock().completed = Some(metadata.clone());
             self.objects.check_access(self.objects.context.access())?;
-            return Ok(metadata);
+            Ok(metadata)
         }
-        let info = self
-            .objects
-            .usecase
-            .managed_complete_multipart_upload(&self.upload, receipts)
-            .await
-            .map_err(|error| ManagedLanceObjects::error("complete Managed Dataset multipart", self.key.as_str(), error))?;
-        let metadata = ManagedLanceObjects::metadata(info)?;
-        if metadata.size != total || metadata.body_revision.is_none() {
-            return Err(Self::invalid("completed multipart metadata differs from its accepted parts"));
-        }
-        self.state.lock().completed = Some(metadata.clone());
-        self.objects.check_access(self.objects.context.access())?;
-        Ok(metadata)
+        .boxed()
     }
 
-    async fn abort_owned(&self) -> Result<(), LanceManifestError> {
-        self.objects.check_access(self.objects.context.access())?;
-        let _lifecycle_guard = self.lifecycle_lock.lock().await;
-        {
-            let state = self.state.lock();
-            if state.aborted || state.completed.is_some() {
-                return Ok(());
+    fn abort_owned(&self) -> BoxFuture<'_, Result<(), LanceManifestError>> {
+        async move {
+            self.objects.check_access(self.objects.context.access())?;
+            let _lifecycle_guard = self.lifecycle_lock.lock().await;
+            {
+                let state = self.state.lock();
+                if state.aborted || state.completed.is_some() {
+                    return Ok(());
+                }
             }
+            self.objects
+                .usecase
+                .managed_abort_multipart_upload(&self.upload)
+                .await
+                .map_err(|error| ManagedLanceObjects::error("abort Managed Dataset multipart", self.key.as_str(), error))?;
+            self.state.lock().aborted = true;
+            self.objects.check_access(self.objects.context.access())
         }
-        self.objects
-            .usecase
-            .managed_abort_multipart_upload(&self.upload)
-            .await
-            .map_err(|error| ManagedLanceObjects::error("abort Managed Dataset multipart", self.key.as_str(), error))?;
-        self.state.lock().aborted = true;
-        self.objects.check_access(self.objects.context.access())
+        .boxed()
     }
 }
 

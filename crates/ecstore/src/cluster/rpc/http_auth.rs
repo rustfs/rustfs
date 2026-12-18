@@ -26,6 +26,7 @@
 //!
 //! Advisory: <https://github.com/rustfs/rustfs/security/advisories/GHSA-r5qv-rc46-hv8q>
 
+use crate::cluster::fleet_capabilities::{CapabilityBits, FleetCapabilityRuntime, fleet_capability_runtime};
 use crate::cluster::rpc::context_propagation::{inject_request_id_into_http_headers, inject_trace_context_into_http_headers};
 use crate::storage_api_contracts::internode::{
     NS_SCANNER_PROTOCOL_VERSION, PUT_FILE_AUTH_TRAILER_DIGEST_LEN, PUT_FILE_AUTH_TRAILER_LEN, PUT_FILE_AUTH_TRAILER_MAC_LEN,
@@ -36,6 +37,7 @@ use crate::storage_api_contracts::internode::{
 };
 
 use hashbrown::HashSet;
+use http::header::HeaderName;
 use http::uri::Authority;
 use http::{HeaderMap, HeaderValue, Method, Uri};
 #[cfg(test)]
@@ -50,13 +52,16 @@ use rustfs_io_metrics::internode_metrics::{
     global_internode_metrics,
 };
 use rustfs_object_data_cache::{MemoryBasis, resolve_effective_memory};
-use rustfs_utils::crypto::{Aes256GmacOpener, Aes256GmacSealer, HmacSha256, KeyInit, Mac, Sha256Hasher};
+#[cfg(test)]
+use rustfs_utils::crypto::Aes256GmacOpener;
+use rustfs_utils::crypto::Aes256GmacSealer;
+use rustfs_utils::crypto::{HmacSha256, KeyInit, Mac, Sha256Hasher, sha256};
 use rustfs_utils::get_env_bool;
-use sha2::Digest as _;
-use sha2::Sha256;
+#[cfg(test)]
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
 use std::net::IpAddr;
-use std::sync::{LazyLock, Mutex, Once};
+use std::sync::{LazyLock, Mutex, Once, OnceLock};
 use std::thread;
 #[cfg(test)]
 use std::time::{Duration, Instant};
@@ -85,8 +90,37 @@ pub(crate) const RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER: &str = "x-rustfs-rpc-
 pub(crate) const RPC_MSGPACK_MANIFEST_CAPABILITY_REQUEST_HEADER: &str = "x-rustfs-rpc-msgpack-manifest-request";
 pub(crate) const RPC_MSGPACK_MANIFEST_CAPABILITY_HEADER: &str = "x-rustfs-rpc-msgpack-manifest-capability";
 pub(crate) const RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_HEADER: &str = "x-rustfs-rpc-msgpack-manifest-capability-proof";
+pub const RPC_CAPABILITY_BITSET_HEADER: &str = "x-rustfs-rpc-capability-bitset";
+pub const RPC_CAPABILITY_BITSET_PROOF_HEADER: &str = "x-rustfs-rpc-capability-bitset-proof";
+pub const RPC_CAPABILITY_BITSET_VERSION_V1: u32 = 1;
 const RPC_REPLAY_SCOPE_VERSION_V3: &str = "3";
 const RPC_RESPONSE_PROOF_DOMAIN: &[u8] = b"rustfs-rpc-response-proof-v1\0";
+
+pub(crate) const SIGNATURE_HEADER_NAME: HeaderName = HeaderName::from_static(SIGNATURE_HEADER);
+pub(crate) const RPC_BACKGROUND_ADMISSION_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_BACKGROUND_ADMISSION_HEADER);
+pub(crate) const TIMESTAMP_HEADER_NAME: HeaderName = HeaderName::from_static(TIMESTAMP_HEADER);
+pub(crate) const RPC_AUTH_VERSION_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_AUTH_VERSION_HEADER);
+const RPC_SIGNATURE_V2_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_SIGNATURE_V2_HEADER);
+const RPC_NONCE_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_NONCE_HEADER);
+pub(crate) const RPC_CONTENT_SHA256_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_CONTENT_SHA256_HEADER);
+const RPC_REPLAY_SCOPE_VERSION_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_REPLAY_SCOPE_VERSION_HEADER);
+const RPC_REPLAY_SCOPE_SIGNATURE_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_REPLAY_SCOPE_SIGNATURE_HEADER);
+const RPC_REPLAY_SCOPE_NONCE_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_REPLAY_SCOPE_NONCE_HEADER);
+const RPC_BOOT_EPOCH_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_BOOT_EPOCH_HEADER);
+pub(crate) const RPC_BOOT_EPOCH_CHALLENGE_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_BOOT_EPOCH_CHALLENGE_HEADER);
+const RPC_BOOT_EPOCH_PROOF_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_BOOT_EPOCH_PROOF_HEADER);
+pub(crate) const RPC_REPLAY_CACHE_CAPABILITY_HEADER_NAME: HeaderName =
+    HeaderName::from_static(RPC_REPLAY_CACHE_CAPABILITY_HEADER);
+pub(crate) const RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER_NAME: HeaderName =
+    HeaderName::from_static(RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER);
+pub(crate) const RPC_MSGPACK_MANIFEST_CAPABILITY_REQUEST_HEADER_NAME: HeaderName =
+    HeaderName::from_static(RPC_MSGPACK_MANIFEST_CAPABILITY_REQUEST_HEADER);
+const RPC_MSGPACK_MANIFEST_CAPABILITY_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_MSGPACK_MANIFEST_CAPABILITY_HEADER);
+const RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_HEADER_NAME: HeaderName =
+    HeaderName::from_static(RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_HEADER);
+const RPC_CAPABILITY_BITSET_HEADER_NAME: HeaderName = HeaderName::from_static(RPC_CAPABILITY_BITSET_HEADER);
+pub(crate) const RPC_CAPABILITY_BITSET_PROOF_HEADER_NAME: HeaderName =
+    HeaderName::from_static(RPC_CAPABILITY_BITSET_PROOF_HEADER);
 
 tokio::task_local! {
     static RPC_BACKGROUND_REQUEST: bool;
@@ -118,7 +152,7 @@ pub async fn with_rpc_background_request<F: std::future::Future>(background: boo
 
 /// Parse the request class only; callers must verify the signature before using it.
 pub fn rpc_background_admission(headers: &HeaderMap) -> std::io::Result<bool> {
-    let mut values = headers.get_all(RPC_BACKGROUND_ADMISSION_HEADER).iter();
+    let mut values = headers.get_all(&RPC_BACKGROUND_ADMISSION_HEADER_NAME).iter();
     match (values.next(), values.next()) {
         (None, None) => Ok(false),
         (Some(value), None) if value == RPC_BACKGROUND_ADMISSION_V1 => Ok(true),
@@ -126,6 +160,7 @@ pub fn rpc_background_admission(headers: &HeaderMap) -> std::io::Result<bool> {
     }
 }
 
+#[cfg(test)]
 fn bind_background_admission(mac: &mut HmacSha256, background: bool) {
     if background {
         // Every auth lane binds the class, so stripping the marker or falling
@@ -136,7 +171,10 @@ fn bind_background_admission(mac: &mut HmacSha256, background: bool) {
 
 fn insert_background_admission(headers: &mut HeaderMap, background: bool) {
     if background {
-        headers.insert(RPC_BACKGROUND_ADMISSION_HEADER, HeaderValue::from_static(RPC_BACKGROUND_ADMISSION_V1));
+        headers.insert(
+            RPC_BACKGROUND_ADMISSION_HEADER_NAME,
+            HeaderValue::from_static(RPC_BACKGROUND_ADMISSION_V1),
+        );
     }
 }
 const RPC_REPLAY_SCOPE_DOMAIN: &[u8] = b"rustfs-rpc-replay-scope-v3\0";
@@ -145,6 +183,8 @@ const RPC_REPLAY_CACHE_CAPABILITY_PROOF_DOMAIN: &[u8] = b"rustfs-rpc-replay-cach
 const RPC_REPLAY_CACHE_CAPABILITY_V1: &str = "dynamic-replay-cache-v1";
 const RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_DOMAIN: &[u8] = b"rustfs-rpc-msgpack-manifest-capability-proof-v1\0";
 pub(crate) const RPC_MSGPACK_MANIFEST_CAPABILITY_V1: &str = "msgpack-compat-manifest-v1";
+const RPC_CAPABILITY_BITSET_PROOF_DOMAIN: &[u8] = b"rustfs-rpc-capability-bitset-proof-v1\0";
+const RPC_CAPABILITY_BITSET_VERSION_V1_TAG: &str = "v1";
 const HTTP_PUT_FILE_AUTH_DOMAIN: &[u8] = b"rustfs-http-put-file-auth-v1\0";
 const HTTP_PUT_FILE_CAPABILITY_AUTH_DOMAIN: &[u8] = b"rustfs-http-put-file-capability-v1\0";
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
@@ -520,14 +560,23 @@ impl RpcNonceCache {
             return Ok(());
         };
         let current_peer_entries = self.peer_entries.get(&peer).copied().unwrap_or(0);
-        // Reserve at least half the cache headroom even when only one peer is active so a
-        // noisy peer cannot starve healthy peers that arrive later.
+        // Reserve at least half the cache headroom unconditionally so no single noisy peer can
+        // consume more than 50% of entries or memory budget. Enforce the stricter 1/active_peers
+        // fair-share cap only once global utilization crosses the 50% high-watermark so an
+        // asymmetric S3 coordinator in a large multi-pool cluster is not starved while most of
+        // the global replay cache is idle.
         let active_peers = self.peer_entries.len() + usize::from(current_peer_entries == 0);
-        let peer_divisor = active_peers.max(2);
-        let peer_capacity_limit = (record.capacity / peer_divisor).max(1);
+        let max_single_peer_entries = (record.capacity / 2).max(1);
         let projected_peer_entries = current_peer_entries
             .checked_add(additional)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock, RpcReplayCacheAdmissionError::PeerQuota))?;
+        let projected_total_entries = self.entries.saturating_add(additional).max(1);
+        let global_entry_pressure = projected_total_entries > max_single_peer_entries;
+        let peer_capacity_limit = if global_entry_pressure {
+            (record.capacity / active_peers.max(2)).max(1)
+        } else {
+            max_single_peer_entries
+        };
         if projected_peer_entries > peer_capacity_limit {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
@@ -539,9 +588,14 @@ impl RpcNonceCache {
             && current_peer_entries > 0
         {
             let usable_budget = budget.saturating_sub(REPLAY_CACHE_METADATA_BYTES);
-            let peer_budget_limit = usable_budget / (peer_divisor as u64);
-            let projected_total_entries = self.entries.saturating_add(additional).max(1);
+            let max_single_peer_budget = usable_budget / 2;
             let projected_total_bytes = self.table_bytes.saturating_add(growth);
+            let global_memory_pressure = projected_total_bytes > max_single_peer_budget;
+            let peer_budget_limit = if global_memory_pressure {
+                usable_budget / (active_peers.max(2) as u64)
+            } else {
+                max_single_peer_budget
+            };
             let projected_peer_bytes = u128::from(projected_total_bytes).saturating_mul(projected_peer_entries as u128)
                 / (projected_total_entries as u128);
             if projected_peer_bytes > u128::from(peer_budget_limit) {
@@ -705,11 +759,161 @@ fn get_shared_secret() -> std::io::Result<String> {
     })
 }
 
-fn rpc_response_proof_mac(canonical_body: &[u8]) -> std::io::Result<HmacSha256> {
+/// Pre-keyed domain-separated HMAC-SHA256 states derived once from the process RPC secret.
+///
+/// Cloning an initialized `HmacSha256` copies the pre-keyed AWS-LC `HMAC_CTX` without allocating
+/// the secret `String`, re-running key setup (`HMAC_Init_ex`), or re-hashing static domain tags.
+struct SharedRpcHmacTemplates {
+    base: HmacSha256,
+    bg_base: HmacSha256,
+    v2_fg: HmacSha256,
+    v2_bg: HmacSha256,
+    replay_v3_fg: HmacSha256,
+    replay_v3_bg: HmacSha256,
+    boot_epoch_proof: HmacSha256,
+    replay_cache_cap: HmacSha256,
+    msgpack_cap: HmacSha256,
+    capability_bitset: HmacSha256,
+    response_proof: HmacSha256,
+    put_file_auth: HmacSha256,
+    put_file_cap: HmacSha256,
+}
+
+impl SharedRpcHmacTemplates {
+    fn from_secret(secret: &str) -> std::io::Result<Self> {
+        let base = <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes())
+            .map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
+        let mut bg_base = base.clone();
+        bg_base.update(RPC_BACKGROUND_ADMISSION_DOMAIN);
+
+        let with_domain = |seed: &HmacSha256, domain: &[u8]| {
+            let mut mac = seed.clone();
+            mac.update(domain);
+            mac
+        };
+
+        Ok(Self {
+            v2_fg: with_domain(&base, b"rustfs-rpc-auth-v2|"),
+            v2_bg: with_domain(&bg_base, b"rustfs-rpc-auth-v2|"),
+            replay_v3_fg: with_domain(&base, RPC_REPLAY_SCOPE_DOMAIN),
+            replay_v3_bg: with_domain(&bg_base, RPC_REPLAY_SCOPE_DOMAIN),
+            boot_epoch_proof: with_domain(&base, RPC_BOOT_EPOCH_PROOF_DOMAIN),
+            replay_cache_cap: with_domain(&base, RPC_REPLAY_CACHE_CAPABILITY_PROOF_DOMAIN),
+            msgpack_cap: with_domain(&base, RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_DOMAIN),
+            capability_bitset: with_domain(&base, RPC_CAPABILITY_BITSET_PROOF_DOMAIN),
+            response_proof: with_domain(&base, RPC_RESPONSE_PROOF_DOMAIN),
+            put_file_auth: with_domain(&base, HTTP_PUT_FILE_AUTH_DOMAIN),
+            put_file_cap: with_domain(&base, HTTP_PUT_FILE_CAPABILITY_AUTH_DOMAIN),
+            base,
+            bg_base,
+        })
+    }
+
+    #[inline]
+    fn legacy(&self, background: bool) -> HmacSha256 {
+        if background { self.bg_base.clone() } else { self.base.clone() }
+    }
+
+    #[inline]
+    fn v2(&self, background: bool) -> HmacSha256 {
+        if background { self.v2_bg.clone() } else { self.v2_fg.clone() }
+    }
+
+    #[inline]
+    fn replay_v3(&self, background: bool) -> HmacSha256 {
+        if background {
+            self.replay_v3_bg.clone()
+        } else {
+            self.replay_v3_fg.clone()
+        }
+    }
+}
+
+static SHARED_RPC_HMAC_TEMPLATES: OnceLock<SharedRpcHmacTemplates> = OnceLock::new();
+
+#[inline]
+fn shared_rpc_hmac_templates() -> std::io::Result<&'static SharedRpcHmacTemplates> {
+    if let Some(templates) = SHARED_RPC_HMAC_TEMPLATES.get() {
+        return Ok(templates);
+    }
     let secret = get_shared_secret()?;
-    let mut mac =
-        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
-    mac.update(RPC_RESPONSE_PROOF_DOMAIN);
+    let built = SharedRpcHmacTemplates::from_secret(&secret)?;
+    let _ = SHARED_RPC_HMAC_TEMPLATES.set(built);
+    SHARED_RPC_HMAC_TEMPLATES
+        .get()
+        .ok_or_else(|| std::io::Error::other("RPC HMAC template initialization failed"))
+}
+
+#[inline]
+fn format_i64_ascii(value: i64, buf: &mut [u8; 24]) -> &str {
+    let negative = value < 0;
+    let mut mag = value.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + u8::try_from(mag % 10).unwrap_or(0);
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    if negative {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
+#[inline]
+fn encode_hmac_base64_header(mac: HmacSha256) -> std::io::Result<HeaderValue> {
+    let tag: [u8; 32] = mac.finalize().into_bytes().into();
+    let mut encoded = [0u8; 44];
+    let slice = base64_simd::STANDARD.encode(&tag, base64_simd::Out::from_slice(&mut encoded));
+    HeaderValue::from_bytes(slice).map_err(|_| std::io::Error::other("Invalid RPC signature header value"))
+}
+
+#[inline]
+fn decode_hmac_tag_base64(encoded: &str) -> Option<[u8; 32]> {
+    let bytes = encoded.as_bytes();
+    if bytes.len() != 44 || base64_simd::STANDARD.decoded_length(bytes).ok() != Some(32) {
+        return None;
+    }
+    let mut decoded_buf = [0u8; 32];
+    let decoded = base64_simd::STANDARD
+        .decode(bytes, base64_simd::Out::from_slice(&mut decoded_buf))
+        .ok()?;
+    (decoded.len() == 32).then_some(decoded_buf)
+}
+
+#[inline]
+fn verify_hmac_base64(mac: HmacSha256, encoded: &str) -> bool {
+    let Some(decoded) = decode_hmac_tag_base64(encoded) else {
+        return false;
+    };
+    mac.verify_slice(&decoded).is_ok()
+}
+
+#[inline]
+pub(crate) fn uuid_header_value(id: Uuid) -> std::io::Result<HeaderValue> {
+    let mut buf = [0u8; 36];
+    let encoded = id.hyphenated().encode_lower(&mut buf);
+    HeaderValue::from_bytes(encoded.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC UUID header value"))
+}
+
+static RPC_BOOT_EPOCH_HEADER_VALUE: OnceLock<HeaderValue> = OnceLock::new();
+
+#[inline]
+fn boot_epoch_header_value() -> std::io::Result<HeaderValue> {
+    if let Some(cached) = RPC_BOOT_EPOCH_HEADER_VALUE.get() {
+        return Ok(cached.clone());
+    }
+    let built = uuid_header_value(tonic_rpc_boot_epoch())?;
+    let _ = RPC_BOOT_EPOCH_HEADER_VALUE.set(built.clone());
+    Ok(built)
+}
+
+fn rpc_response_proof_mac(canonical_body: &[u8]) -> std::io::Result<HmacSha256> {
+    let mut mac = shared_rpc_hmac_templates()?.response_proof.clone();
     mac.update(
         &u64::try_from(canonical_body.len())
             .map_err(|_| std::io::Error::other("RPC response proof length cannot be represented"))?
@@ -729,15 +933,19 @@ pub fn verify_tonic_rpc_response_proof(canonical_body: &[u8], proof: &[u8]) -> s
         .map_err(|_| std::io::Error::other("Invalid RPC response proof"))
 }
 
-/// Build the canonical payload covered by the RPC HMAC.
-fn signature_payload(url: &str, method: &Method, timestamp: i64) -> String {
-    let uri: Uri = url.parse().expect("Invalid URL");
-
-    let path_and_query = uri.path_and_query().unwrap();
-
-    let url = path_and_query.to_string();
-
-    format!("{url}|{method}|{timestamp}")
+fn update_legacy_signature_payload(mac: &mut HmacSha256, url: &str, method: &Method, timestamp_str: &str) -> std::io::Result<()> {
+    if url == TONIC_RPC_PREFIX {
+        mac.update(TONIC_RPC_PREFIX.as_bytes());
+    } else {
+        let uri: Uri = url.parse().map_err(|_| std::io::Error::other("Invalid RPC URL"))?;
+        let path_and_query = uri.path_and_query().ok_or_else(|| std::io::Error::other("Invalid RPC URL"))?;
+        mac.update(path_and_query.as_str().as_bytes());
+    }
+    mac.update(b"|");
+    mac.update(method.as_str().as_bytes());
+    mac.update(b"|");
+    mac.update(timestamp_str.as_bytes());
+    Ok(())
 }
 
 fn canonical_path_and_query(url: &str) -> std::io::Result<String> {
@@ -755,25 +963,46 @@ fn redacted_rpc_path(url: &str) -> String {
 }
 
 /// Generate HMAC-SHA256 signature for the given data
+#[cfg(test)]
 fn generate_signature(secret: &str, url: &str, method: &Method, timestamp: i64, background: bool) -> String {
-    let data = signature_payload(url, method, timestamp);
+    let mut ts_buf = [0u8; 24];
+    let ts_str = format_i64_ascii(timestamp, &mut ts_buf);
     let mut mac = <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).expect("HMAC can take key of any size");
     bind_background_admission(&mut mac, background);
-    mac.update(data.as_bytes());
+    update_legacy_signature_payload(&mut mac, url, method, ts_str).expect("Invalid URL");
     let result = mac.finalize();
     base64_simd::STANDARD.encode_to_string(result.into_bytes())
 }
 
+#[cfg(test)]
 fn verify_signature(secret: &str, url: &str, method: &Method, timestamp: i64, signature: &str, background: bool) -> bool {
-    let Ok(signature) = base64_simd::STANDARD.decode_to_vec(signature) else {
+    let mut ts_buf = [0u8; 24];
+    let ts_str = format_i64_ascii(timestamp, &mut ts_buf);
+    let Ok(mut mac) = <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()) else {
         return false;
     };
-
-    let data = signature_payload(url, method, timestamp);
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).expect("HMAC can take key of any size");
     bind_background_admission(&mut mac, background);
-    mac.update(data.as_bytes());
-    mac.verify_slice(&signature).is_ok()
+    if update_legacy_signature_payload(&mut mac, url, method, ts_str).is_err() {
+        return false;
+    }
+    verify_hmac_base64(mac, signature)
+}
+
+fn verify_legacy_signature_with_templates(
+    templates: &SharedRpcHmacTemplates,
+    url: &str,
+    method: &Method,
+    timestamp: i64,
+    signature: &str,
+    background: bool,
+) -> bool {
+    let mut ts_buf = [0u8; 24];
+    let ts_str = format_i64_ascii(timestamp, &mut ts_buf);
+    let mut mac = templates.legacy(background);
+    if update_legacy_signature_payload(&mut mac, url, method, ts_str).is_err() {
+        return false;
+    }
+    verify_hmac_base64(mac, signature)
 }
 
 fn update_put_file_auth_mac(
@@ -787,7 +1016,6 @@ fn update_put_file_auth_mac(
         return Err(std::io::Error::other("Invalid RPC content SHA-256"));
     }
     let path_and_query = canonical_path_and_query(url)?;
-    mac.update(HTTP_PUT_FILE_AUTH_DOMAIN);
     for part in [
         path_and_query.as_bytes(),
         b"|",
@@ -803,15 +1031,13 @@ fn update_put_file_auth_mac(
 }
 
 fn put_file_auth_mac(url: &str, method: &Method, nonce: Uuid, body_sha256: &str) -> std::io::Result<[u8; 32]> {
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(get_shared_secret()?.as_bytes())
-        .map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
+    let mut mac = shared_rpc_hmac_templates()?.put_file_auth.clone();
     update_put_file_auth_mac(&mut mac, url, method, nonce, body_sha256)?;
     Ok(mac.finalize().into_bytes().into())
 }
 
 fn verify_put_file_auth_mac(url: &str, method: &Method, nonce: Uuid, body_sha256: &str, signature: &[u8]) -> std::io::Result<()> {
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(get_shared_secret()?.as_bytes())
-        .map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
+    let mut mac = shared_rpc_hmac_templates()?.put_file_auth.clone();
     update_put_file_auth_mac(&mut mac, url, method, nonce, body_sha256)?;
     mac.verify_slice(signature)
         .map_err(|_| std::io::Error::other("Invalid put_file auth trailer"))
@@ -862,53 +1088,75 @@ impl StreamResponseAuthDomain {
     }
 }
 
-/// Precomputed per-stream HMAC state for framed internode HTTP response streams.
+/// Wire version of framed internode HTTP stream response authentication.
 ///
-/// Binds the RPC shared secret, domain separator, canonical request path/query,
-/// HTTP method, and stream nonce once per stream so each data frame only clones
-/// the pre-hashed prefix context and updates `(seq, payload_len, payload)`.
-#[derive(Clone)]
-pub struct StreamResponseAuthState {
-    data_mac_prefix: HmacSha256,
-    eof_mac_prefix: HmacSha256,
+/// - `V1` (`framed-v1`): EOF frame binds `SHA256(payload_0 || payload_1 || ...)`.
+/// - `V2` (`framed-v2`): Each data frame is already authenticated by per-frame HMAC-SHA256;
+///   EOF frame binds `SHA256(MAC_0 || MAC_1 || ...)` under a distinct `eof-v2\0` domain,
+///   eliminating the redundant second full-payload SHA-256 pass on both sender and receiver
+///   while retaining identical 256-bit anti-truncation, anti-reorder, and anti-tamper security.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamAuthVersion {
+    V1,
+    V2,
 }
 
-impl StreamResponseAuthState {
+/// Precomputed per-stream HMAC-SHA256 states for framed internode HTTP response streams.
+///
+/// Cloning the prefix HMAC state avoids re-parsing the request URL, resolving the shared
+/// secret, re-keying HMAC-SHA256, and re-hashing the constant stream prefix on every
+/// frame while producing bit-for-bit identical tags to the stateless helpers.
+#[derive(Clone)]
+pub struct StreamAuthMacTemplate {
+    data_prefix: HmacSha256,
+    eof_prefix: HmacSha256,
+    eof_v2_prefix: HmacSha256,
+}
+
+impl StreamAuthMacTemplate {
     pub fn new(domain: StreamResponseAuthDomain, url: &str, method: &Method, nonce: Uuid) -> std::io::Result<Self> {
         if nonce.is_nil() {
             return Err(std::io::Error::other("Invalid stream response auth nonce"));
         }
         let path_and_query = canonical_path_and_query(url)?;
-        let secret = get_shared_secret()?;
-        let mut data_mac_prefix = <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes())
-            .map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
-        let mut eof_mac_prefix = data_mac_prefix.clone();
+        let mut base = shared_rpc_hmac_templates()?.base.clone();
+        base.update(domain.domain_bytes());
 
-        data_mac_prefix.update(domain.domain_bytes());
-        data_mac_prefix.update(b"data\0");
-        data_mac_prefix.update(path_and_query.as_bytes());
-        data_mac_prefix.update(b"|");
-        data_mac_prefix.update(method.as_str().as_bytes());
-        data_mac_prefix.update(b"|");
-        data_mac_prefix.update(nonce.as_bytes());
-        data_mac_prefix.update(b"|");
+        let mut data_prefix = base.clone();
+        data_prefix.update(b"data\0");
+        data_prefix.update(path_and_query.as_bytes());
+        data_prefix.update(b"|");
+        data_prefix.update(method.as_str().as_bytes());
+        data_prefix.update(b"|");
+        data_prefix.update(nonce.as_bytes());
+        data_prefix.update(b"|");
 
-        eof_mac_prefix.update(domain.domain_bytes());
-        eof_mac_prefix.update(b"eof\0");
-        eof_mac_prefix.update(path_and_query.as_bytes());
-        eof_mac_prefix.update(b"|");
-        eof_mac_prefix.update(method.as_str().as_bytes());
-        eof_mac_prefix.update(b"|");
-        eof_mac_prefix.update(nonce.as_bytes());
-        eof_mac_prefix.update(b"|");
+        let mut eof_prefix = base.clone();
+        eof_prefix.update(b"eof\0");
+        eof_prefix.update(path_and_query.as_bytes());
+        eof_prefix.update(b"|");
+        eof_prefix.update(method.as_str().as_bytes());
+        eof_prefix.update(b"|");
+        eof_prefix.update(nonce.as_bytes());
+        eof_prefix.update(b"|");
+
+        let mut eof_v2_prefix = base;
+        eof_v2_prefix.update(b"eof-v2\0");
+        eof_v2_prefix.update(path_and_query.as_bytes());
+        eof_v2_prefix.update(b"|");
+        eof_v2_prefix.update(method.as_str().as_bytes());
+        eof_v2_prefix.update(b"|");
+        eof_v2_prefix.update(nonce.as_bytes());
+        eof_v2_prefix.update(b"|");
 
         Ok(Self {
-            data_mac_prefix,
-            eof_mac_prefix,
+            data_prefix,
+            eof_prefix,
+            eof_v2_prefix,
         })
     }
 
-    pub fn encode_data_header(&self, seq: u64, payload: &[u8]) -> std::io::Result<[u8; STREAM_RESPONSE_DATA_HEADER_LEN]> {
+    fn data_frame_mac(&self, seq: u64, payload: &[u8]) -> std::io::Result<HmacSha256> {
         if payload.is_empty() || payload.len() > STREAM_RESPONSE_FRAME_MAX_PAYLOAD {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -917,26 +1165,31 @@ impl StreamResponseAuthState {
         }
         let payload_len = u32::try_from(payload.len())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream response frame length overflow"))?;
-        let mut mac = self.data_mac_prefix.clone();
+        let mut mac = self.data_prefix.clone();
         mac.update(&seq.to_be_bytes());
         mac.update(&payload_len.to_be_bytes());
         mac.update(payload);
-        let tag = mac.finalize().into_array();
+        Ok(mac)
+    }
+
+    pub fn encode_data_header(&self, seq: u64, payload: &[u8]) -> std::io::Result<[u8; STREAM_RESPONSE_DATA_HEADER_LEN]> {
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream response frame length overflow"))?;
+        let mac = self.data_frame_mac(seq, payload)?.finalize().into_bytes();
         let mut header = [0u8; STREAM_RESPONSE_DATA_HEADER_LEN];
         header[..8].copy_from_slice(STREAM_RESPONSE_FRAME_MAGIC);
         header[8] = STREAM_RESPONSE_FRAME_KIND_DATA;
         header[9..17].copy_from_slice(&seq.to_be_bytes());
         header[17..21].copy_from_slice(&payload_len.to_be_bytes());
-        header[21..53].copy_from_slice(&tag);
+        header[21..53].copy_from_slice(&mac);
         Ok(header)
     }
 
-    pub fn verify_data_frame(
+    pub(crate) fn start_data_frame_mac(
         &self,
         expected_seq: u64,
         header: &[u8; STREAM_RESPONSE_DATA_HEADER_LEN],
-        payload: &[u8],
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<(usize, HmacSha256)> {
         if &header[..8] != STREAM_RESPONSE_FRAME_MAGIC || header[8] != STREAM_RESPONSE_FRAME_KIND_DATA {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -959,18 +1212,22 @@ impl StreamResponseAuthState {
                 .try_into()
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream frame length"))?,
         ) as usize;
-        if declared_len == 0 || declared_len != payload.len() || declared_len > STREAM_RESPONSE_FRAME_MAX_PAYLOAD {
+        if declared_len == 0 || declared_len > STREAM_RESPONSE_FRAME_MAX_PAYLOAD {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "authenticated internode stream frame length mismatch",
+                "authenticated internode stream frame payload size is out of bounds",
             ));
         }
-        let payload_len = u32::try_from(payload.len())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream response frame length overflow"))?;
-        let mut mac = self.data_mac_prefix.clone();
+        let mut mac = self.data_prefix.clone();
         mac.update(&expected_seq.to_be_bytes());
-        mac.update(&payload_len.to_be_bytes());
-        mac.update(payload);
+        mac.update(&header[17..21]);
+        Ok((declared_len, mac))
+    }
+
+    pub(crate) fn finish_verify_data_frame_mac(
+        mac: HmacSha256,
+        header: &[u8; STREAM_RESPONSE_DATA_HEADER_LEN],
+    ) -> std::io::Result<()> {
         mac.verify_slice(&header[21..53]).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -979,24 +1236,65 @@ impl StreamResponseAuthState {
         })
     }
 
+    pub fn verify_data_frame(
+        &self,
+        expected_seq: u64,
+        header: &[u8; STREAM_RESPONSE_DATA_HEADER_LEN],
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        let (declared_len, mut mac) = self.start_data_frame_mac(expected_seq, header)?;
+        if declared_len != payload.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "authenticated internode stream frame length mismatch",
+            ));
+        }
+        mac.update(payload);
+        Self::finish_verify_data_frame_mac(mac, header)
+    }
+
     pub fn encode_eof_frame(&self, seq: u64, total_bytes: u64, running_sha256: &[u8; 32]) -> [u8; STREAM_RESPONSE_EOF_FRAME_LEN] {
-        let mut mac = self.eof_mac_prefix.clone();
+        self.encode_eof_frame_for_version(StreamAuthVersion::V1, seq, total_bytes, running_sha256)
+    }
+
+    pub fn encode_eof_frame_for_version(
+        &self,
+        version: StreamAuthVersion,
+        seq: u64,
+        total_bytes: u64,
+        running_sha256: &[u8; 32],
+    ) -> [u8; STREAM_RESPONSE_EOF_FRAME_LEN] {
+        let mut mac = match version {
+            StreamAuthVersion::V1 => self.eof_prefix.clone(),
+            StreamAuthVersion::V2 => self.eof_v2_prefix.clone(),
+        };
         mac.update(&seq.to_be_bytes());
         mac.update(&total_bytes.to_be_bytes());
         mac.update(running_sha256);
-        let tag = mac.finalize().into_array();
+        let mac = mac.finalize().into_bytes();
         let mut frame = [0u8; STREAM_RESPONSE_EOF_FRAME_LEN];
         frame[..8].copy_from_slice(STREAM_RESPONSE_FRAME_MAGIC);
         frame[8] = STREAM_RESPONSE_FRAME_KIND_EOF;
         frame[9..17].copy_from_slice(&seq.to_be_bytes());
         frame[17..25].copy_from_slice(&total_bytes.to_be_bytes());
         frame[25..57].copy_from_slice(running_sha256);
-        frame[57..89].copy_from_slice(&tag);
+        frame[57..89].copy_from_slice(&mac);
         frame
     }
 
     pub fn verify_eof_frame(
         &self,
+        expected_seq: u64,
+        expected_total_bytes: u64,
+        expected_sha256: &[u8; 32],
+        frame: &[u8; STREAM_RESPONSE_EOF_FRAME_LEN],
+    ) -> std::io::Result<()> {
+        self.verify_eof_frame_for_version(StreamAuthVersion::V1, expected_seq, expected_total_bytes, expected_sha256, frame)
+    }
+
+    pub fn verify_eof_frame_for_version(
+        &self,
+        version: StreamAuthVersion,
         expected_seq: u64,
         expected_total_bytes: u64,
         expected_sha256: &[u8; 32],
@@ -1024,7 +1322,10 @@ impl StreamResponseAuthState {
                 "authenticated internode stream EOF summary mismatch",
             ));
         }
-        let mut mac = self.eof_mac_prefix.clone();
+        let mut mac = match version {
+            StreamAuthVersion::V1 => self.eof_prefix.clone(),
+            StreamAuthVersion::V2 => self.eof_v2_prefix.clone(),
+        };
         mac.update(&expected_seq.to_be_bytes());
         mac.update(&expected_total_bytes.to_be_bytes());
         mac.update(expected_sha256);
@@ -1037,45 +1338,45 @@ impl StreamResponseAuthState {
     }
 }
 
-/// Wire framing version for authenticated internode HTTP response streams.
+/// An explicit framed-v2 query from 1.1.0 uses GMAC. A framed-v1 query
+/// with an accept header negotiates the HMAC stream, even if the response
+/// carries the same version string. The two wire layouts are distinct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamResponseAuthVersion {
-    /// Per-frame HMAC-SHA256 + running full-payload SHA-256 EOF frame (`framed-v1`).
-    V1,
-    /// Per-frame hardware AES-256-GMAC (FIPS-approved SP 800-38D) + tag-chained EOF frame (`framed-v2`).
-    V2,
+    Hmac(StreamAuthVersion),
+    QueryV2,
 }
 
 impl StreamResponseAuthVersion {
     #[must_use]
     pub const fn header_value(self) -> &'static str {
         match self {
-            Self::V1 => STREAM_RESPONSE_AUTH_V1,
-            Self::V2 => STREAM_RESPONSE_AUTH_V2,
+            Self::Hmac(StreamAuthVersion::V1) => STREAM_RESPONSE_AUTH_V1,
+            Self::Hmac(StreamAuthVersion::V2) | Self::QueryV2 => STREAM_RESPONSE_AUTH_V2,
         }
     }
 
     #[must_use]
     pub const fn magic(self) -> &'static [u8; 8] {
         match self {
-            Self::V1 => STREAM_RESPONSE_FRAME_MAGIC,
-            Self::V2 => STREAM_RESPONSE_FRAME_MAGIC_V2,
+            Self::Hmac(_) => STREAM_RESPONSE_FRAME_MAGIC,
+            Self::QueryV2 => STREAM_RESPONSE_FRAME_MAGIC_V2,
         }
     }
 
     #[must_use]
     pub const fn data_header_len(self) -> usize {
         match self {
-            Self::V1 => STREAM_RESPONSE_DATA_HEADER_LEN,
-            Self::V2 => STREAM_RESPONSE_V2_DATA_HEADER_LEN,
+            Self::Hmac(_) => STREAM_RESPONSE_DATA_HEADER_LEN,
+            Self::QueryV2 => STREAM_RESPONSE_V2_DATA_HEADER_LEN,
         }
     }
 
     #[must_use]
     pub const fn eof_frame_len(self) -> usize {
         match self {
-            Self::V1 => STREAM_RESPONSE_EOF_FRAME_LEN,
-            Self::V2 => STREAM_RESPONSE_V2_EOF_FRAME_LEN,
+            Self::Hmac(_) => STREAM_RESPONSE_EOF_FRAME_LEN,
+            Self::QueryV2 => STREAM_RESPONSE_V2_EOF_FRAME_LEN,
         }
     }
 }
@@ -1085,9 +1386,7 @@ fn derive_stream_v2_key(domain: StreamResponseAuthDomain, url: &str, method: &Me
         return Err(std::io::Error::other("Invalid stream response auth nonce"));
     }
     let path_and_query = canonical_path_and_query(url)?;
-    let secret = get_shared_secret()?;
-    let mut kdf =
-        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
+    let mut kdf = shared_rpc_hmac_templates()?.base.clone();
     kdf.update(domain.domain_bytes());
     kdf.update(b"stream-key-v2\0");
     kdf.update(path_and_query.as_bytes());
@@ -1095,7 +1394,7 @@ fn derive_stream_v2_key(domain: StreamResponseAuthDomain, url: &str, method: &Me
     kdf.update(method.as_str().as_bytes());
     kdf.update(b"|");
     kdf.update(nonce.as_bytes());
-    Ok(kdf.finalize().into_array())
+    Ok(kdf.finalize().into_bytes().into())
 }
 
 fn stream_v2_eof_mac(
@@ -1125,8 +1424,9 @@ fn stream_v2_data_nonce(seq: u64) -> [u8; 12] {
 
 /// Per-stream authenticated frame encoder supporting `framed-v1` (HMAC-SHA256) and `framed-v2` (AES-256-GMAC).
 pub enum StreamResponseAuthSealer {
-    V1 {
-        state: Box<StreamResponseAuthState>,
+    Hmac {
+        version: StreamAuthVersion,
+        state: Box<StreamAuthMacTemplate>,
         payload_hasher: Sha256Hasher,
     },
     V2 {
@@ -1146,11 +1446,12 @@ impl StreamResponseAuthSealer {
         nonce: Uuid,
     ) -> std::io::Result<Self> {
         match version {
-            StreamResponseAuthVersion::V1 => Ok(Self::V1 {
-                state: Box::new(StreamResponseAuthState::new(domain, url, method, nonce)?),
+            StreamResponseAuthVersion::Hmac(version) => Ok(Self::Hmac {
+                version,
+                state: Box::new(StreamAuthMacTemplate::new(domain, url, method, nonce)?),
                 payload_hasher: Sha256Hasher::new(),
             }),
-            StreamResponseAuthVersion::V2 => {
+            StreamResponseAuthVersion::QueryV2 => {
                 let stream_key = derive_stream_v2_key(domain, url, method, nonce)?;
                 let sealer = Aes256GmacSealer::new(&stream_key).map_err(std::io::Error::other)?;
                 Ok(Self::V2 {
@@ -1177,9 +1478,16 @@ impl StreamResponseAuthSealer {
         let payload_len = u32::try_from(payload.len())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream response frame length overflow"))?;
         match self {
-            Self::V1 { state, payload_hasher } => {
+            Self::Hmac {
+                version,
+                state,
+                payload_hasher,
+            } => {
                 let header = state.encode_data_header(seq, payload)?;
-                payload_hasher.update(payload);
+                match version {
+                    StreamAuthVersion::V1 => payload_hasher.update(payload),
+                    StreamAuthVersion::V2 => payload_hasher.update(&header[21..53]),
+                }
                 Ok((header, STREAM_RESPONSE_DATA_HEADER_LEN))
             }
             Self::V2 { sealer, tag_hasher, .. } => {
@@ -1200,9 +1508,13 @@ impl StreamResponseAuthSealer {
 
     pub fn encode_eof_frame(&self, seq: u64, total_bytes: u64) -> std::io::Result<[u8; STREAM_RESPONSE_EOF_FRAME_LEN]> {
         match self {
-            Self::V1 { state, payload_hasher } => {
-                let digest = payload_hasher.finalize_cloned();
-                Ok(state.encode_eof_frame(seq, total_bytes, &digest))
+            Self::Hmac {
+                version,
+                state,
+                payload_hasher,
+            } => {
+                let digest = payload_hasher.clone().finalize();
+                Ok(state.encode_eof_frame_for_version(*version, seq, total_bytes, &digest))
             }
             Self::V2 {
                 stream_key,
@@ -1210,9 +1522,9 @@ impl StreamResponseAuthSealer {
                 tag_hasher,
                 ..
             } => {
-                let tag_chain = tag_hasher.finalize_cloned();
+                let tag_chain = tag_hasher.clone().finalize();
                 let mac = stream_v2_eof_mac(stream_key, *domain, seq, total_bytes, &tag_chain)?;
-                let tag = mac.finalize().into_array();
+                let tag = mac.finalize().into_bytes();
                 let mut frame = [0u8; STREAM_RESPONSE_V2_EOF_FRAME_LEN];
                 frame[..8].copy_from_slice(STREAM_RESPONSE_FRAME_MAGIC_V2);
                 frame[8] = STREAM_RESPONSE_FRAME_KIND_EOF;
@@ -1226,10 +1538,12 @@ impl StreamResponseAuthSealer {
     }
 }
 
+#[cfg(test)]
 /// Per-stream authenticated frame verifier supporting `framed-v1` (HMAC-SHA256) and `framed-v2` (AES-256-GMAC).
 pub enum StreamResponseAuthVerifier {
-    V1 {
-        state: Box<StreamResponseAuthState>,
+    Hmac {
+        version: StreamAuthVersion,
+        state: Box<StreamAuthMacTemplate>,
         payload_hasher: Sha256Hasher,
     },
     V2 {
@@ -1240,6 +1554,7 @@ pub enum StreamResponseAuthVerifier {
     },
 }
 
+#[cfg(test)]
 impl StreamResponseAuthVerifier {
     pub fn new(
         version: StreamResponseAuthVersion,
@@ -1249,11 +1564,12 @@ impl StreamResponseAuthVerifier {
         nonce: Uuid,
     ) -> std::io::Result<Self> {
         match version {
-            StreamResponseAuthVersion::V1 => Ok(Self::V1 {
-                state: Box::new(StreamResponseAuthState::new(domain, url, method, nonce)?),
+            StreamResponseAuthVersion::Hmac(version) => Ok(Self::Hmac {
+                version,
+                state: Box::new(StreamAuthMacTemplate::new(domain, url, method, nonce)?),
                 payload_hasher: Sha256Hasher::new(),
             }),
-            StreamResponseAuthVersion::V2 => {
+            StreamResponseAuthVersion::QueryV2 => {
                 let stream_key = derive_stream_v2_key(domain, url, method, nonce)?;
                 let opener = Aes256GmacOpener::new(&stream_key).map_err(std::io::Error::other)?;
                 Ok(Self::V2 {
@@ -1268,12 +1584,19 @@ impl StreamResponseAuthVerifier {
 
     pub fn verify_data_frame(&mut self, expected_seq: u64, header: &[u8], payload: &[u8]) -> std::io::Result<()> {
         match self {
-            Self::V1 { state, payload_hasher } => {
+            Self::Hmac {
+                version,
+                state,
+                payload_hasher,
+            } => {
                 let hdr: [u8; STREAM_RESPONSE_DATA_HEADER_LEN] = header
                     .try_into()
                     .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream header"))?;
                 state.verify_data_frame(expected_seq, &hdr, payload)?;
-                payload_hasher.update(payload);
+                match version {
+                    StreamAuthVersion::V1 => payload_hasher.update(payload),
+                    StreamAuthVersion::V2 => payload_hasher.update(&hdr[21..53]),
+                }
                 Ok(())
             }
             Self::V2 { opener, tag_hasher, .. } => {
@@ -1332,9 +1655,13 @@ impl StreamResponseAuthVerifier {
         frame: &[u8; STREAM_RESPONSE_EOF_FRAME_LEN],
     ) -> std::io::Result<()> {
         match self {
-            Self::V1 { state, payload_hasher } => {
-                let digest = payload_hasher.finalize_cloned();
-                state.verify_eof_frame(expected_seq, expected_total_bytes, &digest, frame)
+            Self::Hmac {
+                version,
+                state,
+                payload_hasher,
+            } => {
+                let digest = payload_hasher.clone().finalize();
+                state.verify_eof_frame_for_version(*version, expected_seq, expected_total_bytes, &digest, frame)
             }
             Self::V2 {
                 stream_key,
@@ -1358,7 +1685,7 @@ impl StreamResponseAuthVerifier {
                         .try_into()
                         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream EOF byte count"))?,
                 );
-                let expected_tag_chain = tag_hasher.finalize_cloned();
+                let expected_tag_chain = tag_hasher.clone().finalize();
                 if seq != expected_seq || total_bytes != expected_total_bytes || frame[25..57] != expected_tag_chain {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -1397,8 +1724,7 @@ fn stream_auth_data_frame_mac(
     let payload_len = u32::try_from(payload.len())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream response frame length overflow"))?;
     let path_and_query = canonical_path_and_query(url)?;
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(get_shared_secret()?.as_bytes())
-        .map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
+    let mut mac = shared_rpc_hmac_templates()?.base.clone();
     mac.update(domain.domain_bytes());
     mac.update(b"data\0");
     mac.update(path_and_query.as_bytes());
@@ -1496,8 +1822,7 @@ fn stream_auth_eof_frame_mac(
         return Err(std::io::Error::other("Invalid stream response auth nonce"));
     }
     let path_and_query = canonical_path_and_query(url)?;
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(get_shared_secret()?.as_bytes())
-        .map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
+    let mut mac = shared_rpc_hmac_templates()?.base.clone();
     mac.update(domain.domain_bytes());
     mac.update(b"eof\0");
     mac.update(path_and_query.as_bytes());
@@ -1578,7 +1903,6 @@ pub fn verify_stream_auth_eof_frame(
 }
 
 fn update_put_file_capability_mac(mac: &mut HmacSha256, challenge: Uuid, server_epoch: Uuid, version: u16) {
-    mac.update(HTTP_PUT_FILE_CAPABILITY_AUTH_DOMAIN);
     mac.update(challenge.as_bytes());
     mac.update(server_epoch.as_bytes());
     mac.update(&version.to_be_bytes());
@@ -1588,8 +1912,7 @@ fn put_file_capability_mac(challenge: Uuid, server_epoch: Uuid, version: u16) ->
     if challenge.is_nil() || server_epoch.is_nil() || version != PUT_FILE_CAPABILITY_VERSION {
         return Err(std::io::Error::other("Invalid put_file capability scope"));
     }
-    let mut mac = HmacSha256::new_from_slice(get_shared_secret()?.as_bytes())
-        .map_err(|_| std::io::Error::other("Invalid RPC HMAC secret"))?;
+    let mut mac = shared_rpc_hmac_templates()?.put_file_cap.clone();
     update_put_file_capability_mac(&mut mac, challenge, server_epoch, version);
     Ok(mac)
 }
@@ -1637,20 +1960,19 @@ fn update_ns_scanner_capability_mac(
     }
 }
 
-fn generate_ns_scanner_capability_proof_with_observation(
-    secret: &str,
+fn ns_scanner_capability_mac_from_base(
+    base: &HmacSha256,
     challenge: Uuid,
     server_epoch: Uuid,
     supports_tier_registry_generation: bool,
     supports_checkpoint_coverage: bool,
     supports_durable_progress: bool,
     supports_complete_observation: bool,
-) -> std::io::Result<Vec<u8>> {
+) -> std::io::Result<HmacSha256> {
     if challenge.is_nil() || server_epoch.is_nil() {
         return Err(std::io::Error::other("Invalid namespace scanner capability scope"));
     }
-    let mut mac =
-        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
+    let mut mac = base.clone();
     update_ns_scanner_capability_mac(
         &mut mac,
         challenge,
@@ -1660,9 +1982,34 @@ fn generate_ns_scanner_capability_proof_with_observation(
         supports_durable_progress,
         supports_complete_observation,
     );
+    Ok(mac)
+}
+
+#[cfg(test)]
+fn generate_ns_scanner_capability_proof_with_observation(
+    secret: &str,
+    challenge: Uuid,
+    server_epoch: Uuid,
+    supports_tier_registry_generation: bool,
+    supports_checkpoint_coverage: bool,
+    supports_durable_progress: bool,
+    supports_complete_observation: bool,
+) -> std::io::Result<Vec<u8>> {
+    let base =
+        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
+    let mac = ns_scanner_capability_mac_from_base(
+        &base,
+        challenge,
+        server_epoch,
+        supports_tier_registry_generation,
+        supports_checkpoint_coverage,
+        supports_durable_progress,
+        supports_complete_observation,
+    )?;
     Ok(mac.finalize().into_bytes().to_vec())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn verify_ns_scanner_capability_proof_with_observation(
     secret: &str,
@@ -1674,24 +2021,22 @@ fn verify_ns_scanner_capability_proof_with_observation(
     supports_durable_progress: bool,
     supports_complete_observation: bool,
 ) -> std::io::Result<()> {
-    if challenge.is_nil() || server_epoch.is_nil() {
-        return Err(std::io::Error::other("Invalid namespace scanner capability scope"));
-    }
-    let mut mac =
+    let base =
         <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
-    update_ns_scanner_capability_mac(
-        &mut mac,
+    ns_scanner_capability_mac_from_base(
+        &base,
         challenge,
         server_epoch,
         supports_tier_registry_generation,
         supports_checkpoint_coverage,
         supports_durable_progress,
         supports_complete_observation,
-    );
-    mac.verify_slice(proof)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid namespace scanner capability proof"))
+    )?
+    .verify_slice(proof)
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid namespace scanner capability proof"))
 }
 
+#[cfg(test)]
 fn generate_ns_scanner_capability_proof(
     secret: &str,
     challenge: Uuid,
@@ -1702,6 +2047,8 @@ fn generate_ns_scanner_capability_proof(
 ) -> std::io::Result<Vec<u8>> {
     generate_ns_scanner_capability_proof_with_observation(secret, challenge, server_epoch, tier, checkpoint, progress, false)
 }
+
+#[cfg(test)]
 fn verify_ns_scanner_capability_proof(
     secret: &str,
     challenge: Uuid,
@@ -1752,13 +2099,13 @@ pub fn sign_ns_scanner_capability_with_durable_progress(
     supports_checkpoint_coverage: bool,
     supports_durable_progress: bool,
 ) -> std::io::Result<Vec<u8>> {
-    generate_ns_scanner_capability_proof(
-        &get_shared_secret()?,
+    sign_ns_scanner_capability_with_usage_capabilities(
         challenge,
         server_epoch,
         supports_tier_registry_generation,
         supports_checkpoint_coverage,
         supports_durable_progress,
+        false,
     )
 }
 
@@ -1802,14 +2149,14 @@ pub fn verify_ns_scanner_capability_with_durable_progress(
     supports_checkpoint_coverage: bool,
     supports_durable_progress: bool,
 ) -> std::io::Result<()> {
-    verify_ns_scanner_capability_proof(
-        &get_shared_secret()?,
+    verify_ns_scanner_capability_with_usage_capabilities(
         challenge,
         server_epoch,
         proof,
         supports_tier_registry_generation,
         supports_checkpoint_coverage,
         supports_durable_progress,
+        false,
     )
 }
 
@@ -1821,15 +2168,18 @@ pub fn sign_ns_scanner_capability_with_usage_capabilities(
     progress: bool,
     observation: bool,
 ) -> std::io::Result<Vec<u8>> {
-    generate_ns_scanner_capability_proof_with_observation(
-        &get_shared_secret()?,
+    Ok(ns_scanner_capability_mac_from_base(
+        &shared_rpc_hmac_templates()?.base,
         challenge,
         server_epoch,
         tier,
         checkpoint,
         progress,
         observation,
-    )
+    )?
+    .finalize()
+    .into_bytes()
+    .to_vec())
 }
 const NS_SCANNER_USAGE_WATCH_CAPABILITY_DOMAIN: &[u8] = b"rustfs-ns-scanner-usage-watch-capability-v1\0";
 const NS_SCANNER_TIER_REGISTRY_PREFLIGHT_CAPABILITY_DOMAIN: &[u8] = b"rustfs-ns-scanner-tier-registry-preflight-capability-v1\0";
@@ -1838,8 +2188,7 @@ fn ns_scanner_extension_capability_mac(domain: &[u8], challenge: Uuid, server_ep
     if challenge.is_nil() || server_epoch.is_nil() {
         return Err(std::io::Error::other("Invalid namespace scanner capability scope"));
     }
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(get_shared_secret()?.as_bytes())
-        .map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
+    let mut mac = shared_rpc_hmac_templates()?.base.clone();
     mac.update(domain);
     mac.update(&NS_SCANNER_PROTOCOL_VERSION.to_be_bytes());
     mac.update(challenge.as_bytes());
@@ -1894,16 +2243,17 @@ pub fn verify_ns_scanner_capability_with_usage_capabilities(
     progress: bool,
     observation: bool,
 ) -> std::io::Result<()> {
-    verify_ns_scanner_capability_proof_with_observation(
-        &get_shared_secret()?,
+    ns_scanner_capability_mac_from_base(
+        &shared_rpc_hmac_templates()?.base,
         challenge,
         server_epoch,
-        proof,
         tier,
         checkpoint,
         progress,
         observation,
-    )
+    )?
+    .verify_slice(proof)
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid namespace scanner capability proof"))
 }
 
 #[derive(Clone, Copy)]
@@ -1917,10 +2267,8 @@ struct SignatureV2Scope<'a> {
     content_sha256: &'a str,
 }
 
-fn update_signature_v2(mac: &mut HmacSha256, scope: SignatureV2Scope<'_>) {
-    bind_background_admission(mac, scope.background);
+fn update_signature_v2_body(mac: &mut HmacSha256, scope: SignatureV2Scope<'_>) {
     for part in [
-        b"rustfs-rpc-auth-v2|".as_slice(),
         scope.audience.as_bytes(),
         b"|/",
         scope.service.as_bytes(),
@@ -1937,22 +2285,32 @@ fn update_signature_v2(mac: &mut HmacSha256, scope: SignatureV2Scope<'_>) {
     }
 }
 
+fn generate_signature_v2_header(templates: &SharedRpcHmacTemplates, scope: SignatureV2Scope<'_>) -> std::io::Result<HeaderValue> {
+    let mut mac = templates.v2(scope.background);
+    update_signature_v2_body(&mut mac, scope);
+    encode_hmac_base64_header(mac)
+}
+
+fn verify_signature_v2_with_templates(templates: &SharedRpcHmacTemplates, scope: SignatureV2Scope<'_>, signature: &str) -> bool {
+    let mut mac = templates.v2(scope.background);
+    update_signature_v2_body(&mut mac, scope);
+    verify_hmac_base64(mac, signature)
+}
+
+#[cfg(test)]
 fn generate_signature_v2(secret: &str, scope: SignatureV2Scope<'_>) -> std::io::Result<String> {
-    let mut mac =
-        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
-    update_signature_v2(&mut mac, scope);
+    let templates = SharedRpcHmacTemplates::from_secret(secret)?;
+    let mut mac = templates.v2(scope.background);
+    update_signature_v2_body(&mut mac, scope);
     Ok(base64_simd::STANDARD.encode_to_string(mac.finalize().into_bytes()))
 }
 
+#[cfg(test)]
 fn verify_signature_v2(secret: &str, scope: SignatureV2Scope<'_>, signature: &str) -> bool {
-    let Ok(signature) = base64_simd::STANDARD.decode_to_vec(signature) else {
+    let Ok(templates) = SharedRpcHmacTemplates::from_secret(secret) else {
         return false;
     };
-    let Ok(mut mac) = <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()) else {
-        return false;
-    };
-    update_signature_v2(&mut mac, scope);
-    mac.verify_slice(&signature).is_ok()
+    verify_signature_v2_with_templates(&templates, scope, signature)
 }
 
 #[derive(Clone, Copy)]
@@ -1966,9 +2324,7 @@ struct ReplayScope<'a> {
     boot_epoch: Uuid,
 }
 
-fn update_replay_scope(mac: &mut HmacSha256, scope: ReplayScope<'_>) {
-    bind_background_admission(mac, scope.background);
-    mac.update(RPC_REPLAY_SCOPE_DOMAIN);
+fn update_replay_scope_body(mac: &mut HmacSha256, scope: ReplayScope<'_>) {
     for part in [
         scope.audience.as_bytes(),
         b"|",
@@ -1986,58 +2342,72 @@ fn update_replay_scope(mac: &mut HmacSha256, scope: ReplayScope<'_>) {
     }
 }
 
+fn generate_replay_scope_signature_header(
+    templates: &SharedRpcHmacTemplates,
+    scope: ReplayScope<'_>,
+) -> std::io::Result<HeaderValue> {
+    let mut mac = templates.replay_v3(scope.background);
+    update_replay_scope_body(&mut mac, scope);
+    encode_hmac_base64_header(mac)
+}
+
+fn verify_replay_scope_signature_with_templates(
+    templates: &SharedRpcHmacTemplates,
+    scope: ReplayScope<'_>,
+    signature: &str,
+) -> bool {
+    let mut mac = templates.replay_v3(scope.background);
+    update_replay_scope_body(&mut mac, scope);
+    verify_hmac_base64(mac, signature)
+}
+
+#[cfg(test)]
 fn generate_replay_scope_signature(secret: &str, scope: ReplayScope<'_>) -> std::io::Result<String> {
-    let mut mac =
-        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
-    update_replay_scope(&mut mac, scope);
+    let templates = SharedRpcHmacTemplates::from_secret(secret)?;
+    let mut mac = templates.replay_v3(scope.background);
+    update_replay_scope_body(&mut mac, scope);
     Ok(base64_simd::STANDARD.encode_to_string(mac.finalize().into_bytes()))
 }
 
-fn verify_replay_scope_signature(secret: &str, scope: ReplayScope<'_>, signature: &str) -> bool {
-    let Ok(signature) = base64_simd::STANDARD.decode_to_vec(signature) else {
-        return false;
-    };
-    let Ok(mut mac) = <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()) else {
-        return false;
-    };
-    update_replay_scope(&mut mac, scope);
-    mac.verify_slice(&signature).is_ok()
-}
-
-fn update_boot_epoch_proof(mac: &mut HmacSha256, audience: &str, challenge: Uuid, boot_epoch: Uuid) {
-    mac.update(RPC_BOOT_EPOCH_PROOF_DOMAIN);
+fn update_boot_epoch_proof_body(mac: &mut HmacSha256, audience: &str, challenge: Uuid, boot_epoch: Uuid) {
     mac.update(audience.as_bytes());
     mac.update(b"|");
     mac.update(challenge.as_bytes());
     mac.update(boot_epoch.as_bytes());
 }
 
-fn generate_boot_epoch_proof(secret: &str, audience: &str, challenge: Uuid, boot_epoch: Uuid) -> std::io::Result<String> {
+fn generate_boot_epoch_proof_header(
+    templates: &SharedRpcHmacTemplates,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+) -> std::io::Result<HeaderValue> {
     if audience.is_empty() || challenge.is_nil() || boot_epoch.is_nil() {
         return Err(std::io::Error::other("Invalid RPC boot epoch proof scope"));
     }
-    let mut mac =
-        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
-    update_boot_epoch_proof(&mut mac, audience, challenge, boot_epoch);
-    Ok(base64_simd::STANDARD.encode_to_string(mac.finalize().into_bytes()))
+    let mut mac = templates.boot_epoch_proof.clone();
+    update_boot_epoch_proof_body(&mut mac, audience, challenge, boot_epoch);
+    encode_hmac_base64_header(mac)
 }
 
-fn verify_boot_epoch_proof(secret: &str, audience: &str, challenge: Uuid, boot_epoch: Uuid, proof: &str) -> std::io::Result<()> {
+fn verify_boot_epoch_proof_with_templates(
+    templates: &SharedRpcHmacTemplates,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    proof: &str,
+) -> std::io::Result<()> {
     if audience.is_empty() || challenge.is_nil() || boot_epoch.is_nil() {
         return Err(std::io::Error::other("Invalid RPC boot epoch proof scope"));
     }
-    let proof = base64_simd::STANDARD
-        .decode_to_vec(proof)
-        .map_err(|_| std::io::Error::other("Invalid RPC boot epoch proof"))?;
-    let mut mac =
-        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
-    update_boot_epoch_proof(&mut mac, audience, challenge, boot_epoch);
-    mac.verify_slice(&proof)
+    let decoded = decode_hmac_tag_base64(proof).ok_or_else(|| std::io::Error::other("Invalid RPC boot epoch proof"))?;
+    let mut mac = templates.boot_epoch_proof.clone();
+    update_boot_epoch_proof_body(&mut mac, audience, challenge, boot_epoch);
+    mac.verify_slice(&decoded)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid RPC boot epoch proof"))
 }
 
-fn update_replay_cache_capability_proof(mac: &mut HmacSha256, audience: &str, challenge: Uuid, boot_epoch: Uuid) {
-    mac.update(RPC_REPLAY_CACHE_CAPABILITY_PROOF_DOMAIN);
+fn update_replay_cache_capability_proof_body(mac: &mut HmacSha256, audience: &str, challenge: Uuid, boot_epoch: Uuid) {
     for part in [
         audience.as_bytes(),
         b"|",
@@ -2051,37 +2421,33 @@ fn update_replay_cache_capability_proof(mac: &mut HmacSha256, audience: &str, ch
     }
 }
 
-fn generate_replay_cache_capability_proof(
-    secret: &str,
+fn generate_replay_cache_capability_proof_header(
+    templates: &SharedRpcHmacTemplates,
     audience: &str,
     challenge: Uuid,
     boot_epoch: Uuid,
-) -> std::io::Result<String> {
-    let mut mac =
-        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
-    update_replay_cache_capability_proof(&mut mac, audience, challenge, boot_epoch);
-    Ok(base64_simd::STANDARD.encode_to_string(mac.finalize().into_bytes()))
+) -> std::io::Result<HeaderValue> {
+    let mut mac = templates.replay_cache_cap.clone();
+    update_replay_cache_capability_proof_body(&mut mac, audience, challenge, boot_epoch);
+    encode_hmac_base64_header(mac)
 }
 
-fn verify_replay_cache_capability_proof(
-    secret: &str,
+fn verify_replay_cache_capability_proof_with_templates(
+    templates: &SharedRpcHmacTemplates,
     audience: &str,
     challenge: Uuid,
     boot_epoch: Uuid,
     proof: &str,
 ) -> std::io::Result<()> {
-    let proof = base64_simd::STANDARD
-        .decode_to_vec(proof)
-        .map_err(|_| std::io::Error::other("Invalid RPC replay cache capability proof"))?;
-    let mut mac =
-        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
-    update_replay_cache_capability_proof(&mut mac, audience, challenge, boot_epoch);
-    mac.verify_slice(&proof)
+    let decoded =
+        decode_hmac_tag_base64(proof).ok_or_else(|| std::io::Error::other("Invalid RPC replay cache capability proof"))?;
+    let mut mac = templates.replay_cache_cap.clone();
+    update_replay_cache_capability_proof_body(&mut mac, audience, challenge, boot_epoch);
+    mac.verify_slice(&decoded)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid RPC replay cache capability proof"))
 }
 
-fn update_msgpack_manifest_capability_proof(mac: &mut HmacSha256, audience: &str, challenge: Uuid, boot_epoch: Uuid) {
-    mac.update(RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_DOMAIN);
+fn update_msgpack_manifest_capability_proof_body(mac: &mut HmacSha256, audience: &str, challenge: Uuid, boot_epoch: Uuid) {
     for part in [
         audience.as_bytes(),
         b"|",
@@ -2095,33 +2461,197 @@ fn update_msgpack_manifest_capability_proof(mac: &mut HmacSha256, audience: &str
     }
 }
 
-fn generate_msgpack_manifest_capability_proof(
-    secret: &str,
+fn generate_msgpack_manifest_capability_proof_header(
+    templates: &SharedRpcHmacTemplates,
     audience: &str,
     challenge: Uuid,
     boot_epoch: Uuid,
-) -> std::io::Result<String> {
-    let mut mac =
-        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
-    update_msgpack_manifest_capability_proof(&mut mac, audience, challenge, boot_epoch);
-    Ok(base64_simd::STANDARD.encode_to_string(mac.finalize().into_bytes()))
+) -> std::io::Result<HeaderValue> {
+    let mut mac = templates.msgpack_cap.clone();
+    update_msgpack_manifest_capability_proof_body(&mut mac, audience, challenge, boot_epoch);
+    encode_hmac_base64_header(mac)
 }
 
-fn verify_msgpack_manifest_capability_proof(
-    secret: &str,
+fn verify_msgpack_manifest_capability_proof_with_templates(
+    templates: &SharedRpcHmacTemplates,
     audience: &str,
     challenge: Uuid,
     boot_epoch: Uuid,
     proof: &str,
 ) -> std::io::Result<()> {
-    let proof = base64_simd::STANDARD
-        .decode_to_vec(proof)
-        .map_err(|_| std::io::Error::other("Invalid RPC msgpack manifest capability proof"))?;
-    let mut mac =
-        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
-    update_msgpack_manifest_capability_proof(&mut mac, audience, challenge, boot_epoch);
-    mac.verify_slice(&proof)
+    let decoded =
+        decode_hmac_tag_base64(proof).ok_or_else(|| std::io::Error::other("Invalid RPC msgpack manifest capability proof"))?;
+    let mut mac = templates.msgpack_cap.clone();
+    update_msgpack_manifest_capability_proof_body(&mut mac, audience, challenge, boot_epoch);
+    mac.verify_slice(&decoded)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid RPC msgpack manifest capability proof"))
+}
+
+/// Versioned capability bitset payload attached to an authenticated `#3201` boot-epoch response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CapabilityBitsetAdvertisement<'a> {
+    pub bitset_version: u32,
+    pub supported_reader_bits: CapabilityBits,
+    pub active_writer_bits: CapabilityBits,
+    pub topology_fingerprint: &'a str,
+}
+
+/// Cryptographically verified capability bitset advertised by a peer for one authenticated epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuthenticatedPeerCapabilityBitset {
+    pub boot_epoch: Uuid,
+    pub bitset_version: u32,
+    pub supported_reader_bits: CapabilityBits,
+    pub active_writer_bits: CapabilityBits,
+}
+
+/// Result of observe-only peer capability bitset verification on an authenticated `#3201` response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerCapabilityBitsetObservation {
+    /// Peer omitted the versioned capability bitset headers (for example a `1.0.x` peer).
+    Unsupported { boot_epoch: Uuid },
+    /// Peer proved its capability bitset for the expected audience, challenge, boot epoch,
+    /// and topology fingerprint.
+    Supported(AuthenticatedPeerCapabilityBitset),
+}
+
+fn format_capability_bitset_header_value(
+    bitset_version: u32,
+    supported_reader_bits: CapabilityBits,
+    active_writer_bits: CapabilityBits,
+) -> std::io::Result<HeaderValue> {
+    const _: () = assert!(RPC_CAPABILITY_BITSET_VERSION_V1_TAG.len() == 2);
+    if bitset_version != RPC_CAPABILITY_BITSET_VERSION_V1 {
+        return Err(std::io::Error::other("Unsupported RPC capability bitset version"));
+    }
+    let mut buf = [0u8; 36];
+    buf[..2].copy_from_slice(RPC_CAPABILITY_BITSET_VERSION_V1_TAG.as_bytes());
+    buf[2] = b':';
+    let reader_bytes = supported_reader_bits.bits().to_be_bytes();
+    let _ = hex_simd::encode(&reader_bytes, hex_simd::Out::from_slice(&mut buf[3..19]), hex_simd::AsciiCase::Lower);
+    buf[19] = b':';
+    let writer_bytes = active_writer_bits.bits().to_be_bytes();
+    let _ = hex_simd::encode(&writer_bytes, hex_simd::Out::from_slice(&mut buf[20..36]), hex_simd::AsciiCase::Lower);
+    HeaderValue::from_bytes(&buf).map_err(|_| std::io::Error::other("Invalid RPC capability bitset header value"))
+}
+
+fn parse_fixed_lower_hex_u64(raw: &str) -> std::io::Result<u64> {
+    if raw.len() != 16 || !raw.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+        return Err(std::io::Error::other("Invalid RPC capability bitset value"));
+    }
+    u64::from_str_radix(raw, 16).map_err(|_| std::io::Error::other("Invalid RPC capability bitset value"))
+}
+
+fn parse_capability_bitset_header(raw: &str) -> std::io::Result<(u32, CapabilityBits, CapabilityBits)> {
+    let mut parts = raw.split(':');
+    let Some(version) = parts.next() else {
+        return Err(std::io::Error::other("Invalid RPC capability bitset value"));
+    };
+    let Some(reader_hex) = parts.next() else {
+        return Err(std::io::Error::other("Invalid RPC capability bitset value"));
+    };
+    let Some(writer_hex) = parts.next() else {
+        return Err(std::io::Error::other("Invalid RPC capability bitset value"));
+    };
+    if parts.next().is_some() {
+        return Err(std::io::Error::other("Invalid RPC capability bitset value"));
+    }
+    if version != RPC_CAPABILITY_BITSET_VERSION_V1_TAG {
+        return Err(std::io::Error::other("Unsupported RPC capability bitset version"));
+    }
+    let supported_reader_bits = CapabilityBits::from_raw(parse_fixed_lower_hex_u64(reader_hex)?);
+    let active_writer_bits = CapabilityBits::from_raw(parse_fixed_lower_hex_u64(writer_hex)?);
+    Ok((RPC_CAPABILITY_BITSET_VERSION_V1, supported_reader_bits, active_writer_bits))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_capability_bitset_proof_body(
+    mac: &mut HmacSha256,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    bitset_version: u32,
+    supported_reader_bits: CapabilityBits,
+    active_writer_bits: CapabilityBits,
+    topology_fingerprint: &str,
+) -> std::io::Result<()> {
+    if audience.trim().is_empty()
+        || challenge.is_nil()
+        || boot_epoch.is_nil()
+        || bitset_version != RPC_CAPABILITY_BITSET_VERSION_V1
+        || topology_fingerprint.trim().is_empty()
+    {
+        return Err(std::io::Error::other("Invalid RPC capability bitset proof scope"));
+    }
+    let audience_len =
+        u64::try_from(audience.len()).map_err(|_| std::io::Error::other("Invalid RPC capability bitset proof scope"))?;
+    let topology_len = u64::try_from(topology_fingerprint.len())
+        .map_err(|_| std::io::Error::other("Invalid RPC capability bitset proof scope"))?;
+    mac.update(&audience_len.to_be_bytes());
+    mac.update(audience.as_bytes());
+    mac.update(b"|");
+    mac.update(challenge.as_bytes());
+    mac.update(b"|");
+    mac.update(boot_epoch.as_bytes());
+    mac.update(b"|");
+    mac.update(&bitset_version.to_be_bytes());
+    mac.update(b"|");
+    mac.update(&supported_reader_bits.bits().to_be_bytes());
+    mac.update(b"|");
+    mac.update(&active_writer_bits.bits().to_be_bytes());
+    mac.update(b"|");
+    mac.update(&topology_len.to_be_bytes());
+    mac.update(topology_fingerprint.as_bytes());
+    Ok(())
+}
+
+fn generate_capability_bitset_proof_header(
+    templates: &SharedRpcHmacTemplates,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    advertisement: CapabilityBitsetAdvertisement<'_>,
+) -> std::io::Result<HeaderValue> {
+    let mut mac = templates.capability_bitset.clone();
+    update_capability_bitset_proof_body(
+        &mut mac,
+        audience,
+        challenge,
+        boot_epoch,
+        advertisement.bitset_version,
+        advertisement.supported_reader_bits,
+        advertisement.active_writer_bits,
+        advertisement.topology_fingerprint,
+    )?;
+    encode_hmac_base64_header(mac)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_capability_bitset_proof_with_templates(
+    templates: &SharedRpcHmacTemplates,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    bitset_version: u32,
+    supported_reader_bits: CapabilityBits,
+    active_writer_bits: CapabilityBits,
+    topology_fingerprint: &str,
+    proof: &str,
+) -> std::io::Result<()> {
+    let decoded = decode_hmac_tag_base64(proof).ok_or_else(|| std::io::Error::other("Invalid RPC capability bitset proof"))?;
+    let mut mac = templates.capability_bitset.clone();
+    update_capability_bitset_proof_body(
+        &mut mac,
+        audience,
+        challenge,
+        boot_epoch,
+        bitset_version,
+        supported_reader_bits,
+        active_writer_bits,
+        topology_fingerprint,
+    )?;
+    mac.verify_slice(&decoded)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid RPC capability bitset proof"))
 }
 
 fn non_nil_uuid(value: &str, name: &str) -> std::io::Result<Uuid> {
@@ -2166,14 +2696,15 @@ pub fn gen_tonic_replay_scope_headers(
     )
 }
 
-pub(crate) fn gen_tonic_replay_scope_headers_with_admission(
+pub(crate) fn append_tonic_replay_scope_headers_with_admission(
+    headers: &mut HeaderMap,
     audience: &str,
     path: &str,
     timestamp: &str,
     content_sha256: &str,
     boot_epoch: Uuid,
     background: bool,
-) -> std::io::Result<HeaderMap> {
+) -> std::io::Result<()> {
     if audience.is_empty() || !path.starts_with('/') || !valid_content_sha256(content_sha256) || boot_epoch.is_nil() {
         return Err(std::io::Error::other("Invalid replay-scoped RPC signing scope"));
     }
@@ -2182,9 +2713,10 @@ pub(crate) fn gen_tonic_replay_scope_headers_with_admission(
         .parse::<i64>()
         .map_err(|_| std::io::Error::other("Invalid timestamp format"))?;
 
+    let templates = shared_rpc_hmac_templates()?;
     let nonce = Uuid::new_v4();
-    let signature = generate_replay_scope_signature(
-        &get_shared_secret()?,
+    let signature = generate_replay_scope_signature_header(
+        templates,
         ReplayScope {
             background,
             audience,
@@ -2195,25 +2727,71 @@ pub(crate) fn gen_tonic_replay_scope_headers_with_admission(
             boot_epoch,
         },
     )?;
-    let mut headers = HeaderMap::new();
-    insert_background_admission(&mut headers, background);
-    headers.insert(RPC_REPLAY_SCOPE_VERSION_HEADER, HeaderValue::from_static(RPC_REPLAY_SCOPE_VERSION_V3));
+    let nonce_header = uuid_header_value(nonce)?;
+    let boot_epoch_header = if boot_epoch == tonic_rpc_boot_epoch() {
+        boot_epoch_header_value()?
+    } else {
+        uuid_header_value(boot_epoch)?
+    };
+    insert_background_admission(headers, background);
     headers.insert(
-        RPC_REPLAY_SCOPE_SIGNATURE_HEADER,
-        header_value(&signature, RPC_REPLAY_SCOPE_SIGNATURE_HEADER)?,
+        RPC_REPLAY_SCOPE_VERSION_HEADER_NAME,
+        HeaderValue::from_static(RPC_REPLAY_SCOPE_VERSION_V3),
     );
-    headers.insert(
-        RPC_REPLAY_SCOPE_NONCE_HEADER,
-        header_value(&nonce.to_string(), RPC_REPLAY_SCOPE_NONCE_HEADER)?,
-    );
-    headers.insert(RPC_BOOT_EPOCH_HEADER, header_value(&boot_epoch.to_string(), RPC_BOOT_EPOCH_HEADER)?);
+    headers.insert(RPC_REPLAY_SCOPE_SIGNATURE_HEADER_NAME, signature);
+    headers.insert(RPC_REPLAY_SCOPE_NONCE_HEADER_NAME, nonce_header);
+    headers.insert(RPC_BOOT_EPOCH_HEADER_NAME, boot_epoch_header);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn gen_tonic_replay_scope_headers_with_admission(
+    audience: &str,
+    path: &str,
+    timestamp: &str,
+    content_sha256: &str,
+    boot_epoch: Uuid,
+    background: bool,
+) -> std::io::Result<HeaderMap> {
+    let mut headers = HeaderMap::with_capacity(5);
+    append_tonic_replay_scope_headers_with_admission(
+        &mut headers,
+        audience,
+        path,
+        timestamp,
+        content_sha256,
+        boot_epoch,
+        background,
+    )?;
+    Ok(headers)
+}
+
+#[cfg(not(test))]
+fn gen_tonic_replay_scope_headers_with_admission(
+    audience: &str,
+    path: &str,
+    timestamp: &str,
+    content_sha256: &str,
+    boot_epoch: Uuid,
+    background: bool,
+) -> std::io::Result<HeaderMap> {
+    let mut headers = HeaderMap::with_capacity(5);
+    append_tonic_replay_scope_headers_with_admission(
+        &mut headers,
+        audience,
+        path,
+        timestamp,
+        content_sha256,
+        boot_epoch,
+        background,
+    )?;
     Ok(headers)
 }
 
 /// Parse the optional client challenge used to authenticate a server boot-epoch advertisement.
 pub fn tonic_boot_epoch_challenge(headers: &HeaderMap) -> std::io::Result<Option<Uuid>> {
     headers
-        .get(RPC_BOOT_EPOCH_CHALLENGE_HEADER)
+        .get(&RPC_BOOT_EPOCH_CHALLENGE_HEADER_NAME)
         .map(|value| {
             value
                 .to_str()
@@ -2226,7 +2804,7 @@ pub fn tonic_boot_epoch_challenge(headers: &HeaderMap) -> std::io::Result<Option
 /// Whether the request opts into the optional msgpack manifest capability proof.
 pub fn tonic_msgpack_manifest_capability_requested(headers: &HeaderMap) -> bool {
     headers
-        .get(RPC_MSGPACK_MANIFEST_CAPABILITY_REQUEST_HEADER)
+        .get(&RPC_MSGPACK_MANIFEST_CAPABILITY_REQUEST_HEADER_NAME)
         .is_some_and(|value| value == RPC_MSGPACK_MANIFEST_CAPABILITY_V1)
 }
 
@@ -2241,56 +2819,103 @@ pub fn tonic_boot_epoch_response_headers_with_msgpack_capability(
     challenge: Uuid,
     include_msgpack_manifest: bool,
 ) -> std::io::Result<HeaderMap> {
+    tonic_boot_epoch_response_headers_with_capabilities(audience, challenge, include_msgpack_manifest, None)
+}
+
+/// Build authenticated boot-epoch response headers together with optional msgpack manifest and
+/// versioned fleet capability bitset proofs.
+///
+/// # Errors
+///
+/// Returns an error if the shared RPC secret is unavailable or if any capability proof input
+/// (such as an empty audience/topology fingerprint or unsupported bitset version) is invalid.
+pub fn tonic_boot_epoch_response_headers_with_capabilities(
+    audience: &str,
+    challenge: Uuid,
+    include_msgpack_manifest: bool,
+    capability_bitset: Option<CapabilityBitsetAdvertisement<'_>>,
+) -> std::io::Result<HeaderMap> {
     let boot_epoch = tonic_rpc_boot_epoch();
-    let secret = get_shared_secret()?;
-    let proof = generate_boot_epoch_proof(&secret, audience, challenge, boot_epoch)?;
-    let capability_proof = generate_replay_cache_capability_proof(&secret, audience, challenge, boot_epoch)?;
-    let mut headers = HeaderMap::new();
-    headers.insert(RPC_BOOT_EPOCH_HEADER, header_value(&boot_epoch.to_string(), RPC_BOOT_EPOCH_HEADER)?);
-    headers.insert(RPC_BOOT_EPOCH_PROOF_HEADER, header_value(&proof, RPC_BOOT_EPOCH_PROOF_HEADER)?);
+    let templates = shared_rpc_hmac_templates()?;
+    let proof = generate_boot_epoch_proof_header(templates, audience, challenge, boot_epoch)?;
+    let capability_proof = generate_replay_cache_capability_proof_header(templates, audience, challenge, boot_epoch)?;
+    let boot_epoch_header = boot_epoch_header_value()?;
+    let mut headers = HeaderMap::with_capacity(8);
+    headers.insert(RPC_BOOT_EPOCH_HEADER_NAME, boot_epoch_header);
+    headers.insert(RPC_BOOT_EPOCH_PROOF_HEADER_NAME, proof);
     headers.insert(
-        RPC_REPLAY_CACHE_CAPABILITY_HEADER,
+        RPC_REPLAY_CACHE_CAPABILITY_HEADER_NAME,
         HeaderValue::from_static(RPC_REPLAY_CACHE_CAPABILITY_V1),
     );
-    headers.insert(
-        RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER,
-        header_value(&capability_proof, RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER)?,
-    );
+    headers.insert(RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER_NAME, capability_proof);
     if include_msgpack_manifest {
-        let msgpack_capability_proof = generate_msgpack_manifest_capability_proof(&secret, audience, challenge, boot_epoch)?;
+        let msgpack_capability_proof =
+            generate_msgpack_manifest_capability_proof_header(templates, audience, challenge, boot_epoch)?;
         headers.insert(
-            RPC_MSGPACK_MANIFEST_CAPABILITY_HEADER,
+            RPC_MSGPACK_MANIFEST_CAPABILITY_HEADER_NAME,
             HeaderValue::from_static(RPC_MSGPACK_MANIFEST_CAPABILITY_V1),
         );
-        headers.insert(
-            RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_HEADER,
-            header_value(&msgpack_capability_proof, RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_HEADER)?,
-        );
+        headers.insert(RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_HEADER_NAME, msgpack_capability_proof);
+    }
+    if let Some(advertisement) = capability_bitset {
+        let encoded_bitset = format_capability_bitset_header_value(
+            advertisement.bitset_version,
+            advertisement.supported_reader_bits,
+            advertisement.active_writer_bits,
+        )?;
+        let bitset_proof = generate_capability_bitset_proof_header(templates, audience, challenge, boot_epoch, advertisement)?;
+        headers.insert(RPC_CAPABILITY_BITSET_HEADER_NAME, encoded_bitset);
+        headers.insert(RPC_CAPABILITY_BITSET_PROOF_HEADER_NAME, bitset_proof);
     }
     Ok(headers)
 }
 
-/// Verify the server boot-epoch response for a challenge generated by this client.
-pub fn verify_tonic_boot_epoch_response(audience: &str, challenge: Uuid, headers: &HeaderMap) -> std::io::Result<Uuid> {
-    verify_tonic_boot_epoch_response_with_secret(&get_shared_secret()?, audience, challenge, headers)
+/// Build authenticated boot-epoch response headers using this node's configured fleet topology
+/// fingerprint and lock-free runtime capability snapshot.
+///
+/// When no unconflicted fleet topology fingerprint is configured, the capability bitset headers
+/// are omitted fail-closed while existing `#3201` boot-epoch, replay-cache, and msgpack headers
+/// remain unaffected.
+pub fn tonic_boot_epoch_response_headers_with_local_fleet_capabilities(
+    audience: &str,
+    challenge: Uuid,
+    include_msgpack_manifest: bool,
+) -> std::io::Result<HeaderMap> {
+    let topology_fingerprint = crate::services::notification_sys::configured_fleet_topology_fingerprint_shared();
+    let capability_bitset = topology_fingerprint
+        .as_deref()
+        .map(String::as_str)
+        .filter(|fingerprint| !fingerprint.trim().is_empty())
+        .map(|fingerprint| CapabilityBitsetAdvertisement {
+            bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+            supported_reader_bits: FleetCapabilityRuntime::local_supported_reader_bits(),
+            active_writer_bits: fleet_capability_runtime().load(),
+            topology_fingerprint: fingerprint,
+        });
+    tonic_boot_epoch_response_headers_with_capabilities(audience, challenge, include_msgpack_manifest, capability_bitset)
 }
 
-fn verify_tonic_boot_epoch_response_with_secret(
-    secret: &str,
+/// Verify the server boot-epoch response for a challenge generated by this client.
+pub fn verify_tonic_boot_epoch_response(audience: &str, challenge: Uuid, headers: &HeaderMap) -> std::io::Result<Uuid> {
+    verify_tonic_boot_epoch_response_with_templates(shared_rpc_hmac_templates()?, audience, challenge, headers)
+}
+
+fn verify_tonic_boot_epoch_response_with_templates(
+    templates: &SharedRpcHmacTemplates,
     audience: &str,
     challenge: Uuid,
     headers: &HeaderMap,
 ) -> std::io::Result<Uuid> {
     let boot_epoch = headers
-        .get(RPC_BOOT_EPOCH_HEADER)
+        .get(&RPC_BOOT_EPOCH_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC boot epoch"))
         .and_then(|value| non_nil_uuid(value, "RPC boot epoch"))?;
     let proof = headers
-        .get(RPC_BOOT_EPOCH_PROOF_HEADER)
+        .get(&RPC_BOOT_EPOCH_PROOF_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC boot epoch proof"))?;
-    verify_boot_epoch_proof(secret, audience, challenge, boot_epoch, proof)?;
+    verify_boot_epoch_proof_with_templates(templates, audience, challenge, boot_epoch, proof)?;
     Ok(boot_epoch)
 }
 
@@ -2311,10 +2936,10 @@ pub(crate) fn verify_tonic_peer_replay_capabilities_response(
     challenge: Uuid,
     headers: &HeaderMap,
 ) -> std::io::Result<AuthenticatedPeerReplayCapabilities> {
-    let secret = get_shared_secret()?;
-    let boot_epoch = verify_tonic_boot_epoch_response_with_secret(&secret, audience, challenge, headers)?;
-    let capability = headers.get(RPC_REPLAY_CACHE_CAPABILITY_HEADER);
-    let proof = headers.get(RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER);
+    let templates = shared_rpc_hmac_templates()?;
+    let boot_epoch = verify_tonic_boot_epoch_response_with_templates(templates, audience, challenge, headers)?;
+    let capability = headers.get(&RPC_REPLAY_CACHE_CAPABILITY_HEADER_NAME);
+    let proof = headers.get(&RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER_NAME);
     if capability.is_none() && proof.is_none() {
         return Ok(AuthenticatedPeerReplayCapabilities {
             boot_epoch,
@@ -2330,7 +2955,7 @@ pub(crate) fn verify_tonic_peer_replay_capabilities_response(
     let proof = proof
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC replay cache capability proof"))?;
-    verify_replay_cache_capability_proof(&secret, audience, challenge, boot_epoch, proof)?;
+    verify_replay_cache_capability_proof_with_templates(templates, audience, challenge, boot_epoch, proof)?;
     Ok(AuthenticatedPeerReplayCapabilities {
         boot_epoch,
         dynamic_replay_cache: true,
@@ -2343,9 +2968,9 @@ pub(crate) fn verify_tonic_peer_msgpack_capabilities_response(
     challenge: Uuid,
     headers: &HeaderMap,
 ) -> std::io::Result<AuthenticatedPeerMsgpackCapabilities> {
-    let secret = get_shared_secret()?;
-    let boot_epoch = verify_tonic_boot_epoch_response_with_secret(&secret, audience, challenge, headers)?;
-    verify_tonic_peer_msgpack_capability_for_epoch_with_secret(&secret, audience, challenge, boot_epoch, headers)
+    let templates = shared_rpc_hmac_templates()?;
+    let boot_epoch = verify_tonic_boot_epoch_response_with_templates(templates, audience, challenge, headers)?;
+    verify_tonic_peer_msgpack_capability_for_epoch_with_templates(templates, audience, challenge, boot_epoch, headers)
 }
 
 pub(crate) fn verify_tonic_peer_msgpack_capability_for_authenticated_epoch(
@@ -2354,18 +2979,24 @@ pub(crate) fn verify_tonic_peer_msgpack_capability_for_authenticated_epoch(
     boot_epoch: Uuid,
     headers: &HeaderMap,
 ) -> std::io::Result<AuthenticatedPeerMsgpackCapabilities> {
-    verify_tonic_peer_msgpack_capability_for_epoch_with_secret(&get_shared_secret()?, audience, challenge, boot_epoch, headers)
+    verify_tonic_peer_msgpack_capability_for_epoch_with_templates(
+        shared_rpc_hmac_templates()?,
+        audience,
+        challenge,
+        boot_epoch,
+        headers,
+    )
 }
 
-fn verify_tonic_peer_msgpack_capability_for_epoch_with_secret(
-    secret: &str,
+fn verify_tonic_peer_msgpack_capability_for_epoch_with_templates(
+    templates: &SharedRpcHmacTemplates,
     audience: &str,
     challenge: Uuid,
     boot_epoch: Uuid,
     headers: &HeaderMap,
 ) -> std::io::Result<AuthenticatedPeerMsgpackCapabilities> {
-    let capability = headers.get(RPC_MSGPACK_MANIFEST_CAPABILITY_HEADER);
-    let proof = headers.get(RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_HEADER);
+    let capability = headers.get(&RPC_MSGPACK_MANIFEST_CAPABILITY_HEADER_NAME);
+    let proof = headers.get(&RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_HEADER_NAME);
     if capability.is_none() && proof.is_none() {
         return Ok(AuthenticatedPeerMsgpackCapabilities {
             boot_epoch,
@@ -2381,11 +3012,164 @@ fn verify_tonic_peer_msgpack_capability_for_epoch_with_secret(
     let proof = proof
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC msgpack manifest capability proof"))?;
-    verify_msgpack_manifest_capability_proof(secret, audience, challenge, boot_epoch, proof)?;
+    verify_msgpack_manifest_capability_proof_with_templates(templates, audience, challenge, boot_epoch, proof)?;
     Ok(AuthenticatedPeerMsgpackCapabilities {
         boot_epoch,
         msgpack_compat_manifest: true,
     })
+}
+
+fn single_optional_header_str<'a>(
+    headers: &'a HeaderMap,
+    name: &HeaderName,
+    invalid_message: &'static str,
+) -> std::io::Result<Option<&'a str>> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (None, None) => Ok(None),
+        (Some(value), None) => value.to_str().map(Some).map_err(|_| std::io::Error::other(invalid_message)),
+        _ => Err(std::io::Error::other(invalid_message)),
+    }
+}
+
+/// Verify the server boot epoch and optional versioned capability bitset proof in observe-only mode.
+///
+/// Missing capability bitset headers return [`PeerCapabilityBitsetObservation::Unsupported`]
+/// without error so `1.0.x` peers remain 100% compatible. Present, partial, malformed, unknown-version,
+/// or tampered bitset headers fail closed with an error.
+///
+/// # Errors
+///
+/// Returns an error if the boot-epoch proof fails verification, the expected topology fingerprint
+/// is empty, or capability bitset headers are malformed, incomplete, unknown-version, or fail HMAC
+/// verification.
+pub fn verify_tonic_peer_capability_bitset_response(
+    audience: &str,
+    challenge: Uuid,
+    expected_topology_fingerprint: &str,
+    headers: &HeaderMap,
+) -> std::io::Result<PeerCapabilityBitsetObservation> {
+    let templates = shared_rpc_hmac_templates()?;
+    let boot_epoch = verify_tonic_boot_epoch_response_with_templates(templates, audience, challenge, headers)?;
+    verify_tonic_peer_capability_bitset_for_epoch_with_templates(
+        templates,
+        audience,
+        challenge,
+        boot_epoch,
+        expected_topology_fingerprint,
+        headers,
+    )
+}
+
+/// Verify an optional versioned capability bitset proof for an already-authenticated boot epoch.
+///
+/// # Errors
+///
+/// Returns an error if the expected scope is invalid or if the capability bitset headers are
+/// partial, duplicated, malformed, unknown-version, or fail HMAC verification.
+pub fn verify_tonic_peer_capability_bitset_for_authenticated_epoch(
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    expected_topology_fingerprint: &str,
+    headers: &HeaderMap,
+) -> std::io::Result<PeerCapabilityBitsetObservation> {
+    verify_tonic_peer_capability_bitset_for_epoch_with_templates(
+        shared_rpc_hmac_templates()?,
+        audience,
+        challenge,
+        boot_epoch,
+        expected_topology_fingerprint,
+        headers,
+    )
+}
+
+fn verify_tonic_peer_capability_bitset_for_epoch_with_templates(
+    templates: &SharedRpcHmacTemplates,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    expected_topology_fingerprint: &str,
+    headers: &HeaderMap,
+) -> std::io::Result<PeerCapabilityBitsetObservation> {
+    if audience.trim().is_empty() || challenge.is_nil() || boot_epoch.is_nil() || expected_topology_fingerprint.trim().is_empty()
+    {
+        return Err(std::io::Error::other("Invalid RPC capability bitset proof scope"));
+    }
+    let bitset = single_optional_header_str(headers, &RPC_CAPABILITY_BITSET_HEADER_NAME, "Invalid RPC capability bitset value")?;
+    let proof =
+        single_optional_header_str(headers, &RPC_CAPABILITY_BITSET_PROOF_HEADER_NAME, "Invalid RPC capability bitset proof")?;
+    match (bitset, proof) {
+        (None, None) => Ok(PeerCapabilityBitsetObservation::Unsupported { boot_epoch }),
+        (Some(_), None) => Err(std::io::Error::other("Missing RPC capability bitset proof")),
+        (None, Some(_)) => Err(std::io::Error::other("Missing RPC capability bitset value")),
+        (Some(bitset), Some(proof)) => {
+            let (bitset_version, supported_reader_bits, active_writer_bits) = parse_capability_bitset_header(bitset)?;
+            verify_capability_bitset_proof_with_templates(
+                templates,
+                audience,
+                challenge,
+                boot_epoch,
+                bitset_version,
+                supported_reader_bits,
+                active_writer_bits,
+                expected_topology_fingerprint,
+                proof,
+            )?;
+            Ok(PeerCapabilityBitsetObservation::Supported(AuthenticatedPeerCapabilityBitset {
+                boot_epoch,
+                bitset_version,
+                supported_reader_bits,
+                active_writer_bits,
+            }))
+        }
+    }
+}
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_parse_capability_bitset_header(raw: &str) -> std::io::Result<(u32, CapabilityBits, CapabilityBits)> {
+    parse_capability_bitset_header(raw)
+}
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_generate_capability_bitset_headers(
+    secret: &str,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    advertisement: CapabilityBitsetAdvertisement<'_>,
+) -> std::io::Result<HeaderMap> {
+    let templates = SharedRpcHmacTemplates::from_secret(secret)?;
+    let encoded_bitset = format_capability_bitset_header_value(
+        advertisement.bitset_version,
+        advertisement.supported_reader_bits,
+        advertisement.active_writer_bits,
+    )?;
+    let bitset_proof = generate_capability_bitset_proof_header(&templates, audience, challenge, boot_epoch, advertisement)?;
+    let mut headers = HeaderMap::with_capacity(2);
+    headers.insert(RPC_CAPABILITY_BITSET_HEADER_NAME, encoded_bitset);
+    headers.insert(RPC_CAPABILITY_BITSET_PROOF_HEADER_NAME, bitset_proof);
+    Ok(headers)
+}
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_verify_capability_bitset_headers(
+    secret: &str,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    expected_topology_fingerprint: &str,
+    headers: &HeaderMap,
+) -> std::io::Result<PeerCapabilityBitsetObservation> {
+    let templates = SharedRpcHmacTemplates::from_secret(secret)?;
+    verify_tonic_peer_capability_bitset_for_epoch_with_templates(
+        &templates,
+        audience,
+        challenge,
+        boot_epoch,
+        expected_topology_fingerprint,
+        headers,
+    )
 }
 
 fn valid_content_sha256(value: &str) -> bool {
@@ -2394,10 +3178,6 @@ fn valid_content_sha256(value: &str) -> bool {
             && value
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-}
-
-fn header_value(value: &str, name: &str) -> std::io::Result<HeaderValue> {
-    HeaderValue::from_str(value).map_err(|_| std::io::Error::other(format!("Invalid {name} header value")))
 }
 
 pub fn normalize_tonic_rpc_audience(value: &str) -> std::io::Result<String> {
@@ -2508,7 +3288,7 @@ pub fn check_and_record_signed_rpc_nonce_for_peer(
         return Err(std::io::Error::other("Invalid RPC nonce"));
     }
     let timestamp_header = headers
-        .get(TIMESTAMP_HEADER)
+        .get(&TIMESTAMP_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing timestamp header"))?;
     let timestamp = timestamp_header
@@ -2520,9 +3300,7 @@ pub fn check_and_record_signed_rpc_nonce_for_peer(
 
 /// Build headers with authentication signature
 pub fn build_auth_headers(url: &str, method: &Method, headers: &mut HeaderMap) -> std::io::Result<()> {
-    let auth_headers = gen_signature_headers(url, method)?;
-
-    headers.extend(auth_headers);
+    append_signature_headers(url, method, headers)?;
     inject_trace_context_into_http_headers(headers);
     inject_request_id_into_http_headers(headers);
     Ok(())
@@ -2587,30 +3365,153 @@ impl ExternalStreamAuth {
     /// Derive the operation key for this stream protocol and exact request digest.
     /// The shared RPC signing credential is never exposed to the stream provider.
     pub fn transfer_key(&self, request_digest: &[u8; 32]) -> std::io::Result<[u8; 32]> {
-        let secret = get_shared_secret()?;
-        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(std::io::Error::other)?;
+        let mut mac = shared_rpc_hmac_templates()?.base.clone();
         mac.update(b"rustfs-external-stream-key-v1\0");
         mac.update(request_digest);
         Ok(mac.finalize().into_bytes().into())
     }
 }
 
-pub fn gen_signature_headers(url: &str, method: &Method) -> std::io::Result<HeaderMap> {
-    let secret = get_shared_secret()?;
+pub(crate) fn append_signature_headers(url: &str, method: &Method, headers: &mut HeaderMap) -> std::io::Result<()> {
+    let templates = shared_rpc_hmac_templates()?;
     let timestamp = OffsetDateTime::now_utc().unix_timestamp();
     let background = current_rpc_background_request();
 
-    let signature = generate_signature(&secret, url, method, timestamp, background);
+    let mut ts_buf = [0u8; 24];
+    let ts_str = format_i64_ascii(timestamp, &mut ts_buf);
+    let mut mac = templates.legacy(background);
+    update_legacy_signature_payload(&mut mac, url, method, ts_str)?;
+    let signature_header = encode_hmac_base64_header(mac)?;
+    let timestamp_header =
+        HeaderValue::from_bytes(ts_str.as_bytes()).map_err(|_| std::io::Error::other("Invalid timestamp header value"))?;
 
-    let mut headers = HeaderMap::new();
-    insert_background_admission(&mut headers, background);
-    headers.insert(SIGNATURE_HEADER, HeaderValue::from_str(&signature).expect("Invalid header value"));
-    headers.insert(
-        TIMESTAMP_HEADER,
-        HeaderValue::from_str(&timestamp.to_string()).expect("Invalid header value"),
-    );
+    insert_background_admission(headers, background);
+    headers.insert(SIGNATURE_HEADER_NAME, signature_header);
+    headers.insert(TIMESTAMP_HEADER_NAME, timestamp_header);
+    Ok(())
+}
 
+pub fn gen_signature_headers(url: &str, method: &Method) -> std::io::Result<HeaderMap> {
+    let mut headers = HeaderMap::with_capacity(3);
+    append_signature_headers(url, method, &mut headers)?;
     Ok(headers)
+}
+
+struct CachedTonicLegacyStamp {
+    timestamp: i64,
+    timestamp_header: HeaderValue,
+    legacy_signature_header: HeaderValue,
+}
+
+static TONIC_LEGACY_STAMP_CACHE: [parking_lot::RwLock<Option<CachedTonicLegacyStamp>>; 2] =
+    [parking_lot::RwLock::new(None), parking_lot::RwLock::new(None)];
+
+fn tonic_legacy_stamp(
+    templates: &SharedRpcHmacTemplates,
+    timestamp: i64,
+    background: bool,
+) -> std::io::Result<(HeaderValue, HeaderValue)> {
+    let slot = &TONIC_LEGACY_STAMP_CACHE[usize::from(background)];
+    {
+        let guard = slot.read();
+        if let Some(cached) = guard.as_ref()
+            && cached.timestamp == timestamp
+        {
+            return Ok((cached.timestamp_header.clone(), cached.legacy_signature_header.clone()));
+        }
+    }
+
+    let mut ts_buf = [0u8; 24];
+    let ts_str = format_i64_ascii(timestamp, &mut ts_buf);
+    let timestamp_header =
+        HeaderValue::from_bytes(ts_str.as_bytes()).map_err(|_| std::io::Error::other("Invalid timestamp header value"))?;
+    let mut legacy_mac = templates.legacy(background);
+    update_legacy_signature_payload(&mut legacy_mac, TONIC_RPC_PREFIX, &Method::GET, ts_str)?;
+    let legacy_signature_header = encode_hmac_base64_header(legacy_mac)?;
+
+    *slot.write() = Some(CachedTonicLegacyStamp {
+        timestamp,
+        timestamp_header: timestamp_header.clone(),
+        legacy_signature_header: legacy_signature_header.clone(),
+    });
+
+    Ok((timestamp_header, legacy_signature_header))
+}
+
+pub(crate) fn append_tonic_signature_headers(
+    headers: &mut HeaderMap,
+    audience: &str,
+    service: &str,
+    rpc_method: &str,
+    content_sha256: Option<&str>,
+) -> std::io::Result<()> {
+    if audience.is_empty() || service.is_empty() || rpc_method.is_empty() || service.contains('/') || rpc_method.contains('/') {
+        return Err(std::io::Error::other("Invalid RPC v2 signing scope"));
+    }
+    let content_sha256 = content_sha256.unwrap_or(UNSIGNED_PAYLOAD);
+    if !valid_content_sha256(content_sha256) {
+        return Err(std::io::Error::other("Invalid RPC content SHA-256"));
+    }
+
+    let templates = shared_rpc_hmac_templates()?;
+    let timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let background = current_rpc_background_request();
+    let omit_legacy = current_rpc_omit_legacy_signature();
+
+    let (timestamp_header, legacy_sig_opt) = if omit_legacy {
+        let mut ts_buf = [0u8; 24];
+        let ts_str = format_i64_ascii(timestamp, &mut ts_buf);
+        let ts_header =
+            HeaderValue::from_bytes(ts_str.as_bytes()).map_err(|_| std::io::Error::other("Invalid timestamp header value"))?;
+        (ts_header, None)
+    } else {
+        let (ts_header, legacy_header) = tonic_legacy_stamp(templates, timestamp, background)?;
+        (ts_header, Some(legacy_header))
+    };
+
+    let mut nonce_buf = [0u8; 36];
+    let (nonce_str, nonce_header, sha_header) = if content_sha256 == UNSIGNED_PAYLOAD {
+        (
+            UNSIGNED_PAYLOAD_NONCE,
+            HeaderValue::from_static(UNSIGNED_PAYLOAD_NONCE),
+            HeaderValue::from_static(UNSIGNED_PAYLOAD),
+        )
+    } else {
+        let encoded_nonce = Uuid::new_v4().hyphenated().encode_lower(&mut nonce_buf);
+        let nonce_hv = HeaderValue::from_bytes(encoded_nonce.as_bytes())
+            .map_err(|_| std::io::Error::other("Invalid RPC nonce header value"))?;
+        let sha_hv = HeaderValue::from_bytes(content_sha256.as_bytes())
+            .map_err(|_| std::io::Error::other("Invalid RPC content SHA-256 header value"))?;
+        (&*encoded_nonce, nonce_hv, sha_hv)
+    };
+
+    let timestamp_str = timestamp_header
+        .to_str()
+        .map_err(|_| std::io::Error::other("Invalid timestamp header value"))?;
+
+    let signature_v2 = generate_signature_v2_header(
+        templates,
+        SignatureV2Scope {
+            background,
+            audience,
+            service,
+            rpc_method,
+            timestamp: timestamp_str,
+            nonce: nonce_str,
+            content_sha256,
+        },
+    )?;
+
+    insert_background_admission(headers, background);
+    if let Some(legacy_signature) = legacy_sig_opt {
+        headers.insert(SIGNATURE_HEADER_NAME, legacy_signature);
+    }
+    headers.insert(TIMESTAMP_HEADER_NAME, timestamp_header);
+    headers.insert(RPC_AUTH_VERSION_HEADER_NAME, HeaderValue::from_static(RPC_AUTH_VERSION_V2));
+    headers.insert(RPC_SIGNATURE_V2_HEADER_NAME, signature_v2);
+    headers.insert(RPC_NONCE_HEADER_NAME, nonce_header);
+    headers.insert(RPC_CONTENT_SHA256_HEADER_NAME, sha_header);
+    Ok(())
 }
 
 /// Generate rolling-upgrade-safe gRPC auth metadata.
@@ -2625,44 +3526,55 @@ pub fn gen_tonic_signature_headers(
     rpc_method: &str,
     content_sha256: Option<&str>,
 ) -> std::io::Result<HeaderMap> {
-    if audience.is_empty() || service.is_empty() || rpc_method.is_empty() || service.contains('/') || rpc_method.contains('/') {
-        return Err(std::io::Error::other("Invalid RPC v2 signing scope"));
-    }
-    let content_sha256 = content_sha256.unwrap_or(UNSIGNED_PAYLOAD);
-    if !valid_content_sha256(content_sha256) {
-        return Err(std::io::Error::other("Invalid RPC content SHA-256"));
+    let mut headers = HeaderMap::with_capacity(7);
+    append_tonic_signature_headers(&mut headers, audience, service, rpc_method, content_sha256)?;
+    Ok(headers)
+}
+
+/// Streaming SHA-256 sink for canonical RPC request bodies, eliminating intermediate `Vec<u8>`
+/// allocations and copies on hot-path mutations such as `rename_data` and `delete_version`.
+#[derive(Default)]
+pub struct CanonicalSha256Sink(Sha256Hasher);
+
+impl CanonicalSha256Sink {
+    pub fn new() -> Self {
+        Self(Sha256Hasher::new())
     }
 
-    let secret = get_shared_secret()?;
-    let timestamp = OffsetDateTime::now_utc().unix_timestamp();
-    let timestamp_header = timestamp.to_string();
-    let body_nonce = (content_sha256 != UNSIGNED_PAYLOAD).then(|| Uuid::new_v4().to_string());
-    let nonce = body_nonce.as_deref().unwrap_or(UNSIGNED_PAYLOAD_NONCE);
-    let background = current_rpc_background_request();
-    let signature_v2 = generate_signature_v2(
-        &secret,
-        SignatureV2Scope {
-            background,
-            audience,
-            service,
-            rpc_method,
-            timestamp: &timestamp_header,
-            nonce,
-            content_sha256,
-        },
-    )?;
-    let mut headers = HeaderMap::new();
-    insert_background_admission(&mut headers, background);
-    if !current_rpc_omit_legacy_signature() {
-        let legacy_signature = generate_signature(&secret, TONIC_RPC_PREFIX, &Method::GET, timestamp, background);
-        headers.insert(SIGNATURE_HEADER, header_value(&legacy_signature, SIGNATURE_HEADER)?);
+    pub fn finalize(self) -> [u8; 32] {
+        self.0.finalize()
     }
-    headers.insert(TIMESTAMP_HEADER, header_value(&timestamp_header, TIMESTAMP_HEADER)?);
-    headers.insert(RPC_AUTH_VERSION_HEADER, HeaderValue::from_static(RPC_AUTH_VERSION_V2));
-    headers.insert(RPC_SIGNATURE_V2_HEADER, header_value(&signature_v2, RPC_SIGNATURE_V2_HEADER)?);
-    headers.insert(RPC_NONCE_HEADER, header_value(nonce, RPC_NONCE_HEADER)?);
-    headers.insert(RPC_CONTENT_SHA256_HEADER, header_value(content_sha256, RPC_CONTENT_SHA256_HEADER)?);
-    Ok(headers)
+}
+
+impl rustfs_protos::CanonicalBodySink for CanonicalSha256Sink {
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+}
+
+pub fn hash_canonical_body<F>(write: F) -> Result<[u8; 32], std::num::TryFromIntError>
+where
+    F: FnOnce(&mut CanonicalSha256Sink) -> Result<(), std::num::TryFromIntError>,
+{
+    let mut sink = CanonicalSha256Sink::new();
+    write(&mut sink)?;
+    Ok(sink.finalize())
+}
+
+pub fn set_tonic_canonical_body_sha256<T>(request: &mut tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
+    let mut hex_buf = [0u8; 64];
+    let digest = hex_simd::encode_as_str(&sha256, hex_simd::Out::from_slice(&mut hex_buf), hex_simd::AsciiCase::Lower);
+    let value = HeaderValue::from_bytes(digest.as_bytes())
+        .map_err(|_| std::io::Error::other("Invalid RPC content SHA-256 header value"))?;
+    request.metadata_mut().as_mut().insert(RPC_CONTENT_SHA256_HEADER_NAME, value);
+    Ok(())
+}
+
+pub fn set_tonic_rolling_canonical_body_sha256<T>(request: &mut tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
+    set_tonic_canonical_body_sha256(request, sha256)?;
+    request.extensions_mut().insert(RollingMutationBodyDigest);
+    Ok(())
 }
 
 /// Bind a mutation to a versioned, deterministic canonical payload.
@@ -2670,12 +3582,7 @@ pub fn gen_tonic_signature_headers(
 /// Do not pass a protobuf re-encoding here: unknown fields and map ordering are
 /// not a stable mixed-version contract.
 pub fn set_tonic_canonical_body_digest<T>(request: &mut tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
-    let digest = hex_simd::encode_to_string(Sha256::digest(canonical_body), hex_simd::AsciiCase::Lower);
-    request
-        .metadata_mut()
-        .as_mut()
-        .insert(RPC_CONTENT_SHA256_HEADER, header_value(&digest, RPC_CONTENT_SHA256_HEADER)?);
-    Ok(())
+    set_tonic_canonical_body_sha256(request, sha256(canonical_body))
 }
 
 pub fn set_tonic_mutation_body_digest<T: rustfs_protos::CanonicalMutationBody>(
@@ -2705,27 +3612,49 @@ pub fn set_tonic_rolling_canonical_body_digest<T>(request: &mut tonic::Request<T
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RollingMutationBodyDigest;
 
-pub fn verify_tonic_canonical_body_digest<T>(request: &tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
-    let version = request
-        .metadata()
-        .get(RPC_AUTH_VERSION_HEADER)
+pub fn verify_tonic_canonical_body_sha256<T>(request: &tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
+    let headers = request.metadata().as_ref();
+    let version = headers
+        .get(&RPC_AUTH_VERSION_HEADER_NAME)
         .and_then(|value| value.to_str().ok());
     if version != Some(RPC_AUTH_VERSION_V2) {
         return Err(std::io::Error::other("RPC mutation requires v2 authentication"));
     }
-    let expected = request
-        .metadata()
-        .get(RPC_CONTENT_SHA256_HEADER)
+    let expected = headers
+        .get(&RPC_CONTENT_SHA256_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC content SHA-256"))?;
     if expected == UNSIGNED_PAYLOAD || !valid_content_sha256(expected) {
         return Err(std::io::Error::other("RPC body is not bound to the signature"));
     }
-    let actual = hex_simd::encode_to_string(Sha256::digest(canonical_body), hex_simd::AsciiCase::Lower);
+    let mut hex_buf = [0u8; 64];
+    let actual = hex_simd::encode_as_str(&sha256, hex_simd::Out::from_slice(&mut hex_buf), hex_simd::AsciiCase::Lower);
     if actual != expected {
         return Err(std::io::Error::other("RPC content SHA-256 mismatch"));
     }
     Ok(())
+}
+
+pub fn verify_tonic_canonical_body_digest<T>(request: &tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
+    verify_tonic_canonical_body_sha256(request, sha256(canonical_body))
+}
+
+pub fn verify_tonic_mutation_body_sha256<T>(request: &tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
+    let digest = request
+        .metadata()
+        .as_ref()
+        .get(&RPC_CONTENT_SHA256_HEADER_NAME)
+        .and_then(|value| value.to_str().ok());
+    match digest {
+        Some(digest) if digest != UNSIGNED_PAYLOAD => verify_tonic_canonical_body_sha256(request, sha256),
+        _ => {
+            if internode_rpc_body_digest_strict() {
+                return Err(std::io::Error::other("RPC mutation requires a body-bound v2 signature"));
+            }
+            global_internode_metrics().record_body_digest_fallback();
+            Ok(())
+        }
+    }
 }
 
 /// Verify a mutating RPC's canonical body digest with a rolling-upgrade fallback.
@@ -2755,15 +3684,14 @@ pub fn verify_tonic_mutation_body_digest_reject_unsigned<T>(
     request: &tonic::Request<T>,
     canonical_body: &[u8],
 ) -> std::io::Result<()> {
-    let version = request
-        .metadata()
-        .get(RPC_AUTH_VERSION_HEADER)
+    let headers = request.metadata().as_ref();
+    let version = headers
+        .get(&RPC_AUTH_VERSION_HEADER_NAME)
         .and_then(|value| value.to_str().ok());
-    let digest = request
-        .metadata()
-        .get(RPC_CONTENT_SHA256_HEADER)
+    let digest = headers
+        .get(&RPC_CONTENT_SHA256_HEADER_NAME)
         .and_then(|value| value.to_str().ok());
-    let nonce = request.metadata().get(RPC_NONCE_HEADER).and_then(|value| value.to_str().ok());
+    let nonce = headers.get(&RPC_NONCE_HEADER_NAME).and_then(|value| value.to_str().ok());
     if version == Some(RPC_AUTH_VERSION_V2) && digest == Some(UNSIGNED_PAYLOAD) && nonce != Some("unsigned") {
         return Err(std::io::Error::other("RPC mutation requires a body-bound v2 signature"));
     }
@@ -2779,7 +3707,8 @@ fn verify_tonic_mutation_body_digest_with_strictness<T>(
 ) -> std::io::Result<()> {
     let digest = request
         .metadata()
-        .get(RPC_CONTENT_SHA256_HEADER)
+        .as_ref()
+        .get(&RPC_CONTENT_SHA256_HEADER_NAME)
         .and_then(|value| value.to_str().ok());
     match digest {
         Some(digest) if digest != UNSIGNED_PAYLOAD => verify_tonic_canonical_body_digest(request, canonical_body),
@@ -2799,25 +3728,17 @@ fn verify_tonic_mutation_body_digest_with_strictness<T>(
 }
 
 fn has_v2_auth_headers(headers: &HeaderMap) -> bool {
-    [
-        RPC_AUTH_VERSION_HEADER,
-        RPC_SIGNATURE_V2_HEADER,
-        RPC_NONCE_HEADER,
-        RPC_CONTENT_SHA256_HEADER,
-    ]
-    .iter()
-    .any(|name| headers.contains_key(*name))
+    headers.contains_key(&RPC_AUTH_VERSION_HEADER_NAME)
+        || headers.contains_key(&RPC_SIGNATURE_V2_HEADER_NAME)
+        || headers.contains_key(&RPC_NONCE_HEADER_NAME)
+        || headers.contains_key(&RPC_CONTENT_SHA256_HEADER_NAME)
 }
 
 fn has_replay_scope_headers(headers: &HeaderMap) -> bool {
-    [
-        RPC_REPLAY_SCOPE_VERSION_HEADER,
-        RPC_REPLAY_SCOPE_SIGNATURE_HEADER,
-        RPC_REPLAY_SCOPE_NONCE_HEADER,
-        RPC_BOOT_EPOCH_HEADER,
-    ]
-    .iter()
-    .any(|name| headers.contains_key(*name))
+    headers.contains_key(&RPC_REPLAY_SCOPE_VERSION_HEADER_NAME)
+        || headers.contains_key(&RPC_REPLAY_SCOPE_SIGNATURE_HEADER_NAME)
+        || headers.contains_key(&RPC_REPLAY_SCOPE_NONCE_HEADER_NAME)
+        || headers.contains_key(&RPC_BOOT_EPOCH_HEADER_NAME)
 }
 
 /// Whether the server requires target-bound v2 authentication on every internode gRPC request,
@@ -2845,18 +3766,18 @@ fn verify_tonic_replay_scope_signature(
     parse_tonic_rpc_path(path)?;
 
     let version = headers
-        .get(RPC_REPLAY_SCOPE_VERSION_HEADER)
+        .get(&RPC_REPLAY_SCOPE_VERSION_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC replay scope version"))?;
     if version != RPC_REPLAY_SCOPE_VERSION_V3 {
         return Err(std::io::Error::other("Unsupported RPC replay scope version"));
     }
     let signature = headers
-        .get(RPC_REPLAY_SCOPE_SIGNATURE_HEADER)
+        .get(&RPC_REPLAY_SCOPE_SIGNATURE_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC replay scope signature"))?;
     let timestamp = headers
-        .get(TIMESTAMP_HEADER)
+        .get(&TIMESTAMP_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing timestamp header"))?;
     let signed_at = timestamp
@@ -2864,25 +3785,25 @@ fn verify_tonic_replay_scope_signature(
         .map_err(|_| std::io::Error::other("Invalid timestamp format"))?;
     check_timestamp(signed_at)?;
     let nonce = headers
-        .get(RPC_REPLAY_SCOPE_NONCE_HEADER)
+        .get(&RPC_REPLAY_SCOPE_NONCE_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC replay scope nonce"))
         .and_then(|value| non_nil_uuid(value, "RPC replay scope nonce"))?;
     let content_sha256 = headers
-        .get(RPC_CONTENT_SHA256_HEADER)
+        .get(&RPC_CONTENT_SHA256_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC content SHA-256"))?;
     if !valid_content_sha256(content_sha256) {
         return Err(std::io::Error::other("Invalid RPC content SHA-256"));
     }
     let boot_epoch = headers
-        .get(RPC_BOOT_EPOCH_HEADER)
+        .get(&RPC_BOOT_EPOCH_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC boot epoch"))
         .and_then(|value| non_nil_uuid(value, "RPC boot epoch"))?;
-    let secret = get_shared_secret()?;
-    if !verify_replay_scope_signature(
-        &secret,
+    let templates = shared_rpc_hmac_templates()?;
+    if !verify_replay_scope_signature_with_templates(
+        templates,
         ReplayScope {
             background: rpc_background_admission(headers)?,
             audience,
@@ -3114,18 +4035,18 @@ fn verified_tonic_rpc_nonce(
     }
 
     let version = headers
-        .get(RPC_AUTH_VERSION_HEADER)
+        .get(&RPC_AUTH_VERSION_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC auth version"))?;
     if version != RPC_AUTH_VERSION_V2 {
         return Err(std::io::Error::other("Unsupported RPC auth version"));
     }
     let signature = headers
-        .get(RPC_SIGNATURE_V2_HEADER)
+        .get(&RPC_SIGNATURE_V2_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC v2 signature"))?;
     let timestamp_header = headers
-        .get(TIMESTAMP_HEADER)
+        .get(&TIMESTAMP_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing timestamp header"))?;
     let timestamp = timestamp_header
@@ -3133,11 +4054,11 @@ fn verified_tonic_rpc_nonce(
         .map_err(|_| std::io::Error::other("Invalid timestamp format"))?;
     check_timestamp(timestamp)?;
     let nonce = headers
-        .get(RPC_NONCE_HEADER)
+        .get(&RPC_NONCE_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC nonce"))?;
     let content_sha256 = headers
-        .get(RPC_CONTENT_SHA256_HEADER)
+        .get(&RPC_CONTENT_SHA256_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC content SHA-256"))?;
     if !valid_content_sha256(content_sha256) {
@@ -3156,9 +4077,9 @@ fn verified_tonic_rpc_nonce(
         Some(parsed_nonce)
     };
 
-    let secret = get_shared_secret()?;
-    if !verify_signature_v2(
-        &secret,
+    let templates = shared_rpc_hmac_templates()?;
+    if !verify_signature_v2_with_templates(
+        templates,
         SignatureV2Scope {
             background: rpc_background_admission(headers)?,
             audience,
@@ -3179,13 +4100,13 @@ fn verified_tonic_rpc_nonce(
 pub fn verify_rpc_signature(url: &str, method: &Method, headers: &HeaderMap) -> std::io::Result<()> {
     // Get signature from header
     let signature = headers
-        .get(SIGNATURE_HEADER)
+        .get(&SIGNATURE_HEADER_NAME)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing signature header"))?;
 
     // Get timestamp from header
     let timestamp_str = headers
-        .get(TIMESTAMP_HEADER)
+        .get(&TIMESTAMP_HEADER_NAME)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing timestamp header"))?;
 
@@ -3196,9 +4117,9 @@ pub fn verify_rpc_signature(url: &str, method: &Method, headers: &HeaderMap) -> 
     check_timestamp(timestamp)?;
 
     // Verify signature with constant-time HMAC comparison.
-    let secret = get_shared_secret()?;
+    let templates = shared_rpc_hmac_templates()?;
 
-    if !verify_signature(&secret, url, method, timestamp, signature, rpc_background_admission(headers)?) {
+    if !verify_legacy_signature_with_templates(templates, url, method, timestamp, signature, rpc_background_admission(headers)?) {
         let rpc_path = redacted_rpc_path(url);
         error!(
             rpc_path = %rpc_path,
@@ -5728,6 +6649,97 @@ mod tests {
     }
 
     #[test]
+    fn nonce_cache_allows_asymmetric_coordinator_above_one_over_n_while_global_cache_under_watermark() {
+        let now = Instant::now();
+        let coordinator: IpAddr = "10.88.2.100".parse().expect("coordinator");
+        let mut cache = RpcNonceCache::default();
+        // Simulate a 24-node cluster (23 remote peers): 22 quiet peers each send 1 RPC,
+        // while 1 active S3 coordinator drives asymmetric traffic well past 1/23 of capacity
+        // and memory budget while total global usage stays under the 50% watermark.
+        let capacity = 2_300;
+        let usable_budget = 230_000_u64;
+        let budget = REPLAY_CACHE_METADATA_BYTES + usable_budget;
+
+        for idx in 1..=22_u8 {
+            let idle_peer: IpAddr = format!("10.88.2.{idx}").parse().expect("idle peer");
+            let mut rec = test_nonce_record(Uuid::from_u128(idx as u128), 5_000, now, 5_000, now, capacity);
+            rec.memory_budget_bytes = Some(budget);
+            rec.peer = Some(idle_peer);
+            cache.check_and_record(rec).0.expect("idle peer entry must succeed");
+        }
+
+        // 1/23 of capacity is 100 entries and 1/23 of usable_budget is 10_000 bytes.
+        // Coordinator sends 400 entries across 40 timestamps (4x the old 1/23 entry cap and
+        // well above 1/23 of usable_budget) while global usage remains below 50%.
+        for i in 0..400_u128 {
+            let ts = 5_000 + (i / 10) as i64;
+            let mut rec = test_nonce_record(Uuid::from_u128(10_000 + i), ts, now, ts, now, capacity);
+            rec.memory_budget_bytes = Some(budget);
+            rec.peer = Some(coordinator);
+            cache
+                .check_and_record(rec)
+                .0
+                .expect("asymmetric coordinator must not hit PeerQuota while global cache is under 50%");
+        }
+        assert_eq!(cache.peer_entries.get(&coordinator), Some(&400));
+    }
+
+    #[test]
+    fn nonce_cache_isolates_noisy_peers_under_global_pressure() {
+        let now = Instant::now();
+        let noisy_a: IpAddr = "10.88.3.1".parse().expect("noisy a");
+        let noisy_b: IpAddr = "10.88.3.2".parse().expect("noisy b");
+        let honest: IpAddr = "10.88.3.99".parse().expect("honest");
+        let mut cache = RpcNonceCache::default();
+        let capacity = 200;
+
+        // Register 8 quiet peers (total 10 active peers once noisy_a + noisy_b arrive).
+        for idx in 10..18_u8 {
+            let p: IpAddr = format!("10.88.3.{idx}").parse().expect("quiet peer");
+            let mut rec = test_nonce_record(Uuid::from_u128(idx as u128), 6_000, now, 6_000, now, capacity);
+            rec.peer = Some(p);
+            cache.check_and_record(rec).0.expect("quiet peer admitted");
+        }
+
+        // Noisy A fills up to 90 entries (global = 98 <= 100 watermark, under 50% single-peer cap).
+        for i in 0..90_u128 {
+            let mut rec = test_nonce_record(Uuid::from_u128(1_000 + i), 6_000, now, 6_000, now, capacity);
+            rec.peer = Some(noisy_a);
+            cache.check_and_record(rec).0.expect("noisy_a below watermark");
+        }
+
+        // Noisy B pushes global entries past the 50% watermark (100); once above 100,
+        // 1/active_peers (= 200/10 = 20) kicks in so noisy_a and noisy_b are isolated.
+        let mut noisy_b_rejected = false;
+        for i in 0..40_u128 {
+            let mut rec = test_nonce_record(Uuid::from_u128(2_000 + i), 6_000, now, 6_000, now, capacity);
+            rec.peer = Some(noisy_b);
+            if let Err(err) = cache.check_and_record(rec).0 {
+                assert_eq!(tonic_rpc_auth_failure_reason(&err), "replay_cache_peer_quota");
+                noisy_b_rejected = true;
+                break;
+            }
+        }
+        assert!(noisy_b_rejected, "second noisy peer must hit 1/N PeerQuota once global cache crosses 50%");
+
+        let mut noisy_a_over = test_nonce_record(Uuid::from_u128(3_000), 6_000, now, 6_000, now, capacity);
+        noisy_a_over.peer = Some(noisy_a);
+        let err = cache
+            .check_and_record(noisy_a_over)
+            .0
+            .expect_err("noisy_a must be isolated under global pressure");
+        assert_eq!(tonic_rpc_auth_failure_reason(&err), "replay_cache_peer_quota");
+
+        // Honest low-rate peer must still be admitted cleanly under global pressure.
+        let mut honest_rec = test_nonce_record(Uuid::from_u128(4_000), 6_000, now, 6_000, now, capacity);
+        honest_rec.peer = Some(honest);
+        cache
+            .check_and_record(honest_rec)
+            .0
+            .expect("honest peer must remain admitted under global pressure");
+    }
+
+    #[test]
     fn stream_auth_frames_verify_and_reject_tamper_reorder_and_cross_domain_replay() {
         crate::runtime::sources::ensure_test_rpc_secret();
         let nonce = Uuid::new_v4();
@@ -5833,46 +6845,184 @@ mod tests {
     }
 
     #[test]
-    fn stream_response_auth_state_matches_stateless_wire_format() {
-        crate::runtime::sources::ensure_test_rpc_secret();
-        let nonce = Uuid::new_v4();
-        let url = format!("http://127.0.0.1:9000/rustfs/rpc/read_file_stream?disk=d1&stream_auth=v1&stream_nonce={nonce}");
-        let state = StreamResponseAuthState::new(StreamResponseAuthDomain::ReadFileStream, &url, &Method::GET, nonce)
-            .expect("auth state should initialize");
-        let payload = b"precomputed-prefix-payload";
+    fn capability_bitset_proof_roundtrip_and_negative_security_checks() {
+        ensure_test_rpc_secret();
+        let audience = "node-a:9000";
+        let challenge = Uuid::new_v4();
+        let topology = "topology-fingerprint-sha256-a";
+        let reader_bits = FleetCapabilityRuntime::local_supported_reader_bits();
+        let writer_bits = CapabilityBits::SHARD_INTEGRITY_WRITE_V1 | CapabilityBits::RPC_BODY_DIGEST_STRICT_V1;
 
-        let header = state.encode_data_header(0, payload).expect("header should encode");
-        let stateless_frame =
-            encode_stream_auth_data_frame(StreamResponseAuthDomain::ReadFileStream, &url, &Method::GET, nonce, 0, payload)
-                .expect("stateless frame should encode");
-        assert_eq!(&header[..], &stateless_frame[..STREAM_RESPONSE_DATA_HEADER_LEN]);
-        assert_eq!(payload.as_slice(), &stateless_frame[STREAM_RESPONSE_DATA_HEADER_LEN..]);
+        // 1.0.x peer omitting capability bitset headers returns Unsupported with zero error.
+        let legacy_headers = tonic_boot_epoch_response_headers(audience, challenge).expect("legacy boot epoch headers");
+        let legacy_obs = verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &legacy_headers)
+            .expect("missing bitset headers from 1.0.x peer must not fail");
+        assert_eq!(
+            legacy_obs,
+            PeerCapabilityBitsetObservation::Unsupported {
+                boot_epoch: tonic_rpc_boot_epoch(),
+            }
+        );
 
-        state
-            .verify_data_frame(0, &header, payload)
-            .expect("state must verify header+payload");
-        assert!(state.verify_data_frame(1, &header, payload).is_err());
-        let mut tampered = payload.to_vec();
-        tampered[0] ^= 0xff;
-        assert!(state.verify_data_frame(0, &header, &tampered).is_err());
-
-        let digest = rustfs_utils::crypto::Sha256Hasher::digest(payload);
-        let eof = state.encode_eof_frame(1, payload.len() as u64, &digest);
-        let stateless_eof = encode_stream_auth_eof_frame(
-            StreamResponseAuthDomain::ReadFileStream,
-            &url,
-            &Method::GET,
-            nonce,
-            1,
-            payload.len() as u64,
-            &digest,
+        // 1.1.0+ peer with both msgpack capability and versioned capability bitset proof.
+        let headers = tonic_boot_epoch_response_headers_with_capabilities(
+            audience,
+            challenge,
+            true,
+            Some(CapabilityBitsetAdvertisement {
+                bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                supported_reader_bits: reader_bits,
+                active_writer_bits: writer_bits,
+                topology_fingerprint: topology,
+            }),
         )
-        .expect("stateless eof should encode");
-        assert_eq!(eof, stateless_eof);
-        state
-            .verify_eof_frame(1, payload.len() as u64, &digest, &eof)
-            .expect("state must verify EOF frame");
-        assert!(state.verify_eof_frame(2, payload.len() as u64, &digest, &eof).is_err());
+        .expect("capability bitset headers must build");
+
+        // msgpack-compat-manifest-v1 remains completely independent and valid.
+        let msgpack = verify_tonic_peer_msgpack_capabilities_response(audience, challenge, &headers)
+            .expect("msgpack capability proof must remain valid alongside bitset proof");
+        assert!(msgpack.msgpack_compat_manifest);
+        assert_eq!(msgpack.boot_epoch, tonic_rpc_boot_epoch());
+
+        let observed = verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &headers)
+            .expect("valid capability bitset proof must verify");
+        assert_eq!(
+            observed,
+            PeerCapabilityBitsetObservation::Supported(AuthenticatedPeerCapabilityBitset {
+                boot_epoch: tonic_rpc_boot_epoch(),
+                bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                supported_reader_bits: reader_bits,
+                active_writer_bits: writer_bits,
+            })
+        );
+
+        // Wrong audience rejected.
+        assert!(verify_tonic_peer_capability_bitset_response("node-b:9000", challenge, topology, &headers).is_err());
+
+        // Wrong challenge rejected.
+        assert!(verify_tonic_peer_capability_bitset_response(audience, Uuid::new_v4(), topology, &headers).is_err());
+
+        // Stale / mismatched boot epoch rejected.
+        let stale_epoch = Uuid::from_u128(tonic_rpc_boot_epoch().as_u128() ^ 1);
+        assert!(
+            verify_tonic_peer_capability_bitset_for_authenticated_epoch(audience, challenge, stale_epoch, topology, &headers)
+                .is_err()
+        );
+
+        // Wrong topology fingerprint rejected.
+        assert!(
+            verify_tonic_peer_capability_bitset_response(audience, challenge, "topology-fingerprint-sha256-b", &headers).is_err()
+        );
+
+        // Tampered bitset value rejected.
+        let mut tampered_bits = headers.clone();
+        tampered_bits.insert(
+            RPC_CAPABILITY_BITSET_HEADER,
+            HeaderValue::from_str(&format!(
+                "v1:{:016x}:{:016x}",
+                reader_bits.bits(),
+                (writer_bits | CapabilityBits::KMS_ENVELOPE_AAD_WRITE_V1).bits()
+            ))
+            .expect("header value"),
+        );
+        assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &tampered_bits).is_err());
+
+        // Unknown bitset version rejected on both parse and build.
+        let mut unknown_version = headers.clone();
+        unknown_version.insert(
+            RPC_CAPABILITY_BITSET_HEADER,
+            HeaderValue::from_str(&format!("v2:{:016x}:{:016x}", reader_bits.bits(), writer_bits.bits())).expect("header value"),
+        );
+        assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &unknown_version).is_err());
+        assert!(
+            tonic_boot_epoch_response_headers_with_capabilities(
+                audience,
+                challenge,
+                false,
+                Some(CapabilityBitsetAdvertisement {
+                    bitset_version: 2,
+                    supported_reader_bits: reader_bits,
+                    active_writer_bits: writer_bits,
+                    topology_fingerprint: topology,
+                }),
+            )
+            .is_err()
+        );
+
+        // Tampered proof, missing proof, missing bitset, and duplicate headers all rejected.
+        let mut forged_proof = headers.clone();
+        forged_proof.insert(RPC_CAPABILITY_BITSET_PROOF_HEADER, HeaderValue::from_static("forged"));
+        assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &forged_proof).is_err());
+
+        let mut missing_proof = headers.clone();
+        missing_proof.remove(RPC_CAPABILITY_BITSET_PROOF_HEADER);
+        assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &missing_proof).is_err());
+
+        let mut missing_bitset = headers.clone();
+        missing_bitset.remove(RPC_CAPABILITY_BITSET_HEADER);
+        assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &missing_bitset).is_err());
+
+        let mut duplicate_bitset = headers.clone();
+        let original = headers
+            .get(RPC_CAPABILITY_BITSET_HEADER)
+            .expect("bitset header present")
+            .clone();
+        duplicate_bitset.append(RPC_CAPABILITY_BITSET_HEADER, original);
+        assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &duplicate_bitset).is_err());
+
+        // Empty and whitespace-only topology fingerprints must fail closed on both generation and verification.
+        for blank_topology in ["", "   ", "\t\n"] {
+            assert!(
+                tonic_boot_epoch_response_headers_with_capabilities(
+                    audience,
+                    challenge,
+                    false,
+                    Some(CapabilityBitsetAdvertisement {
+                        bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                        supported_reader_bits: reader_bits,
+                        active_writer_bits: writer_bits,
+                        topology_fingerprint: blank_topology,
+                    }),
+                )
+                .is_err(),
+                "blank topology fingerprint {blank_topology:?} must fail proof generation"
+            );
+            assert!(
+                verify_tonic_peer_capability_bitset_response(audience, challenge, blank_topology, &headers).is_err(),
+                "blank topology fingerprint {blank_topology:?} must fail proof verification"
+            );
+        }
+
+        // Malformed hex (uppercase, short width, extra segment) rejected.
+        for bad in [
+            "v1:0000000000000055:000000000000000A",
+            "v1:55:0",
+            "v1:0000000000000055:0000000000000000:extra",
+            "v1:0000000000000055:0000000000000000 ",
+            "",
+        ] {
+            assert!(parse_capability_bitset_header(bad).is_err(), "malformed header {bad:?} must fail");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn capability_bitset_header_roundtrips_all_u64_pairs(reader_raw in proptest::prelude::any::<u64>(), writer_raw in proptest::prelude::any::<u64>()) {
+            let reader = CapabilityBits::from_raw(reader_raw);
+            let writer = CapabilityBits::from_raw(writer_raw);
+            let encoded = format_capability_bitset_header_value(RPC_CAPABILITY_BITSET_VERSION_V1, reader, writer)
+                .expect("v1 bitset header must encode");
+            let (version, decoded_reader, decoded_writer) =
+                parse_capability_bitset_header(encoded.to_str().expect("ascii bitset header")).expect("encoded v1 header must decode");
+            proptest::prop_assert_eq!(version, RPC_CAPABILITY_BITSET_VERSION_V1);
+            proptest::prop_assert_eq!(decoded_reader, reader);
+            proptest::prop_assert_eq!(decoded_writer, writer);
+        }
+
+        #[test]
+        fn capability_bitset_header_parser_never_panics_on_arbitrary_input(raw in ".*") {
+            let _ = parse_capability_bitset_header(&raw);
+        }
     }
 
     #[test]
@@ -5882,7 +7032,7 @@ mod tests {
         let url =
             format!("http://127.0.0.1:9000/rustfs/rpc/read_file_stream?disk=d1&stream_auth=framed-v2&stream_auth_nonce={nonce}");
         let mut sealer = StreamResponseAuthSealer::new(
-            StreamResponseAuthVersion::V2,
+            StreamResponseAuthVersion::QueryV2,
             StreamResponseAuthDomain::ReadFileStream,
             &url,
             &Method::GET,
@@ -5890,7 +7040,7 @@ mod tests {
         )
         .expect("v2 sealer");
         let mut verifier = StreamResponseAuthVerifier::new(
-            StreamResponseAuthVersion::V2,
+            StreamResponseAuthVersion::QueryV2,
             StreamResponseAuthDomain::ReadFileStream,
             &url,
             &Method::GET,
@@ -5917,7 +7067,7 @@ mod tests {
         );
         assert!(verifier.verify_data_frame(0, &h1[..l1], p1).is_err());
         let mut wrong_domain = StreamResponseAuthVerifier::new(
-            StreamResponseAuthVersion::V2,
+            StreamResponseAuthVersion::QueryV2,
             StreamResponseAuthDomain::WalkDir,
             &url,
             &Method::GET,
@@ -5938,5 +7088,537 @@ mod tests {
             .verify_eof_frame(2, (p0.len() + p1.len()) as u64, &eof)
             .expect("eof ok");
         assert!(verifier.verify_eof_frame(2, (p0.len() + p1.len() + 1) as u64, &eof).is_err());
+    }
+
+    #[test]
+    fn stream_auth_mac_template_matches_stateless_helpers_byte_for_byte() {
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let nonce = Uuid::new_v4();
+        let url =
+            format!("http://127.0.0.1:9000/rustfs/rpc/read_file_stream?disk=d1&stream_auth=framed-v1&stream_auth_nonce={nonce}");
+        let payload = b"erasure-shard-bytes-for-template-check";
+        let template = StreamAuthMacTemplate::new(StreamResponseAuthDomain::ReadFileStream, &url, &Method::GET, nonce)
+            .expect("template init");
+
+        let legacy_frame =
+            encode_stream_auth_data_frame(StreamResponseAuthDomain::ReadFileStream, &url, &Method::GET, nonce, 7, payload)
+                .expect("legacy encode");
+        let fast_header = template.encode_data_header(7, payload).expect("template encode");
+        assert_eq!(&fast_header[..], &legacy_frame[..STREAM_RESPONSE_DATA_HEADER_LEN]);
+        template.verify_data_frame(7, &fast_header, payload).expect("template verify");
+        verify_stream_auth_data_frame(
+            StreamResponseAuthDomain::ReadFileStream,
+            &url,
+            &Method::GET,
+            nonce,
+            7,
+            &fast_header,
+            payload,
+        )
+        .expect("legacy verify");
+
+        let digest: [u8; 32] = Sha256::digest(payload).into();
+        let legacy_eof = encode_stream_auth_eof_frame(
+            StreamResponseAuthDomain::ReadFileStream,
+            &url,
+            &Method::GET,
+            nonce,
+            8,
+            payload.len() as u64,
+            &digest,
+        )
+        .expect("legacy eof");
+        let fast_eof = template.encode_eof_frame(8, payload.len() as u64, &digest);
+        assert_eq!(fast_eof, legacy_eof);
+        template
+            .verify_eof_frame(8, payload.len() as u64, &digest, &fast_eof)
+            .expect("template eof verify");
+    }
+
+    #[test]
+    fn hash_canonical_body_matches_vec_builder_sha256() {
+        let req = rustfs_protos::proto_gen::node_service::RenameDataRequest {
+            disk: "/data/1".to_string(),
+            src_volume: ".rustfs.sys".to_string(),
+            src_path: "tmp/abc".to_string(),
+            file_info: "{\"volume\":\"b\"}".to_string(),
+            dst_volume: "b".to_string(),
+            dst_path: "obj".to_string(),
+            file_info_bin: bytes::Bytes::from_static(b"\x81\xa1a\x01"),
+            scanner_publication_lease_token: bytes::Bytes::from_static(b"lease-1"),
+            bucket_incarnation_id: bytes::Bytes::from_static(b"0123456789abcdef"),
+        };
+        let legacy_bytes = rustfs_protos::canonical_rename_data_request_body(&req).expect("legacy body");
+        let legacy_sha: [u8; 32] = Sha256::digest(&legacy_bytes).into();
+        let streaming_sha = hash_canonical_body(|sink| rustfs_protos::write_canonical_rename_data_request_body(&req, sink))
+            .expect("streaming sha");
+        assert_eq!(streaming_sha, legacy_sha);
+    }
+
+    #[tokio::test]
+    async fn in_place_tonic_auth_and_stack_formatters_match_canonical_verification() {
+        ensure_test_rpc_secret();
+
+        // Exhaustive boundary checks on stack integer formatting.
+        for sample in [0_i64, -1, 1, -1_700_000_000, 1_797_241_100, i64::MIN, i64::MAX] {
+            let mut buf = [0u8; 24];
+            assert_eq!(format_i64_ascii(sample, &mut buf), sample.to_string());
+        }
+
+        // Stack base64 verifier must reject non-44-char, 31-byte `==`-padded, 33-byte unpadded 44-char,
+        // and 48+ char inputs without panicking across all 5 HMAC and peer-proof verifiers.
+        let templates = shared_rpc_hmac_templates().expect("shared HMAC templates");
+        let mut mac = templates.base.clone();
+        mac.update(b"sample");
+        let valid_hv = encode_hmac_base64_header(mac).expect("valid signature header");
+        let valid_str = valid_hv.to_str().expect("ascii base64");
+        let mut check_mac = templates.base.clone();
+        check_mac.update(b"sample");
+        assert!(verify_hmac_base64(check_mac, valid_str));
+
+        let thirty_one_bytes_b64 = base64_simd::STANDARD.encode_to_string([0u8; 31]);
+        assert_eq!(thirty_one_bytes_b64.len(), 44);
+        let unpadded_44_as = "A".repeat(44); // decodes to 33 bytes if unguarded!
+        let oversized_48_as = "A".repeat(48);
+        let oversized_1k = "A".repeat(1024);
+        let non_eq_44 = format!("{}B", &valid_str[..43]);
+        let challenge = Uuid::new_v4();
+        let epoch = tonic_rpc_boot_epoch();
+        let now_str = OffsetDateTime::now_utc().unix_timestamp().to_string();
+
+        for malformed in [
+            "",
+            &valid_str[..43],
+            &thirty_one_bytes_b64,
+            &unpadded_44_as,
+            &oversized_48_as,
+            &oversized_1k,
+            &non_eq_44,
+        ] {
+            let mut m = templates.base.clone();
+            m.update(b"sample");
+            assert!(
+                !verify_hmac_base64(m, malformed),
+                "verify_hmac_base64 must reject len={}",
+                malformed.len()
+            );
+            assert!(verify_boot_epoch_proof_with_templates(templates, "node-a:9000", challenge, epoch, malformed).is_err());
+            assert!(
+                verify_replay_cache_capability_proof_with_templates(templates, "node-a:9000", challenge, epoch, malformed)
+                    .is_err()
+            );
+            assert!(
+                verify_msgpack_manifest_capability_proof_with_templates(templates, "node-a:9000", challenge, epoch, malformed)
+                    .is_err()
+            );
+            assert!(
+                verify_capability_bitset_proof_with_templates(
+                    templates,
+                    "node-a:9000",
+                    challenge,
+                    epoch,
+                    RPC_CAPABILITY_BITSET_VERSION_V1,
+                    CapabilityBits::EMPTY,
+                    CapabilityBits::EMPTY,
+                    "topo-fp",
+                    malformed,
+                )
+                .is_err()
+            );
+
+            if let Ok(bad_hv) = HeaderValue::from_str(malformed) {
+                let mut legacy_hdrs = HeaderMap::new();
+                legacy_hdrs.insert(TIMESTAMP_HEADER_NAME, HeaderValue::from_str(&now_str).expect("ts"));
+                legacy_hdrs.insert(SIGNATURE_HEADER_NAME, bad_hv.clone());
+                assert!(verify_rpc_signature("/rustfs/rpc/read_file_stream", &Method::GET, &legacy_hdrs).is_err());
+
+                let mut v2_hdrs =
+                    gen_tonic_signature_headers("node-a:9000", "node_service.NodeService", "Ping", None).expect("valid v2 base");
+                v2_hdrs.insert(RPC_SIGNATURE_V2_HEADER_NAME, bad_hv);
+                assert!(verify_tonic_rpc_signature("node-a:9000", "/node_service.NodeService/Ping", &v2_hdrs).is_err());
+            }
+        }
+
+        // Positive test for 1-second TONIC_LEGACY_STAMP_CACHE foreground/background slot isolation.
+        let fg_hdrs = with_rpc_background_request(false, async {
+            gen_tonic_signature_headers("node-a:9000", "node_service.NodeService", "Ping", None).expect("fg headers")
+        })
+        .await;
+        let bg_hdrs = with_rpc_background_request(true, async {
+            gen_tonic_signature_headers("node-a:9000", "node_service.NodeService", "Ping", None).expect("bg headers")
+        })
+        .await;
+        let mut fg_legacy_only = HeaderMap::new();
+        fg_legacy_only.insert(TIMESTAMP_HEADER_NAME, fg_hdrs.get(&TIMESTAMP_HEADER_NAME).expect("fg ts").clone());
+        fg_legacy_only.insert(SIGNATURE_HEADER_NAME, fg_hdrs.get(&SIGNATURE_HEADER_NAME).expect("fg sig").clone());
+        verify_rpc_signature(TONIC_RPC_PREFIX, &Method::GET, &fg_legacy_only).expect("fg legacy stamp must verify as fg");
+        let mut fg_marked_bg = fg_legacy_only.clone();
+        fg_marked_bg.insert(
+            RPC_BACKGROUND_ADMISSION_HEADER_NAME,
+            HeaderValue::from_static(RPC_BACKGROUND_ADMISSION_V1),
+        );
+        assert!(
+            verify_rpc_signature(TONIC_RPC_PREFIX, &Method::GET, &fg_marked_bg).is_err(),
+            "fg cached legacy stamp must fail when claimed as background"
+        );
+
+        let mut bg_legacy_only = HeaderMap::new();
+        bg_legacy_only.insert(TIMESTAMP_HEADER_NAME, bg_hdrs.get(&TIMESTAMP_HEADER_NAME).expect("bg ts").clone());
+        bg_legacy_only.insert(SIGNATURE_HEADER_NAME, bg_hdrs.get(&SIGNATURE_HEADER_NAME).expect("bg sig").clone());
+        assert!(
+            verify_rpc_signature(TONIC_RPC_PREFIX, &Method::GET, &bg_legacy_only).is_err(),
+            "bg cached legacy stamp must fail when background header is stripped"
+        );
+        bg_legacy_only.insert(
+            RPC_BACKGROUND_ADMISSION_HEADER_NAME,
+            HeaderValue::from_static(RPC_BACKGROUND_ADMISSION_V1),
+        );
+        verify_rpc_signature(TONIC_RPC_PREFIX, &Method::GET, &bg_legacy_only).expect("bg legacy stamp must verify as bg");
+
+        // Foreground + background + v2-only + body-bound in-place HeaderMap writers must verify cleanly.
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for background in [false, true] {
+            with_rpc_background_request(background, async {
+                let mut headers = HeaderMap::new();
+                append_tonic_signature_headers(&mut headers, "node-a:9000", "node_service.NodeService", "WriteAll", Some(digest))
+                    .expect("append v2 headers");
+                let ts = headers
+                    .get(&TIMESTAMP_HEADER_NAME)
+                    .and_then(|v| v.to_str().ok())
+                    .expect("timestamp")
+                    .to_owned();
+                append_tonic_replay_scope_headers_with_admission(
+                    &mut headers,
+                    "node-a:9000",
+                    "/node_service.NodeService/WriteAll",
+                    &ts,
+                    digest,
+                    tonic_rpc_boot_epoch(),
+                    background,
+                )
+                .expect("append v3 headers");
+                verify_tonic_rpc_signature("node-a:9000", "/node_service.NodeService/WriteAll", &headers)
+                    .expect("in-place v2+v3 headers must verify");
+            })
+            .await;
+        }
+
+        with_v2_only_rpc_signing(async {
+            let mut headers = HeaderMap::new();
+            append_tonic_signature_headers(&mut headers, "node-a:9000", "node_service.NodeService", "Ping", None)
+                .expect("append v2-only headers");
+            assert!(!headers.contains_key(&SIGNATURE_HEADER_NAME));
+            verify_tonic_rpc_signature("node-a:9000", "/node_service.NodeService/Ping", &headers)
+                .expect("v2-only in-place headers must verify");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn independent_rfc2104_hmac_oracle_matches_all_wire_domains() {
+        ensure_test_rpc_secret();
+        let secret = get_shared_secret().expect("configured RPC secret");
+        let rfc2104_hmac_sha256 = |parts: &[&[u8]]| -> [u8; 32] {
+            let mut key_block = [0u8; 64];
+            if secret.len() > 64 {
+                let hashed = Sha256::digest(secret.as_bytes());
+                key_block[..32].copy_from_slice(&hashed);
+            } else {
+                key_block[..secret.len()].copy_from_slice(secret.as_bytes());
+            }
+            let mut ipad = [0x36_u8; 64];
+            let mut opad = [0x5c_u8; 64];
+            for idx in 0..64 {
+                ipad[idx] ^= key_block[idx];
+                opad[idx] ^= key_block[idx];
+            }
+            let mut inner = Sha256::new();
+            inner.update(ipad);
+            for part in parts {
+                inner.update(part);
+            }
+            let inner_digest = inner.finalize();
+            let mut outer = Sha256::new();
+            outer.update(opad);
+            outer.update(inner_digest);
+            outer.finalize().into()
+        };
+        let oracle_b64 = |parts: &[&[u8]]| -> String { base64_simd::STANDARD.encode_to_string(rfc2104_hmac_sha256(parts)) };
+        let oracle_vec = |parts: &[&[u8]]| -> Vec<u8> { rfc2104_hmac_sha256(parts).to_vec() };
+
+        let digest = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let peer_epoch = Uuid::new_v4();
+        for background in [false, true] {
+            let bg_prefix: &[u8] = if background {
+                b"rustfs-rpc-background-admission-v1\0"
+            } else {
+                b""
+            };
+            with_rpc_background_request(background, async {
+                // 1. HTTP v1 signature.
+                let http_hdrs = gen_signature_headers("http://127.0.0.1:9000/rustfs/rpc/read_file_stream?disk=d1", &Method::GET)
+                    .expect("http sig headers");
+                let http_ts = http_hdrs.get(&TIMESTAMP_HEADER_NAME).expect("ts").to_str().expect("str");
+                let expected_http_sig = oracle_b64(&[
+                    bg_prefix,
+                    b"/rustfs/rpc/read_file_stream?disk=d1|",
+                    b"GET|",
+                    http_ts.as_bytes(),
+                ]);
+                assert_eq!(
+                    http_hdrs.get(&SIGNATURE_HEADER_NAME).expect("sig").to_str().expect("str"),
+                    expected_http_sig
+                );
+
+                // 2. Tonic v1 + v2 + v3 signatures.
+                let mut tonic_hdrs =
+                    gen_tonic_signature_headers("node-a:9000", "node_service.NodeService", "WriteAll", Some(digest))
+                        .expect("tonic v2 headers");
+                let ts = tonic_hdrs
+                    .get(&TIMESTAMP_HEADER_NAME)
+                    .expect("ts")
+                    .to_str()
+                    .expect("str")
+                    .to_owned();
+                let nonce = tonic_hdrs
+                    .get(&RPC_NONCE_HEADER_NAME)
+                    .expect("nonce")
+                    .to_str()
+                    .expect("str")
+                    .to_owned();
+                let expected_legacy = oracle_b64(&[bg_prefix, b"/node_service.NodeService|", b"GET|", ts.as_bytes()]);
+                assert_eq!(
+                    tonic_hdrs.get(&SIGNATURE_HEADER_NAME).expect("legacy").to_str().expect("str"),
+                    expected_legacy
+                );
+                let expected_v2 = oracle_b64(&[
+                    bg_prefix,
+                    b"rustfs-rpc-auth-v2|",
+                    b"node-a:9000|",
+                    b"/node_service.NodeService/WriteAll|POST|",
+                    ts.as_bytes(),
+                    b"|",
+                    nonce.as_bytes(),
+                    b"|",
+                    digest.as_bytes(),
+                ]);
+                assert_eq!(
+                    tonic_hdrs
+                        .get(&RPC_SIGNATURE_V2_HEADER_NAME)
+                        .expect("v2")
+                        .to_str()
+                        .expect("str"),
+                    expected_v2
+                );
+
+                append_tonic_replay_scope_headers_with_admission(
+                    &mut tonic_hdrs,
+                    "node-a:9000",
+                    "/node_service.NodeService/WriteAll",
+                    &ts,
+                    digest,
+                    peer_epoch,
+                    background,
+                )
+                .expect("tonic v3 headers");
+                let v3_nonce_str = tonic_hdrs
+                    .get(&RPC_REPLAY_SCOPE_NONCE_HEADER_NAME)
+                    .expect("v3 nonce")
+                    .to_str()
+                    .expect("str");
+                let v3_nonce = Uuid::parse_str(v3_nonce_str).expect("valid v3 uuid");
+                let expected_v3 = oracle_b64(&[
+                    bg_prefix,
+                    b"rustfs-rpc-replay-scope-v3\0",
+                    b"node-a:9000|",
+                    b"/node_service.NodeService/WriteAll|POST|",
+                    ts.as_bytes(),
+                    b"|",
+                    v3_nonce.as_bytes(),
+                    b"|",
+                    digest.as_bytes(),
+                    b"|",
+                    peer_epoch.as_bytes(),
+                ]);
+                assert_eq!(
+                    tonic_hdrs
+                        .get(&RPC_REPLAY_SCOPE_SIGNATURE_HEADER_NAME)
+                        .expect("v3")
+                        .to_str()
+                        .expect("str"),
+                    expected_v3
+                );
+            })
+            .await;
+        }
+
+        // 3. Boot-epoch, replay-cache, msgpack, and capability-bitset response proofs.
+        let challenge = Uuid::new_v4();
+        let local_epoch = tonic_rpc_boot_epoch();
+        let reader_bits = CapabilityBits::from_raw(0x1122_3344_5566_7788);
+        let writer_bits = CapabilityBits::from_raw(0x0000_0000_0000_0005);
+        let audience = "node-a:9000";
+        let topology = "topo-sha256-xyz";
+        let resp_hdrs = tonic_boot_epoch_response_headers_with_capabilities(
+            audience,
+            challenge,
+            true,
+            Some(CapabilityBitsetAdvertisement {
+                bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                supported_reader_bits: reader_bits,
+                active_writer_bits: writer_bits,
+                topology_fingerprint: topology,
+            }),
+        )
+        .expect("response capability headers");
+
+        assert_eq!(
+            resp_hdrs
+                .get(&RPC_BOOT_EPOCH_PROOF_HEADER_NAME)
+                .expect("boot proof")
+                .to_str()
+                .expect("str"),
+            oracle_b64(&[
+                b"rustfs-rpc-boot-epoch-proof-v1\0",
+                b"node-a:9000|",
+                challenge.as_bytes(),
+                local_epoch.as_bytes(),
+            ])
+        );
+        assert_eq!(
+            resp_hdrs
+                .get(&RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER_NAME)
+                .expect("replay cap proof")
+                .to_str()
+                .expect("str"),
+            oracle_b64(&[
+                b"rustfs-rpc-replay-cache-capability-proof-v1\0",
+                b"node-a:9000|",
+                challenge.as_bytes(),
+                b"|",
+                local_epoch.as_bytes(),
+                b"|dynamic-replay-cache-v1",
+            ])
+        );
+        assert_eq!(
+            resp_hdrs
+                .get(&RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_HEADER_NAME)
+                .expect("msgpack cap proof")
+                .to_str()
+                .expect("str"),
+            oracle_b64(&[
+                b"rustfs-rpc-msgpack-manifest-capability-proof-v1\0",
+                b"node-a:9000|",
+                challenge.as_bytes(),
+                b"|",
+                local_epoch.as_bytes(),
+                b"|msgpack-compat-manifest-v1",
+            ])
+        );
+        assert_eq!(
+            resp_hdrs
+                .get(&RPC_CAPABILITY_BITSET_PROOF_HEADER_NAME)
+                .expect("bitset proof")
+                .to_str()
+                .expect("str"),
+            oracle_b64(&[
+                b"rustfs-rpc-capability-bitset-proof-v1\0",
+                &(audience.len() as u64).to_be_bytes(),
+                audience.as_bytes(),
+                b"|",
+                challenge.as_bytes(),
+                b"|",
+                local_epoch.as_bytes(),
+                b"|",
+                &1_u32.to_be_bytes(),
+                b"|",
+                &reader_bits.bits().to_be_bytes(),
+                b"|",
+                &writer_bits.bits().to_be_bytes(),
+                b"|",
+                &(topology.len() as u64).to_be_bytes(),
+                topology.as_bytes(),
+            ])
+        );
+
+        // 4. Tonic response proof, put_file auth trailer + capability, and ns_scanner capability proofs.
+        let resp_body = b"resp-body";
+        let resp_proof = sign_tonic_rpc_response_proof(resp_body).expect("response proof");
+        assert_eq!(
+            resp_proof,
+            oracle_vec(&[
+                b"rustfs-rpc-response-proof-v1\0",
+                &(resp_body.len() as u64).to_be_bytes(),
+                resp_body,
+            ])
+        );
+
+        let trailer =
+            build_put_file_auth_trailer("http://127.0.0.1:9000/rustfs/rpc/put_file?disk=d1", &Method::PUT, challenge, digest)
+                .expect("put_file auth trailer");
+        let trailer_mac_offset = PUT_FILE_AUTH_TRAILER_MAGIC.len() + PUT_FILE_AUTH_TRAILER_DIGEST_LEN;
+        assert_eq!(
+            &trailer[trailer_mac_offset..],
+            oracle_vec(&[
+                b"rustfs-http-put-file-auth-v1\0",
+                b"/rustfs/rpc/put_file?disk=d1|PUT|",
+                challenge.as_bytes(),
+                b"|",
+                digest.as_bytes(),
+            ])
+            .as_slice()
+        );
+
+        let put_cap = sign_put_file_capability(challenge, local_epoch, PUT_FILE_CAPABILITY_VERSION).expect("put_file cap");
+        assert_eq!(
+            put_cap,
+            oracle_vec(&[
+                b"rustfs-http-put-file-capability-v1\0",
+                challenge.as_bytes(),
+                local_epoch.as_bytes(),
+                &PUT_FILE_CAPABILITY_VERSION.to_be_bytes(),
+            ])
+        );
+        let scanner_cap =
+            sign_ns_scanner_capability_with_usage_capabilities(challenge, local_epoch, true, true, true, true).expect("scanner");
+        assert_eq!(
+            scanner_cap,
+            oracle_vec(&[
+                b"rustfs-ns-scanner-capability-v3",
+                &NS_SCANNER_PROTOCOL_VERSION.to_be_bytes(),
+                challenge.as_bytes(),
+                local_epoch.as_bytes(),
+                b"rustfs-ns-scanner-tier-registry-generation-v1",
+                b"rustfs-ns-scanner-checkpoint-coverage-v1",
+                b"rustfs-ns-scanner-durable-progress-v1",
+                b"rustfs-ns-scanner-complete-observation-v1",
+            ])
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn malformed_base64_tags_never_panic_any_verifier(raw in ".*") {
+            ensure_test_rpc_secret();
+            let templates = shared_rpc_hmac_templates().expect("shared HMAC templates");
+            let challenge = Uuid::from_u128(1);
+            let epoch = Uuid::from_u128(2);
+            let _ = decode_hmac_tag_base64(&raw);
+            let _ = verify_hmac_base64(templates.base.clone(), &raw);
+            let _ = verify_boot_epoch_proof_with_templates(templates, "node-a:9000", challenge, epoch, &raw);
+            let _ = verify_replay_cache_capability_proof_with_templates(templates, "node-a:9000", challenge, epoch, &raw);
+            let _ = verify_msgpack_manifest_capability_proof_with_templates(templates, "node-a:9000", challenge, epoch, &raw);
+            let _ = verify_capability_bitset_proof_with_templates(
+                templates,
+                "node-a:9000",
+                challenge,
+                epoch,
+                RPC_CAPABILITY_BITSET_VERSION_V1,
+                CapabilityBits::EMPTY,
+                CapabilityBits::EMPTY,
+                "topo",
+                &raw,
+            );
+        }
     }
 }

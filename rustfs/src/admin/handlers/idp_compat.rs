@@ -50,6 +50,7 @@ use crate::admin::runtime_sources::{current_app_context, current_ready_iam_handl
 use crate::admin::utils::is_compat_admin_request;
 use crate::auth::{check_key_valid, get_session_token};
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use http::StatusCode;
 use hyper::Method;
 use matchit::Params;
@@ -216,52 +217,54 @@ const MAX_GLOBAL_STS_REVOCATIONS: usize = 64;
 static STS_REVOCATION_PERMITS: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(MAX_GLOBAL_STS_REVOCATIONS));
 
-async fn revoke_matching_sts_accounts<E, F, Fut>(
+fn revoke_matching_sts_accounts<E, F, Fut>(
     accounts: Vec<StoredCredentials>,
     user_provider: String,
     revoke: F,
-) -> Result<Result<usize, E>, tokio::task::JoinError>
+) -> BoxFuture<'static, Result<Result<usize, E>, tokio::task::JoinError>>
 where
     E: Send + 'static,
     F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<(), E>> + Send + 'static,
 {
-    tokio::spawn(async move {
-        use futures::StreamExt;
+    Box::pin(async move {
+        tokio::spawn(async move {
+            use futures::StreamExt;
 
-        let access_keys = accounts
-            .into_iter()
-            .filter(|credential| guess_sts_user_provider(credential) == user_provider)
-            .map(|credential| credential.access_key)
-            .collect::<Vec<_>>();
-        let results = futures::stream::iter(access_keys)
-            .map(|access_key| {
-                let revoke = revoke.clone();
-                async move { revoke(access_key).await }
-            })
-            .buffer_unordered(MAX_CONCURRENT_STS_REVOCATIONS)
-            .collect::<Vec<_>>()
-            .await;
+            let access_keys = accounts
+                .into_iter()
+                .filter(|credential| guess_sts_user_provider(credential) == user_provider)
+                .map(|credential| credential.access_key)
+                .collect::<Vec<_>>();
+            let results = futures::stream::iter(access_keys)
+                .map(|access_key| {
+                    let revoke = revoke.clone();
+                    async move { revoke(access_key).await }
+                })
+                .buffer_unordered(MAX_CONCURRENT_STS_REVOCATIONS)
+                .collect::<Vec<_>>()
+                .await;
 
-        let mut revoked = 0usize;
-        let mut first_error = None;
-        for result in results {
-            match result {
-                Ok(()) => revoked += 1,
-                Err(err) => {
-                    if first_error.is_none() {
-                        first_error = Some(err);
+            let mut revoked = 0usize;
+            let mut first_error = None;
+            for result in results {
+                match result {
+                    Ok(()) => revoked += 1,
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
                     }
                 }
             }
-        }
 
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(revoked),
-        }
+            match first_error {
+                Some(err) => Err(err),
+                None => Ok(revoked),
+            }
+        })
+        .await
     })
-    .await
 }
 
 #[async_trait::async_trait]
@@ -902,40 +905,42 @@ impl BulkAccessKeysQuery {
 
 /// Build a `ListAccessKeysResp` for a single parent user, optionally filtered to
 /// a single identity provider (`ldap` / `openid`).
-async fn collect_access_keys_for_user(
-    iam_store: &std::sync::Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>,
-    user: &str,
-    path: &str,
+fn collect_access_keys_for_user<'a>(
+    iam_store: &'a std::sync::Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>,
+    user: &'a str,
+    path: &'a str,
     flags: ListTypeFlags,
-    provider_filter: Option<&str>,
-) -> S3Result<ListAccessKeysResp> {
-    let mut resp = ListAccessKeysResp::default();
+    provider_filter: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<ListAccessKeysResp>> {
+    Box::pin(async move {
+        let mut resp = ListAccessKeysResp::default();
 
-    if flags.sts {
-        let sts_keys = iam_store
-            .list_sts_accounts(user)
-            .await
-            .map_err(|e| s3_error!(InternalError, "list sts account failed: {}", e))?;
-        resp.sts_keys = sts_keys
-            .into_iter()
-            .filter(|cred| provider_matches(guess_sts_user_provider(cred), provider_filter))
-            .map(|cred| access_key_entry(&cred, path))
-            .collect();
-    }
+        if flags.sts {
+            let sts_keys = iam_store
+                .list_sts_accounts(user)
+                .await
+                .map_err(|e| s3_error!(InternalError, "list sts account failed: {}", e))?;
+            resp.sts_keys = sts_keys
+                .into_iter()
+                .filter(|cred| provider_matches(guess_sts_user_provider(cred), provider_filter))
+                .map(|cred| access_key_entry(&cred, path))
+                .collect();
+        }
 
-    if flags.svc {
-        let svc = iam_store
-            .list_service_accounts(user)
-            .await
-            .map_err(|e| s3_error!(InternalError, "list service account failed: {}", e))?;
-        resp.service_accounts = svc
-            .into_iter()
-            .filter(|cred| provider_matches(guess_user_provider(cred), provider_filter))
-            .map(|cred| access_key_entry(&cred, path))
-            .collect();
-    }
+        if flags.svc {
+            let svc = iam_store
+                .list_service_accounts(user)
+                .await
+                .map_err(|e| s3_error!(InternalError, "list service account failed: {}", e))?;
+            resp.service_accounts = svc
+                .into_iter()
+                .filter(|cred| provider_matches(guess_user_provider(cred), provider_filter))
+                .map(|cred| access_key_entry(&cred, path))
+                .collect();
+        }
 
-    Ok(resp)
+        Ok(resp)
+    })
 }
 
 fn provider_matches(provider: &str, provider_filter: Option<&str>) -> bool {
@@ -965,18 +970,27 @@ fn expiration_for_admin_path(path: &str, expiration: Option<OffsetDateTime>) -> 
     }
 }
 
-async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<(StoredCredentials, bool)> {
-    let Some(input_cred) = req.credentials() else {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    };
-    let (cred, owner) =
-        check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), input_cred.access_key()).await?;
-    authorize_action(req, &cred, owner, action).await?;
-    Ok((cred, owner))
+fn authorize(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<(StoredCredentials, bool)>> {
+    Box::pin(async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
+        let (cred, owner) =
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), input_cred.access_key()).await?;
+        authorize_action(req, &cred, owner, action).await?;
+        Ok((cred, owner))
+    })
 }
 
-async fn authorize_action(req: &AdminRequest, cred: &StoredCredentials, owner: bool, action: AdminAction) -> S3Result<()> {
-    validate_admin_request(req.headers(), cred, owner, false, vec![Action::AdminAction(action)], req.envelope()).await
+fn authorize_action<'a>(
+    req: &'a AdminRequest,
+    cred: &'a StoredCredentials,
+    owner: bool,
+    action: AdminAction,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        validate_admin_request(req.headers(), cred, owner, false, vec![Action::AdminAction(action)], req.envelope()).await
+    })
 }
 
 fn json_response<T: Serialize>(path: &str, secret_key: &str, status: StatusCode, payload: &T) -> S3Result<AdminResponse> {

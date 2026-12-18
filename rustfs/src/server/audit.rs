@@ -52,7 +52,7 @@ fn has_any_persisted_audit_targets(config: &rustfs_config::server_config::Config
     false
 }
 
-fn has_any_collected_audit_targets(config: &rustfs_config::server_config::Config) -> bool {
+pub(crate) fn has_any_collected_audit_targets(config: &rustfs_config::server_config::Config) -> bool {
     rustfs_targets::catalog::builtin::builtin_audit_target_admin_descriptors()
         .into_iter()
         .any(|descriptor| {

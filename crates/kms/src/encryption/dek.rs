@@ -128,6 +128,21 @@ pub fn desired_context_binding(existing: Option<u8>) -> Option<u8> {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_ENVELOPE_AAD_OVERRIDE: bool;
+}
+
+/// Scope an override of [`envelope_aad_write_enabled`] to a single async test
+/// task so parallel `cargo test` threads never race on process-global env vars.
+#[cfg(test)]
+pub(crate) async fn with_envelope_aad_write_enabled<F, R>(enabled: bool, fut: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    TEST_ENVELOPE_AAD_OVERRIDE.scope(enabled, fut).await
+}
+
 /// Whether newly wrapped DEK envelopes bind their encryption context as AAD.
 ///
 /// Default off for one release: an envelope written with the binding cannot be
@@ -141,7 +156,9 @@ pub fn envelope_aad_write_enabled() -> bool {
 
     #[cfg(test)]
     {
-        get_env_bool(ENV_KMS_ENVELOPE_AAD, false)
+        TEST_ENVELOPE_AAD_OVERRIDE
+            .try_with(|enabled| *enabled)
+            .unwrap_or_else(|_| get_env_bool(ENV_KMS_ENVELOPE_AAD, false))
     }
     #[cfg(not(test))]
     {
@@ -900,5 +917,30 @@ mod tests {
                 "missing {required_field} must not classify as a KMS envelope"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_envelope_aad_write_override_is_task_local() {
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+
+        let enabled_barrier = std::sync::Arc::clone(&barrier);
+        let enabled_task = tokio::spawn(with_envelope_aad_write_enabled(true, async move {
+            assert!(envelope_aad_write_enabled());
+            enabled_barrier.wait().await;
+            assert!(envelope_aad_write_enabled());
+            assert_eq!(desired_context_binding(None), Some(CONTEXT_BINDING_AAD_V1));
+            enabled_barrier.wait().await;
+        }));
+
+        let default_barrier = std::sync::Arc::clone(&barrier);
+        let default_task = tokio::spawn(async move {
+            default_barrier.wait().await;
+            assert!(!envelope_aad_write_enabled());
+            assert_eq!(desired_context_binding(None), None);
+            default_barrier.wait().await;
+        });
+
+        enabled_task.await.expect("enabled task must not panic");
+        default_task.await.expect("default task must not panic");
     }
 }

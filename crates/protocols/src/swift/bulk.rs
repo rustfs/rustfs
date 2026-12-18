@@ -74,12 +74,14 @@
 //! swift upload container --extract-archive archive.tar.gz
 //! ```
 
-use super::{SwiftError, SwiftResult, account, container, object};
+use super::{SwiftError, SwiftResult, account, object};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use futures::StreamExt;
 use rustfs_credentials::Credentials;
 use rustfs_s3_types::Body;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -351,11 +353,30 @@ fn parse_object_path(path: &str) -> SwiftResult<(String, String)> {
     Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
+/// Per-container write-ACL evaluation cached across a single bulk-delete batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ContainerWriteDecision {
+    Allowed,
+    NotFound,
+    Error(String),
+}
+
 /// Handle bulk delete request
 ///
-/// Deletes multiple objects specified in the request body
+/// Deletes multiple objects specified in the request body, enforcing container
+/// write ACLs for each distinct target container in the batch.
 pub async fn handle_bulk_delete(account: &str, body: String, credentials: &Credentials) -> SwiftResult<Response<Body>> {
     handle_bulk_delete_with_limits(account, body, credentials, BulkDeleteLimits::default()).await
+}
+
+/// Handle bulk delete request with request headers propagated to container ACL evaluation.
+pub async fn handle_bulk_delete_with_headers(
+    account: &str,
+    body: String,
+    credentials: &Credentials,
+    headers: &HeaderMap,
+) -> SwiftResult<Response<Body>> {
+    handle_bulk_delete_with_limits_and_headers(account, body, credentials, headers, BulkDeleteLimits::default()).await
 }
 
 /// Handle bulk delete request with explicit resource limits.
@@ -363,6 +384,17 @@ pub async fn handle_bulk_delete_with_limits(
     account: &str,
     body: String,
     credentials: &Credentials,
+    limits: BulkDeleteLimits,
+) -> SwiftResult<Response<Body>> {
+    handle_bulk_delete_with_limits_and_headers(account, body, credentials, &HeaderMap::new(), limits).await
+}
+
+/// Handle bulk delete request with explicit resource limits and request headers.
+pub async fn handle_bulk_delete_with_limits_and_headers(
+    account: &str,
+    body: String,
+    credentials: &Credentials,
+    headers: &HeaderMap,
     limits: BulkDeleteLimits,
 ) -> SwiftResult<Response<Body>> {
     debug!(
@@ -383,6 +415,43 @@ pub async fn handle_bulk_delete_with_limits(
 
     account::validate_account_access(account, credentials)?;
 
+    let response = run_bulk_delete_batch(
+        account,
+        &body,
+        limits,
+        |container| async move { super::handler::check_container_acl(account, &container, credentials, true, headers).await },
+        |container, object_key| async move { object::delete_object(account, &container, &object_key, credentials).await },
+    )
+    .await?;
+
+    // Serialize response
+    let json = serde_json::to_string(&response)
+        .map_err(|e| SwiftError::InternalServerError(format!("JSON serialization failed: {}", e)))?;
+
+    let trans_id = super::handler::generate_trans_id();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json; charset=utf-8")
+        .header("content-length", json.len().to_string())
+        .header("x-trans-id", trans_id.clone())
+        .header("x-openstack-request-id", trans_id)
+        .body(Body::from(json))
+        .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
+}
+
+async fn run_bulk_delete_batch<CheckAcl, CheckAclFut, DeleteObj, DeleteObjFut>(
+    account: &str,
+    body: &str,
+    limits: BulkDeleteLimits,
+    mut check_container_write: CheckAcl,
+    mut delete_object_fn: DeleteObj,
+) -> SwiftResult<BulkDeleteResponse>
+where
+    CheckAcl: FnMut(String) -> CheckAclFut,
+    CheckAclFut: Future<Output = SwiftResult<()>>,
+    DeleteObj: FnMut(String, String) -> DeleteObjFut,
+    DeleteObjFut: Future<Output = SwiftResult<()>>,
+{
     // Count non-empty paths lazily without materializing an unbounded Vec.
     let mut path_count = 0usize;
     for _ in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -410,8 +479,9 @@ pub async fn handle_bulk_delete_with_limits(
     );
 
     let mut response = BulkDeleteResponse::default();
+    let mut container_acl_cache: HashMap<String, ContainerWriteDecision> = HashMap::new();
 
-    // Process each path lazily while capping retained error entries.
+    // Process each path lazily while caching per-container write-ACL verdicts and capping retained error entries.
     for path in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if response.errors.len() >= limits.max_errors {
             response.response_body = format!("Maximum number of errors ({}) exceeded", limits.max_errors);
@@ -419,27 +489,64 @@ pub async fn handle_bulk_delete_with_limits(
         }
 
         match parse_object_path(path) {
-            Ok((container, object_key)) => match object::delete_object(account, &container, &object_key, credentials).await {
-                Ok(_) => {
-                    response.number_deleted += 1;
+            Ok((container, object_key)) => {
+                let decision = if let Some(cached) = container_acl_cache.get(&container) {
+                    cached.clone()
+                } else {
+                    let (decision, cacheable) = match check_container_write(container.clone()).await {
+                        Ok(()) => (ContainerWriteDecision::Allowed, true),
+                        Err(SwiftError::NotFound(_)) => (ContainerWriteDecision::NotFound, true),
+                        Err(SwiftError::Forbidden(msg)) => (ContainerWriteDecision::Error(format!("403 Forbidden: {msg}")), true),
+                        Err(err @ SwiftError::BadRequest(_)) => (ContainerWriteDecision::Error(err.to_string()), true),
+                        Err(err) => (ContainerWriteDecision::Error(err.to_string()), false),
+                    };
+                    if cacheable {
+                        container_acl_cache.insert(container.clone(), decision.clone());
+                    }
+                    decision
+                };
+
+                match decision {
+                    ContainerWriteDecision::Allowed => match delete_object_fn(container, object_key).await {
+                        Ok(()) => {
+                            response.number_deleted += 1;
+                        }
+                        Err(SwiftError::NotFound(_)) => {
+                            response.number_not_found += 1;
+                        }
+                        Err(e) => {
+                            error!(
+                                event = EVENT_SWIFT_BULK_DELETE_STATE,
+                                component = LOG_COMPONENT_PROTOCOLS,
+                                subsystem = LOG_SUBSYSTEM_SWIFT_BULK,
+                                result = "delete_failed",
+                                account = %account,
+                                path = %path,
+                                error = %e,
+                                "swift bulk delete state changed"
+                            );
+                            response.errors.push(vec![path.to_string(), e.to_string()]);
+                        }
+                    },
+                    ContainerWriteDecision::NotFound => {
+                        response.number_not_found += 1;
+                    }
+                    ContainerWriteDecision::Error(err_msg) => {
+                        error!(
+                            event = EVENT_SWIFT_BULK_DELETE_STATE,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_SWIFT_BULK,
+                            result = "acl_denied",
+                            account = %account,
+                            container = %container,
+                            path = %path,
+                            error = %err_msg,
+                            "swift bulk delete state changed"
+                        );
+                        response.errors.push(vec![path.to_string(), err_msg]);
+                    }
                 }
-                Err(SwiftError::NotFound(_)) => {
-                    response.number_not_found += 1;
-                }
-                Err(e) => {
-                    error!(
-                        event = EVENT_SWIFT_BULK_DELETE_STATE,
-                        component = LOG_COMPONENT_PROTOCOLS,
-                        subsystem = LOG_SUBSYSTEM_SWIFT_BULK,
-                        result = "delete_failed",
-                        account = %account,
-                        path = %path,
-                        error = %e,
-                        "swift bulk delete state changed"
-                    );
-                    response.errors.push(vec![path.to_string(), e.to_string()]);
-                }
-            },
+            }
             Err(e) => {
                 error!(
                     event = EVENT_SWIFT_BULK_DELETE_STATE,
@@ -461,19 +568,7 @@ pub async fn handle_bulk_delete_with_limits(
         response.response_status = "400 Bad Request".to_string();
     }
 
-    // Serialize response
-    let json = serde_json::to_string(&response)
-        .map_err(|e| SwiftError::InternalServerError(format!("JSON serialization failed: {}", e)))?;
-
-    let trans_id = super::handler::generate_trans_id();
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/json; charset=utf-8")
-        .header("content-length", json.len().to_string())
-        .header("x-trans-id", trans_id.clone())
-        .header("x-openstack-request-id", trans_id)
-        .body(Body::from(json))
-        .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
+    Ok(response)
 }
 
 /// Archive format supported for bulk extract
@@ -505,8 +600,8 @@ impl ArchiveFormat {
 /// Handle bulk extract request
 ///
 /// Extracts files from an uploaded archive into the specified container, streaming
-/// one entry at a time under strict compressed, decompressed, entry-count, and
-/// container-quota limits.
+/// one entry at a time under strict compressed, decompressed, entry-count,
+/// container-ACL, and container-quota limits.
 pub async fn handle_bulk_extract(
     account: &str,
     container: &str,
@@ -517,6 +612,27 @@ pub async fn handle_bulk_extract(
     handle_bulk_extract_with_limits(account, container, format, body, credentials, BulkExtractLimits::default()).await
 }
 
+/// Handle bulk extract request with request headers propagated to container ACL evaluation.
+pub async fn handle_bulk_extract_with_headers(
+    account: &str,
+    container: &str,
+    format: ArchiveFormat,
+    body: Vec<u8>,
+    credentials: &Credentials,
+    headers: &HeaderMap,
+) -> SwiftResult<Response<Body>> {
+    handle_bulk_extract_with_limits_and_headers(
+        account,
+        container,
+        format,
+        body,
+        credentials,
+        headers,
+        BulkExtractLimits::default(),
+    )
+    .await
+}
+
 /// Handle bulk extract request with explicit archive expansion limits.
 pub async fn handle_bulk_extract_with_limits(
     account: &str,
@@ -524,6 +640,19 @@ pub async fn handle_bulk_extract_with_limits(
     format: ArchiveFormat,
     body: Vec<u8>,
     credentials: &Credentials,
+    limits: BulkExtractLimits,
+) -> SwiftResult<Response<Body>> {
+    handle_bulk_extract_with_limits_and_headers(account, container, format, body, credentials, &HeaderMap::new(), limits).await
+}
+
+/// Handle bulk extract request with explicit archive expansion limits and request headers.
+pub async fn handle_bulk_extract_with_limits_and_headers(
+    account: &str,
+    container: &str,
+    format: ArchiveFormat,
+    body: Vec<u8>,
+    credentials: &Credentials,
+    headers: &HeaderMap,
     limits: BulkExtractLimits,
 ) -> SwiftResult<Response<Body>> {
     debug!(
@@ -544,9 +673,9 @@ pub async fn handle_bulk_extract_with_limits(
         )));
     }
 
-    // Verify account access and container existence without requiring a usage snapshot
-    // (quotas are enforced per extracted object inside `object::put_object`).
-    container::get_container_custom_metadata(account, container, credentials).await?;
+    // Verify account access, container existence, and container write ACL before
+    // decompressing or extracting any archive entry into storage.
+    super::handler::check_container_acl(account, container, credentials, true, headers).await?;
 
     let mut response = BulkExtractResponse::default();
     let mut consumer = TarEntryConsumer::Upload {
@@ -1232,6 +1361,126 @@ mod tests {
             assert_eq!(parsed.errors.len(), 3, "errors must be capped at max_errors");
             assert_eq!(parsed.response_status, "400 Bad Request");
             assert!(parsed.response_body.contains("Maximum number of errors"));
+        }
+
+        #[tokio::test]
+        async fn ghsa_j5h3_bulk_delete_caches_container_write_acl_and_blocks_unauthorized_deletes() {
+            use std::sync::Mutex;
+            use std::sync::atomic::AtomicUsize;
+
+            let acl_checks: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+            let deleted_targets: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+            let total_acl_calls = Arc::new(AtomicUsize::new(0));
+
+            let body = [
+                "/readonly/secret-1.txt",
+                "/writable/ok-1.txt",
+                "/readonly/secret-2.txt",
+                "/missing/ghost-1.txt",
+                "/writable/ok-2.txt",
+                "/readonly/nested/secret-3.txt",
+                "/missing/ghost-2.txt",
+                "/writable/ok-3.txt",
+                "/readonly/secret-4.txt",
+            ]
+            .join("\n");
+
+            let acl_checks_ref = Arc::clone(&acl_checks);
+            let total_acl_calls_ref = Arc::clone(&total_acl_calls);
+            let deleted_targets_ref = Arc::clone(&deleted_targets);
+
+            let summary = run_bulk_delete_batch(
+                "AUTH_proj1",
+                &body,
+                BulkDeleteLimits::default(),
+                move |container| {
+                    let acl_checks_ref = Arc::clone(&acl_checks_ref);
+                    let total_acl_calls_ref = Arc::clone(&total_acl_calls_ref);
+                    async move {
+                        total_acl_calls_ref.fetch_add(1, Ordering::SeqCst);
+                        *acl_checks_ref
+                            .lock()
+                            .expect("lock container ACL check counter")
+                            .entry(container.clone())
+                            .or_insert(0) += 1;
+                        match container.as_str() {
+                            "writable" => Ok(()),
+                            "readonly" => Err(SwiftError::Forbidden("Write access denied by container ACL".to_string())),
+                            "missing" => Err(SwiftError::NotFound(format!("Container '{container}' not found"))),
+                            other => panic!("unexpected container in bulk-delete test: {other}"),
+                        }
+                    }
+                },
+                move |container, object_key| {
+                    let deleted_targets_ref = Arc::clone(&deleted_targets_ref);
+                    async move {
+                        deleted_targets_ref
+                            .lock()
+                            .expect("lock deleted targets")
+                            .push((container, object_key));
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .expect("mixed bulk-delete batch should return per-path summary");
+
+            // Per-container ACL lookup must run once per distinct container across the batch.
+            assert_eq!(total_acl_calls.load(Ordering::SeqCst), 3, "expected 1 ACL check per container");
+            let per_container = acl_checks.lock().expect("inspect ACL counts");
+            assert_eq!(per_container.get("readonly"), Some(&1));
+            assert_eq!(per_container.get("writable"), Some(&1));
+            assert_eq!(per_container.get("missing"), Some(&1));
+            drop(per_container);
+
+            // Zero delete calls may reach storage for ACL-denied or missing containers.
+            let deleted = deleted_targets.lock().expect("inspect deleted objects");
+            assert_eq!(
+                deleted.as_slice(),
+                &[
+                    ("writable".to_string(), "ok-1.txt".to_string()),
+                    ("writable".to_string(), "ok-2.txt".to_string()),
+                    ("writable".to_string(), "ok-3.txt".to_string()),
+                ],
+                "only objects in write-authorized containers may reach object::delete_object"
+            );
+            drop(deleted);
+
+            assert_eq!(summary.number_deleted, 3);
+            assert_eq!(summary.number_not_found, 2);
+            assert_eq!(summary.errors.len(), 4);
+            assert_eq!(summary.response_status, "400 Bad Request");
+            for err_entry in &summary.errors {
+                assert!(
+                    err_entry[0].starts_with("/readonly/"),
+                    "only readonly paths should fail with ACL error, got {:?}",
+                    err_entry
+                );
+                assert!(
+                    err_entry[1].contains("403 Forbidden") && err_entry[1].contains("Write access denied by container ACL"),
+                    "expected 403 Forbidden ACL error message, got {:?}",
+                    err_entry
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn ghsa_j5h3_bulk_delete_rejects_cross_account_caller_before_processing() {
+            let mut claims = HashMap::new();
+            claims.insert("keystone_project_id".to_string(), serde_json::json!("attacker_proj"));
+            let attacker_creds = Credentials {
+                access_key: "keystone:attacker".to_string(),
+                claims: Some(claims),
+                ..Default::default()
+            };
+
+            let err = handle_bulk_delete("AUTH_victim_proj", "/victim-c/secret.txt\n".to_string(), &attacker_creds)
+                .await
+                .expect_err("cross-account bulk-delete must fail closed with 403");
+            assert!(
+                matches!(err, SwiftError::Forbidden(_)),
+                "expected Forbidden for cross-account bulk-delete, got {err:?}"
+            );
         }
     }
 }

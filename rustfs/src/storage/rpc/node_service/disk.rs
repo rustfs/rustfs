@@ -29,8 +29,9 @@ use crate::storage::storage_api::rpc_consumer::node_service::{
 use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
 use crate::storage::storage_api::{
     BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION, DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryRpcOperation,
-    DeleteRecoveryRpcReply, PartTransactionAction, RenameDataResp, SnapshotLeaseToken, verify_tonic_canonical_body_digest,
-    verify_tonic_mutation_body_digest,
+    DeleteRecoveryRpcReply, PartTransactionAction, RenameDataResp, SnapshotLeaseToken, hash_canonical_body,
+    verify_tonic_canonical_body_digest, verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest,
+    verify_tonic_mutation_body_sha256,
 };
 use bytes::Bytes;
 use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
@@ -321,7 +322,7 @@ fn encode_delete_versions_errors(disk_errors: Vec<Option<DiskError>>) -> (Vec<St
             Some(error) => {
                 let code = match &error {
                     DiskError::Io(source) if source.kind() == std::io::ErrorKind::NotFound => DiskError::FileNotFound.to_u32(),
-                    _ => error.to_u32(),
+                    _ => error.peer_wire_code(),
                 };
                 let error_info = error.to_string();
                 errors.push(error_info.clone());
@@ -359,6 +360,16 @@ fn verify_disk_mutation_digest<T>(
     let canonical_body =
         canonical_body.map_err(|_| Status::invalid_argument(format!("{op} request length cannot be represented")))?;
     verify_tonic_mutation_body_digest(request, &canonical_body)
+        .map_err(|err| Status::permission_denied(format!("{op} authentication failed: {err}")))
+}
+
+fn verify_disk_mutation_sha256<T>(
+    request: &Request<T>,
+    sha256: std::result::Result<[u8; 32], std::num::TryFromIntError>,
+    op: &'static str,
+) -> std::result::Result<(), Status> {
+    let sha256 = sha256.map_err(|_| Status::invalid_argument(format!("{op} request length cannot be represented")))?;
+    verify_tonic_mutation_body_sha256(request, sha256)
         .map_err(|err| Status::permission_denied(format!("{op} authentication failed: {err}")))
 }
 
@@ -538,6 +549,14 @@ fn encode_rename_data_response_payloads(
         .map_err(|err| DiskError::other(format!("encode RenameDataResp json failed: {err}")))?;
     let rename_data_resp_bin = encode_msgpack_named(rename_data_resp, "RenameDataResp")?;
     Ok((rename_data_resp_json, rename_data_resp_bin))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeleteVersionRpc {
+    Ordinary,
+    RetiredMarker,
+    PoolUndo,
+    FailedOverwrite,
 }
 
 impl NodeService {
@@ -1080,9 +1099,10 @@ impl NodeService {
     pub(super) async fn handle_delete_version(
         &self,
         request: Request<DeleteVersionRequest>,
-        require_marker_condition: bool,
-        pool_meta_undo: bool,
+        method: DeleteVersionRpc,
     ) -> Result<Response<DeleteVersionResponse>, Status> {
+        let require_marker_condition = method == DeleteVersionRpc::RetiredMarker;
+        let pool_meta_undo = method == DeleteVersionRpc::PoolUndo;
         if !request.get_ref().bucket_incarnation_id.is_empty()
             && !request
                 .metadata()
@@ -1092,17 +1112,14 @@ impl NodeService {
         {
             return Err(Status::permission_denied("incarnation-bound delete requires a body-bound digest"));
         }
-        if pool_meta_undo {
-            let body = rustfs_protos::canonical_delete_version_request_body(request.get_ref())
-                .map_err(|_| Status::invalid_argument("invalid pool metadata undo body length"))?;
-            verify_tonic_canonical_body_digest(&request, &body)
-                .map_err(|_| Status::permission_denied("pool metadata undo requires body-bound v2 authentication"))?;
+        let delete_sha256 =
+            hash_canonical_body(|sink| rustfs_protos::write_canonical_delete_version_request_body(request.get_ref(), sink));
+        if pool_meta_undo || method == DeleteVersionRpc::FailedOverwrite {
+            let sha256 = delete_sha256.map_err(|_| Status::invalid_argument("invalid protected undo body length"))?;
+            verify_tonic_canonical_body_sha256(&request, sha256)
+                .map_err(|_| Status::permission_denied("protected undo requires body-bound v2 authentication"))?;
         } else {
-            verify_disk_mutation_digest(
-                &request,
-                rustfs_protos::canonical_delete_version_request_body(request.get_ref()),
-                "delete_version",
-            )?;
+            verify_disk_mutation_sha256(&request, delete_sha256, "delete_version")?;
         }
         if require_marker_condition
             && Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
@@ -1112,7 +1129,8 @@ impl NodeService {
         {
             return Err(Status::invalid_argument("retired marker deletion requires a non-nil bucket incarnation"));
         }
-        let request = request.into_inner();
+        let envelope = request;
+        let request = envelope.get_ref();
         let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
             Ok(file_info) => file_info,
             Err(err) => {
@@ -1135,6 +1153,17 @@ impl NodeService {
         };
         let has_pool_meta_cas =
             rustfs_utils::http::metadata_compat::contains_key_str(&file_info.metadata, POOL_META_NATIVE_CAS_METADATA_SUFFIX);
+        if opts.original_overwrite.is_some() != (method == DeleteVersionRpc::FailedOverwrite) {
+            return Err(Status::invalid_argument("original failed-overwrite undo requires UndoFailedOverwrite"));
+        }
+        if opts.expected_overwrite.is_some() {
+            let sha256 = delete_sha256.map_err(|_| Status::invalid_argument("invalid overwrite rollback body"))?;
+            verify_tonic_canonical_body_sha256(&envelope, sha256)
+                .map_err(|_| Status::permission_denied("overwrite rollback requires body-bound v2 authentication"))?;
+        }
+        if opts.expected_overwrite.is_some() && request.bucket_incarnation_id.is_empty() {
+            return Err(Status::invalid_argument("overwrite repair requires a bucket incarnation"));
+        }
         if has_pool_meta_cas != pool_meta_undo {
             return Err(Status::invalid_argument("protected pool metadata undo requires UndoPoolMetaWrite"));
         }
@@ -1932,22 +1961,26 @@ impl NodeService {
                 return Err(Status::permission_denied("scanner publication lease rename requires a body-bound digest"));
             }
         }
-        let body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
         let quota_fence =
             quota_fence || (multipart_rename && request.metadata().contains_key(rustfs_protos::QUOTA_MUTATION_TOPOLOGY_HEADER));
         let mut quota_topology = None;
-        let authenticated = if pool_meta_cas {
-            let body = body.map_err(|_| Status::invalid_argument("invalid pool metadata CAS body length"))?;
-            verify_tonic_canonical_body_digest(&request, &body)
-                .map_err(|_| Status::permission_denied("pool metadata CAS requires body-bound v2 authentication"))
-        } else if quota_fence {
+        let authenticated = if quota_fence && !pool_meta_cas {
+            let body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
             verify_quota_mutation_digest(&request, body).map(|topology| quota_topology = Some(topology))
-        } else if multipart_rename {
-            let body = body.map_err(|_| Status::invalid_argument("invalid multipart rename body length"))?;
-            verify_tonic_canonical_body_digest(&request, &body)
-                .map_err(|_| Status::permission_denied("multipart rename requires body-bound v2 authentication"))
         } else {
-            verify_disk_mutation_digest(&request, body, "rename_data")
+            let sha256 =
+                hash_canonical_body(|sink| rustfs_protos::write_canonical_rename_data_request_body(request.get_ref(), sink));
+            if pool_meta_cas {
+                let sha256 = sha256.map_err(|_| Status::invalid_argument("invalid pool metadata CAS body length"))?;
+                verify_tonic_canonical_body_sha256(&request, sha256)
+                    .map_err(|_| Status::permission_denied("pool metadata CAS requires body-bound v2 authentication"))
+            } else if multipart_rename {
+                let sha256 = sha256.map_err(|_| Status::invalid_argument("invalid multipart rename body length"))?;
+                verify_tonic_canonical_body_sha256(&request, sha256)
+                    .map_err(|_| Status::permission_denied("multipart rename requires body-bound v2 authentication"))
+            } else {
+                verify_disk_mutation_sha256(&request, sha256, "rename_data")
+            }
         };
         if let Err(err) = authenticated {
             rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -2562,10 +2595,19 @@ impl NodeService {
             DeleteRecoveryRpcOperation::Discover { limit, .. } if *limit == 0 || *limit > 256 => {
                 return Err(Status::invalid_argument("delete recovery page limit must be between 1 and 256"));
             }
-            DeleteRecoveryRpcOperation::Inspect { transaction, .. } | DeleteRecoveryRpcOperation::Settle { transaction, .. }
+            DeleteRecoveryRpcOperation::Inspect { transaction, .. }
+            | DeleteRecoveryRpcOperation::Settle { transaction, .. }
+            | DeleteRecoveryRpcOperation::TryPublishPrepared { transaction, .. }
+            | DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared { transaction, .. }
                 if transaction.is_nil() =>
             {
                 return Err(Status::invalid_argument("delete transaction must be a non-nil UUID"));
+            }
+            DeleteRecoveryRpcOperation::TryPublishPrepared { object, .. }
+            | DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared { object, .. }
+                if object.starts_with('/') =>
+            {
+                return Err(Status::invalid_argument("prepared delete recovery requires a relative object key"));
             }
             DeleteRecoveryRpcOperation::TryPublishPreparedBatch { items, max_entries }
                 if items.is_empty()
@@ -2619,6 +2661,10 @@ impl NodeService {
                     .has_delete_transaction_evidence(&request.volume, &object)
                     .await
                     .map(|present| DeleteRecoveryRpcReply::Evidence { present }),
+                DeleteRecoveryRpcOperation::InspectBucketEmpty => disk
+                    .is_bucket_directory_empty(&request.volume)
+                    .await
+                    .map(|empty| DeleteRecoveryRpcReply::BucketEmpty { empty }),
                 DeleteRecoveryRpcOperation::InspectOrphanDataDir { path } => disk
                     .is_plain_orphan_data_dir(&request.volume, &path)
                     .await
@@ -2635,7 +2681,10 @@ impl NodeService {
                 DeleteRecoveryRpcOperation::ApplyVersions { versions, opts } => {
                     let errors = disk.delete_versions_recoverable(&request.volume, versions, opts).await;
                     Ok(DeleteRecoveryRpcReply::AppliedVersions(
-                        errors.into_iter().map(|error| error.map(|error| error.to_u32())).collect(),
+                        errors
+                            .into_iter()
+                            .map(|error| error.map(|error| error.peer_wire_code()))
+                            .collect(),
                     ))
                 }
                 DeleteRecoveryRpcOperation::DiscoverBounded { object, max_entries } => disk
@@ -2671,6 +2720,22 @@ impl NodeService {
                     .settle_delete_transaction(&request.volume, &object, transaction, expected_fingerprint, action)
                     .await
                     .map(DeleteRecoveryRpcReply::Settled),
+                DeleteRecoveryRpcOperation::TryPublishPrepared { object, transaction } => disk
+                    .try_publish_prepared_delete_for_rpc(&request.volume, &object, transaction)
+                    .await
+                    .map(|opt| {
+                        DeleteRecoveryRpcReply::TryPublishedPrepared(
+                            opt.map(|(journal, sole, satisfied)| (Box::new(journal), sole, satisfied)),
+                        )
+                    }),
+                DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared {
+                    object,
+                    transaction,
+                    journal,
+                } => disk
+                    .try_finish_and_finalize_prepared_delete_for_rpc(&request.volume, &object, transaction, &journal)
+                    .await
+                    .map(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPrepared),
                 DeleteRecoveryRpcOperation::TryPublishPreparedBatch { items, max_entries } => {
                     disk.try_publish_prepared_delete_batch_for_rpc(&request.volume, items, max_entries)
                         .await
@@ -3838,6 +3903,38 @@ mod tests {
                 };
                 assert!(error.to_string().contains("decode FileInfo msgpack failed"), "unexpected error: {error}");
             },
+        );
+    }
+
+    #[test]
+    fn rename_data_inline_object_data_decodes_from_every_sender_encoding() {
+        let mut file_info = FileInfo {
+            volume: "bucket".to_string(),
+            name: "object".to_string(),
+            size: 256 * 1024,
+            ..Default::default()
+        };
+        let inline: Vec<u8> = (0..128 * 1024).map(|index| (index % 251) as u8).collect();
+        file_info.data = Some(inline.clone().into());
+        let json = file_info.to_json_string_fast().expect("legacy FileInfo JSON should encode");
+        let binary = encode_file_info_msgpack(&file_info).expect("FileInfo msgpack should encode");
+
+        // Previous senders dual-write; JSON-only senders predate `file_info_bin`; current senders
+        // leave JSON empty for a peer that proved it decodes the binary field first.
+        for (sender, binary, json, from_msgpack) in [
+            ("dual-write", binary.as_slice(), json.as_str(), true),
+            ("json-only", &[][..], json.as_str(), false),
+            ("binary-only", binary.as_slice(), "", true),
+        ] {
+            let decoded = decode_rename_data_request_file_info(binary, json)
+                .unwrap_or_else(|err| panic!("{sender} request should decode: {err}"));
+            assert_eq!(decoded.from_msgpack, from_msgpack, "{sender}");
+            assert_eq!(decoded.value.data.as_deref(), Some(inline.as_slice()), "{sender} inline data");
+            assert_eq!(decoded.value, file_info, "{sender}");
+        }
+        assert!(
+            decode_rename_data_request_file_info(&[], "").is_err(),
+            "a request without either encoding must fail closed"
         );
     }
 

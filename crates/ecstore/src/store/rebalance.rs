@@ -19,11 +19,14 @@ use crate::layout::pool_space::{ServerPoolsAvailableSpace, build_server_pools_av
 use crate::runtime::sources as runtime_sources;
 use crate::storage_api_contracts::{admin::StorageAdminApi, namespace::NamespaceLocking as _, object::ObjectOperations as _};
 use futures::stream::{FuturesUnordered, StreamExt};
+use tracing::Instrument as _;
 pub(in crate::store) mod support;
 
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_POOLS: &str = "pools";
 const EVENT_POOL_META_RELOAD: &str = "pool_meta_reload";
+
+type PoolAndSetLocation = (Option<usize>, Option<usize>, Option<usize>);
 
 #[cfg(test)]
 struct PreparedPoolReadFallbackBarrierState {
@@ -311,32 +314,32 @@ fn build_backend_info(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LatestObjectInfoPolicy {
+    Read,
+    ConditionalWrite,
+    ReplicationProxy,
+}
+
 impl ECStore {
     #[instrument(level = "debug", skip(self))]
     pub(super) async fn delete_all(&self, bucket: &str, prefix: &str) -> Result<()> {
-        let mut futures = Vec::new();
-        for sets in self.pools.iter() {
-            for set in sets.disk_set.iter() {
-                futures.push(set.delete_all(bucket, prefix));
-                // let disks = set.disks.read().await;
-                // let dd = disks.clone();
-                // for disk in dd {
-                //     if disk.is_none() {
-                //         continue;
-                //     }
-                //     // let disk = disk.as_ref().expect("operation should succeed").clone();
-                //     // futures.push(disk.delete(
-                //     //     bucket,
-                //     //     prefix,
-                //     //     DeleteOptions {
-                //     //         recursive: true,
-                //     //         immediate: false,
-                //     //     },
-                //     // ));
-                // }
-            }
-        }
-        let results = join_all(futures).await;
+        let sets: Vec<_> = self.pools.iter().flat_map(|pool| pool.disk_set.iter().cloned()).collect();
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
+            futures::stream::iter(
+                sets.into_iter()
+                    .map(|set| async move { set.delete_all(bucket, prefix).await }),
+            )
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            join_all(
+                sets.into_iter()
+                    .map(|set| async move { set.delete_all(bucket, prefix).await }),
+            )
+            .await
+        };
 
         let mut errs = Vec::new();
 
@@ -577,6 +580,11 @@ impl ECStore {
     }
 
     async fn get_server_pools_available_space(&self, bucket: &str, object: &str, size: i64) -> ServerPoolsAvailableSpace {
+        const WIDE_POOL_SPACE_CACHE_MIN_SETS: usize = 16;
+        let total_sets: usize = self.pools.iter().map(|pool| pool.set_count).sum();
+        let use_cache = total_sets > WIDE_POOL_SPACE_CACHE_MIN_SETS;
+        let topology_generation = self.ctx.topology_generation();
+
         let mut n_sets = vec![0; self.pools.len()];
         let mut infos = vec![Vec::new(); self.pools.len()];
         let pool_inputs = join_all(self.pools.iter().enumerate().map(|(idx, pool)| async move {
@@ -584,8 +592,24 @@ impl ECStore {
                 return (idx, 0, Vec::new());
             }
 
-            let disks = pool.get_disks_by_key(object).disk_inventory().await;
-            let disk_infos = get_disk_infos(&disks).await;
+            let set = pool.get_disks_by_key(object);
+            let set_idx = set.set_index;
+            let disk_infos = if use_cache && let Some(cached) = self.ctx.pool_space_cache.get(topology_generation, idx, set_idx) {
+                cached
+            } else {
+                let disks = set.disk_inventory().await;
+                let fetched = get_disk_infos(&disks).await;
+                let all_present_healthy = disks
+                    .iter()
+                    .zip(fetched.iter())
+                    .all(|(disk, info)| disk.is_none() || info.is_some());
+                if use_cache && !fetched.is_empty() && all_present_healthy {
+                    self.ctx
+                        .pool_space_cache
+                        .insert(topology_generation, idx, set_idx, fetched.clone());
+                }
+                fetched
+            };
             #[cfg(all(test, feature = "test-util"))]
             let disk_infos = pool_space_for_test(self.id, idx, disk_infos);
 
@@ -872,7 +896,7 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
     ) -> Result<(ObjectInfo, usize)> {
-        self.get_latest_object_info_with_pool_policy(bucket, object, opts, false)
+        self.get_latest_object_info_with_pool_policy(bucket, object, opts, LatestObjectInfoPolicy::Read)
             .await
     }
 
@@ -903,7 +927,19 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
     ) -> Result<(ObjectInfo, usize)> {
-        self.get_latest_object_info_with_pool_policy(bucket, object, opts, true).await
+        self.get_latest_object_info_with_pool_policy(bucket, object, opts, LatestObjectInfoPolicy::ConditionalWrite)
+            .await
+    }
+
+    pub(super) async fn get_latest_object_info_for_replication_proxy(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+    ) -> Result<ObjectInfo> {
+        self.get_latest_object_info_with_pool_policy(bucket, object, opts, LatestObjectInfoPolicy::ReplicationProxy)
+            .await
+            .map(|(info, _)| info)
     }
 
     async fn get_latest_object_info_with_pool_policy(
@@ -911,8 +947,9 @@ impl ECStore {
         bucket: &str,
         object: &str,
         opts: &ObjectOptions,
-        require_all_pools: bool,
+        policy: LatestObjectInfoPolicy,
     ) -> Result<(ObjectInfo, usize)> {
+        let require_all_pools = policy != LatestObjectInfoPolicy::Read;
         let suspended_pools = if opts.skip_decommissioned && !require_all_pools {
             let pool_meta = self.pool_meta.read().await;
             Some(
@@ -938,7 +975,15 @@ impl ECStore {
                 continue;
             }
 
-            futures.push(async move { (idx, pool.get_object_info(bucket, object, opts).await) });
+            futures.push(async move {
+                let result = if policy == LatestObjectInfoPolicy::ReplicationProxy {
+                    let set = pool.get_disks_by_key(object);
+                    set.get_object_info_for_replication_proxy(bucket, object, opts).await
+                } else {
+                    pool.get_object_info(bucket, object, opts).await
+                };
+                (idx, result)
+            });
         }
 
         let results = join_all(futures).await;
@@ -1118,8 +1163,21 @@ impl ECStore {
         exact: &ObjectInfo,
         errs: Vec<PoolErr>,
     ) -> Result<ObjectInfo> {
-        self.reconcile_decommission_capacity_before_exact_delete(bucket, object, opts, exact)
+        let shared_release_fence = self
+            .reconcile_decommission_capacity_before_exact_delete(bucket, object, opts, exact)
             .await?;
+        // Retain the pool.bin reader across the multi-pool loop only when the
+        // caller already owns the outer object write lock (`opts.no_lock`).
+        // Otherwise drop it before acquiring per-pool object locks so
+        // `object -> pool.bin` lock order is never inverted (e.g.
+        // `expected_current_version_id`), and never hold it on single-pool setups.
+        let mut shared_release_fence =
+            if !self.single_pool() && opts.no_lock && super::object::delete_only_releases_capacity(opts) {
+                shared_release_fence
+            } else {
+                drop(shared_release_fence);
+                None
+            };
 
         let mut results = Vec::with_capacity(errs.len());
 
@@ -1129,19 +1187,26 @@ impl ECStore {
                 results.push(Err(StorageError::ErasureWriteQuorum));
                 continue;
             }
+            if shared_release_fence
+                .as_ref()
+                .is_some_and(crate::core::pools::PoolMetaReleaseFence::is_lock_lost)
+            {
+                shared_release_fence = None;
+            }
             let pool = self.pools[idx].clone();
             results.push(
-                self.run_external_decommission_capacity_object_delete(
+                self.run_external_decommission_capacity_object_delete_with_release_fence(
                     idx,
                     bucket,
-                    object,
-                    object,
+                    (object, object),
                     opts.clone(),
+                    shared_release_fence.as_ref(),
                     |opts| async move { pool.delete_object(bucket, object, opts).await },
                 )
                 .await,
             );
         }
+        drop(shared_release_fence);
 
         resolve_rebalance_delete_from_all_pools_results(results, bucket, object)
     }
@@ -1150,56 +1215,58 @@ impl ECStore {
     /// persisted snapshot. Returns whether newer state was actually merged so
     /// callers only trigger missing-worker recovery after a real state change;
     /// delayed snapshots are merged monotonically and never blind-assigned.
-    pub async fn reload_pool_meta(&self) -> Result<bool> {
-        // Serialize the durable reload with local movement transitions. Loading
-        // before acquiring this gate would allow a stale disk snapshot to
-        // overwrite a newer local transition after the writer commits.
-        let movement_gate = self.ctx.data_movement_operation_gate();
-        let _movement_guard = movement_gate.write().await;
-        let reloaded = resolve_store_rebalance_pool_meta_reload_result(
-            self.load_runtime_pool_meta("store rebalance pool meta reload failed").await,
-            "reload_pool_meta",
-        )?;
+    pub fn reload_pool_meta(&self) -> futures::future::BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            // Serialize the durable reload with local movement transitions. Loading
+            // before acquiring this gate would allow a stale disk snapshot to
+            // overwrite a newer local transition after the writer commits.
+            let movement_gate = self.ctx.data_movement_operation_gate();
+            let _movement_guard = movement_gate.write().await;
+            let reloaded = resolve_store_rebalance_pool_meta_reload_result(
+                self.load_runtime_pool_meta("store rebalance pool meta reload failed").await,
+                "reload_pool_meta",
+            )?;
 
-        // Lock order: release the decommission_cancelers guard before taking
-        // the pool_meta write guard; neither is held without the movement gate.
-        let active_workers = {
-            let cancelers = self.decommission_cancelers.read().await;
-            cancelers
-                .iter()
-                .map(|canceler| canceler.as_ref().is_some_and(DecommissionCanceler::is_active))
-                .collect::<Vec<_>>()
-        };
+            // Lock order: release the decommission_cancelers guard before taking
+            // the pool_meta write guard; neither is held without the movement gate.
+            let active_workers = {
+                let cancelers = self.decommission_cancelers.read().await;
+                cancelers
+                    .iter()
+                    .map(|canceler| canceler.as_ref().is_some_and(DecommissionCanceler::is_active))
+                    .collect::<Vec<_>>()
+            };
 
-        let incoming_has_pools = !reloaded.pools.is_empty();
-        let mut pool_meta = self.pool_meta.write().await;
-        let movement_before = pool_meta.clone();
-        let merged_newer = merge_pool_status_refresh(&mut pool_meta, reloaded, &active_workers);
-        if crate::core::pools::pool_meta_movement_snapshot_changed(&movement_before, &pool_meta) {
-            self.ctx.advance_data_movement_operation_epoch();
-        }
+            let incoming_has_pools = !reloaded.pools.is_empty();
+            let mut pool_meta = self.pool_meta.write().await;
+            let movement_before = pool_meta.clone();
+            let merged_newer = merge_pool_status_refresh(&mut pool_meta, reloaded, &active_workers);
+            if crate::core::pools::pool_meta_movement_snapshot_changed(&movement_before, &pool_meta) {
+                self.ctx.advance_data_movement_operation_epoch();
+            }
 
-        if !merged_newer && !incoming_has_pools {
-            warn!(
-                event = EVENT_POOL_META_RELOAD,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_POOLS,
-                result = "ignored",
-                reason = "missing_metadata",
-                "Peer pool meta reload ignored because persisted metadata is missing"
-            );
-        } else if !merged_newer {
-            debug!(
-                event = EVENT_POOL_META_RELOAD,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_POOLS,
-                result = "ignored",
-                reason = "stale_snapshot",
-                "Peer pool meta reload ignored as a stale snapshot"
-            );
-        }
+            if !merged_newer && !incoming_has_pools {
+                warn!(
+                    event = EVENT_POOL_META_RELOAD,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_POOLS,
+                    result = "ignored",
+                    reason = "missing_metadata",
+                    "Peer pool meta reload ignored because persisted metadata is missing"
+                );
+            } else if !merged_newer {
+                debug!(
+                    event = EVENT_POOL_META_RELOAD,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_POOLS,
+                    result = "ignored",
+                    reason = "stale_snapshot",
+                    "Peer pool meta reload ignored as a stale snapshot"
+                );
+            }
 
-        Ok(merged_newer)
+            Ok(merged_newer)
+        })
     }
 
     /// Disk information deduplication function
@@ -1245,82 +1312,114 @@ impl ECStore {
         self.pools[0].new_ns_lock(bucket, object).await
     }
 
-    #[instrument(skip(self))]
-    pub(super) async fn handle_backend_info(&self) -> rustfs_madmin::BackendInfo {
-        let drives_per_set = StorageAdminApi::set_drive_counts(self);
-        let default_standard_parities = self.pools.iter().map(|pool| pool.default_parity_count).collect::<Vec<_>>();
-        let storage_class = runtime_sources::storage_class_config_snapshot();
-        let total_sets = self.pools.iter().map(|pool| pool.set_count).collect::<Vec<_>>();
+    pub(super) fn handle_backend_info(&self) -> futures::future::BoxFuture<'_, rustfs_madmin::BackendInfo> {
+        let span = tracing::info_span!("handle_backend_info");
+        Box::pin(
+            async move {
+                let drives_per_set = StorageAdminApi::set_drive_counts(self);
+                let default_standard_parities = self.pools.iter().map(|pool| pool.default_parity_count).collect::<Vec<_>>();
+                let storage_class = runtime_sources::storage_class_config_snapshot();
+                let total_sets = self.pools.iter().map(|pool| pool.set_count).collect::<Vec<_>>();
 
-        build_backend_info(&storage_class, &drives_per_set, &default_standard_parities, &total_sets)
+                build_backend_info(&storage_class, &drives_per_set, &default_standard_parities, &total_sets)
+            }
+            .instrument(span),
+        )
     }
 
-    #[instrument(skip(self))]
-    pub(super) async fn handle_storage_info(&self) -> rustfs_madmin::StorageInfo {
-        let Some(notification_sy) = runtime_sources::notification_sys() else {
-            return rustfs_madmin::StorageInfo::default();
-        };
+    pub(super) fn handle_storage_info(&self) -> futures::future::BoxFuture<'_, rustfs_madmin::StorageInfo> {
+        let span = tracing::info_span!("handle_storage_info");
+        Box::pin(
+            async move {
+                let Some(notification_sy) = runtime_sources::notification_sys() else {
+                    return rustfs_madmin::StorageInfo::default();
+                };
 
-        let mut info = notification_sy.storage_info(self).await;
+                let mut info = notification_sy.storage_info(self).await;
 
-        // 🔧 Defensive deduplication: This protection mechanism is retained even if the upstream is fixed
-        let original_count = info.disks.len();
-        info.disks = Self::deduplicate_disks(info.disks);
-        let final_count = info.disks.len();
+                // 🔧 Defensive deduplication: This protection mechanism is retained even if the upstream is fixed
+                let original_count = info.disks.len();
+                info.disks = Self::deduplicate_disks(info.disks);
+                let final_count = info.disks.len();
 
-        if original_count != final_count {
-            warn!(
-                "Storage info deduplication: removed {} duplicate disk entries ({} -> {})",
-                original_count - final_count,
-                original_count,
-                final_count
-            );
-        }
+                if original_count != final_count {
+                    warn!(
+                        "Storage info deduplication: removed {} duplicate disk entries ({} -> {})",
+                        original_count - final_count,
+                        original_count,
+                        final_count
+                    );
+                }
 
-        info
+                let (online_disks, offline_disks, _unknown_disks) =
+                    crate::diagnostics::admin_server_info::get_online_offline_disks_stats(&info.disks);
+                info.backend.online_disks = online_disks;
+                info.backend.offline_disks = offline_disks;
+
+                info
+            }
+            .instrument(span),
+        )
     }
 
-    #[instrument(skip(self))]
-    pub(super) async fn handle_local_storage_info(&self, include_metrics: bool) -> rustfs_madmin::StorageInfo {
-        let mut futures = Vec::with_capacity(self.pools.len());
+    pub(super) fn handle_local_storage_info(
+        &self,
+        include_metrics: bool,
+    ) -> futures::future::BoxFuture<'_, rustfs_madmin::StorageInfo> {
+        let span = tracing::info_span!("handle_local_storage_info", include_metrics);
+        Box::pin(
+            async move {
+                let mut futures = Vec::with_capacity(self.pools.len());
 
-        for pool in self.pools.iter() {
-            futures.push(pool.local_storage_info_snapshot(include_metrics))
-        }
+                for pool in self.pools.iter() {
+                    futures.push(pool.local_storage_info_snapshot(include_metrics))
+                }
 
-        let results = join_all(futures).await;
+                let results = join_all(futures).await;
 
-        let mut disks = Vec::new();
+                let mut disks = Vec::new();
 
-        for res in results.into_iter() {
-            disks.extend(res.disks);
-        }
+                for res in results.into_iter() {
+                    disks.extend(res.disks);
+                }
 
-        // 🔧 Defensive deduplication: when aggregating disks from all pools, drop duplicate
-        //  entries that may be reported multiple times by backends; this extra layer is kept
-        //  even if the upstream reporting is later fixed.
-        let original_count = disks.len();
-        disks = Self::deduplicate_disks(disks);
+                // 🔧 Defensive deduplication: when aggregating disks from all pools, drop duplicate
+                //  entries that may be reported multiple times by backends; this extra layer is kept
+                //  even if the upstream reporting is later fixed.
+                let original_count = disks.len();
+                disks = Self::deduplicate_disks(disks);
 
-        if original_count != disks.len() {
-            warn!("Local storage info deduplication: {} -> {}", original_count, disks.len());
-        }
+                if original_count != disks.len() {
+                    warn!("Local storage info deduplication: {} -> {}", original_count, disks.len());
+                }
 
-        let backend = StorageAdminApi::backend_info(self).await;
-        rustfs_madmin::StorageInfo {
-            backend,
-            disks,
-            ..Default::default()
-        }
+                let backend = StorageAdminApi::backend_info(self).await;
+                rustfs_madmin::StorageInfo {
+                    backend,
+                    disks,
+                    ..Default::default()
+                }
+            }
+            .instrument(span),
+        )
     }
 
-    #[instrument(skip(self))]
-    pub(super) async fn handle_get_disks(&self, pool_idx: usize, set_idx: usize) -> Result<Vec<Option<DiskStore>>> {
-        if pool_idx < self.pools.len() && set_idx < self.pools[pool_idx].disk_set.len() {
-            Ok(self.pools[pool_idx].disk_set[set_idx].disk_inventory().await)
-        } else {
-            Err(rebalance_disk_set_lookup_error(pool_idx, set_idx, self.pools.len()))
-        }
+    pub(super) fn handle_get_disks(
+        &self,
+        pool_idx: usize,
+        set_idx: usize,
+    ) -> futures::future::BoxFuture<'_, Result<Vec<Option<DiskStore>>>> {
+        let span = tracing::info_span!("handle_get_disks", pool_idx, set_idx);
+        Box::pin(
+            async move {
+                if pool_idx < self.pools.len() && set_idx < self.pools[pool_idx].disk_set.len() {
+                    Ok(self.pools[pool_idx].disk_set[set_idx].disk_inventory().await)
+                } else {
+                    Err(rebalance_disk_set_lookup_error(pool_idx, set_idx, self.pools.len()))
+                }
+            }
+            .instrument(span),
+        )
     }
 
     #[instrument(skip(self))]
@@ -1333,19 +1432,27 @@ impl ECStore {
         counts
     }
 
-    #[instrument(skip(self))]
-    pub(super) async fn handle_get_pool_and_set(&self, id: &str) -> Result<(Option<usize>, Option<usize>, Option<usize>)> {
-        for (pool_idx, pool) in self.pools.iter().enumerate() {
-            for (set_idx, set) in pool.format.erasure.sets.iter().enumerate() {
-                for (disk_idx, disk_id) in set.iter().enumerate() {
-                    if disk_id.to_string() == id {
-                        return Ok((Some(pool_idx), Some(set_idx), Some(disk_idx)));
+    pub(super) fn handle_get_pool_and_set<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<PoolAndSetLocation>> {
+        let span = tracing::info_span!("handle_get_pool_and_set", id);
+        Box::pin(
+            async move {
+                for (pool_idx, pool) in self.pools.iter().enumerate() {
+                    for (set_idx, set) in pool.format.erasure.sets.iter().enumerate() {
+                        for (disk_idx, disk_id) in set.iter().enumerate() {
+                            if disk_id.to_string() == id {
+                                return Ok((Some(pool_idx), Some(set_idx), Some(disk_idx)));
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        Err(Error::DiskNotFound)
+                Err(Error::DiskNotFound)
+            }
+            .instrument(span),
+        )
     }
 }
 
@@ -1643,7 +1750,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_prefix_attempts_later_pools_after_an_earlier_pool_error() {
-        let (_temp_dir, store, shutdown) = setup_multi_pool_test_store("delete-prefix", &[2, 4]).await;
+        let (_temp_dir, store, shutdown) = setup_multi_pool_test_store("delete-prefix", &[4, 4]).await;
         let bucket = format!("delete-prefix-{}", Uuid::new_v4().simple());
         store
             .make_bucket(&bucket, &MakeBucketOptions::default())

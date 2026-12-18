@@ -14,9 +14,102 @@
 use super::disposition::record_task_disposition;
 /// The heal scheduler: queue consumption loop and its skip/metric helpers.
 use super::*;
-use rustfs_heal_contracts::read_quorum::ReadQuorumWindow;
+#[cfg(not(feature = "dst"))]
+use rustfs_heal_contracts::read_quorum::ReadQuorumWindow as QuorumCooldownWindow;
 
+#[cfg(feature = "dst")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum QuorumCooldownWindow {
+    Witnessed {
+        bucket: String,
+        object: String,
+        until: HealInstant,
+    },
+    Cooling {
+        until: HealInstant,
+    },
+}
+
+#[cfg(feature = "dst")]
+impl QuorumCooldownWindow {
+    const WINDOW: Duration = Duration::from_secs(2);
+
+    fn first_failure(bucket: &str, object: &str, now: HealInstant) -> Self {
+        Self::Witnessed {
+            bucket: bucket.into(),
+            object: object.into(),
+            until: now + Self::WINDOW,
+        }
+    }
+
+    fn observe_failure(&mut self, bucket: &str, object: &str, now: HealInstant) {
+        if self.expires_at() <= now {
+            *self = Self::first_failure(bucket, object, now);
+        } else if let Self::Witnessed {
+            bucket: first_bucket,
+            object: first_object,
+            ..
+        } = self
+            && (first_bucket.as_str(), first_object.as_str()) != (bucket, object)
+        {
+            *self = Self::Cooling {
+                until: now + Self::WINDOW,
+            };
+        }
+    }
+
+    fn expires_at(&self) -> HealInstant {
+        match self {
+            Self::Witnessed { until, .. } | Self::Cooling { until } => *until,
+        }
+    }
+
+    fn cooling_until(&self, now: HealInstant) -> Option<HealInstant> {
+        match self {
+            Self::Cooling { until } if *until > now => Some(*until),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct RescanHandoffTestHook {
+    pub(super) task_id: String,
+    pub(super) reached: Notify,
+    pub(super) release: Notify,
+}
+
+#[cfg(test)]
+pub(super) static RESCAN_HANDOFF_TEST_HOOK: LazyLock<Mutex<Option<Arc<RescanHandoffTestHook>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+#[cfg(test)]
+async fn pause_rescan_handoff(task_id: &str) {
+    let mut guard = RESCAN_HANDOFF_TEST_HOOK.lock().await;
+    let hook = if guard.as_ref().is_some_and(|hook| hook.task_id == task_id) {
+        guard.take()
+    } else {
+        None
+    };
+    drop(guard);
+    if let Some(hook) = hook {
+        hook.reached.notify_one();
+        hook.release.notified().await;
+    }
+}
+
+#[cfg(test)]
 pub(super) fn retry_admission_delay(
+    grace_deadline: Option<u64>,
+    ordinary_delay: Duration,
+    grace_admission_backoff: Duration,
+    now: u64,
+) -> Option<Duration> {
+    retry_admission_delay_with_runtime(&HealRuntime::prod(), grace_deadline, ordinary_delay, grace_admission_backoff, now)
+}
+
+pub(super) fn retry_admission_delay_with_runtime(
+    runtime: &HealRuntime,
     grace_deadline: Option<u64>,
     ordinary_delay: Duration,
     grace_admission_backoff: Duration,
@@ -27,34 +120,45 @@ pub(super) fn retry_admission_delay(
         Some(_) => grace_admission_backoff,
         None => ordinary_delay,
     };
-    tokio::time::Instant::now().checked_add(delay)?;
+    runtime.now_instant().checked_add(delay)?;
     Some(delay)
 }
 
+#[cfg(test)]
 pub(super) fn running_mainline_pacer(
     request: &HealRequest,
     config: &HealConfig,
     provider: &Option<WorkloadSnapshotProviderRef>,
 ) -> Option<crate::heal::pacing::ForegroundPacing> {
+    running_mainline_pacer_with_runtime(request, config, provider, &HealRuntime::prod())
+}
+
+pub(super) fn running_mainline_pacer_with_runtime(
+    request: &HealRequest,
+    config: &HealConfig,
+    provider: &Option<WorkloadSnapshotProviderRef>,
+    runtime: &HealRuntime,
+) -> Option<crate::heal::pacing::ForegroundPacing> {
     let pace_running = request.source == HealRequestSource::Admin
-        || (request.source == HealRequestSource::AutoHeal
-            && matches!(&request.heal_type, HealType::ErasureSet { .. })
-            && !request.heal_endpoints.is_empty());
+        || request
+            .heal_type
+            .is_automatic_replacement(request.source, &request.heal_endpoints);
     if !pace_running || !config.mainline_throttle_enable {
         return None;
     }
     provider.as_ref().and_then(|provider| {
-        crate::heal::pacing::ForegroundPacing::new(
+        crate::heal::pacing::ForegroundPacing::with_runtime(
             provider.clone(),
             config.mainline_read_utilization_high_percent,
             config.mainline_write_utilization_high_percent,
             config.mainline_max_sleep,
             request.source,
+            runtime.clone(),
         )
     })
 }
 
-pub(super) type QuorumCooldowns = StdMutex<HashMap<(usize, usize), ReadQuorumWindow>>;
+pub(super) type QuorumCooldowns = StdMutex<HashMap<(usize, usize), QuorumCooldownWindow>>;
 
 fn request_bypasses_quorum_cooldown(request: &HealRequest) -> bool {
     request.force_start || request.source == HealRequestSource::Admin || request.priority > HealPriority::Normal
@@ -67,7 +171,7 @@ fn cooldown_scope(request: &HealRequest) -> Option<(usize, usize)> {
     request.options.pool_index.zip(request.options.set_index)
 }
 
-fn cooling_sets(cooldowns: &QuorumCooldowns, now: tokio::time::Instant) -> HashSet<(usize, usize)> {
+fn cooling_sets(cooldowns: &QuorumCooldowns, now: HealInstant) -> HashSet<(usize, usize)> {
     let mut windows = cooldowns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     windows.retain(|_, window| window.expires_at() > now);
     windows
@@ -80,13 +184,13 @@ fn cooling(request: &HealRequest, sets: &HashSet<(usize, usize)>) -> bool {
     !sets.is_empty() && cooldown_scope(request).is_some_and(|set| sets.contains(&set))
 }
 
-fn record_read_quorum_failure(cooldowns: &QuorumCooldowns, set: (usize, usize), key: (&str, &str), now: tokio::time::Instant) {
+fn record_read_quorum_failure(cooldowns: &QuorumCooldowns, set: (usize, usize), key: (&str, &str), now: HealInstant) {
     use std::collections::hash_map::Entry;
     let mut windows = cooldowns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match windows.entry(set) {
         Entry::Occupied(mut entry) => entry.get_mut().observe_failure(key.0, key.1, now),
         Entry::Vacant(entry) => {
-            entry.insert(ReadQuorumWindow::first_failure(key.0, key.1, now));
+            entry.insert(QuorumCooldownWindow::first_failure(key.0, key.1, now));
         }
     }
 }
@@ -94,7 +198,7 @@ fn record_read_quorum_failure(cooldowns: &QuorumCooldowns, set: (usize, usize), 
 #[cfg(test)]
 #[test]
 fn heal_quorum_cooldown_preserves_healthy_sets_and_expires() {
-    let now = tokio::time::Instant::now();
+    let now = HealRuntime::prod().now_instant();
     let windows = QuorumCooldowns::default();
     let request = |pool, set| {
         let mut request = HealRequest::new(
@@ -139,7 +243,7 @@ fn heal_quorum_cooldown_preserves_healthy_sets_and_expires() {
 }
 
 impl HealManager {
-    pub(in crate::heal) fn read_quorum_cooling_sets(&self, now: tokio::time::Instant) -> HashSet<(usize, usize)> {
+    pub(in crate::heal) fn read_quorum_cooling_sets(&self, now: HealInstant) -> HashSet<(usize, usize)> {
         cooling_sets(&self.quorum_cooldowns, now)
     }
 
@@ -162,15 +266,16 @@ impl HealManager {
         let notify = self.notify.clone();
         let workload_provider = self.workload_provider.clone();
         let disposition_cache = self.disposition_cache.clone();
+        let runtime = self.runtime.clone();
 
         let quorum_cooldowns = self.quorum_cooldowns.clone();
 
         self.workers.spawn_fixed(0, move |parent| async move {
-            let mut interval = interval(config.read().await.heal_interval);
+            let mut interval = runtime.interval(config.read().await.heal_interval);
 
             loop {
                 let event_driven_scheduler_enable = config.read().await.event_driven_scheduler_enable;
-                let now = tokio::time::Instant::now();
+                let now = runtime.now_instant();
                 let next_cooldown = quorum_cooldowns
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -193,7 +298,7 @@ impl HealManager {
                     _ = interval.tick() => {}
                     _ = async {
                         if let Some(deadline) = next_cooldown {
-                            tokio::time::sleep_until(deadline).await;
+                            runtime.sleep_until(deadline).await;
                         } else {
                             std::future::pending::<()>().await;
                         }
@@ -218,6 +323,7 @@ impl HealManager {
                         cancel_token: &cancel_token,
                         workload_provider: &workload_provider,
                         disposition_cache: &disposition_cache,
+                        runtime: &runtime,
                     },
                     Some(&parent),
                     &quorum_cooldowns,
@@ -259,6 +365,7 @@ impl HealManager {
             cancel_token,
             workload_provider,
             disposition_cache,
+            runtime,
         } = context;
 
         let config = config.read().await;
@@ -280,7 +387,7 @@ impl HealManager {
 
         let mut queue = heal_queue.lock().await;
         // Snapshot under the active-task lock, in the same order as completion.
-        let cooldowns = cooling_sets(quorum_cooldowns, tokio::time::Instant::now());
+        let cooldowns = cooling_sets(quorum_cooldowns, runtime.now_instant());
         let has_deferred_metadata = !queued_pool_metadata.lock().deferred.is_empty();
         if has_deferred_metadata {
             let mut retrying = retrying_heals.lock().await;
@@ -336,7 +443,14 @@ impl HealManager {
             }
 
             if let Some(mut request) = selected_request {
-                request.options.timeout.get_or_insert(config.task_timeout);
+                // Replacement work has its own durable retry budget and resumes
+                // from a checkpoint. A generic task deadline can strand a drive.
+                if !request
+                    .heal_type
+                    .is_automatic_replacement(request.source, &request.heal_endpoints)
+                {
+                    request.options.timeout.get_or_insert(config.task_timeout);
+                }
                 let task_priority = request.priority;
                 let task_type_label = heal_request_type_label(&request).to_string();
                 let task_set_label = heal_request_set_metric_label(&request);
@@ -351,9 +465,10 @@ impl HealManager {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .get(&request.id)
                     .cloned();
-                let mainline_pacer = running_mainline_pacer(&request, &config, workload_provider);
+                let mainline_pacer = running_mainline_pacer_with_runtime(&request, &config, workload_provider, runtime);
                 let quorum_scope = cooldown_scope(&request).map(|set| (set, quorum_cooldowns.clone()));
                 let mut task = HealTask::from_replacement_recovery_request(request, storage.clone(), replacement_resume_endpoint)
+                    .with_runtime(runtime.clone())
                     .with_mainline_pacer(mainline_pacer)
                     .with_admin_recovery(root_recovery.clone());
                 task.unclean_pool_metadata_disks = metadata_disks.unwrap_or_default();
@@ -377,6 +492,7 @@ impl HealManager {
                 let root_recovery_clone = root_recovery.clone();
                 let manager_cancel_token = cancel_token.clone();
                 let config_for_spawn = config.clone();
+                let runtime_for_spawn = runtime.clone();
 
                 // start heal task
                 spawn_heal_work(parent, move |parent| async move {
@@ -392,7 +508,26 @@ impl HealManager {
                         state = "task_started",
                         "Heal scheduler task started"
                     );
-                    let result = task.execute_owned(parent.clone()).await;
+                    let result = loop {
+                        let result = task.execute_owned(parent.clone()).await;
+                        #[cfg(test)]
+                        pause_rescan_handoff(&task_id).await;
+                        if task.should_reenter_or_close_rescan(result.is_ok()) {
+                            debug!(
+                                target: "rustfs::heal::manager",
+                                event = EVENT_HEAL_SCHEDULER_STATE,
+                                component = LOG_COMPONENT_HEAL,
+                                subsystem = LOG_SUBSYSTEM_MANAGER,
+                                task_id,
+                                heal_type = %task_type_label,
+                                set = %task_set_label,
+                                state = "task_rescanning",
+                                "Heal scheduler task re-entering execution for coalesced rescan"
+                            );
+                            continue;
+                        }
+                        break result;
+                    };
                     crate::heal::mrf_queue::management::record_heal_source_executed(task.source);
                     if task.source == HealRequestSource::Mrf
                         && matches!(&result, Err(err) if err.to_string().contains("recreate_failed"))
@@ -432,6 +567,23 @@ impl HealManager {
                                 %transaction,
                                 "Committed delete conflicts with the live object generation"
                             );
+                        }
+                        Err(e @ Error::Storage(crate::heal::StorageError::DeleteRecoveryLegacyAmbiguous)) => {
+                            let (bucket, object, version_id) = task.heal_type.failure_identity();
+                            demote_to_debug_when!(!task.should_log_failure(e), error, target: "rustfs::heal::manager", {
+                                event = EVENT_HEAL_SCHEDULER_STATE,
+                                component = LOG_COMPONENT_HEAL,
+                                subsystem = LOG_SUBSYSTEM_MANAGER,
+                                state = "blocked_delete_legacy_ambiguous",
+                                task_id,
+                                heal_type = %task_type_label,
+                                set = %task_set_label,
+                                bucket,
+                                object,
+                                version_id = ?version_id,
+                                error = %e,
+                                "Delete recovery found an ambiguous legacy residue; operator inspection is required"
+                            });
                         }
                         Err(e @ Error::LegacyMrfUnverified { .. }) => {
                             warn!(
@@ -518,7 +670,7 @@ impl HealManager {
                             )) | Err(Error::Disk(crate::heal::DiskError::ErasureReadQuorum))
                         )
                     {
-                        record_read_quorum_failure(&cooldowns, set, (bucket, object), tokio::time::Instant::now());
+                        record_read_quorum_failure(&cooldowns, set, (bucket, object), runtime_for_spawn.now_instant());
                     }
                     if !owns_completion {
                         retry_request_for_queue = None;
@@ -634,12 +786,13 @@ impl HealManager {
                         None
                     };
                     if owns_completion || cancelled_completion {
-                        publish_completed_heal(
+                        publish_completed_heal_at(
                             &completed_heals_clone,
                             &task_aliases_clone,
                             &task_id,
                             completed_status_entry,
                             terminal_completion,
+                            runtime_for_spawn.now_system(),
                         )
                         .await;
                     }
@@ -680,6 +833,20 @@ impl HealManager {
                                     && Some(anchor.bucket_incarnation_id) == task.expected_mrf_bucket_incarnation_id
                                 {
                                     crate::heal::mrf_queue::note_delete_generation_conflict(anchor, *transaction);
+                                }
+                            }
+                        }
+                        if matches!(completed_status, HealTaskStatus::Failed { .. })
+                            && matches!(&result, Err(Error::Storage(crate::heal::StorageError::DeleteRecoveryLegacyAmbiguous)))
+                        {
+                            let (bucket, object, _) = task.heal_type.failure_identity();
+                            for anchor in notice_targets.iter().filter_map(|target| target.durable_anchor.as_ref()) {
+                                if anchor.kind == rustfs_common::mrf_channel::MrfKind::PartialWrite
+                                    && anchor.bucket.as_ref() == bucket
+                                    && anchor.object.as_ref() == object
+                                    && Some(anchor.bucket_incarnation_id) == task.expected_mrf_bucket_incarnation_id
+                                {
+                                    crate::heal::mrf_queue::note_delete_legacy_ambiguous(anchor);
                                 }
                             }
                         }
@@ -738,17 +905,19 @@ impl HealManager {
                         let retry_notify = notify_clone.clone();
                         let retry_manager_cancel_token = manager_cancel_token.clone();
                         let retry_config = config_for_spawn.clone();
+                        let retry_runtime = runtime_for_spawn.clone();
                         let is_metadata_retry = !task.unclean_pool_metadata_disks.is_empty();
                         spawn_heal_work(parent.as_ref(), move |_parent| async move {
                             let mut grace_admission_backoff = Duration::ZERO;
                             loop {
-                                let now = SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_secs();
-                                let Some(admission_delay) =
-                                    retry_admission_delay(grace_deadline, retry_delay, grace_admission_backoff, now)
-                                else {
+                                let now = retry_runtime.now_unix_secs();
+                                let Some(admission_delay) = retry_admission_delay_with_runtime(
+                                    &retry_runtime,
+                                    grace_deadline,
+                                    retry_delay,
+                                    grace_admission_backoff,
+                                    now,
+                                ) else {
                                     let mut retrying = retrying_heals_for_spawn.lock().await;
                                     if retrying.remove(&retry_request_id).is_some() {
                                         queued_pool_metadata.lock().remove(&retry_request_id);
@@ -777,15 +946,12 @@ impl HealManager {
                                         }
                                         return;
                                     }
-                                    _ = sleep(admission_delay) => {}
+                                    _ = retry_runtime.sleep(admission_delay) => {}
                                 }
 
                                 // A wall-clock rollback during the monotonic
                                 // wait must not admit work before its deadline.
-                                let now = SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_secs();
+                                let now = retry_runtime.now_unix_secs();
                                 if grace_deadline.is_some_and(|deadline| deadline > now) {
                                     continue;
                                 }
@@ -863,8 +1029,10 @@ impl HealManager {
                                     .displaced_request
                                     .as_ref()
                                     .filter(|request| !queued_pool_metadata.defer_displaced(request, &mut retrying));
-                                let displaced_terminal = displaced_request
-                                    .map(|request| record_displaced_terminal(&retry_displaced_terminals, request));
+                                let displaced_now = retry_runtime.now_system();
+                                let displaced_terminal = displaced_request.map(|request| {
+                                    record_displaced_terminal_at(&retry_displaced_terminals, request, displaced_now)
+                                });
                                 match admission {
                                     HealAdmissionResult::Accepted => {
                                         // Transfer ownership while holding queue -> retrying,
@@ -878,11 +1046,12 @@ impl HealManager {
                                         if let (Some(displaced_task_id), Some(displaced_terminal)) =
                                             (displaced_task_id, displaced_terminal)
                                         {
-                                            remove_displaced_task_aliases(
+                                            remove_displaced_task_aliases_at(
                                                 &retry_task_aliases,
                                                 &retry_displaced_terminals,
                                                 &displaced_task_id,
                                                 &displaced_terminal,
+                                                displaced_now,
                                             )
                                             .await;
                                             remove_mrf_repair_notice_targets(
@@ -994,7 +1163,13 @@ impl HealManager {
 
         if delayed_by_mainline_throttle && let Some(pressure) = mainline_pressure {
             Self::record_mainline_throttle_delay(pressure, &config);
-            Self::schedule_mainline_throttle_recheck(notify.clone(), config.mainline_max_sleep, parent, cancel_token.clone());
+            Self::schedule_mainline_throttle_recheck(
+                notify.clone(),
+                config.mainline_max_sleep,
+                parent,
+                cancel_token.clone(),
+                runtime.clone(),
+            );
         }
 
         // Log queue status if items remain
@@ -1221,6 +1396,7 @@ pub(super) fn publish_verified_mrf_repair_events(targets: &[MrfRepairNoticeTarge
     if outcome.execution != crate::heal::outcome::HealExecutionOutcome::Completed {
         return;
     }
+    let mut published = false;
     for target in targets {
         if let Some(event) = outcome
             .objects
@@ -1228,7 +1404,11 @@ pub(super) fn publish_verified_mrf_repair_events(targets: &[MrfRepairNoticeTarge
             .find_map(|object| mrf_verified_repair_event_for_target(target, object))
         {
             rustfs_common::mrf_channel::note_mrf_verified_repair(event);
+            published = true;
         }
+    }
+    if published {
+        crate::heal::mrf_queue::notify_mrf_durable_discharge();
     }
 }
 
@@ -1284,6 +1464,7 @@ pub(super) fn publish_unverified_legacy_mrf_events(
     if outcome.execution != HealExecutionOutcome::Completed {
         return;
     }
+    let mut published = false;
     for target in targets {
         if let Some(event) = outcome
             .objects
@@ -1291,7 +1472,11 @@ pub(super) fn publish_unverified_legacy_mrf_events(
             .find_map(|object| unverified_legacy_mrf_event_for_target(target, object))
         {
             rustfs_common::mrf_channel::note_mrf_unverified_legacy(event);
+            published = true;
         }
+    }
+    if published {
+        crate::heal::mrf_queue::notify_mrf_durable_discharge();
     }
 }
 
@@ -1303,13 +1488,8 @@ pub(super) fn heal_request_set_key_for_task(task: &HealTask) -> Option<String> {
     }
 }
 
-pub(super) fn prune_completed_heal_statuses(completed_heals: &mut HashMap<String, Arc<CompletedHealStatus>>) {
-    prune_completed_heal_statuses_at(completed_heals, SystemTime::now());
-}
-
 pub(super) fn prune_completed_heal_statuses_at(completed_heals: &mut HashMap<String, Arc<CompletedHealStatus>>, now: SystemTime) {
-    completed_heals
-        .retain(|_, completed| now.duration_since(completed.completed_at).unwrap_or_default() <= KEEP_HEAL_TASK_STATUS_DURATION);
+    completed_heals.retain(|_, completed| completed.retained_at(now));
     let entry_bytes = |key: &String, value: &Arc<CompletedHealStatus>| {
         key.capacity()
             .saturating_add(size_of::<(String, Arc<CompletedHealStatus>)>())

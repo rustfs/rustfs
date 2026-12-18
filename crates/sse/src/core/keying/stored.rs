@@ -18,29 +18,29 @@
 //! advertises and whether a KMS is running now are write policy and runtime state;
 //! neither says how an object written earlier was keyed.
 
+use crate::core::keying::bucket::{BucketEnvelope, unwrap_object_dek};
 use crate::core::keying::context::{build_object_encryption_context, decode_minio_kms_context};
 use crate::core::keying::direct::{read_stored_ssec_nonce, read_wrapped_data_key};
 use crate::core::keying::material::EncryptionKeyKind;
-use crate::core::keying::metadata::recode_minio_kms_context;
 #[cfg(feature = "m-compatible")]
 use crate::core::keying::object::{
     infer_minio_managed_sse_type, is_legacy_rustfs_managed_metadata, parse_minio_managed_sealed_key, read_sealed_data_key,
     unseal_object_key,
 };
 use crate::core::keying::{StoredDataKey, StoredKeyMode};
-use crate::error::SseError;
+use crate::core::request::SseKmsPrincipal;
+use crate::error::{SseError, sse_kms_unavailable_error};
 use crate::host::SseHost;
 use crate::kms::local::is_local_sse_dek;
 #[cfg(feature = "m-compatible")]
-use crate::kms::local::is_rustfs_managed_data_key;
+use crate::kms::local::is_local_sse_dek_envelope;
 #[cfg(feature = "m-compatible")]
 use crate::kms::provider::decrypt_unenveloped_sealed_dek;
 use crate::kms::provider::{SseDekProvider, bare_data_key_kms_provider, kms_sse_dek_provider_for_operation};
 use rustfs_kms::is_data_key_envelope;
 use rustfs_utils::http::headers::AMZ_ENCRYPTION_KMS;
-use rustfs_utils::http::object_encryption_keys::{
-    INTERNAL_ENCRYPTION_KEY_ID_HEADER, SSEType, contains_managed_encryption_metadata, normalize_managed_metadata,
-};
+use rustfs_utils::http::object_encryption_keys::{SSEType, contains_managed_encryption_metadata, recorded_managed_kms_key_id};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -115,12 +115,10 @@ pub(crate) fn open_under_customer_key(
 pub(crate) struct StoredManagedKey<'a> {
     /// The object's metadata as stored.
     metadata: &'a HashMap<String, String>,
-    /// The same metadata with the managed keys normalized.
-    normalized_metadata: HashMap<String, String>,
     /// The scheme the object was written under.
     pub(crate) sse_type: SSEType,
     /// The KMS key id the object recorded, if it recorded one.
-    pub(crate) recorded_kms_key_id: Option<String>,
+    pub(crate) recorded_kms_key_id: Option<&'a str>,
 }
 
 /// Prefix MinIO puts on the key id of every `aws:kms` response
@@ -137,9 +135,9 @@ impl StoredManagedKey<'_> {
     /// must see the same value after the drives move to RustFS. `kms_key_id`
     /// stays the bare id everywhere else: authorization and the unwrap name the
     /// key itself.
-    pub(crate) fn response_kms_key_id(&self, kms_key_id: String) -> String {
+    pub(crate) fn response_kms_key_id(&self, kms_key_id: Cow<'_, str>) -> String {
         if self.metadata.contains_key("x-amz-server-side-encryption") || kms_key_id.starts_with(MINIO_KMS_KEY_ARN_PREFIX) {
-            return kms_key_id;
+            return kms_key_id.into_owned();
         }
         format!("{MINIO_KMS_KEY_ARN_PREFIX}{kms_key_id}")
     }
@@ -155,17 +153,10 @@ pub(crate) fn recognize_stored_managed_key(metadata: &HashMap<String, String>) -
     }
     let sse_type = stored_managed_sse_type(metadata)?;
 
-    let normalized_metadata = normalize_managed_metadata(metadata, Some(recode_minio_kms_context));
-    let recorded_kms_key_id = normalized_metadata
-        .get(INTERNAL_ENCRYPTION_KEY_ID_HEADER)
-        .or_else(|| metadata.get("x-amz-server-side-encryption-aws-kms-key-id"))
-        .cloned();
-
     Some(StoredManagedKey {
         metadata,
-        normalized_metadata,
         sse_type,
-        recorded_kms_key_id,
+        recorded_kms_key_id: recorded_managed_kms_key_id(metadata),
     })
 }
 
@@ -179,10 +170,10 @@ pub(crate) async fn open_under_stored_data_key(
     key: &str,
     stored: &StoredManagedKey<'_>,
     kms_key_id: &str,
-    bound: bool,
+    principal: Option<&SseKmsPrincipal>,
 ) -> Result<(OpenedObjectKey, String), SseError> {
     let record = read_stored_data_key(host, stored).await?;
-    let data_key = unwrap_stored_data_key(host, bucket, key, stored, &record, kms_key_id, bound).await?;
+    let data_key = unwrap_stored_data_key(host, bucket, key, stored, &record, kms_key_id, principal).await?;
 
     let opened = match record.mode {
         StoredKeyMode::Direct { base_nonce } => OpenedObjectKey {
@@ -209,10 +200,10 @@ pub(crate) async fn open_under_stored_data_key(
 async fn read_stored_data_key(host: &dyn SseHost, stored: &StoredManagedKey<'_>) -> Result<StoredDataKey, SseError> {
     #[cfg(feature = "m-compatible")]
     if let Some(sealed_key) = parse_minio_managed_sealed_key(stored.metadata, stored.sse_type)? {
-        return read_sealed_data_key(stored.metadata, &stored.normalized_metadata, sealed_key);
+        return read_sealed_data_key(stored.metadata, sealed_key);
     }
 
-    read_wrapped_data_key(host, &stored.normalized_metadata).await
+    read_wrapped_data_key(host, stored.metadata).await
 }
 
 /// Unwrap the stored data key with the provider its own bytes identify.
@@ -223,15 +214,36 @@ async fn unwrap_stored_data_key(
     stored: &StoredManagedKey<'_>,
     record: &StoredDataKey,
     kms_key_id: &str,
-    bound: bool,
+    principal: Option<&SseKmsPrincipal>,
 ) -> Result<[u8; 32], SseError> {
     let kms_context = if matches!(stored.sse_type, SSEType::SseKms) {
         decode_minio_kms_context(stored.metadata)?
     } else {
         None
     };
-    let object_context = build_object_encryption_context(bucket, key, kms_context.as_ref());
     let wrapped = record.wrapped.as_slice();
+    if let Some(envelope) = BucketEnvelope::parse(wrapped)? {
+        if stored.sse_type != SSEType::SseKms {
+            return Err(SseError::internal("A bucket key envelope requires SSE-KMS"));
+        }
+        let Some(service) = host.encryption_service().await else {
+            return Err(sse_kms_unavailable_error(host.kms_configured_but_unavailable().await));
+        };
+        return unwrap_object_dek(
+            &service,
+            bucket,
+            key,
+            kms_key_id,
+            principal.map(SseKmsPrincipal::account),
+            kms_context.as_ref(),
+            &envelope,
+        )
+        .await;
+    }
+
+    let bound = principal.is_some_and(|principal| principal.maintenance.is_some());
+    let object_context = build_object_encryption_context(bucket, key, kms_context);
+    let kms_envelope = is_data_key_envelope(wrapped);
 
     // Persisted wrapping format is the read-side source of truth. The
     // advertised SSE scheme and current KMS availability are write policy
@@ -241,7 +253,7 @@ async fn unwrap_stored_data_key(
     // stored without an envelope. It is offered to the KMS only when the
     // local provider could not have written those bytes and the active
     // backend is one whose released versions persisted them that way.
-    let bare_kms = if is_data_key_envelope(wrapped) || is_local_sse_dek(wrapped) {
+    let bare_kms = if kms_envelope || is_local_sse_dek(wrapped) {
         None
     } else {
         bare_data_key_kms_provider(host, bound).await
@@ -255,12 +267,12 @@ async fn unwrap_stored_data_key(
     // recognizing RustFS positively — and treating only the remainder as MinIO —
     // keeps a RustFS envelope from ever reaching MinIO's decoder.
     #[cfg(feature = "m-compatible")]
-    if matches!(record.mode, StoredKeyMode::Object { .. }) && !is_rustfs_managed_data_key(wrapped) {
+    if matches!(record.mode, StoredKeyMode::Object { .. }) && !kms_envelope && !is_local_sse_dek_envelope(wrapped) {
         return decrypt_unenveloped_sealed_dek(bare_kms, host.local_sse_dek_provider(), wrapped, kms_key_id, &object_context)
             .await;
     }
 
-    let provider: Arc<dyn SseDekProvider> = if is_data_key_envelope(wrapped) {
+    let provider: Arc<dyn SseDekProvider> = if kms_envelope {
         kms_sse_dek_provider_for_operation(host, bound).await?
     } else if let Some(kms_provider) = bare_kms {
         kms_provider
@@ -269,7 +281,7 @@ async fn unwrap_stored_data_key(
     };
 
     #[cfg(feature = "m-compatible")]
-    if is_legacy_rustfs_managed_metadata(&stored.normalized_metadata) {
+    if is_legacy_rustfs_managed_metadata(stored.metadata) {
         return provider.decrypt_legacy_sse_dek(wrapped, kms_key_id, &object_context).await;
     }
 

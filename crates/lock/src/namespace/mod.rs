@@ -17,7 +17,7 @@ use crate::{
     client::LockClient,
     distributed_lock::{DistributedLock, DistributedLockGuard},
     error::Result,
-    fast_lock::FastLockGuard,
+    fast_lock::{FastLockGuard, LockMode},
     local_lock::LocalLock,
     types::{LockAcquireStats, LockId, LockRequest},
 };
@@ -66,7 +66,7 @@ impl NamespaceLockWrapper {
         Self { lock, resource, owner }
     }
 
-    /// Order distributed object writers at a common voter before competing for the remaining votes.
+    /// Order distributed object PUTs at a common voter before competing for the remaining votes.
     /// The table publication fence has its own FIFO on every voter.
     pub fn order_object_writes(&mut self) {
         if let NamespaceLock::Distributed(lock) = &mut self.lock
@@ -94,6 +94,22 @@ impl NamespaceLockWrapper {
     /// Whether this namespace lock dispatches across distributed voters (>1 voter).
     pub fn is_multi_voter_distributed(&self) -> bool {
         self.lock.is_multi_voter_distributed()
+    }
+
+    /// Checks that a guard acquired through this wrapper still owns the lock.
+    pub fn still_holds_write_guard(&self, guard: &NamespaceLockGuard) -> bool {
+        match (&self.lock, guard) {
+            (NamespaceLock::Local(lock), NamespaceLockGuard::Fast(guard)) => {
+                guard.key() == &self.resource && guard.mode() == LockMode::Exclusive && lock.holds_guard(guard)
+            }
+            (NamespaceLock::Distributed(_), NamespaceLockGuard::Standard(distributed)) => {
+                distributed.lock_id().resource == self.resource
+                    && distributed.is_exclusive()
+                    && !guard.is_released()
+                    && !guard.is_lock_lost()
+            }
+            _ => false,
+        }
     }
 
     /// Acquire write lock (exclusive lock) with timeout
@@ -338,6 +354,32 @@ impl NamespaceLock {
         Self::Distributed(DistributedLock::new_shared(namespace, clients.into(), quorum))
     }
 
+    /// Enable or disable canonical-coordinator serialization for distributed exclusive locks.
+    pub fn with_canonical_coordinator(self, enabled: bool) -> Self {
+        match self {
+            Self::Distributed(lock) => Self::Distributed(lock.with_canonical_coordinator(enabled)),
+            Self::Local(lock) => Self::Local(lock),
+        }
+    }
+
+    /// Set the renewable write lease for this distributed namespace handle.
+    /// Read locks and explicit lease requests use their own lifetimes.
+    pub fn with_distributed_write_lease_ttl(mut self, ttl: Duration) -> Self {
+        if let Self::Distributed(lock) = &mut self {
+            lock.default_write_lease_ttl = ttl;
+        }
+        self
+    }
+
+    /// Attach a deterministic simulation clock to a distributed namespace lock.
+    #[cfg(feature = "dst")]
+    pub fn with_dst_clock(self, clock: crate::sys::DstLockClock) -> Self {
+        match self {
+            Self::Distributed(lock) => Self::Distributed(lock.with_dst_clock(clock)),
+            Self::Local(lock) => Self::Local(lock),
+        }
+    }
+
     /// Get namespace identifier
     pub fn namespace(&self) -> &str {
         match self {
@@ -461,7 +503,7 @@ impl NamespaceLock {
         let timeout_resource = resource.clone();
         let acquired = match self {
             Self::Distributed(lock) => lock
-                .lock_guard_with_contended_hint(resource, owner, timeout, ttl, contended_hint)
+                .lock_guard_with_contended_hint(resource, owner, timeout, lock.default_write_lease_ttl, contended_hint)
                 .await
                 .map(|opt| opt.map(NamespaceLockGuard::Standard)),
             Self::Local(lock) => lock
@@ -486,7 +528,10 @@ impl NamespaceLock {
         let ttl = crate::fast_lock::DEFAULT_LOCK_TIMEOUT;
         let timeout_resource = resource.clone();
         match self {
-            Self::Distributed(lock) => match lock.lock_guard_quiet(resource, owner, timeout, ttl).await {
+            Self::Distributed(lock) => match lock
+                .lock_guard_quiet(resource, owner, timeout, lock.default_write_lease_ttl)
+                .await
+            {
                 Ok(Some(guard)) => Ok(NamespaceLockGuard::Standard(guard)),
                 Ok(None) => Err(crate::error::LockError::timeout(timeout_resource.to_string(), timeout)),
                 Err(e) => Err(e),
@@ -551,7 +596,7 @@ impl NamespaceLock {
         let ttl = crate::fast_lock::DEFAULT_LOCK_TIMEOUT;
         match self {
             Self::Distributed(lock) => lock
-                .acquire_guard_batch(resources, owner, timeout, ttl)
+                .acquire_guard_batch(resources, owner, timeout, lock.default_write_lease_ttl)
                 .await
                 .into_iter()
                 .map(|result| result.map(NamespaceLockGuard::Standard))

@@ -28,6 +28,7 @@ use crate::admin::{
 use crate::server::{
     ADMIN_PREFIX, is_audit_module_enabled, refresh_audit_module_enabled, refresh_persisted_module_switches_from_store,
 };
+use futures::future::BoxFuture;
 use http::StatusCode;
 use hyper::Method;
 use matchit::Params;
@@ -215,12 +216,14 @@ fn audit_target_specs() -> &'static [AdminTargetSpec] {
 
 /// The pre-check keeps these endpoints' historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize_audit_admin_request(req: &AdminRequest, action: AdminAction) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "credentials not found"));
-    }
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
-    Ok(())
+fn authorize_audit_admin_request(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "credentials not found"));
+        }
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        Ok(())
+    })
 }
 
 fn audit_target_mutation_block_reason(config: &Config, target_type: &str, target_name: &str) -> S3Result<Option<String>> {
@@ -234,20 +237,22 @@ fn audit_target_mutation_block_reason(config: &Config, target_type: &str, target
     )
 }
 
-async fn audit_target_operation_block_reason(action: &str) -> Option<String> {
-    if let Err(err) = refresh_persisted_module_switches_from_store().await {
-        warn!(
-            event = EVENT_ADMIN_REQUEST_REJECTED,
-            component = LOG_COMPONENT_ADMIN_API,
-            subsystem = LOG_SUBSYSTEM_AUDIT_TARGET,
-            operation = "reload_persisted_module_switches",
-            result = "failed",
-            error = %err,
-            "admin request rejected"
-        );
-    }
-    refresh_audit_module_enabled();
-    target_module_disabled_reason("audit", rustfs_config::ENV_AUDIT_ENABLE, is_audit_module_enabled(), action)
+fn audit_target_operation_block_reason(action: &str) -> BoxFuture<'_, Option<String>> {
+    Box::pin(async move {
+        if let Err(err) = refresh_persisted_module_switches_from_store().await {
+            warn!(
+                event = EVENT_ADMIN_REQUEST_REJECTED,
+                component = LOG_COMPONENT_ADMIN_API,
+                subsystem = LOG_SUBSYSTEM_AUDIT_TARGET,
+                operation = "reload_persisted_module_switches",
+                result = "failed",
+                error = %err,
+                "admin request rejected"
+            );
+        }
+        refresh_audit_module_enabled();
+        target_module_disabled_reason("audit", rustfs_config::ENV_AUDIT_ENABLE, is_audit_module_enabled(), action)
+    })
 }
 
 fn merge_audit_endpoints(

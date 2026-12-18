@@ -23,6 +23,7 @@ use super::super::{
     Arc, DiskError, DiskInfo, DiskInfoOptions, DiskOption, DiskStore, Endpoint, Error, FormatV3, HealChannelPriority, LockResult,
     NamespaceLock, NamespaceLockWrapper, ObjectKey, Result, SetDisks, StorageError, debug, disk, load_format_erasure, warn,
 };
+use crate::cluster::rpc::remote_disk::RemoteDisk;
 use crate::disk::health_state::DriveMembershipSnapshot;
 use crate::disk::{DiskAPI, new_disk};
 use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
@@ -31,11 +32,25 @@ use futures::{StreamExt, stream, stream::FuturesUnordered};
 use rand::prelude::SliceRandom;
 use rustfs_heal_contracts::heal_channel::{create_auto_replacement_disks_request, send_heal_request};
 use rustfs_utils::path::object_name_disk_identity;
+use std::time::Duration;
 #[cfg(test)]
 use uuid::Uuid;
 
 // Bound batching when another reconnect is still pending.
 const REPLACEMENT_BATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+// Leave enough of the default foreground read-lock budget for a fresh
+// quorum after a crashed writer's last renewable lease expires.
+const DISTRIBUTED_OBJECT_WRITE_LEASE_TTL: Duration = Duration::from_secs(3);
+
+fn uses_short_object_write_lease(resource: &ObjectKey) -> bool {
+    resource.version.is_none()
+        && !crate::bucket::utils::is_meta_bucketname(resource.bucket.as_ref())
+        && !resource.object.is_empty()
+        // The bucket namespace guard shares its key with a same-name object.
+        && resource.object != resource.bucket
+        && resource.object.as_ref() != crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT
+        && resource.object.as_ref() != rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH
+}
 
 #[async_trait::async_trait]
 impl crate::storage_api_contracts::namespace::NamespaceLocking for SetDisks {
@@ -79,7 +94,13 @@ impl SetDisks {
             // Calculate quorum from the exact client domain used by this lock.
             let lockers_count = lockers.len();
             let write_quorum = if lockers_count > 1 { (lockers_count / 2) + 1 } else { 1 };
-            NamespaceLock::with_clients_and_quorum_shared(self.set_lock_namespace.clone(), lockers, write_quorum)
+            let lock = NamespaceLock::with_clients_and_quorum_shared(self.set_lock_namespace.clone(), lockers, write_quorum)
+                .with_canonical_coordinator(true);
+            if uses_short_object_write_lease(&resource) {
+                lock.with_distributed_write_lease_ttl(DISTRIBUTED_OBJECT_WRITE_LEASE_TTL)
+            } else {
+                lock
+            }
         } else {
             NamespaceLock::with_local_manager_shared(self.set_lock_namespace.clone(), self.local_lock_manager.clone())
         };
@@ -95,8 +116,10 @@ impl SetDisks {
         bucket: &str,
         object: &str,
     ) -> Result<Arc<rustfs_lock::NamespaceLockGuard>> {
+        let resource =
+            ObjectKey::with_version(bucket, object_name_disk_identity(object).as_ref(), self.delete_transaction_version());
         let guard = self
-            .namespace_lock_for_key(self.delete_transaction_resource(bucket, object))
+            .namespace_lock_for_key(resource)
             .await
             .get_write_lock(super::super::get_lock_acquire_timeout())
             .await
@@ -106,12 +129,8 @@ impl SetDisks {
         Ok(Arc::new(guard))
     }
 
-    fn delete_transaction_resource(&self, bucket: &str, object: &str) -> ObjectKey {
-        ObjectKey::with_version(
-            bucket,
-            object_name_disk_identity(object).as_ref(),
-            format!("rustfs:delete-transaction:{}:{}", self.pool_index, self.set_index),
-        )
+    fn delete_transaction_version(&self) -> Arc<str> {
+        Arc::from(format!("rustfs:delete-transaction:{}:{}", self.pool_index, self.set_index))
     }
 
     /// Batched write-lock acquisition for the whole key set of one bulk
@@ -133,7 +152,13 @@ impl SetDisks {
         if resources.is_empty() {
             return Vec::new();
         }
-        let lock = self.namespace_lock_for_key(resources[0].clone()).await;
+        // Batch grants share one lease setting. Preserve the control lease if
+        // the batch includes a resource outside the ordinary object domain.
+        let policy_key = resources
+            .iter()
+            .find(|key| !uses_short_object_write_lease(key))
+            .unwrap_or(&resources[0]);
+        let lock = self.namespace_lock_for_key(policy_key.clone()).await;
         lock.get_write_locks_batch(resources, timeout)
             .await
             .into_iter()
@@ -153,10 +178,14 @@ impl SetDisks {
         objects: &[&str],
         timeout: std::time::Duration,
     ) -> Vec<Result<rustfs_lock::NamespaceLockGuard>> {
+        if objects.is_empty() {
+            return Vec::new();
+        }
+        let bucket_key: Arc<str> = Arc::from(bucket);
         let resources: Vec<ObjectKey> = objects
             .iter()
             .map(|object| ObjectKey {
-                bucket: Arc::from(bucket),
+                bucket: Arc::clone(&bucket_key),
                 object: Arc::from(object_name_disk_identity(object).as_ref()),
                 version: None,
             })
@@ -172,9 +201,16 @@ impl SetDisks {
         objects: &[&str],
         timeout: std::time::Duration,
     ) -> Vec<Result<Arc<rustfs_lock::NamespaceLockGuard>>> {
+        if objects.is_empty() {
+            return Vec::new();
+        }
+        let bucket_key: Arc<str> = Arc::from(bucket);
+        let version = self.delete_transaction_version();
         let resources: Vec<ObjectKey> = objects
             .iter()
-            .map(|object| self.delete_transaction_resource(bucket, object))
+            .map(|object| {
+                ObjectKey::with_version(Arc::clone(&bucket_key), object_name_disk_identity(object).as_ref(), Arc::clone(&version))
+            })
             .collect();
         let mut guards = Vec::with_capacity(resources.len());
         for (object, result) in objects.iter().zip(
@@ -194,7 +230,7 @@ impl SetDisks {
         guards
     }
 
-    #[allow(dead_code, reason = "lock diagnostics formatter with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "lock diagnostic formatter (backlog#1823)")]
     pub(in crate::set_disk) fn format_lock_error(&self, bucket: &str, object: &str, mode: &str, err: &LockResult) -> String {
         match err {
             LockResult::Timeout => {
@@ -208,7 +244,7 @@ impl SetDisks {
         }
     }
 
-    #[allow(dead_code, reason = "lock diagnostics formatter with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "lock diagnostic formatter (backlog#1823)")]
     pub(in crate::set_disk) fn format_lock_error_from_error(
         &self,
         bucket: &str,
@@ -284,10 +320,7 @@ impl SetDisks {
         disks
     }
 
-    #[allow(
-        dead_code,
-        reason = "local-only sibling of the test-covered get_online_disks; no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "local-disk variant of get_online_disks (backlog#1823)")]
     pub(in crate::set_disk) async fn get_online_local_disks(&self) -> Vec<Option<DiskStore>> {
         let snapshot = self.drive_membership_snapshot().await;
         let mut disks = snapshot
@@ -456,6 +489,13 @@ impl SetDisks {
                     {
                         return None;
                     }
+                    if !local_retired
+                        && disk.get_disk_location().set_idx.is_some()
+                        && let disk::Disk::Local(local) = disk.as_ref()
+                        && local.is_fault_recovery_active()
+                    {
+                        return None;
+                    }
                     if !local_retired && disk.is_online().await && disk.get_disk_location().set_idx.is_some() {
                         return None;
                     }
@@ -538,8 +578,9 @@ impl SetDisks {
             .as_ref()
             .and_then(|disk| disk.local_health_tracker_epoch_for_reconnect());
 
-        let (new_disk, fm) = match self.connect_endpoint(ep, previous_health).await {
-            Ok(res) => res,
+        let (local_disk, fm) = match self.probe_endpoint(ep, previous_health).await {
+            Ok(Some(result)) => result,
+            Ok(None) => return false,
             Err(e) => {
                 warn!("renew_disk: connect_endpoint err {:?}", &e);
                 if !matches!(e, DiskError::UnformattedDisk | DiskError::Io(_)) {
@@ -582,6 +623,16 @@ impl SetDisks {
             return false;
         }
 
+        let new_disk = match local_disk {
+            Some(disk) => disk,
+            None => match self.new_reconnect_disk(ep, None).await {
+                Ok(disk) => disk,
+                Err(err) => {
+                    warn!("renew_disk: new_reconnect_disk err {:?}", err);
+                    return false;
+                }
+            },
+        };
         let _ = new_disk.set_disk_id(Some(fm.erasure.this)).await;
 
         if !new_disk.is_local() {
@@ -725,13 +776,28 @@ impl SetDisks {
         Err(Error::other("DriveID: not found"))
     }
 
-    pub(in crate::set_disk) async fn connect_endpoint(
+    async fn probe_endpoint(
         &self,
-        ep: &Endpoint,
+        endpoint: &Endpoint,
         reconnect: Option<disk::disk_store::ReconnectDiskHealthState>,
-    ) -> disk::error::Result<(DiskStore, FormatV3)> {
-        let disk = crate::disk::new_disk_with_health_tracker(
-            ep,
+    ) -> disk::error::Result<Option<(Option<DiskStore>, FormatV3)>> {
+        if endpoint.is_local {
+            let disk = self.new_reconnect_disk(endpoint, reconnect).await?;
+            let format = load_format_erasure(&disk, false).await?;
+            return Ok(Some((Some(disk), format)));
+        }
+
+        let format = RemoteDisk::probe_reconnect_format(endpoint).await?;
+        Ok(format.map(|format| (None, format)))
+    }
+
+    async fn new_reconnect_disk(
+        &self,
+        endpoint: &Endpoint,
+        reconnect: Option<disk::disk_store::ReconnectDiskHealthState>,
+    ) -> disk::error::Result<DiskStore> {
+        crate::disk::new_disk_with_health_tracker(
+            endpoint,
             &DiskOption {
                 cleanup: false,
                 health_check: true,
@@ -740,17 +806,10 @@ impl SetDisks {
             #[cfg(feature = "internode-transport")]
             Some(&self.ctx),
         )
-        .await?;
-
-        let fm = load_format_erasure(&disk, false).await?;
-
-        Ok((disk, fm))
+        .await
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity healing-disk accessor with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "online disk lookup with aggregate healing status (backlog#1823)")]
     pub(in crate::set_disk) async fn get_online_disk_with_healing(
         &self,
         incl_healing: bool,
@@ -759,10 +818,7 @@ impl SetDisks {
         Ok((new_disks, healing > 0))
     }
 
-    #[allow(
-        dead_code,
-        reason = "reached only from get_online_disk_with_healing, itself uncalled in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "disk lookup used by get_online_disk_with_healing (backlog#1823)")]
     pub(in crate::set_disk) async fn get_online_disk_with_healing_and_info(
         &self,
         incl_healing: bool,
@@ -1731,5 +1787,68 @@ mod tests {
             .expect("delete_all public entry should stay in sync");
 
         drop(temp_dirs);
+    }
+
+    #[tokio::test]
+    async fn connect_disks_skips_closing_and_reconnecting_local_disk_with_active_fault_recovery() {
+        use disk::health_state::RuntimeDriveHealthState;
+
+        let format = FormatV3::new(1, 1);
+        let (_dir, endpoint, disk) = make_formatted_local_disk(0, &format).await;
+        assert!(disk.is_online().await, "initialize disk identity before fault injection");
+        let set = SetDisks::new(
+            "local-fault-recovery".to_owned(),
+            Arc::new(RwLock::new(vec![Some(disk.clone())])),
+            1,
+            0,
+            0,
+            0,
+            vec![endpoint.clone()],
+            format,
+            Vec::new(),
+        )
+        .await;
+
+        let disk::Disk::Local(local) = disk.as_ref() else {
+            panic!("fixture must use a local disk");
+        };
+        assert!(!local.is_fault_recovery_active());
+        let monitor_guard = local.enter_fault_recovery_monitor_for_test();
+        assert!(local.is_fault_recovery_active());
+        assert!(!disk.is_online().await);
+
+        for active_monitoring in [true, false] {
+            set.connect_disks_with_active_monitoring(active_monitoring).await;
+            let current = set.get_disks_internal().await[0]
+                .clone()
+                .expect("quarantined local disk must remain attached");
+            assert!(
+                Arc::ptr_eq(&current, &disk),
+                "active_monitoring={active_monitoring}: connect_disks must not close/replace a local disk with active fault recovery"
+            );
+            assert!(
+                !local.retirement_token().is_cancelled(),
+                "active_monitoring={active_monitoring}: quarantined local wrapper must not be retired"
+            );
+            assert_eq!(current.runtime_state(), RuntimeDriveHealthState::Offline);
+            assert!(local.is_fault_recovery_active());
+        }
+
+        // Once the recovery monitor stops (e.g. yielded on missing/unformatted disk),
+        // connect_disks resumes normal reconnect ownership.
+        drop(monitor_guard);
+        assert!(!local.is_fault_recovery_active());
+
+        set.connect_disks_with_active_monitoring(true).await;
+        let recovered = set.get_disks_internal().await[0]
+            .clone()
+            .expect("disk should reconnect after recovery monitor stops");
+        assert!(!Arc::ptr_eq(&recovered, &disk), "reconnect should install a fresh wrapper");
+        assert!(recovered.is_online().await);
+        recovered.close().await.expect("close reconnected disk");
+        runtime_sources::local_disk_map_handle()
+            .write()
+            .await
+            .remove(&endpoint.to_string());
     }
 }

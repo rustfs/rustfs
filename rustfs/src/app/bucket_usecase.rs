@@ -24,12 +24,14 @@ use super::storage_api::managed::{
     StorageBucketId,
 };
 
+pub(crate) type ManagedBucketSnapshotList = Vec<(BucketHandle, Arc<managed::BucketMetadata>)>;
+
 use super::storage_api::bucket_usecase::StorageObjectInfo as ObjectInfo;
 #[cfg(test)]
 use super::storage_api::bucket_usecase::access::ReqInfo;
 use super::storage_api::bucket_usecase::access::{
-    authorize_request, bucket_config_mutation_incarnation, log_list_buckets_iam_implicit_deny,
-    prepare_list_buckets_iam_authorization, prepare_odm_read_generation, req_info_ref,
+    authorize_request, bucket_config_mutation_incarnation, log_list_buckets_iam_explicit_deny,
+    log_list_buckets_iam_implicit_deny, prepare_list_buckets_iam_authorization, prepare_odm_read_generation, req_info_ref,
 };
 #[cfg(test)]
 use super::storage_api::bucket_usecase::bucket::target::BucketTarget;
@@ -56,7 +58,7 @@ use super::storage_api::bucket_usecase::bucket::{
 };
 #[cfg(test)]
 use super::storage_api::bucket_usecase::contract::bucket::DeleteBucketOptions;
-use super::storage_api::bucket_usecase::contract::bucket::{BucketInfo, BucketOperations, BucketOptions, MakeBucketOptions};
+use super::storage_api::bucket_usecase::contract::bucket::{BucketOperations, BucketOptions, MakeBucketOptions};
 use super::storage_api::bucket_usecase::contract::list::{
     ListObjectVersionsInfo as StorageListObjectVersionsInfo, ListObjectsV2Info as StorageListObjectsV2Info,
 };
@@ -80,15 +82,18 @@ use crate::app::runtime_sources::{
 };
 use crate::app::table_list_isolation;
 use crate::auth::get_condition_values_with_client_info;
+use crate::bucket_engine::{self, EngineRegistry};
 use crate::error::ApiError;
 use crate::site_replication::{
     cancel_site_replication_delete_bucket, commit_site_replication_delete_bucket, prepare_site_replication_delete_bucket,
     site_replication_bucket_meta_hook, site_replication_make_bucket_hook, with_site_replication_bucket_mutation_lock,
 };
 use crate::storage::storage_api::lock_bucket_targets_metadata;
+use futures::{FutureExt as _, future::BoxFuture};
 use http::StatusCode;
 use metrics::counter;
 use rustfs_config::RUSTFS_REGION;
+use rustfs_gateway_types::OpaqueString;
 use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration, PersistedTagging};
 use rustfs_gateway_types::dto as gateway_dto;
 use rustfs_gateway_types::persistence::{
@@ -178,30 +183,33 @@ impl BucketOperationAdmission {
         }
     }
 
-    async fn acquire(&self, operation: &'static str) -> S3Result<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
-        // Reserve the entire operation before mutation, including post-commit
-        // work that can outlive both its execution slot and the request.
-        let in_flight = self.in_flight.clone().try_acquire_owned().map_err(|err| match err {
-            TryAcquireError::NoPermits => bucket_admission_slow_down(operation, "in-flight limit reached"),
-            TryAcquireError::Closed => bucket_admission_closed(operation),
-        })?;
-        match self.active.clone().try_acquire_owned() {
-            Ok(permit) => return Ok((permit, in_flight)),
-            Err(TryAcquireError::Closed) => return Err(bucket_admission_closed(operation)),
-            Err(TryAcquireError::NoPermits) => {}
-        }
+    fn acquire(&self, operation: &'static str) -> BoxFuture<'_, S3Result<(OwnedSemaphorePermit, OwnedSemaphorePermit)>> {
+        async move {
+            // Reserve the entire operation before mutation, including post-commit
+            // work that can outlive both its execution slot and the request.
+            let in_flight = self.in_flight.clone().try_acquire_owned().map_err(|err| match err {
+                TryAcquireError::NoPermits => bucket_admission_slow_down(operation, "in-flight limit reached"),
+                TryAcquireError::Closed => bucket_admission_closed(operation),
+            })?;
+            match self.active.clone().try_acquire_owned() {
+                Ok(permit) => return Ok((permit, in_flight)),
+                Err(TryAcquireError::Closed) => return Err(bucket_admission_closed(operation)),
+                Err(TryAcquireError::NoPermits) => {}
+            }
 
-        // Wait on the request task; only admitted mutations become detached tasks.
-        // The queue permit bounds waiting requests and is released on cancellation.
-        let _waiting = self.waiting.try_acquire().map_err(|err| match err {
-            TryAcquireError::NoPermits => bucket_admission_slow_down(operation, "queue is full"),
-            TryAcquireError::Closed => bucket_admission_closed(operation),
-        })?;
-        let active = tokio::time::timeout(BUCKET_OPERATION_QUEUE_TIMEOUT, self.active.clone().acquire_owned())
-            .await
-            .map_err(|_| bucket_admission_slow_down(operation, "queue wait timed out"))?
-            .map_err(|_| bucket_admission_closed(operation))?;
-        Ok((active, in_flight))
+            // Wait on the request task; only admitted mutations become detached tasks.
+            // The queue permit bounds waiting requests and is released on cancellation.
+            let _waiting = self.waiting.try_acquire().map_err(|err| match err {
+                TryAcquireError::NoPermits => bucket_admission_slow_down(operation, "queue is full"),
+                TryAcquireError::Closed => bucket_admission_closed(operation),
+            })?;
+            let active = tokio::time::timeout(BUCKET_OPERATION_QUEUE_TIMEOUT, self.active.clone().acquire_owned())
+                .await
+                .map_err(|_| bucket_admission_slow_down(operation, "queue wait timed out"))?
+                .map_err(|_| bucket_admission_closed(operation))?;
+            Ok((active, in_flight))
+        }
+        .boxed()
     }
 }
 
@@ -222,27 +230,33 @@ fn serialize_config<T: BucketConfigXml>(value: &T) -> S3Result<Vec<u8>> {
     serialize(value).map_err(to_internal_error)
 }
 
-async fn update_bucket_config_for_incarnation(
-    bucket: &str,
-    config_file: &str,
+fn update_bucket_config_for_incarnation<'a>(
+    bucket: &'a str,
+    config_file: &'a str,
     data: Vec<u8>,
     expected_incarnation_id: Option<uuid::Uuid>,
-) -> Result<time::OffsetDateTime, StorageError> {
-    match expected_incarnation_id {
-        Some(incarnation_id) => metadata_sys::update_if_incarnation(bucket, config_file, data, incarnation_id).await,
-        None => metadata_sys::update(bucket, config_file, data).await,
+) -> BoxFuture<'a, Result<time::OffsetDateTime, StorageError>> {
+    async move {
+        match expected_incarnation_id {
+            Some(incarnation_id) => metadata_sys::update_if_incarnation(bucket, config_file, data, incarnation_id).await,
+            None => metadata_sys::update(bucket, config_file, data).await,
+        }
     }
+    .boxed()
 }
 
-async fn delete_bucket_config_for_incarnation(
-    bucket: &str,
-    config_file: &str,
+fn delete_bucket_config_for_incarnation<'a>(
+    bucket: &'a str,
+    config_file: &'a str,
     expected_incarnation_id: Option<uuid::Uuid>,
-) -> Result<time::OffsetDateTime, StorageError> {
-    match expected_incarnation_id {
-        Some(incarnation_id) => metadata_sys::delete_if_incarnation(bucket, config_file, incarnation_id).await,
-        None => metadata_sys::delete(bucket, config_file).await,
+) -> BoxFuture<'a, Result<time::OffsetDateTime, StorageError>> {
+    async move {
+        match expected_incarnation_id {
+            Some(incarnation_id) => metadata_sys::delete_if_incarnation(bucket, config_file, incarnation_id).await,
+            None => metadata_sys::delete(bucket, config_file).await,
+        }
     }
+    .boxed()
 }
 
 fn to_internal_error(err: impl Display) -> S3Error {
@@ -260,21 +274,44 @@ fn sr_bucket_meta_item(bucket: String, item_type: &str) -> SRBucketMeta {
     }
 }
 
-async fn notify_bucket_metadata_reload(
+fn notify_bucket_metadata_reload(
     bucket: String,
     operation: &'static str,
     request_context: Option<request_context::RequestContext>,
     scanner_maintenance_change: bool,
-) {
-    notify_bucket_metadata_reload_with_context(bucket, operation, request_context, scanner_maintenance_change, None).await;
+) -> BoxFuture<'static, ()> {
+    notify_bucket_metadata_reload_with_context(bucket, operation, request_context, scanner_maintenance_change, None)
 }
 
-pub(crate) async fn notify_table_bucket_metadata_reload(
+pub(crate) fn publish_hourly_lifecycle_update<'a>(
+    bucket: String,
+    store: Arc<ECStore>,
+    context: Arc<AppContext>,
+    request_context: Option<request_context::RequestContext>,
+    config: &'a metadata_sys::HourlyLifecycleConfiguration,
+) -> BoxFuture<'a, ()> {
+    async move {
+        notify_bucket_metadata_reload_with_context(
+            bucket.clone(),
+            "put hourly lifecycle",
+            request_context.clone(),
+            true,
+            Some(context),
+        )
+        .await;
+        if config.has_active_rules("") {
+            lifecycle::spawn_expiry_scan(store, bucket, request_context);
+        }
+    }
+    .boxed()
+}
+
+pub(crate) fn notify_table_bucket_metadata_reload(
     bucket: String,
     operation: &'static str,
     app_context: Option<Arc<AppContext>>,
-) {
-    notify_bucket_metadata_reload_with_context(bucket, operation, None, false, app_context).await;
+) -> BoxFuture<'static, ()> {
+    notify_bucket_metadata_reload_with_context(bucket, operation, None, false, app_context)
 }
 
 #[cfg(test)]
@@ -326,45 +363,48 @@ fn record_bucket_metadata_reload(bucket: &str, completed: bool, operation: &'sta
     });
 }
 
-async fn notify_bucket_metadata_reload_with_context(
+fn notify_bucket_metadata_reload_with_context(
     bucket: String,
     operation: &'static str,
     request_context: Option<request_context::RequestContext>,
     scanner_maintenance_change: bool,
     app_context: Option<Arc<AppContext>>,
-) {
-    #[cfg(test)]
-    record_bucket_metadata_reload(&bucket, false, operation, scanner_maintenance_change);
-    #[cfg(test)]
-    let observed_bucket = bucket.clone();
+) -> BoxFuture<'static, ()> {
+    async move {
+        #[cfg(test)]
+        record_bucket_metadata_reload(&bucket, false, operation, scanner_maintenance_change);
+        #[cfg(test)]
+        let observed_bucket = bucket.clone();
 
-    record_local_scanner_maintenance_reload(&bucket, scanner_maintenance_change);
-    // Keep reload detached across request cancellation, but wait before a healthy peer can serve the previous config.
-    let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
-    spawn_background_with_context(request_context, async move {
-        let notification_sys = if let Some(context) = app_context.as_deref() {
-            current_notification_system_for_context(Some(context))
-        } else {
-            current_notification_system()
-        };
-        if let Some(notification_sys) = notification_sys {
-            let result = if scanner_maintenance_change {
-                notification_sys.load_bucket_metadata_for_scanner_maintenance(&bucket).await
+        record_local_scanner_maintenance_reload(&bucket, scanner_maintenance_change);
+        // Keep reload detached across request cancellation, but wait before a healthy peer can serve the previous config.
+        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+        spawn_background_with_context(request_context, async move {
+            let notification_sys = if let Some(context) = app_context.as_deref() {
+                current_notification_system_for_context(Some(context))
             } else {
-                notification_sys.load_bucket_metadata(&bucket).await
+                current_notification_system()
             };
-            if let Err(err) = result {
-                warn!(bucket = %bucket, error = %err, "failed to notify peers after {operation}");
+            if let Some(notification_sys) = notification_sys {
+                let result = if scanner_maintenance_change {
+                    notification_sys.load_bucket_metadata_for_scanner_maintenance(&bucket).await
+                } else {
+                    notification_sys.load_bucket_metadata(&bucket).await
+                };
+                if let Err(err) = result {
+                    warn!(bucket = %bucket, error = %err, "failed to notify peers after {operation}");
+                }
             }
+            let _ = completed_tx.send(());
+        });
+        let completed = completed_rx.await;
+        #[cfg(test)]
+        if completed.is_ok() {
+            record_bucket_metadata_reload(&observed_bucket, true, operation, scanner_maintenance_change);
         }
-        let _ = completed_tx.send(());
-    });
-    let completed = completed_rx.await;
-    #[cfg(test)]
-    if completed.is_ok() {
-        record_bucket_metadata_reload(&observed_bucket, true, operation, scanner_maintenance_change);
+        let _ = completed;
     }
-    let _ = completed;
+    .boxed()
 }
 
 fn record_local_scanner_maintenance_reload(bucket: &str, scanner_maintenance_change: bool) {
@@ -376,7 +416,7 @@ fn record_local_scanner_maintenance_reload(bucket: &str, scanner_maintenance_cha
 /// Notify peers to drop their cached metadata for a bucket that was just deleted,
 /// so they stop serving stale bucket configuration. Runs in the background to
 /// avoid blocking the delete response.
-fn notify_bucket_metadata_delete(bucket: String, request_context: Option<request_context::RequestContext>) {
+pub(crate) fn notify_bucket_metadata_delete(bucket: String, request_context: Option<request_context::RequestContext>) {
     spawn_background_with_context(request_context, async move {
         if let Some(notification_sys) = current_notification_system() {
             for peer_err in notification_sys
@@ -439,40 +479,46 @@ pub struct DefaultBucketUsecase {
     context: Option<Arc<AppContext>>,
 }
 
-async fn await_bucket_usecase_on_fresh_task<T, F, MakeFuture>(operation: &'static str, make_future: MakeFuture) -> S3Result<T>
+fn await_bucket_usecase_on_fresh_task<T, F, MakeFuture>(
+    operation: &'static str,
+    make_future: MakeFuture,
+) -> BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
     F: Future<Output = S3Result<T>> + Send + 'static,
     MakeFuture: FnOnce(OwnedSemaphorePermit) -> F + Send + 'static,
 {
-    await_bucket_usecase_on_fresh_task_with_admission(operation, Arc::clone(&BUCKET_OPERATION_ADMISSION), make_future).await
+    await_bucket_usecase_on_fresh_task_with_admission(operation, Arc::clone(&BUCKET_OPERATION_ADMISSION), make_future)
 }
 
-async fn await_bucket_usecase_on_fresh_task_with_admission<T, F, MakeFuture>(
+fn await_bucket_usecase_on_fresh_task_with_admission<T, F, MakeFuture>(
     operation: &'static str,
     admission: Arc<BucketOperationAdmission>,
     make_future: MakeFuture,
-) -> S3Result<T>
+) -> BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
     F: Future<Output = S3Result<T>> + Send + 'static,
     MakeFuture: FnOnce(OwnedSemaphorePermit) -> F + Send + 'static,
 {
-    let (mutation_permit, in_flight) = admission.acquire(operation).await?;
-    let future = async move {
-        let _in_flight = in_flight;
-        make_future(mutation_permit).await
-    };
-    #[cfg(feature = "diagnostic-read-version-caller")]
-    let future = diagnostic::with_captured_read_version_context(diagnostic::ReadVersionContextBoundary::BucketTask, future);
-    #[cfg(not(feature = "diagnostic-read-version-caller"))]
-    let future = rustfs_io_metrics::s3_http_metrics::with_s3_http_operation_context(
-        rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
-        future,
-    );
-    tokio::spawn(future.in_current_span())
-        .await
-        .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("{operation} task failed: {err}")))?
+    async move {
+        let (mutation_permit, in_flight) = admission.acquire(operation).await?;
+        let future = async move {
+            let _in_flight = in_flight;
+            make_future(mutation_permit).await
+        };
+        #[cfg(feature = "diagnostic-read-version-caller")]
+        let future = diagnostic::with_captured_read_version_context(diagnostic::ReadVersionContextBoundary::BucketTask, future);
+        #[cfg(not(feature = "diagnostic-read-version-caller"))]
+        let future = rustfs_io_metrics::s3_http_metrics::with_s3_http_operation_context(
+            rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
+            future,
+        );
+        tokio::spawn(future.in_current_span())
+            .await
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("{operation} task failed: {err}")))?
+    }
+    .boxed()
 }
 
 fn is_managed_bucket_absent_error(error: &StorageError) -> bool {
@@ -485,32 +531,138 @@ fn is_managed_bucket_absent_error(error: &StorageError) -> bool {
     )
 }
 
-async fn acquire_managed_bucket_incarnation_fence_checked(
-    store: &Arc<ECStore>,
-    bucket_id: &str,
+fn acquire_managed_bucket_incarnation_fence_checked<'a>(
+    store: &'a Arc<ECStore>,
+    bucket_id: &'a str,
     expected: uuid::Uuid,
-) -> Result<BucketIncarnationFenceGuard, StorageError> {
-    match managed::acquire_bucket_incarnation_fence(store, bucket_id, expected).await {
-        Ok(guard) => Ok(guard),
-        Err(error) if is_managed_bucket_absent_error(&error) => Err(StorageError::BucketNotFound(bucket_id.to_owned())),
-        Err(error)
-            if matches!(
-                &error,
-                StorageError::Io(io_err)
-                    if io_err
-                        .to_string()
-                        .contains("bucket incarnation metadata is not authoritative")
-            ) =>
-        {
-            match managed::get_bucket_metadata(store, bucket_id).await {
-                Err(meta_err) if is_managed_bucket_absent_error(&meta_err) => {
-                    Err(StorageError::BucketNotFound(bucket_id.to_owned()))
+) -> BoxFuture<'a, Result<BucketIncarnationFenceGuard, StorageError>> {
+    async move {
+        match managed::acquire_bucket_incarnation_fence(store, bucket_id, expected).await {
+            Ok(guard) => Ok(guard),
+            Err(error) if is_managed_bucket_absent_error(&error) => Err(StorageError::BucketNotFound(bucket_id.to_owned())),
+            Err(error)
+                if matches!(
+                    &error,
+                    StorageError::Io(io_err)
+                        if io_err
+                            .to_string()
+                            .contains("bucket incarnation metadata is not authoritative")
+                ) =>
+            {
+                match managed::get_bucket_metadata(store, bucket_id).await {
+                    Err(meta_err) if is_managed_bucket_absent_error(&meta_err) => {
+                        Err(StorageError::BucketNotFound(bucket_id.to_owned()))
+                    }
+                    Ok(_) | Err(_) => Err(error),
                 }
-                Ok(_) | Err(_) => Err(error),
             }
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
     }
+    .boxed()
+}
+
+const LIST_BUCKETS_DEFAULT_MAX: usize = 10_000;
+const LIST_BUCKETS_MAX: i32 = 10_000;
+
+#[derive(Debug)]
+struct ListBucketsPagination {
+    prefix: Option<String>,
+    max_buckets: usize,
+    start_after: Option<String>,
+    bucket_region: Option<String>,
+    parameterized: bool,
+}
+
+/// The region this deployment reports for its buckets.
+///
+/// Kept in step with `HeadBucket`'s `x-amz-bucket-region`: the primary region,
+/// falling back to `RUSTFS_REGION` when none is configured.
+fn list_buckets_deployment_region(region: Option<Region>) -> String {
+    region.map_or_else(|| RUSTFS_REGION.to_owned(), |region| region.to_string())
+}
+
+/// Validates a requested `bucket-region` against this deployment's endpoint.
+///
+/// AWS rejects a request whose `bucket-region` does not match the regional
+/// endpoint it was sent to with `InvalidArgument` (400); it does not answer an
+/// empty page. The comparison is ASCII case-insensitive, as on AWS.
+fn validate_list_buckets_region(requested: Option<&str>, deployment_region: &str) -> rustfs_s3_types::S3Result<()> {
+    let Some(requested) = requested else {
+        return Ok(());
+    };
+    if requested.eq_ignore_ascii_case(deployment_region) {
+        return Ok(());
+    }
+    if Region::new(requested.to_ascii_lowercase()).is_err() {
+        return Err(rustfs_s3_types::s3_error!(
+            InvalidArgument,
+            "Argument value {requested} is not a valid AWS Region"
+        ));
+    }
+    Err(rustfs_s3_types::s3_error!(
+        InvalidArgument,
+        "Requests with bucket-region specified must be made to the corresponding regional endpoint"
+    ))
+}
+
+fn decode_list_buckets_continuation_token(token: &str) -> rustfs_s3_types::S3Result<String> {
+    let bytes = base64_simd::STANDARD
+        .decode_to_vec(token.as_bytes())
+        .map_err(|_| rustfs_s3_types::s3_error!(InvalidArgument, "Invalid continuation token"))?;
+    String::from_utf8(bytes).map_err(|_| rustfs_s3_types::s3_error!(InvalidArgument, "Invalid continuation token"))
+}
+
+fn parse_list_buckets_pagination(
+    prefix: Option<String>,
+    continuation_token: Option<OpaqueString>,
+    max_buckets: Option<i32>,
+    bucket_region: Option<String>,
+) -> rustfs_s3_types::S3Result<ListBucketsPagination> {
+    let token_text = continuation_token.as_ref().map(OpaqueString::as_str);
+    let parameterized =
+        prefix.is_some() || token_text.is_some_and(|token| !token.is_empty()) || max_buckets.is_some() || bucket_region.is_some();
+    let max_buckets = match max_buckets {
+        Some(value) if (1..=LIST_BUCKETS_MAX).contains(&value) => usize::try_from(value).unwrap_or(LIST_BUCKETS_DEFAULT_MAX),
+        Some(_) => {
+            return Err(rustfs_s3_types::s3_error!(InvalidArgument, "max-buckets must be between 1 and 10000"));
+        }
+        None => LIST_BUCKETS_DEFAULT_MAX,
+    };
+    let start_after = match token_text {
+        Some("") | None => None,
+        Some(token) => Some(decode_list_buckets_continuation_token(token)?),
+    };
+    Ok(ListBucketsPagination {
+        prefix,
+        max_buckets,
+        start_after,
+        bucket_region,
+        parameterized,
+    })
+}
+
+fn page_list_buckets(
+    buckets: Vec<gateway_dto::Bucket>,
+    params: &ListBucketsPagination,
+) -> (Vec<gateway_dto::Bucket>, Option<String>, Option<String>) {
+    let mut buckets = buckets;
+    if let Some(prefix) = params.prefix.as_deref() {
+        buckets.retain(|bucket| bucket.name.as_str().starts_with(prefix));
+    }
+    buckets.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+    if let Some(start_after) = params.start_after.as_deref() {
+        buckets.retain(|bucket| bucket.name.as_str() > start_after);
+    }
+    let continuation_token = if buckets.len() > params.max_buckets {
+        buckets.truncate(params.max_buckets);
+        buckets
+            .last()
+            .map(|bucket| encode_list_objects_v2_continuation_token(bucket.name.as_str()))
+    } else {
+        None
+    };
+    (buckets, continuation_token, params.prefix.clone())
 }
 
 impl DefaultBucketUsecase {
@@ -553,114 +705,125 @@ impl DefaultBucketUsecase {
         }
     }
 
-    pub(crate) async fn resolve_bucket_handle(
-        &self,
+    pub(crate) fn resolve_bucket_handle<'a>(
+        &'a self,
         kind: BucketKind,
-        account_namespace_id: &AccountNamespaceId,
-        region: &str,
-        public_name: &BucketPublicName,
-    ) -> Result<BucketHandle, BucketResolveError> {
-        let storage_id = self.checked_storage_bucket_id(kind, account_namespace_id, region, public_name)?;
-        let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
-        let metadata = managed::get_bucket_metadata(&store, storage_id.as_str())
-            .await
-            .map_err(|error| match error {
-                StorageError::ConfigNotFound => BucketResolveError::MissingIdentity,
-                other => BucketResolveError::Storage(other),
-            })?;
-        if metadata.bucket_kind()? != kind {
-            return Err(BucketResolveError::KindMismatch);
+        account_namespace_id: &'a AccountNamespaceId,
+        region: &'a str,
+        public_name: &'a BucketPublicName,
+    ) -> BoxFuture<'a, Result<BucketHandle, BucketResolveError>> {
+        async move {
+            let storage_id = self.checked_storage_bucket_id(kind, account_namespace_id, region, public_name)?;
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            let metadata = managed::get_bucket_metadata(&store, storage_id.as_str())
+                .await
+                .map_err(|error| match error {
+                    StorageError::ConfigNotFound => BucketResolveError::MissingIdentity,
+                    other => BucketResolveError::Storage(other),
+                })?;
+            if metadata.bucket_kind()? != kind {
+                return Err(BucketResolveError::KindMismatch);
+            }
+            let handle = metadata.bucket_handle(account_namespace_id, region)?;
+            if handle.public_name() != public_name || handle.storage_bucket_id() != &storage_id {
+                return Err(BucketResolveError::IdentityMismatch);
+            }
+            self.validate_bucket_handle(&handle).await?;
+            Ok(handle)
         }
-        let handle = metadata.bucket_handle(account_namespace_id, region)?;
-        if handle.public_name() != public_name || handle.storage_bucket_id() != &storage_id {
-            return Err(BucketResolveError::IdentityMismatch);
-        }
-        self.validate_bucket_handle(&handle).await?;
-        Ok(handle)
+        .boxed()
     }
 
     /// Creation retains the existing lifecycle/metadata/namespace lock order and EC commit behavior.
-    pub(crate) async fn create_managed_bucket(
+    pub(crate) fn create_managed_bucket(
         &self,
         identity: BucketHandle,
         encryption_config_xml: Vec<u8>,
         tagging_config_xml: Vec<u8>,
-    ) -> Result<BucketHandle, BucketResolveError> {
-        if identity.kind() != BucketKind::Vector {
-            return Err(BucketResolveError::KindMismatch);
-        }
-        let expected_storage = self.checked_storage_bucket_id(
-            identity.kind(),
-            identity.account_namespace_id(),
-            identity.region(),
-            identity.public_name(),
-        )?;
-        if &expected_storage != identity.storage_bucket_id() {
-            return Err(BucketResolveError::IdentityMismatch);
-        }
-        let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
-        match managed::make_managed_bucket(
-            &store,
-            &identity,
-            &encryption_config_xml,
-            &tagging_config_xml,
-            &MakeBucketOptions::default(),
-        )
-        .await
-        {
-            Ok(()) => self.validate_bucket_handle(&identity).await?,
-            Err(StorageError::PreconditionFailed) => {
-                let _guard = match self.acquire_bucket_handle_guard(&identity).await {
-                    Ok(guard) => guard,
-                    Err(BucketResolveError::Storage(StorageError::BucketNotFound(_))) => {
-                        return Err(StorageError::PreconditionFailed.into());
+    ) -> BoxFuture<'_, Result<BucketHandle, BucketResolveError>> {
+        async move {
+            if identity.kind() != BucketKind::Vector {
+                return Err(BucketResolveError::KindMismatch);
+            }
+            let expected_storage = self.checked_storage_bucket_id(
+                identity.kind(),
+                identity.account_namespace_id(),
+                identity.region(),
+                identity.public_name(),
+            )?;
+            if &expected_storage != identity.storage_bucket_id() {
+                return Err(BucketResolveError::IdentityMismatch);
+            }
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            match managed::make_managed_bucket(
+                &store,
+                &identity,
+                &encryption_config_xml,
+                &tagging_config_xml,
+                &MakeBucketOptions::default(),
+            )
+            .await
+            {
+                Ok(()) => self.validate_bucket_handle(&identity).await?,
+                Err(StorageError::PreconditionFailed) => {
+                    let _guard = match self.acquire_bucket_handle_guard(&identity).await {
+                        Ok(guard) => guard,
+                        Err(BucketResolveError::Storage(StorageError::BucketNotFound(_))) => {
+                            return Err(StorageError::PreconditionFailed.into());
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    let metadata = managed::get_bucket_metadata(&store, identity.storage_bucket_id().as_str()).await?;
+                    if metadata.encryption_config_xml != encryption_config_xml
+                        || metadata.tagging_config_xml != tagging_config_xml
+                    {
+                        return Err(BucketResolveError::IdentityMismatch);
                     }
-                    Err(error) => return Err(error),
-                };
-                let metadata = managed::get_bucket_metadata(&store, identity.storage_bucket_id().as_str()).await?;
-                if metadata.encryption_config_xml != encryption_config_xml || metadata.tagging_config_xml != tagging_config_xml {
+                }
+                Err(error) => return Err(error.into()),
+            }
+            Ok(identity)
+        }
+        .boxed()
+    }
+
+    pub(crate) fn acquire_bucket_handle_guard<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
+    ) -> BoxFuture<'a, Result<BucketIncarnationFenceGuard, BucketResolveError>> {
+        async move {
+            if self.context.is_none() {
+                return Err(BucketResolveError::CapabilityUnavailable);
+            }
+            if expected.kind() == BucketKind::Vector {
+                let storage_id = self.checked_storage_bucket_id(
+                    expected.kind(),
+                    expected.account_namespace_id(),
+                    expected.region(),
+                    expected.public_name(),
+                )?;
+                if &storage_id != expected.storage_bucket_id() {
                     return Err(BucketResolveError::IdentityMismatch);
                 }
             }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(identity)
-    }
-
-    pub(crate) async fn acquire_bucket_handle_guard(
-        &self,
-        expected: &BucketHandle,
-    ) -> Result<BucketIncarnationFenceGuard, BucketResolveError> {
-        if self.context.is_none() {
-            return Err(BucketResolveError::CapabilityUnavailable);
-        }
-        if expected.kind() == BucketKind::Vector {
-            let storage_id = self.checked_storage_bucket_id(
-                expected.kind(),
-                expected.account_namespace_id(),
-                expected.region(),
-                expected.public_name(),
-            )?;
-            if &storage_id != expected.storage_bucket_id() {
-                return Err(BucketResolveError::IdentityMismatch);
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            let storage_id = expected.storage_bucket_id().as_str();
+            let guard =
+                acquire_managed_bucket_incarnation_fence_checked(&store, storage_id, expected.incarnation().as_uuid()).await?;
+            let metadata = match managed::get_bucket_metadata(&store, storage_id).await {
+                Ok(metadata) => metadata,
+                Err(error) if is_managed_bucket_absent_error(&error) => {
+                    return Err(StorageError::BucketNotFound(storage_id.to_owned()).into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            metadata.validate_bucket_handle(expected)?;
+            if guard.is_lock_lost() {
+                return Err(StorageError::PreconditionFailed.into());
             }
+            Ok(guard)
         }
-        let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
-        let storage_id = expected.storage_bucket_id().as_str();
-        let guard =
-            acquire_managed_bucket_incarnation_fence_checked(&store, storage_id, expected.incarnation().as_uuid()).await?;
-        let metadata = match managed::get_bucket_metadata(&store, storage_id).await {
-            Ok(metadata) => metadata,
-            Err(error) if is_managed_bucket_absent_error(&error) => {
-                return Err(StorageError::BucketNotFound(storage_id.to_owned()).into());
-            }
-            Err(error) => return Err(error.into()),
-        };
-        metadata.validate_bucket_handle(expected)?;
-        if guard.is_lock_lost() {
-            return Err(StorageError::PreconditionFailed.into());
-        }
-        Ok(guard)
+        .boxed()
     }
 
     pub(crate) fn checked_vector_store(&self, identity: &BucketHandle) -> Result<Arc<ECStore>, BucketResolveError> {
@@ -684,25 +847,31 @@ impl DefaultBucketUsecase {
     ///
     /// The caller owns the accepted operation through storage and Vector audit completion,
     /// and must not hold a separate lifecycle guard across this call.
-    pub(crate) async fn mutate_managed_bucket_config_with_precheck<P, PFut, E>(
-        &self,
-        identity: &BucketHandle,
+    pub(crate) fn mutate_managed_bucket_config_with_precheck<'a, P, PFut, E>(
+        &'a self,
+        identity: &'a BucketHandle,
         mutation: managed::ManagedBucketConfigMutation,
         precheck: P,
-    ) -> Result<time::OffsetDateTime, managed::ManagedBucketPrecheckError<E, BucketResolveError>>
+    ) -> BoxFuture<'a, Result<time::OffsetDateTime, managed::ManagedBucketPrecheckError<E, BucketResolveError>>>
     where
-        P: FnOnce(&managed::BucketMetadata) -> PFut + Send,
-        PFut: Future<Output = Result<(), E>> + Send,
+        P: FnOnce(&managed::BucketMetadata) -> PFut + Send + 'a,
+        PFut: Future<Output = Result<(), E>> + Send + 'a,
+        E: Send + 'a,
     {
-        let store = self
-            .checked_vector_store(identity)
-            .map_err(managed::ManagedBucketPrecheckError::Storage)?;
-        managed::mutate_managed_bucket_config_with_precheck(&store, identity, mutation, precheck)
-            .await
-            .map_err(|error| match error {
-                managed::ManagedBucketPrecheckError::Precheck(error) => managed::ManagedBucketPrecheckError::Precheck(error),
-                managed::ManagedBucketPrecheckError::Storage(error) => managed::ManagedBucketPrecheckError::Storage(error.into()),
-            })
+        async move {
+            let store = self
+                .checked_vector_store(identity)
+                .map_err(managed::ManagedBucketPrecheckError::Storage)?;
+            managed::mutate_managed_bucket_config_with_precheck(&store, identity, mutation, precheck)
+                .await
+                .map_err(|error| match error {
+                    managed::ManagedBucketPrecheckError::Precheck(error) => managed::ManagedBucketPrecheckError::Precheck(error),
+                    managed::ManagedBucketPrecheckError::Storage(error) => {
+                        managed::ManagedBucketPrecheckError::Storage(error.into())
+                    }
+                })
+        }
+        .boxed()
     }
 
     #[cfg(test)]
@@ -722,110 +891,125 @@ impl DefaultBucketUsecase {
     }
 
     /// The service retains its admitted lifecycle guard and owns Vector authorization and audit.
-    pub(crate) async fn read_managed_bucket_metadata(
-        &self,
-        expected: &BucketHandle,
-        guard: &BucketIncarnationFenceGuard,
-    ) -> Result<Arc<managed::BucketMetadata>, BucketResolveError> {
-        use rustfs_policy::policy::Validator;
-        let store = self.checked_vector_store(expected)?;
-        let storage_id = expected.storage_bucket_id();
-        managed::validate_bucket_incarnation_fence(&store, guard, storage_id.as_str())?;
-        let metadata = match managed::get_bucket_metadata(&store, storage_id.as_str()).await {
-            Ok(metadata) => metadata,
-            Err(error) if is_managed_bucket_absent_error(&error) => {
-                return Err(StorageError::BucketNotFound(storage_id.as_str().to_owned()).into());
+    pub(crate) fn read_managed_bucket_metadata<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
+        guard: &'a BucketIncarnationFenceGuard,
+    ) -> BoxFuture<'a, Result<Arc<managed::BucketMetadata>, BucketResolveError>> {
+        async move {
+            use rustfs_policy::policy::Validator;
+            let store = self.checked_vector_store(expected)?;
+            let storage_id = expected.storage_bucket_id();
+            managed::validate_bucket_incarnation_fence(&store, guard, storage_id.as_str())?;
+            let metadata = match managed::get_bucket_metadata(&store, storage_id.as_str()).await {
+                Ok(metadata) => metadata,
+                Err(error) if is_managed_bucket_absent_error(&error) => {
+                    return Err(StorageError::BucketNotFound(storage_id.as_str().to_owned()).into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(policy) = managed::ConfigState::of(&metadata.policy_config_json, &metadata.policy_config)
+                .require(storage_id.as_str(), BUCKET_POLICY_CONFIG)?
+            {
+                policy.is_valid().map_err(StorageError::other)?;
             }
-            Err(error) => return Err(error.into()),
-        };
-        if let Some(policy) = managed::ConfigState::of(&metadata.policy_config_json, &metadata.policy_config)
-            .require(storage_id.as_str(), BUCKET_POLICY_CONFIG)?
-        {
-            policy.is_valid().map_err(StorageError::other)?;
+            managed::ConfigState::of(&metadata.encryption_config_xml, &metadata.sse_config)
+                .require(storage_id.as_str(), BUCKET_SSECONFIG)?;
+            managed::ConfigState::of(&metadata.tagging_config_xml, &metadata.tagging_config)
+                .require(storage_id.as_str(), managed::BUCKET_TAGGING_CONFIG)?;
+            metadata.validate_bucket_handle(expected)?;
+            if guard.is_lock_lost() {
+                return Err(StorageError::PreconditionFailed.into());
+            }
+            Ok(metadata)
         }
-        managed::ConfigState::of(&metadata.encryption_config_xml, &metadata.sse_config)
-            .require(storage_id.as_str(), BUCKET_SSECONFIG)?;
-        managed::ConfigState::of(&metadata.tagging_config_xml, &metadata.tagging_config)
-            .require(storage_id.as_str(), managed::BUCKET_TAGGING_CONFIG)?;
-        metadata.validate_bucket_handle(expected)?;
-        if guard.is_lock_lost() {
-            return Err(StorageError::PreconditionFailed.into());
-        }
-        Ok(metadata)
+        .boxed()
     }
 
     /// Returns current validated snapshots for an already-authorized Vector list request.
     /// Later resource operations must reacquire their protection and resolve current authorization.
-    pub(crate) async fn list_managed_buckets(
-        &self,
-        account: &AccountNamespaceId,
-        region: &str,
-    ) -> Result<Vec<(BucketHandle, Arc<managed::BucketMetadata>)>, BucketResolveError> {
-        self.validate_managed_bucket_deployment(account, region)?;
-        let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
-        let buckets = store
-            .list_bucket(&BucketOptions {
-                no_metadata: true,
-                ..Default::default()
-            })
-            .await?;
-        #[cfg(test)]
-        {
-            let hook = LIST_MANAGED_BUCKETS_PAUSE_HOOK
-                .lock()
-                .expect("list managed buckets hook")
-                .clone();
-            if let Some(hook) = hook {
-                hook().await;
-            }
-        }
-        let mut snapshots = Vec::new();
-        for bucket in buckets {
-            if !bucket.name.starts_with(managed::BUCKET_VECTOR_STORAGE_PREFIX) {
-                continue;
-            }
-            let mut observed = None;
-            for _attempt in 0..2 {
-                let metadata = match managed::get_bucket_metadata(&store, &bucket.name).await {
-                    Ok(metadata) => metadata,
-                    Err(error) if is_managed_bucket_absent_error(&error) => break,
-                    Err(error) => return Err(error.into()),
-                };
-                if metadata.is_uncommitted_vector_creation_intent()? {
-                    break;
+    pub(crate) fn list_managed_buckets<'a>(
+        &'a self,
+        account: &'a AccountNamespaceId,
+        region: &'a str,
+    ) -> BoxFuture<'a, Result<ManagedBucketSnapshotList, BucketResolveError>> {
+        async move {
+            self.validate_managed_bucket_deployment(account, region)?;
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            let buckets = store
+                .list_bucket(&BucketOptions {
+                    no_metadata: true,
+                    ..Default::default()
+                })
+                .await?;
+            #[cfg(test)]
+            {
+                let hook = LIST_MANAGED_BUCKETS_PAUSE_HOOK
+                    .lock()
+                    .expect("list managed buckets hook")
+                    .clone();
+                if let Some(hook) = hook {
+                    hook().await;
                 }
-                let identity = metadata.bucket_handle(account, region)?;
-                let guard = match acquire_managed_bucket_incarnation_fence_checked(
-                    &store,
-                    &bucket.name,
-                    identity.incarnation().as_uuid(),
-                )
-                .await
-                {
-                    Ok(guard) => guard,
-                    Err(error) if is_managed_bucket_absent_error(&error) => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                match self.read_managed_bucket_metadata(&identity, &guard).await {
-                    Ok(snapshot) => {
-                        observed = Some((identity, snapshot));
+            }
+            let mut snapshots = Vec::new();
+            for bucket in buckets {
+                if !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                    continue;
+                }
+                let mut observed = None;
+                for _attempt in 0..2 {
+                    let metadata = match managed::get_bucket_metadata(&store, &bucket.name).await {
+                        Ok(metadata) => metadata,
+                        Err(error) if is_managed_bucket_absent_error(&error) => break,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if metadata.is_uncommitted_vector_creation_intent()? {
                         break;
                     }
-                    Err(BucketResolveError::Storage(error)) if is_managed_bucket_absent_error(&error) => continue,
-                    Err(error) => return Err(error),
+                    if metadata.bucket_kind()? != BucketKind::Vector {
+                        break;
+                    }
+                    let identity = metadata.bucket_handle(account, region)?;
+                    let guard = match acquire_managed_bucket_incarnation_fence_checked(
+                        &store,
+                        &bucket.name,
+                        identity.incarnation().as_uuid(),
+                    )
+                    .await
+                    {
+                        Ok(guard) => guard,
+                        Err(error) if is_managed_bucket_absent_error(&error) => continue,
+                        Err(error) => return Err(error.into()),
+                    };
+                    match self.read_managed_bucket_metadata(&identity, &guard).await {
+                        Ok(snapshot) => {
+                            observed = Some((identity, snapshot));
+                            break;
+                        }
+                        Err(BucketResolveError::Storage(error)) if is_managed_bucket_absent_error(&error) => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                if let Some(entry) = observed {
+                    snapshots.push(entry);
                 }
             }
-            if let Some(entry) = observed {
-                snapshots.push(entry);
-            }
+            snapshots.sort_by(|left, right| left.0.public_name().as_str().cmp(right.0.public_name().as_str()));
+            Ok(snapshots)
         }
-        snapshots.sort_by(|left, right| left.0.public_name().as_str().cmp(right.0.public_name().as_str()));
-        Ok(snapshots)
+        .boxed()
     }
 
-    pub(crate) async fn validate_bucket_handle(&self, expected: &BucketHandle) -> Result<(), BucketResolveError> {
-        let _guard = self.acquire_bucket_handle_guard(expected).await?;
-        Ok(())
+    pub(crate) fn validate_bucket_handle<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
+    ) -> BoxFuture<'a, Result<(), BucketResolveError>> {
+        async move {
+            let _guard = self.acquire_bucket_handle_guard(expected).await?;
+            Ok(())
+        }
+        .boxed()
     }
 
     #[cfg(test)]
@@ -866,249 +1050,110 @@ impl DefaultBucketUsecase {
     ///
     /// The access phase must have installed the caller's `ReqInfo`. A caller allowed
     /// `s3:ListAllMyBuckets` sees every bucket; any other caller sees the buckets it may list or
-    /// locate. Pagination applies to those visible general-purpose buckets.
+    /// locate. `prefix`, `max-buckets`, `continuation-token` and `bucket-region` are honored. A
+    /// `bucket-region` that does not name this deployment's endpoint region is `InvalidArgument`,
+    /// as AWS answers a request sent to the wrong regional endpoint. A parameterized listing
+    /// reports this deployment's region on every bucket; an unparameterized listing omits it.
     ///
     /// # Errors
     ///
-    /// `AccessDenied` for an anonymous caller and for one that may see no bucket; `InternalError`
-    /// when the store or IAM is not initialized or the access phase did not run; otherwise the
-    /// storage error of the listing.
-    #[instrument(level = "debug", skip(self, envelope, input))]
-    pub async fn execute_list_buckets(
+    /// `AccessDenied` for an anonymous caller and for one that may see no bucket; `InvalidArgument`
+    /// for `max-buckets` outside `1..=10000`, an undecodable continuation token, or a
+    /// `bucket-region` that is not this deployment's endpoint region; `InternalError` when the
+    /// store or IAM is not initialized or the access phase did not run; otherwise the storage
+    /// error of the listing.
+    pub fn execute_list_buckets(
         &self,
         envelope: RequestEnvelope,
         input: gateway_dto::ListBucketsInput,
-    ) -> rustfs_s3_types::S3Result<gateway_dto::ListBucketsOutput> {
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+    ) -> BoxFuture<'_, rustfs_s3_types::S3Result<gateway_dto::ListBucketsOutput>> {
+        async move {
+            let Some(store) = self.object_store() else {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+            };
 
-        if envelope
-            .credentials()
-            .is_none_or(|credentials| credentials.access_key().is_empty())
-        {
-            return Err(rustfs_s3_types::s3_error!(AccessDenied, "Access Denied"));
-        }
-
-        let iam_authorization = prepare_list_buckets_iam_authorization(&envelope).await?;
-        let bucket_infos = if iam_authorization.is_allowed("", S3Action::ListAllMyBucketsAction).await {
-            store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?
-        } else {
-            log_list_buckets_iam_implicit_deny(&envelope)?;
-            let bucket_infos = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
-            let mut visible_bucket_infos = Vec::new();
-            for info in bucket_infos {
-                if iam_authorization.is_allowed(&info.name, S3Action::ListBucketAction).await
-                    || iam_authorization
-                        .is_allowed(&info.name, S3Action::GetBucketLocationAction)
-                        .await
-                {
-                    visible_bucket_infos.push(info);
-                }
+            if envelope
+                .credentials()
+                .is_none_or(|credentials| credentials.access_key().is_empty())
+            {
+                return Err(rustfs_s3_types::s3_error!(AccessDenied, "Access Denied"));
             }
 
-            if visible_bucket_infos.is_empty() {
+            let pagination =
+                parse_list_buckets_pagination(input.prefix, input.continuation_token, input.max_buckets, input.bucket_region)?;
+            let deployment_region = list_buckets_deployment_region(self.global_region());
+            validate_list_buckets_region(pagination.bucket_region.as_deref(), &deployment_region)?;
+            let iam_authorization = prepare_list_buckets_iam_authorization(&envelope).await?;
+            if iam_authorization.denies_all_without_policy_evaluation() {
+                log_list_buckets_iam_implicit_deny(&envelope)?;
                 return Err(ApiError::access_denied().into());
             }
-            visible_bucket_infos
-        };
+            if iam_authorization.is_list_all_my_buckets_explicitly_denied().await {
+                log_list_buckets_iam_explicit_deny(&envelope)?;
+                return Err(ApiError::access_denied().into());
+            }
+            let bucket_infos = if iam_authorization.is_allowed("", S3Action::ListAllMyBucketsAction).await {
+                store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?
+            } else {
+                log_list_buckets_iam_implicit_deny(&envelope)?;
+                let bucket_infos = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
+                let mut had_buckets = false;
+                let mut visible_bucket_infos = Vec::new();
+                for info in bucket_infos {
+                    if managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name) {
+                        continue;
+                    }
+                    had_buckets = true;
+                    if iam_authorization.is_allowed(&info.name, S3Action::ListBucketAction).await
+                        || iam_authorization
+                            .is_allowed(&info.name, S3Action::GetBucketLocationAction)
+                            .await
+                    {
+                        visible_bucket_infos.push(info);
+                    }
+                }
 
-        let region = self.global_region();
-        list_buckets_page(bucket_infos, input, region.as_ref().map_or(RUSTFS_REGION, Region::as_str))
-    }
-}
+                if !had_buckets {
+                    if !iam_authorization.has_bucket_discovery_potential().await {
+                        return Err(ApiError::access_denied().into());
+                    }
+                } else if visible_bucket_infos.is_empty() {
+                    return Err(ApiError::access_denied().into());
+                }
+                visible_bucket_infos
+            };
 
-fn list_buckets_page(
-    mut visible: Vec<BucketInfo>,
-    input: gateway_dto::ListBucketsInput,
-    region: &str,
-) -> S3Result<gateway_dto::ListBucketsOutput> {
-    const MAX_BUCKETS: i32 = 10_000;
-    let paginated = input.max_buckets.is_some()
-        || input.prefix.is_some()
-        || input.bucket_region.is_some()
-        || input.continuation_token.is_some();
-    let limit = input.max_buckets.unwrap_or(MAX_BUCKETS);
-    if !(1..=MAX_BUCKETS).contains(&limit) {
-        return Err(rustfs_s3_types::s3_error!(InvalidArgument, "max-buckets must be between 1 and 10000"));
-    }
-    let prefix = input.prefix.as_deref().unwrap_or_default();
-    let after = input
-        .continuation_token
-        .as_ref()
-        .map(|token| bucket_listing_marker(token.as_str(), prefix))
-        .transpose()?;
-    let in_region = input.bucket_region.as_deref().is_none_or(|requested| requested == region);
-    visible.retain(|bucket| {
-        in_region
-            && !bucket.name.starts_with(managed::BUCKET_VECTOR_STORAGE_PREFIX)
-            && bucket.name.starts_with(prefix)
-            && after.as_ref().is_none_or(|marker| bucket.name.as_str() > marker.as_str())
-    });
-    let mut continuation_token = None;
-    if paginated {
-        visible.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        let limit = limit as usize;
-        if visible.len() > limit {
-            // Resume by name so deleting the last bucket on a page does not invalidate its cursor.
-            continuation_token = Some(
-                base64_simd::URL_SAFE_NO_PAD
-                    .encode_to_string(visible[limit - 1].name.as_bytes())
-                    .into(),
-            );
-            visible.truncate(limit);
-        }
-    }
-    let buckets = visible
-        .into_iter()
-        .map(|info| {
-            Ok(gateway_dto::Bucket {
-                name: dto_values::stored_bucket_name(&info.name)?,
-                creation_date: dto_values::timestamp(info.created.unwrap_or(time::OffsetDateTime::UNIX_EPOCH)),
-                bucket_region: paginated.then(|| region.to_owned()),
-                ..Default::default()
+            let buckets = bucket_infos
+                .iter()
+                .filter(|info| !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name))
+                .map(|info| {
+                    Ok(gateway_dto::Bucket {
+                        name: dto_values::stored_bucket_name(&info.name)?,
+                        creation_date: dto_values::timestamp(info.created.unwrap_or(time::OffsetDateTime::UNIX_EPOCH)),
+                        bucket_region: pagination.parameterized.then(|| deployment_region.clone()),
+                        ..Default::default()
+                    })
+                })
+                .collect::<rustfs_s3_types::S3Result<_>>()?;
+            let (buckets, continuation_token, prefix) = if pagination.parameterized {
+                page_list_buckets(buckets, &pagination)
+            } else {
+                (buckets, None, None)
+            };
+            Ok(gateway_dto::ListBucketsOutput {
+                buckets,
+                owner: dto_values::owner(),
+                continuation_token: continuation_token.map(OpaqueString::from),
+                prefix,
             })
-        })
-        .collect::<S3Result<_>>()?;
-    Ok(gateway_dto::ListBucketsOutput {
-        buckets,
-        owner: dto_values::owner(),
-        continuation_token,
-        prefix: input.prefix,
-    })
-}
-
-fn bucket_listing_marker(token: &str, prefix: &str) -> S3Result<String> {
-    let invalid = || rustfs_s3_types::s3_error!(InvalidArgument, "Invalid bucket listing continuation token");
-    if token.len() > 1024 {
-        return Err(invalid());
+        }
+        .instrument(tracing::debug_span!("execute_list_buckets"))
+        .boxed()
     }
-    let bytes = base64_simd::URL_SAFE_NO_PAD.decode_to_vec(token).map_err(|_| invalid())?;
-    let name = String::from_utf8(bytes).map_err(|_| invalid())?;
-    if !name.starts_with(prefix) || dto_values::stored_bucket_name(&name).is_err() {
-        return Err(invalid());
-    }
-    Ok(name)
 }
 
 #[cfg(test)]
 mod tests {
-    fn bucket_infos(names: &[&str]) -> Vec<super::BucketInfo> {
-        names
-            .iter()
-            .map(|&name| super::BucketInfo {
-                name: name.to_owned(),
-                ..Default::default()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn list_buckets_page_filters_before_limiting_and_resumes_after_a_deleted_marker() {
-        use super::{gateway_dto::ListBucketsInput, list_buckets_page};
-        let input = ListBucketsInput {
-            max_buckets: Some(2),
-            prefix: Some("test-".into()),
-            bucket_region: Some("us-east-1".into()),
-            ..Default::default()
-        };
-        let first =
-            list_buckets_page(bucket_infos(&["test-c", "other", "test-a", "test-b"]), input.clone(), "us-east-1").unwrap();
-        assert_eq!(
-            first.buckets.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(),
-            ["test-a", "test-b"]
-        );
-        assert!(
-            first
-                .buckets
-                .iter()
-                .all(|bucket| bucket.bucket_region.as_deref() == Some("us-east-1"))
-        );
-        assert_eq!(first.prefix, input.prefix);
-        let token = first.continuation_token.expect("more buckets");
-        assert_ne!(token.as_str(), "test-b");
-        let next = ListBucketsInput {
-            continuation_token: Some(token),
-            ..input
-        };
-        let last = list_buckets_page(bucket_infos(&["test-c", "test-a", "other"]), next, "us-east-1").unwrap();
-        assert_eq!(last.buckets.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(), ["test-c"]);
-        assert!(last.continuation_token.is_none());
-    }
-
-    #[test]
-    fn list_buckets_page_keeps_the_unpaginated_shape_and_filters_the_region() {
-        use super::{gateway_dto::ListBucketsInput, list_buckets_page};
-        let names = ["visible", "rustfs-v-hidden"];
-        let ordinary = list_buckets_page(bucket_infos(&names), ListBucketsInput::default(), "us-west-2").unwrap();
-        assert_eq!(ordinary.buckets.len(), 1);
-        assert_eq!(ordinary.buckets[0].name.as_str(), "visible");
-        assert!(
-            ordinary.buckets[0].bucket_region.is_none() && ordinary.continuation_token.is_none() && ordinary.prefix.is_none()
-        );
-        let elsewhere = ListBucketsInput {
-            bucket_region: Some("us-east-1".into()),
-            ..Default::default()
-        };
-        assert!(
-            list_buckets_page(bucket_infos(&names), elsewhere, "us-west-2")
-                .unwrap()
-                .buckets
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn list_buckets_page_uses_the_default_limit_only_for_paginated_requests() {
-        use super::{BucketInfo, gateway_dto::ListBucketsInput, list_buckets_page};
-        let names = (0..10_001)
-            .map(|n| BucketInfo {
-                name: format!("bucket-{n:05}"),
-                ..Default::default()
-            })
-            .collect::<Vec<_>>();
-        let ordinary = list_buckets_page(names.clone(), ListBucketsInput::default(), "us-east-1").unwrap();
-        assert_eq!(ordinary.buckets.len(), 10_001);
-        assert!(ordinary.continuation_token.is_none());
-        let filtered = ListBucketsInput {
-            prefix: Some("bucket-".into()),
-            ..Default::default()
-        };
-        let page = list_buckets_page(names, filtered, "us-east-1").unwrap();
-        assert_eq!(page.buckets.len(), 10_000);
-        assert!(page.continuation_token.is_some());
-    }
-
-    #[test]
-    fn list_buckets_page_rejects_invalid_limits_and_cursors() {
-        use super::{S3ErrorCode, bucket_listing_marker, gateway_dto::ListBucketsInput, list_buckets_page};
-        for limit in [-1, 0, 10_001] {
-            let input = ListBucketsInput {
-                max_buckets: Some(limit),
-                ..Default::default()
-            };
-            let error = list_buckets_page(Vec::new(), input, "us-east-1").unwrap_err();
-            assert_eq!(error.code(), &S3ErrorCode::InvalidArgument);
-        }
-        let other_prefix = base64_simd::URL_SAFE_NO_PAD.encode_to_string(b"other");
-        for token in ["", "%", &"A".repeat(1025), &other_prefix] {
-            assert_eq!(bucket_listing_marker(token, "test-").unwrap_err().code(), &S3ErrorCode::InvalidArgument);
-        }
-    }
-
-    proptest::proptest! {
-        #[test]
-        fn list_buckets_page_cursor_round_trips_stored_bucket_names(suffix in "[a-z0-9]{1,40}", arbitrary in ".{0,160}") {
-            let name = format!("test-{suffix}");
-            let token = base64_simd::URL_SAFE_NO_PAD.encode_to_string(name.as_bytes());
-            proptest::prop_assert_eq!(super::bucket_listing_marker(&token, "test-").unwrap(), name);
-            if let Ok(name) = super::bucket_listing_marker(&arbitrary, "") {
-                proptest::prop_assert!(super::dto_values::stored_bucket_name(&name).is_ok());
-                proptest::prop_assert_eq!(base64_simd::URL_SAFE_NO_PAD.encode_to_string(name.as_bytes()), arbitrary);
-            }
-        }
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn managed_bucket_config_mutation_retains_locks_after_caller_cancellation() {
@@ -1778,6 +1823,130 @@ mod tests {
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
     }
 
+    fn listed_bucket(name: &str) -> gateway_dto::Bucket {
+        gateway_dto::Bucket {
+            name: rustfs_gateway_types::BucketName::new(name).expect("valid bucket name"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn list_buckets_pagination_rejects_out_of_range_max_buckets() {
+        for value in [0, -1, LIST_BUCKETS_MAX + 1] {
+            let error = parse_list_buckets_pagination(None, None, Some(value), None).expect_err("invalid max-buckets");
+            assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn list_buckets_pagination_decodes_and_validates_the_continuation_token() {
+        let token = encode_list_objects_v2_continuation_token("bucket-b");
+        let params = parse_list_buckets_pagination(None, Some(OpaqueString::from(token)), None, None).expect("valid token");
+        assert!(params.parameterized);
+        assert_eq!(params.start_after.as_deref(), Some("bucket-b"));
+
+        let empty =
+            parse_list_buckets_pagination(None, Some(OpaqueString::from("")), None, None).expect("empty token is ignored");
+        assert!(!empty.parameterized);
+        assert_eq!(empty.start_after, None);
+
+        let error =
+            parse_list_buckets_pagination(None, Some(OpaqueString::from("not-base64")), None, None).expect_err("invalid token");
+        assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn list_buckets_region_filter_is_parameterized_and_validates_the_endpoint_region() {
+        let params =
+            parse_list_buckets_pagination(None, None, None, Some(RUSTFS_REGION.to_owned())).expect("valid region filter");
+        assert!(params.parameterized);
+        assert_eq!(params.bucket_region.as_deref(), Some(RUSTFS_REGION));
+
+        let unfiltered = parse_list_buckets_pagination(None, None, None, None).expect("no region filter");
+        assert!(!unfiltered.parameterized);
+
+        assert!(validate_list_buckets_region(None, RUSTFS_REGION).is_ok());
+        assert!(validate_list_buckets_region(Some(RUSTFS_REGION), RUSTFS_REGION).is_ok());
+        let upper = RUSTFS_REGION.to_ascii_uppercase();
+        assert!(validate_list_buckets_region(Some(upper.as_str()), RUSTFS_REGION).is_ok());
+
+        let wrong = validate_list_buckets_region(Some("eu-west-1"), RUSTFS_REGION).expect_err("wrong endpoint region");
+        assert_eq!(wrong.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+        let invalid = validate_list_buckets_region(Some("not a region"), RUSTFS_REGION).expect_err("invalid region");
+        assert_eq!(invalid.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn list_buckets_pagination_sorts_prefixes_pages_and_emits_the_next_token() {
+        let buckets = vec![
+            listed_bucket("delta"),
+            listed_bucket("alpha"),
+            listed_bucket("beta"),
+            listed_bucket("alpine"),
+        ];
+        let params = ListBucketsPagination {
+            prefix: Some("al".into()),
+            max_buckets: 1,
+            start_after: None,
+            bucket_region: None,
+            parameterized: true,
+        };
+        let (page, token, prefix) = page_list_buckets(buckets, &params);
+        assert_eq!(page.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(), vec!["alpha"]);
+        assert_eq!(prefix.as_deref(), Some("al"));
+        assert_eq!(token, Some(encode_list_objects_v2_continuation_token("alpha")));
+
+        let next = ListBucketsPagination {
+            prefix: Some("al".into()),
+            max_buckets: 1,
+            start_after: Some("alpha".into()),
+            bucket_region: None,
+            parameterized: true,
+        };
+        let (page, token, _) = page_list_buckets(vec![listed_bucket("alpine"), listed_bucket("alpha")], &next);
+        assert_eq!(page.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(), vec!["alpine"]);
+        assert!(token.is_none());
+    }
+
+    #[test]
+    fn list_buckets_pagination_omits_the_token_when_the_page_is_exact() {
+        let params = ListBucketsPagination {
+            prefix: None,
+            max_buckets: 2,
+            start_after: None,
+            bucket_region: None,
+            parameterized: true,
+        };
+        let (page, token, _) = page_list_buckets(vec![listed_bucket("bravo"), listed_bucket("alpha")], &params);
+        assert_eq!(page.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(), vec!["alpha", "bravo"]);
+        assert!(token.is_none());
+    }
+
+    struct LegacyDiskBucketGuard {
+        disk_paths: Vec<std::path::PathBuf>,
+        bucket: String,
+    }
+
+    impl Drop for LegacyDiskBucketGuard {
+        fn drop(&mut self) {
+            for disk_path in &self.disk_paths {
+                let _ = std::fs::remove_dir_all(disk_path.join(&self.bucket));
+            }
+        }
+    }
+
+    async fn seed_legacy_general_rustfs_v_bucket() -> LegacyDiskBucketGuard {
+        let (disk_paths, _) = crate::app::gating_test_env::shared_gating_ecstore_and_disk_paths().await;
+        let bucket = format!("rustfs-v-legacy-{}", uuid::Uuid::new_v4());
+        assert!(!managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket));
+        for disk_path in &disk_paths {
+            tokio::fs::create_dir_all(disk_path.join(&bucket))
+                .await
+                .expect("seed pre-existing non-canonical rustfs-v-* directory");
+        }
+        LegacyDiskBucketGuard { disk_paths, bucket }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn execute_list_buckets_hides_managed_storage_from_owner() {
@@ -1790,6 +1959,7 @@ mod tests {
             .make_bucket(&general, &MakeBucketOptions::default())
             .await
             .expect("ordinary bucket");
+        let legacy = seed_legacy_general_rustfs_v_bucket().await;
         let mut extensions = http::Extensions::new();
         extensions.insert(ReqInfo {
             cred: Some(rustfs_credentials::Credentials {
@@ -1820,11 +1990,122 @@ mod tests {
             .expect("owner bucket listing");
         assert!(output.buckets.iter().any(|bucket| bucket.name.as_str() == general));
         assert!(
+            output.buckets.iter().any(|bucket| bucket.name.as_str() == legacy.bucket),
+            "pre-existing non-canonical rustfs-v-* general bucket must remain visible in ListBuckets"
+        );
+        assert!(
             output
                 .buckets
                 .iter()
                 .all(|bucket| bucket.name.as_str() != access.bucket().storage_bucket_id().as_str())
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn execute_list_buckets_validates_bucket_region_against_the_endpoint() {
+        crate::app::gating_test_env::shared_gating_ambient().await;
+        let (request, _access, store, _reset) = crate::app::object::managed_request_fixture().await;
+        let server = request.server_context().expect("server context").clone();
+        let context = server.installed_app_context().expect("installed context");
+        let general = format!("general-region-{}", uuid::Uuid::new_v4().simple());
+        store
+            .make_bucket(&general, &MakeBucketOptions::default())
+            .await
+            .expect("ordinary bucket");
+
+        let envelope = || {
+            let mut extensions = http::Extensions::new();
+            extensions.insert(ReqInfo {
+                cred: Some(rustfs_credentials::Credentials {
+                    access_key: "managed-list-owner".into(),
+                    ..Default::default()
+                }),
+                is_owner: true,
+                ..Default::default()
+            });
+            extensions.insert(server.clone());
+            RequestEnvelope::from_parts(
+                crate::app::RequestHead {
+                    method: Method::GET,
+                    uri: http::Uri::from_static("/"),
+                    headers: http::HeaderMap::new(),
+                    credentials: Some(
+                        crate::app::RequestCredentials::new("managed-list-owner".into(), "managed-list-test-secret".into(), None)
+                            .expect("nonempty test secret"),
+                    ),
+                    region: None,
+                    service: None,
+                },
+                extensions,
+            )
+        };
+
+        let usecase = DefaultBucketUsecase::with_context(Some(context));
+        let deployment_region = usecase
+            .global_region()
+            .map_or_else(|| RUSTFS_REGION.to_owned(), |region| region.to_string());
+        let matching = usecase
+            .execute_list_buckets(
+                envelope(),
+                gateway_dto::ListBucketsInput {
+                    bucket_region: Some(deployment_region.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("matching region listing");
+        assert!(matching.buckets.iter().any(|bucket| bucket.name.as_str() == general));
+        assert!(matching.continuation_token.is_none());
+        assert!(matching.prefix.is_none());
+        assert!(
+            matching
+                .buckets
+                .iter()
+                .all(|bucket| bucket.bucket_region.as_deref() == Some(deployment_region.as_str())),
+            "a parameterized listing carries the deployment region on every bucket"
+        );
+
+        let unpaginated = usecase
+            .execute_list_buckets(envelope(), gateway_dto::ListBucketsInput::default())
+            .await
+            .expect("unparameterized listing");
+        assert!(unpaginated.buckets.iter().any(|bucket| bucket.name.as_str() == general));
+        assert!(
+            unpaginated.buckets.iter().all(|bucket| bucket.bucket_region.is_none()),
+            "an unparameterized listing omits the per-bucket region"
+        );
+
+        let upper = usecase
+            .execute_list_buckets(
+                envelope(),
+                gateway_dto::ListBucketsInput {
+                    bucket_region: Some(deployment_region.to_ascii_uppercase()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("uppercase endpoint region listing");
+        assert!(upper.buckets.iter().any(|bucket| bucket.name.as_str() == general));
+        assert!(
+            upper
+                .buckets
+                .iter()
+                .all(|bucket| bucket.bucket_region.as_deref() == Some(deployment_region.as_str())),
+            "the canonical deployment region is reported for an uppercase request"
+        );
+
+        let wrong = usecase
+            .execute_list_buckets(
+                envelope(),
+                gateway_dto::ListBucketsInput {
+                    bucket_region: Some(format!("not-{deployment_region}")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("a different endpoint region is rejected");
+        assert_eq!(wrong.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
     }
 
     #[test]
@@ -2149,6 +2430,7 @@ mod tests {
             .unwrap();
         let general = format!("general-{}", uuid::Uuid::new_v4().simple());
         store.make_bucket(&general, &MakeBucketOptions::default()).await.unwrap();
+        let legacy = seed_legacy_general_rustfs_v_bucket().await;
         let listed = usecase
             .list_managed_buckets(first.account_namespace_id(), first.region())
             .await
@@ -2163,6 +2445,7 @@ mod tests {
         for (identity, snapshot) in &listed {
             assert_eq!(identity.kind(), BucketKind::Vector);
             assert_ne!(identity.storage_bucket_id().as_str(), general);
+            assert_ne!(identity.storage_bucket_id().as_str(), legacy.bucket);
             snapshot.validate_bucket_handle(identity).unwrap();
             assert_eq!(snapshot.name, identity.storage_bucket_id().as_str());
         }

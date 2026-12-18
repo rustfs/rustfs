@@ -31,7 +31,7 @@
 ## generate code
 
 ```
-cargo run --bin gproto
+cargo run -p rustfs-protos --features codegen --bin gproto
 ```
 
 ## 📚 Documentation

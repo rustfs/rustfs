@@ -17,7 +17,7 @@ TOOLCHAIN = Path(__file__).resolve().parents[1] / 'rust-toolchain.toml'
 LOCK = 'version = 3\n\n[[package]]\nname = "rustfs"\nversion = "0.1.0"\n'
 
 
-def write_package(root: Path, features: str, source: str = guard.BOUNDARIES[0].source) -> None:
+def write_package(root: Path, features: str, source: str = GATEWAY.source) -> None:
     (root / 'Cargo.toml').write_text(
         '[package]\nname = "rustfs"\nversion = "0.1.0"\nedition = "2021"\n'
         '[lib]\npath = "' + source + '"\n'
@@ -28,6 +28,32 @@ def write_package(root: Path, features: str, source: str = guard.BOUNDARIES[0].s
     (root / TOOLCHAIN.name).write_text(TOOLCHAIN.read_text())
 
 
+def write_workspace_with_connect(root: Path, rustfs_features: str, connect_features: str) -> None:
+    (root / 'Cargo.toml').write_text(
+        '[workspace]\nmembers = ["rustfs", "crates/connect"]\nresolver = "2"\n'
+    )
+    (root / 'rustfs').mkdir(parents=True, exist_ok=True)
+    (root / 'rustfs' / 'src').mkdir(parents=True, exist_ok=True)
+    (root / 'rustfs' / 'src' / 'lib.rs').write_text('pub use rustfs_connect;\n')
+    (root / 'rustfs' / 'Cargo.toml').write_text(
+        '[package]\nname = "rustfs"\nversion = "0.1.0"\nedition = "2021"\n'
+        '[dependencies]\nrustfs-connect = { path = "../crates/connect" }\n'
+        '[features]\n' + rustfs_features + '\n'
+    )
+    (root / 'crates' / 'connect').mkdir(parents=True, exist_ok=True)
+    (root / 'crates' / 'connect' / 'Cargo.toml').write_text(
+        '[package]\nname = "rustfs-connect"\nversion = "0.1.0"\nedition = "2021"\n'
+        '[lib]\npath = "src/registration.rs"\n'
+        '[features]\n' + connect_features + '\n'
+    )
+    (root / 'Cargo.lock').write_text(
+        'version = 3\n\n'
+        '[[package]]\nname = "rustfs"\nversion = "0.1.0"\ndependencies = [\n "rustfs-connect",\n]\n\n'
+        '[[package]]\nname = "rustfs-connect"\nversion = "0.1.0"\n'
+    )
+    (root / TOOLCHAIN.name).write_text(TOOLCHAIN.read_text())
+
+
 class ReleaseBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -35,7 +61,7 @@ class ReleaseBoundaryTests(unittest.TestCase):
         source = self.root / CONNECT.source
         source.parent.mkdir(parents=True)
         source.write_text('// header\ncompile_error!("' + CONNECT.message + '");\n')
-        self.diagnostic = {"reason": "compiler-message", "target": {"name": "rustfs", "kind": ["lib"]},
+        self.diagnostic = {"reason": "compiler-message", "target": {"name": CONNECT.target, "kind": ["lib"]},
                            "message": {"level": "error", "message": CONNECT.message, "code": None,
                                        "spans": [{"file_name": CONNECT.source, "is_primary": True, "line_start": 2, "line_end": 2}]}}
         self.addCleanup(self.temp.cleanup)
@@ -108,7 +134,11 @@ class ReleaseBoundaryTests(unittest.TestCase):
                     self.assertEqual(guard.check_features(self.root, (GATEWAY,)), 1)
 
     def test_real_cargo_release_boundary(self):
-        write_package(self.root, CONNECT.feature + ' = []')
+        write_workspace_with_connect(
+            self.root,
+            f'{CONNECT.feature} = ["{CONNECT.package}/{CONNECT.feature}"]',
+            f'{CONNECT.feature} = []',
+        )
         condition = '#[cfg(all(feature = "' + CONNECT.feature + '", not(debug_assertions)))]\n'
         cases = (
             ('expected rejection', condition + 'compile_error!("' + CONNECT.message + '");\n', 0),

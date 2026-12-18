@@ -22,6 +22,7 @@ pub use rustfs_lifecycle::{
 
 pub fn object_opts_from_object_info(oi: &ObjectInfo) -> ObjectOpts {
     ObjectOpts {
+        hourly_logical_size: None,
         name: oi.name.clone(),
         user_tags: (*oi.user_tags).clone(),
         mod_time: oi.mod_time,

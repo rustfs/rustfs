@@ -6,11 +6,19 @@
 
 RustFS speaks plain S3 over HTTP/1.1 and HTTP/2. Most proxy problems are not RustFS storage bugs: if the same request works directly against `:9000`, the fault is in proxy/CDN request forwarding. Use the checklist below to find which forwarding behavior broke.
 
+## Embedded Console
+
+When publishing only the Console, forward its entire origin to the configured Console listener (default TCP port 9001), including the root path and bucket paths. The default embedded Console uses that origin for S3 requests, uploads, previews and presigned downloads. These requests use the normal S3 authentication and bucket policies. The Console listener sandboxes object content and serves executable media types as binary downloads. Use the S3 listener for applications that need the original HTTP representation of every object type.
+
 ## Experimental HTTP/3
 
 Build with `cargo build -p rustfs --features http3` and set `RUSTFS_HTTP3_ENABLE=true` together with `RUSTFS_TLS_PATH`. HTTP/3 listens on UDP at the S3 listener's TCP address and port. Allow UDP through your firewall or proxy; clients must explicitly support HTTP/3. The console and internode RPC remain on TCP. HTTP/3 uses TLS 1.3 with `h3` ALPN, disables early data and connection migration, and follows the existing certificate reload settings.
 
 The external request stack is shared with TCP, including readiness, Keystone authentication, trusted proxy validation, rate limiting, CORS, and response compatibility. `RUSTFS_API_MAX_CONNECTIONS` bounds each transport listener separately; a value of `0` disables this cap. HTTP/3 refuses excess connections before their handshake. `RUSTFS_HTTP_REQUEST_BODY_READ_TIMEOUT` also bounds idle HTTP/3 body reads; unread or timed-out streams are canceled without draining them in a background task. Shutdown allows up to ten seconds for active HTTP/3 requests to finish.
+
+## HTTP/1.1 and HTTP/2 shutdown
+
+`RUSTFS_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT` sets the grace period in seconds for active HTTP/1.1 and HTTP/2 requests on S3 and Console listeners. The default is 10, the maximum is 300, and 0 requests immediate retirement. At expiry, RustFS cancels remaining HTTP tasks and waits up to one additional second for their joins. If TLS hot reload is enabled, a pending reload may use a further one-second budget. Confirmed forced retirement reports a warning and retains the unclean-shutdown marker for the next startup. Unexpected task failures and unconfirmed retirement still fail shutdown.
 
 ## What RustFS requires from the proxy
 

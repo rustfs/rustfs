@@ -14,17 +14,19 @@
 
 //! The gateway operations of migration batch C (rustfs/backlog#2765): GetObject, HeadObject and GetObjectAttributes.
 
-use super::{OpRow, Served, preserve_opaque_header, resp, row};
+use super::{OpRow, Served, bucket_engine, preserve_opaque_header, resp, row};
 use crate::app::object_usecase::{
     DefaultObjectUsecase, GetObjectAttributesFields, GetObjectAttributesOutputFacts, GetObjectBody, GetObjectOutputFacts,
     HeadObjectOutputFacts, ResponseEtag,
 };
 use crate::app::{Answered, RequestEnvelope};
+use crate::bucket_engine::dispatch::bound_bucket;
 use crate::runtime_sources::AppContext;
 use crate::server::gateway_stack::EarlyAuthHandoff;
 use crate::storage_api::server::http::access::access_owned::object_read::{
     authorize_get_object, authorize_get_object_attributes, authorize_head_object, finish_early_authorized_read,
 };
+use futures::future::BoxFuture;
 use rustfs_gateway::{Req, Resp, dto};
 use rustfs_s3_ops::S3Operation;
 use rustfs_s3_types::{S3ErrorCode, S3Result, s3_error};
@@ -39,75 +41,44 @@ pub(super) const ROWS: &[OpRow] = &[
 
 impl Served for dto::HeadObject {
     const METRIC: S3Operation = S3Operation::HeadObject;
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        let server_ctx = envelope
-            .server_context()
-            .cloned()
-            .ok_or_else(|| s3_error!(InternalError, "server context is missing"))?;
-        let bucket = input.bucket.as_str();
-        let key = input.key.as_str();
-        let version_id = input.version_id.as_deref();
-        if get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() != Some("true")
-            && let Some(source_generation) =
-                request
-                    .context()
-                    .transport_extensions()
-                    .get::<EarlyAuthHandoff>()
-                    .and_then(|handoff| {
-                        handoff.take_authorized_read(Arc::as_ptr(&server_ctx) as usize, Self::NAME, bucket, key, version_id)
-                    })
-        {
-            return finish_early_authorized_read(envelope, bucket, key, version_id, source_generation);
-        }
-        authorize_head_object(&server_ctx, envelope, bucket, key, version_id).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            let server_ctx = envelope
+                .server_context()
+                .cloned()
+                .ok_or_else(|| s3_error!(InternalError, "server context is missing"))?;
+            let bucket = input.bucket.as_str();
+            let key = input.key.as_str();
+            let version_id = input.version_id.as_deref();
+            if get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() != Some("true")
+                && let Some(source_generation) =
+                    request
+                        .context()
+                        .transport_extensions()
+                        .get::<EarlyAuthHandoff>()
+                        .and_then(|handoff| {
+                            handoff.take_authorized_read(Arc::as_ptr(&server_ctx) as usize, Self::NAME, bucket, key, version_id)
+                        })
+            {
+                return finish_early_authorized_read(envelope, bucket, key, version_id, source_generation);
+            }
+            authorize_head_object(&server_ctx, envelope, bucket, key, version_id).await
+        })
     }
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let preserve_content_type = request.input().response_content_type.is_none();
-        let result = DefaultObjectUsecase::with_context(context)
-            .execute_head_object(envelope, request.into_input())
-            .await
-            .map(|mut answered| {
-                preserve_opaque_header(
-                    &mut answered.headers,
-                    http::header::CONTENT_TYPE,
-                    answered.output.dto.content_type.as_deref().filter(|_| preserve_content_type),
-                );
-                answered
-            });
-        head_result(result)
-    }
-}
 
-impl Served for dto::GetObject {
-    const METRIC: S3Operation = S3Operation::GetObject;
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        let server_ctx = envelope
-            .server_context()
-            .cloned()
-            .ok_or_else(|| s3_error!(InternalError, "server context is missing"))?;
-        let bucket = input.bucket.as_str();
-        let key = input.key.as_str();
-        let version_id = input.version_id.as_deref();
-        if let Some(source_generation) = request
-            .context()
-            .transport_extensions()
-            .get::<EarlyAuthHandoff>()
-            .and_then(|handoff| {
-                handoff.take_authorized_read(Arc::as_ptr(&server_ctx) as usize, Self::NAME, bucket, key, version_id)
-            })
-        {
-            return finish_early_authorized_read(envelope, bucket, key, version_id, source_generation);
-        }
-        authorize_get_object(&server_ctx, envelope, bucket, key, version_id).await
-    }
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let log_error = super::error::object_error_logger("GetObject", request.context().transport_extensions().clone());
-        let preserve_content_type = request.input().response_content_type.is_none();
-        let result = get_result(
-            DefaultObjectUsecase::with_context(context)
-                .execute_gateway_get_object(envelope, request.into_input())
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+                return bucket_engine::head_object(&bound, &envelope, request.into_input()).await;
+            }
+            let preserve_content_type = request.input().response_content_type.is_none();
+            let result = DefaultObjectUsecase::with_context(context)
+                .execute_head_object(envelope, request.into_input())
                 .await
                 .map(|mut answered| {
                     preserve_opaque_header(
@@ -116,44 +87,110 @@ impl Served for dto::GetObject {
                         answered.output.dto.content_type.as_deref().filter(|_| preserve_content_type),
                     );
                     answered
-                }),
-        );
-        result.inspect_err(log_error)
+                });
+            head_result(result)
+        })
+    }
+}
+
+impl Served for dto::GetObject {
+    const METRIC: S3Operation = S3Operation::GetObject;
+
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            let server_ctx = envelope
+                .server_context()
+                .cloned()
+                .ok_or_else(|| s3_error!(InternalError, "server context is missing"))?;
+            let bucket = input.bucket.as_str();
+            let key = input.key.as_str();
+            let version_id = input.version_id.as_deref();
+            if let Some(source_generation) =
+                request
+                    .context()
+                    .transport_extensions()
+                    .get::<EarlyAuthHandoff>()
+                    .and_then(|handoff| {
+                        handoff.take_authorized_read(Arc::as_ptr(&server_ctx) as usize, Self::NAME, bucket, key, version_id)
+                    })
+            {
+                return finish_early_authorized_read(envelope, bucket, key, version_id, source_generation);
+            }
+            authorize_get_object(&server_ctx, envelope, bucket, key, version_id).await
+        })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+                return bucket_engine::get_object(&bound, &envelope, request.into_input()).await;
+            }
+            let log_error = super::error::object_error_logger("GetObject", request.context().transport_extensions().clone());
+            let preserve_content_type = request.input().response_content_type.is_none();
+            let result = get_result(
+                DefaultObjectUsecase::with_context(context)
+                    .execute_gateway_get_object(envelope, request.into_input())
+                    .await
+                    .map(|mut answered| {
+                        preserve_opaque_header(
+                            &mut answered.headers,
+                            http::header::CONTENT_TYPE,
+                            answered.output.dto.content_type.as_deref().filter(|_| preserve_content_type),
+                        );
+                        answered
+                    }),
+            );
+            result.inspect_err(log_error)
+        })
     }
 }
 
 impl Served for dto::GetObjectAttributes {
     const METRIC: S3Operation = S3Operation::GetObjectAttributes;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        authorize_get_object_attributes(envelope, input.bucket.as_str(), input.key.as_str(), input.version_id.as_deref()).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            authorize_get_object_attributes(envelope, input.bucket.as_str(), input.key.as_str(), input.version_id.as_deref())
+                .await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let input = request.into_input();
-        let fields = GetObjectAttributesFields {
-            bucket: input.bucket.as_str().to_owned(),
-            key: input.key.as_str().to_owned(),
-            version_id: input.version_id,
-            object_attributes: input
-                .object_attributes
-                .into_iter()
-                .map(|name| name.as_str().to_owned())
-                .collect(),
-            max_parts: input.max_parts,
-            part_number_marker: input.part_number_marker,
-            sse_customer_key: input.sse_customer_key.map(|key| key.expose_secret().to_owned()),
-            sse_customer_key_md5: input.sse_customer_key_md5,
-        };
-        let Answered { output, status, headers } = DefaultObjectUsecase::with_context(context)
-            .execute_get_object_attributes(envelope, fields)
-            .await?;
-        Ok(resp::<Self>(Answered {
-            output: attributes_output(output)?,
-            status,
-            headers,
-        }))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let fields = GetObjectAttributesFields {
+                bucket: input.bucket.as_str().to_owned(),
+                key: input.key.as_str().to_owned(),
+                version_id: input.version_id,
+                object_attributes: input
+                    .object_attributes
+                    .into_iter()
+                    .map(|name| name.as_str().to_owned())
+                    .collect(),
+                max_parts: input.max_parts,
+                part_number_marker: input.part_number_marker,
+                sse_customer_key: input.sse_customer_key.map(|key| key.expose_secret().to_owned()),
+                sse_customer_key_md5: input.sse_customer_key_md5,
+            };
+            let Answered { output, status, headers } = DefaultObjectUsecase::with_context(context)
+                .execute_get_object_attributes(envelope, fields)
+                .await?;
+            Ok(resp::<Self>(Answered {
+                output: attributes_output(output)?,
+                status,
+                headers,
+            }))
+        })
     }
 }
 
@@ -238,6 +275,8 @@ pub(super) fn get_response(answered: Answered<GetObjectOutputFacts>) -> S3Result
         status,
         mut headers,
     } = answered;
+    // Keep implicit range status at the wire edge and leave the typed answer unchanged.
+    let status = status.or_else(|| output.range_status());
     insert_etag(&mut headers, output.etag)
         .map_err(|_| s3_error!(InternalError, "We encountered an internal error. Please try again."))?;
     preserve_opaque_header(&mut headers, AMZ_EXPIRATION, output.dto.expiration.as_ref().map(AsRef::as_ref));
@@ -249,8 +288,6 @@ pub(super) fn get_response(answered: Answered<GetObjectOutputFacts>) -> S3Result
                 .map_err(|_| s3_error!(InternalError, "Invalid GetObject body capabilities")),
         })
         .transpose()?;
-    // Range encoding follows use-case completion; the legacy typed answer has no override.
-    let status = status.or_else(|| output.dto.content_range.as_ref().map(|_| http::StatusCode::PARTIAL_CONTENT));
     Ok(resp::<dto::GetObject>(Answered {
         output: output.dto,
         status,

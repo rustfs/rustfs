@@ -18,15 +18,17 @@ default = ["core", "s3-select"]
 core = [
     "dep:rustfs-ecstore",
     "dep:rustfs-filemeta",
+    "dep:rustfs-heal",
     "dep:rustfs-kms",
     "dep:rustfs-lifecycle",
     "dep:rustfs-notify",
     "dep:rustfs-policy",
+    "rustfs-replication",
     "dep:rustfs-rio",
-    "dep:rustfs-storage-api",
     "dep:rustfs-security-governance",
     "dep:rustfs-signer",
     "dep:rustfs-sse",
+    "dep:rustfs-storage-api",
     "dep:rustfs-utils",
 ]
 s3-select = ["dep:rustfs-s3select-api", "dep:rustfs-s3select-query"]
@@ -35,27 +37,34 @@ s3-select = ["dep:rustfs-s3select-api", "dep:rustfs-s3select-query"]
 arbitrary = { version = "1", features = ["derive"] }
 bytes = "1.12.2"
 http = "1.6.0"
+http-body-util = "0.1"
+hyper = { version = "=1.13.1" }
+hyper-util = { version = "0.1.21", features = ["server-auto", "tokio"] }
 jiff = { version = "1.0.2", features = ["serde"] }
 libfuzzer-sys = "0.4"
 quick-xml = { version = "0.42.0", features = ["serialize", "serde-types", "encoding"] }
 rustfs-common = { path = "../crates/common" }
 rustfs-concurrency = { path = "../crates/concurrency" }
 rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"], optional = true }
+rustfs-heal = { path = "../crates/heal", features = ["test-util"], optional = true }
 rustfs-heal-contracts = { path = "../crates/heal-contracts" }
+rustfs-io-metrics = { path = "../crates/io-metrics" }
 rustfs-filemeta = { path = "../crates/filemeta", optional = true }
 rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"], optional = true }
 rustfs-lifecycle = { path = "../crates/lifecycle", optional = true }
 rustfs-notify = { path = "../crates/notify", optional = true }
 rustfs-policy = { path = "../crates/policy", optional = true }
+rustfs-replication = { path = "../crates/replication", optional = true }
 rustfs-rio = { path = "../crates/rio", optional = true }
-rustfs-storage-api = { path = "../crates/storage-api", optional = true }
+rustfs-s3-ops = { path = "../crates/s3-ops" }
 rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false, optional = true }
 rustfs-s3select-query = { path = "../crates/s3select-query", default-features = false, optional = true }
 rustfs-security-governance = { path = "../crates/security-governance", optional = true }
 rustfs-signer = { path = "../crates/signer", optional = true }
 rustfs-sse = { path = "../crates/sse", default-features = false, optional = true }
+rustfs-storage-api = { path = "../crates/storage-api", optional = true }
 rustfs-utils = { path = "../crates/utils", features = ["compress", "path", "http"], optional = true }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.1"
 time = { version = "0.3.55", features = ["macros"] }
@@ -65,6 +74,7 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 [patch.crates-io]
 hyper = { path = "../vendor/hyper" }
 nkeys = { path = "../vendor/nkeys" }
+zstd = { path = "../crates/zstd-compat" }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -200,6 +210,14 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_delete_log_record"
+path = "fuzz_targets/fuzz_delete_log_record.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_filemeta_decode"
 path = "fuzz_targets/fuzz_filemeta_decode.rs"
 required-features = ["core"]
@@ -248,9 +266,80 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_compression_stream"
+path = "fuzz_targets/fuzz_compression_stream.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_delete_legacy_ambiguous"
+path = "fuzz_targets/fuzz_delete_legacy_ambiguous.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_delete_metadata_quorum"
+path = "fuzz_targets/fuzz_delete_metadata_quorum.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_erasure_range_decode"
+path = "fuzz_targets/fuzz_erasure_range_decode.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_filemeta_version_history"
+path = "fuzz_targets/fuzz_filemeta_version_history.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lifecycle_version_selection"
+path = "fuzz_targets/fuzz_lifecycle_version_selection.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_list_objects_v1_marker"
 path = "fuzz_targets/fuzz_list_objects_v1_marker.rs"
 required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_multipart_checksum"
+path = "fuzz_targets/fuzz_multipart_checksum.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_multipart_read_ranges"
+path = "fuzz_targets/fuzz_multipart_read_ranges.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_http1_etag"
+path = "fuzz_targets/fuzz_http1_etag.rs"
 test = false
 doc = false
 bench = false
@@ -277,6 +366,29 @@ bench = false
 name = "fuzz_extract_quota"
 path = "fuzz_targets/fuzz_extract_quota.rs"
 required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replication_expired_retention"
+path = "fuzz_targets/replication_expired_retention.rs"
+required-features = ["rustfs-replication"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bucket_resync_status"
+path = "fuzz_targets/bucket_resync_status.rs"
+required-features = ["rustfs-replication"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s3_http_operation_attribution"
+path = "fuzz_targets/s3_http_operation_attribution.rs"
 test = false
 doc = false
 bench = false

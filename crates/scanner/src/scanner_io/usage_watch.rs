@@ -815,13 +815,16 @@ pub(crate) fn bind_usage_watch_to_checkpoint(
                 cache.info.scan_source_trees.clear();
                 cache.info.scan_directory_work = vec![root];
                 cache.info.scan_progress = Some(progress);
+                cache.info.scan_usage_watch = proof.cloned();
             }
         }
     }
-    if cache
-        .info
-        .scan_progress
-        .is_none_or(|progress| progress.started_plan == requested_plan)
+    // A resumed sweep must finish against the watch that covered its prefix.
+    if !cache.has_scan_position()
+        && cache
+            .info
+            .scan_progress
+            .is_none_or(|progress| progress.started_plan == requested_plan)
     {
         cache.info.scan_usage_watch = proof.cloned();
     }

@@ -13,19 +13,19 @@
 // limitations under the License.
 
 use super::{
-    HealManager, MrfConsumerConfig, MrfDurableRepairAnchor, MrfIntent, MrfKind, MrfLegacyRiskAcceptanceRequest, MrfQueueKey,
-    queue_key, submit_mrf_heal_request,
+    HealManager, MrfCheckpointBytes, MrfConsumerConfig, MrfDurableRepairAnchor, MrfIntent, MrfKind,
+    MrfLegacyRiskAcceptanceRequest, MrfQueueKey, journal_record_len, queue_key, submit_mrf_with_receipt,
 };
+use crate::sys::{HealClock as _, HealInstant, HealRuntime};
 use rustfs_common::mrf_channel::{
     MrfDurableAdmissionError, MrfIngressResult, MrfVerifiedRepairDisposition, MrfVerifiedRepairEvent, release_mrf_intent,
     try_rearm_mrf_replay_intent,
 };
 use rustfs_heal_contracts::heal_channel::HealAdmissionResult;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::time::Instant;
+use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_OPERATOR_REASON_BYTES: usize = 1024;
@@ -81,6 +81,14 @@ pub(super) enum ResponsibilityState {
         transaction: Uuid,
         since_ms: u64,
     },
+    // Ambiguous legacy delete residue is preserved on disk for operator
+    // inspection. Replay the active obligation and re-inspect on restart,
+    // including when rolling back to a V1 reader.
+    #[serde(skip)]
+    BlockedDeleteLegacyAmbiguous {
+        bucket_incarnation_id: Uuid,
+        since_ms: u64,
+    },
     SourceAndCurrentGenerationUnknown {
         since_ms: u64,
         next_probe_at_ms: u64,
@@ -118,7 +126,7 @@ impl ResponsibilityState {
 
     fn estimated_bytes(&self) -> usize {
         match self {
-            Self::Active {} | Self::BlockedDeleteGenerationConflict { .. } => 0,
+            Self::Active {} | Self::BlockedDeleteGenerationConflict { .. } | Self::BlockedDeleteLegacyAmbiguous { .. } => 0,
             Self::SourceAndCurrentGenerationUnknown { .. } => 2 * std::mem::size_of::<u64>() + std::mem::size_of::<u32>(),
             Self::HeldUnverifiedLegacy { .. } => std::mem::size_of::<Uuid>() + std::mem::size_of::<u64>(),
             Self::LegacyGenerationUnknown { .. } => std::mem::size_of::<Uuid>() + std::mem::size_of::<u64>(),
@@ -136,6 +144,9 @@ impl ResponsibilityState {
         match self {
             Self::Active {} | Self::SourceAndCurrentGenerationUnknown { .. } => None,
             Self::BlockedDeleteGenerationConflict {
+                bucket_incarnation_id, ..
+            }
+            | Self::BlockedDeleteLegacyAmbiguous {
                 bucket_incarnation_id, ..
             }
             | Self::HeldUnverifiedLegacy {
@@ -159,11 +170,16 @@ impl ResponsibilityState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResponsibilityCheckpoint {
+    #[serde(serialize_with = "serialize_intent_digest")]
     pub intent_digest: [u8; 32],
     pub responsibility_id: Uuid,
     pub source_bucket_incarnation_id: Option<Uuid>,
     pub last_operator_acceptance: Option<MrfOperatorAcceptance>,
     pub state: ResponsibilityState,
+}
+
+fn serialize_intent_digest<S: serde::Serializer>(digest: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(digest)
 }
 
 impl ResponsibilityCheckpoint {
@@ -179,7 +195,8 @@ impl ResponsibilityCheckpoint {
         }
         match &self.state {
             ResponsibilityState::Active {} => true,
-            ResponsibilityState::BlockedDeleteGenerationConflict { .. } => false,
+            ResponsibilityState::BlockedDeleteGenerationConflict { .. }
+            | ResponsibilityState::BlockedDeleteLegacyAmbiguous { .. } => false,
             ResponsibilityState::SourceAndCurrentGenerationUnknown { .. } => self.source_bucket_incarnation_id.is_none(),
             ResponsibilityState::HeldUnverifiedLegacy {
                 bucket_incarnation_id, ..
@@ -223,11 +240,12 @@ struct Responsibility {
     anchor: Option<MrfDurableRepairAnchor>,
     persisted: bool,
     responsibility_id: Uuid,
+    revision: u64,
     source_bucket_incarnation_id: Option<Uuid>,
     last_operator_acceptance: Option<MrfOperatorAcceptance>,
     state: ResponsibilityState,
     retry_queued: bool,
-    next_attempt: Instant,
+    next_attempt: HealInstant,
     // Process-local pacing does not alter the durable proof obligation.
     attempt_in_flight: bool,
     consecutive_unverified_attempts: u32,
@@ -252,7 +270,7 @@ impl Responsibility {
         self.state.is_parked() || self.generation_unobserved()
     }
 
-    fn defer_unverified_attempt(&mut self, now: Instant, base: Duration) {
+    fn defer_unverified_attempt(&mut self, now: HealInstant, base: Duration) {
         self.attempt_in_flight = false;
         self.consecutive_unverified_attempts = self.consecutive_unverified_attempts.saturating_add(1);
         let shift = self.consecutive_unverified_attempts.saturating_sub(1).min(31);
@@ -272,12 +290,12 @@ impl Responsibility {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct HeldAbsenceBacklog {
     pub due: usize,
-    pub oldest_due: Option<Instant>,
+    pub oldest_due: Option<HealInstant>,
 }
 
 /// The state and scope conditions shared by the probe scheduler and the
 /// backlog gauge, so the two cannot drift.
-fn is_held_absence_probe_candidate(entry: &Responsibility, now: Instant) -> bool {
+fn is_held_absence_probe_candidate(entry: &Responsibility, now: HealInstant) -> bool {
     matches!(entry.state, ResponsibilityState::HeldUnverifiedLegacy { .. })
         && entry.intent.kind == MrfKind::PartialWrite
         && entry.intent.scope.is_some()
@@ -306,6 +324,7 @@ fn retirement_source(entry: &Responsibility) -> Option<Uuid> {
 pub(super) struct PartialWriteLifecycleSummary {
     pub held_count: usize,
     pub blocked_delete_generation_count: usize,
+    pub blocked_delete_legacy_ambiguous_count: usize,
     pub legacy_generation_unknown_count: usize,
     pub bucket_incarnation_changed_count: usize,
     pub operator_accepted_count: usize,
@@ -313,10 +332,155 @@ pub(super) struct PartialWriteLifecycleSummary {
     pub oldest_operator_accepted_at_ms: Option<u64>,
 }
 
+// The admission consumer also serves management reads. Keep one ordered
+// ID entry per responsibility so even an empty page never scans the backlog.
+#[derive(Default)]
+struct ResponsibilityIndex {
+    active: BTreeMap<Uuid, PartialWriteKey>,
+    parked: BTreeMap<Uuid, PartialWriteKey>,
+    held_since: BTreeSet<(u64, Uuid)>,
+    accepted_at: BTreeSet<(u64, Uuid)>,
+    blocked_generation: usize,
+    blocked_legacy: usize,
+    generation_unknown: usize,
+    incarnation_changed: usize,
+}
+
+impl ResponsibilityIndex {
+    fn get(&self, id: &Uuid) -> Option<&PartialWriteKey> {
+        self.active.get(id).or_else(|| self.parked.get(id))
+    }
+
+    fn insert(&mut self, entry: &Responsibility, key: PartialWriteKey) {
+        if entry.is_parked() {
+            self.parked.insert(entry.responsibility_id, key);
+            self.track_parked(entry, true);
+        } else {
+            self.active.insert(entry.responsibility_id, key);
+        }
+    }
+
+    fn remove(&mut self, entry: &Responsibility) {
+        if entry.is_parked() {
+            self.parked.remove(&entry.responsibility_id);
+            self.track_parked(entry, false);
+        } else {
+            self.active.remove(&entry.responsibility_id);
+        }
+    }
+
+    fn transition(&mut self, entry: &mut Responsibility, state: ResponsibilityState) {
+        self.remove(entry);
+        entry.revision = entry.revision.wrapping_add(1);
+        entry.state = state;
+        self.insert(entry, PartialWriteKey::new(&entry.intent, entry.source_bucket_incarnation_id));
+    }
+
+    fn track_parked(&mut self, entry: &Responsibility, adding: bool) {
+        let timestamp = |set: &mut BTreeSet<_>, time| {
+            let key = (time, entry.responsibility_id);
+            if adding {
+                set.insert(key);
+            } else {
+                set.remove(&key);
+            }
+        };
+        let count = match &entry.state {
+            ResponsibilityState::HeldUnverifiedLegacy { since_ms, .. } => return timestamp(&mut self.held_since, *since_ms),
+            ResponsibilityState::OperatorAcceptedUnverified { accepted_at_ms, .. } => {
+                return timestamp(&mut self.accepted_at, *accepted_at_ms);
+            }
+            ResponsibilityState::BlockedDeleteGenerationConflict { .. } => &mut self.blocked_generation,
+            ResponsibilityState::BlockedDeleteLegacyAmbiguous { .. } => &mut self.blocked_legacy,
+            ResponsibilityState::BucketIncarnationChanged { .. } => &mut self.incarnation_changed,
+            // An unbound active record is held until its generation is observed.
+            ResponsibilityState::Active {}
+            | ResponsibilityState::LegacyGenerationUnknown { .. }
+            | ResponsibilityState::SourceAndCurrentGenerationUnknown { .. } => &mut self.generation_unknown,
+        };
+        if adding {
+            *count += 1;
+        } else {
+            *count -= 1;
+        }
+    }
+
+    fn summary(&self) -> PartialWriteLifecycleSummary {
+        PartialWriteLifecycleSummary {
+            held_count: self.held_since.len(),
+            blocked_delete_generation_count: self.blocked_generation,
+            blocked_delete_legacy_ambiguous_count: self.blocked_legacy,
+            legacy_generation_unknown_count: self.generation_unknown,
+            bucket_incarnation_changed_count: self.incarnation_changed,
+            operator_accepted_count: self.accepted_at.len(),
+            oldest_unverified_legacy_enqueued_at_ms: self.held_since.first().map(|(time, _)| *time),
+            oldest_operator_accepted_at_ms: self.accepted_at.first().map(|(time, _)| *time),
+        }
+    }
+}
+
 pub(super) struct PendingLifecycleTransition {
+    pub history: Option<super::management::HistoryRecords>,
     pub intent: MrfIntent,
     pub record: ResponsibilityCheckpoint,
-    pub next_attempt: Instant,
+    pub next_attempt: HealInstant,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ResponsibilityCost {
+    resident: usize,
+    checkpoint: MrfCheckpointBytes,
+}
+
+impl ResponsibilityCost {
+    fn new(intent: &MrfIntent, state: &ResponsibilityState, audit: Option<&MrfOperatorAcceptance>) -> Self {
+        // Cover all automatic state transitions, a 32-byte digest encoded as
+        // decimal JSON, UUIDs, maximum-width numbers, and the record separator.
+        const LIFECYCLE_RECORD_RESERVE: usize = 600;
+        const AUDIT_FIELDS_RESERVE: usize = 256;
+        fn audit_bytes(actor: &str, reason: &str, reference: &str) -> usize {
+            // JSON may expand one ASCII control byte to a six-byte escape.
+            AUDIT_FIELDS_RESERVE + 6 * (actor.len() + reason.len() + reference.len())
+        }
+        let mut lifecycle = LIFECYCLE_RECORD_RESERVE;
+        if let ResponsibilityState::OperatorAcceptedUnverified {
+            actor,
+            reason,
+            reference,
+            ..
+        } = state
+        {
+            lifecycle += audit_bytes(actor, reason, reference);
+        }
+        if let Some(audit) = audit {
+            lifecycle += audit_bytes(&audit.actor, &audit.reason, &audit.reference);
+        }
+        Self {
+            resident: PartialWrites::cost_with_state_and_audit(intent, state, audit),
+            checkpoint: MrfCheckpointBytes {
+                journal: journal_record_len(intent),
+                lifecycle,
+            },
+        }
+    }
+
+    fn replace(self, old: Self, new: Self) -> Self {
+        Self {
+            resident: self.resident.saturating_sub(old.resident).saturating_add(new.resident),
+            checkpoint: MrfCheckpointBytes {
+                journal: self
+                    .checkpoint
+                    .journal
+                    .saturating_sub(old.checkpoint.journal)
+                    .saturating_add(new.checkpoint.journal),
+                lifecycle: self
+                    .checkpoint
+                    .lifecycle
+                    .saturating_sub(old.checkpoint.lifecycle)
+                    .saturating_add(new.checkpoint.lifecycle),
+            },
+        }
+    }
 }
 
 /// Durable storage responsibilities have no guaranteed rediscovery producer.
@@ -324,17 +488,27 @@ pub(super) struct PendingLifecycleTransition {
 #[derive(Default)]
 pub(super) struct PartialWrites {
     entries: HashMap<PartialWriteKey, Responsibility>,
+    index: ResponsibilityIndex,
+    pub(super) management_history: super::management::ManagementHistory,
     retry_order: VecDeque<PartialWriteKey>,
     retry_index: HashSet<PartialWriteKey>,
     identity_probe_order: VecDeque<PartialWriteKey>,
     identity_probe_index: HashSet<PartialWriteKey>,
-    retirement_checks: HashMap<BucketGeneration, (Instant, bool)>,
+    retirement_checks: HashMap<BucketGeneration, (HealInstant, bool)>,
     unresolved_generation_candidate: Option<PartialWriteKey>,
     pub(super) pending_lifecycle_transition: Option<PendingLifecycleTransition>,
-    bytes: usize,
+    pub(super) pending_checkpoint: Option<super::PendingCheckpoint>,
+    cost: ResponsibilityCost,
+    pub(super) runtime: HealRuntime,
 }
 
 impl PartialWrites {
+    pub(super) fn with_runtime(runtime: HealRuntime) -> Self {
+        Self {
+            runtime,
+            ..Self::default()
+        }
+    }
     pub(super) fn cost(intent: &MrfIntent) -> usize {
         Self::cost_with_state(intent, &ResponsibilityState::Active {})
     }
@@ -342,7 +516,10 @@ impl PartialWrites {
     pub(super) fn cost_with_state(intent: &MrfIntent, state: &ResponsibilityState) -> usize {
         intent.estimated_bytes()
             + std::mem::size_of::<Responsibility>()
-            + 4 * std::mem::size_of::<PartialWriteKey>()
+            + 5 * std::mem::size_of::<PartialWriteKey>()
+            + std::mem::size_of::<Uuid>()
+            // At most one timestamp index entry, including after parking.
+            + std::mem::size_of::<(u64, Uuid)>()
             + LIFECYCLE_CHECKPOINT_RECORD_OVERHEAD_BYTES
             // Reserve the observation transition before admitting an intent.
             + state.estimated_bytes().max(std::mem::size_of::<Uuid>() + std::mem::size_of::<u64>())
@@ -357,8 +534,8 @@ impl PartialWrites {
             + audit.map_or(0, |audit| audit.actor.len() + audit.reason.len() + audit.reference.len())
     }
 
-    fn entry_cost(entry: &Responsibility) -> usize {
-        Self::cost_with_state_and_audit(&entry.intent, &entry.state, entry.last_operator_acceptance.as_ref())
+    fn entry_cost(entry: &Responsibility) -> ResponsibilityCost {
+        ResponsibilityCost::new(&entry.intent, &entry.state, entry.last_operator_acceptance.as_ref())
     }
 
     #[cfg(test)]
@@ -371,12 +548,24 @@ impl PartialWrites {
         self.admit_with_source_incarnation(intent, None, capacity, byte_budget)
     }
 
+    #[cfg(test)]
     pub(super) fn admit_with_source_incarnation(
+        &mut self,
+        intent: MrfIntent,
+        source_bucket_incarnation_id: Option<Uuid>,
+        capacity: usize,
+        byte_budget: usize,
+    ) -> Result<(), MrfDurableAdmissionError> {
+        self.admit_with_limits(intent, source_bucket_incarnation_id, capacity, byte_budget, MrfCheckpointBytes::UNLIMITED)
+    }
+
+    pub(super) fn admit_with_limits(
         &mut self,
         mut intent: MrfIntent,
         source_bucket_incarnation_id: Option<Uuid>,
         capacity: usize,
         byte_budget: usize,
+        checkpoint_budget: MrfCheckpointBytes,
     ) -> Result<(), MrfDurableAdmissionError> {
         if source_bucket_incarnation_id.is_some_and(|incarnation| incarnation.is_nil()) {
             return Err(MrfDurableAdmissionError::InvalidIdentity);
@@ -388,13 +577,27 @@ impl PartialWrites {
         let previous = self.entries.get(&key);
         let previous_was_held = previous.is_some_and(|entry| entry.is_parked());
         let mut retry_queued = previous.is_some_and(|entry| entry.retry_queued);
-        let old_cost = previous.map_or(0, Self::entry_cost);
-        let next_bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::cost(&intent));
-        if (previous.is_none() && self.entries.len() >= capacity) || next_bytes > byte_budget {
-            return Err(MrfDurableAdmissionError::Full);
-        }
         if previous.is_some_and(|entry| entry.intent.lease == intent.lease) {
             return Ok(());
+        }
+        let old_cost = previous.map_or_else(ResponsibilityCost::default, Self::entry_cost);
+        let next_cost = self
+            .cost
+            .replace(old_cost, ResponsibilityCost::new(&intent, &ResponsibilityState::Active {}, None));
+        let exhausted = if previous.is_none() && self.entries.len() >= capacity {
+            Some("entry_count")
+        } else if next_cost.resident > byte_budget {
+            Some("resident_bytes")
+        } else if next_cost.checkpoint.journal > checkpoint_budget.journal {
+            Some("checkpoint_bytes")
+        } else if next_cost.checkpoint.lifecycle > checkpoint_budget.lifecycle {
+            Some("lifecycle_bytes")
+        } else {
+            None
+        };
+        if let Some(reason) = exhausted {
+            metrics::counter!("rustfs_heal_mrf_durable_capacity_rejected_total", "reason" => reason).increment(1);
+            return Err(MrfDurableAdmissionError::Full);
         }
         if previous.is_none() || (previous_was_held && !retry_queued) {
             if self.retry_index.insert(key.clone()) {
@@ -405,31 +608,35 @@ impl PartialWrites {
         if source_bucket_incarnation_id.is_none() && self.identity_probe_index.insert(key.clone()) {
             self.identity_probe_order.push_back(key.clone());
         }
-        self.entries.insert(
-            key,
-            Responsibility {
-                intent,
-                anchor: None,
-                persisted: false,
-                responsibility_id: Uuid::new_v4(),
-                source_bucket_incarnation_id,
-                last_operator_acceptance: None,
-                state: ResponsibilityState::Active {},
-                retry_queued,
-                next_attempt: Instant::now()
-                    + if source_bucket_incarnation_id.is_none() {
-                        MAX_UNVERIFIED_RETRY_BACKOFF
-                    } else {
-                        Duration::ZERO
-                    },
-                attempt_in_flight: false,
-                consecutive_unverified_attempts: 0,
-                last_identity_probe_result: None,
-                last_identity_probe_at_ms: None,
-                first_unresolved_at_ms: None,
-            },
-        );
-        self.bytes = next_bytes;
+        if let Some(previous) = previous {
+            self.index.remove(previous);
+        }
+        let responsibility_id = self.runtime.gen_uuid_v4();
+        let entry = Responsibility {
+            intent,
+            anchor: None,
+            persisted: false,
+            responsibility_id,
+            revision: 0,
+            source_bucket_incarnation_id,
+            last_operator_acceptance: None,
+            state: ResponsibilityState::Active {},
+            retry_queued,
+            next_attempt: self.runtime.now_instant()
+                + if source_bucket_incarnation_id.is_none() {
+                    MAX_UNVERIFIED_RETRY_BACKOFF
+                } else {
+                    Duration::ZERO
+                },
+            attempt_in_flight: false,
+            consecutive_unverified_attempts: 0,
+            last_identity_probe_result: None,
+            last_identity_probe_at_ms: None,
+            first_unresolved_at_ms: None,
+        };
+        self.index.insert(&entry, key.clone());
+        self.entries.insert(key, entry);
+        self.cost = next_cost;
         Ok(())
     }
 
@@ -438,7 +645,11 @@ impl PartialWrites {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.bytes
+        self.cost.resident
+    }
+
+    pub(super) fn checkpoint_bytes(&self) -> MrfCheckpointBytes {
+        self.cost.checkpoint
     }
 
     pub(super) fn intents(&self) -> impl Iterator<Item = &MrfIntent> {
@@ -454,7 +665,7 @@ impl PartialWrites {
         probe_retirement: bool,
         probe_held: bool,
     ) -> (Option<BucketGeneration>, Option<MrfDurableRepairAnchor>) {
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         let mut due_generation = None;
         let mut held = None;
         let mut generations = HashMap::new();
@@ -526,7 +737,7 @@ impl PartialWrites {
     /// probe, and the oldest scheduled time among them. The scheduler starts at
     /// most one probe per second, so a sustained due count shows probe backlog
     /// rather than records retained by a storage or delete-history check.
-    pub(super) fn held_absence_backlog(&self, now: Instant) -> HeldAbsenceBacklog {
+    pub(super) fn held_absence_backlog(&self, now: HealInstant) -> HeldAbsenceBacklog {
         let mut backlog = HeldAbsenceBacklog::default();
         for entry in self.entries.values() {
             if !entry.persisted {
@@ -576,22 +787,35 @@ impl PartialWrites {
     }
 
     pub(super) fn park_unverified_legacy(&mut self, anchor: &MrfDurableRepairAnchor) -> bool {
+        let since_ms = self.runtime.now_unix_millis();
         self.park(
             anchor,
             ResponsibilityState::HeldUnverifiedLegacy {
                 bucket_incarnation_id: anchor.bucket_incarnation_id,
-                since_ms: unix_now_ms(),
+                since_ms,
             },
         )
     }
 
     pub(super) fn park_delete_generation_conflict(&mut self, anchor: &MrfDurableRepairAnchor, transaction: Uuid) -> bool {
+        let since_ms = self.runtime.now_unix_millis();
         self.park(
             anchor,
             ResponsibilityState::BlockedDeleteGenerationConflict {
                 bucket_incarnation_id: anchor.bucket_incarnation_id,
                 transaction,
-                since_ms: unix_now_ms(),
+                since_ms,
+            },
+        )
+    }
+
+    pub(super) fn park_delete_legacy_ambiguous(&mut self, anchor: &MrfDurableRepairAnchor) -> bool {
+        let since_ms = self.runtime.now_unix_millis();
+        self.park(
+            anchor,
+            ResponsibilityState::BlockedDeleteLegacyAmbiguous {
+                bucket_incarnation_id: anchor.bucket_incarnation_id,
+                since_ms,
             },
         )
     }
@@ -609,64 +833,35 @@ impl PartialWrites {
             return false;
         }
         let old_cost = Self::entry_cost(entry);
-        entry.state = state;
-        self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+        self.index.transition(entry, state);
+        self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
         true
     }
 
     pub(super) fn lifecycle_summary(&self) -> PartialWriteLifecycleSummary {
-        let mut summary = PartialWriteLifecycleSummary::default();
-        for entry in self.entries.values() {
-            match &entry.state {
-                ResponsibilityState::Active {} => {
-                    if entry.generation_unobserved() {
-                        summary.legacy_generation_unknown_count += 1;
-                    }
-                }
-                ResponsibilityState::BlockedDeleteGenerationConflict { .. } => summary.blocked_delete_generation_count += 1,
-                ResponsibilityState::HeldUnverifiedLegacy { since_ms, .. } => {
-                    summary.held_count += 1;
-                    summary.oldest_unverified_legacy_enqueued_at_ms = Some(
-                        summary
-                            .oldest_unverified_legacy_enqueued_at_ms
-                            .map_or(*since_ms, |oldest| oldest.min(*since_ms)),
-                    );
-                }
-                ResponsibilityState::LegacyGenerationUnknown { .. }
-                | ResponsibilityState::SourceAndCurrentGenerationUnknown { .. } => summary.legacy_generation_unknown_count += 1,
-                ResponsibilityState::BucketIncarnationChanged { .. } => summary.bucket_incarnation_changed_count += 1,
-                ResponsibilityState::OperatorAcceptedUnverified { accepted_at_ms, .. } => {
-                    summary.operator_accepted_count += 1;
-                    summary.oldest_operator_accepted_at_ms = Some(
-                        summary
-                            .oldest_operator_accepted_at_ms
-                            .map_or(*accepted_at_ms, |oldest| oldest.min(*accepted_at_ms)),
-                    );
-                }
-            }
-        }
-        summary
+        self.index.summary()
     }
 
     pub(super) fn checkpoint_records(
         &self,
         mut digest_for: impl FnMut(&MrfIntent) -> Option<[u8; 32]>,
     ) -> Vec<ResponsibilityCheckpoint> {
-        self.entries
-            .values()
-            .filter_map(|entry| {
-                Some(ResponsibilityCheckpoint {
-                    intent_digest: digest_for(&entry.intent)?,
-                    responsibility_id: entry.responsibility_id,
-                    source_bucket_incarnation_id: entry.source_bucket_incarnation_id,
-                    last_operator_acceptance: entry.last_operator_acceptance.clone(),
-                    state: match entry.state {
-                        ResponsibilityState::BlockedDeleteGenerationConflict { .. } => ResponsibilityState::Active {},
-                        _ => entry.state.clone(),
-                    },
-                })
+        let entries = self.entries.values().filter_map(|entry| {
+            Some(ResponsibilityCheckpoint {
+                intent_digest: digest_for(&entry.intent)?,
+                responsibility_id: entry.responsibility_id,
+                source_bucket_incarnation_id: entry.source_bucket_incarnation_id,
+                last_operator_acceptance: entry.last_operator_acceptance.clone(),
+                state: match entry.state {
+                    ResponsibilityState::BlockedDeleteGenerationConflict { .. }
+                    | ResponsibilityState::BlockedDeleteLegacyAmbiguous { .. } => ResponsibilityState::Active {},
+                    _ => entry.state.clone(),
+                },
             })
-            .collect()
+        });
+        let mut records = Vec::with_capacity(self.entries.len());
+        records.extend(entries);
+        records
     }
 
     pub(super) fn restore_state(&mut self, intent: &MrfIntent, record: &ResponsibilityCheckpoint) -> bool {
@@ -678,22 +873,25 @@ impl PartialWrites {
             return false;
         }
         let old_cost = Self::entry_cost(entry);
+        self.index.remove(entry);
         entry.responsibility_id = record.responsibility_id;
         entry.source_bucket_incarnation_id = record.source_bucket_incarnation_id;
         entry.last_operator_acceptance = record.last_operator_acceptance.clone();
+        entry.revision = entry.revision.wrapping_add(1);
         entry.state = record.state.clone();
+        self.index.insert(entry, key);
         if let ResponsibilityState::SourceAndCurrentGenerationUnknown {
             next_probe_at_ms,
             probe_attempts,
             ..
         } = &entry.state
         {
-            let delay = Duration::from_millis(next_probe_at_ms.saturating_sub(unix_now_ms()))
+            let delay = Duration::from_millis(next_probe_at_ms.saturating_sub(self.runtime.now_unix_millis()))
                 .clamp(MRF_RETIREMENT_PROOF_RECHECK_INTERVAL, MAX_UNVERIFIED_RETRY_BACKOFF);
-            entry.next_attempt = Instant::now() + delay;
+            entry.next_attempt = self.runtime.now_instant() + delay;
             entry.consecutive_unverified_attempts = *probe_attempts;
         }
-        self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+        self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
         if entry.is_parked() {
             entry.retry_queued = false;
         }
@@ -704,23 +902,23 @@ impl PartialWrites {
         &self,
         responsibility_id: Uuid,
     ) -> Option<(MrfIntent, ResponsibilityState, Option<Uuid>)> {
-        self.entries
-            .values()
-            .find(|entry| entry.responsibility_id == responsibility_id)
+        self.index
+            .get(&responsibility_id)
+            .and_then(|key| self.entries.get(key))
             .map(|entry| (entry.intent.clone(), entry.state.clone(), entry.source_bucket_incarnation_id))
     }
 
     pub(super) fn is_active_responsibility(&self, responsibility_id: Uuid) -> bool {
-        self.entries
-            .values()
-            .find(|entry| entry.responsibility_id == responsibility_id)
+        self.index
+            .get(&responsibility_id)
+            .and_then(|key| self.entries.get(key))
             .is_some_and(|entry| !entry.is_parked())
     }
 
     pub(super) fn last_operator_acceptance(&self, responsibility_id: Uuid) -> Option<MrfOperatorAcceptance> {
-        self.entries
-            .values()
-            .find(|entry| entry.responsibility_id == responsibility_id)
+        self.index
+            .get(&responsibility_id)
+            .and_then(|key| self.entries.get(key))
             .and_then(|entry| entry.last_operator_acceptance.clone())
     }
 
@@ -741,9 +939,9 @@ impl PartialWrites {
         } = request;
         validate_operator_audit_fields(&actor, &reason, &reference, request_id)?;
         let entry = self
-            .entries
-            .values_mut()
-            .find(|entry| entry.responsibility_id == responsibility_id)
+            .index
+            .get(&responsibility_id)
+            .and_then(|key| self.entries.get_mut(key))
             .ok_or("responsibility not found or generation changed")?;
         let (current_incarnation, has_incarnation_mismatch) = match &entry.state {
             ResponsibilityState::HeldUnverifiedLegacy {
@@ -779,13 +977,20 @@ impl PartialWrites {
             ResponsibilityState::OperatorAcceptedUnverified {
                 request_id: existing_request_id,
                 ..
-            } if *existing_request_id == request_id => return Err("request ID was reused with different audit fields"),
+            } if *existing_request_id == request_id => {
+                return Err("request ID was reused with different audit fields");
+            }
             ResponsibilityState::OperatorAcceptedUnverified { .. } => {
                 return Err("a different operator disposition already exists");
             }
-            ResponsibilityState::Active {} => return Err("responsibility is not held as unverified legacy"),
+            ResponsibilityState::Active {} => {
+                return Err("responsibility is not held as unverified legacy");
+            }
             ResponsibilityState::BlockedDeleteGenerationConflict { .. } => {
                 return Err("delete generation conflict requires recheck");
+            }
+            ResponsibilityState::BlockedDeleteLegacyAmbiguous { .. } => {
+                return Err("ambiguous delete residue requires inspection and recheck");
             }
             ResponsibilityState::SourceAndCurrentGenerationUnknown { .. } => {
                 return Err("current bucket incarnation is unresolved");
@@ -803,7 +1008,7 @@ impl PartialWrites {
         let previous = entry.state.clone();
         let previous_acceptance = entry.last_operator_acceptance.clone();
         let old_cost = Self::entry_cost(entry);
-        let accepted_at_ms = unix_now_ms();
+        let accepted_at_ms = self.runtime.now_unix_millis();
         let acceptance = MrfOperatorAcceptance {
             accepted_at_ms,
             actor: actor.clone(),
@@ -823,14 +1028,15 @@ impl PartialWrites {
             reference,
             request_id,
         };
-        let next_cost = Self::cost_with_state_and_audit(&entry.intent, &next_state, Some(&acceptance));
-        let next_bytes = self.bytes.saturating_sub(old_cost).saturating_add(next_cost);
-        if next_bytes > byte_budget {
+        let next_cost = self
+            .cost
+            .replace(old_cost, ResponsibilityCost::new(&entry.intent, &next_state, Some(&acceptance)));
+        if next_cost.resident > byte_budget {
             return Err("durable responsibility byte budget is exhausted");
         }
-        entry.state = next_state;
+        self.index.transition(entry, next_state);
         entry.last_operator_acceptance = Some(acceptance);
-        self.bytes = next_bytes;
+        self.cost = next_cost;
         Ok((previous, previous_acceptance))
     }
 
@@ -840,9 +1046,9 @@ impl PartialWrites {
         expected_bucket_incarnation_id: Uuid,
     ) -> Result<(MrfIntent, ResponsibilityState), &'static str> {
         let entry = self
-            .entries
-            .values_mut()
-            .find(|entry| entry.responsibility_id == responsibility_id)
+            .index
+            .get(&responsibility_id)
+            .and_then(|key| self.entries.get_mut(key))
             .ok_or("responsibility not found or generation changed")?;
         let current_incarnation = entry
             .state
@@ -867,10 +1073,10 @@ impl PartialWrites {
         }
         let previous = entry.state.clone();
         let old_cost = Self::entry_cost(entry);
-        entry.state = ResponsibilityState::Active {};
-        self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+        self.index.transition(entry, ResponsibilityState::Active {});
+        self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
         entry.persisted = false;
-        entry.next_attempt = Instant::now();
+        entry.next_attempt = self.runtime.now_instant();
         entry.attempt_in_flight = false;
         entry.consecutive_unverified_attempts = 0;
         if !entry.retry_queued {
@@ -883,29 +1089,69 @@ impl PartialWrites {
         Ok((entry.intent.clone(), previous))
     }
 
+    fn wake_entry(
+        key: &PartialWriteKey,
+        entry: &mut Responsibility,
+        now: HealInstant,
+        in_flight: Option<&HashSet<MrfDurableRepairAnchor>>,
+        retry_index: &mut HashSet<PartialWriteKey>,
+        retry_order: &mut VecDeque<PartialWriteKey>,
+    ) -> bool {
+        if entry.is_parked() || !entry.persisted {
+            return false;
+        }
+        let cleared_stale_in_flight = if entry.attempt_in_flight {
+            let still_in_flight =
+                in_flight.is_none_or(|active| entry.anchor.as_ref().is_some_and(|anchor| active.contains(anchor)));
+            if still_in_flight {
+                return false;
+            }
+            entry.attempt_in_flight = false;
+            true
+        } else {
+            false
+        };
+        if cleared_stale_in_flight || entry.next_attempt > now || entry.consecutive_unverified_attempts > 0 {
+            entry.next_attempt = now;
+            entry.consecutive_unverified_attempts = 0;
+            if !entry.retry_queued && retry_index.insert(key.clone()) {
+                retry_order.push_back(key.clone());
+                entry.retry_queued = true;
+            }
+            return true;
+        }
+        false
+    }
+
     /// Reset exponential retry backoff for active obligations in `(pool, set)`
     /// (plus unscoped obligations) whenever an offline drive returns online.
-    pub(super) fn wake_recovered_scopes(&mut self, recovered_scopes: &HashSet<(u32, u32)>) -> bool {
+    pub(super) fn wake_recovered_scopes(
+        &mut self,
+        recovered_scopes: &HashSet<(u32, u32)>,
+        in_flight: Option<&HashSet<MrfDurableRepairAnchor>>,
+    ) -> bool {
         if recovered_scopes.is_empty() {
             return false;
         }
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         let mut woke = false;
         for (key, entry) in &mut self.entries {
-            if entry.is_parked() || entry.attempt_in_flight || !entry.persisted {
-                continue;
-            }
             let scope_matches = entry
                 .intent
                 .scope
                 .is_none_or(|scope| recovered_scopes.contains(&(scope.pool_index, scope.set_index)));
-            if scope_matches && (entry.next_attempt > now || entry.consecutive_unverified_attempts > 0) {
-                entry.next_attempt = now;
-                entry.consecutive_unverified_attempts = 0;
-                if !entry.retry_queued && self.retry_index.insert(key.clone()) {
-                    self.retry_order.push_back(key.clone());
-                    entry.retry_queued = true;
-                }
+            if scope_matches && Self::wake_entry(key, entry, now, in_flight, &mut self.retry_index, &mut self.retry_order) {
+                woke = true;
+            }
+        }
+        woke
+    }
+
+    pub(super) fn wake_all_active_scopes(&mut self, in_flight: Option<&HashSet<MrfDurableRepairAnchor>>) -> bool {
+        let now = self.runtime.now_instant();
+        let mut woke = false;
+        for (key, entry) in &mut self.entries {
+            if Self::wake_entry(key, entry, now, in_flight, &mut self.retry_index, &mut self.retry_order) {
                 woke = true;
             }
         }
@@ -918,17 +1164,13 @@ impl PartialWrites {
         state: ResponsibilityState,
         last_operator_acceptance: Option<MrfOperatorAcceptance>,
     ) -> bool {
-        let Some(entry) = self
-            .entries
-            .values_mut()
-            .find(|entry| entry.responsibility_id == responsibility_id)
-        else {
+        let Some(entry) = self.index.get(&responsibility_id).and_then(|key| self.entries.get_mut(key)) else {
             return false;
         };
         let old_cost = Self::entry_cost(entry);
-        entry.state = state;
+        self.index.transition(entry, state);
         entry.last_operator_acceptance = last_operator_acceptance;
-        self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+        self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
         entry.persisted = true;
         if entry.is_parked() {
             entry.retry_queued = false;
@@ -941,46 +1183,67 @@ impl PartialWrites {
         after: Option<Uuid>,
         limit: usize,
     ) -> (Vec<MrfLegacyResponsibility>, Option<Uuid>) {
-        let mut selected = BTreeMap::new();
-        for entry in self.entries.values() {
-            if !entry.is_parked() {
-                continue;
-            }
-            if after.is_some_and(|after| entry.responsibility_id <= after) {
-                continue;
-            }
-            if selected.len() > limit
-                && selected
-                    .last_key_value()
-                    .is_some_and(|(largest_selected, _)| entry.responsibility_id >= *largest_selected)
-            {
-                continue;
-            }
-            let row = Self::responsibility_row(entry);
-            selected.insert(entry.responsibility_id, row);
-            if selected.len() > limit + 1 {
-                selected.pop_last();
-            }
-        }
-        let next_cursor = if selected.len() > limit {
-            selected.keys().nth(limit - 1).copied()
-        } else {
-            None
-        };
-        if selected.len() > limit {
-            selected.pop_last();
-        }
-        (selected.into_values().collect(), next_cursor)
+        self.list_by_state(after, limit, true)
+    }
+
+    pub(super) fn list_by_state(
+        &self,
+        after: Option<Uuid>,
+        limit: usize,
+        parked: bool,
+    ) -> (Vec<MrfLegacyResponsibility>, Option<Uuid>) {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = after.map_or(Unbounded, Excluded);
+        let ids = if parked { &self.index.parked } else { &self.index.active };
+        let mut entries = ids
+            .range((start, Unbounded))
+            .take(limit.saturating_add(1))
+            .filter_map(|(_, key)| self.entries.get(key));
+        let rows: Vec<_> = entries
+            .by_ref()
+            .take(limit)
+            .map(|entry| self.responsibility_row(entry))
+            .collect();
+        let next = entries.next().and_then(|_| rows.last().map(|row| row.responsibility_id));
+        (rows, next)
     }
 
     pub(super) fn responsibility(&self, id: Uuid) -> Option<MrfLegacyResponsibility> {
-        self.entries
-            .values()
-            .find(|entry| entry.responsibility_id == id)
-            .map(Self::responsibility_row)
+        let entry = self.entries.get(self.index.get(&id)?)?;
+        Some(self.responsibility_row(entry))
     }
 
-    fn responsibility_row(entry: &Responsibility) -> MrfLegacyResponsibility {
+    pub(super) fn rotate_management_revision(&mut self, id: Uuid) {
+        if let Some(entry) = self.index.get(&id).and_then(|key| self.entries.get_mut(key)) {
+            entry.revision = entry.revision.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn management_revision(&self, id: Uuid, owner: Uuid) -> Option<String> {
+        use sha2::{Digest as _, Sha256};
+        let entry = self.entries.get(self.index.get(&id)?)?;
+        let row = self.responsibility_row(entry);
+        let stable = (
+            row.responsibility_id,
+            row.bucket,
+            row.object,
+            row.version_id,
+            row.source_bucket_incarnation_id,
+            row.bucket_incarnation_id,
+            row.pool_index,
+            row.set_index,
+            row.status,
+            row.held_since_ms,
+            row.delete_transaction_id,
+            row.accepted,
+            entry.revision,
+            owner,
+        );
+        let encoded = serde_json::to_vec(&stable).ok()?;
+        Some(super::management::format_digest(&Sha256::digest(encoded).into()))
+    }
+
+    fn responsibility_row(&self, entry: &Responsibility) -> MrfLegacyResponsibility {
         let (status, bucket_incarnation_id, held_since_ms) = match &entry.state {
             ResponsibilityState::Active {} if entry.generation_unobserved() => ("legacy_generation_unobserved", None, None),
             ResponsibilityState::Active {} => ("active", None, None),
@@ -989,6 +1252,10 @@ impl PartialWrites {
                 since_ms,
                 ..
             } => ("blocked_delete_generation_conflict", Some(*bucket_incarnation_id), Some(*since_ms)),
+            ResponsibilityState::BlockedDeleteLegacyAmbiguous {
+                bucket_incarnation_id,
+                since_ms,
+            } => ("blocked_delete_legacy_ambiguous", Some(*bucket_incarnation_id), Some(*since_ms)),
             ResponsibilityState::SourceAndCurrentGenerationUnknown { since_ms, .. } => {
                 ("source_and_current_generation_unknown", None, Some(*since_ms))
             }
@@ -1034,8 +1301,14 @@ impl PartialWrites {
             last_identity_probe_result: entry.last_identity_probe_result.map(str::to_string),
             last_identity_probe_at_ms: entry.last_identity_probe_at_ms,
             next_identity_probe_at_ms: entry.generation_unobserved().then(|| {
-                unix_now_ms().saturating_add(
-                    u64::try_from(entry.next_attempt.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u64::MAX),
+                self.runtime.now_unix_millis().saturating_add(
+                    u64::try_from(
+                        entry
+                            .next_attempt
+                            .saturating_duration_since(self.runtime.now_instant())
+                            .as_millis(),
+                    )
+                    .unwrap_or(u64::MAX),
                 )
             }),
         }
@@ -1049,9 +1322,9 @@ impl PartialWrites {
         source_bucket_incarnation_id: Option<Uuid>,
     ) -> Result<(ResponsibilityState, Option<MrfOperatorAcceptance>), &'static str> {
         let entry = self
-            .entries
-            .values_mut()
-            .find(|entry| entry.responsibility_id == responsibility_id)
+            .index
+            .get(&responsibility_id)
+            .and_then(|key| self.entries.get_mut(key))
             .ok_or("responsibility not found or generation changed")?;
         if entry.state.bucket_incarnation_id() != expected_bucket_incarnation_id {
             return Err("responsibility changed; refresh the listing");
@@ -1067,15 +1340,20 @@ impl PartialWrites {
         let previous_acceptance = entry.last_operator_acceptance.clone();
         if source_bucket_incarnation_id.is_some_and(|source| source != observed_bucket_incarnation_id) {
             let old_cost = Self::entry_cost(entry);
-            entry.state = ResponsibilityState::BucketIncarnationChanged {
-                source_bucket_incarnation_id: match source_bucket_incarnation_id {
-                    Some(source) => source,
-                    None => return Err("source incarnation changed while refreshing responsibility"),
+            self.index.transition(
+                entry,
+                ResponsibilityState::BucketIncarnationChanged {
+                    source_bucket_incarnation_id: match source_bucket_incarnation_id {
+                        Some(source) => source,
+                        None => {
+                            return Err("source incarnation changed while refreshing responsibility");
+                        }
+                    },
+                    observed_bucket_incarnation_id,
+                    detected_at_ms: self.runtime.now_unix_millis(),
                 },
-                observed_bucket_incarnation_id,
-                detected_at_ms: unix_now_ms(),
-            };
-            self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+            );
+            self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
             entry.retry_queued = false;
         } else if source_bucket_incarnation_id.is_none() {
             let old_cost = Self::entry_cost(entry);
@@ -1085,13 +1363,16 @@ impl PartialWrites {
                     detected_at_ms: since_ms,
                     ..
                 } => since_ms,
-                _ => unix_now_ms(),
+                _ => self.runtime.now_unix_millis(),
             };
-            entry.state = ResponsibilityState::LegacyGenerationUnknown {
-                observed_bucket_incarnation_id,
-                detected_at_ms,
-            };
-            self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+            self.index.transition(
+                entry,
+                ResponsibilityState::LegacyGenerationUnknown {
+                    observed_bucket_incarnation_id,
+                    detected_at_ms,
+                },
+            );
+            self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
             entry.retry_queued = false;
         }
         Ok((previous, previous_acceptance))
@@ -1107,10 +1388,12 @@ impl PartialWrites {
             return None;
         }
         let since_ms = entry.first_unresolved_at_ms?;
-        let next_probe_at_ms = unix_now_ms().saturating_add(
-            u64::try_from(entry.next_attempt.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u64::MAX),
+        let now_instant = self.runtime.now_instant();
+        let next_probe_at_ms = self.runtime.now_unix_millis().saturating_add(
+            u64::try_from(entry.next_attempt.saturating_duration_since(now_instant).as_millis()).unwrap_or(u64::MAX),
         );
         Some(PendingLifecycleTransition {
+            history: None,
             intent: entry.intent.clone(),
             record: ResponsibilityCheckpoint {
                 intent_digest: super::intent_digest(&entry.intent)?,
@@ -1123,7 +1406,7 @@ impl PartialWrites {
                     probe_attempts: entry.consecutive_unverified_attempts,
                 },
             },
-            next_attempt: Instant::now(),
+            next_attempt: now_instant,
         })
     }
 
@@ -1138,15 +1421,15 @@ impl PartialWrites {
         manager: &HealManager,
         config: &MrfConsumerConfig,
     ) -> bool {
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         let mut lifecycle_changed = self.probe_unknown_generation(manager, config).await;
-        let cooling_sets = manager.read_quorum_cooling_sets(Instant::now());
+        let cooling_sets = manager.read_quorum_cooling_sets(self.runtime.now_instant());
         let ready = self.ready_keys_for_sets(now, config.replay_batch, &cooling_sets);
         if ready.is_empty() {
             return lifecycle_changed;
         }
         let in_flight = manager.try_in_flight_durable_mrf_anchors();
-        let identity_cutoff = Instant::now() + MRF_DISPATCH_IDENTITY_START_BUDGET;
+        let identity_cutoff = self.runtime.now_instant() + MRF_DISPATCH_IDENTITY_START_BUDGET;
         let mut observed_buckets = HashMap::new();
         for key in &ready {
             let Some(entry) = self.entries.get_mut(key) else {
@@ -1155,12 +1438,12 @@ impl PartialWrites {
             if entry.attempt_in_flight {
                 if let Some(in_flight) = in_flight.as_ref() {
                     if entry.anchor.as_ref().is_some_and(|anchor| in_flight.contains(anchor)) {
-                        entry.next_attempt = Instant::now() + config.admission_backoff;
+                        entry.next_attempt = self.runtime.now_instant() + config.admission_backoff;
                         continue;
                     }
                     // A terminal attempt without proof remains owned by the journal.
                     // Count that completion once, rather than once per consumer tick.
-                    entry.defer_unverified_attempt(Instant::now(), config.admission_backoff);
+                    entry.defer_unverified_attempt(self.runtime.now_instant(), config.admission_backoff);
                     continue;
                 }
                 if Self::is_cooled_partial_write(entry, &cooling_sets) {
@@ -1176,7 +1459,7 @@ impl PartialWrites {
                 match observed_buckets.entry(bucket) {
                     Entry::Occupied(observation) => *observation.get(),
                     Entry::Vacant(observation) => {
-                        if Instant::now() >= identity_cutoff {
+                        if self.runtime.now_instant() >= identity_cutoff {
                             // Leave unexamined work due in the rotated retry queue.
                             continue;
                         }
@@ -1191,15 +1474,16 @@ impl PartialWrites {
                     && source_bucket_incarnation_id != anchor.bucket_incarnation_id
                 {
                     let old_cost = Self::entry_cost(entry);
-                    let detected_at_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
-                    entry.state = ResponsibilityState::BucketIncarnationChanged {
-                        source_bucket_incarnation_id,
-                        observed_bucket_incarnation_id: anchor.bucket_incarnation_id,
-                        detected_at_ms,
-                    };
-                    self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+                    let detected_at_ms = self.runtime.now_unix_millis();
+                    self.index.transition(
+                        entry,
+                        ResponsibilityState::BucketIncarnationChanged {
+                            source_bucket_incarnation_id,
+                            observed_bucket_incarnation_id: anchor.bucket_incarnation_id,
+                            detected_at_ms,
+                        },
+                    );
+                    self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
                     entry.retry_queued = false;
                     lifecycle_changed = true;
                     continue;
@@ -1208,15 +1492,29 @@ impl PartialWrites {
                 // Proofless legacy results stay owned by the durable journal;
                 // the lifecycle checkpoint determines whether this process
                 // retries or waits for an explicit operator action.
-                let admission = submit_mrf_heal_request(manager, &entry.intent, Some(anchor)).await;
-                entry.next_attempt = Instant::now() + config.admission_backoff;
+                let admission = submit_mrf_with_receipt(manager, &entry.intent, Some(anchor)).await;
+                let attempt_now = self.runtime.now_instant();
+                entry.next_attempt = attempt_now + config.admission_backoff;
                 match admission {
-                    Ok(HealAdmissionResult::Accepted | HealAdmissionResult::Merged) => entry.attempt_in_flight = true,
-                    Ok(HealAdmissionResult::Full | HealAdmissionResult::Dropped(_)) => {}
-                    Err(_) => entry.defer_unverified_attempt(Instant::now(), config.admission_backoff),
+                    Ok(receipt) => {
+                        let admitted = receipt.result.is_admitted();
+                        entry.attempt_in_flight |= admitted;
+                        self.management_history.record_attempt(
+                            entry.responsibility_id,
+                            super::management::MrfManagementAttempt {
+                                task_id: admitted.then_some(receipt.task_id),
+                                source: "mrf".into(),
+                                admission: receipt.result.result_label().into(),
+                                observed_at_ms: self.runtime.now_unix_millis(),
+                                task_source: (receipt.result == HealAdmissionResult::Accepted).then(|| "mrf".into()),
+                                task_status: None,
+                            },
+                        );
+                    }
+                    Err(_) => entry.defer_unverified_attempt(attempt_now, config.admission_backoff),
                 }
             } else {
-                entry.defer_unverified_attempt(Instant::now(), config.admission_backoff);
+                entry.defer_unverified_attempt(self.runtime.now_instant(), config.admission_backoff);
             }
         }
         lifecycle_changed
@@ -1227,7 +1525,7 @@ impl PartialWrites {
         if config.replay_batch == 0 {
             return false;
         }
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         // At most one bounded identity lookup per dispatch round. These keys
         // never enter the object-heal retry path or acquire a repair anchor.
         for _ in 0..self.identity_probe_order.len().min(config.replay_batch) {
@@ -1254,36 +1552,42 @@ impl PartialWrites {
                     .admission_backoff
                     .clamp(MRF_RETIREMENT_PROOF_RECHECK_INTERVAL, MAX_UNVERIFIED_RETRY_BACKOFF),
             );
+            let now_ms = self.runtime.now_unix_millis();
             let (lifecycle_changed, detected_at_ms) = match &mut entry.state {
                 ResponsibilityState::SourceAndCurrentGenerationUnknown {
                     since_ms,
                     next_probe_at_ms,
                     probe_attempts,
                 } => {
-                    *next_probe_at_ms = unix_now_ms().saturating_add(
+                    *next_probe_at_ms = now_ms.saturating_add(
                         u64::try_from(entry.next_attempt.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX),
                     );
                     *probe_attempts = entry.consecutive_unverified_attempts;
                     (true, *since_ms)
                 }
-                _ => (false, unix_now_ms()),
+                _ => (false, now_ms),
             };
-            let result = tokio::time::timeout(
-                MRF_IDENTITY_PROBE_TIMEOUT,
-                manager.mrf_bucket_incarnation_id(entry.intent.bucket.as_ref()),
-            )
-            .await;
-            let observed_at_ms = unix_now_ms();
+            let result = self
+                .runtime
+                .timeout(
+                    MRF_IDENTITY_PROBE_TIMEOUT,
+                    manager.mrf_bucket_incarnation_id(entry.intent.bucket.as_ref()),
+                )
+                .await;
+            let observed_at_ms = self.runtime.now_unix_millis();
             entry.last_identity_probe_at_ms = Some(observed_at_ms);
             match result {
                 Ok(Ok(Some(observed_bucket_incarnation_id))) => {
                     let old_cost = Self::entry_cost(entry);
-                    entry.state = ResponsibilityState::LegacyGenerationUnknown {
-                        observed_bucket_incarnation_id,
-                        detected_at_ms,
-                    };
+                    self.index.transition(
+                        entry,
+                        ResponsibilityState::LegacyGenerationUnknown {
+                            observed_bucket_incarnation_id,
+                            detected_at_ms,
+                        },
+                    );
                     entry.last_identity_probe_result = Some("known");
-                    self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+                    self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
                     return true;
                 }
                 Ok(Ok(None)) => {
@@ -1312,13 +1616,13 @@ impl PartialWrites {
     }
 
     #[cfg(test)]
-    fn ready_keys(&mut self, now: Instant, limit: usize) -> Vec<PartialWriteKey> {
+    fn ready_keys(&mut self, now: HealInstant, limit: usize) -> Vec<PartialWriteKey> {
         self.ready_keys_for_sets(now, limit, &HashSet::new())
     }
 
     fn ready_keys_for_sets(
         &mut self,
-        now: Instant,
+        now: HealInstant,
         limit: usize,
         cooling_sets: &HashSet<(usize, usize)>,
     ) -> Vec<PartialWriteKey> {
@@ -1356,19 +1660,39 @@ impl PartialWrites {
         ready
     }
 
-    pub(super) fn retain_unproven(&mut self, remaining: &HashSet<MrfDurableRepairAnchor>) -> bool {
+    pub(super) fn discharge_proved(
+        &mut self,
+        proved: &HashMap<MrfDurableRepairAnchor, MrfVerifiedRepairDisposition>,
+        now: u64,
+    ) -> bool {
         let before = self.entries.len();
         self.entries.retain(|_, entry| {
-            let keep = entry.anchor.as_ref().is_none_or(|anchor| remaining.contains(anchor));
-            if !keep {
-                release_mrf_intent(&entry.intent);
-            }
-            keep
+            // The stored anchor includes the exact lease and incarnation.
+            // An unbound legacy entry can have a valid retirement anchor
+            // without changing its source key.
+            let Some((anchor, disposition)) = entry.anchor.as_ref().and_then(|anchor| proved.get_key_value(anchor)) else {
+                return true;
+            };
+            let state = match disposition {
+                MrfVerifiedRepairDisposition::Repaired | MrfVerifiedRepairDisposition::VerifiedHealthy => "repair_evidence",
+                MrfVerifiedRepairDisposition::AuthoritativelyAbsent => {
+                    let generation = (entry.intent.bucket.clone(), anchor.bucket_incarnation_id);
+                    if self.retirement_checks.get(&generation).is_some_and(|(_, retired)| *retired) {
+                        "scope_retired"
+                    } else {
+                        "verified_absence"
+                    }
+                }
+            };
+            self.management_history.stage_terminal(entry.responsibility_id, state, now);
+            self.index.remove(entry);
+            self.cost = self.cost.replace(Self::entry_cost(entry), ResponsibilityCost::default());
+            release_mrf_intent(&entry.intent);
+            false
         });
         if before == self.entries.len() {
             return false;
         }
-        self.bytes = self.entries.values().map(Self::entry_cost).sum();
         self.retry_order.retain(|key| self.entries.contains_key(key));
         self.retry_index.retain(|key| self.entries.contains_key(key));
         self.identity_probe_order.retain(|key| self.entries.contains_key(key));
@@ -1442,10 +1766,9 @@ pub struct MrfOperatorAcceptance {
     pub acknowledged_incarnation_mismatch: bool,
 }
 
+#[cfg(test)]
 fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+    HealRuntime::prod().now_unix_millis()
 }
 
 #[cfg(test)]
@@ -1454,9 +1777,125 @@ mod tests {
     use crate::heal::mrf_queue::MrfLegacyRiskAcceptanceRequest;
     use crate::heal::storage::{ECStoreHealStorage, HealStorageAPI};
     use crate::heal::storage_api::storage::{BucketOperations as _, DeleteBucketOptions};
+    use crate::sys::HealInstant as Instant;
     use rustfs_common::mrf_channel::{MrfKind, MrfScope, MrfVerifiedRepairDisposition, MrfVerifiedRepairEvent};
     use serial_test::serial;
     use std::sync::Arc;
+
+    #[test]
+    fn durable_admission_checks_each_file_limit_for_mixed_records() {
+        let source = Uuid::from_u128(1);
+        let short = intent("a");
+        let long = intent(&"x".repeat(1024));
+        let active = ResponsibilityState::Active {};
+        let short_cost = ResponsibilityCost::new(&short, &active, None);
+        let long_cost = ResponsibilityCost::new(&long, &active, None);
+        let journal = short_cost.checkpoint.journal + long_cost.checkpoint.journal;
+        let lifecycle = short_cost.checkpoint.lifecycle + long_cost.checkpoint.lifecycle;
+        assert!(
+            short_cost.checkpoint.lifecycle.div_ceil(4) + long_cost.checkpoint.journal > journal,
+            "the previous shared charge would exhaust the journal budget"
+        );
+
+        for (journal, lifecycle) in [(journal - 1, lifecycle), (journal, lifecycle - 1), (journal, lifecycle)] {
+            let mut writes = PartialWrites::default();
+            let budget = MrfCheckpointBytes { journal, lifecycle };
+            writes
+                .admit_with_limits(short.clone(), Some(source), 10, 8192, budget)
+                .expect("the first intent fits both files");
+            let second = writes.admit_with_limits(long.clone(), Some(source), 10, 8192, budget);
+            if budget.journal < short_cost.checkpoint.journal + long_cost.checkpoint.journal
+                || budget.lifecycle < short_cost.checkpoint.lifecycle + long_cost.checkpoint.lifecycle
+            {
+                assert_eq!(second, Err(MrfDurableAdmissionError::Full));
+                assert_eq!(writes.depth(), 1);
+            } else {
+                second.expect("the mixed queue fits at the exact independent limits");
+                assert_eq!(writes.checkpoint_bytes(), budget);
+            }
+        }
+    }
+
+    #[test]
+    fn durable_admission_reserves_both_checkpoint_encodings() {
+        let owner = Uuid::from_u128(1);
+        let source = Uuid::from_u128(2);
+        let request_id = Uuid::from_u128(3);
+        let item = intent("checkpoint-cap");
+        let valid_audit = MrfOperatorAcceptance {
+            accepted_at_ms: u64::MAX,
+            actor: format!("a{}", "\u{001f}".repeat(MAX_OPERATOR_ACTOR_BYTES - 1)),
+            reason: format!("a{}", "\u{001f}".repeat(MAX_OPERATOR_REASON_BYTES - 1)),
+            reference: format!("a{}", "\u{001f}".repeat(MAX_OPERATOR_REFERENCE_BYTES - 1)),
+            request_id,
+            acknowledged_unknown_source_incarnation: true,
+            acknowledged_incarnation_mismatch: true,
+        };
+        let accepted = ResponsibilityState::OperatorAcceptedUnverified {
+            bucket_incarnation_id: source,
+            acknowledged_unknown_source_incarnation: true,
+            acknowledged_incarnation_mismatch: true,
+            accepted_at_ms: u64::MAX,
+            actor: valid_audit.actor.clone(),
+            reason: valid_audit.reason.clone(),
+            reference: valid_audit.reference.clone(),
+            request_id,
+        };
+        let worst_states = [
+            (
+                ResponsibilityState::BucketIncarnationChanged {
+                    source_bucket_incarnation_id: source,
+                    observed_bucket_incarnation_id: owner,
+                    detected_at_ms: u64::MAX,
+                },
+                None,
+            ),
+            (accepted, Some(valid_audit)),
+        ];
+        for (state, audit) in worst_states {
+            let reserved = ResponsibilityCost::new(&item, &state, audit.as_ref()).checkpoint;
+            let mut binary = Vec::new();
+            assert!(crate::heal::mrf_queue::encode_intent(&item, &mut binary));
+            assert_eq!(binary.len(), reserved.journal);
+            let record = ResponsibilityCheckpoint {
+                intent_digest: [255; 32],
+                responsibility_id: owner,
+                source_bucket_incarnation_id: Some(source),
+                last_operator_acceptance: audit,
+                state,
+            };
+            let available = reserved.lifecycle + crate::heal::mrf_queue::MRF_LIFECYCLE_ENVELOPE;
+            assert!(
+                crate::heal::mrf_queue::encode_mrf_lifecycle_checkpoint(
+                    crate::heal::mrf_queue::MRF_LIFECYCLE_FORMAT_VERSION,
+                    owner,
+                    u64::MAX - 1,
+                    vec![record],
+                    available,
+                )
+                .is_some()
+            );
+        }
+
+        let mut writes = PartialWrites::default();
+        let per_record = ResponsibilityCost::new(&item, &ResponsibilityState::Active {}, None);
+        let tight_checkpoint = per_record.checkpoint;
+        writes
+            .admit_with_limits(item.clone(), Some(source), 2, 8192, tight_checkpoint)
+            .expect("admit when both the resident and encoded budgets have room");
+        let previous_lease = writes.intents().next().and_then(|intent| intent.lease);
+        assert_eq!(
+            writes.admit_with_limits(intent("checkpoint-overflow"), Some(source), 2, 8192, tight_checkpoint),
+            Err(MrfDurableAdmissionError::Full)
+        );
+        assert_eq!(writes.checkpoint_bytes(), tight_checkpoint);
+        assert_eq!(writes.intents().next().and_then(|intent| intent.lease), previous_lease);
+        writes
+            .admit_with_limits(item, Some(source), 2, 8192, tight_checkpoint)
+            .expect("replacement charges only one record");
+        assert_eq!(writes.depth(), 1);
+        assert_eq!(writes.checkpoint_bytes(), tight_checkpoint);
+    }
     use std::time::Duration;
     use uuid::Uuid;
 
@@ -1480,6 +1919,65 @@ mod tests {
         };
         assert_eq!(try_rearm_mrf_replay_intent(&mut intent), MrfIngressResult::Enqueued);
         intent
+    }
+
+    #[test]
+    fn responsibility_index_tracks_rollback_replay_and_removal() {
+        let mut writes = PartialWrites::default();
+        let source = Uuid::new_v4();
+        let mut anchors = Vec::new();
+        for i in 0..1024 {
+            let item = intent(&format!("index-{i}"));
+            writes
+                .admit_with_source_incarnation(item.clone(), Some(source), 1024, 8 * 1024 * 1024)
+                .expect("active admission");
+            let anchor = MrfDurableRepairAnchor::from_intent(&item, source).expect("bound anchor");
+            let entry = writes
+                .entries
+                .get_mut(&PartialWriteKey::from_anchor(&anchor))
+                .expect("active entry");
+            entry.anchor = Some(anchor.clone());
+            anchors.push(anchor);
+        }
+        writes.mark_persisted();
+        assert!(writes.index.parked.is_empty());
+        let (rows, next) = writes.list_by_state(None, 1, true);
+        assert!(rows.is_empty() && next.is_none());
+        for anchor in &anchors {
+            assert!(writes.park_unverified_legacy(anchor));
+        }
+        assert!(writes.index.active.is_empty());
+        let (rows, next) = writes.list_by_state(None, 1, false);
+        assert!(rows.is_empty() && next.is_none());
+        let summary = writes.lifecycle_summary();
+        assert_eq!(summary.held_count, anchors.len());
+        let (first, cursor) = writes.list_by_state(None, 1, true);
+        let id = first[0].responsibility_id;
+        assert_eq!(cursor, Some(id));
+        let checkpoint = writes
+            .checkpoint_records(super::super::intent_digest)
+            .into_iter()
+            .find(|r| r.responsibility_id == id)
+            .expect("held checkpoint");
+        let (item, _) = writes.recheck(id, source).expect("recheck one record");
+        assert_eq!(writes.list_by_state(None, 1, false).0[0].responsibility_id, id);
+        assert_eq!(writes.lifecycle_summary().held_count, anchors.len() - 1);
+        assert!(writes.restore_state(&item, &checkpoint));
+        assert_eq!(writes.lifecycle_summary(), summary);
+        let (previous, audit) = writes
+            .record_operator_acceptance(usize::MAX, risk_acceptance(id, source, false, false, "Reviewed index", "INC-42"))
+            .expect("stage acceptance");
+        assert_eq!(writes.lifecycle_summary().operator_accepted_count, 1);
+        assert!(writes.restore_operator_state(id, previous, audit));
+        assert_eq!(writes.lifecycle_summary(), summary);
+        let proved = anchors
+            .into_iter()
+            .map(|anchor| (anchor, MrfVerifiedRepairDisposition::Repaired))
+            .collect();
+        assert!(writes.discharge_proved(&proved, unix_now_ms()));
+        assert!(writes.index.parked.is_empty());
+        assert_eq!(writes.lifecycle_summary(), PartialWriteLifecycleSummary::default());
+        assert!(writes.responsibility(id).is_none());
     }
 
     #[test]
@@ -1584,7 +2082,7 @@ mod tests {
                 .expect("admit lifecycle responsibility");
             let key = PartialWriteKey::new(&item, source);
             let entry = writes.entries.get_mut(&key).expect("retained lifecycle responsibility");
-            entry.state = state;
+            writes.index.transition(entry, state);
             entry.persisted = index % 2 == 0;
             entry.next_attempt = Instant::now() + Duration::from_secs(60);
             entry.attempt_in_flight = index % 2 != 0;
@@ -1700,6 +2198,7 @@ mod tests {
         let expected = PartialWriteLifecycleSummary {
             held_count: 2,
             blocked_delete_generation_count: 0,
+            blocked_delete_legacy_ambiguous_count: 0,
             legacy_generation_unknown_count: 3,
             bucket_incarnation_changed_count: 1,
             operator_accepted_count: 2,
@@ -2209,6 +2708,66 @@ mod tests {
     }
 
     #[test]
+    fn delete_legacy_ambiguous_stops_dispatch_and_rechecks_the_same_responsibility_on_replay() {
+        let original = intent("delete-legacy-ambiguous");
+        let source = Uuid::new_v4();
+        let anchor = MrfDurableRepairAnchor::from_intent(&original, source).expect("source-bound responsibility");
+        let mut writes = PartialWrites::default();
+        writes
+            .admit_with_source_incarnation(original.clone(), Some(source), 1, 8192)
+            .expect("admit responsibility");
+        writes.mark_persisted();
+        writes
+            .entries
+            .get_mut(&PartialWriteKey::from_anchor(&anchor))
+            .expect("admitted entry")
+            .anchor = Some(anchor.clone());
+        let before = writes.checkpoint_records(super::super::intent_digest);
+        let stale = MrfDurableRepairAnchor::from_intent(&intent("delete-legacy-ambiguous"), source).expect("another lease");
+        assert!(!writes.park_delete_legacy_ambiguous(&stale));
+        assert!(writes.park_delete_legacy_ambiguous(&anchor));
+        assert!(writes.ready_keys(Instant::now() + Duration::from_secs(3600), 1).is_empty());
+        let summary = writes.lifecycle_summary();
+        assert_eq!(summary.blocked_delete_legacy_ambiguous_count, 1);
+        let checkpoint = writes.checkpoint_records(super::super::intent_digest);
+        assert_eq!(checkpoint, before, "the original obligation remains readable by older peers");
+        let record = checkpoint.first().expect("retained responsibility");
+        let row = writes
+            .responsibility(record.responsibility_id)
+            .expect("inspect blocked responsibility");
+        assert_eq!(row.status, "blocked_delete_legacy_ambiguous");
+        assert_eq!(row.bucket_incarnation_id, Some(source));
+        assert!(row.held_since_ms.is_some());
+        assert_eq!(row.delete_transaction_id, None);
+        assert!(
+            writes
+                .record_operator_acceptance(
+                    8192,
+                    MrfLegacyRiskAcceptanceRequest {
+                        responsibility_id: record.responsibility_id,
+                        expected_bucket_incarnation_id: source,
+                        acknowledge_unknown_source_incarnation: false,
+                        acknowledge_incarnation_mismatch: false,
+                        actor: "operator".to_owned(),
+                        reason: "attempt acceptance".to_owned(),
+                        reference: "TICKET-9669".to_owned(),
+                        request_id: Uuid::new_v4(),
+                    },
+                )
+                .is_err(),
+            "ambiguous delete residue must require inspection and recheck instead of risk acceptance"
+        );
+
+        let mut replay = PartialWrites::default();
+        replay
+            .admit_with_source_incarnation(original.clone(), Some(source), 1, 8192)
+            .expect("replay durable intent");
+        assert!(replay.restore_state(&original, record));
+        replay.mark_persisted();
+        assert_eq!(replay.ready_keys(Instant::now(), 1), [PartialWriteKey::from_anchor(&anchor)]);
+    }
+
+    #[test]
     fn unverified_legacy_without_matching_lifecycle_checkpoint_rechecks_after_restart() {
         let original = intent("legacy");
         let incarnation = Uuid::new_v4();
@@ -2456,11 +3015,14 @@ mod tests {
             .expect("retain generation-bound durable intent");
         let key = PartialWriteKey::new(&item, Some(source));
         let entry = writes.entries.get_mut(&key).expect("resident intent");
-        entry.state = ResponsibilityState::BucketIncarnationChanged {
-            source_bucket_incarnation_id: source,
-            observed_bucket_incarnation_id: observed,
-            detected_at_ms: unix_now_ms(),
-        };
+        writes.index.transition(
+            entry,
+            ResponsibilityState::BucketIncarnationChanged {
+                source_bucket_incarnation_id: source,
+                observed_bucket_incarnation_id: observed,
+                detected_at_ms: unix_now_ms(),
+            },
+        );
         let responsibility_id = entry.responsibility_id;
 
         assert!(
@@ -2626,8 +3188,8 @@ mod tests {
         .await
         .expect("publish journal and both lifecycle records together");
 
-        let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-        let replay = super::super::replay_into(&manager, &mut queue, &mut None).await;
+        let mut queue = MrfQueue::new(config.queue_capacity, config.queue_max_bytes);
+        let replay = super::super::replay_into(&manager, &mut queue, &mut None, config.journal_max_bytes).await;
         assert_eq!(replay.replayed, 2);
         assert_eq!(queue.depth(), 0, "durable generations bypass ordinary MRF coalescing");
         assert_eq!(replay.partial_writes.len(), 2, "replay must preserve both responsibilities");
@@ -2793,8 +3355,8 @@ mod tests {
         .await
         .expect("publish the actual journal and lifecycle companion atomically");
 
-        let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-        let replay = super::super::replay_into(&manager, &mut queue, &mut None).await;
+        let mut queue = MrfQueue::new(config.queue_capacity, config.queue_max_bytes);
+        let replay = super::super::replay_into(&manager, &mut queue, &mut None, config.journal_max_bytes).await;
         assert_eq!(replay.partial_writes.len(), 2);
         let mut runtime = MrfRuntime {
             partial_writes: PartialWrites::default(),
@@ -2852,8 +3414,8 @@ mod tests {
         );
         assert!(runtime.flush().await, "the retained unknown must reach a new durable checkpoint");
 
-        let mut queue = MrfQueue::new(runtime.config.queue_capacity, runtime.config.journal_max_bytes);
-        let replay = super::super::replay_into(&manager, &mut queue, &mut None).await;
+        let mut queue = MrfQueue::new(runtime.config.queue_capacity, runtime.config.queue_max_bytes);
+        let replay = super::super::replay_into(&manager, &mut queue, &mut None, runtime.config.journal_max_bytes).await;
         assert_eq!(replay.partial_writes.len(), 1, "a second restart must retain only the unresolved unknown");
         let (_, record) = &replay.partial_writes[0];
         assert_eq!(
@@ -2965,7 +3527,9 @@ mod tests {
                 .expect("retain durable intent");
             let key = PartialWriteKey::new(&item, Some(incarnation));
             let entry = writes.entries.get_mut(&key).expect("resident intent");
+            writes.index.remove(entry);
             entry.responsibility_id = Uuid::from_u128(u128::try_from(index + 1).expect("small test index"));
+            writes.index.insert(entry, key);
             let anchor = MrfDurableRepairAnchor::from_intent(&item, incarnation).expect("exact durable anchor");
             entry.anchor = Some(anchor.clone());
             assert!(writes.park_unverified_legacy(&anchor));
@@ -3037,17 +3601,112 @@ mod tests {
             .admit(second, 1, 4096)
             .expect("replacement should share the bounded slot");
         assert!(!writes.entries[&key].persisted, "a previous checkpoint does not admit the new generation");
+        let stale_proof = HashMap::from([(old_anchor, MrfVerifiedRepairDisposition::Repaired)]);
         assert!(
-            !writes.retain_unproven(&HashSet::new()),
+            !writes.discharge_proved(&stale_proof, unix_now_ms()),
             "an old proof cannot remove a generation without an anchor"
         );
         writes.entries.get_mut(&key).expect("replacement should exist").anchor = Some(new_anchor.clone());
-        assert!(!writes.retain_unproven(&HashSet::from([new_anchor])));
+        assert!(!writes.discharge_proved(&stale_proof, unix_now_ms()));
         assert_eq!(writes.depth(), 1, "unproven replacement must remain even after exhausting hint attempts");
         assert!(
-            writes.retain_unproven(&HashSet::new()),
+            writes.discharge_proved(&HashMap::from([(new_anchor, MrfVerifiedRepairDisposition::Repaired)]), unix_now_ms()),
             "only the replacement's matched proof releases it"
         );
         assert_eq!(writes.bytes(), 0);
+    }
+
+    #[test]
+    fn wake_scopes_clears_stale_attempt_in_flight_and_keeps_active_tasks() {
+        let incarnation = Uuid::new_v4();
+        let mut writes = PartialWrites::default();
+
+        let stale_item = intent("stale-in-flight");
+        let active_item = intent("still-in-flight");
+        let parked_item = intent("parked-legacy");
+        let unpersisted_item = intent("unpersisted");
+
+        for item in [&stale_item, &active_item, &parked_item] {
+            writes
+                .admit_with_source_incarnation(item.clone(), Some(incarnation), 8, 64 * 1024)
+                .expect("retain durable intent");
+        }
+        writes.mark_persisted();
+        writes
+            .admit_with_source_incarnation(unpersisted_item.clone(), Some(incarnation), 8, 64 * 1024)
+            .expect("retain unpersisted durable intent");
+
+        let stale_key = PartialWriteKey::new(&stale_item, Some(incarnation));
+        let active_key = PartialWriteKey::new(&active_item, Some(incarnation));
+        let parked_key = PartialWriteKey::new(&parked_item, Some(incarnation));
+        let unpersisted_key = PartialWriteKey::new(&unpersisted_item, Some(incarnation));
+
+        let stale_anchor = MrfDurableRepairAnchor::from_intent(&stale_item, incarnation).expect("stale anchor");
+        let active_anchor = MrfDurableRepairAnchor::from_intent(&active_item, incarnation).expect("active anchor");
+        let parked_anchor = MrfDurableRepairAnchor::from_intent(&parked_item, incarnation).expect("parked anchor");
+        let future = Instant::now() + Duration::from_secs(20);
+
+        {
+            let entry = writes.entries.get_mut(&stale_key).expect("stale entry");
+            entry.anchor = Some(stale_anchor.clone());
+            entry.attempt_in_flight = true;
+            entry.consecutive_unverified_attempts = 3;
+            entry.next_attempt = future;
+        }
+        {
+            let entry = writes.entries.get_mut(&active_key).expect("active entry");
+            entry.anchor = Some(active_anchor.clone());
+            entry.attempt_in_flight = true;
+            entry.consecutive_unverified_attempts = 2;
+            entry.next_attempt = future;
+        }
+        writes.entries.get_mut(&parked_key).expect("parked entry").anchor = Some(parked_anchor.clone());
+        assert!(writes.park_unverified_legacy(&parked_anchor));
+        {
+            let entry = writes.entries.get_mut(&unpersisted_key).expect("unpersisted entry");
+            entry.attempt_in_flight = true;
+            entry.next_attempt = future;
+        }
+
+        let live_in_flight = HashSet::from([active_anchor.clone()]);
+        let both_in_flight = HashSet::from([stale_anchor, active_anchor]);
+
+        // Lock contention (`None`) or a genuinely active anchor must not clear `attempt_in_flight`.
+        assert!(!writes.wake_all_active_scopes(None));
+        assert!(!writes.wake_all_active_scopes(Some(&both_in_flight)));
+        assert!(writes.entries[&stale_key].attempt_in_flight);
+        assert!(writes.entries[&active_key].attempt_in_flight);
+
+        // Unrelated recovered scope must not wake `(0, 0)`.
+        let unrelated_scope = HashSet::from([(1, 1)]);
+        assert!(!writes.wake_recovered_scopes(&unrelated_scope, Some(&live_in_flight)));
+        assert!(writes.entries[&stale_key].attempt_in_flight);
+
+        // Matching recovered scope clears stale `attempt_in_flight`, resets backoff, and makes it immediately ready.
+        let matching_scope = HashSet::from([(0, 0)]);
+        assert!(writes.wake_recovered_scopes(&matching_scope, Some(&live_in_flight)));
+        let stale_entry = &writes.entries[&stale_key];
+        assert!(!stale_entry.attempt_in_flight, "finished task must clear stale attempt_in_flight");
+        assert_eq!(stale_entry.consecutive_unverified_attempts, 0);
+        assert!(stale_entry.next_attempt <= Instant::now());
+
+        // Still-active, parked, and unpersisted entries remain untouched.
+        assert!(writes.entries[&active_key].attempt_in_flight);
+        assert_eq!(writes.entries[&active_key].consecutive_unverified_attempts, 2);
+        assert!(writes.entries[&parked_key].is_parked());
+        assert!(writes.entries[&unpersisted_key].attempt_in_flight);
+
+        let ready = writes.ready_keys(Instant::now(), 8);
+        assert_eq!(ready, vec![stale_key.clone()]);
+
+        // `wake_all_active_scopes` also clears stale `attempt_in_flight` even if `next_attempt` already elapsed.
+        {
+            let entry = writes.entries.get_mut(&stale_key).expect("stale entry");
+            entry.attempt_in_flight = true;
+            entry.next_attempt = Instant::now();
+        }
+        assert!(writes.wake_all_active_scopes(Some(&live_in_flight)));
+        assert!(!writes.entries[&stale_key].attempt_in_flight);
+        assert!(writes.entries[&active_key].attempt_in_flight);
     }
 }

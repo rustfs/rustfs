@@ -62,7 +62,10 @@ async fn nested_periodic_snapshot(
     let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel(1);
     scanner.checkpoint_tx = Some(checkpoint_tx);
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL - 2;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("seed elapsed checkpoint interval");
     let paused = Arc::new(Notify::new());
@@ -431,7 +434,10 @@ async fn periodic_nested_snapshot_keeps_durable_frontier_across_early_repeated_h
     let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel(1);
     scanner.checkpoint_tx = Some(checkpoint_tx);
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("early resumed emitter cadence");
     let folder = CachedFolder {
@@ -460,7 +466,10 @@ async fn periodic_nested_snapshot_keeps_durable_frontier_across_early_repeated_h
     prepare_scanner(&mut scanner, inherited);
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL - 2;
     scanner.last_checkpoint_objects = 0;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("later useful resumed emitter cadence");
     let parent = CancellationToken::new();
@@ -539,7 +548,10 @@ async fn periodic_nested_snapshot_defers_unfinished_paths_at_or_before_completed
     for active in ["bucket/a", "bucket/z"] {
         scanner.record_raw_enumeration_entry(active, STORAGE_FORMAT_FILE);
         scanner.checkpoint_objects += SCANNER_CHECKPOINT_OBJECT_INTERVAL;
-        scanner.last_checkpoint_at = Instant::now()
+        scanner.last_checkpoint_at = scanner
+            .sleeper
+            .runtime()
+            .now_instant()
             .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
             .expect("unordered active path cadence");
         scanner.maybe_send_checkpoint(
@@ -563,7 +575,10 @@ async fn periodic_nested_snapshot_defers_unfinished_paths_at_or_before_completed
     scanner.new_cache.replace("bucket/a", "bucket", partial);
     let root_entry = scanner.new_cache.root().expect("completed subtree owner");
     scanner.checkpoint_objects += SCANNER_CHECKPOINT_OBJECT_INTERVAL;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("completed owner cadence");
     scanner.maybe_send_checkpoint(
@@ -657,7 +672,10 @@ async fn periodic_nested_snapshot_checks_suspended_ancestors_before_certifying_f
         let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel(1);
         scanner.checkpoint_tx = Some(checkpoint_tx);
         scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL;
-        scanner.last_checkpoint_at = Instant::now()
+        scanner.last_checkpoint_at = scanner
+            .sleeper
+            .runtime()
+            .now_instant()
             .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
             .expect("suspended ancestor emitter cadence");
         scanner.maybe_send_checkpoint(
@@ -929,7 +947,10 @@ async fn periodic_compacted_checkpoint_survives_a_crash_inside_the_first_quantum
     let (tx, mut rx) = mpsc::channel(1);
     scanner.checkpoint_tx = Some(tx);
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL - 1;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("checkpoint interval");
     let ctx = CancellationToken::new();
@@ -1001,7 +1022,10 @@ async fn periodic_nested_snapshot_does_not_publish_shared_compacted_accumulator_
     let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel(1);
     scanner.checkpoint_tx = Some(checkpoint_tx);
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL - 2;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("seed compacted checkpoint interval");
     let mut entry = DataUsageEntry {

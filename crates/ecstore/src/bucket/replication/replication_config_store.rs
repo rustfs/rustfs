@@ -41,7 +41,7 @@ impl ReplicationConfigStore {
 
     #[allow(
         dead_code,
-        reason = "MinIO-parity replication surface with no caller in this port (backlog#1823)"
+        reason = "replication configuration reader for callers that manage locking (backlog#1823)"
     )]
     pub(crate) async fn read_no_lock<S>(api: Arc<S>, file: &str) -> Result<Vec<u8>>
     where

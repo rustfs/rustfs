@@ -113,6 +113,8 @@ pub(crate) fn parse_upload_part_number(part_number: i32) -> Result<usize, S3Erro
     Ok(part_number as usize)
 }
 
+/// AWS `ListMultipartUploads` accepts `max-uploads=0` (an empty, complete page) and clamps any
+/// larger value to 1000; only negative values are rejected. Live S3 confirmed this on 2026-12-14.
 pub(crate) fn parse_list_multipart_uploads_params(
     prefix: Option<String>,
     key_marker: Option<String>,
@@ -120,18 +122,19 @@ pub(crate) fn parse_list_multipart_uploads_params(
 ) -> Result<ListMultipartUploadsParams, S3Error> {
     let prefix = prefix.unwrap_or_default();
     let max_uploads = match max_uploads {
-        Some(value) => {
-            if !(1..=MAX_MULTIPART_UPLOADS_LIST).contains(&value) {
-                return Err(S3Error::with_message(
-                    S3ErrorCode::InvalidArgument,
-                    format!("max-uploads must be between 1 and {}", MAX_MULTIPART_UPLOADS_LIST),
-                ));
-            }
-
-            value as usize
+        Some(value) if value < 0 => {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidArgument,
+                "Argument max-uploads must be an integer between 0 and 2147483647".to_string(),
+            ));
         }
+        Some(value) => usize::try_from(value.min(MAX_MULTIPART_UPLOADS_LIST)).unwrap_or(MAX_MULTIPART_UPLOADS_LIST as usize),
         None => MAX_MULTIPART_UPLOADS_LIST as usize,
     };
+
+    // S3 treats an empty key-marker as absent and ignores any upload-id-marker
+    // supplied alongside it.
+    let key_marker = key_marker.filter(|marker| !marker.is_empty());
 
     if let Some(key_marker) = &key_marker
         && !key_marker.starts_with(prefix.as_str())
@@ -241,10 +244,23 @@ mod tests {
         assert_eq!(parsed.key_marker.as_deref(), Some("prefix/key-marker"));
         assert_eq!(parsed.max_uploads, 100);
 
+        let parsed = parse_list_multipart_uploads_params(None, None, Some(0)).expect("a zero page size is a complete empty page");
+        assert_eq!(parsed.max_uploads, 0);
+
+        let parsed = parse_list_multipart_uploads_params(None, None, Some(MAX_MULTIPART_UPLOADS_LIST + 1))
+            .expect("a larger request is clamped");
+        assert_eq!(parsed.max_uploads, MAX_MULTIPART_UPLOADS_LIST as usize);
+
         let parsed = parse_list_multipart_uploads_params(None, None, None).expect("expected default params");
         assert_eq!(parsed.prefix, "");
         assert_eq!(parsed.key_marker, None);
         assert_eq!(parsed.max_uploads, MAX_MULTIPART_UPLOADS_LIST as usize);
+    }
+
+    #[test]
+    fn test_parse_list_multipart_uploads_params_treats_an_empty_key_marker_as_absent() {
+        let parsed = parse_list_multipart_uploads_params(None, Some(String::new()), None).expect("expected valid params");
+        assert_eq!(parsed.key_marker, None);
     }
 
     #[test]
@@ -257,17 +273,12 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_list_multipart_uploads_params_rejects_invalid_max_uploads() {
-        let err = parse_list_multipart_uploads_params(Some("prefix/".to_string()), None, Some(-1))
-            .expect_err("expected invalid max_uploads");
-        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
-
-        let err = parse_list_multipart_uploads_params(Some("prefix/".to_string()), None, Some(0))
-            .expect_err("expected invalid max_uploads");
-        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
-
-        let err = parse_list_multipart_uploads_params(Some("prefix/".to_string()), None, Some(MAX_MULTIPART_UPLOADS_LIST + 1))
-            .expect_err("expected invalid max_uploads");
-        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+    fn test_parse_list_multipart_uploads_params_rejects_negative_max_uploads() {
+        for value in [-1, i32::MIN] {
+            let err = parse_list_multipart_uploads_params(Some("prefix/".to_string()), None, Some(value))
+                .expect_err("a negative page size is refused");
+            assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+            assert_eq!(err.message(), Some("Argument max-uploads must be an integer between 0 and 2147483647"));
+        }
     }
 }

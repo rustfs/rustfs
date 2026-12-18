@@ -19,7 +19,7 @@ use crate::error::{KmsDataPlaneFailure, SseError};
 use base64_simd::STANDARD as BASE64_STANDARD;
 use rustfs_kms::is_data_key_envelope;
 use rustfs_s3_types::S3ErrorCode;
-use rustfs_utils::http::object_encryption_keys::{INTERNAL_ENCRYPTION_KEY_HEADER, SSEType, normalize_managed_metadata};
+use rustfs_utils::http::object_encryption_keys::{INTERNAL_ENCRYPTION_KEY_HEADER, SSEType, managed_encryption_metadata_value};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -241,6 +241,8 @@ pub(crate) fn record_managed_kms_outcome(
 /// parse, so the audit path cannot double-count the envelope's unknown-field
 /// observability and touches nothing else in the envelope.
 pub(crate) fn envelope_master_key_version(envelope_bytes: &[u8]) -> Option<u32> {
+    let bucket_envelope = crate::core::keying::bucket::BucketEnvelope::parse(envelope_bytes).ok()?;
+    let envelope_bytes = bucket_envelope.map_or(envelope_bytes, |envelope| envelope.wrapped_bucket_key);
     if !is_data_key_envelope(envelope_bytes) {
         return None;
     }
@@ -256,10 +258,7 @@ pub(crate) fn envelope_master_key_version(envelope_bytes: &[u8]) -> Option<u32> 
 /// Master-key version of the envelope stored on an object, for the audit
 /// summary of a read against that object.
 pub(crate) fn stored_envelope_master_key_version(metadata: &HashMap<String, String>) -> Option<u32> {
-    // No context recoder: the recode only ever inserts the context key, which
-    // this lookup never reads, so the normalized result is identical without it.
-    let encoded = normalize_managed_metadata(metadata, None);
-    let encoded = encoded.get(INTERNAL_ENCRYPTION_KEY_HEADER)?;
+    let encoded = managed_encryption_metadata_value(metadata, INTERNAL_ENCRYPTION_KEY_HEADER)?;
     let envelope = BASE64_STANDARD.decode_to_vec(encoded).ok()?;
     envelope_master_key_version(&envelope)
 }

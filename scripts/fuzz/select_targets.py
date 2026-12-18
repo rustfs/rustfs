@@ -44,13 +44,24 @@ MAX_BUDGET_SECONDS = 3600
 ALL_TARGETS = (
     "admission_permit",
     "archive_extract",
+    "bucket_resync_status",
     "bucket_validation",
     "fuzz_bitrot_framing",
+    "fuzz_compression_stream",
+    "fuzz_delete_legacy_ambiguous",
+    "fuzz_delete_log_record",
+    "fuzz_delete_metadata_quorum",
+    "fuzz_erasure_range_decode",
     "fuzz_extract_quota",
     "fuzz_filemeta_decode",
+    "fuzz_filemeta_version_history",
+    "fuzz_http1_etag",
     "fuzz_iam_policy_eval",
     "fuzz_kms_envelope",
+    "fuzz_lifecycle_version_selection",
     "fuzz_list_objects_v1_marker",
+    "fuzz_multipart_checksum",
+    "fuzz_multipart_read_ranges",
     "fuzz_s3_select_sql",
     "fuzz_s3_sigv4_and_xml",
     "heal_admission",
@@ -59,6 +70,8 @@ ALL_TARGETS = (
     "path_containment",
     "peer_ip_snapshot",
     "policy_ingress",
+    "replication_expired_retention",
+    "s3_http_operation_attribution",
     "sigv4_request",
 )
 
@@ -79,13 +92,24 @@ FULL_TRIGGER_PATTERNS = (
 TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "admission_permit": ("crates/concurrency/**",),
     "archive_extract": ("crates/utils/**",),
+    "bucket_resync_status": ("crates/replication/src/resync.rs", "crates/ecstore/src/bucket/replication/**"),
     "bucket_validation": ("crates/ecstore/**", "crates/utils/**", "rustfs/src/vector/**"),
     "fuzz_bitrot_framing": ("crates/ecstore/**", "crates/utils/**"),
+    "fuzz_compression_stream": ("crates/rio/**", "crates/utils/**"),
+    "fuzz_delete_legacy_ambiguous": ("crates/ecstore/**", "crates/filemeta/**", "crates/heal/**"),
+    "fuzz_delete_log_record": ("crates/ecstore/src/disk/local/delete_log*",),
+    "fuzz_delete_metadata_quorum": ("crates/ecstore/src/set_disk/**", "crates/filemeta/**"),
+    "fuzz_erasure_range_decode": ("crates/ecstore/**", "crates/filemeta/**", "crates/storage-api/**", "crates/utils/**"),
     "fuzz_extract_quota": ("crates/ecstore/**", "crates/utils/**", "rustfs/src/app/object/extract.rs"),
     "fuzz_filemeta_decode": ("crates/filemeta/**", "crates/utils/**"),
+    "fuzz_filemeta_version_history": ("crates/filemeta/**", "crates/utils/**"),
+    "fuzz_http1_etag": ("vendor/hyper/src/proto/h1/**",),
     "fuzz_iam_policy_eval": ("crates/policy/**", "crates/security-governance/**", "rustfs/src/vector/**"),
     "fuzz_kms_envelope": ("crates/kms/**", "crates/rio/**", "crates/sse/**", "crates/utils/**"),
-    "fuzz_list_objects_v1_marker": ("crates/ecstore/src/store/list_objects.rs", "rustfs/src/app/bucket_usecase/list_objects.rs"),
+    "fuzz_lifecycle_version_selection": ("crates/ecstore/**", "crates/filemeta/**", "crates/lifecycle/**"),
+    "fuzz_list_objects_v1_marker": ("crates/ecstore/**", "rustfs/src/app/bucket_usecase/list_objects.rs"),
+    "fuzz_multipart_checksum": ("crates/ecstore/**", "crates/rio/**", "crates/utils/**"),
+    "fuzz_multipart_read_ranges": ("crates/filemeta/**", "crates/storage-api/**"),
     "fuzz_s3_select_sql": ("crates/s3select-api/**", "crates/s3select-query/**"),
     "fuzz_s3_sigv4_and_xml": (
         "crates/ecstore/**",
@@ -93,7 +117,6 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
         "crates/notify/**",
         "crates/rio/**",
         "crates/signer/**",
-        "crates/storage-api/**",
         "crates/utils/**",
         "rustfs/src/app/multipart_usecase/upload_part.rs",
         "rustfs/src/auth.rs",
@@ -107,6 +130,8 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "path_containment": ("crates/ecstore/**", "crates/utils/**"),
     "peer_ip_snapshot": ("rustfs/src/server/http/cluster_peer_ips.rs", "rustfs/src/server/http/cluster_peer_ips/**"),
     "policy_ingress": ("crates/policy/**", "crates/security-governance/**", "rustfs/src/vector/**"),
+    "replication_expired_retention": ("crates/replication/**", "crates/ecstore/src/bucket/replication/**"),
+    "s3_http_operation_attribution": ("crates/io-metrics/**", "crates/s3-ops/**", "rustfs/src/server/gateway_handlers/**", "rustfs/src/server/layer.rs"),
     "sigv4_request": ("crates/signer/**", "crates/utils/**", "rustfs/src/auth.rs"),
 }
 
@@ -515,6 +540,7 @@ class SelectTargetsTests(unittest.TestCase):
     def test_manifest_matches_selector_and_direct_deps_are_covered(self) -> None:
         registered = load_manifest_targets(ROOT)
         self.assertEqual(tuple(registered), ALL_TARGETS)
+        self.assertEqual(set(registered), set(TARGET_PATH_RULES))
         manifest = tomllib.loads((ROOT / "fuzz/Cargo.toml").read_text(encoding="utf-8"))
         all_rule_paths = {p for rules in TARGET_PATH_RULES.values() for p in rules}
         for dep in manifest.get("dependencies", {}).values():

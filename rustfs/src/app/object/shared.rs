@@ -17,6 +17,7 @@
 use super::*;
 use crate::app::RequestEnvelope;
 use crate::app::storage_api::object_usecase::access::authorize_missing_object_disclosure;
+use crate::app::storage_api::object_usecase::bucket::replication::{ProxyTargetClient, get_read_proxy_targets};
 use crate::on_demand_migration::{OdmStateError, PolicyConfig, SourceErrorPolicy, SourceHead};
 use rustfs_gateway_types::ChecksumAlgorithm;
 use rustfs_s3_client::constants::{X_AMZ_DELETE_MARKER, X_AMZ_VERSION_ID};
@@ -80,10 +81,9 @@ pub(super) async fn read_answer<T>(
     answer
 }
 
-/// Complete the read with the status the caller may see, including in its audit record.
+/// Resolve missing-object disclosure before the caller audits the final read result.
 pub(super) async fn finish_object_read_error<T>(
     req: &mut RequestEnvelope,
-    helper: OperationHelper,
     error: rustfs_s3_types::S3Error,
 ) -> rustfs_s3_types::S3Result<crate::app::Answered<T>> {
     // A current delete marker carries its own documented 404 and version headers.
@@ -101,15 +101,23 @@ pub(super) async fn finish_object_read_error<T>(
     } else {
         error
     };
-    let result = Err(error);
-    complete_read(helper, &result);
-    result
+    Err(error)
 }
 
-pub(super) fn complete_read<T>(helper: OperationHelper, result: &rustfs_s3_types::S3Result<crate::app::Answered<T>>) {
+pub(super) fn complete_read<T>(
+    helper: OperationHelper,
+    result: &rustfs_s3_types::S3Result<crate::app::Answered<T>>,
+    implicit_status: impl FnOnce(&T) -> Option<StatusCode>,
+) {
     let headers = HeaderMap::new();
     let (status, headers) = match result {
-        Ok(answer) => (answer.status.unwrap_or(StatusCode::OK), &answer.headers),
+        Ok(answer) => (
+            answer
+                .status
+                .or_else(|| implicit_status(&answer.output))
+                .unwrap_or(StatusCode::OK),
+            &answer.headers,
+        ),
         Err(_) => (StatusCode::OK, &headers),
     };
     let _ = helper.complete_owned(result, status, headers);
@@ -151,7 +159,7 @@ fn is_delete_marker_read_error(err: &S3Error, version_id: Option<&str>) -> bool 
 /// S3 read contract. Never attach the identity of a different explicit version
 /// or turn an unrelated failure into a marker response.
 pub(super) fn with_delete_marker_read_headers(mut err: S3Error, info: &ObjectInfo, version_id: Option<&str>) -> S3Error {
-    if !info.delete_marker || !is_delete_marker_read_error(&err, version_id) {
+    if !info.delete_marker || !info.version_purge_status.is_empty() || !is_delete_marker_read_error(&err, version_id) {
         return err;
     }
     let marker_version = info.version_id.unwrap_or_else(Uuid::nil);
@@ -192,6 +200,85 @@ pub(super) fn with_delete_marker_read_headers(mut err: S3Error, info: &ObjectInf
     err
 }
 
+/// A replicated version purge is represented as deleted in the metadata
+/// projection, but the requested data version is gone, not a delete marker.
+pub(crate) fn local_replication_delete_code(info: &ObjectInfo, version_requested: bool) -> Option<S3ErrorCode> {
+    if !info.version_purge_status.is_empty() {
+        return Some(if version_requested {
+            S3ErrorCode::NoSuchVersion
+        } else {
+            S3ErrorCode::NoSuchKey
+        });
+    }
+    info.delete_marker.then_some(if version_requested {
+        S3ErrorCode::MethodNotAllowed
+    } else {
+        S3ErrorCode::NoSuchKey
+    })
+}
+
+pub(super) fn local_replication_delete_error(info: &ObjectInfo, version_id: Option<&str>) -> Option<S3Error> {
+    if let Some(error) = info.replication_purge_read_error(version_id.is_some()) {
+        return Some(ApiError::from(error).into());
+    }
+    let error = S3Error::with_default_message(local_replication_delete_code(info, version_id.is_some())?);
+    Some(with_delete_marker_read_headers(error, info, version_id))
+}
+
+pub(super) fn is_local_purge_read_error(error: &S3Error) -> bool {
+    matches!(
+        error.source().and_then(|source| source.downcast_ref::<StorageError>()),
+        Some(StorageError::ObjectVersionPurged { .. })
+    )
+}
+
+pub(crate) enum ReplicationProxyBlocked {
+    LocalDeletion(S3Error),
+    LocalError(S3Error),
+    ObjectAppeared,
+}
+
+impl ReplicationProxyBlocked {
+    pub(crate) fn into_error(self, original: impl FnOnce() -> S3Error) -> S3Error {
+        match self {
+            Self::LocalDeletion(error) | Self::LocalError(error) => error,
+            Self::ObjectAppeared => original(),
+        }
+    }
+
+    pub(crate) fn into_tagging_error(self, original: impl FnOnce() -> S3Error) -> S3Error {
+        match self {
+            Self::LocalDeletion(error) => S3Error::with_default_message(error.code().clone()),
+            blocked => blocked.into_error(original),
+        }
+    }
+}
+
+/// Select a remote only after confirming local absence. Version/deletion
+/// authority comes from the source store, even while target replication lags.
+pub(crate) async fn replication_proxy_targets_for_miss(
+    store: &ECStore,
+    bucket: &str,
+    key: &str,
+    opts: &ObjectOptions,
+) -> Result<Vec<Arc<ProxyTargetClient>>, ReplicationProxyBlocked> {
+    let targets = get_read_proxy_targets(bucket, key, opts).await;
+    if targets.is_empty() {
+        return Ok(targets);
+    }
+    match store.get_object_info_for_replication_proxy(bucket, key, opts).await {
+        Ok(info) => match local_replication_delete_error(&info, opts.version_id.as_deref()) {
+            Some(error) => Err(ReplicationProxyBlocked::LocalDeletion(error)),
+            None => Err(ReplicationProxyBlocked::ObjectAppeared),
+        },
+        Err(error @ StorageError::ObjectVersionPurged { .. }) => {
+            Err(ReplicationProxyBlocked::LocalDeletion(ApiError::from(error).into()))
+        }
+        Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => Ok(targets),
+        Err(error) => Err(ReplicationProxyBlocked::LocalError(ApiError::from(error).into())),
+    }
+}
+
 /// Recover marker metadata only after a local read and its existing fallbacks
 /// have failed. Successful reads, unversioned misses and other error classes
 /// do not pay for another lookup. A racing PUT/purge or failed metadata lookup
@@ -205,6 +292,8 @@ pub(super) async fn enrich_delete_marker_read_error(
 ) -> S3Error {
     if !(opts.versioned || opts.version_suspended || opts.version_id.is_some())
         || !is_delete_marker_read_error(&err, opts.version_id.as_deref())
+        || is_local_purge_read_error(&err)
+        || err.headers().is_some_and(|headers| headers.contains_key(X_AMZ_DELETE_MARKER))
     {
         return err;
     }
@@ -1052,13 +1141,22 @@ pub(crate) fn validate_existing_object_lock_for_write(
 }
 
 pub(super) async fn resolve_put_object_expiration(bucket: &str, obj_info: &ObjectInfo) -> Option<String> {
-    let Ok((lifecycle_config, _)) = metadata_sys::get_lifecycle_config(bucket).await else {
-        debug!(bucket, state = "config_missing", "PUT object expiration config missing");
+    let (standard, hourly) = metadata_sys::get_expiration_lifecycle_configs(bucket).await.ok()?;
+    if standard.is_none() && hourly.is_none() {
         return None;
+    }
+    let mut obj_opts = lifecycle::object_opts_from_object_info(obj_info);
+    if hourly.as_ref().is_some_and(|config| !config.rules.is_empty()) {
+        obj_opts.hourly_logical_size = obj_info.get_actual_size().ok();
+    }
+    let event = match standard {
+        Some(config) => predict_lifecycle_expiration(&config, &obj_opts).await,
+        None => lifecycle::Event::default(),
     };
-
-    let obj_opts = lifecycle::object_opts_from_object_info(obj_info);
-    let event = predict_lifecycle_expiration(&lifecycle_config, &obj_opts).await;
+    let event = match hourly {
+        Some(config) => config.predict_expiration(&obj_opts, event),
+        None => event,
+    };
     debug!(
         bucket,
         action = ?event.action,

@@ -131,6 +131,7 @@ use crate::io_support::bitrot::{
 };
 #[cfg(unix)]
 use crate::io_support::bitrot::{bitrot_encoded_range_with_frame_size, object_mmap_read_max_length};
+use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
 use crate::set_disk::runtime_sources;
 use crate::set_disk::shard_source::ShardReadCost;
 use crate::storage_api_contracts::object::ObjectOperations;
@@ -260,52 +261,49 @@ pub(in crate::set_disk) fn is_confirmed_missing_part_error(err: Option<&str>) ->
         || (err.starts_with("part.") && err.ends_with(" not found"))
 }
 
+/// Consumes the winning slot on success. The caller resolves each part index once.
 pub(in crate::set_disk) fn resolve_read_part_from_responses(
     bucket: &str,
     part_meta_path: &str,
     part_number: usize,
     part_idx: usize,
     expected_part_count: usize,
-    responses: &[Option<Vec<ObjectPartInfo>>],
+    responses: &mut [Option<Vec<ObjectPartInfo>>],
     read_quorum: usize,
 ) -> disk::error::Result<ObjectPartInfo> {
-    if read_quorum > 0
-        && let Some(first) = responses
-            .iter()
-            .filter_map(|resp| resp.as_ref())
-            .filter(|parts| parts.len() == expected_part_count)
-            .map(|parts| &parts[part_idx])
-            .find(|part| !part.etag.is_empty() && part.error.is_none())
-    {
+    if read_quorum > 0 {
+        let mut first: Option<&mut ObjectPartInfo> = None;
         let mut present = 0usize;
         let mut same = 0usize;
         let mut protected = 0usize;
         let mut missing = 0usize;
-        for response in responses {
-            let Some(parts) = response else {
-                continue;
-            };
+        for parts in responses.iter_mut().flatten() {
             if parts.len() != expected_part_count {
                 continue;
             }
-            let part = &parts[part_idx];
+            let part = &mut parts[part_idx];
             if !part.etag.is_empty() && part.error.is_none() {
                 present += 1;
-                if part.number == first.number
-                    && part.size == first.size
-                    && part.actual_size == first.actual_size
-                    && part.etag == first.etag
-                    && part.integrity == first.integrity
-                {
+                if first.as_ref().is_none_or(|first| {
+                    part.number == first.number
+                        && part.size == first.size
+                        && part.actual_size == first.actual_size
+                        && part.etag == first.etag
+                        && part.integrity == first.integrity
+                }) {
                     same += 1;
                     protected += usize::from(part.encrypted_etag);
+                    first.get_or_insert(part);
                 }
             } else if is_confirmed_missing_part_error(part.error.as_deref()) {
                 missing += 1;
             }
         }
-        if same >= read_quorum && same > (present - same).max(missing) {
-            let mut part = first.clone();
+        if same >= read_quorum
+            && same > (present - same).max(missing)
+            && let Some(first) = first
+        {
+            let mut part = std::mem::take(first);
             part.encrypted_etag = protected >= read_quorum;
             return Ok(part);
         }
@@ -316,7 +314,7 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
     let mut missing_count = 0usize;
     let mut transient_error_count = 0usize;
     let mut mismatched_response_count = 0usize;
-    for response in responses.iter() {
+    for (disk_idx, response) in responses.iter().enumerate() {
         let Some(parts) = response else {
             transient_error_count += 1;
             continue;
@@ -331,7 +329,7 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
             present_count += 1;
             let part = &parts[part_idx];
             let key = (part.etag.as_str(), part.number, part.size, part.actual_size, part.integrity.as_ref());
-            let (count, protected_count, _) = part_quorum.entry(key).or_insert((0, 0, part));
+            let (count, protected_count, _) = part_quorum.entry(key).or_insert((0, 0, disk_idx));
             *count += 1;
             *protected_count += usize::from(part.encrypted_etag);
             continue;
@@ -346,13 +344,14 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
 
     let max_part = part_quorum.values().max_by_key(|(count, _, _)| count);
     let max_quorum = max_part.map_or(0, |(count, _, _)| *count).max(missing_count);
-    if let Some((count, protected_count, part)) = max_part
-        && *count >= read_quorum
+    if let Some(&(count, protected_count, disk_idx)) = max_part
+        && count >= read_quorum
+        && let Some(parts) = &mut responses[disk_idx]
     {
-        let mut part = (*part).clone();
+        let mut part = std::mem::take(&mut parts[part_idx]);
         // Older peers may omit the extension while agreeing on the part itself.
         // Require independent proof quorum without reducing part availability.
-        part.encrypted_etag = *protected_count >= read_quorum;
+        part.encrypted_etag = protected_count >= read_quorum;
         return Ok(part);
     }
 
@@ -396,8 +395,22 @@ pub(in crate::set_disk) fn shard_read_costs_for_disks(disks: &[Option<DiskStore>
         .collect()
 }
 
+/// Cheap local-vs-remote classification with zero string allocations, used to
+/// select a local verification parity shard when deferred parity is enabled.
+pub(in crate::set_disk) fn shard_read_costs_for_local_parity(disks: &[Option<DiskStore>]) -> Vec<ShardReadCost> {
+    disks
+        .iter()
+        .map(|disk| match disk {
+            Some(disk) if disk.is_local() => ShardReadCost::Local,
+            Some(_) => ShardReadCost::Remote,
+            None => ShardReadCost::Unknown,
+        })
+        .collect()
+}
+
 pub(in crate::set_disk) fn shard_read_cost_for_disk(disk: Option<&DiskStore>, local_endpoint_hosts: &[String]) -> ShardReadCost {
-    match disk {
+    match disk.map(Arc::as_ref) {
+        Some(Disk::Remote(remote)) => shard_read_cost_for_endpoint(false, remote.host_port_ref(), local_endpoint_hosts),
         Some(disk) if disk.is_local() => ShardReadCost::Local,
         Some(disk) => shard_read_cost_for_endpoint(false, &disk.host_name(), local_endpoint_hosts),
         None => ShardReadCost::Unknown,
@@ -734,14 +747,16 @@ pub(in crate::set_disk) struct BitrotReaderSetup {
     /// when another disk subsequently fails.
     pub(in crate::set_disk) deferred_reopeners: Vec<Option<DeferredReaderReopener>>,
     pub(in crate::set_disk) errors: Vec<Option<DiskError>>,
-    pub(in crate::set_disk) scheduled: Vec<bool>,
-    pub(in crate::set_disk) attempted: Vec<bool>,
-    pub(in crate::set_disk) ready: Vec<bool>,
+    pub(in crate::set_disk) scheduled: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
+    pub(in crate::set_disk) attempted: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
+    pub(in crate::set_disk) ready: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
     pub(in crate::set_disk) scheduled_count: usize,
     pub(in crate::set_disk) attempted_count: usize,
     pub(in crate::set_disk) ready_count: usize,
     pub(in crate::set_disk) failed_count: usize,
     pub(in crate::set_disk) deferred_count: usize,
+    /// Every data reader holds its own batch pread permit in the Bytes owner.
+    pub(in crate::set_disk) data_shards_budgeted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -751,7 +766,7 @@ pub(in crate::set_disk) struct BitrotReaderSetupAttribution {
     pub(in crate::set_disk) size_bucket: &'static str,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::set_disk) enum BitrotReaderSetupMode {
     ReadQuorum,
     VerifyReconstruction,
@@ -806,22 +821,48 @@ pub(in crate::set_disk) fn get_bitrot_reader_setup_strategy(
     }
 
     match mode {
-        BitrotReaderSetupMode::ReadQuorum
-            if prefer_data_blocks_first
-                || rustfs_utils::get_env_bool(
-                    ENV_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
-                    DEFAULT_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
-                ) =>
-        {
+        BitrotReaderSetupMode::ReadQuorum if prefer_data_blocks_first || data_blocks_first_reader_setup_enabled() => {
             BitrotReaderSetupStrategy::DataBlocksFirst
         }
         BitrotReaderSetupMode::VerifyReconstruction
-            if prefer_data_blocks_first
-                || rustfs_utils::get_env_bool(ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_READER_SETUP, false) =>
+            if prefer_data_blocks_first || codec_streaming_data_blocks_first_reader_setup_enabled() =>
         {
             BitrotReaderSetupStrategy::DataBlocksFirst
         }
         _ => BitrotReaderSetupStrategy::AllShards,
+    }
+}
+
+fn data_blocks_first_reader_setup_enabled() -> bool {
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(
+            ENV_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
+            DEFAULT_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
+        )
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
+}
+
+fn codec_streaming_data_blocks_first_reader_setup_enabled() -> bool {
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_READER_SETUP, false)
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
     }
 }
 
@@ -868,14 +909,15 @@ impl BitrotReaderSetup {
             deferred_stripe_handles: (0..shards).map(|_| None).collect(),
             deferred_reopeners: (0..shards).map(|_| None).collect(),
             errors: vec![Some(DiskError::DiskNotFound); shards],
-            scheduled: vec![false; shards],
-            attempted: vec![false; shards],
-            ready: vec![false; shards],
+            scheduled: smallvec::smallvec![false; shards],
+            attempted: smallvec::smallvec![false; shards],
+            ready: smallvec::smallvec![false; shards],
             scheduled_count: 0,
             attempted_count: 0,
             ready_count: 0,
             failed_count: 0,
             deferred_count: 0,
+            data_shards_budgeted: false,
         }
     }
 
@@ -1005,6 +1047,13 @@ impl BitrotReaderSetup {
     }
 }
 
+fn disk_shard_path(object: &str, file: &FileInfo, part_number: usize) -> Option<String> {
+    file.data.is_none().then(|| {
+        let data_dir = file.data_dir.unwrap_or_default();
+        format!("{object}/{data_dir}/part.{part_number}")
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::set_disk) fn schedule_bitrot_reader_task_with_frame_size<'a>(
     reader_tasks: &mut FuturesUnordered<BitrotReaderTask<'a>>,
@@ -1029,16 +1078,15 @@ pub(in crate::set_disk) fn schedule_bitrot_reader_task_with_frame_size<'a>(
     }
 
     let inline_data = files[idx].data.clone();
-    let data_dir = files[idx].data_dir.unwrap_or_default();
     let disk = disks[idx].as_ref();
-    let path = format!("{object}/{data_dir}/part.{part_number}");
+    let path = disk_shard_path(object, &files[idx], part_number);
 
     reader_tasks.push(Box::pin(async move {
         let result = create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
             inline_data,
             disk,
             bucket,
-            &path,
+            path.as_deref().unwrap_or(object),
             read_offset,
             read_length,
             shard_size,
@@ -1061,6 +1109,44 @@ pub(in crate::set_disk) fn next_unscheduled_reader_index(
     (data_shards..total_shards)
         .chain(0..data_shards.min(total_shards))
         .find(|idx| !setup.scheduled[*idx])
+}
+
+fn disk_deprioritized_for_read_setup(disk: Option<&DiskStore>) -> bool {
+    disk.is_some_and(|disk| {
+        matches!(
+            disk.as_ref(),
+            crate::disk::Disk::Remote(remote) if remote.is_deprioritized_for_read_setup()
+        )
+    })
+}
+
+fn record_abandoned_read_setup_straggler(disk: Option<&DiskStore>) {
+    if let Some(disk) = disk
+        && let crate::disk::Disk::Remote(remote) = disk.as_ref()
+    {
+        remote.record_read_setup_straggler();
+    }
+}
+
+fn next_unscheduled_reader_index_prioritized(
+    setup: &BitrotReaderSetup,
+    total_shards: usize,
+    data_shards: usize,
+    deprioritized: &[bool],
+    allow_deprioritized: bool,
+) -> Option<usize> {
+    if !deprioritized.iter().any(|flag| *flag) {
+        return next_unscheduled_reader_index(setup, total_shards, data_shards);
+    }
+    let data_end = data_shards.min(total_shards);
+    (data_shards..total_shards)
+        .chain(0..data_end)
+        .find(|&idx| !setup.scheduled[idx] && !deprioritized.get(idx).copied().unwrap_or(false))
+        .or_else(|| {
+            allow_deprioritized
+                .then(|| next_unscheduled_reader_index(setup, total_shards, data_shards))
+                .flatten()
+        })
 }
 
 /// Build a cloneable opener for an unopened deferred shard. The returned
@@ -1109,8 +1195,11 @@ fn deferred_reader_reopener_with_frame_size(
     skip_verify_bitrot: bool,
     use_mmap_read: bool,
 ) -> DeferredReaderReopener {
-    let bucket = bucket.to_owned();
-    let path = path.to_owned();
+    let (bucket, path) = if inline_data.is_some() {
+        (String::new(), String::new())
+    } else {
+        (bucket.to_owned(), path.to_owned())
+    };
     Arc::new(move |stripe_index| {
         let (reader, handle) = create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
             inline_data.clone(),
@@ -1187,7 +1276,53 @@ pub(in crate::set_disk) fn fill_deferred_bitrot_readers_with_frame_size(
     parity_shards: usize,
     mode: BitrotReaderSetupMode,
 ) {
-    if !setup.has_setup_quorum(data_shards, parity_shards, mode) {
+    fill_deferred_bitrot_readers_with_frame_size_and_skip(
+        setup,
+        files,
+        disks,
+        bucket,
+        object,
+        part_number,
+        read_offset,
+        read_length,
+        shard_size,
+        frame_size,
+        checksum_algo,
+        skip_verify_bitrot,
+        use_mmap_read,
+        data_shards,
+        parity_shards,
+        mode,
+        &[],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_deferred_bitrot_readers_with_frame_size_and_skip(
+    setup: &mut BitrotReaderSetup,
+    files: &[FileInfo],
+    disks: &[Option<DiskStore>],
+    bucket: &str,
+    object: &str,
+    part_number: usize,
+    read_offset: usize,
+    read_length: usize,
+    shard_size: usize,
+    frame_size: usize,
+    checksum_algo: HashAlgorithm,
+    skip_verify_bitrot: bool,
+    use_mmap_read: bool,
+    data_shards: usize,
+    parity_shards: usize,
+    mode: BitrotReaderSetupMode,
+    skip_eager_deferred: &[bool],
+) {
+    let has_quorum = if skip_eager_deferred.iter().any(|flag| *flag) {
+        setup.available_shards() >= data_shards
+    } else {
+        setup.has_setup_quorum(data_shards, parity_shards, mode)
+    };
+    if !has_quorum {
         return;
     }
 
@@ -1206,16 +1341,17 @@ pub(in crate::set_disk) fn fill_deferred_bitrot_readers_with_frame_size(
             continue;
         }
 
+        let skip_eager = !setup.attempted[idx] && skip_eager_deferred.get(idx).copied().unwrap_or(false);
         let inline_data = files[idx].data.clone();
         let disk = disks[idx].clone();
-        let data_dir = files[idx].data_dir.unwrap_or_default();
-        let path = format!("{object}/{data_dir}/part.{part_number}");
-        let reopener = (demand_bound_lockstep || preserve_hedged_readers).then(|| {
+        let disk_path = disk_shard_path(object, &files[idx], part_number);
+        let path = disk_path.as_deref().unwrap_or(object);
+        let reopener = (demand_bound_lockstep || preserve_hedged_readers || skip_eager).then(|| {
             deferred_reader_reopener_with_frame_size(
                 inline_data.clone(),
                 disk.clone(),
                 bucket,
-                &path,
+                path,
                 read_offset,
                 read_length,
                 shard_size,
@@ -1229,11 +1365,20 @@ pub(in crate::set_disk) fn fill_deferred_bitrot_readers_with_frame_size(
         if setup.attempted[idx] {
             continue;
         }
+        if skip_eager {
+            // Keep deprioritized/hedged slow shards out of `setup.readers` so
+            // `ParallelReader::read_lockstep` does not eagerly reopen them on
+            // Stripe 0 while `data_shards` healthy readers are already ready.
+            // `deferred_reopeners[idx]` remains available if a healthy shard
+            // fails mid-stream and decode quorum drops below `data_shards`.
+            setup.errors[idx] = None;
+            continue;
+        }
         let (reader, stripe_handle) = create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
             inline_data,
             disk,
             bucket,
-            &path,
+            path,
             read_offset,
             read_length,
             shard_size,
@@ -1266,14 +1411,14 @@ pub(in crate::set_disk) fn fill_deferred_bitrot_readers_with_frame_size(
 
         let inline_data = files[idx].data.clone();
         let disk = disks[idx].clone();
-        let data_dir = files[idx].data_dir.unwrap_or_default();
-        let path = format!("{object}/{data_dir}/part.{part_number}");
+        let disk_path = disk_shard_path(object, &files[idx], part_number);
+        let path = disk_path.as_deref().unwrap_or(object);
         let reopener = demand_bound_lockstep.then(|| {
             deferred_reader_reopener_with_frame_size(
                 inline_data.clone(),
                 disk.clone(),
                 bucket,
-                &path,
+                path,
                 read_offset,
                 read_length,
                 shard_size,
@@ -1287,7 +1432,7 @@ pub(in crate::set_disk) fn fill_deferred_bitrot_readers_with_frame_size(
             inline_data,
             disk,
             bucket,
-            &path,
+            path,
             read_offset,
             read_length,
             shard_size,
@@ -1404,7 +1549,9 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
         return BatchPreadOutcome::NotEligible;
     }
 
-    let mut batch_items: Vec<(usize, std::path::PathBuf, usize, usize)> = Vec::new();
+    let mut batch_items = Vec::new();
+    let mut shard_path = String::new();
+    let mut previous_data_dir = None;
     for (idx, disk_op) in disks.iter().enumerate() {
         if files.get(idx).is_some_and(|fi| fi.data.is_some()) {
             record_decision(LocalBatchReadDecision::InlineData);
@@ -1412,9 +1559,12 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
         }
         if let Some(disk) = disk_op.as_ref() {
             let data_dir = files[idx].data_dir.unwrap_or_default();
-            let path_str = format!("{object}/{data_dir}/part.{part_number}");
-            match disk.get_object_path_for_io_if_local(bucket, &path_str) {
-                Some(Ok(p)) => batch_items.push((idx, p, adj_off, adj_len)),
+            if previous_data_dir != Some(data_dir) {
+                shard_path = format!("{object}/{data_dir}/part.{part_number}");
+                previous_data_dir = Some(data_dir);
+            }
+            match disk.get_object_path_for_io_if_local(bucket, &shard_path) {
+                Some(Ok(p)) => batch_items.push((idx, p)),
                 Some(Err(_)) => {
                     record_decision(LocalBatchReadDecision::InvalidPath);
                     return BatchPreadOutcome::NotEligible;
@@ -1426,6 +1576,8 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
             }
         }
     }
+
+    drop(shard_path);
 
     if batch_items.is_empty() {
         record_decision(LocalBatchReadDecision::NoLocalShards);
@@ -1447,17 +1599,16 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
         }
     }
     let mut batch_size = if data_first {
-        batch_items.iter().take_while(|(idx, _, _, _)| *idx < data_shards).count()
+        batch_items.iter().take_while(|(idx, _)| *idx < data_shards).count()
     } else {
         batch_items.len()
     };
     let mut pending = batch_items.into_iter();
     let mut selected_recorded = false;
     loop {
-        let batch_slice: Vec<_> = pending.by_ref().take(batch_size).collect();
-        if !batch_slice.is_empty() {
-            let lengths: Vec<usize> = batch_slice.iter().map(|(_, _, _, length)| *length).collect();
-            let Some(permits) = global_in_flight_read_budget().try_reserve_batch(&lengths) else {
+        let count = batch_size.min(pending.len());
+        if count != 0 {
+            let Some(permits) = global_in_flight_read_budget().try_reserve_uniform_batch(adj_len, count) else {
                 // Drop any shard readers materialized in earlier loop rounds so
                 // their permits return to the global budget before falling back
                 // to the streaming path.
@@ -1471,18 +1622,15 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
                 record_decision(LocalBatchReadDecision::Selected);
                 selected_recorded = true;
             }
-            let mut indices = Vec::with_capacity(batch_slice.len());
-            let requests: Vec<_> = batch_slice
-                .into_iter()
-                .zip(permits)
-                .map(|((idx, path, offset, length), permit)| {
-                    setup.mark_scheduled(idx);
-                    indices.push(idx);
-                    #[cfg(test)]
-                    disk_call_counters::record(object, disk_call_counters::KIND_DISK_SHARD_OPEN, idx);
-                    (path, offset, length, permit)
-                })
-                .collect();
+            let mut indices = smallvec::SmallVec::<[usize; MAX_ERASURE_SET_DRIVE_COUNT]>::with_capacity(count);
+            let mut requests = Vec::with_capacity(count);
+            for ((idx, path), permit) in pending.by_ref().take(count).zip(permits) {
+                setup.mark_scheduled(idx);
+                indices.push(idx);
+                #[cfg(test)]
+                disk_call_counters::record(object, disk_call_counters::KIND_DISK_SHARD_OPEN, idx);
+                requests.push((path, adj_off, adj_len, permit));
+            }
             for (idx, result) in indices.into_iter().zip(batch_shard_pread_with_permits(requests).await) {
                 let result = result.map(|bytes| {
                     Some(BitrotReader::new_with_frame_size(
@@ -1510,6 +1658,12 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
     if !selected_recorded {
         record_decision(LocalBatchReadDecision::Selected);
     }
+    // Only charge the shared payload once. Missing or deferred data slots
+    // do not carry a batch permit and must use the normal read budget.
+    setup.data_shards_budgeted = setup
+        .ready
+        .get(..data_shards)
+        .is_some_and(|slots| slots.iter().all(|ready| *ready));
     BatchPreadOutcome::Selected(Box::new(setup))
 }
 
@@ -1649,56 +1803,127 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards_w
 ) -> BitrotReaderSetup {
     let strategy = BitrotReaderSetupStrategy::AllShards;
     let mut setup = BitrotReaderSetup::new(disks.len());
-    let mut reader_tasks = FuturesUnordered::new();
+    let mut reader_tasks: FuturesUnordered<BitrotReaderTask<'_>> = FuturesUnordered::new();
     let stage_metrics = stage_metrics.filter(|_| rustfs_io_metrics::get_stage_metrics_enabled());
 
     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
 
-    let schedule_stage_start = stage_metrics.map(|_| Instant::now());
-    for (idx, disk_op) in disks.iter().enumerate() {
-        setup.mark_scheduled(idx);
-        let inline_data = files[idx].data.clone();
-        let data_dir = files[idx].data_dir.unwrap_or_default();
-        let disk = disk_op.as_ref();
-        let path = format!("{object}/{data_dir}/part.{part_number}");
-        let checksum_algo = checksum_algo.clone();
+    let deprioritized: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
+        .iter()
+        .enumerate()
+        .map(|(idx, disk)| {
+            files.get(idx).is_none_or(|file| file.data.is_none()) && disk_deprioritized_for_read_setup(disk.as_ref())
+        })
+        .collect();
+    let non_deprioritized_candidates = disks
+        .iter()
+        .enumerate()
+        .filter(|(idx, disk)| !deprioritized[*idx] && (files.get(*idx).is_some_and(|file| file.data.is_some()) || disk.is_some()))
+        .count();
+    let defer_deprioritized = non_deprioritized_candidates >= data_shards && deprioritized.iter().any(|flag| *flag);
 
-        reader_tasks.push(async move {
-            let result = create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
-                inline_data,
-                disk,
-                bucket,
-                &path,
-                read_offset,
-                read_length,
-                shard_size,
-                frame_size,
-                checksum_algo,
-                skip_verify_bitrot,
-                use_mmap_read,
-                stage_metrics,
-            )
-            .await;
-            (idx, result)
-        });
+    let schedule_stage_start = stage_metrics.map(|_| Instant::now());
+    for (idx, &is_deprioritized) in deprioritized.iter().enumerate() {
+        if defer_deprioritized && is_deprioritized {
+            continue;
+        }
+        schedule_bitrot_reader_task_with_frame_size(
+            &mut reader_tasks,
+            &mut setup,
+            idx,
+            files,
+            disks,
+            bucket,
+            object,
+            part_number,
+            read_offset,
+            read_length,
+            shard_size,
+            frame_size,
+            checksum_algo.clone(),
+            skip_verify_bitrot,
+            use_mmap_read,
+            stage_metrics,
+        );
     }
     if let Some(stage_metrics) = stage_metrics {
         record_get_stage_duration_if_enabled(stage_metrics.path, GET_STAGE_READER_SETUP_SCHEDULE, schedule_stage_start);
     }
 
+    const VERIFY_RECONSTRUCTION_SETUP_GRACE: Duration = Duration::from_millis(350);
     let wait_quorum_stage_start = stage_metrics.map(|_| Instant::now());
-    while let Some((idx, result)) = reader_tasks.next().await {
+    let mut verification_grace_deadline: Option<tokio::time::Instant> = None;
+    let mut verification_grace_expired = false;
+    loop {
+        if reader_tasks.is_empty() {
+            break;
+        }
+        let next = if let Some(deadline) = verification_grace_deadline {
+            tokio::select! {
+                biased;
+                item = reader_tasks.next() => item,
+                _ = tokio::time::sleep_until(deadline) => {
+                    verification_grace_expired = true;
+                    break;
+                }
+            }
+        } else {
+            reader_tasks.next().await
+        };
+        let Some((idx, result)) = next else {
+            break;
+        };
         setup.apply_reader_result(idx, result);
 
         if setup.has_setup_quorum(data_shards, parity_shards, mode) {
             break;
+        }
+        if defer_deprioritized && setup.available_shards().saturating_add(setup.pending_scheduled_shards()) < data_shards {
+            for dep_idx in 0..disks.len() {
+                if !setup.scheduled[dep_idx] {
+                    schedule_bitrot_reader_task_with_frame_size(
+                        &mut reader_tasks,
+                        &mut setup,
+                        dep_idx,
+                        files,
+                        disks,
+                        bucket,
+                        object,
+                        part_number,
+                        read_offset,
+                        read_length,
+                        shard_size,
+                        frame_size,
+                        checksum_algo.clone(),
+                        skip_verify_bitrot,
+                        use_mmap_read,
+                        stage_metrics,
+                    );
+                }
+            }
+        }
+        if verification_grace_deadline.is_none()
+            && mode == BitrotReaderSetupMode::VerifyReconstruction
+            && setup.available_shards() >= data_shards
+            && !reader_tasks.is_empty()
+        {
+            verification_grace_deadline = Some(tokio::time::Instant::now() + VERIFY_RECONSTRUCTION_SETUP_GRACE);
         }
     }
     if let Some(stage_metrics) = stage_metrics {
         record_get_stage_duration_if_enabled(stage_metrics.path, GET_STAGE_READER_SETUP_WAIT_QUORUM, wait_quorum_stage_start);
     }
 
-    fill_deferred_bitrot_readers_with_frame_size(
+    let mut skip_eager_deferred = deprioritized;
+    if verification_grace_expired {
+        for (idx, disk) in disks.iter().enumerate() {
+            if setup.scheduled[idx] && !setup.attempted[idx] {
+                skip_eager_deferred[idx] = true;
+                record_abandoned_read_setup_straggler(disk.as_ref());
+            }
+        }
+    }
+    fill_deferred_bitrot_readers_with_frame_size_and_skip(
         &mut setup,
         files,
         disks,
@@ -1715,6 +1940,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards_w
         data_shards,
         parity_shards,
         mode,
+        &skip_eager_deferred,
     );
     let drop_pending_stage_start = stage_metrics.map(|_| Instant::now());
     drop(reader_tasks);
@@ -1941,8 +2167,27 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
 
     let schedule_stage_start = stage_metrics.map(|_| Instant::now());
+    let deprioritized: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
+        .iter()
+        .enumerate()
+        .map(|(idx, disk)| {
+            files.get(idx).is_none_or(|file| file.data.is_none()) && disk_deprioritized_for_read_setup(disk.as_ref())
+        })
+        .collect();
     let initial_target = setup.setup_target(data_shards, parity_shards, mode);
-    for idx in 0..initial_target.min(data_shards).min(total_shards) {
+    let data_end = data_shards.min(total_shards);
+    let initial_indices: smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> = if deprioritized.iter().any(|flag| *flag) {
+        (0..data_end)
+            .filter(|&idx| !deprioritized[idx])
+            .chain((data_shards..total_shards).filter(|&idx| !deprioritized[idx]))
+            .chain((0..data_end).filter(|&idx| deprioritized[idx]))
+            .chain((data_shards..total_shards).filter(|&idx| deprioritized[idx]))
+            .take(initial_target.min(total_shards))
+            .collect()
+    } else {
+        (0..initial_target.min(data_end)).collect()
+    };
+    for idx in initial_indices {
         schedule_bitrot_reader_task_with_frame_size(
             &mut reader_tasks,
             &mut setup,
@@ -1967,16 +2212,108 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
     }
 
     let wait_quorum_stage_start = stage_metrics.map(|_| Instant::now());
-    while let Some((idx, result)) = reader_tasks.next().await {
+    const READ_SETUP_HEDGE_DELAY: Duration = Duration::from_millis(200);
+    const VERIFY_RECONSTRUCTION_SETUP_GRACE: Duration = Duration::from_millis(350);
+    let mut hedged_parity = false;
+    let hedge_deadline = tokio::time::Instant::now() + READ_SETUP_HEDGE_DELAY;
+    let mut verification_grace_deadline: Option<tokio::time::Instant> = None;
+    let mut verification_grace_expired = false;
+    loop {
+        if reader_tasks.is_empty() {
+            break;
+        }
+        let allow_deprioritized_hedge = setup.available_shards() < data_shards;
+        let next = if !hedged_parity
+            && next_unscheduled_reader_index_prioritized(
+                &setup,
+                total_shards,
+                data_shards,
+                &deprioritized,
+                allow_deprioritized_hedge,
+            )
+            .is_some()
+        {
+            tokio::select! {
+                biased;
+                item = reader_tasks.next() => item,
+                _ = tokio::time::sleep_until(hedge_deadline) => {
+                    hedged_parity = true;
+                    // Speculatively open remaining shards when pending opens stall
+                    // on a slow peer so quorum completes once `data_shards` healthy readers are ready.
+                    while let Some(next_idx) = next_unscheduled_reader_index_prioritized(
+                        &setup,
+                        total_shards,
+                        data_shards,
+                        &deprioritized,
+                        allow_deprioritized_hedge,
+                    ) {
+                        schedule_bitrot_reader_task_with_frame_size(
+                            &mut reader_tasks,
+                            &mut setup,
+                            next_idx,
+                            files,
+                            disks,
+                            bucket,
+                            object,
+                            part_number,
+                            read_offset,
+                            read_length,
+                            shard_size,
+                            frame_size,
+                            checksum_algo.clone(),
+                            skip_verify_bitrot,
+                            use_mmap_read,
+                            stage_metrics,
+                        );
+                    }
+                    if verification_grace_deadline.is_none()
+                        && mode == BitrotReaderSetupMode::VerifyReconstruction
+                        && setup.available_shards() >= data_shards
+                        && !reader_tasks.is_empty()
+                    {
+                        verification_grace_deadline = Some(tokio::time::Instant::now() + VERIFY_RECONSTRUCTION_SETUP_GRACE);
+                    }
+                    continue;
+                }
+            }
+        } else if let Some(deadline) = verification_grace_deadline {
+            tokio::select! {
+                biased;
+                item = reader_tasks.next() => item,
+                _ = tokio::time::sleep_until(deadline) => {
+                    verification_grace_expired = true;
+                    break;
+                }
+            }
+        } else {
+            reader_tasks.next().await
+        };
+        let Some((idx, result)) = next else {
+            break;
+        };
         setup.apply_reader_result(idx, result);
 
         if setup.has_setup_quorum(data_shards, parity_shards, mode) {
             break;
         }
+        if verification_grace_deadline.is_none()
+            && mode == BitrotReaderSetupMode::VerifyReconstruction
+            && setup.available_shards() >= data_shards
+            && !reader_tasks.is_empty()
+        {
+            verification_grace_deadline = Some(tokio::time::Instant::now() + VERIFY_RECONSTRUCTION_SETUP_GRACE);
+        }
 
         let target = setup.scheduling_target(data_shards, parity_shards, mode);
+        let allow_deprioritized_refill = setup.available_shards() < data_shards;
         while setup.available_shards().saturating_add(setup.pending_scheduled_shards()) < target {
-            let Some(next_idx) = next_unscheduled_reader_index(&setup, total_shards, data_shards) else {
+            let Some(next_idx) = next_unscheduled_reader_index_prioritized(
+                &setup,
+                total_shards,
+                data_shards,
+                &deprioritized,
+                allow_deprioritized_refill,
+            ) else {
                 break;
             };
             schedule_bitrot_reader_task_with_frame_size(
@@ -2003,7 +2340,16 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
         record_get_stage_duration_if_enabled(stage_metrics.path, GET_STAGE_READER_SETUP_WAIT_QUORUM, wait_quorum_stage_start);
     }
 
-    fill_deferred_bitrot_readers_with_frame_size(
+    let mut skip_eager_deferred = deprioritized;
+    if hedged_parity || verification_grace_expired {
+        for (idx, disk) in disks.iter().enumerate() {
+            if setup.scheduled[idx] && !setup.attempted[idx] {
+                skip_eager_deferred[idx] = true;
+                record_abandoned_read_setup_straggler(disk.as_ref());
+            }
+        }
+    }
+    fill_deferred_bitrot_readers_with_frame_size_and_skip(
         &mut setup,
         files,
         disks,
@@ -2020,6 +2366,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
         data_shards,
         parity_shards,
         mode,
+        &skip_eager_deferred,
     );
     let drop_pending_stage_start = stage_metrics.map(|_| Instant::now());
     drop(reader_tasks);
@@ -2084,14 +2431,27 @@ pub(in crate::set_disk) async fn create_data_block_bitrot_readers_with_frame_siz
     let strategy = BitrotReaderSetupStrategy::DataBlocksOnly;
     let total_shards = disks.len().min(files.len());
     let mut setup = BitrotReaderSetup::new(total_shards);
+    let data_end = data_shards.min(total_shards);
+    if disks[..data_end]
+        .iter()
+        .enumerate()
+        .any(|(idx, disk)| files[idx].data.is_none() && disk_deprioritized_for_read_setup(disk.as_ref()))
+    {
+        record_bitrot_reader_setup_fanout(strategy, BitrotReaderSetupMode::ReadQuorum, &setup, None);
+        return setup;
+    }
+
     let mut reader_tasks: FuturesUnordered<BitrotReaderTask<'_>> = FuturesUnordered::new();
     let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
     let reader_stage_metrics = stage_metrics_enabled.then_some(DIRECT_MEMORY_BITROT_READER_STAGE_METRICS);
+    let has_remote_data_shard = disks[..data_end]
+        .iter()
+        .any(|disk| disk.as_ref().is_some_and(|disk| !disk.is_local()));
 
     rustfs_io_metrics::record_get_object_reader_setup_strategy(strategy.as_str(), BitrotReaderSetupMode::ReadQuorum.as_str());
 
     let schedule_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-    for idx in 0..data_shards.min(total_shards) {
+    for idx in 0..data_end {
         schedule_bitrot_reader_task_with_frame_size(
             &mut reader_tasks,
             &mut setup,
@@ -2113,11 +2473,36 @@ pub(in crate::set_disk) async fn create_data_block_bitrot_readers_with_frame_siz
     }
     record_get_stage_duration_if_enabled(GET_OBJECT_PATH_DIRECT_MEMORY, GET_STAGE_READER_SETUP_SCHEDULE, schedule_stage_start);
 
+    const DIRECT_DATA_BLOCKS_REMOTE_SETUP_TIMEOUT: Duration = Duration::from_millis(500);
     let wait_quorum_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-    while let Some((idx, result)) = reader_tasks.next().await {
+    let remote_deadline = has_remote_data_shard.then(|| tokio::time::Instant::now() + DIRECT_DATA_BLOCKS_REMOTE_SETUP_TIMEOUT);
+    let mut remote_timed_out = false;
+    loop {
+        let next = if let Some(deadline) = remote_deadline {
+            tokio::select! {
+                biased;
+                item = reader_tasks.next() => item,
+                _ = tokio::time::sleep_until(deadline) => {
+                    remote_timed_out = true;
+                    break;
+                }
+            }
+        } else {
+            reader_tasks.next().await
+        };
+        let Some((idx, result)) = next else {
+            break;
+        };
         setup.apply_reader_result(idx, result);
         if setup.available_data_shards(data_shards) >= data_shards {
             break;
+        }
+    }
+    if remote_timed_out {
+        for (idx, disk) in disks[..data_end].iter().enumerate() {
+            if setup.scheduled[idx] && !setup.attempted[idx] {
+                record_abandoned_read_setup_straggler(disk.as_ref());
+            }
         }
     }
     record_get_stage_duration_if_enabled(
@@ -2232,24 +2617,30 @@ where
 impl SetDisks {
     pub(in crate::set_disk) async fn read_parts(
         disks: &[Option<DiskStore>],
-        bucket: &str,
-        part_meta_paths: &[String],
+        part_path: &str,
         part_numbers: &[usize],
         read_quorum: usize,
     ) -> disk::error::Result<Vec<ObjectPartInfo>> {
-        let bucket: Arc<str> = Arc::from(bucket);
-        let part_meta_paths: Arc<[String]> = Arc::from(part_meta_paths);
+        use std::fmt::Write as _;
+
+        let part_meta_paths: Arc<[String]> = part_numbers
+            .iter()
+            .map(|number| {
+                let mut path = String::with_capacity(part_path.len() + "part.10000.meta".len());
+                write!(path, "{part_path}part.{number}.meta").expect("writing to a String cannot fail");
+                path
+            })
+            .collect();
 
         let tasks: Vec<_> = disks
             .iter()
             .map(|disk| {
                 let disk = disk.clone();
-                let bucket = Arc::clone(&bucket);
                 let part_meta_paths = Arc::clone(&part_meta_paths);
 
                 async move {
                     if let Some(disk) = disk {
-                        disk.read_parts(&bucket, &part_meta_paths).await
+                        disk.read_parts(RUSTFS_META_MULTIPART_BUCKET, &part_meta_paths).await
                     } else {
                         Err(DiskError::DiskNotFound)
                     }
@@ -2257,7 +2648,7 @@ impl SetDisks {
             })
             .collect();
 
-        let (responses, collected_errors) = match collect_read_parts_results(tasks, read_quorum).await {
+        let (mut responses, collected_errors) = match collect_read_parts_results(tasks, read_quorum).await {
             Ok(collected) => collected,
             Err(()) => return Err(DiskError::ErasureReadQuorum),
         };
@@ -2266,18 +2657,18 @@ impl SetDisks {
             return Err(err);
         }
 
-        let mut ret = vec![ObjectPartInfo::default(); part_meta_paths.len()];
+        let mut ret = Vec::with_capacity(part_meta_paths.len());
 
         for (part_idx, part_info) in part_meta_paths.iter().enumerate() {
-            ret[part_idx] = resolve_read_part_from_responses(
-                &bucket,
+            ret.push(resolve_read_part_from_responses(
+                RUSTFS_META_MULTIPART_BUCKET,
                 part_info,
                 part_numbers[part_idx],
                 part_idx,
                 part_meta_paths.len(),
-                &responses,
+                &mut responses,
                 read_quorum,
-            )?;
+            )?);
         }
 
         Ok(ret)
@@ -2524,34 +2915,60 @@ impl SetDisks {
         object: &str,
         read_data: bool,
     ) -> (Vec<Option<RawFileInfo>>, Vec<Option<DiskError>>) {
-        let mut ress = Vec::with_capacity(disks.len());
-        let mut errors = Vec::with_capacity(disks.len());
+        const RAW_FILE_INFO_POST_QUORUM_GRACE: Duration = Duration::from_millis(500);
 
-        let mut futures = Vec::with_capacity(disks.len());
+        let disk_count = disks.len();
+        let mut ress: Vec<Option<RawFileInfo>> = (0..disk_count).map(|_| None).collect();
+        let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
+        if disk_count == 0 {
+            return (ress, errors);
+        }
 
-        for disk in disks.iter() {
-            futures.push(async move {
-                if let Some(disk) = disk {
+        let quorum = (disk_count / 2) + 1;
+        let mut pending: FuturesUnordered<_> = disks
+            .iter()
+            .enumerate()
+            .map(|(idx, disk)| async move {
+                let outcome = if let Some(disk) = disk {
                     disk.read_xl(bucket, object, read_data).await
                 } else {
                     Err(DiskError::DiskNotFound)
-                }
-            });
-        }
+                };
+                (idx, outcome)
+            })
+            .collect();
 
-        let results = join_all(futures).await;
-        for result in results {
-            match result {
+        let mut completed = 0usize;
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let next = if let Some(deadline) = grace_deadline {
+                tokio::select! {
+                    biased;
+                    item = pending.next() => item,
+                    _ = tokio::time::sleep_until(deadline) => None,
+                }
+            } else {
+                pending.next().await
+            };
+            let Some((idx, outcome)) = next else {
+                break;
+            };
+            completed += 1;
+            match outcome {
                 Ok(res) => {
-                    ress.push(Some(res));
-                    errors.push(None);
+                    ress[idx] = Some(res);
+                    errors[idx] = None;
                 }
                 Err(e) => {
-                    ress.push(None);
-                    errors.push(Some(e));
+                    ress[idx] = None;
+                    errors[idx] = Some(e);
                 }
             }
+            if grace_deadline.is_none() && completed >= quorum && !pending.is_empty() {
+                grace_deadline = Some(tokio::time::Instant::now() + RAW_FILE_INFO_POST_QUORUM_GRACE);
+            }
         }
+        drop(pending);
 
         (ress, errors)
     }
@@ -2885,24 +3302,58 @@ impl RenameConvergence {
     }
 }
 
+/// Successful disks can report a bounded version signature or omit it. Retain
+/// the first observation only while it can still describe every success.
+#[derive(Default)]
+enum RenameSignatureAgreement {
+    #[default]
+    Pending,
+    Uniform(Option<Vec<u8>>),
+    Divergent,
+}
+
+impl RenameSignatureAgreement {
+    fn record(&mut self, signature: Option<Vec<u8>>) {
+        match self {
+            Self::Pending => *self = Self::Uniform(signature),
+            Self::Uniform(first) if *first != signature => *self = Self::Divergent,
+            Self::Uniform(_) | Self::Divergent => {}
+        }
+    }
+
+    /// Failure or missing-slot evidence takes precedence over signature votes.
+    fn convergence(&self, errs: &[Option<DiskError>]) -> RenameConvergence {
+        if errs.iter().any(Option::is_some) {
+            return RenameConvergence::PartialCommit;
+        }
+        match self {
+            Self::Pending | Self::Uniform(None) => RenameConvergence::Unknown,
+            Self::Uniform(Some(_)) => RenameConvergence::AllSuccessIdentical,
+            Self::Divergent => RenameConvergence::SignatureDivergent,
+        }
+    }
+}
+
 struct RenameDataObservations<'a> {
-    disks: &'a [Option<DiskStore>],
+    disks: &'a Arc<Vec<Option<DiskStore>>>,
     file_infos: &'a [FileInfo],
-    disk_versions: &'a [Option<Vec<u8>>],
+    signatures: &'a RenameSignatureAgreement,
     errs: &'a [Option<DiskError>],
     cleanup_data_dirs: &'a [Option<Uuid>],
     old_current_sizes: &'a [Option<OldCurrentSize>],
-    old_current_source_checked: &'a [bool],
-    old_current_sources: &'a [Option<FileInfo>],
+    old_current_source_checked_count: usize,
+    old_current_source_all_successful_checked: bool,
+    old_current_sources: &'a mut [Option<FileInfo>],
 }
 
 pub(in crate::set_disk) struct RenameDataCommit {
     pub(in crate::set_disk) online_disks: Vec<Option<DiskStore>>,
     /// An early ACK marks candidates that include the unresolved tail beyond
     /// the quorum snapshot. A fully joined fanout uses its online disks.
-    early_ack_capacity_disks: Option<Vec<Option<DiskStore>>>,
+    early_ack_capacity_disks: Option<Arc<Vec<Option<DiskStore>>>>,
     pub(in crate::set_disk) convergence: RenameConvergence,
     pub(in crate::set_disk) data_dir: Option<Uuid>,
+    /// Empty without an old-data directory quorum. Otherwise indexed by disk slot.
     pub(in crate::set_disk) cleanup_disks: Vec<Option<DiskStore>>,
     pub(in crate::set_disk) old_current_size: Option<OldCurrentSize>,
     pub(in crate::set_disk) old_current_source_checked: bool,
@@ -2916,6 +3367,13 @@ pub(in crate::set_disk) struct RenameTailCleanup {
     pub(in crate::set_disk) disk_index: usize,
     pub(in crate::set_disk) disk: DiskStore,
     pub(in crate::set_disk) old_data_dir: Uuid,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::set_disk) struct RenameTailCleanupSummary {
+    pub(in crate::set_disk) old_current_source_all_successful_checked: bool,
+    pub(in crate::set_disk) all_online_local_succeeded: bool,
+    pub(in crate::set_disk) all_slots_converged: bool,
 }
 
 pub(in crate::set_disk) struct RenameTailOutcome {
@@ -3438,6 +3896,16 @@ struct SlotRenameOutcome {
     completion: std::thread::Result<disk::error::Result<disk::RenameDataResp>>,
 }
 
+impl SlotRenameOutcome {
+    fn unavailable_disk(slot: usize) -> Self {
+        Self {
+            slot,
+            dispatch_state: RenameDispatchState::NotDispatched,
+            completion: Ok(Err(DiskError::DiskNotFound)),
+        }
+    }
+}
+
 #[derive(Default)]
 struct RenameFanoutPlan {
     batch_slot_mask: u16,
@@ -3445,7 +3913,6 @@ struct RenameFanoutPlan {
 }
 
 struct RenameBatchGroup {
-    addr: String,
     representative: DiskStore,
     slots: Vec<usize>,
 }
@@ -3467,6 +3934,33 @@ impl RenameSlotPaths {
             dst_object: dst_object.to_owned(),
             slow_unary_trace: None,
         }
+    }
+
+    fn spawn_rollback_backup_reclaim(
+        self: &Arc<Self>,
+        disk: DiskStore,
+        rollback_dir: Uuid,
+        first_path: &mut Option<(Uuid, Arc<String>)>,
+    ) -> tokio::task::JoinHandle<disk::error::Result<()>> {
+        let (first_dir, first_path) = first_path.get_or_insert_with(|| {
+            (
+                rollback_dir,
+                Arc::new(format!("{}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}", self.dst_object)),
+            )
+        });
+        let shared_path = (*first_dir == rollback_dir).then(|| Arc::clone(first_path));
+        let paths = Arc::clone(self);
+        tokio::spawn(async move {
+            let distinct_path;
+            let backup_path = match shared_path.as_deref() {
+                Some(path) => path,
+                None => {
+                    distinct_path = format!("{}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}", paths.dst_object);
+                    &distinct_path
+                }
+            };
+            disk.delete(&paths.dst_bucket, backup_path, DeleteOptions::default()).await
+        })
     }
 }
 
@@ -3587,19 +4081,18 @@ impl RenameOutcomeProducerArgs {
         &'a self,
         batch_slot_mask: u16,
         completion_rank: &'a Option<Arc<AtomicUsize>>,
-    ) -> impl Iterator<Item = RenameSlotContext> + 'a {
+    ) -> impl Iterator<Item = (usize, Option<RenameSlotContext>)> + 'a {
         self.disks.iter().enumerate().filter_map(move |(slot, disk)| {
             if batch_slot_mask != 0 && batch_slot_mask & (1_u16 << slot) != 0 {
                 return None;
             }
-            let dispatch_deadline = self
-                .dispatch_deadline
-                .as_ref()
-                .filter(|_| disk.as_ref().is_some_and(|disk| !disk.is_local()))
-                .cloned();
-            Some(RenameSlotContext {
+            let Some(disk) = disk.as_ref() else {
+                return Some((slot, None));
+            };
+            let dispatch_deadline = self.dispatch_deadline.as_ref().filter(|_| !disk.is_local()).cloned();
+            let context = RenameSlotContext {
                 slot,
-                disk: disk.clone(),
+                disk: Some(disk.clone()),
                 file_infos: self.file_infos.clone(),
                 scanner_token: self.fence_tokens.as_ref().and_then(|tokens| tokens[slot]),
                 namespace_owner: self.namespace_owner.clone(),
@@ -3608,7 +4101,8 @@ impl RenameOutcomeProducerArgs {
                 successful_completion_rank: completion_rank.clone(),
                 write_quorum: self.write_quorum,
                 dispatch_deadline,
-            })
+            };
+            Some((slot, Some(context)))
         })
     }
 }
@@ -3770,76 +4264,105 @@ impl MultipartLogicalGuards {
     }
 }
 
+struct PublishingMultipartRecoveryContext {
+    disks: Vec<Option<DiskStore>>,
+    fallback_geometry: Option<crate::disk::multipart_source::SourceGeometry>,
+    source: String,
+    target: (String, String),
+    namespace_commit_guard: Option<Arc<crate::runtime::instance::NamespaceCommitGuard>>,
+}
+
 /// The only owner of the original native publication capabilities. The full
 /// non-early-ACK fanout has no producer after `join_all`; consuming this owner
 /// makes the success decision irreversible even if a later quota/tail step fails.
+///
+/// If dropped with unspent capabilities before either `succeeded()` or
+/// `failed_owned()` consumes them, `Drop` dispatches detached `recover_source`
+/// recovery on the current tokio runtime so cancelled/dropped requests never
+/// silently leak live undo capabilities.
 struct PublishingMultipartCapabilities {
     publications: Vec<Option<crate::disk::multipart_source::MultipartPublicationResult>>,
     authority: crate::disk::multipart_source::ProofVerificationContext,
     commit_owner: Option<Arc<dyn Send + Sync>>,
     logical_guards: Option<Arc<MultipartLogicalGuards>>,
+    recovery_context: Option<PublishingMultipartRecoveryContext>,
 }
 
 impl PublishingMultipartCapabilities {
+    #[allow(clippy::too_many_arguments)]
     fn new(
-        slots: usize,
-        authority: crate::disk::multipart_source::ProofVerificationContext,
-        commit_owner: Option<Arc<dyn Send + Sync>>,
-        logical_guards: Option<Arc<MultipartLogicalGuards>>,
-    ) -> Self {
-        Self {
-            publications: (0..slots).map(|_| None).collect(),
-            authority,
-            commit_owner,
-            logical_guards,
-        }
-    }
-
-    fn succeeded(self) {
-        // This consumes the only failed-owner capability collection before
-        // logical locks can become available to a subsequent operation.
-        drop(self.publications);
-        if let Some(logical_guards) = self.logical_guards {
-            logical_guards.release_after_native_quorum();
-        }
-    }
-
-    async fn failed_owned(
-        self,
         disks: &[Option<DiskStore>],
         file_infos: &[FileInfo],
         source: &str,
         target: (&str, &str),
+        authority: crate::disk::multipart_source::ProofVerificationContext,
+        commit_owner: Option<Arc<dyn Send + Sync>>,
+        logical_guards: Option<Arc<MultipartLogicalGuards>>,
         namespace_commit_guard: Option<Arc<crate::runtime::instance::NamespaceCommitGuard>>,
-    ) {
-        let Some(info) = disks.iter().zip(file_infos).find_map(|(disk, info)| {
-            (disk.is_some() && info.has_valid_erasure_geometry() && info.erasure.distribution.len() == disks.len())
-                .then_some(info)
-        }) else {
-            return;
-        };
+    ) -> Self {
+        let fallback_geometry = disks.iter().zip(file_infos).find_map(|(disk, info)| {
+            (disk.is_some() && info.has_valid_erasure_geometry() && info.erasure.distribution.len() == disks.len()).then(|| {
+                crate::disk::multipart_source::SourceGeometry {
+                    data_blocks: info.erasure.data_blocks,
+                    parity_blocks: info.erasure.parity_blocks,
+                    block_size: info.erasure.block_size,
+                    distribution: info.erasure.distribution.clone(),
+                }
+            })
+        });
+        Self {
+            publications: (0..disks.len()).map(|_| None).collect(),
+            authority,
+            commit_owner,
+            logical_guards,
+            recovery_context: Some(PublishingMultipartRecoveryContext {
+                disks: disks.to_vec(),
+                fallback_geometry,
+                source: source.to_owned(),
+                target: (target.0.to_owned(), target.1.to_owned()),
+                namespace_commit_guard,
+            }),
+        }
+    }
+
+    fn succeeded(mut self) {
+        // This consumes the only failed-owner capability collection before
+        // logical locks can become available to a subsequent operation.
+        self.publications.clear();
+        self.recovery_context = None;
+        self.commit_owner = None;
+        if let Some(logical_guards) = self.logical_guards.take() {
+            logical_guards.release_after_native_quorum();
+        }
+    }
+
+    fn take_recovery_task(&mut self, require_capability: bool) -> Option<(bool, tokio::task::JoinHandle<()>)> {
         let has_capability = self.publications.iter().any(Option::is_some);
-        let mut capabilities = self.publications;
-        let mut physical_disks = vec![None; disks.len()];
-        let mut physical_capabilities = (0..disks.len()).map(|_| None).collect::<Vec<_>>();
-        for (physical, logical) in info.erasure.distribution.iter().copied().enumerate() {
-            let Some(logical) = logical.checked_sub(1).filter(|slot| *slot < disks.len()) else { return };
-            physical_disks[physical] = disks[logical].clone();
+        if require_capability && !has_capability {
+            return None;
+        }
+        let context = self.recovery_context.take()?;
+        let fallback_geometry = context.fallback_geometry?;
+        let mut capabilities = std::mem::take(&mut self.publications);
+        if fallback_geometry.distribution.len() != context.disks.len() || capabilities.len() != context.disks.len() {
+            return None;
+        }
+        let mut physical_disks = vec![None; context.disks.len()];
+        let mut physical_capabilities = (0..context.disks.len()).map(|_| None).collect::<Vec<_>>();
+        for (physical, logical) in fallback_geometry.distribution.iter().copied().enumerate() {
+            let logical = logical.checked_sub(1).filter(|slot| *slot < context.disks.len())?;
+            physical_disks[physical] = context.disks[logical].clone();
             physical_capabilities[physical] = capabilities[logical].take();
         }
-        let fallback_geometry = crate::disk::multipart_source::SourceGeometry {
-            data_blocks: info.erasure.data_blocks,
-            parity_blocks: info.erasure.parity_blocks,
-            block_size: info.erasure.block_size,
-            distribution: info.erasure.distribution.clone(),
-        };
-        let source = source.to_owned();
-        let target = (target.0.to_owned(), target.1.to_owned());
-        let authority = self.authority;
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let source = context.source;
+        let target = context.target;
+        let authority = self.authority.clone();
         let namespace_owner = self
             .commit_owner
-            .or_else(|| namespace_commit_guard.map(|owner| owner as Arc<dyn Send + Sync>));
-        let recovery = tokio::spawn(crate::disk::with_optional_resource_unit(
+            .take()
+            .or_else(|| context.namespace_commit_guard.map(|owner| owner as Arc<dyn Send + Sync>));
+        let recovery = handle.spawn(crate::disk::with_optional_resource_unit(
             crate::disk::current_resource_unit(),
             async move {
                 // Own the capabilities, accounting and physical recovery tails
@@ -3856,6 +4379,13 @@ impl PublishingMultipartCapabilities {
                 .await;
             },
         ));
+        Some((has_capability, recovery))
+    }
+
+    async fn failed_owned(mut self) {
+        let Some((has_capability, recovery)) = self.take_recovery_task(false) else {
+            return;
+        };
         if has_capability {
             let timeout = crate::disk::disk_store::get_max_timeout_duration();
             if timeout.is_zero() {
@@ -3872,7 +4402,16 @@ impl PublishingMultipartCapabilities {
     }
 }
 
+impl Drop for PublishingMultipartCapabilities {
+    fn drop(&mut self) {
+        if let Some((_, recovery)) = self.take_recovery_task(true) {
+            drop(recovery);
+        }
+    }
+}
+
 struct RenameRollbackOwnership {
+    write_quorum: usize,
     receipt: Option<RenameRollbackReceipt>,
     namespace_commit_guard: Option<Arc<crate::runtime::instance::NamespaceCommitGuard>>,
 }
@@ -3915,40 +4454,53 @@ fn rename_rollback_task_outcome(
     }
 }
 
+fn rename_provably_below_quorum(
+    slots: usize,
+    errors: &[Option<DiskError>],
+    dispatch: &[RenameDispatchState],
+    write_quorum: usize,
+) -> bool {
+    // A timeout or an unobserved/aborted task can already have published.
+    slots == errors.len()
+        && slots == dispatch.len()
+        && write_quorum <= slots
+        && errors
+            .iter()
+            .zip(dispatch)
+            .filter(|(err, state)| err.is_none() || matches!(state, RenameDispatchState::MayHavePublished))
+            .count()
+            < write_quorum
+}
+
 async fn rollback_failed_rename(
-    disks: &[Option<DiskStore>],
-    file_infos: Vec<FileInfo>,
-    errs: &[Option<DiskError>],
-    dispatch_states: &[RenameDispatchState],
-    rollback_dirs: &[Option<Uuid>],
-    dst: (&str, &str),
+    disks: Arc<Vec<Option<DiskStore>>>,
+    file_infos: Arc<Vec<FileInfo>>,
+    errs: Vec<Option<DiskError>>,
+    dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]>,
+    rollback_dirs: Vec<Option<Uuid>>,
+    paths: Arc<RenameSlotPaths>,
     ownership: RenameRollbackOwnership,
 ) {
     let RenameRollbackOwnership {
+        write_quorum,
         receipt,
         namespace_commit_guard,
     } = ownership;
-    let owned_disks = disks.to_vec();
-    let owned_errs = errs.to_vec();
-    let owned_dispatch_states = dispatch_states.to_vec();
-    let owned_dirs = rollback_dirs.to_vec();
-    let owned_dst = (dst.0.to_string(), dst.1.to_string());
+    let definitively_failed = rename_provably_below_quorum(disks.len(), &errs, &dispatch_states, write_quorum);
+    let rollback_disks = Arc::clone(&disks);
+    let rollback_paths = Arc::clone(&paths);
     let coordinator_failure_receipt = receipt.clone();
     // Own both undo mutations and their accounting: a cancelled requester must
     // not leave detached disk tasks without the recovery evidence they produce.
     let rollback = tokio::spawn(async move {
-        let disks = owned_disks.as_slice();
-        let errs = owned_errs.as_slice();
-        let dispatch_states = owned_dispatch_states.as_slice();
-        let rollback_dirs = owned_dirs.as_slice();
-        let dst = (owned_dst.0.as_str(), owned_dst.1.as_str());
-        let mut file_infos = file_infos;
+        let disks = rollback_disks.as_slice();
+        let dst = (rollback_paths.dst_bucket.as_str(), rollback_paths.dst_object.as_str());
+        let mut file_infos = Arc::try_unwrap(file_infos);
 
-        let (bucket, object) = dst;
         let mut outcomes = Vec::with_capacity(disks.len());
-        let mut tasks = Vec::with_capacity(disks.len());
+        let mut tasks: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::with_capacity(disks.len());
         for (disk_index, disk) in disks.iter().enumerate() {
-            let rollback_dir = rollback_dirs[disk_index];
+            let rollback_dir = rollback_dirs.get(disk_index).copied().flatten();
             let outcome = match &errs[disk_index] {
                 Some(err) => match dispatch_states[disk_index] {
                     RenameDispatchState::NotDispatched => RenameRollbackOutcome::NotAttempted(err.clone()),
@@ -3970,24 +4522,37 @@ async fn rollback_failed_rename(
             let Some(disk) = disk.clone() else {
                 continue;
             };
-            let fi = std::mem::take(&mut file_infos[disk_index]);
-            let bucket = bucket.to_string();
-            let object = object.to_string();
+            let fi = match &mut file_infos {
+                Ok(owned) => std::mem::take(&mut owned[disk_index]),
+                Err(shared) => shared[disk_index].clone(),
+            };
+            let paths = Arc::clone(&rollback_paths);
             let disk_namespace_commit_guard = namespace_commit_guard.clone();
             let task = tokio::spawn(async move {
                 let _namespace_commit_guard = disk_namespace_commit_guard.clone();
+                let (bucket, object) = (paths.dst_bucket.as_str(), paths.dst_object.as_str());
                 #[allow(clippy::let_unit_value)]
-                let _task_guard = SetDisks::rename_fanout_task_guard(&object);
-                SetDisks::rename_fanout_barrier(&object, disk_index, rename_fanout_barrier_phase::ROLLBACK).await;
+                let _task_guard = SetDisks::rename_fanout_task_guard(object);
+                SetDisks::rename_fanout_barrier(object, disk_index, rename_fanout_barrier_phase::ROLLBACK).await;
                 #[cfg(test)]
-                rollback_fault_injection::before_undo(&object, disk_index)?;
+                rollback_fault_injection::before_undo(object, disk_index)?;
+                let original_overwrite = (rollback_dir.is_some()
+                    && !crate::bucket::utils::is_meta_bucketname(bucket)
+                    && fi.version_id.is_none_or(|id| id.is_nil())
+                    && !fi.deleted)
+                    .then_some(if definitively_failed {
+                        disk::OriginalOverwriteUndo::RecordAbort
+                    } else {
+                        disk::OriginalOverwriteUndo::CheckGeneration
+                    });
                 disk.undo_write_with_namespace_owner(
-                    &bucket,
-                    &object,
+                    bucket,
+                    object,
                     fi,
                     DeleteOptions {
                         undo_write: true,
                         old_data_dir: rollback_dir,
+                        original_overwrite,
                         ..Default::default()
                     },
                     disk_namespace_commit_guard.map(|owner| owner as Arc<dyn Send + Sync>),
@@ -3997,7 +4562,7 @@ async fn rollback_failed_rename(
             tasks.push(async move { (disk_index, task.await) });
         }
         #[cfg(test)]
-        rollback_fault_injection::after_undo_dispatch(object);
+        rollback_fault_injection::after_undo_dispatch(dst.1);
         let _namespace_commit_guard = namespace_commit_guard;
         for (disk_index, result) in join_all(tasks).await {
             outcomes[disk_index].outcome = rename_rollback_task_outcome(result);
@@ -4006,7 +4571,7 @@ async fn rollback_failed_rename(
         record_rename_rollback_outcomes(disks, outcomes, dst, receipt).await;
     });
     if rollback.await.is_err() {
-        record_indeterminate_rename(disks, dst, coordinator_failure_receipt).await;
+        record_indeterminate_rename(&disks, (&paths.dst_bucket, &paths.dst_object), coordinator_failure_receipt).await;
     }
 }
 
@@ -4193,12 +4758,25 @@ type RenameDataLegacyTuple = (
 );
 
 fn put_rename_early_ack_enabled() -> bool {
-    rustfs_utils::get_env_bool(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, true)
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, true)
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
 }
 
 impl RenameDataCommit {
     pub(in crate::set_disk) fn capacity_disks(&self) -> &[Option<DiskStore>] {
-        self.early_ack_capacity_disks.as_deref().unwrap_or(&self.online_disks)
+        self.early_ack_capacity_disks
+            .as_deref()
+            .map_or(self.online_disks.as_slice(), Vec::as_slice)
     }
 
     /// Whether the quorum snapshot is final enough to admit heal immediately.
@@ -4240,7 +4818,7 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
     Guards: Send + 'static,
     Finalize: FnOnce() -> FinalizeFuture + Send,
     FinalizeFuture: Future<Output = ()> + Send,
-    Cleanup: FnOnce(Guards, (String, String), Vec<RenameTailCleanup>, bool, bool) -> CleanupFuture + Send,
+    Cleanup: FnOnce(Guards, (String, String), Vec<RenameTailCleanup>, RenameTailCleanupSummary) -> CleanupFuture + Send,
     CleanupFuture: Future<Output = ()> + Send,
     Cleanup: 'static,
     CleanupFuture: 'static,
@@ -4325,17 +4903,16 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
             );
             drop(guards);
         } else if rename_tail_cleanup_defer_enabled() {
+            let summary = RenameTailCleanupSummary {
+                old_current_source_all_successful_checked,
+                all_online_local_succeeded,
+                all_slots_converged: !needs_heal,
+            };
             let targets = tail_cleanup.len();
             let job = RenameTailCleanupJob {
                 enqueued_at: Instant::now(),
                 targets,
-                future: Box::pin(cleanup(
-                    guards,
-                    location,
-                    tail_cleanup,
-                    old_current_source_all_successful_checked,
-                    all_online_local_succeeded,
-                )),
+                future: Box::pin(cleanup(guards, location, tail_cleanup, summary)),
             };
             if let Err(job) = rename_tail_cleanup_queue().try_enqueue(job).await {
                 rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -4355,19 +4932,17 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
                 );
             }
         } else {
+            let summary = RenameTailCleanupSummary {
+                old_current_source_all_successful_checked,
+                all_online_local_succeeded,
+                all_slots_converged: !needs_heal,
+            };
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_SUBMIT,
                 cleanup_submit_started,
             );
             let cleanup_started = rustfs_io_metrics::put_stage_timer();
-            cleanup(
-                guards,
-                location,
-                tail_cleanup,
-                old_current_source_all_successful_checked,
-                all_online_local_succeeded,
-            )
-            .await;
+            cleanup(guards, location, tail_cleanup, summary).await;
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP,
                 cleanup_started,
@@ -4441,14 +5016,15 @@ impl SetDisks {
         write_quorum: usize,
     ) -> Result<(Vec<Option<DiskStore>>, Vec<Option<SnapshotLeaseToken>>)> {
         const QUOTA_FENCE_POST_QUORUM_GRACE: Duration = Duration::from_millis(300);
-        let fence_path = disk::quota_mutation_fence_path(bucket, object);
-        let mut results: Vec<Option<(DiskStore, SnapshotLeaseToken)>> = vec![None; disks.len()];
+        let fence_path = Arc::new(disk::quota_mutation_fence_path(bucket, object));
+        let mut fenced_disks = vec![None; disks.len()];
+        let mut tokens = vec![None; disks.len()];
         let mut pending: futures::stream::FuturesUnordered<_> = disks
             .iter()
             .enumerate()
             .filter_map(|(idx, disk)| {
                 let disk = disk.clone()?;
-                let fence_path = fence_path.clone();
+                let fence_path = Arc::clone(&fence_path);
                 Some(async move {
                     let lease = disk
                         .acquire_snapshot_lease(RUSTFS_META_BUCKET, &fence_path)
@@ -4474,16 +5050,17 @@ impl SetDisks {
             let Some((idx, lease)) = next else {
                 break;
             };
-            if lease.is_some() {
+            if let Some((disk, token)) = lease {
                 acquired = acquired.saturating_add(1);
+                fenced_disks[idx] = Some(disk);
+                tokens[idx] = Some(token);
             }
-            results[idx] = lease;
             if grace_deadline.is_none() && acquired >= write_quorum && !pending.is_empty() {
                 grace_deadline = Some(tokio::time::Instant::now() + QUOTA_FENCE_POST_QUORUM_GRACE);
             }
         }
         if !pending.is_empty() {
-            let cleanup_fence_path = fence_path.clone();
+            let cleanup_fence_path = Arc::clone(&fence_path);
             tokio::spawn(async move {
                 while let Some((_, lease)) = futures::StreamExt::next(&mut pending).await {
                     if let Some((disk, token)) = lease {
@@ -4494,25 +5071,9 @@ impl SetDisks {
                 }
             });
         }
-        if results.iter().flatten().count() < write_quorum {
-            for (disk, token) in results.iter().flatten() {
-                let _ = disk.release_snapshot_lease(RUSTFS_META_BUCKET, &fence_path, *token).await;
-            }
+        if acquired < write_quorum {
+            Self::release_quota_mutation_fences_at_path(&fenced_disks, &tokens, &fence_path).await;
             return Err(StorageError::ErasureWriteQuorum);
-        }
-        let mut fenced_disks = Vec::with_capacity(results.len());
-        let mut tokens = Vec::with_capacity(results.len());
-        for result in results {
-            match result {
-                Some((disk, token)) => {
-                    fenced_disks.push(Some(disk));
-                    tokens.push(Some(token));
-                }
-                None => {
-                    fenced_disks.push(None);
-                    tokens.push(None);
-                }
-            }
         }
         Ok((fenced_disks, tokens))
     }
@@ -4525,17 +5086,24 @@ impl SetDisks {
         write_quorum: usize,
     ) -> Result<()> {
         let fence_path = disk::quota_mutation_fence_path(bucket, object);
-        let results = join_all(disks.iter().zip(tokens).filter_map(|(disk, token)| {
-            let disk = disk.as_ref()?.clone();
-            let token = (*token)?;
-            let fence_path = fence_path.clone();
-            Some(async move { disk.release_snapshot_lease(RUSTFS_META_BUCKET, &fence_path, token).await })
-        }))
-        .await;
-        if results.iter().filter(|result| result.is_ok()).count() < write_quorum {
+        if Self::release_quota_mutation_fences_at_path(disks, tokens, &fence_path).await < write_quorum {
             return Err(StorageError::ErasureWriteQuorum);
         }
         Ok(())
+    }
+
+    async fn release_quota_mutation_fences_at_path(
+        disks: &[Option<DiskStore>],
+        tokens: &[Option<SnapshotLeaseToken>],
+        fence_path: &str,
+    ) -> usize {
+        let results = join_all(disks.iter().zip(tokens).filter_map(|(disk, token)| {
+            let disk = disk.as_ref()?;
+            let token = (*token)?;
+            Some(async move { disk.release_snapshot_lease(RUSTFS_META_BUCKET, fence_path, token).await })
+        }))
+        .await;
+        results.into_iter().filter(|result| result.is_ok()).count()
     }
 
     pub(in crate::set_disk) fn assign_rename_data_indexes(file_infos: &mut [FileInfo]) {
@@ -4554,25 +5122,21 @@ impl SetDisks {
         let RenameDataObservations {
             disks,
             file_infos,
-            disk_versions,
+            signatures,
             errs,
             cleanup_data_dirs,
             old_current_sizes,
-            old_current_source_checked,
+            old_current_source_checked_count,
+            old_current_source_all_successful_checked,
             old_current_sources,
         } = observations;
         let data_dir = Self::reduce_common_data_dir(cleanup_data_dirs, write_quorum);
-        let convergence = Self::classify_rename_convergence(disk_versions, errs);
+        let convergence = signatures.convergence(errs);
         let old_current_size = Self::reduce_common_old_current_size(old_current_sizes, write_quorum);
-        let old_current_source_quorum_checked =
-            old_current_source_checked.iter().filter(|checked| **checked).count() >= write_quorum;
-        let old_current_source_all_successful_checked = errs
-            .iter()
-            .enumerate()
-            .filter(|(_, err)| err.is_none())
-            .all(|(idx, _)| old_current_source_checked.get(idx).copied().unwrap_or(false));
+        let old_current_source_quorum_checked = old_current_source_checked_count >= write_quorum;
         let old_current_source = if old_current_source_quorum_checked {
-            Self::reduce_common_old_current_source(old_current_sources, write_quorum)
+            Self::common_old_current_source_index(old_current_sources, write_quorum)
+                .and_then(|slot| old_current_sources[slot].take())
         } else {
             None
         };
@@ -4593,11 +5157,11 @@ impl SetDisks {
                 })
                 .collect()
         } else {
-            vec![None; disks.len()]
+            Vec::new()
         };
 
         Ok(RenameDataCommit {
-            early_ack_capacity_disks: Some(disks.to_vec()),
+            early_ack_capacity_disks: Some(Arc::clone(disks)),
             online_disks,
             convergence,
             data_dir,
@@ -4698,6 +5262,7 @@ impl SetDisks {
     ) -> bool {
         !multipart
             && !incarnation_bound
+            && !file_info.deleted
             && scanner_lease.is_none()
             && !rustfs_utils::http::metadata_compat::contains_key_str(
                 &file_info.metadata,
@@ -4875,40 +5440,53 @@ impl SetDisks {
         dst_bucket: &str,
         dst_object: &str,
     ) -> RenameFanoutPlan {
-        let batch_enabled = disks
+        let remote_slots = disks
             .iter()
-            .flatten()
-            .any(|disk| matches!(disk.as_ref(), Disk::Remote(remote) if remote.rename_stream_batch_enabled()));
-        if !batch_enabled {
+            .zip(file_infos)
+            .enumerate()
+            .filter_map(|(slot, (disk, file_info))| {
+                let disk = disk.as_ref()?;
+                match disk.as_ref() {
+                    Disk::Remote(remote) if remote.rename_stream_batch_enabled() => Some((slot, disk, remote, file_info)),
+                    _ => None,
+                }
+            });
+        let mut remote_slots = remote_slots.peekable();
+        if remote_slots.peek().is_none() {
             return RenameFanoutPlan::default();
         }
         let multipart = src_bucket == crate::disk::RUSTFS_META_MULTIPART_BUCKET;
         let incarnation_bound = crate::store::bucket_heal_scope_for_object(dst_bucket, dst_object).is_some();
-        let mut groups: Vec<RenameBatchGroup> = Vec::new();
-        for (slot, (disk, file_info)) in disks.iter().zip(file_infos.iter()).enumerate() {
-            let Some(disk) = disk.as_ref() else {
-                continue;
-            };
-            let Disk::Remote(remote) = disk.as_ref() else {
-                continue;
-            };
+        struct BatchCandidate<'a> {
+            addr: &'a str,
+            representative: &'a DiskStore,
+            slots: smallvec::SmallVec<[usize; 4]>,
+        }
+        let mut candidates = smallvec::SmallVec::<[BatchCandidate<'_>; MAX_ERASURE_SET_DRIVE_COUNT]>::new();
+        for (slot, disk, remote, file_info) in remote_slots {
             let scanner_lease = scanner_publication_lease_tokens.and_then(|tokens| tokens[slot]);
-            if !remote.rename_stream_batch_enabled()
-                || !Self::ordinary_rename_batch_eligible(file_info, scanner_lease, multipart, incarnation_bound)
-            {
+            if !Self::ordinary_rename_batch_eligible(file_info, scanner_lease, multipart, incarnation_bound) {
                 continue;
             }
-            if let Some(group) = groups.iter_mut().find(|group| group.addr == remote.addr) {
-                group.slots.push(slot);
+            if let Some(candidate) = candidates.iter_mut().find(|candidate| candidate.addr == remote.addr) {
+                candidate.slots.push(slot);
             } else {
-                groups.push(RenameBatchGroup {
-                    addr: remote.addr.clone(),
-                    representative: disk.clone(),
-                    slots: vec![slot],
+                candidates.push(BatchCandidate {
+                    addr: &remote.addr,
+                    representative: disk,
+                    slots: smallvec::smallvec![slot],
                 });
             }
         }
-        groups.retain(|group| group.slots.len() >= 2);
+        // Only multi-slot peers need an owned dispatch group.
+        let groups: Vec<_> = candidates
+            .into_iter()
+            .filter(|candidate| candidate.slots.len() >= 2)
+            .map(|candidate| RenameBatchGroup {
+                representative: candidate.representative.clone(),
+                slots: candidate.slots.into_vec(),
+            })
+            .collect();
         debug_assert!(groups.iter().all(|group| !group.representative.is_local()));
         let batch_slot_mask = groups
             .iter()
@@ -4961,7 +5539,12 @@ impl SetDisks {
         let resource_unit = crate::disk::current_resource_unit();
         let mut tasks = JoinSet::new();
         let (outcome_tx, outcome_rx) = mpsc::channel(disk_count.max(1));
-        for context in args.unary_slots(fanout_plan.batch_slot_mask, &successful_completion_rank) {
+        for (slot, context) in args.unary_slots(fanout_plan.batch_slot_mask, &successful_completion_rank) {
+            let Some(context) = context else {
+                // The channel has room for one outcome per physical slot.
+                assert!(outcome_tx.try_send(SlotRenameOutcome::unavailable_disk(slot)).is_ok());
+                continue;
+            };
             let outcome_tx = outcome_tx.clone();
             let producer = crate::disk::with_optional_resource_unit(resource_unit.clone(), async move {
                 let outcome = Self::run_unary_rename_slot(context).await;
@@ -5224,9 +5807,9 @@ impl SetDisks {
             async move {
                 let allow_batch = scanner_publication_commit_scope.is_none();
                 let producers = RenameOutcomeProducerArgs {
-                    disks: fanout_disks.clone(),
+                    disks: fanout_disks,
                     file_infos: file_infos.clone(),
-                    fence_tokens: fanout_fence_tokens.clone(),
+                    fence_tokens: fanout_fence_tokens,
                     paths: paths.clone(),
                     namespace_owner: namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>),
                     publication_scope: scanner_publication_commit_scope,
@@ -5245,21 +5828,53 @@ impl SetDisks {
                 let mut success_count = 0usize;
                 let mut fanout_panic = 0usize;
                 let mut results_seen = 0usize;
-                let mut seen_slots = vec![false; disk_count];
+                let mut seen_slots: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> =
+                    smallvec::smallvec![false; disk_count];
                 let mut errs = vec![Some(DiskError::Unexpected); disk_count];
                 // Missing task results cannot prove that a disk mutation never ran.
-                let mut dispatch_states = vec![RenameDispatchState::MayHavePublished; disk_count];
-                let mut disk_versions = vec![None; disk_count];
-                let mut data_dirs = vec![None; disk_count];
-                let mut cleanup_data_dirs = vec![None; disk_count];
-                let mut old_current_sizes = vec![None; disk_count];
-                let mut old_current_source_checked = vec![false; disk_count];
-                let mut old_current_sources = vec![None; disk_count];
+                let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
+                    smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
+                let mut signatures = RenameSignatureAgreement::default();
+                let mut data_dirs = Vec::new();
+                let mut cleanup_data_dirs = Vec::new();
+                let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
+                    smallvec::smallvec![None; disk_count];
+                let mut old_current_source_checked_count = 0usize;
+                let mut old_current_sources = Vec::new();
                 let mut capacity_scope_generation = None;
-                let mut cleanup_at_snapshot = vec![false; disk_count];
+                let mut cleanup_at_snapshot: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
 
                 let mut tail_after_quorum_started = None;
-                while let Some(outcome) = outcome_rx.recv().await {
+                let mut post_quorum_tail_deadline: Option<tokio::time::Instant> = None;
+                let mut post_quorum_detached = false;
+                const PUT_RENAME_EARLY_ACK_POST_QUORUM_GRACE: Duration = Duration::from_millis(250);
+                loop {
+                    let next = if let Some(deadline) = post_quorum_tail_deadline {
+                        let grace = tokio::time::sleep_until(deadline);
+                        #[cfg(test)]
+                        let grace = async {
+                            rename_fanout_barrier::checkpoint(
+                                &paths.dst_object,
+                                0,
+                                rename_fanout_barrier::PHASE_EARLY_ACK_TAIL_GRACE,
+                            )
+                            .await;
+                            grace.await;
+                        };
+                        tokio::select! {
+                            biased;
+                            item = outcome_rx.recv() => item,
+                            _ = grace => {
+                                post_quorum_detached = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        outcome_rx.recv().await
+                    };
+                    let Some(outcome) = next else {
+                        break;
+                    };
                     match outcome {
                         outcome if outcome.slot < disk_count && !seen_slots[outcome.slot] => {
                             let idx = outcome.slot;
@@ -5269,12 +5884,23 @@ impl SetDisks {
                             match outcome.completion {
                                 Ok(Ok(res)) => {
                                     dispatch_states[idx] = dispatch_state;
-                                    data_dirs[idx] = res.rollback_data_dir.or(res.old_data_dir);
-                                    cleanup_data_dirs[idx] = res.cleanup_data_dir;
-                                    disk_versions[idx] = res.sign;
-                                    old_current_sizes[idx] = res.old_current_size;
-                                    old_current_source_checked[idx] = res.old_current_source_checked;
-                                    old_current_sources[idx] = res.old_current_source;
+                                    if let Some(rollback_dir) = res.rollback_data_dir.or(res.old_data_dir) {
+                                        data_dirs.resize_with(disk_count, || None);
+                                        data_dirs[idx] = Some(rollback_dir);
+                                    }
+                                    if let Some(cleanup_dir) = res.cleanup_data_dir {
+                                        cleanup_data_dirs.resize_with(disk_count, || None);
+                                        cleanup_data_dirs[idx] = Some(cleanup_dir);
+                                    }
+                                    signatures.record(res.sign);
+                                    old_current_source_checked_count += usize::from(res.old_current_source_checked);
+                                    if !sent_commit {
+                                        old_current_sizes[idx] = res.old_current_size;
+                                        if let Some(source) = res.old_current_source {
+                                            old_current_sources.resize_with(disk_count, || None);
+                                            old_current_sources[idx] = Some(source);
+                                        }
+                                    }
                                     errs[idx] = None;
                                     success_count += 1;
                                 }
@@ -5292,27 +5918,31 @@ impl SetDisks {
                         _ => fanout_panic += 1,
                     }
 
+                    if sent_commit || success_count < write_quorum {
+                        continue;
+                    }
+
                     // Transport tasks may represent multiple disk slots once
                     // ordinary peer batches are enabled. Quorum stability is
                     // defined by unseen disk results, never scheduler tasks.
                     let pending_slots = disk_count.saturating_sub(results_seen);
-                    let checked_count = old_current_source_checked.iter().filter(|checked| **checked).count();
-                    let max_source_votes = Self::max_common_old_current_source_votes(&old_current_sources);
-                    let can_change_old_current_source = (checked_count < write_quorum
-                        && checked_count + pending_slots >= write_quorum)
-                        || (max_source_votes < write_quorum && max_source_votes + pending_slots >= write_quorum);
-
-                    if !sent_commit && success_count >= write_quorum && !can_change_old_current_source {
+                    if !Self::old_current_source_can_change(
+                        old_current_source_checked_count,
+                        &old_current_sources,
+                        pending_slots,
+                        write_quorum,
+                    ) {
                         let snapshot_commit = Self::rename_data_commit_from_observations(
                             RenameDataObservations {
                                 disks: &coordinator_disks,
                                 file_infos: file_infos.as_slice(),
-                                disk_versions: &disk_versions,
+                                signatures: &signatures,
                                 errs: &errs,
                                 cleanup_data_dirs: &cleanup_data_dirs,
                                 old_current_sizes: &old_current_sizes,
-                                old_current_source_checked: &old_current_source_checked,
-                                old_current_sources: &old_current_sources,
+                                old_current_source_checked_count,
+                                old_current_source_all_successful_checked: old_current_source_checked_count == success_count,
+                                old_current_sources: &mut old_current_sources,
                             },
                             write_quorum,
                         );
@@ -5325,13 +5955,32 @@ impl SetDisks {
                             rename_fanout_barrier::wait_for_armed_rename_before_early_ack(&paths.dst_object).await;
                             let _ = commit_tx.send(snapshot_commit);
                         }
+                        old_current_sources = Vec::new();
                         sent_commit = true;
                         tail_after_quorum_started = rustfs_io_metrics::put_stage_timer();
+                        if results_seen < disk_count {
+                            post_quorum_tail_deadline =
+                                Some(tokio::time::Instant::now() + PUT_RENAME_EARLY_ACK_POST_QUORUM_GRACE);
+                        }
                     }
                 }
-                while let Some(joined) = tasks.join_next().await {
-                    if joined.is_err() {
-                        fanout_panic += 1;
+                if post_quorum_detached {
+                    for (idx, seen) in seen_slots.iter().enumerate() {
+                        if !*seen {
+                            errs[idx] = Some(DiskError::Timeout);
+                        }
+                    }
+                    let detached_namespace_guard = namespace_commit_guard.clone();
+                    tokio::spawn(async move {
+                        let _detached_namespace_guard = detached_namespace_guard;
+                        while outcome_rx.recv().await.is_some() {}
+                        while tasks.join_next().await.is_some() {}
+                    });
+                } else {
+                    while let Some(joined) = tasks.join_next().await {
+                        if joined.is_err() {
+                            fanout_panic += 1;
+                        }
                     }
                 }
                 rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -5342,7 +5991,7 @@ impl SetDisks {
                 #[cfg(test)]
                 rollback_fault_injection::after_fanout(&paths.dst_object);
                 if rustfs_io_metrics::put_stage_metrics_enabled() {
-                    let fanout_success = errs.iter().filter(|err| err.is_none()).count();
+                    let fanout_success = success_count;
                     let fanout_error = errs.len().saturating_sub(fanout_success + fanout_panic);
                     rustfs_io_metrics::record_put_rename_quorum_wait_fanout(
                         disk_count,
@@ -5356,15 +6005,15 @@ impl SetDisks {
                 if !sent_commit {
                     let ret_err =
                         reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum).unwrap_or(DiskError::Unexpected);
-                    let file_infos = Arc::try_unwrap(file_infos).unwrap_or_else(|file_infos| file_infos.as_ref().clone());
                     rollback_failed_rename(
-                        &coordinator_disks,
+                        coordinator_disks,
                         file_infos,
-                        &errs,
-                        &dispatch_states,
-                        &data_dirs,
-                        (&paths.dst_bucket, &paths.dst_object),
+                        errs,
+                        dispatch_states,
+                        data_dirs,
+                        paths,
                         RenameRollbackOwnership {
+                            write_quorum,
                             receipt: rollback_receipt,
                             namespace_commit_guard,
                         },
@@ -5376,45 +6025,46 @@ impl SetDisks {
                     return None;
                 }
 
-                let final_convergence = Self::classify_rename_convergence(&disk_versions, &errs);
+                let final_convergence = signatures.convergence(&errs);
                 let final_data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
-                let tail_cleanup = coordinator_disks
-                    .iter()
-                    .zip(errs.iter())
-                    .zip(cleanup_data_dirs.iter())
-                    .zip(cleanup_at_snapshot.iter())
-                    .enumerate()
-                    .filter_map(|(disk_index, (((disk, err), old_data_dir), cleanup_at_snapshot))| {
-                        if *cleanup_at_snapshot || err.is_some() || *old_data_dir != final_data_dir {
-                            return None;
-                        }
-                        Some(RenameTailCleanup {
-                            disk_index,
-                            disk: disk.clone()?,
-                            old_data_dir: (*old_data_dir)?,
+                let cleanup_was_scheduled = |index| cleanup_at_snapshot.get(index).copied().unwrap_or(false);
+                let tail_cleanup = final_data_dir.map_or_else(Vec::new, |old_data_dir| {
+                    coordinator_disks
+                        .iter()
+                        .zip(errs.iter())
+                        .zip(cleanup_data_dirs.iter())
+                        .enumerate()
+                        .filter_map(|(disk_index, ((disk, err), disk_old_dir))| {
+                            if cleanup_was_scheduled(disk_index) || err.is_some() || *disk_old_dir != Some(old_data_dir) {
+                                return None;
+                            }
+                            Some(RenameTailCleanup {
+                                disk_index,
+                                disk: disk.clone()?,
+                                old_data_dir,
+                            })
                         })
-                    })
-                    .collect();
+                        .collect()
+                });
 
-                let mut backup_reclaims = Vec::new();
+                let mut backup_reclaims: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
+                let mut first_backup_path = None;
                 for (idx, disk) in coordinator_disks.iter().enumerate() {
                     if errs[idx].is_some() {
                         continue;
                     }
-                    let Some(rollback_dir) = data_dirs[idx] else {
+                    let Some(rollback_dir) = data_dirs.get(idx).copied().flatten() else {
                         continue;
                     };
-                    if cleanup_data_dirs[idx] == Some(rollback_dir) {
+                    if cleanup_data_dirs.get(idx).copied().flatten() == Some(rollback_dir)
+                        && (cleanup_was_scheduled(idx) || final_data_dir == Some(rollback_dir))
+                    {
                         continue;
                     }
                     let Some(disk) = disk.clone() else {
                         continue;
                     };
-                    let paths = paths.clone();
-                    backup_reclaims.push(tokio::spawn(async move {
-                        let backup_path = format!("{}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}", paths.dst_object);
-                        disk.delete(&paths.dst_bucket, &backup_path, DeleteOptions::default()).await
-                    }));
+                    backup_reclaims.push(paths.spawn_rollback_backup_reclaim(disk, rollback_dir, &mut first_backup_path));
                 }
                 for result in join_all(backup_reclaims).await {
                     match result {
@@ -5450,11 +6100,7 @@ impl SetDisks {
                     }
                 }
 
-                let old_current_source_all_successful_checked = errs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, err)| err.is_none())
-                    .all(|(idx, _)| old_current_source_checked.get(idx).copied().unwrap_or(false));
+                let old_current_source_all_successful_checked = old_current_source_checked_count == success_count;
                 let all_online_local_succeeded = coordinator_disks.iter().zip(errs.iter()).all(|(disk, err)| match disk {
                     Some(d) => d.is_local() && err.is_none(),
                     None => true,
@@ -5511,9 +6157,28 @@ impl SetDisks {
             file_infos,
             dst,
             allow_early_ack,
-            RenameDataFenceOptions::new(write_quorum, None),
+            // The legacy caller has no tail owner. Disabling early ACK alone
+            // still permits the coordinator to detach after the quorum grace.
+            RenameDataFenceOptions::new(write_quorum, None).with_required_tail_drain(!allow_early_ack),
         )
         .await
+    }
+
+    fn is_periodic_usage_snapshot_rename_target(dst_object: &str) -> bool {
+        dst_object.ends_with(".usage.v2.json") || dst_object.ends_with(".usage.observed.json")
+    }
+
+    fn allow_rename_post_quorum_completion_grace(
+        is_meta_bucket: bool,
+        is_periodic_usage_snapshot: bool,
+        dispatch_deadline_active: bool,
+        allow_batch: bool,
+        protected_multipart: bool,
+        has_straggler_margin: bool,
+    ) -> bool {
+        dispatch_deadline_active
+            || (!is_meta_bucket && allow_batch && has_straggler_margin)
+            || (is_periodic_usage_snapshot && !protected_multipart && has_straggler_margin)
     }
 
     #[tracing::instrument(level = "debug", skip(disks, file_infos, fence_options))]
@@ -5614,6 +6279,8 @@ impl SetDisks {
             .clone()
             .or_else(|| namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>));
         let fanout_namespace_commit_guard = namespace_commit_guard.clone();
+        let is_meta_bucket = crate::bucket::utils::is_meta_bucketname(dst_bucket);
+        let is_periodic_usage_snapshot = is_meta_bucket && Self::is_periodic_usage_snapshot_rename_target(dst_object);
         // Keep one coordinator task so a cancelled caller cannot drop partially
         // completed disk mutations. Producers may complete out of order, while
         // their stable slot indexes preserve quorum and convergence accounting.
@@ -5623,10 +6290,9 @@ impl SetDisks {
             let _fanout_publication_scope = fanout_publication_scope;
             let _namespace_commit_guard = fanout_namespace_commit_guard.clone();
             let allow_batch = !protected_multipart && scanner_publication_commit_scope.is_none();
-            let (dispatch_deadline_tx, dispatch_deadline) = if bound_dispatch_after_quorum
-                && fanout_disks.iter().flatten().count() > write_quorum
-                && fanout_disks.iter().flatten().any(|disk| !disk.is_local())
-            {
+            let has_straggler_margin =
+                (!require_tail_drain || bound_dispatch_after_quorum) && fanout_disks.iter().flatten().nth(write_quorum).is_some();
+            let (dispatch_deadline_tx, dispatch_deadline) = if bound_dispatch_after_quorum && has_straggler_margin {
                 let (tx, rx) = watch::channel(None);
                 (Some(tx), Some(rx))
             } else {
@@ -5634,7 +6300,15 @@ impl SetDisks {
             };
             // A full-tail caller still owns staging cleanup. Keep dispatched work
             // joined while allowing cold peers to exhaust the separate dispatch deadline.
-            let allow_post_quorum_completion_grace = !require_tail_drain;
+            let allow_post_quorum_completion_grace = !require_tail_drain
+                && Self::allow_rename_post_quorum_completion_grace(
+                    is_meta_bucket,
+                    is_periodic_usage_snapshot,
+                    dispatch_deadline_tx.is_some(),
+                    allow_batch,
+                    protected_multipart,
+                    has_straggler_margin,
+                );
             let producers = RenameOutcomeProducerArgs {
                 disks: fanout_disks,
                 file_infos: fanout_file_infos.clone(),
@@ -5651,15 +6325,15 @@ impl SetDisks {
             let mut successful = 0;
             let mut post_quorum_completion_deadline: Option<tokio::time::Instant> = None;
             let mut post_quorum_detached = false;
-            const PUT_RENAME_POST_QUORUM_COMPLETION_GRACE: Duration = Duration::from_millis(500);
+            const PUT_RENAME_POST_QUORUM_COMPLETION_GRACE: Duration = Duration::from_millis(250);
             let mut accept = |outcome: SlotRenameOutcome| -> Option<tokio::time::Instant> {
                 let mut armed_deadline = None;
                 if matches!(&outcome.completion, Ok(Ok(_))) {
                     successful += 1;
-                    if let Some(tx) = dispatch_deadline_tx.as_ref()
-                        && successful == write_quorum
-                    {
-                        tx.send_replace(Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE));
+                    if successful == write_quorum {
+                        if let Some(tx) = dispatch_deadline_tx.as_ref() {
+                            tx.send_replace(Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE));
+                        }
                         if allow_post_quorum_completion_grace {
                             armed_deadline = Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_COMPLETION_GRACE);
                         }
@@ -5675,7 +6349,11 @@ impl SetDisks {
                     rustfs_io_metrics::put_stage_metrics_enabled().then(|| Arc::new(AtomicUsize::new(0)));
                 let resource_unit = crate::disk::current_resource_unit();
                 let mut tasks = JoinSet::new();
-                for context in producers.unary_slots(0, &successful_completion_rank) {
+                for (slot, context) in producers.unary_slots(0, &successful_completion_rank) {
+                    let Some(context) = context else {
+                        accept(SlotRenameOutcome::unavailable_disk(slot));
+                        continue;
+                    };
                     #[cfg(test)]
                     let (paths, slot) = (context.paths.clone(), context.slot);
                     let producer = Self::run_unary_rename_slot(context);
@@ -5771,12 +6449,14 @@ impl SetDisks {
             tokio::spawn(fanout_future)
         };
 
-        let mut disk_versions = vec![None; disk_count];
-        let mut data_dirs = vec![None; disk_count];
-        let mut cleanup_data_dirs = vec![None; disk_count];
-        let mut old_current_sizes = vec![None; disk_count];
-        let mut old_current_source_checked = vec![false; disk_count];
-        let mut old_current_sources = vec![None; disk_count];
+        let mut signatures = RenameSignatureAgreement::default();
+        let mut data_dirs = Vec::new();
+        let mut cleanup_data_dirs = Vec::new();
+        let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
+            smallvec::smallvec![None; disk_count];
+        let mut old_current_source_checked_count = 0usize;
+        let mut old_current_source_all_successful_checked = true;
+        let mut old_current_sources = Vec::new();
 
         let quorum_wait_started = rustfs_io_metrics::put_stage_timer();
         let sync_full_fanout_started = rustfs_io_metrics::put_stage_timer();
@@ -5797,7 +6477,6 @@ impl SetDisks {
                 return Err(DiskError::Unexpected);
             }
         };
-        let mut file_infos = Arc::try_unwrap(file_infos).unwrap_or_else(|file_infos| file_infos.as_ref().clone());
         if rustfs_io_metrics::put_stage_metrics_enabled() {
             let mut fanout_success = 0;
             let mut fanout_error = 0;
@@ -5818,10 +6497,22 @@ impl SetDisks {
             );
         }
 
-        let mut multipart_capabilities = multipart_proof_authority
-            .map(|authority| PublishingMultipartCapabilities::new(disk_count, authority, multipart_commit_owner, logical_guards));
-        let mut dispatch_states = vec![RenameDispatchState::MayHavePublished; disk_count];
-        let mut seen_slots = vec![false; disk_count];
+        let mut multipart_capabilities = multipart_proof_authority.map(|authority| {
+            PublishingMultipartCapabilities::new(
+                disks,
+                &file_infos,
+                src_object,
+                (dst_bucket, dst_object),
+                authority,
+                multipart_commit_owner,
+                logical_guards,
+                namespace_commit_guard.clone(),
+            )
+        });
+        let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
+            smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
+        let mut seen_slots: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::smallvec![false; disk_count];
+        let mut success_count = 0;
         for outcome in results {
             let idx = outcome.slot;
             if idx >= disk_count || seen_slots[idx] {
@@ -5861,13 +6552,24 @@ impl SetDisks {
                         }
                         owner.publications[idx] = publication;
                     }
-                    data_dirs[idx] = res.rollback_data_dir.or(res.old_data_dir);
-                    cleanup_data_dirs[idx] = res.cleanup_data_dir;
-                    disk_versions[idx] = res.sign;
+                    if let Some(rollback_dir) = res.rollback_data_dir.or(res.old_data_dir) {
+                        data_dirs.resize_with(disk_count, || None);
+                        data_dirs[idx] = Some(rollback_dir);
+                    }
+                    if let Some(cleanup_dir) = res.cleanup_data_dir {
+                        cleanup_data_dirs.resize_with(disk_count, || None);
+                        cleanup_data_dirs[idx] = Some(cleanup_dir);
+                    }
+                    signatures.record(res.sign);
                     old_current_sizes[idx] = res.old_current_size;
-                    old_current_source_checked[idx] = res.old_current_source_checked;
-                    old_current_sources[idx] = res.old_current_source;
+                    old_current_source_checked_count += usize::from(res.old_current_source_checked);
+                    old_current_source_all_successful_checked &= res.old_current_source_checked;
+                    if let Some(source) = res.old_current_source {
+                        old_current_sources.resize_with(disk_count, || None);
+                        old_current_sources[idx] = Some(source);
+                    }
                     errs[idx] = None;
+                    success_count += 1;
                 }
                 Ok(Err(e)) => {
                     errs[idx] = Some(e);
@@ -5886,7 +6588,6 @@ impl SetDisks {
         }
 
         if issue3031_diag_enabled() {
-            let success_count = errs.iter().filter(|err| err.is_none()).count();
             let failure_count = errs.len().saturating_sub(success_count);
             let ignored_failure_count = errs
                 .iter()
@@ -5913,8 +6614,15 @@ impl SetDisks {
             );
         }
 
-        if let Some(ret_err) = reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum) {
-            drop(disk_snapshot);
+        // The reducer favors success on ties. Only count slots accepted above,
+        // after any multipart publication proof check.
+        let failures = disk_count - success_count;
+        let quorum_error = if success_count >= write_quorum && success_count >= failures {
+            None
+        } else {
+            reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum)
+        };
+        if let Some(ret_err) = quorum_error {
             if issue3031_diag_enabled() {
                 warn!(
                     target: "rustfs_ecstore::set_disk",
@@ -5931,20 +6639,20 @@ impl SetDisks {
             }
 
             if let Some(owner) = multipart_capabilities {
+                drop(disk_snapshot);
                 // Destination-only Undo cannot restore a consumed MPU head.
                 // Only this failed owner can spend the original native caps.
-                owner
-                    .failed_owned(disks, &file_infos, src_object, (dst_bucket, dst_object), namespace_commit_guard)
-                    .await;
+                owner.failed_owned().await;
             } else {
                 rollback_failed_rename(
-                    disks,
+                    disk_snapshot,
                     file_infos,
-                    &errs,
-                    &dispatch_states,
-                    &data_dirs,
-                    (dst_bucket, dst_object),
+                    errs,
+                    dispatch_states,
+                    data_dirs,
+                    paths,
                     RenameRollbackOwnership {
+                        write_quorum,
                         receipt: rollback_receipt,
                         namespace_commit_guard,
                     },
@@ -5959,13 +6667,15 @@ impl SetDisks {
 
         // The write is authoritatively committed, so the per-disk rollback
         // backup (`object/<rollback_dir>/xl.meta.bkp`) is dead weight now.
-        // When the rollback dir doubles as the real dereferenced data dir it
-        // is reclaimed wholesale by `commit_rename_data_dir`; a rollback dir
-        // reported separately (an overwrite of an inline version, whose dir is
-        // synthetic) is excluded from that recursive reclamation for safety
-        // (#5703) and must be reclaimed here instead — otherwise every inline
-        // overwrite strands a backup file that keeps the object dir non-empty
-        // and makes a later DeleteBucket fail with BucketNotEmpty forever.
+        // When the rollback dir doubles as the real dereferenced data dir
+        // selected for wholesale reclamation by `commit_rename_data_dir`, it is
+        // removed along with that directory; any rollback dir NOT covered by
+        // that wholesale cleanup (an overwrite of an inline version, whose dir
+        // is synthetic, or a disk with a divergent old data dir excluded from
+        // `cleanup_disks`) must have its backup file reclaimed here instead —
+        // otherwise every inline or divergent overwrite strands a backup file
+        // that keeps the object dir non-empty and makes a later DeleteBucket
+        // fail with BucketNotEmpty forever.
         // Delete exactly the backup file, never the directory tree: the
         // synthetic UUID is a fixed, publicly-known constant for unversioned
         // objects, so `object/<rollback_dir>` can simultaneously be a
@@ -5975,25 +6685,23 @@ impl SetDisks {
         // content. Best-effort space reclamation — like
         // `commit_rename_data_dir`, this must never negate the already-durable
         // ACK.
-        let mut backup_reclaims = Vec::new();
+        let data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
+        let mut backup_reclaims: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
+        let mut first_backup_path = None;
         for (idx, disk) in disks.iter().enumerate() {
             if errs[idx].is_some() {
                 continue;
             }
-            let Some(rollback_dir) = data_dirs[idx] else {
+            let Some(rollback_dir) = data_dirs.get(idx).copied().flatten() else {
                 continue;
             };
-            if cleanup_data_dirs[idx] == Some(rollback_dir) {
+            if cleanup_data_dirs.get(idx).copied().flatten() == Some(rollback_dir) && data_dir == Some(rollback_dir) {
                 continue;
             }
             let Some(disk) = disk.clone() else {
                 continue;
             };
-            let paths = paths.clone();
-            backup_reclaims.push(tokio::spawn(async move {
-                let backup_path = format!("{}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}", paths.dst_object);
-                disk.delete(&paths.dst_bucket, &backup_path, DeleteOptions::default()).await
-            }));
+            backup_reclaims.push(paths.spawn_rollback_backup_reclaim(disk, rollback_dir, &mut first_backup_path));
         }
         for result in join_all(backup_reclaims).await {
             match result {
@@ -6018,26 +6726,27 @@ impl SetDisks {
             }
         }
 
-        let data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
-        let convergence = Self::classify_rename_convergence(&disk_versions, &errs);
+        let convergence = signatures.convergence(&errs);
         let old_current_size = Self::reduce_common_old_current_size(&old_current_sizes, write_quorum);
-        let old_current_source_quorum_checked =
-            old_current_source_checked.iter().filter(|checked| **checked).count() >= write_quorum;
-        let old_current_source_all_successful_checked = errs
-            .iter()
-            .enumerate()
-            .filter(|(_, err)| err.is_none())
-            .all(|(idx, _)| old_current_source_checked.get(idx).copied().unwrap_or(false));
+        let old_current_source_quorum_checked = old_current_source_checked_count >= write_quorum;
         let old_current_source = if old_current_source_quorum_checked {
-            Self::reduce_common_old_current_source(&old_current_sources, write_quorum)
+            Self::common_old_current_source_index(&old_current_sources, write_quorum)
+                .and_then(|slot| old_current_sources[slot].take())
         } else {
             None
         };
         #[cfg(test)]
-        assert_eq!(Arc::strong_count(&disk_snapshot), 1, "joined producers must release the reuse snapshot");
+        if !post_quorum_detached {
+            assert_eq!(Arc::strong_count(&disk_snapshot), 1, "joined producers must release the reuse snapshot");
+        }
         let online_disks = Self::reuse_completed_rename_disks(disk_snapshot, &errs);
         let committed_slot = online_disks.iter().position(Option::is_some).ok_or(DiskError::Unexpected)?;
-        let mut committed_file_info = std::mem::take(&mut file_infos[committed_slot]);
+        let mut committed_file_info = match Arc::try_unwrap(file_infos) {
+            Ok(mut file_infos) => file_infos.get_mut(committed_slot).map(std::mem::take),
+            // The detached tail can still hold the input snapshot.
+            Err(file_infos) => file_infos.get(committed_slot).cloned(),
+        }
+        .ok_or(DiskError::Unexpected)?;
         if protected_multipart {
             crate::disk::multipart_source::strip_transport_condition(&mut committed_file_info.metadata);
         }
@@ -6055,7 +6764,7 @@ impl SetDisks {
                 })
                 .collect()
         } else {
-            vec![None; disks.len()]
+            Vec::new()
         };
 
         Ok(RenameDataCommit {
@@ -6073,24 +6782,90 @@ impl SetDisks {
         })
     }
 
-    pub(in crate::set_disk) fn max_common_old_current_source_votes(old_current_sources: &[Option<FileInfo>]) -> usize {
-        let mut counts: HashMap<[u8; 32], usize> = HashMap::new();
-        for source in old_current_sources.iter().flatten() {
-            *counts.entry(Self::file_info_quorum_hash(source)).or_insert(0) += 1;
+    fn old_current_source_can_change(
+        checked_count: usize,
+        old_current_sources: &[Option<FileInfo>],
+        pending_slots: usize,
+        write_quorum: usize,
+    ) -> bool {
+        if pending_slots == 0 {
+            return false;
         }
-        counts.into_values().max().unwrap_or(0)
+
+        if checked_count < write_quorum && checked_count + pending_slots >= write_quorum {
+            return true;
+        }
+
+        let source_count = old_current_sources.iter().flatten().count();
+        if source_count + pending_slots < write_quorum {
+            return false;
+        }
+        if source_count <= 1 {
+            return source_count < write_quorum;
+        }
+
+        let mut hashes = old_current_sources.iter().flatten().map(Self::file_info_quorum_hash);
+        let Some(first) = hashes.next() else {
+            return false;
+        };
+        let mut first_votes = 1;
+        let dissent = loop {
+            if first_votes >= write_quorum {
+                return false;
+            }
+            match hashes.next() {
+                Some(hash) if hash == first => first_votes += 1,
+                Some(hash) => break hash,
+                None => return first_votes + pending_slots >= write_quorum,
+            }
+        };
+
+        let mut counts = HashMap::from([(first, first_votes), (dissent, 1)]);
+        let mut max_votes = first_votes;
+        for hash in hashes {
+            let votes = counts.entry(hash).or_insert(0);
+            *votes += 1;
+            if *votes >= write_quorum {
+                return false;
+            }
+            max_votes = max_votes.max(*votes);
+        }
+        max_votes + pending_slots >= write_quorum
     }
 
-    pub(in crate::set_disk) fn reduce_common_old_current_source(
-        old_current_sources: &[Option<FileInfo>],
-        write_quorum: usize,
-    ) -> Option<FileInfo> {
-        let mut counts: HashMap<[u8; 32], (usize, FileInfo)> = HashMap::new();
+    fn common_old_current_source_index(old_current_sources: &[Option<FileInfo>], write_quorum: usize) -> Option<usize> {
+        let mut sources = old_current_sources
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, source)| Some((slot, source.as_ref()?)));
+        let source_count = sources.clone().count();
+        if source_count < write_quorum {
+            return None;
+        }
 
-        for source in old_current_sources.iter().flatten() {
-            let entry = counts
-                .entry(Self::file_info_quorum_hash(source))
-                .or_insert_with(|| (0, source.clone()));
+        let (first_slot, first_source) = sources.next()?;
+        let decisive = write_quorum.max(source_count / 2 + 1);
+        if decisive == 1 {
+            return Some(first_slot);
+        }
+        let first_hash = Self::file_info_quorum_hash(first_source);
+        let mut first_count = 1;
+        let (dissent_slot, dissent_hash) = loop {
+            let (slot, source) = sources.next()?;
+            let hash = Self::file_info_quorum_hash(source);
+            if hash != first_hash {
+                break (slot, hash);
+            }
+            first_count += 1;
+            // Even if every remaining source agrees on a different hash, it cannot tie this one.
+            if first_count >= decisive {
+                return Some(first_slot);
+            }
+        };
+
+        let mut counts = HashMap::from([(first_hash, (first_count, first_slot)), (dissent_hash, (1, dissent_slot))]);
+        for (slot, source) in sources {
+            let entry = counts.entry(Self::file_info_quorum_hash(source)).or_insert((0, slot));
             entry.0 += 1;
         }
 
@@ -6098,7 +6873,7 @@ impl SetDisks {
             .into_values()
             .filter(|(count, _)| *count >= write_quorum)
             .max_by_key(|(count, _)| *count)
-            .map(|(_, source)| source)
+            .map(|(_, slot)| slot)
     }
 
     /// rustfs/backlog#1009: reduce the per-disk observations of the
@@ -6111,80 +6886,35 @@ impl SetDisks {
         old_current_sizes: &[Option<OldCurrentSize>],
         write_quorum: usize,
     ) -> Option<OldCurrentSize> {
-        let mut counts: HashMap<OldCurrentSize, usize> = HashMap::new();
-
-        for observation in old_current_sizes.iter().flatten().copied() {
-            *counts.entry(observation).or_insert(0) += 1;
-        }
-
-        let mut max = 0;
-        let mut old_current_size = None;
-        for (observation, count) in counts {
-            if count > max {
-                max = count;
-                old_current_size = Some(observation);
+        let mut observations = old_current_sizes.iter().flatten().copied();
+        let first = observations.next()?;
+        // A strict majority of all slots cannot be tied by any remaining vote.
+        let decisive = write_quorum.max(old_current_sizes.len() / 2 + 1);
+        let mut first_count = 1;
+        let dissent = loop {
+            if first_count >= decisive {
+                return Some(first);
             }
-        }
+            match observations.next() {
+                Some(observation) if observation == first => first_count += 1,
+                Some(observation) => break observation,
+                None => return (first_count >= write_quorum).then_some(first),
+            }
+        };
 
-        if max >= write_quorum { old_current_size } else { None }
+        Self::reduce_write_quorum_after_dissent(first, first_count, dissent, observations, write_quorum)
     }
 
-    /// Classify a *post-quorum* `rename_data` commit into an explicit
-    /// convergence outcome (rustfs/backlog#1321). This runs only after the
-    /// write-quorum gate has already passed, so every returned variant
-    /// describes an already-durable, already-ACKable write; the decision here
-    /// is purely "do the committed replicas need heal to converge".
-    ///
-    /// The per-disk version signature (`disk_versions[i]`) is used only as
-    /// comparison material — it is deliberately NOT overloaded to also mean
-    /// "needs heal". A `Some(bytes)` signature carries the concatenated
-    /// version-id bytes of a disk that observed <=10 versions; a `None`
-    /// signature is a disk that committed but deliberately produced no
-    /// signature (>10 versions). A `None` entry for a *failed* disk never
-    /// reaches this point as a signature because failures are handled first.
+    #[cfg(test)]
     pub(in crate::set_disk) fn classify_rename_convergence(
         disk_versions: &[Option<Vec<u8>>],
         errs: &[Option<DiskError>],
     ) -> RenameConvergence {
-        // Any failed / offline disk that got past the write-quorum gate means a
-        // committed replica is missing or stale: converge it via heal,
-        // regardless of what the surviving disks' signatures say.
-        if errs.iter().any(|err| err.is_some()) {
-            return RenameConvergence::PartialCommit;
+        let mut signatures = RenameSignatureAgreement::default();
+        for signature in disk_versions {
+            signatures.record(signature.clone());
         }
-
-        // Every disk committed. Compare their reported version signatures.
-        let mut seen: Option<&Vec<u8>> = None;
-        let mut signed_count = 0usize;
-        let mut divergent = false;
-        for signature in disk_versions.iter() {
-            let Some(sig) = signature.as_ref() else {
-                continue;
-            };
-            signed_count += 1;
-            match seen {
-                None => seen = Some(sig),
-                Some(prev) if prev != sig => divergent = true,
-                Some(_) => {}
-            }
-        }
-
-        if divergent {
-            return RenameConvergence::SignatureDivergent;
-        }
-        if signed_count == 0 {
-            // No disk produced a signature (all observed >10 versions): a
-            // latent divergence cannot be proven or ruled out here, so it is
-            // left to the scanner backstop rather than enqueued for heal.
-            return RenameConvergence::Unknown;
-        }
-        if signed_count < disk_versions.len() {
-            // A mix of signed (<=10 versions) and unsigned (>10 versions) disks
-            // is itself a version-count divergence between committed replicas:
-            // reconcile it via heal.
-            return RenameConvergence::SignatureDivergent;
-        }
-        RenameConvergence::AllSuccessIdentical
+        signatures.convergence(errs)
     }
 
     /// Reclaim the old (now dereferenced) `object/<old_data_dir>` on the disks
@@ -6227,53 +6957,52 @@ impl SetDisks {
             return OldDataDirCleanup::default();
         }
 
-        let file_path = Arc::new(format!("{object}/{old_data_dir}"));
-        let bucket = Arc::new(bucket.to_string());
-        // A disk slot was actually targeted for deletion iff it is `Some`; the
-        // `None` slots are ignored placeholders and must be excluded from the
-        // attempted/reclaimed/residue accounting (they leak nothing).
-        let attempted: Vec<bool> = disks.iter().map(|d| d.is_some()).collect();
-        // Test-only object filter for the delete fault-injection seam. In
-        // non-test builds `cleanup_injected_error` is a `None`-returning no-op,
-        // so this clone and the per-disk check compile away to nothing.
+        let destination = Arc::new((bucket.to_owned(), format!("{object}/{old_data_dir}")));
+        #[cfg(test)]
         let object_for_fault = Arc::new(object.to_string());
 
         let futures = disks.iter().enumerate().map(|(idx, disk)| {
-            let file_path = file_path.clone();
-            let bucket = bucket.clone();
-            let disk = disk.clone();
-            let object_for_fault = object_for_fault.clone();
-            tokio::spawn(async move {
-                let Some(disk) = disk else {
-                    // `None` slot: ignored placeholder. It is not `attempted`, so
-                    // classification excludes it from residue regardless.
-                    return (false, Some(DiskError::DiskNotFound));
-                };
-                // Test-only introspection guard + awaitable pause point for the
-                // old-data-dir cleanup fan-out. Both compile away in production.
-                #[allow(clippy::let_unit_value)]
-                let _fanout_task_guard = Self::rename_fanout_task_guard(&object_for_fault);
-                Self::rename_fanout_barrier(&object_for_fault, idx, rename_fanout_barrier_phase::CLEANUP).await;
-
-                if let Some(err) = Self::cleanup_injected_error(&object_for_fault, idx) {
-                    return (false, Some(err));
+            let task = disk.as_ref().map(|disk| {
+                let destination = Arc::clone(&destination);
+                let disk = disk.clone();
+                #[cfg(test)]
+                let object_for_fault = Arc::clone(&object_for_fault);
+                #[cfg(not(test))]
+                let _ = idx;
+                tokio::spawn(async move {
+                    #[cfg(test)]
+                    let _fanout_task_guard = Self::rename_fanout_task_guard(&object_for_fault);
+                    #[cfg(test)]
+                    {
+                        Self::rename_fanout_barrier(&object_for_fault, idx, rename_fanout_barrier_phase::CLEANUP).await;
+                        if let Some(err) = Self::cleanup_injected_error(&object_for_fault, idx) {
+                            return (false, Some(err));
+                        }
+                    }
+                    match disk
+                        .delete_data_dir(
+                            &destination.0,
+                            &destination.1,
+                            DeleteOptions {
+                                recursive: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    {
+                        Ok(DataDirDeleteStatus::Deleted) => (false, None),
+                        Ok(DataDirDeleteStatus::Deferred) => (true, None),
+                        Err(err) => (false, Some(err)),
+                    }
+                })
+            });
+            async move {
+                match task {
+                    Some(task) => task.await,
+                    // Preserve the missing slot in the quorum result without spawning a task.
+                    None => Ok((false, Some(DiskError::DiskNotFound))),
                 }
-                match disk
-                    .delete_data_dir(
-                        &bucket,
-                        &file_path,
-                        DeleteOptions {
-                            recursive: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                {
-                    Ok(DataDirDeleteStatus::Deleted) => (false, None),
-                    Ok(DataDirDeleteStatus::Deferred) => (true, None),
-                    Err(err) => (false, Some(err)),
-                }
-            })
+            }
         });
         let mut deferred = 0usize;
         let errs: Vec<Option<DiskError>> = join_all(futures)
@@ -6288,7 +7017,7 @@ impl SetDisks {
             })
             .collect();
 
-        let mut cleanup = classify_old_data_dir_cleanup(&errs, &attempted, write_quorum);
+        let mut cleanup = classify_old_data_dir_cleanup(&errs, disks.iter().map(Option::is_some), write_quorum);
         cleanup.deferred = deferred;
         cleanup.reclaimed = cleanup.reclaimed.saturating_sub(deferred);
         cleanup
@@ -6310,18 +7039,10 @@ impl SetDisks {
         cleanup
     }
 
-    /// Test-only fault-injection seam for the old-data-dir cleanup path
-    /// (backlog#898 §5). In production this is inlined to `None` and adds no
-    /// behavior; only the `#[cfg(test)]` variant consults the fault registry.
+    /// Fault-injection seam for old-data-dir cleanup (backlog#898 §5).
     #[cfg(test)]
     fn cleanup_injected_error(object: &str, disk_index: usize) -> Option<DiskError> {
         cleanup_fault_injection::injected_error(object, disk_index)
-    }
-
-    #[cfg(not(test))]
-    #[inline(always)]
-    fn cleanup_injected_error(_object: &str, _disk_index: usize) -> Option<DiskError> {
-        None
     }
 
     /// Test-only fault-injection seam for the rename-data fan-out. In production
@@ -6518,7 +7239,10 @@ impl SetDisks {
                         err: Some(DiskError::DiskNotFound),
                     };
                 };
-                let (transaction_meta, err) = match disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &transaction_meta_path).await {
+                let (transaction_meta, err) = match disk
+                    .read_all_control_metadata(RUSTFS_META_MULTIPART_BUCKET, &transaction_meta_path)
+                    .await
+                {
                     Ok(meta) => (Some(meta), None),
                     Err(DiskError::FileNotFound) => (None, None),
                     Err(err) => (None, Some(err)),
@@ -6562,7 +7286,10 @@ impl SetDisks {
                     observation.err = Some(DiskError::DiskNotFound);
                     return;
                 };
-                match disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &rollback_path).await {
+                match disk
+                    .read_all_control_metadata(RUSTFS_META_MULTIPART_BUCKET, &rollback_path)
+                    .await
+                {
                     Ok(_) => observation.rollback = true,
                     Err(DiskError::FileNotFound) => {}
                     Err(err) => {
@@ -6570,7 +7297,10 @@ impl SetDisks {
                         return;
                     }
                 }
-                if let Ok(meta) = disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &current_meta_path).await {
+                if let Ok(meta) = disk
+                    .read_all_control_metadata(RUSTFS_META_MULTIPART_BUCKET, &current_meta_path)
+                    .await
+                {
                     observation.current_meta = Some(meta);
                 }
             }
@@ -6639,11 +7369,17 @@ impl SetDisks {
                         } else if current_quorum.as_ref() == Some(&transaction_meta) {
                             PartTransactionAction::Commit
                         } else if let Some(current_quorum) = current_quorum {
-                            match disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &old_meta_path).await {
+                            match disk
+                                .read_all_control_metadata(RUSTFS_META_MULTIPART_BUCKET, &old_meta_path)
+                                .await
+                            {
                                 Ok(old_meta) if old_meta == current_quorum => PartTransactionAction::Rollback,
                                 Ok(_) => PartTransactionAction::Commit,
                                 Err(DiskError::FileNotFound) => {
-                                    match disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &old_meta_absent_path).await {
+                                    match disk
+                                        .read_all_control_metadata(RUSTFS_META_MULTIPART_BUCKET, &old_meta_absent_path)
+                                        .await
+                                    {
                                         Ok(_) => PartTransactionAction::Commit,
                                         Err(_) => return Err(DiskError::FileCorrupt),
                                     }
@@ -6837,20 +7573,14 @@ impl SetDisks {
                     let path = format!("{directory}/{}", integrity.file_name());
                     // Older peers may return Ok from PreparePart without moving
                     // the index. They must not enter the protected write quorum.
-                    let result = async {
-                        let mut reader = disk
-                            .read_file_stream(&dst_bucket, &path, 0, rustfs_filemeta::shard_integrity::INDEX_HEADER_SIZE)
-                            .await?;
-                        let mut header = [0; rustfs_filemeta::shard_integrity::INDEX_HEADER_SIZE];
-                        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut header)
-                            .await
-                            .map_err(DiskError::from)?;
-                        if header != integrity.index_header() {
-                            return Err(DiskError::FileCorrupt);
-                        }
-                        Ok(())
-                    }
-                    .await;
+                    let result = match disk
+                        .read_part_integrity_header(&dst_bucket, &path, rustfs_filemeta::shard_integrity::INDEX_HEADER_SIZE)
+                        .await
+                    {
+                        Ok(header) if header.as_slice() == integrity.index_header().as_slice() => Ok(()),
+                        Ok(_) => Err(DiskError::FileCorrupt),
+                        Err(err) => Err(err),
+                    };
                     return Some(result);
                 }
                 Some(Ok(()))
@@ -6895,16 +7625,7 @@ impl SetDisks {
         let rename_started = rustfs_io_metrics::put_stage_timer();
         let results = join_all(futures).await;
         rustfs_io_metrics::record_put_object_stage_duration_from("rename_part_rename", rename_started);
-        for result in results {
-            match result? {
-                Ok(_) => {
-                    errs.push(None);
-                }
-                Err(e) => {
-                    errs.push(Some(e));
-                }
-            }
-        }
+        collect_rename_part_join_results(results, &mut errs);
 
         if issue3031_diag_enabled() {
             let success_count = errs.iter().filter(|err| err.is_none()).count();
@@ -6951,10 +7672,14 @@ impl SetDisks {
             return Err(err);
         }
 
+        // When every disk in the set completed both prepare_part_transaction and
+        // rename_part, no disk can hold an excluded/unsettled transaction, so
+        // settle directly on all disks (falling back to recover_part_transaction
+        // if any settlement fails).
         let all_prepared_succeeded = errs
             .iter()
             .zip(prepared_disks.iter())
-            .all(|(err, disk)| err.is_none() && disk.as_ref().is_some_and(|d| d.is_local()));
+            .all(|(err, disk)| err.is_none() && disk.is_some());
         let settle_started = rustfs_io_metrics::put_stage_timer();
         let committed = if all_prepared_succeeded {
             let settles = prepared_disks.iter().map(|disk| {
@@ -6969,16 +7694,14 @@ impl SetDisks {
                 }
             });
             let settle_results = join_all(settles).await;
-            if settle_results.iter().filter(|res| res.is_ok()).count() >= write_quorum
-                && settle_results
-                    .iter()
-                    .zip(prepared_disks.iter())
-                    .all(|(res, disk)| disk.is_none() || res.is_ok())
-            {
-                true
-            } else {
-                self.recover_part_transaction(&dst_object, write_quorum).await?
-            }
+            resolve_direct_part_settle(
+                &settle_results,
+                &prepared_disks,
+                write_quorum,
+                || self.recover_part_transaction(&dst_object, write_quorum),
+                || self.has_committed_part_meta_quorum(&dst_object, &meta, write_quorum),
+            )
+            .await?
         } else {
             self.recover_part_transaction(&dst_object, write_quorum).await?
         };
@@ -7005,6 +7728,46 @@ impl SetDisks {
         } else {
             Ok(Self::eval_disks(&prepared_disks, &errs))
         }
+    }
+
+    async fn has_committed_part_meta_quorum(
+        &self,
+        dst_object: &str,
+        expected_meta: &Bytes,
+        write_quorum: usize,
+    ) -> disk::error::Result<bool> {
+        let disks = self.get_disks_internal().await;
+        let current_meta_path = format!("{dst_object}.meta");
+        let reads = disks.iter().map(|disk| {
+            let disk = disk.clone();
+            let current_meta_path = current_meta_path.clone();
+            async move {
+                let Some(disk) = disk else {
+                    return Err(DiskError::DiskNotFound);
+                };
+                disk.read_all_control_metadata(RUSTFS_META_MULTIPART_BUCKET, &current_meta_path)
+                    .await
+            }
+        });
+        let results = join_all(reads).await;
+        let mut errs = Vec::with_capacity(results.len());
+        let mut matching = 0usize;
+        for result in results {
+            match result {
+                Ok(meta) => {
+                    errs.push(None);
+                    if meta == *expected_meta {
+                        matching = matching.saturating_add(1);
+                    }
+                }
+                Err(DiskError::FileNotFound) => errs.push(None),
+                Err(err) => errs.push(Some(err)),
+            }
+        }
+        if let Some(err) = reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum) {
+            return Err(err);
+        }
+        Ok(matching >= write_quorum)
     }
 
     pub(in crate::set_disk) fn eval_disks(disks: &[Option<DiskStore>], errs: &[Option<DiskError>]) -> Vec<Option<DiskStore>> {
@@ -7127,7 +7890,7 @@ impl SetDisks {
         disks: &[Option<DiskStore>],
         opts: &UpdateMetadataOpts,
     ) -> disk::error::Result<()> {
-        if fi.metadata.is_empty() && !opts.replace_user_metadata {
+        if fi.metadata.is_empty() && !opts.replace_user_metadata && opts.audited_replica_patch.is_none() {
             return Ok(());
         }
 
@@ -8140,14 +8903,19 @@ fn map_cleanup_join_result(joined: std::result::Result<Option<DiskError>, tokio:
 /// real target (`Some`). Untargeted `None` slots still contribute to the
 /// `below_quorum` parity lens (via their ignored placeholder error) but are
 /// excluded from attempted/reclaimed/residue.
-fn classify_old_data_dir_cleanup(errs: &[Option<DiskError>], attempted: &[bool], write_quorum: usize) -> OldDataDirCleanup {
+fn classify_old_data_dir_cleanup(
+    errs: &[Option<DiskError>],
+    attempted: impl ExactSizeIterator<Item = bool>,
+    write_quorum: usize,
+) -> OldDataDirCleanup {
     debug_assert_eq!(errs.len(), attempted.len());
-    let below_quorum = reduce_write_quorum_errs(errs, OBJECT_OP_IGNORED_ERRS, write_quorum).is_some();
+    let mut successes = 0usize;
     let mut reclaimed = 0usize;
     let mut attempted_count = 0usize;
     let mut unreclaimed_disks = Vec::new();
-    for (i, err) in errs.iter().enumerate() {
-        if !attempted.get(i).copied().unwrap_or(false) {
+    for (i, (err, was_attempted)) in errs.iter().zip(attempted).enumerate() {
+        successes += usize::from(err.is_none());
+        if !was_attempted {
             continue;
         }
         attempted_count += 1;
@@ -8157,6 +8925,10 @@ fn classify_old_data_dir_cleanup(errs: &[Option<DiskError>], attempted: &[bool],
             Some(_) => unreclaimed_disks.push(i),
         }
     }
+    // With too few successes the reducer always returns an error. With
+    // enough and at least half the votes, success wins even on a tie.
+    let below_quorum = successes < write_quorum
+        || (successes < errs.len() - successes && reduce_write_quorum_errs(errs, OBJECT_OP_IGNORED_ERRS, write_quorum).is_some());
     OldDataDirCleanup {
         attempted: attempted_count,
         reclaimed,
@@ -8570,6 +9342,7 @@ pub(in crate::set_disk) mod rename_fanout_barrier_phase {
     /// The per-disk `rename_data` phase of the write-commit fan-out.
     pub const RENAME: &str = "rename";
     /// The per-disk old-data-dir cleanup phase of the commit fan-out.
+    #[cfg(test)]
     pub const CLEANUP: &str = "cleanup";
     pub const ROLLBACK: &str = "rollback";
     /// The per-disk `read_version` phase of metadata read fan-out.
@@ -8626,6 +9399,7 @@ pub(crate) mod rename_fanout_barrier {
         MetadataSlowtailFault,
         NonInlineHedgeTimer,
         LateMetadataRefresh,
+        EarlyAckTailGrace,
     }
 
     impl From<&'static str> for Phase {
@@ -8638,6 +9412,7 @@ pub(crate) mod rename_fanout_barrier {
                 "metadata_slowtail_fault" => Self::MetadataSlowtailFault,
                 "non_inline_hedge_timer" => Self::NonInlineHedgeTimer,
                 "late_metadata_refresh" => Self::LateMetadataRefresh,
+                "early_ack_tail_grace" => Self::EarlyAckTailGrace,
                 _ => panic!("unknown commit fault phase: {label}"),
             }
         }
@@ -8654,6 +9429,9 @@ pub(crate) mod rename_fanout_barrier {
 
     /// Object-scoped retry boundary; slot zero identifies the refresh, not a disk.
     pub const PHASE_LATE_METADATA_REFRESH: Phase = Phase::LateMetadataRefresh;
+
+    /// Slot zero identifies the object's early ACK grace timer.
+    pub const PHASE_EARLY_ACK_TAIL_GRACE: Phase = Phase::EarlyAckTailGrace;
 
     /// One armed barrier: the fan-out task matching `(disk_index, phase)` pauses.
     struct Armed {
@@ -8879,6 +9657,36 @@ pub(crate) mod rename_fanout_barrier {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_overwrite_receipts_exclude_indeterminate_quorum_and_incomplete_inventory() {
+        use super::{
+            DiskError,
+            RenameDispatchState::{MayHavePublished, NotDispatched, RejectedBeforePublication},
+            rename_provably_below_quorum,
+        };
+        let errors = [
+            None,
+            None,
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+            Some(DiskError::DiskNotFound),
+            Some(DiskError::DiskNotFound),
+        ];
+        let mut dispatch = [
+            MayHavePublished,
+            MayHavePublished,
+            MayHavePublished,
+            MayHavePublished,
+            NotDispatched,
+            RejectedBeforePublication,
+        ];
+        assert!(!rename_provably_below_quorum(6, &errors, &dispatch, 4));
+        dispatch[3] = RejectedBeforePublication;
+        assert!(rename_provably_below_quorum(6, &errors, &dispatch, 4));
+        assert!(!rename_provably_below_quorum(6, &errors[..5], &dispatch, 4));
+        assert!(!rename_provably_below_quorum(6, &errors, &dispatch[..5], 4));
+    }
+
     use crate::disk::error::HEAL_DANGLING_DELETE_GRACE_MESSAGE;
     use crate::disk::local::{DurabilityMode, durability_mode_override};
 
@@ -9017,6 +9825,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rename_fanout_reports_absent_slots_without_spawning_tasks() {
+        let args = RenameOutcomeProducerArgs {
+            disks: Arc::new(vec![None; 4]),
+            file_infos: Arc::new(Vec::new()),
+            fence_tokens: None,
+            paths: Arc::new(RenameSlotPaths::new("src-bucket", "src", "dst-bucket", "dst")),
+            namespace_owner: None,
+            publication_scope: None,
+            write_quorum: 3,
+            allow_batch: true,
+            dispatch_deadline: None,
+        };
+        let RenameOutcomeProducers { mut outcomes, tasks } =
+            SetDisks::spawn_rename_outcome_producers(args, RenameFanoutPlan::default());
+        assert!(tasks.is_empty());
+        for slot in 0..4 {
+            let outcome = outcomes.recv().await.expect("one outcome per slot");
+            assert_eq!(outcome.slot, slot);
+            assert!(matches!(outcome.dispatch_state, RenameDispatchState::NotDispatched));
+            assert!(matches!(outcome.completion, Ok(Err(DiskError::DiskNotFound))));
+        }
+        assert!(outcomes.recv().await.is_none());
+    }
+
+    #[tokio::test]
     #[serial_test::serial]
     async fn rename_fanout_falls_back_once_per_slot_when_old_peer_rejects_batch() {
         use crate::cluster::rpc::remote_disk::RenameBatchFallbackPeer;
@@ -9099,7 +9932,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn rename_fanout_plan_batches_only_multi_slot_ordinary_peers() {
-        temp_env::async_with_vars([("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", Some("true"))], async {
+        temp_env::async_with_vars([("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", None::<&str>)], async {
             let mut disks = Vec::new();
             for endpoint in [
                 "http://127.0.0.1:19000/disk1",
@@ -9126,6 +9959,22 @@ mod tests {
             assert_eq!(plan.batch_slot_mask, 0b0111);
             assert_eq!(plan.batch_groups.len(), 1);
             assert_eq!(plan.batch_groups[0].slots, vec![0, 1, 2]);
+
+            let delete_markers = vec![
+                FileInfo {
+                    deleted: true,
+                    ..FileInfo::default()
+                };
+                disks.len()
+            ];
+            let marker_plan = SetDisks::plan_rename_fanout(&disks, &delete_markers, None, "src", "dst", "object");
+            assert_eq!(marker_plan.batch_slot_mask, 0);
+            assert!(marker_plan.batch_groups.is_empty(), "delete markers must use unary rename");
+
+            let singleton_peers = [disks[0].clone(), None, None, disks[3].clone()];
+            let unary = SetDisks::plan_rename_fanout(&singleton_peers, &file_infos, None, "src", "dst", "object");
+            assert_eq!(unary.batch_slot_mask, 0);
+            assert!(unary.batch_groups.is_empty());
 
             let mut sparse_disks = disks.clone();
             sparse_disks[1] = None;
@@ -9804,7 +10653,14 @@ mod tests {
             let recorder = run(async {
                 for (data_first, expected) in [("true", 2usize), ("false", 4)] {
                     temp_env::async_with_vars([(ENV_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP, Some(data_first))], async {
-                        let fixture = Fixture::new("q-batch-selection", &format!("data-first-{data_first}")).await;
+                        let mut fixture = Fixture::new("q-batch-selection", &format!("data-first-{data_first}")).await;
+                        let relocated = Uuid::new_v4();
+                        let path = fixture.path(1);
+                        let old_dir = path.parent().expect("fixture data directory");
+                        tokio::fs::rename(old_dir, old_dir.with_file_name(relocated.to_string()))
+                            .await
+                            .expect("move one shard to a different data directory");
+                        fixture.files[1].data_dir = Some(relocated);
                         let calls = disk_call_counters::observe(&fixture.object);
                         let setup = fixture
                             .setup(0, fixture.plain_shards[0].len(), BitrotReaderSetupMode::ReadQuorum, true)
@@ -10795,6 +11651,8 @@ mod tests {
                     None,
                 )
                 .await;
+                assert!(first.data_shards_budgeted);
+                assert!(!second.data_shards_budgeted);
                 assert_eq!(budget.in_flight_bytes(), 4096, "exhausted budget must never overshoot");
                 assert!(
                     second
@@ -11049,9 +11907,7 @@ mod tests {
         const DISKS: usize = 4;
         const SLOWTAIL_DELAY: Duration = Duration::from_millis(150);
         let bucket = "metadata-slowtail-early-stop-bucket";
-        let object = "objects/metadata-slowtail-early-stop-object";
         let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
-        install_metadata_fanout_fileinfo(&disks, bucket, object, None).await;
         let delay_ms = SLOWTAIL_DELAY.as_millis().to_string();
 
         temp_env::async_with_vars(
@@ -11066,33 +11922,51 @@ mod tests {
                 (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_OBJECT_PREFIX, Some("objects/")),
             ],
             async {
-                let slow_fault = rename_fanout_barrier::arm(object, 3, rename_fanout_barrier::PHASE_METADATA_SLOWTAIL_FAULT);
-                let calls = disk_call_counters::observe(object);
-                let tracker = rename_fanout_barrier::observe_tasks(object);
-                let disks_for_read = disks.clone();
-                // Zero default parity requires every response. Isolate the fault
-                // hook from the EC2 post-quorum straggler grace policy.
-                let mut read_with_data = tokio::spawn(async move {
-                    SetDisks::read_all_fileinfo_observed(&disks_for_read, bucket, bucket, object, "", true, false, false, true, 0)
+                // Both reads need the fourth reply. At EC2, no three drives agree on a generation.
+                for (object, parity, drives_per_generation) in [
+                    ("objects/metadata-slowtail-early-stop-object", 0, DISKS),
+                    ("objects/metadata-slowtail-split-generations", 2, DISKS / 2),
+                ] {
+                    for generation in disks.chunks(drives_per_generation) {
+                        install_metadata_fanout_fileinfo(generation, bucket, object, None).await;
+                    }
+                    let slow_fault = rename_fanout_barrier::arm(object, 3, rename_fanout_barrier::PHASE_METADATA_SLOWTAIL_FAULT);
+                    let calls = disk_call_counters::observe(object);
+                    let tracker = rename_fanout_barrier::observe_tasks(object);
+                    let disks_for_read = disks.clone();
+                    let mut read_with_data = tokio::spawn(async move {
+                        SetDisks::read_all_fileinfo_observed(
+                            &disks_for_read,
+                            bucket,
+                            bucket,
+                            object,
+                            "",
+                            true,
+                            false,
+                            false,
+                            true,
+                            parity,
+                        )
                         .await
-                });
-                tokio::time::timeout(BARRIER_PAUSE_GUARD, slow_fault.wait_until_paused())
-                    .await
-                    .expect("slow metadata task should reach the injected fault");
-                assert!(!read_with_data.is_finished(), "the required slow response must still be pending");
-                assert_eq!(calls.for_disk(disk_call_counters::KIND_METADATA_SLOWTAIL_FAULT, 3), 1);
-                let released_at = std::time::Instant::now();
-                slow_fault.release();
-                let (parts_metadata, errs, diagnostics) = tokio::time::timeout(Duration::from_secs(2), &mut read_with_data)
-                    .await
-                    .expect("injected early-stop slowtail should eventually complete")
-                    .expect("early-stop metadata task should join")
-                    .expect("early-stop metadata fanout should resolve");
-                assert!(released_at.elapsed() >= SLOWTAIL_DELAY, "the configured fault delay must be honored");
-                assert_eq!(parts_metadata.iter().filter(|fi| fi.name == object).count(), DISKS);
-                assert!(errs.iter().all(Option::is_none));
-                assert_eq!(diagnostics.total_responses(), DISKS);
-                assert_eq!(tracker.running(), 0, "all metadata tasks should be drained");
+                    });
+                    tokio::time::timeout(BARRIER_PAUSE_GUARD, slow_fault.wait_until_paused())
+                        .await
+                        .expect("slow metadata task should reach the injected fault");
+                    assert!(!read_with_data.is_finished(), "the required slow response must still be pending");
+                    assert_eq!(calls.for_disk(disk_call_counters::KIND_METADATA_SLOWTAIL_FAULT, 3), 1);
+                    let released_at = std::time::Instant::now();
+                    slow_fault.release();
+                    let (parts_metadata, errs, diagnostics) = tokio::time::timeout(Duration::from_secs(2), &mut read_with_data)
+                        .await
+                        .expect("injected early-stop slowtail should eventually complete")
+                        .expect("early-stop metadata task should join")
+                        .expect("early-stop metadata fanout should resolve");
+                    assert!(released_at.elapsed() >= SLOWTAIL_DELAY, "the configured fault delay must be honored");
+                    assert_eq!(parts_metadata.iter().filter(|fi| fi.name == object).count(), DISKS);
+                    assert!(errs.iter().all(Option::is_none));
+                    assert_eq!(diagnostics.total_responses(), DISKS);
+                    assert_eq!(tracker.running(), 0, "all metadata tasks should be drained");
+                }
             },
         )
         .await;
@@ -11263,23 +12137,27 @@ mod tests {
                 (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_OBJECT_PREFIX, Some("objects/")),
             ],
             async {
-                let started = Instant::now();
-                let (parts_metadata, errs, _diagnostics) = tokio::time::timeout(
-                    Duration::from_millis(1200),
-                    SetDisks::read_all_fileinfo_observed(&disks, bucket, bucket, object, "", true, false, false, true, PARITY),
-                )
-                .await
-                .expect("3x4 metadata read with 4 hung drives must NOT stall for 5s")
-                .expect("metadata fanout should succeed on 8 surviving drives");
-                let elapsed = started.elapsed();
-                assert!(
-                    elapsed < Duration::from_millis(1000),
-                    "3x4 SIGSTOP metadata read must finish sub-second, took {elapsed:?}"
-                );
-                let ok_count = parts_metadata.iter().filter(|fi| fi.name == object).count();
-                assert_eq!(ok_count, 8, "all 8 surviving drives must be observed");
-                for (hung_slot, err) in errs.iter().enumerate().take(4) {
-                    assert_eq!(*err, Some(DiskError::Timeout), "hung slot {hung_slot} should be reported as Timeout");
+                for early_stop in [false, true] {
+                    let started = Instant::now();
+                    let (parts_metadata, errs, _diagnostics) = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        SetDisks::read_all_fileinfo_observed(
+                            &disks, bucket, bucket, object, "", true, false, false, early_stop, PARITY,
+                        ),
+                    )
+                    .await
+                    .expect("3x4 metadata read with 4 hung drives must NOT stall for 5s")
+                    .expect("metadata fanout should succeed on 8 surviving drives");
+                    let elapsed = started.elapsed();
+                    assert!(
+                        elapsed < Duration::from_millis(1000),
+                        "3x4 SIGSTOP metadata read must finish sub-second, took {elapsed:?}"
+                    );
+                    let ok_count = parts_metadata.iter().filter(|fi| fi.name == object).count();
+                    assert_eq!(ok_count, 8, "all 8 surviving drives must be observed");
+                    for (hung_slot, err) in errs.iter().enumerate().take(4) {
+                        assert_eq!(*err, Some(DiskError::Timeout), "hung slot {hung_slot} should be reported as Timeout");
+                    }
                 }
             },
         )
@@ -11566,6 +12444,44 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn metadata_full_wait_preserves_sparse_disk_slots() {
+        let bucket = "full-wait-sparse-bucket";
+        let object = "full-wait-sparse-object";
+        let (_dirs, mut disks) = call_counter_local_disks(bucket, 4).await;
+        install_metadata_fanout_fileinfo(&disks, bucket, object, None).await;
+        disks[1] = None;
+        let reads = disk_call_counters::observe(object);
+
+        let previous_gate = rustfs_io_metrics::get_stage_metrics_enabled();
+        for timing_enabled in [false, true] {
+            rustfs_io_metrics::set_get_stage_metrics_enabled(timing_enabled);
+            let full_wait =
+                SetDisks::read_all_fileinfo_observed(&disks, bucket, bucket, object, "", false, false, false, false, 2).await;
+            let late_refresh =
+                SetDisks::read_metadata_for_late_refresh(&disks, bucket, bucket, object, "", false, false, false).await;
+            rustfs_io_metrics::set_get_stage_metrics_enabled(previous_gate);
+
+            let full_wait = full_wait.expect("full-wait metadata read");
+            let late_refresh = late_refresh.expect("late refresh metadata read");
+            assert!(late_refresh.is_complete());
+            for (files, errs, diagnostics) in [full_wait, late_refresh.into_legacy()] {
+                assert_eq!(errs, [None, Some(DiskError::DiskNotFound), None, None]);
+                assert!(files[1].name.is_empty());
+                assert!([0, 2, 3].into_iter().all(|index| files[index].name == object));
+                let summary = diagnostics.summary();
+                assert_eq!(diagnostics.total_responses(), 4);
+                assert_eq!(summary.valid_responses, 3);
+                assert_eq!(summary.ignored_responses, 1);
+                assert_eq!(summary.first_response_latency, Some(Duration::ZERO));
+                assert_eq!(!diagnostics.fanout_duration.is_zero(), timing_enabled);
+                assert_eq!(summary.slowest_response_latency.is_some_and(|elapsed| !elapsed.is_zero()), timing_enabled);
+            }
+        }
+        assert_eq!(reads.total(disk_call_counters::KIND_READ_VERSION), 12);
+    }
+
     #[cfg(feature = "diagnostic-read-version-caller")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn metadata_full_wait_preserves_external_request_diagnostic_context() {
@@ -11755,7 +12671,7 @@ mod tests {
         ];
 
         let expected_items = expected_batch_read_version_items(&expected_items);
-        let mut results = map_batch_read_version_responses(&expected_items, responses).into_iter();
+        let mut results = map_batch_read_version_responses(&expected_items, responses);
         let first = results
             .next()
             .expect("slot 0 should exist")
@@ -11796,7 +12712,7 @@ mod tests {
             },
         ];
         let expected_items = expected_batch_read_version_items(&expected_items);
-        let results = map_batch_read_version_responses(
+        let mut results = map_batch_read_version_responses(
             &expected_items,
             vec![
                 BatchReadVersionResp {
@@ -11820,9 +12736,9 @@ mod tests {
             ],
         );
 
-        assert!(matches!(results.first().expect("slot 0 should exist"), Err(DiskError::FileNotFound)));
+        assert!(matches!(results.next().expect("slot 0 should exist"), Err(DiskError::FileNotFound)));
         assert!(matches!(
-            results.get(1).expect("slot 1 should exist"),
+            results.next().expect("slot 1 should exist"),
             Err(DiskError::FileVersionNotFound)
         ));
     }
@@ -11851,7 +12767,7 @@ mod tests {
                 error_code: 0,
             }],
         )
-        .pop()
+        .next()
         .expect("slot 0 should exist")
         .expect_err("identity mismatch should fail closed");
         assert!(
@@ -11888,7 +12804,7 @@ mod tests {
                 },
             ],
         )
-        .pop()
+        .next()
         .expect("slot 0 should exist")
         .expect_err("duplicate response index should fail closed");
         assert!(
@@ -12172,6 +13088,43 @@ mod tests {
         *bounded_metadata_fanout_order(bucket, object, total_disks, parity_shards)
             .get(initial_fanout)
             .expect("test geometry should leave one bounded spare disk")
+    }
+
+    #[test]
+    fn bounded_metadata_fanout_order_keeps_physical_parity_order_across_wrap() {
+        let bucket = "bounded-order-bucket";
+        for total_disks in [0, 1, 4, 16, 18] {
+            for parity in 0..=total_disks {
+                for key in 0..64 {
+                    let object = format!("object-{key}");
+                    let expected: Vec<_> = if parity == 0 || parity >= total_disks {
+                        (0..total_disks).collect()
+                    } else {
+                        let data_blocks = total_disks - parity;
+                        let distribution = FileInfo::new(&format!("{bucket}/{object}"), data_blocks, parity)
+                            .erasure
+                            .distribution;
+                        let data = (1..=data_blocks).map(|block| {
+                            distribution
+                                .iter()
+                                .position(|&value| value == block)
+                                .expect("data block has a disk")
+                        });
+                        let parity = distribution
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(disk, &block)| (block > data_blocks).then_some(disk));
+                        data.chain(parity).collect()
+                    };
+                    let order = bounded_metadata_fanout_order(bucket, &object, total_disks, parity);
+                    assert_eq!(
+                        order.as_slice(),
+                        expected.as_slice(),
+                        "{total_disks} disks, parity {parity}, key {object}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -13362,7 +14315,7 @@ mod tests {
             move || async move {
                 *finalize_captured.lock().expect("finalize recorder should not poison") = true;
             },
-            move |(), _, _, _, _| async move {
+            move |(), _, _, _| async move {
                 *cleanup_captured.lock().expect("cleanup recorder should not poison") = true;
             },
             |request| async move {
@@ -13796,6 +14749,51 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(capacity_dirty_scope)]
+    async fn rename_data_detached_tail_returns_committed_slot_metadata() {
+        const DISKS: usize = 4;
+        let bucket = "rename-detached-metadata-bucket";
+        let object = "rename-detached-metadata-object";
+        let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
+        prepare_rename_source_dirs(&dirs, &disks, "source").await;
+        let file_infos = rename_commit_fileinfos(object, DISKS, "detached-etag");
+        let expected = file_infos[1].clone();
+        let tracker = rename_fanout_barrier::observe_tasks(object);
+        let tail = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_RENAME);
+        let rename = SetDisks::rename_data_owned_with_fence(
+            &disks,
+            (RUSTFS_META_TMP_BUCKET, "source"),
+            file_infos,
+            (bucket, object),
+            false,
+            RenameDataFenceOptions::new(3, None),
+        );
+        let (commit, ()) = tokio::time::timeout(BARRIER_PAUSE_GUARD, async { tokio::join!(rename, tail.wait_until_paused()) })
+            .await
+            .expect("the three committed disks must finish while the tail is parked");
+        let commit = commit.expect("three durable renames reach write quorum");
+        assert!(tail.is_paused());
+        assert!(commit.online_disks[0].is_none());
+        assert_eq!(commit.committed_file_info, expected);
+        assert_eq!(commit.convergence, RenameConvergence::PartialCommit);
+
+        tail.release();
+        tokio::time::timeout(BARRIER_PAUSE_GUARD, async {
+            while tracker.running() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the detached tail must drain");
+        let reopened = reopen_local_disk(&dirs[0]).await;
+        let stored = reopened
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("the detached tail retains the metadata it needs to publish");
+        assert_eq!(stored.metadata.get("etag").map(String::as_str), Some("detached-etag"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
     async fn rename_data_without_tail_handoff_waits_after_write_quorum() {
         // The environment enables early ACK, but this legacy/no-owner entry
         // point cannot transfer a namespace guard and must stay serial.
@@ -13806,28 +14804,53 @@ mod tests {
             let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
             prepare_rename_source_dirs(&dirs, &disks, "source").await;
             let file_infos = rename_commit_fileinfos(object, DISKS, "tail-success-etag");
-            let barrier = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_RENAME);
+            let tracker = rename_fanout_barrier::observe_tasks(object);
+            let barriers = (0..DISKS)
+                .map(|slot| rename_fanout_barrier::arm(object, slot, rename_fanout_barrier::PHASE_RENAME))
+                .collect::<Vec<_>>();
 
             let rename = SetDisks::rename_data(&disks, RUSTFS_META_TMP_BUCKET, "source", &file_infos, bucket, object, 3);
             tokio::pin!(rename);
             tokio::time::timeout(BARRIER_PAUSE_GUARD, async {
                 tokio::select! {
-                    () = barrier.wait_until_paused() => {}
+                    () = async {
+                        for barrier in &barriers {
+                            barrier.wait_until_paused().await;
+                        }
+                    } => {}
                     result = &mut rename => panic!("rename_data returned before the armed fan-out barrier: {result:?}"),
                 }
             })
             .await
-            .expect("paused disk must reach the armed rename barrier");
+            .expect("every disk must reach its rename barrier");
 
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), &mut rename).await.is_err(),
-                "serial rename_data waits for the paused fan-out disk even after write quorum"
-            );
+            for barrier in &barriers[1..] {
+                barrier.release();
+            }
+            tokio::time::timeout(BARRIER_PAUSE_GUARD, async {
+                while tracker.running() > 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the other three renames must finish");
+            assert_eq!(tracker.running(), 1);
+            // Advance beyond the quorum completion grace only after the real
+            // disk work has finished. A joined rename cannot detach the tail.
+            tokio::time::pause();
+            let early = tokio::time::timeout(Duration::from_secs(1), &mut rename).await;
+            tokio::time::resume();
+            assert!(early.is_err(), "joined rename returned before the final disk was released");
 
-            barrier.release();
-            rename
+            barriers[0].release();
+            let (online, convergence, data_dir, cleanup_disks, _) = rename
                 .await
                 .expect("tail success must complete the rename after the barrier is released");
+            assert_eq!(tracker.running(), 0);
+            assert!(online.iter().all(Option::is_some));
+            assert_eq!(convergence, RenameConvergence::AllSuccessIdentical);
+            assert_eq!(data_dir, None);
+            assert_eq!(cleanup_disks.capacity(), 0, "a fresh joined rename needs no cleanup table");
 
             for (idx, dir) in dirs.iter().enumerate() {
                 let reopened = reopen_local_disk(dir).await;
@@ -13843,6 +14866,59 @@ mod tests {
             }
 
             drop(dirs);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
+    async fn rename_data_preserves_transitioned_source_votes_in_both_commit_paths() {
+        temp_env::async_with_vars([(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, Some("true"))], async {
+            const DISKS: usize = 4;
+            let bucket = "rename-transitioned-source-bucket";
+            let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
+            for (early_ack, object) in [(false, "full-transitioned-source"), (true, "early-transitioned-source")] {
+                prepare_rename_source_dirs(&dirs, &disks, object).await;
+                let mut old = metadata_test_fileinfo(object);
+                old.volume = bucket.to_owned();
+                old.mod_time = Some(OffsetDateTime::now_utc() - time::Duration::seconds(1));
+                old.transition_status = rustfs_filemeta::TRANSITION_COMPLETE.to_owned();
+                old.transition_tier = "WARM".to_owned();
+                old.transitioned_objname = "remote/prior".to_owned();
+                for (index, disk) in disks.iter().enumerate() {
+                    old.erasure.index = index + 1;
+                    disk.as_ref()
+                        .expect("fixture disk")
+                        .write_metadata(bucket, bucket, object, old.clone())
+                        .await
+                        .expect("persist the transitioned current version");
+                }
+
+                let file_infos = rename_commit_fileinfos(object, DISKS, "new-etag");
+                let commit = SetDisks::rename_data_owned(
+                    &disks,
+                    (RUSTFS_META_TMP_BUCKET, object),
+                    file_infos,
+                    (bucket, object),
+                    3,
+                    early_ack,
+                )
+                .await
+                .expect("overwrite must commit");
+                assert!(commit.old_current_source_checked);
+                assert!(commit.old_current_source_all_successful_checked);
+                let prior = commit
+                    .old_current_source
+                    .expect("transitioned source must reach write quorum");
+                assert_eq!(prior.transitioned_objname, "remote/prior");
+                assert_eq!(prior.name, object);
+                assert_eq!(commit.tail_drain.is_some(), early_ack);
+                if let Some(tail) = commit.tail_drain {
+                    tail.await
+                        .expect("background tail joins")
+                        .expect("committed tail reports convergence");
+                }
+            }
         })
         .await;
     }
@@ -13880,8 +14956,21 @@ mod tests {
             let commit = rename
                 .await
                 .expect("early ACK must return once the other three disks satisfy write quorum");
+            assert_eq!(commit.data_dir, None);
+            assert!(commit.old_current_source_checked);
+            assert!(commit.old_current_source_all_successful_checked);
+            assert!(commit.old_current_source.is_none(), "fresh writes confirm absence of an old source");
+            assert_eq!(commit.cleanup_disks.capacity(), 0, "a fresh quorum snapshot needs no cleanup table");
             assert!(commit.online_disks[0].is_none(), "the paused slot has no observed success yet");
             assert!(commit.capacity_disks()[0].is_some(), "capacity scope retains the unresolved candidate");
+            let snapshot = commit
+                .early_ack_capacity_disks
+                .as_ref()
+                .expect("early ACK retains capacity candidates");
+            assert!(
+                Arc::strong_count(snapshot) >= 2,
+                "the paused coordinator and receipt share the disk snapshot"
+            );
             assert!(
                 tracker.running() >= 1,
                 "the paused tail disk must continue in the background after early ACK"
@@ -13903,6 +14992,8 @@ mod tests {
                 .expect("background tail disk must drain after release")
                 .expect("background tail task must join")
                 .expect("a committed early-ACK tail must return final convergence");
+            assert!(tail_outcome.cleanup.is_empty(), "a fresh tail has no old data directory to reclaim");
+            assert!(tail_outcome.old_current_source_all_successful_checked);
             let final_convergence = tail_outcome.convergence;
             assert_eq!(
                 final_convergence,
@@ -13953,6 +15044,8 @@ mod tests {
             }
 
             let file_infos = rename_commit_fileinfos(object, DISKS, "early-old-dir-quorum-etag");
+            // Exercise a successful tail before timeout, even when the last disk is slow.
+            let grace = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_EARLY_ACK_TAIL_GRACE);
             let barrier = rename_fanout_barrier::arm(object, 3, rename_fanout_barrier::PHASE_RENAME);
             let mut rename = Box::pin(SetDisks::rename_data_owned(
                 &disks,
@@ -13973,18 +15066,23 @@ mod tests {
 
             let commit = rename.await.expect("the first three disks must satisfy write quorum");
             assert_eq!(commit.data_dir, None, "two matching old dirs are not a write quorum");
-            assert!(
-                commit.cleanup_disks.iter().all(Option::is_none),
+            assert_eq!(
+                commit.cleanup_disks.capacity(),
+                0,
                 "the quorum snapshot must not schedule cleanup without an old-dir quorum"
             );
             let tail_drain = commit.tail_drain.expect("early ACK must return a tail drain");
 
+            grace
+                .wait_until_paused_before(tokio::time::Instant::now() + BARRIER_PAUSE_GUARD)
+                .await;
             barrier.release();
             let outcome = tokio::time::timeout(BARRIER_PAUSE_GUARD, tail_drain)
                 .await
                 .expect("the paused majority-vote disk must drain after release")
                 .expect("background tail task must join")
                 .expect("a committed early-ACK tail must return final observations");
+            drop(grace);
             let cleanup_indexes: Vec<_> = outcome.cleanup.iter().map(|target| target.disk_index).collect();
             assert_eq!(
                 cleanup_indexes,
@@ -15608,13 +16706,14 @@ mod tests {
             ],
         );
 
+        let summary = diagnostics.summary();
         assert_eq!(diagnostics.total_responses(), 3);
-        assert_eq!(diagnostics.valid_responses(), 1);
-        assert_eq!(diagnostics.ignored_responses(), 1);
-        assert_eq!(diagnostics.non_valid_responses(), 2);
-        assert_eq!(diagnostics.first_response_latency(), Some(Duration::from_millis(10)));
-        assert_eq!(diagnostics.first_valid_response_latency(), Some(Duration::from_millis(30)));
-        assert_eq!(diagnostics.slowest_response_latency(), Some(Duration::from_millis(30)));
+        assert_eq!(summary.valid_responses, 1);
+        assert_eq!(summary.ignored_responses, 1);
+        assert_eq!(summary.non_valid_responses, 2);
+        assert_eq!(summary.first_response_latency, Some(Duration::from_millis(10)));
+        assert_eq!(summary.first_valid_response_latency, Some(Duration::from_millis(30)));
+        assert_eq!(summary.slowest_response_latency, Some(Duration::from_millis(30)));
         assert_eq!(diagnostics.quorum_candidate_latency(0), Some(Duration::ZERO));
         assert_eq!(diagnostics.quorum_candidate_latency(1), Some(Duration::from_millis(30)));
         assert_eq!(diagnostics.quorum_candidate_latency(2), None);
@@ -15755,13 +16854,13 @@ mod tests {
 
     #[test]
     fn resolve_read_part_handles_mismatched_and_transient_responses_without_false_missing() {
-        let responses = vec![
+        let mut responses = vec![
             Some(Vec::new()),
             Some(vec![read_part_test_error(1, "permission denied")]),
             None,
         ];
 
-        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
             .expect_err("mismatched and transient responses must not be treated as confirmed missing");
 
         assert_eq!(err, DiskError::ErasureReadQuorum);
@@ -15772,24 +16871,24 @@ mod tests {
         let healthy = read_part_test_part(1, "same-etag");
         let mut failed = healthy.clone();
         failed.error = Some("metadata read failed".to_owned());
-        let responses = vec![Some(vec![healthy.clone()]), Some(vec![healthy]), Some(vec![failed])];
-        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 3)
+        let mut responses = vec![Some(vec![healthy.clone()]), Some(vec![healthy]), Some(vec![failed])];
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 3)
             .expect_err("an error-bearing response must not supply the third vote");
         assert_eq!(err, DiskError::ErasureReadQuorum);
-        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
             .expect("the two healthy matching responses remain a valid quorum");
         assert!(part.error.is_none());
     }
 
     #[test]
     fn resolve_read_part_accepts_alternate_missing_error_markers() {
-        let responses = vec![
+        let mut responses = vec![
             Some(vec![read_part_test_error(1, "Specified part could not be found")]),
             Some(vec![read_part_test_error(1, "part.1 not found")]),
             Some(vec![read_part_test_part(1, "stale-etag")]),
         ];
 
-        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
             .expect("alternate missing markers should satisfy missing quorum");
 
         assert_eq!(part.number, 1);
@@ -15817,11 +16916,13 @@ mod tests {
             ("size", wrong_size),
             ("actual_size", wrong_actual_size),
         ] {
-            let responses = vec![Some(vec![corrupted]), Some(vec![valid.clone()]), Some(vec![valid.clone()])];
-            let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+            let mut responses = vec![Some(vec![corrupted]), Some(vec![valid.clone()]), Some(vec![valid.clone()])];
+            let allocation = responses[1].as_ref().unwrap()[0].etag.as_ptr();
+            let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
                 .unwrap_or_else(|err| panic!("{field} mismatch must not defeat layout quorum: {err}"));
 
             assert_eq!(part.etag, "winner", "{field}");
+            assert_eq!(part.etag.as_ptr(), allocation, "{field}");
             assert_eq!(part.number, 1, "{field}");
             assert_eq!(part.size, 100, "{field}");
             assert_eq!(part.actual_size, 90, "{field}");
@@ -15867,8 +16968,8 @@ mod tests {
                 false,
             ),
         ] {
-            let responses = parts.into_iter().map(|part| Some(vec![part])).collect::<Vec<_>>();
-            let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, quorum)
+            let mut responses = parts.into_iter().map(|part| Some(vec![part])).collect::<Vec<_>>();
+            let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, quorum)
                 .expect("matching metadata remains readable across producer versions");
             assert_eq!(part.etag, protected.etag);
             assert_eq!(part.encrypted_etag, expected);
@@ -15878,13 +16979,13 @@ mod tests {
     #[test]
     fn resolve_read_part_diagnostic_branch_keeps_read_quorum_error() {
         temp_env::with_var("RUSTFS_ISSUE3031_DIAG_ENABLE", Some("true"), || {
-            let responses = vec![
+            let mut responses = vec![
                 Some(Vec::new()),
                 None,
                 Some(vec![read_part_test_error(1, "permission denied")]),
             ];
 
-            let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+            let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
                 .expect_err("diagnostic logging must not change the read-quorum result");
 
             assert_eq!(err, DiskError::ErasureReadQuorum);
@@ -16252,14 +17353,14 @@ mod tests {
         use rustfs_object_capacity::capacity_scope::drain_global_dirty_scopes;
 
         let bucket = "commit-rename-bucket";
-        let object = "object";
+        let object = "commit-rename-sparse-object";
         let old_data_dir = "11111111-1111-1111-1111-111111111111";
         let committed_data_dir = "22222222-2222-2222-2222-222222222222";
         let path = format!("{object}/{old_data_dir}/part.1");
         let (_dir1, disk1) = read_multiple_test_disk(bucket, &[(&path, b"one".as_slice())]).await;
         let (_dir2, disk2) = read_multiple_test_disk(bucket, &[(&path, b"two".as_slice())]).await;
-        let set = io_primitives_test_set(vec![Some(disk1.clone()), Some(disk2.clone())], 1).await;
-        let disks = [Some(disk1.clone()), Some(disk2.clone())];
+        let disks = [Some(disk1.clone()), None, Some(disk2.clone())];
+        let set = io_primitives_test_set(disks.to_vec(), 1).await;
         let expected = capacity_scope_from_disks(&disks).disks.into_iter().collect::<HashSet<_>>();
         let _ = drain_global_dirty_scopes();
 
@@ -16277,6 +17378,17 @@ mod tests {
             expected.is_subset(&marked),
             "old-data cleanup must mark capacity before callers can await residue reporting"
         );
+
+        {
+            let _fault = cleanup_fault_injection::fail_cleanup_on(object, &[2]);
+            let residue = set
+                .commit_rename_data_dir(&disks, bucket, object, old_data_dir, committed_data_dir, 2)
+                .await;
+            assert_eq!(residue.attempted, 2);
+            assert_eq!(residue.reclaimed, 1);
+            assert_eq!(residue.unreclaimed_disks, vec![2]);
+            assert!(residue.below_quorum);
+        }
 
         let missing = set
             .commit_rename_data_dir(&[None, None], bucket, object, old_data_dir, committed_data_dir, 1)
@@ -16898,8 +18010,8 @@ mod tests {
     #[test]
     fn cleanup_receipt_all_deletes_succeed_marks_full_reclaim() {
         let errs = vec![None, None, None];
-        let attempted = vec![true, true, true];
-        let r = classify_old_data_dir_cleanup(&errs, &attempted, 2);
+        let attempted = [true, true, true];
+        let r = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 2);
         assert_eq!(r.attempted, 3);
         assert_eq!(r.reclaimed, 3);
         assert!(r.unreclaimed_disks.is_empty());
@@ -16911,6 +18023,14 @@ mod tests {
     // observations returned by rename_data.
     mod reduce_common_old_current_size {
         use super::*;
+
+        #[test]
+        fn uniform_zero_size_still_needs_definite_votes() {
+            let empty_object = Some(OldCurrentSize::Present(0));
+            let observations = [None, empty_object, None, empty_object];
+            assert_eq!(SetDisks::reduce_common_old_current_size(&observations, 2), empty_object);
+            assert_eq!(SetDisks::reduce_common_old_current_size(&observations, 3), None);
+        }
 
         #[test]
         fn agreement_at_quorum_wins() {
@@ -16977,12 +18097,113 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rename_convergence_distinguishes_empty_and_missing_signatures() {
+        assert_eq!(SetDisks::classify_rename_convergence(&[], &[None, None]), RenameConvergence::Unknown);
+        assert_eq!(
+            SetDisks::classify_rename_convergence(&[], &[Some(DiskError::DiskNotFound), None]),
+            RenameConvergence::PartialCommit
+        );
+        let empty = Some(Vec::new());
+        assert_eq!(
+            SetDisks::classify_rename_convergence(&[None, empty.clone()], &[None, None]),
+            RenameConvergence::SignatureDivergent
+        );
+        assert_eq!(
+            SetDisks::classify_rename_convergence(&[empty.clone(), empty], &[None, None]),
+            RenameConvergence::AllSuccessIdentical
+        );
+        assert_eq!(
+            SetDisks::classify_rename_convergence(&[None, None], &[None, None]),
+            RenameConvergence::Unknown
+        );
+    }
+
+    #[test]
+    fn old_current_source_votes_return_only_the_winning_metadata() {
+        let mut winner = metadata_test_fileinfo("prior");
+        winner.transitioned_objname = "previous/winner".to_owned();
+        let mut minority = winner.clone();
+        minority.transitioned_objname = "previous/minority".to_owned();
+        let sources = [None, Some(winner.clone()), Some(minority), Some(winner)];
+        let selected = SetDisks::common_old_current_source_index(&sources, 2).expect("winning source has quorum");
+        assert_eq!(selected, 1);
+        assert!(SetDisks::common_old_current_source_index(&sources, 3).is_none());
+        assert!(SetDisks::common_old_current_source_index(&sources, 4).is_none());
+    }
+
+    #[test]
+    fn old_current_source_votes_keep_the_first_slot_of_a_decisive_majority() {
+        let source = metadata_test_fileinfo("prior");
+        let mut dissent = source.clone();
+        dissent.transitioned_objname = "a-different-remote-object".to_owned();
+
+        let sources = [None, Some(source.clone()), Some(source.clone()), Some(dissent.clone())];
+        assert_eq!(SetDisks::common_old_current_source_index(&sources, 2), Some(1));
+        assert_eq!(SetDisks::common_old_current_source_index(&sources, 3), None);
+        assert_eq!(SetDisks::common_old_current_source_index(&sources[..2], 1), Some(1));
+
+        let dissent_first = [Some(dissent), None, Some(source.clone()), Some(source)];
+        assert_eq!(SetDisks::common_old_current_source_index(&dissent_first, 2), Some(2));
+    }
+
+    #[test]
+    fn early_rename_waits_only_for_possible_old_source_quorums() {
+        let source = metadata_test_fileinfo("prior");
+        let mut different = source.clone();
+        different.transitioned_objname = "a-different-remote-object".to_owned();
+
+        assert!(SetDisks::old_current_source_can_change(2, &[], 1, 3));
+        assert!(!SetDisks::old_current_source_can_change(
+            4,
+            &[
+                Some(source.clone()),
+                Some(source.clone()),
+                Some(source.clone()),
+                Some(different.clone())
+            ],
+            1,
+            3,
+        ));
+        assert!(!SetDisks::old_current_source_can_change(
+            4,
+            &[
+                Some(different.clone()),
+                Some(source.clone()),
+                Some(source.clone()),
+                Some(source.clone())
+            ],
+            1,
+            3,
+        ));
+        assert!(SetDisks::old_current_source_can_change(3, &[Some(source.clone())], 2, 3));
+        assert!(!SetDisks::old_current_source_can_change(
+            4,
+            &[Some(source.clone()), None, Some(different.clone())],
+            1,
+            4,
+        ));
+        assert!(SetDisks::old_current_source_can_change(
+            3,
+            &[Some(source.clone()), Some(source.clone()), None, None],
+            1,
+            3,
+        ));
+        assert!(!SetDisks::old_current_source_can_change(
+            3,
+            &[Some(source), Some(different), None, None],
+            1,
+            3,
+        ));
+        assert!(!SetDisks::old_current_source_can_change(2, &[], 0, 3));
+    }
+
     // A2: not-found normalized to success (parity with MinIO commitRenameDataDir).
     #[test]
     fn cleanup_receipt_not_found_counts_as_reclaimed() {
         let errs = vec![None, Some(DiskError::FileNotFound), Some(DiskError::VolumeNotFound)];
-        let attempted = vec![true, true, true];
-        let r = classify_old_data_dir_cleanup(&errs, &attempted, 1);
+        let attempted = [true, true, true];
+        let r = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 1);
         assert_eq!(r.reclaimed, 3, "absent dir must count as already reclaimed");
         assert!(r.unreclaimed_disks.is_empty());
     }
@@ -16997,8 +18218,8 @@ mod tests {
             Some(DiskError::other("connection reset")),
             Some(DiskError::other("io timeout")),
         ];
-        let attempted = vec![true, true, true, true];
-        let r = classify_old_data_dir_cleanup(&errs, &attempted, 3);
+        let attempted = [true, true, true, true];
+        let r = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 3);
         assert_eq!(r.attempted, 4);
         assert_eq!(r.reclaimed, 2);
         assert_eq!(r.unreclaimed_disks, vec![2, 3], "residue set must be exact");
@@ -17024,7 +18245,7 @@ mod tests {
             !is_ignored_err(OBJECT_OP_IGNORED_ERRS, &mapped),
             "a task panic must not be treated as an ignored error"
         );
-        let r = classify_old_data_dir_cleanup(&[Some(mapped)], &[true], 1);
+        let r = classify_old_data_dir_cleanup(&[Some(mapped)], [true].into_iter(), 1);
         assert_eq!(r.unreclaimed_disks, vec![0]);
         assert!(r.has_residue());
     }
@@ -17034,8 +18255,8 @@ mod tests {
     #[test]
     fn cleanup_receipt_ignores_untargeted_none_slots() {
         let errs = vec![Some(DiskError::DiskNotFound), Some(DiskError::DiskNotFound)];
-        let attempted = vec![false, false];
-        let r = classify_old_data_dir_cleanup(&errs, &attempted, 1);
+        let attempted = [false, false];
+        let r = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 1);
         assert_eq!(r.attempted, 0);
         assert_eq!(r.reclaimed, 0);
         assert!(r.unreclaimed_disks.is_empty());
@@ -17048,19 +18269,37 @@ mod tests {
     #[test]
     fn cleanup_receipt_residue_and_below_quorum_are_independent_signals() {
         let errs = vec![None, None, None, Some(DiskError::other("io"))];
-        let attempted = vec![true, true, true, true];
-        let r = classify_old_data_dir_cleanup(&errs, &attempted, 3);
+        let attempted = [true, true, true, true];
+        let r = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 3);
         assert!(!r.below_quorum, "3 achieved >= wq 3");
         assert_eq!(r.unreclaimed_disks, vec![3]);
         assert!(r.has_residue(), "leak metric must fire even when write quorum was met");
+    }
+
+    #[test]
+    fn cleanup_receipt_matches_write_quorum_reducer_for_partial_success() {
+        let same = Some(DiskError::FileNotFound);
+        let ignored = Some(DiskError::DiskNotFound);
+        let cases = [
+            [None, same.clone(), same.clone(), ignored.clone()],
+            [None, None, same.clone(), same],
+            [None, ignored.clone(), ignored.clone(), ignored],
+        ];
+        for errs in cases {
+            for quorum in 0..=errs.len() + 1 {
+                let expected = reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, quorum).is_some();
+                let receipt = classify_old_data_dir_cleanup(&errs, [true; 4].into_iter(), quorum);
+                assert_eq!(receipt.below_quorum, expected, "errors {errs:?}, quorum {quorum}");
+            }
+        }
     }
 
     // C: persistent failure => leak metric + heal enqueue decided, no Err/panic.
     #[test]
     fn persistent_cleanup_failure_triggers_leak_metric_and_heal_not_error() {
         let errs = vec![None, Some(DiskError::other("disk down")), Some(DiskError::other("disk down"))];
-        let attempted = vec![true, true, true];
-        let receipt = classify_old_data_dir_cleanup(&errs, &attempted, 2);
+        let attempted = [true, true, true];
+        let receipt = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 2);
         assert!(receipt.has_residue());
         let actions = old_data_dir_cleanup_actions(&receipt);
         assert!(actions.emit_leak_metric, "persistent residue must be recorded by an observable metric");
@@ -17071,7 +18310,7 @@ mod tests {
     // A clean receipt takes no action.
     #[test]
     fn clean_cleanup_receipt_triggers_no_actions() {
-        let receipt = classify_old_data_dir_cleanup(&[None, None], &[true, true], 1);
+        let receipt = classify_old_data_dir_cleanup(&[None, None], [true, true].into_iter(), 1);
         assert_eq!(old_data_dir_cleanup_actions(&receipt), CleanupActions::default());
     }
 
@@ -17150,5 +18389,615 @@ mod tests {
             "all disks must be flagged corrupt"
         );
         assert!(infos.iter().all(|fi| !fi.is_valid()), "no half-corrupt FileInfo may be returned");
+    }
+
+    #[tokio::test]
+    async fn deprioritized_slow_remote_peer_is_skipped_by_reader_setup_and_direct_data_path() {
+        let bucket = "slow-peer-reader-setup";
+        let object = "object";
+        let (_dirs, local_disks) = call_counter_local_disks(bucket, 2).await;
+        let data_dir = Uuid::new_v4();
+        let shard_bytes = Bytes::from_static(b"abcd");
+        for disk in &local_disks {
+            disk.as_ref()
+                .expect("local disk")
+                .write_all(bucket, &format!("{object}/{data_dir}/part.1"), shard_bytes.clone())
+                .await
+                .expect("write local shard fixture");
+        }
+
+        let make_slow_remote = |disk_idx: usize| async move {
+            let endpoint_url = format!("http://slow-peer-reader-setup.invalid:9000/data{disk_idx}");
+            let mut endpoint = Endpoint::try_from(endpoint_url.as_str()).expect("remote endpoint should parse");
+            endpoint.set_pool_index(0);
+            endpoint.set_set_index(0);
+            endpoint.set_disk_index(disk_idx);
+            let remote = crate::cluster::rpc::RemoteDisk::new(
+                &endpoint,
+                &DiskOption {
+                    cleanup: false,
+                    health_check: false,
+                },
+                Arc::new(crate::cluster::rpc::TcpHttpInternodeDataTransport),
+            )
+            .await
+            .expect("remote disk should construct");
+            remote.record_read_setup_straggler();
+            assert!(remote.is_deprioritized_for_read_setup());
+            Arc::new(crate::disk::Disk::Remote(Box::new(remote)))
+        };
+
+        // 2 data + 2 parity where 1 data shard (slot 0) and 1 parity shard (slot 3)
+        // live on a known-slow peer; slots 1 and 2 are healthy local disks.
+        let disks: Vec<Option<DiskStore>> = vec![
+            Some(make_slow_remote(0).await),
+            local_disks[0].clone(),
+            local_disks[1].clone(),
+            Some(make_slow_remote(3).await),
+        ];
+        let mut files = vec![FileInfo::new(object, 2, 2); 4];
+        for file in &mut files {
+            file.data_dir = Some(data_dir);
+        }
+
+        // Direct data-blocks fast path must bail immediately instead of stalling on slot 0.
+        let direct = tokio::time::timeout(
+            Duration::from_millis(250),
+            create_data_block_bitrot_readers(
+                &files,
+                &disks,
+                bucket,
+                object,
+                1,
+                0,
+                shard_bytes.len(),
+                shard_bytes.len(),
+                HashAlgorithm::None,
+                false,
+                false,
+                2,
+            ),
+        )
+        .await
+        .expect("direct data-blocks setup must bail immediately when a data shard is deprioritized");
+        assert_eq!(direct.available_data_shards(2), 0);
+
+        // Both ReadQuorum and VerifyReconstruction (DataBlocksFirst and AllShards)
+        // must satisfy decode quorum from the 2 healthy shards without opening
+        // the deprioritized remote peer, keeping reopeners as emergency fallback.
+        for mode in [BitrotReaderSetupMode::ReadQuorum, BitrotReaderSetupMode::VerifyReconstruction] {
+            let setup = tokio::time::timeout(
+                Duration::from_millis(500),
+                create_bitrot_readers_until_quorum_with_preference(
+                    &files,
+                    &disks,
+                    bucket,
+                    object,
+                    1,
+                    0,
+                    shard_bytes.len(),
+                    shard_bytes.len(),
+                    HashAlgorithm::None,
+                    false,
+                    false,
+                    2,
+                    2,
+                    mode,
+                    true,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .expect("DataBlocksFirst reader setup must skip deprioritized slow peer");
+            assert_eq!(setup.available_shards(), 2);
+            assert!(!setup.scheduled[0] && !setup.scheduled[3]);
+            assert!(setup.readers[0].is_none() && setup.readers[3].is_none());
+            assert!(setup.readers[1].is_some() && setup.readers[2].is_some());
+            assert!(setup.errors[0].is_none() && setup.errors[3].is_none());
+            assert!(setup.deferred_reopeners[0].is_some() && setup.deferred_reopeners[3].is_some());
+        }
+
+        let all_shards = tokio::time::timeout(
+            Duration::from_millis(500),
+            create_bitrot_readers_until_quorum_all_shards(
+                &files,
+                &disks,
+                bucket,
+                object,
+                1,
+                0,
+                shard_bytes.len(),
+                shard_bytes.len(),
+                HashAlgorithm::None,
+                false,
+                false,
+                2,
+                2,
+                BitrotReaderSetupMode::VerifyReconstruction,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("AllShards reader setup must skip deprioritized slow peer when healthy quorum exists");
+        assert_eq!(all_shards.available_shards(), 2);
+        assert!(!all_shards.scheduled[0] && !all_shards.scheduled[3]);
+        assert!(all_shards.readers[0].is_none() && all_shards.readers[3].is_none());
+        assert!(all_shards.readers[1].is_some() && all_shards.readers[2].is_some());
+        assert!(all_shards.deferred_reopeners[0].is_some() && all_shards.deferred_reopeners[3].is_some());
+    }
+
+    #[test]
+    fn post_quorum_rename_completion_grace_allows_periodic_usage_snapshots_only_in_meta_bucket() {
+        for usage_path in [
+            "buckets/.usage.v2.json",
+            "buckets/.usage.observed.json",
+            "buckets/tenant-a/.usage.v2.json",
+        ] {
+            let is_usage = SetDisks::is_periodic_usage_snapshot_rename_target(usage_path);
+            assert!(is_usage, "{usage_path} must match periodic usage snapshot");
+            assert!(
+                SetDisks::allow_rename_post_quorum_completion_grace(true, is_usage, false, false, false, true),
+                "{usage_path} must allow post-quorum grace even when scanner publication scope disables batching"
+            );
+            assert!(
+                !SetDisks::allow_rename_post_quorum_completion_grace(true, is_usage, false, false, false, false),
+                "grace requires straggler margin above write quorum"
+            );
+        }
+
+        for critical_meta_path in [
+            "config/config.json",
+            "config/iam/users/alice/identity.json",
+            "format.json",
+            "buckets/.usage-cache.bin",
+            "buckets/.usage.v2.json.bkp",
+            "scanner/lease.json",
+        ] {
+            let is_usage = SetDisks::is_periodic_usage_snapshot_rename_target(critical_meta_path);
+            assert!(!is_usage, "{critical_meta_path} must retain full-wait semantics");
+            assert!(
+                !SetDisks::allow_rename_post_quorum_completion_grace(true, is_usage, false, true, false, true),
+                "critical meta path {critical_meta_path} must not detach post-quorum"
+            );
+        }
+
+        assert!(SetDisks::allow_rename_post_quorum_completion_grace(
+            false, false, false, true, false, true
+        ));
+    }
+
+    fn dir_contains_file_named(root: &std::path::Path, target_name: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_name().to_str() == Some(target_name) {
+                return true;
+            }
+            if path.is_dir() && dir_contains_file_named(&path, target_name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn publishing_multipart_capabilities_drop_dispatches_undo_recovery_for_unspent_capabilities() {
+        use crate::{
+            object_api::PutObjReader,
+            storage_api_contracts::{multipart::MultipartOperations, object::ObjectIO},
+        };
+
+        let (dirs, disks, set) = crate::set_disk::hermetic_set_disks_isolated(4).await;
+        let bucket = "mpu-capabilities-drop";
+        let object = "mp-drop-object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket volume");
+        }
+        let opts = ObjectOptions {
+            no_lock: true,
+            ..Default::default()
+        };
+
+        // Commit a non-inline V1 object across all 4 drives (256 KiB/shard > 128 KiB inline threshold on 4-disk EC:2).
+        let v1_body = vec![0x11u8; 512 * 1024];
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(v1_body), &opts)
+            .await
+            .expect("commit V1");
+        let object_dir0 = dirs[0].path().join(bucket).join(object);
+        let v1_xl_meta = std::fs::read(object_dir0.join(STORAGE_FORMAT_FILE)).expect("read V1 xl.meta");
+        let v1_fi0 = disks[0]
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read V1 FileInfo on disk 0");
+        assert!(!v1_fi0.inline_data(), "V1 must be stored non-inline on a 4-disk EC:2 set");
+        let v1_data_dir = v1_fi0.data_dir.expect("V1 must be non-inline");
+        assert!(
+            object_dir0.join(v1_data_dir.to_string()).is_dir(),
+            "V1 physical data_dir must exist on disk"
+        );
+
+        // Stage a real native multipart upload V2 and publish ONLY on disk 0.
+        let upload = set
+            .new_multipart_upload(bucket, object, &opts)
+            .await
+            .expect("initiate V2 multipart upload");
+        let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload.upload_id);
+        let v2_body = vec![0x22u8; 512 * 1024];
+        set.put_object_part(bucket, object, &upload.upload_id, 1, &mut PutObjReader::from_vec(v2_body), &opts)
+            .await
+            .expect("upload V2 part 1");
+
+        let source_fi = disks[0]
+            .read_version("", RUSTFS_META_MULTIPART_BUCKET, &upload_path, "", &ReadOptions::default())
+            .await
+            .expect("read multipart source head on disk 0");
+        let original_data_dir = source_fi.data_dir.expect("source data dir");
+        let part_meta_raw = disks[0]
+            .read_all(RUSTFS_META_MULTIPART_BUCKET, &format!("{upload_path}/{original_data_dir}/part.1.meta"))
+            .await
+            .expect("read part.1.meta on disk 0");
+        let part_info = ObjectPartInfo::unmarshal(&part_meta_raw).expect("unmarshal part.1.meta");
+
+        let v2_data_dir = Uuid::new_v4();
+        let modified = OffsetDateTime::now_utc();
+        let condition =
+            crate::disk::multipart_source::capture_source_condition(bucket, object, &upload_path, &source_fi, v2_data_dir)
+                .expect("capture native source condition");
+        let mut completed = source_fi.clone();
+        completed.volume = bucket.to_string();
+        completed.name = object.to_string();
+        completed.version_id = None;
+        completed.data = None;
+        completed.data_dir = Some(v2_data_dir);
+        completed.size = part_info.actual_size;
+        completed.mod_time = Some(modified);
+        completed.parts = vec![part_info];
+        crate::disk::multipart_source::strip_native_controls(&mut completed.metadata);
+        completed.metadata.remove(crate::set_disk::RUSTFS_MULTIPART_BUCKET_KEY);
+        completed.metadata.remove(crate::set_disk::RUSTFS_MULTIPART_OBJECT_KEY);
+        condition.attach(&mut completed).expect("attach native publication");
+
+        let resp = disks[0]
+            .rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload_path, completed.clone(), bucket, object)
+            .await
+            .expect("publish V2 on disk 0");
+        assert_eq!(resp.rollback_data_dir, Some(v1_data_dir));
+        let backup_path = object_dir0.join(v1_data_dir.to_string()).join(STORAGE_FORMAT_FILE_BACKUP);
+        assert_eq!(
+            std::fs::read(&backup_path).expect("disk 0 must hold V1 xl.meta.bkp after partial V2 publish"),
+            v1_xl_meta
+        );
+        let pub_res = *resp.multipart_source.expect("live undo capability on disk 0");
+
+        let distribution = completed.erasure.distribution.clone();
+        let physical_disks = disks.iter().cloned().map(Some).collect::<Vec<_>>();
+        let logical_disks = SetDisks::shuffle_disks(&physical_disks, &distribution);
+        let logical_slot0 = distribution[0] - 1;
+        let mut file_infos = vec![FileInfo::default(); 4];
+        file_infos[logical_slot0] = completed;
+
+        let mut owner = PublishingMultipartCapabilities::new(
+            &logical_disks,
+            &file_infos,
+            &upload_path,
+            (bucket, object),
+            set.multipart_proof_verification_context(),
+            None,
+            None,
+            None,
+        );
+        owner.publications[logical_slot0] = Some(pub_res);
+
+        // Drop without calling succeeded() or failed_owned(): Drop must spawn detached recover_source.
+        drop(owner);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = std::fs::read(object_dir0.join(STORAGE_FORMAT_FILE)).ok();
+            let bkp_gone = !backup_path.exists();
+            let v2_dir_gone = !object_dir0.join(v2_data_dir.to_string()).exists();
+            if current.as_deref() == Some(v1_xl_meta.as_slice()) && bkp_gone && v2_dir_gone {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Drop fallback must restore V1 metadata, clean xl.meta.bkp (gone={bkp_gone}), and reclaim V2 data dir (gone={v2_dir_gone})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Dropping outside any tokio runtime must never panic even when unspent capabilities remain.
+        let upload2 = set
+            .new_multipart_upload(bucket, object, &opts)
+            .await
+            .expect("initiate second multipart upload");
+        let upload2_path = SetDisks::get_upload_id_dir(bucket, object, &upload2.upload_id);
+        set.put_object_part(
+            bucket,
+            object,
+            &upload2.upload_id,
+            1,
+            &mut PutObjReader::from_vec(vec![0x33u8; 256 * 1024]),
+            &opts,
+        )
+        .await
+        .expect("upload second part 1");
+        let source2_fi = disks[0]
+            .read_version("", RUSTFS_META_MULTIPART_BUCKET, &upload2_path, "", &ReadOptions::default())
+            .await
+            .expect("read second source head");
+        let orig2_dir = source2_fi.data_dir.expect("second source data dir");
+        let part2_raw = disks[0]
+            .read_all(RUSTFS_META_MULTIPART_BUCKET, &format!("{upload2_path}/{orig2_dir}/part.1.meta"))
+            .await
+            .expect("read second part.1.meta");
+        let part2_info = ObjectPartInfo::unmarshal(&part2_raw).expect("unmarshal second part.1.meta");
+        let v3_data_dir = Uuid::new_v4();
+        let cond2 =
+            crate::disk::multipart_source::capture_source_condition(bucket, object, &upload2_path, &source2_fi, v3_data_dir)
+                .expect("capture second condition");
+        let mut completed2 = source2_fi;
+        completed2.volume = bucket.to_string();
+        completed2.name = object.to_string();
+        completed2.version_id = None;
+        completed2.data = None;
+        completed2.data_dir = Some(v3_data_dir);
+        completed2.size = part2_info.actual_size;
+        completed2.mod_time = Some(OffsetDateTime::now_utc());
+        completed2.parts = vec![part2_info];
+        crate::disk::multipart_source::strip_native_controls(&mut completed2.metadata);
+        completed2.metadata.remove(crate::set_disk::RUSTFS_MULTIPART_BUCKET_KEY);
+        completed2.metadata.remove(crate::set_disk::RUSTFS_MULTIPART_OBJECT_KEY);
+        cond2.attach(&mut completed2).expect("attach second condition");
+        let resp2 = disks[0]
+            .rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload2_path, completed2.clone(), bucket, object)
+            .await
+            .expect("publish second upload on disk 0");
+        let pub_res2 = *resp2.multipart_source.expect("second undo capability");
+        let dist2 = completed2.erasure.distribution.clone();
+        let logical_disks2 = SetDisks::shuffle_disks(&physical_disks, &dist2);
+        let logical_slot2 = dist2[0] - 1;
+        let mut file_infos2 = vec![FileInfo::default(); 4];
+        file_infos2[logical_slot2] = completed2;
+        let mut outside_owner = PublishingMultipartCapabilities::new(
+            &logical_disks2,
+            &file_infos2,
+            &upload2_path,
+            (bucket, object),
+            set.multipart_proof_verification_context(),
+            None,
+            None,
+            None,
+        );
+        outside_owner.publications[logical_slot2] = Some(pub_res2);
+        std::thread::spawn(move || drop(outside_owner))
+            .join()
+            .expect("dropping PublishingMultipartCapabilities outside a tokio runtime must not panic");
+    }
+
+    #[tokio::test]
+    async fn native_multipart_overwrite_commit_leaves_zero_rollback_backup_residue() {
+        use crate::{
+            object_api::PutObjReader,
+            storage_api_contracts::{
+                multipart::{CompletePart, MultipartOperations},
+                object::ObjectIO,
+            },
+        };
+
+        let (dirs, disks, set) = crate::set_disk::hermetic_set_disks_isolated(4).await;
+        let bucket = "mpu-overwrite-no-bkp-residue";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket volume");
+        }
+        let opts = ObjectOptions {
+            no_lock: true,
+            ..Default::default()
+        };
+
+        // Both a non-inline V1 (256 KiB) and an inline V1 (64 B) overwritten by native multipart must leave zero xl.meta.bkp residue.
+        for (object, v1_body) in [
+            ("noninline-v1-overwritten", vec![0x11u8; 256 * 1024]),
+            ("inline-v1-overwritten", vec![0x22u8; 64]),
+        ] {
+            set.put_object(bucket, object, &mut PutObjReader::from_vec(v1_body), &opts)
+                .await
+                .expect("commit V1");
+            let v1_data_dir = disks[0]
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("read V1 fi")
+                .data_dir;
+
+            let upload = set
+                .new_multipart_upload(bucket, object, &opts)
+                .await
+                .expect("initiate V2 multipart");
+            let part = set
+                .put_object_part(
+                    bucket,
+                    object,
+                    &upload.upload_id,
+                    1,
+                    &mut PutObjReader::from_vec(vec![0x44u8; 256 * 1024]),
+                    &opts,
+                )
+                .await
+                .expect("upload V2 part 1");
+            Arc::clone(&set)
+                .complete_multipart_upload(
+                    bucket,
+                    object,
+                    &upload.upload_id,
+                    vec![CompletePart {
+                        part_num: 1,
+                        etag: part.etag,
+                        ..Default::default()
+                    }],
+                    &opts,
+                )
+                .await
+                .expect("complete native multipart overwrite");
+
+            for (slot, dir) in dirs.iter().enumerate() {
+                let obj_dir = dir.path().join(bucket).join(object);
+                assert!(
+                    !dir_contains_file_named(&obj_dir, STORAGE_FORMAT_FILE_BACKUP),
+                    "disk {slot} for {object} must leave zero xl.meta.bkp residue after successful native multipart overwrite"
+                );
+                if let Some(old_dir) = v1_data_dir {
+                    assert!(
+                        !obj_dir.join(old_dir.to_string()).exists(),
+                        "disk {slot} for {object} must reclaim old non-inline data dir {old_dir}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_rename_part_join_results_records_panic_without_bypassing_recovery() {
+        let ok_handle = tokio::spawn(async { Ok(()) });
+        let err_handle = tokio::spawn(async { Err(DiskError::Timeout) });
+        let panic_handle = tokio::spawn(async {
+            if true {
+                panic!("injected rename_part task panic");
+            }
+            Ok(())
+        });
+        let results = join_all([ok_handle, err_handle, panic_handle]).await;
+        let mut errs = Vec::with_capacity(results.len());
+        collect_rename_part_join_results(results, &mut errs);
+        assert_eq!(errs.len(), 3);
+        assert!(errs[0].is_none());
+        assert!(matches!(errs[1], Some(DiskError::Timeout)));
+        assert!(
+            errs[2].is_some(),
+            "panicked rename_part task must become a slot error, not abort recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_read_all_control_metadata_reads_file_and_propagates_not_found() {
+        let (_dirs, disks, _set) = crate::set_disk::hermetic_set_disks_isolated(4).await;
+        let disk = &disks[0];
+        let volume = "txn-control-meta";
+        disk.make_volume(volume).await.expect("create volume");
+        let payload = Bytes::from_static(b"txn-meta-bytes");
+        disk.write_all(volume, "txn/new.meta", payload.clone())
+            .await
+            .expect("write control metadata");
+        let got = disk
+            .read_all_control_metadata(volume, "txn/new.meta")
+            .await
+            .expect("read control metadata");
+        assert_eq!(got, payload);
+        assert!(matches!(
+            disk.read_all_control_metadata(volume, "txn/missing.meta").await,
+            Err(DiskError::FileNotFound)
+        ));
+    }
+    #[tokio::test]
+    async fn direct_part_settle_preserves_commit_when_straggler_fails_or_reply_drops() {
+        let disks = vec![Some(()); 4];
+
+        // Case 1: Quorum (3/4) already settled (deleting new.meta), 1 straggler timed out.
+        // Best-effort recover returns Ok(false) because new.meta is gone on settled peers,
+        // or Err(Timeout) if another peer briefly blips; the commit must stay `true`.
+        let quorum_settled = vec![Ok(()), Ok(()), Ok(()), Err(DiskError::Timeout)];
+        let recover_called = std::sync::atomic::AtomicBool::new(false);
+        let committed = resolve_direct_part_settle(
+            &quorum_settled,
+            &disks,
+            3,
+            || {
+                recover_called.store(true, std::sync::atomic::Ordering::Release);
+                async { Ok(false) }
+            },
+            || async { unreachable!("quorum settle must not need fallback meta probe") },
+        )
+        .await
+        .expect("quorum-settled commit must succeed");
+        assert!(committed);
+        assert!(recover_called.load(std::sync::atomic::Ordering::Acquire));
+
+        let committed_on_recover_err = resolve_direct_part_settle(
+            &quorum_settled,
+            &disks,
+            3,
+            || async { Err(DiskError::ErasureWriteQuorum) },
+            || async { unreachable!("quorum settle must not fail when best-effort recover errs") },
+        )
+        .await
+        .expect("quorum-settled commit must ignore best-effort tidy error");
+        assert!(committed_on_recover_err);
+
+        // Case 2: Only 2/4 replies arrived, 2 replies dropped after peers already deleted new.meta,
+        // so recover returns Ok(false) while current_meta == meta holds on write_quorum disks.
+        let reply_dropped = vec![Ok(()), Ok(()), Err(DiskError::Timeout), Err(DiskError::Timeout)];
+        let committed = resolve_direct_part_settle(&reply_dropped, &disks, 3, || async { Ok(false) }, || async { Ok(true) })
+            .await
+            .expect("reply-dropped commit verified by meta quorum must succeed");
+        assert!(committed);
+
+        // Case 3: Sub-quorum settle and meta quorum does NOT match -> not committed.
+        let uncommitted = resolve_direct_part_settle(&reply_dropped, &disks, 3, || async { Ok(false) }, || async { Ok(false) })
+            .await
+            .expect("uncommitted check returns Ok(false)");
+        assert!(!uncommitted);
+    }
+}
+
+async fn resolve_direct_part_settle<T, RecoverF, RecoverFut, VerifyF, VerifyFut>(
+    settle_results: &[disk::error::Result<()>],
+    prepared_disks: &[Option<T>],
+    write_quorum: usize,
+    recover: RecoverF,
+    verify_meta_quorum: VerifyF,
+) -> disk::error::Result<bool>
+where
+    RecoverF: FnOnce() -> RecoverFut,
+    RecoverFut: std::future::Future<Output = disk::error::Result<bool>>,
+    VerifyF: FnOnce() -> VerifyFut,
+    VerifyFut: std::future::Future<Output = disk::error::Result<bool>>,
+{
+    let settle_ok_count = settle_results.iter().filter(|res| res.is_ok()).count();
+    let all_settled = settle_results
+        .iter()
+        .zip(prepared_disks.iter())
+        .all(|(res, disk)| disk.is_none() || res.is_ok());
+    if settle_ok_count >= write_quorum {
+        if !all_settled {
+            // A write quorum has already durably published and settled this part
+            // (deleting `new.meta` on settled peers). Run recovery best-effort to
+            // tidy any straggler still holding `new.meta`, without failing the
+            // already-committed write if settled peers make Step 1A return Ok(false).
+            let _ = recover().await;
+        }
+        return Ok(true);
+    }
+    if recover().await? {
+        return Ok(true);
+    }
+    // Every disk already published `part.N.meta == meta` during `rename_part` and
+    // rollback was never invoked. `recover()` returning `Ok(false)` can happen if
+    // reply-dropped peers also deleted `new.meta`; verify committed meta quorum.
+    verify_meta_quorum().await
+}
+
+fn collect_rename_part_join_results(
+    results: Vec<std::result::Result<disk::error::Result<()>, tokio::task::JoinError>>,
+    errs: &mut Vec<Option<DiskError>>,
+) {
+    for result in results {
+        match result {
+            Ok(Ok(())) => errs.push(None),
+            Ok(Err(e)) => errs.push(Some(e)),
+            Err(join_err) => errs.push(Some(DiskError::from(join_err))),
+        }
     }
 }

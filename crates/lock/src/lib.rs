@@ -29,6 +29,7 @@ pub mod fast_lock;
 
 // Core Modules
 pub mod error;
+pub mod sys;
 pub mod types;
 
 // ============================================================================
@@ -36,13 +37,21 @@ pub mod types;
 // ============================================================================
 
 // Re-export main types for easy access
+#[cfg(feature = "dst")]
+pub use crate::{
+    client::dst_sim::{DstSimLockRpcHandler, DstSimRemoteLockClient},
+    sys::DstLockClock,
+};
 pub use crate::{
     // Client interfaces
     client::{
         BatchAcquireOutcome, LockCleanupOutcome, LockClient,
-        local::{LocalClient, reclaim_all_local_guards_for_owner_incarnation, retire_local_owner_incarnation},
+        local::{
+            LocalClient, reclaim_all_local_guards_for_owner_incarnation, reclaim_all_local_guards_for_owner_without_incarnation,
+            retire_local_owner_incarnation,
+        },
     },
-    distributed_lock::DistributedLockGuard,
+    distributed_lock::{DistributedLockGuard, wait_for_pending_lock_releases},
     // Error types
     error::{LockError, Result},
     // Fast Lock System exports
@@ -156,6 +165,25 @@ impl GlobalLockManager {
         };
 
         Self::Enabled(Arc::new(FastObjectLockManager::with_config(config)))
+    }
+
+    /// Create an enabled lock manager bound to a deterministic simulation clock.
+    #[cfg(feature = "dst")]
+    pub fn with_dst_clock(clock: crate::sys::DstLockClock) -> Self {
+        Self::Enabled(Arc::new(FastObjectLockManager::with_dst_clock(clock)))
+    }
+
+    /// Create an enabled lock manager with custom config and a deterministic simulation clock.
+    #[cfg(feature = "dst")]
+    pub fn with_config_and_dst_clock(config: fast_lock::LockConfig, clock: crate::sys::DstLockClock) -> Self {
+        Self::Enabled(Arc::new(FastObjectLockManager::with_config_and_dst_clock(config, clock)))
+    }
+
+    pub(crate) fn runtime(&self) -> crate::sys::LockRuntime {
+        match self {
+            Self::Enabled(manager) => manager.runtime().clone(),
+            Self::Disabled(_) => crate::sys::LockRuntime::default(),
+        }
     }
 
     /// Check if the lock manager is disabled

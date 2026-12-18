@@ -1,15 +1,67 @@
 #!/usr/bin/env python3
 """Exercise the E2E build/run boundary without compiling RustFS."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
+
+
+class WindowsNodeSignalTests(unittest.TestCase):
+    def test_cluster_launcher_enables_ctrl_c_before_starting_tests(self):
+        from unittest.mock import Mock, patch
+
+        from e2e_windows_ctrl_c import run_cluster_tests
+
+        kernel = Mock()
+        with patch("e2e_windows_ctrl_c.subprocess.call", return_value=17) as call:
+            kernel.SetConsoleCtrlHandler.return_value = 0
+            with self.assertRaises(OSError):
+                run_cluster_tests(kernel, ["cargo", "nextest"])
+            call.assert_not_called()
+            kernel.SetConsoleCtrlHandler.return_value = 1
+            self.assertEqual(run_cluster_tests(kernel, ["cargo", "nextest"]), 17)
+            kernel.SetConsoleCtrlHandler.assert_called_with(None, False)
+            self.assertEqual(call.call_args.kwargs["env"]["RUSTFS_E2E_PYTHON"], sys.executable)
+
+    def test_only_signal_the_confirmed_private_console(self):
+        import io
+        from unittest.mock import Mock, patch
+
+        from e2e_windows_ctrl_c import signal_node
+
+        pid = os.getpid() + 1
+        for members, reply in [
+            ([pid], b"!"),
+            ([pid, os.getpid(), 0], b"!"),
+            ([pid, 0], b"!"),
+            ([pid, os.getpid()], b""),
+            ([pid, os.getpid()], b"!"),
+        ]:
+            with self.subTest(members=members, reply=reply):
+                kernel = Mock()
+
+                def process_list(buffer, capacity):
+                    buffer[:] = members[:capacity] + [0] * max(0, capacity - len(members))
+                    return len(members)
+
+                kernel.GetConsoleProcessList.side_effect = process_list
+                if members == [pid, os.getpid()] and reply == b"!":
+                    signal_node(kernel, pid, io.BytesIO(reply), io.BytesIO())
+                    kernel.GenerateConsoleCtrlEvent.assert_called_once_with(0, 0)
+                else:
+                    with self.assertRaises(RuntimeError), patch("e2e_windows_ctrl_c.time.monotonic", side_effect=[0, 6]):
+                        signal_node(kernel, pid, io.BytesIO(reply), io.BytesIO())
+                    kernel.GenerateConsoleCtrlEvent.assert_not_called()
 
 
 class BinaryProvenanceTests(unittest.TestCase):
@@ -25,7 +77,7 @@ class BinaryProvenanceTests(unittest.TestCase):
         (self.root / ".agents/skills").mkdir(parents=True)
         (self.root / ".agents/skills/SKILL.md").write_text("tracked instructions\n")
         (self.root / ".claude").mkdir()
-        (self.root / ".claude/skills").symlink_to("../.agents/skills", target_is_directory=True)
+        (self.root / ".claude/skills").symlink_to(Path("../.agents/skills"), target_is_directory=True)
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         for args in (["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]):
             subprocess.run(["git", "-C", str(self.root), *args], check=True)
@@ -171,6 +223,31 @@ if os.environ.get("FAKE_BUILD_MUTATE"):
         result = self.run_code(env=dict(self.env, CARGO_BIN_EXE_rustfs="/some/old/server"))
         self.assertNotEqual(result.returncode, 0)
 
+    def test_external_target_isolates_builds_at_the_same_commit(self):
+        # Both checkouts have the same HEAD. The second source predates the first build.
+        with tempfile.TemporaryDirectory() as directory:
+            peer = Path(directory) / "peer"
+            target = Path(directory) / "shared"
+            subprocess.run(["git", "clone", "-q", str(self.root), str(peer)], check=True)
+            env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_NET_OFFLINE="true")
+            env.pop("CARGO_BUILD_BUILD_DIR", None)
+            for root, value in ((self.root, "first"), (peer, "other")):
+                (root / "Cargo.toml").write_text('[package]\nname = "rustfs"\nversion = "0.1.0"\n')
+                (root / "src").mkdir()
+                (root / "src/main.rs").write_text(
+                    'fn main() { println!("git commit   : {}", env!("RUSTFS_E2E_BUILD_HEAD")); '
+                    'println!("{}", include_str!("../source.rs")); }'
+                )
+                (root / "source.rs").write_text(value)
+                subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root, env=env, check=True)
+            for root, expected in ((self.root, "first"), (peer, "other"), (self.root, "first")):
+                result = subprocess.run(
+                    [sys.executable, "scripts/e2e_binary.py", "build"], cwd=root, env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = subprocess.check_output([target / "debug/rustfs", "--version"], text=True)
+                self.assertEqual(output.splitlines()[-1], expected)
+
     def test_artifact_moves_between_clean_checkouts(self):
         self.build()
         with tempfile.TemporaryDirectory() as destination:
@@ -291,6 +368,18 @@ if os.environ.get("FAKE_BUILD_MUTATE"):
         (static / "linked-assets").symlink_to(destination, target_is_directory=True)
         self.assertNotEqual(self.run_code().returncode, 0)
 
+    def test_source_inventory_compares_directory_links_using_git_paths(self):
+        identity = runpy.run_path(str(self.root / "scripts/e2e_binary.py"))["source_identity"]
+        before = identity()
+        directory = self.root / ".agents/skills"
+        (directory / "SKILL.md").write_text("changed instructions")
+        self.assertNotEqual(identity(), before)
+        (directory / ".gitignore").write_text("hidden.rs\n")
+        identity()
+        (directory / "hidden.rs").write_text("unrecorded input")
+        with self.assertRaisesRegex(ValueError, r"unrecorded input: .*hidden\.rs$"):
+            identity()
+
     def test_directory_aliases_cannot_hide_unrecorded_inputs(self):
         self.build()
         target = self.root / ".agents/skills/SKILL.md"
@@ -375,6 +464,84 @@ if os.environ.get("FAKE_BUILD_MUTATE"):
                 self.assertNotEqual(process.returncode, 0)
             self.assertFalse(receipt.exists())
             self.assertFalse(self.binary.with_name("rustfs.e2e.lock").exists())
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows Job Objects")
+class WindowsJobTests(unittest.TestCase):
+    def test_run_drains_owned_descendants_before_removing_receipt_and_lock(self):
+        import _winapi
+        import e2e_binary
+
+        synchronize = 0x00100000
+        real_command_process = e2e_binary.command_process
+        unrelated = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        self.addCleanup(unrelated.wait, timeout=10)
+        self.addCleanup(unrelated.stdin.close)
+        for error in (None, KeyboardInterrupt(), RuntimeError("fixture error")):
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                binary = root / "rustfs.exe"
+                binary.touch()
+                finish = root / "finish"
+                lock = root / "rustfs.exe.e2e.lock"
+                child_code = """
+import json, os, pathlib, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=sys.stdin)
+print(json.dumps([child.pid, os.environ["RUSTFS_E2E_BINARY_RECEIPT"]]), flush=True)
+deadline = time.monotonic() + 10
+while not pathlib.Path(sys.argv[1]).exists():
+    assert time.monotonic() < deadline, "wrapper never released the fixture"
+    time.sleep(0.01)
+"""
+                handles = []
+                receipt = None
+
+                @contextmanager
+                def observe(command, **options):
+                    nonlocal receipt
+                    with real_command_process(command, stdout=subprocess.PIPE, text=True, **options) as process:
+                        lines = process.lines()
+                        pid, filename = json.loads(next(lines))
+                        receipt = Path(filename)
+                        self.assertTrue(receipt.is_file())
+                        self.assertTrue(lock.is_file())
+                        child = _winapi.OpenProcess(synchronize, False, pid)
+                        handles.append(child)
+                        self.assertEqual(_winapi.WaitForSingleObject(child, 0), _winapi.WAIT_TIMEOUT)
+                        if error is not None:
+                            raise error
+                        finish.touch()
+                        # The grandchild inherits stdout. The wrapper must
+                        # deliver EOF without waiting for its 30-second sleep.
+                        started = time.monotonic()
+                        self.assertEqual(list(lines), [])
+                        self.assertLess(time.monotonic() - started, 10)
+                        yield process
+
+                def invoke():
+                    with e2e_binary.exclusive_binary(binary):
+                        return e2e_binary.run(binary, "debug", [], [sys.executable, "-c", child_code, str(finish)])
+
+                try:
+                    with (
+                        mock.patch.object(e2e_binary, "command_process", observe),
+                        mock.patch.object(e2e_binary, "verify", return_value={"features": []}),
+                        mock.patch.dict(os.environ, CARGO_BIN_EXE_rustfs=str(binary)),
+                    ):
+                        if error is None:
+                            self.assertEqual(invoke(), 0)
+                        else:
+                            with self.assertRaises(type(error)):
+                                invoke()
+                    self.assertIsNotNone(receipt)
+                    self.assertEqual(len(handles), 1)
+                    self.assertEqual(_winapi.WaitForSingleObject(handles[0], 0), _winapi.WAIT_OBJECT_0)
+                    self.assertFalse(receipt.exists())
+                    self.assertFalse(lock.exists())
+                    self.assertIsNone(unrelated.poll())
+                finally:
+                    for child in handles:
+                        _winapi.CloseHandle(child)
 
 
 if __name__ == "__main__":

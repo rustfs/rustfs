@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Nested async futures overflow the default query depth on rustc 1.99.
 #![recursion_limit = "256"]
 
 /// Scope-based hotpath measurement for `#[async_trait]` methods, where
@@ -42,6 +43,7 @@ mod crash_inject;
 mod data_movement;
 mod data_usage;
 mod diagnostics;
+pub use diagnostics::admin_server_info::set_build_commit_id;
 mod disk;
 mod erasure;
 mod error;
@@ -95,6 +97,16 @@ pub fn mark_get_metadata_read_version_coalescing_service_ready() {
 
 #[cfg(feature = "fuzzing")]
 pub mod fuzz_exports {
+    pub use crate::cluster::fleet_capabilities::{
+        BootstrapOrigin, CLUSTER_CAPABILITIES_SCHEMA_VERSION, CapabilityActivationTrigger, CapabilityBits,
+        CapabilityHistoryEntry, ClusterCapabilityManifest, FleetCapabilityError, FleetCapabilityRuntime, TriStateOverride,
+        required_reader_floor_for_format_bits, resolve_effective,
+    };
+    pub use crate::cluster::rpc::http_auth::{
+        AuthenticatedPeerCapabilityBitset, CapabilityBitsetAdvertisement, PeerCapabilityBitsetObservation,
+        RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
+        fuzz_generate_capability_bitset_headers, fuzz_parse_capability_bitset_header, fuzz_verify_capability_bitset_headers,
+    };
     #[cfg(unix)]
     pub fn fuzz_configured_mount_root(
         configured: &std::path::Path,
@@ -104,11 +116,30 @@ pub mod fuzz_exports {
         crate::disk::local::configured_mount_root(configured, canonical, std::env::split_paths(roots))
     }
 
+    pub use crate::disk::DeleteOptions;
+
+    /// Exercise the delete log segment and record decoders.
+    pub fn fuzz_delete_log_record(data: &[u8]) {
+        crate::disk::local::fuzz_decode_delete_log(data);
+    }
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
+    pub use crate::set_disk::{fuzz_object_quorum_from_meta, multipart_object_checksum_record};
     pub use crate::store::list_objects::{
         FuzzParsedObjectMarker, fuzz_encode_listing_scan_marker, fuzz_escape_list_marker, fuzz_parse_object_marker,
     };
-    pub use rustfs_gateway_types::{cors_tagging, persistence};
+    pub use rustfs_gateway_core::{CodecError, DocumentReading, MetaView, OperationCodec, RequestBody, TargetKind};
+    pub use rustfs_gateway_http::{Limits, WireRequest};
+    pub use rustfs_gateway_types::{ErrorCode, cors_tagging, dto, persistence};
+
+    /// Encode [`DeleteOptions`] as named-map MessagePack matching the remote-disk wire codec.
+    pub fn encode_delete_options_msgpack(opts: &DeleteOptions) -> std::result::Result<Vec<u8>, String> {
+        rmp_serde::to_vec_named(opts).map_err(|err| err.to_string())
+    }
+
+    /// Decode [`DeleteOptions`] from untrusted MessagePack bytes without panicking.
+    pub fn decode_delete_options_msgpack(bytes: &[u8]) -> std::result::Result<DeleteOptions, String> {
+        rmp_serde::from_slice(bytes).map_err(|err| err.to_string())
+    }
 }
 
 #[cfg(test)]

@@ -22,11 +22,11 @@ mod generated;
 pub mod heal_control;
 mod runtime_sources;
 
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
 use proto_gen::node_service::node_service_client::NodeServiceClient;
 use rustfs_common::{
     GrpcConnectionSnapshot, GrpcConnectionState, cache_connection_with_state, cached_connection_with_state,
-    remove_connection_with_log_level,
+    remove_connection_with_log_level, remove_tracked_connection_if_current,
 };
 #[cfg(test)]
 use rustfs_common::{cache_connection, evict_connection_with_log_level};
@@ -41,6 +41,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, RwLock};
 use tonic::{
     Request, Status,
@@ -118,37 +119,37 @@ const INTERNODE_RPC_MSGPACK_ONLY_CACHE_TRUE: u8 = 2;
 static TLS_GENERATION_CACHE: LazyLock<RwLock<HashMap<String, u64>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 // Lock order: generation metadata, then the common connection cache. The dial
 // registry's standard mutex is released before waiting on any async lock.
-static DIAL_LOCK_REGISTRY: LazyLock<StdMutex<HashMap<String, Weak<Mutex<()>>>>> = LazyLock::new(|| StdMutex::new(HashMap::new()));
+static DIAL_LOCK_REGISTRY: LazyLock<StdMutex<HashMap<String, Weak<DialSlot>>>> = LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-struct DialLock {
+struct DialSlot {
     key: String,
-    mutex: Arc<Mutex<()>>,
+    last_failure: Arc<Mutex<Option<std::io::ErrorKind>>>,
+    completed_failures: AtomicUsize,
 }
 
-impl DialLock {
-    fn for_key(key: &str) -> Self {
+impl DialSlot {
+    fn for_key(key: &str) -> Arc<Self> {
         let mut registry = DIAL_LOCK_REGISTRY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        registry.retain(|_, lock| lock.strong_count() != 0);
-        let mutex = registry.get(key).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let mutex = Arc::new(Mutex::new(()));
-            registry.insert(key.to_string(), Arc::downgrade(&mutex));
-            mutex
-        });
-        Self {
-            key: key.to_string(),
-            mutex,
+        if let Some(slot) = registry.get(key).and_then(Weak::upgrade) {
+            return slot;
         }
+
+        let slot = Arc::new(Self {
+            key: key.to_owned(),
+            last_failure: Arc::new(Mutex::new(None)),
+            completed_failures: AtomicUsize::new(0),
+        });
+        registry.insert(key.to_owned(), Arc::downgrade(&slot));
+        slot
     }
 }
 
-impl Drop for DialLock {
+impl Drop for DialSlot {
     fn drop(&mut self) {
         let mut registry = DIAL_LOCK_REGISTRY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if Arc::strong_count(&self.mutex) == 1
-            && registry
-                .get(&self.key)
-                .is_some_and(|slot| Weak::ptr_eq(slot, &Arc::downgrade(&self.mutex)))
-        {
+        // A new caller can install a replacement after the last Arc is
+        // dropped and before this destructor obtains the registry lock.
+        if registry.get(&self.key).is_some_and(|slot| std::ptr::eq(slot.as_ptr(), self)) {
             registry.remove(&self.key);
         }
     }
@@ -156,6 +157,7 @@ impl Drop for DialLock {
 
 static INTERNODE_RPC_MSGPACK_ONLY_CACHE: AtomicU8 = AtomicU8::new(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET);
 static INTERNODE_RPC_MSGPACK_PEER_CAPABILITY_CACHE: AtomicU8 = AtomicU8::new(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET);
+static INTERNODE_RPC_INLINE_DATA_BINARY_CACHE: AtomicU8 = AtomicU8::new(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET);
 
 fn enforce_tls_generation_cache_bound(generation_cache: &mut HashMap<String, u64>, generation: u64, addr: &str) {
     if generation_cache.len() < TLS_GENERATION_CACHE_MAX_SIZE || generation_cache.contains_key(addr) {
@@ -199,10 +201,21 @@ fn internode_http2_keep_alive_timeout() -> Duration {
 }
 
 fn internode_rpc_timeout() -> Duration {
-    normalize_internode_rpc_timeout(Duration::from_secs(rustfs_utils::get_env_u64(
-        rustfs_config::ENV_INTERNODE_RPC_TIMEOUT_SECS,
-        rustfs_config::DEFAULT_INTERNODE_RPC_TIMEOUT_SECS,
-    )))
+    fn read() -> Duration {
+        normalize_internode_rpc_timeout(Duration::from_secs(rustfs_utils::get_env_u64(
+            rustfs_config::ENV_INTERNODE_RPC_TIMEOUT_SECS,
+            rustfs_config::DEFAULT_INTERNODE_RPC_TIMEOUT_SECS,
+        )))
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static TIMEOUT: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(read);
+        *TIMEOUT
+    }
 }
 
 fn normalize_internode_rpc_timeout(timeout: Duration) -> Duration {
@@ -282,6 +295,7 @@ pub const RESTORE_COPYBACK_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-restore-cop
 pub const CROSS_POOL_FENCE_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-cross-pool-fence-capability-v1\0";
 pub const MRF_LIFECYCLE_READER_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-mrf-lifecycle-reader-capability-v1\0";
 pub const ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-ilm-recovery-export-capability-v1\0";
+pub const HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-hourly-lifecycle-capability-v1\0";
 pub const TRANSITION_TRANSACTION_COMPACTION_CAPABILITY_PROBE_PREFIX: &[u8] =
     b"rustfs-transition-transaction-compaction-capability-v1\0";
 pub const TIER_MUTATION_RPC_MAX_PREPARE_PAYLOAD_SIZE: usize = 64 * 1024;
@@ -350,6 +364,18 @@ pub fn ilm_recovery_export_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
 pub fn is_ilm_recovery_export_capability_probe(command: &[u8]) -> bool {
     command.len() == ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX.len() + 16
         && command.starts_with(ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX)
+}
+
+pub fn hourly_lifecycle_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
+    let mut probe = Vec::with_capacity(HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX.len() + nonce.len());
+    probe.extend_from_slice(HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX);
+    probe.extend_from_slice(nonce);
+    probe
+}
+
+pub fn is_hourly_lifecycle_capability_probe(command: &[u8]) -> bool {
+    command.len() == HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX.len() + 16
+        && command.starts_with(HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX)
 }
 
 pub fn transition_transaction_compaction_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
@@ -602,6 +628,26 @@ pub fn canonical_tier_mutation_rpc_response_body(
     if is_v4 {
         body.extend_from_slice(&input.failure_class.to_be_bytes());
     }
+    Ok(body)
+}
+
+/// Authenticates a peer's owner-lock capability without changing the legacy tier response proof.
+pub fn canonical_tier_mutation_owner_lock_capability_body(
+    topology_member: &str,
+    epoch: Uuid,
+    challenge: Uuid,
+    response_proof: &[u8],
+) -> Result<Vec<u8>, std::num::TryFromIntError> {
+    const DOMAIN: &[u8] = b"rustfs-tier-mutation-owner-lock-v1\0";
+    let member = topology_member.as_bytes();
+    let mut body = Vec::with_capacity(DOMAIN.len() + 8 + member.len() + 16 + 16 + 8 + response_proof.len());
+    body.extend_from_slice(DOMAIN);
+    body.extend_from_slice(&u64::try_from(member.len())?.to_be_bytes());
+    body.extend_from_slice(member);
+    body.extend_from_slice(epoch.as_bytes());
+    body.extend_from_slice(challenge.as_bytes());
+    body.extend_from_slice(&u64::try_from(response_proof.len())?.to_be_bytes());
+    body.extend_from_slice(response_proof);
     Ok(body)
 }
 
@@ -888,14 +934,36 @@ pub fn canonical_scanner_publication_lease_release_response_body(
     Ok(body)
 }
 
+/// Streaming sink for canonical RPC body encoding.
+///
+/// Allows callers to hash canonical request bytes directly into SHA-256 without
+/// allocating and copying an intermediate `Vec<u8>`.
+pub trait CanonicalBodySink {
+    fn update(&mut self, bytes: &[u8]);
+}
+
+impl CanonicalBodySink for Vec<u8> {
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+impl<S: CanonicalBodySink + ?Sized> CanonicalBodySink for &mut S {
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        (**self).update(bytes);
+    }
+}
+
 /// Length-prefixed, domain-separated byte builder for the disk-mutation canonical bodies below.
 /// Every variable-length field is u64-length-prefixed and every list u64-count-prefixed, so
 /// distinct field values can never collide into the same canonical bytes.
-struct CanonicalBodyBuilder {
-    body: Vec<u8>,
+struct CanonicalBodyBuilder<S = Vec<u8>> {
+    body: S,
 }
 
-impl CanonicalBodyBuilder {
+impl CanonicalBodyBuilder<Vec<u8>> {
     fn new(domain: &'static [u8]) -> Self {
         Self::with_capacity(domain, domain.len() + 128)
     }
@@ -906,40 +974,54 @@ impl CanonicalBodyBuilder {
         Self { body }
     }
 
+    fn finish(self) -> Vec<u8> {
+        self.body
+    }
+}
+
+impl<S: CanonicalBodySink> CanonicalBodyBuilder<S> {
+    fn from_sink(domain: &'static [u8], mut body: S) -> Self {
+        body.update(domain);
+        Self { body }
+    }
+
+    #[inline]
     fn push_bytes(&mut self, field: &[u8]) -> Result<(), std::num::TryFromIntError> {
-        self.body.extend_from_slice(&u64::try_from(field.len())?.to_be_bytes());
-        self.body.extend_from_slice(field);
+        self.body.update(&u64::try_from(field.len())?.to_be_bytes());
+        self.body.update(field);
         Ok(())
     }
 
+    #[inline]
     fn push_str(&mut self, field: &str) -> Result<(), std::num::TryFromIntError> {
         self.push_bytes(field.as_bytes())
     }
 
+    #[inline]
     fn push_optional_str(&mut self, field: Option<&str>) -> Result<(), std::num::TryFromIntError> {
-        self.body.push(u8::from(field.is_some()));
+        self.body.update(&[u8::from(field.is_some())]);
         self.push_str(field.unwrap_or_default())
     }
 
+    #[inline]
     fn push_bool(&mut self, field: bool) {
-        self.body.push(u8::from(field));
+        self.body.update(&[u8::from(field)]);
     }
 
+    #[inline]
     fn push_u32(&mut self, field: u32) {
-        self.body.extend_from_slice(&field.to_be_bytes());
+        self.body.update(&field.to_be_bytes());
     }
 
+    #[inline]
     fn push_u64(&mut self, field: u64) {
-        self.body.extend_from_slice(&field.to_be_bytes());
+        self.body.update(&field.to_be_bytes());
     }
 
+    #[inline]
     fn push_count(&mut self, count: usize) -> Result<(), std::num::TryFromIntError> {
-        self.body.extend_from_slice(&u64::try_from(count)?.to_be_bytes());
+        self.body.update(&u64::try_from(count)?.to_be_bytes());
         Ok(())
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.body
     }
 }
 
@@ -1067,6 +1149,17 @@ impl_canonical_mutation_body!(
     }
 );
 impl_canonical_mutation_body!(
+    proto_gen::node_service::EngineCallRequest,
+    b"rustfs-engine-call-request-v1\0",
+    |request, body| {
+        body.push_str(&request.bucket)?;
+        body.push_bytes(&request.bucket_incarnation_id)?;
+        body.push_str(&request.engine)?;
+        body.push_str(&request.operation)?;
+        body.push_bytes(&request.body)?;
+    }
+);
+impl_canonical_mutation_body!(
     proto_gen::node_service::DeleteBucketMetadataRequest,
     b"rustfs-delete-bucket-metadata-request-v1\0",
     |request, body| {
@@ -1185,10 +1278,11 @@ impl_canonical_mutation_body!(
 // its JSON compatibility copy — so tampering with either encoding, or stripping `_bin` to force
 // the JSON fallback decode path, breaks the signature-bound digest.
 
-pub fn canonical_rename_data_request_body(
+pub fn write_canonical_rename_data_request_body<S: CanonicalBodySink>(
     request: &proto_gen::node_service::RenameDataRequest,
-) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-rename-data-request-v1\0");
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-rename-data-request-v1\0", sink);
     body.push_str(&request.disk)?;
     body.push_str(&request.src_volume)?;
     body.push_str(&request.src_path)?;
@@ -1205,7 +1299,15 @@ pub fn canonical_rename_data_request_body(
         body.push_str("bucket-incarnation-v1")?;
         body.push_bytes(&request.bucket_incarnation_id)?;
     }
-    Ok(body.finish())
+    Ok(())
+}
+
+pub fn canonical_rename_data_request_body(
+    request: &proto_gen::node_service::RenameDataRequest,
+) -> Result<Vec<u8>, std::num::TryFromIntError> {
+    let mut out = Vec::with_capacity(128 + request.file_info.len() + request.file_info_bin.len());
+    write_canonical_rename_data_request_body(request, &mut out)?;
+    Ok(out)
 }
 
 const RENAME_DATA_BATCH_CANONICAL_DOMAIN: &[u8] = b"rustfs-rename-data-batch-request-v1\0";
@@ -1474,10 +1576,11 @@ pub fn canonical_quota_mutation_request_body(
     Ok(body.finish())
 }
 
-pub fn canonical_delete_version_request_body(
+pub fn write_canonical_delete_version_request_body<S: CanonicalBodySink>(
     request: &proto_gen::node_service::DeleteVersionRequest,
-) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-delete-version-request-v1\0");
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-delete-version-request-v1\0", sink);
     body.push_str(&request.disk)?;
     body.push_str(&request.volume)?;
     body.push_str(&request.path)?;
@@ -1489,13 +1592,22 @@ pub fn canonical_delete_version_request_body(
     if !request.bucket_incarnation_id.is_empty() {
         body.push_bytes(&request.bucket_incarnation_id)?;
     }
-    Ok(body.finish())
+    Ok(())
 }
 
-pub fn canonical_delete_versions_request_body(
-    request: &proto_gen::node_service::DeleteVersionsRequest,
+pub fn canonical_delete_version_request_body(
+    request: &proto_gen::node_service::DeleteVersionRequest,
 ) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-delete-versions-request-v1\0");
+    let mut out = Vec::with_capacity(128 + request.file_info.len() + request.file_info_bin.len());
+    write_canonical_delete_version_request_body(request, &mut out)?;
+    Ok(out)
+}
+
+pub fn write_canonical_delete_versions_request_body<S: CanonicalBodySink>(
+    request: &proto_gen::node_service::DeleteVersionsRequest,
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-delete-versions-request-v1\0", sink);
     body.push_str(&request.disk)?;
     body.push_str(&request.volume)?;
     body.push_count(request.versions.len())?;
@@ -1508,7 +1620,15 @@ pub fn canonical_delete_versions_request_body(
         body.push_bytes(version_bin)?;
     }
     body.push_bytes(&request.opts_bin)?;
-    Ok(body.finish())
+    Ok(())
+}
+
+pub fn canonical_delete_versions_request_body(
+    request: &proto_gen::node_service::DeleteVersionsRequest,
+) -> Result<Vec<u8>, std::num::TryFromIntError> {
+    let mut out = Vec::with_capacity(256);
+    write_canonical_delete_versions_request_body(request, &mut out)?;
+    Ok(out)
 }
 
 pub fn canonical_guarded_delete_versions_request_body(
@@ -1522,10 +1642,11 @@ pub fn canonical_guarded_delete_versions_request_body(
     Ok(body.finish())
 }
 
-pub fn canonical_write_metadata_request_body(
+pub fn write_canonical_write_metadata_request_body<S: CanonicalBodySink>(
     request: &proto_gen::node_service::WriteMetadataRequest,
-) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-write-metadata-request-v1\0");
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-write-metadata-request-v1\0", sink);
     body.push_str(&request.disk)?;
     body.push_str(&request.volume)?;
     body.push_str(&request.path)?;
@@ -1535,13 +1656,22 @@ pub fn canonical_write_metadata_request_body(
         body.push_str("bucket-incarnation-v1")?;
         body.push_bytes(&request.bucket_incarnation_id)?;
     }
-    Ok(body.finish())
+    Ok(())
 }
 
-pub fn canonical_update_metadata_request_body(
-    request: &proto_gen::node_service::UpdateMetadataRequest,
+pub fn canonical_write_metadata_request_body(
+    request: &proto_gen::node_service::WriteMetadataRequest,
 ) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-update-metadata-request-v1\0");
+    let mut out = Vec::with_capacity(128 + request.file_info.len() + request.file_info_bin.len());
+    write_canonical_write_metadata_request_body(request, &mut out)?;
+    Ok(out)
+}
+
+pub fn write_canonical_update_metadata_request_body<S: CanonicalBodySink>(
+    request: &proto_gen::node_service::UpdateMetadataRequest,
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-update-metadata-request-v1\0", sink);
     body.push_str(&request.disk)?;
     body.push_str(&request.volume)?;
     body.push_str(&request.path)?;
@@ -1549,18 +1679,35 @@ pub fn canonical_update_metadata_request_body(
     body.push_str(&request.opts)?;
     body.push_bytes(&request.file_info_bin)?;
     body.push_bytes(&request.opts_bin)?;
-    Ok(body.finish())
+    Ok(())
+}
+
+pub fn canonical_update_metadata_request_body(
+    request: &proto_gen::node_service::UpdateMetadataRequest,
+) -> Result<Vec<u8>, std::num::TryFromIntError> {
+    let mut out = Vec::with_capacity(128 + request.file_info.len() + request.file_info_bin.len());
+    write_canonical_update_metadata_request_body(request, &mut out)?;
+    Ok(out)
+}
+
+pub fn write_canonical_write_all_request_body<S: CanonicalBodySink>(
+    request: &proto_gen::node_service::WriteAllRequest,
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-write-all-request-v1\0", sink);
+    body.push_str(&request.disk)?;
+    body.push_str(&request.volume)?;
+    body.push_str(&request.path)?;
+    body.push_bytes(&request.data)?;
+    Ok(())
 }
 
 pub fn canonical_write_all_request_body(
     request: &proto_gen::node_service::WriteAllRequest,
 ) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-write-all-request-v1\0");
-    body.push_str(&request.disk)?;
-    body.push_str(&request.volume)?;
-    body.push_str(&request.path)?;
-    body.push_bytes(&request.data)?;
-    Ok(body.finish())
+    let mut out = Vec::with_capacity(128 + request.data.len());
+    write_canonical_write_all_request_body(request, &mut out)?;
+    Ok(out)
 }
 
 /// Build the signed semantic body for atomic format-control publication.
@@ -2514,6 +2661,13 @@ mod non_disk_mutation_canonical_tests {
         assert_fields_bound!(HealBucketRequest, { bucket: "bucket".into(), options: "opts".into(), bucket_incarnation_id: vec![1; 16].into() });
         assert_fields_bound!(MakeBucketRequest, { name: "bucket".into(), options: "opts".into() });
         assert_fields_bound!(DeleteBucketRequest, { bucket: "bucket".into(), options: "opts".into() });
+        assert_fields_bound!(EngineCallRequest, {
+            bucket: "bucket".into(),
+            bucket_incarnation_id: vec![1; 16].into(),
+            engine: "kv-cache".into(),
+            operation: "batch-read".into(),
+            body: vec![2; 8].into()
+        });
         assert_fields_bound!(GenerallyLockRequest, { args: "lock".into() });
         assert_fields_bound!(BatchGenerallyLockRequest, { args: vec!["first".into(), "second".into()] });
 
@@ -3231,6 +3385,19 @@ mod heal_control_tests {
     }
 
     #[test]
+    fn hourly_lifecycle_capability_probe_requires_exact_prefix_and_nonce() {
+        let probe = super::hourly_lifecycle_capability_probe(&[7; 16]);
+        assert!(super::is_hourly_lifecycle_capability_probe(&probe));
+        for length in 0..probe.len() {
+            assert!(!super::is_hourly_lifecycle_capability_probe(&probe[..length]));
+        }
+        assert!(!super::is_hourly_lifecycle_capability_probe(&heal_control_capability_probe(&[7; 16])));
+        let mut extra = probe;
+        extra.push(0);
+        assert!(!super::is_hourly_lifecycle_capability_probe(&extra));
+    }
+
+    #[test]
     fn transition_transaction_compaction_probe_requires_exact_prefix_and_nonce() {
         let probe = transition_transaction_compaction_capability_probe(&[7; 16]);
         assert!(is_transition_transaction_compaction_capability_probe(&probe));
@@ -3633,10 +3800,34 @@ pub fn internode_rpc_msgpack_peer_capability_enabled() -> bool {
     enabled
 }
 
+/// Whether a `RenameData` request with inline object data may omit JSON for a peer with a current
+/// capability proof, independently of the msgpack-only flags (default off).
+pub fn internode_rpc_inline_data_binary_enabled() -> bool {
+    match INTERNODE_RPC_INLINE_DATA_BINARY_CACHE.load(Ordering::Acquire) {
+        INTERNODE_RPC_MSGPACK_ONLY_CACHE_FALSE => return false,
+        INTERNODE_RPC_MSGPACK_ONLY_CACHE_TRUE => return true,
+        _ => {}
+    }
+    let enabled = rustfs_utils::get_env_bool(
+        rustfs_config::ENV_INTERNODE_RPC_INLINE_DATA_BINARY,
+        rustfs_config::DEFAULT_INTERNODE_RPC_INLINE_DATA_BINARY,
+    );
+    INTERNODE_RPC_INLINE_DATA_BINARY_CACHE.store(
+        if enabled {
+            INTERNODE_RPC_MSGPACK_ONLY_CACHE_TRUE
+        } else {
+            INTERNODE_RPC_MSGPACK_ONLY_CACHE_FALSE
+        },
+        Ordering::Release,
+    );
+    enabled
+}
+
 #[doc(hidden)]
 pub fn reset_internode_rpc_msgpack_only_cache() {
     INTERNODE_RPC_MSGPACK_ONLY_CACHE.store(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET, Ordering::Release);
     INTERNODE_RPC_MSGPACK_PEER_CAPABILITY_CACHE.store(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET, Ordering::Release);
+    INTERNODE_RPC_INLINE_DATA_BINARY_CACHE.store(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET, Ordering::Release);
 }
 
 /// Consecutive-failure threshold after which an internode peer is marked offline (grpc-optimization
@@ -3726,42 +3917,230 @@ impl Service<HttpRequest<Body>> for InternodeChannel {
 struct ConnectionGenerationConnector<C> {
     inner: C,
     connection_state: GrpcConnectionState,
+    peer: Arc<str>,
 }
 
 impl<C> ConnectionGenerationConnector<C> {
-    fn new(inner: C, connection_state: GrpcConnectionState) -> Self {
-        Self { inner, connection_state }
+    fn new(inner: C, connection_state: GrpcConnectionState, peer: &str) -> Self {
+        Self {
+            inner,
+            connection_state,
+            peer: Arc::from(peer),
+        }
     }
 }
 
-impl<C> Service<Uri> for ConnectionGenerationConnector<C>
+type ConnectorError = Box<dyn Error + Send + Sync>;
+
+impl<C, T> Service<Uri> for ConnectionGenerationConnector<C>
 where
-    C: Service<Uri>,
+    C: Service<Uri, Response = TokioIo<T>>,
     C::Future: Send + 'static,
-    C::Response: Send + 'static,
-    C::Error: Send + 'static,
+    C::Error: Into<ConnectorError> + Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    type Response = C::Response;
-    type Error = C::Error;
+    type Response = TokioIo<TrackedTransport<T>>;
+    type Error = ConnectorError;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(context)
+        self.inner.poll_ready(context).map_err(Into::into)
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
+        // Tonic calls this for the first dial and for every transparent reconnect. A reconnect
+        // means the transport of a channel still in use has ended.
+        if self.connection_state.snapshot().is_some() {
+            record_connection_lost(&self.peer);
+        }
+        let bound = match redial_after_connection_loss(&self.peer) {
+            LostConnectionRedial::FailNow => {
+                return Box::pin(std::future::ready(Err(lost_connection_redial_error(
+                    "the last redial to this peer failed after its connection ended",
+                ))));
+            }
+            LostConnectionRedial::Bounded(limit) => Some(limit),
+            LostConnectionRedial::Normal => None,
+        };
         let future = self.inner.call(uri);
         let connection_state = self.connection_state.clone();
+        let peer = self.peer.clone();
         Box::pin(async move {
-            let io = future.await?;
-            connection_state.record_connected();
-            Ok(io)
+            let connected = match bound {
+                Some(limit) => match tokio::time::timeout(limit, future).await {
+                    Ok(connected) => connected.map_err(Into::into),
+                    Err(_) => Err(lost_connection_redial_error("redial to a peer whose connection ended timed out")),
+                },
+                None => future.await.map_err(Into::into),
+            };
+            let io = match connected {
+                Ok(io) => io.into_inner(),
+                Err(error) => {
+                    if bound.is_some() {
+                        record_lost_connection_redial_failure(&peer);
+                    }
+                    return Err(error);
+                }
+            };
+            clear_connection_lost(&peer);
+            let generation = connection_state.record_connected().generation;
+            Ok(TokioIo::new(TrackedTransport {
+                io,
+                connection_state,
+                generation,
+            }))
         })
     }
 }
 
-/// Bounded reasons that make RustFS discard a cached channel and establish another one.
+/// One physical transport of a tracked channel. The HTTP/2 client drops it when the connection
+/// ends, including when the peer closes it, and the drop marks that generation closed.
+struct TrackedTransport<T> {
+    io: T,
+    connection_state: GrpcConnectionState,
+    generation: u64,
+}
+
+impl<T> Drop for TrackedTransport<T> {
+    fn drop(&mut self) {
+        self.connection_state.record_closed(self.generation);
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for TrackedTransport<T> {
+    fn poll_read(mut self: Pin<&mut Self>, context: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(context, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for TrackedTransport<T> {
+    fn poll_write(mut self: Pin<&mut Self>, context: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(context, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(context, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(context)
+    }
+}
+
+/// How long after an in-use connection to a peer ends redials to it use the shorter timeout.
+const LOST_CONNECTION_REDIAL_WINDOW: Duration = Duration::from_secs(10);
+const LOST_CONNECTION_STATE_CAPACITY: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct LostConnection {
+    lost_at: Instant,
+    failed_at: Option<Instant>,
+}
+
+// A peer that stops closes its connections, then may stop answering new ones: a Docker Swarm
+// virtual IP or a stale Kubernetes address drops the SYN. Every redial would otherwise wait the
+// full connect timeout while writes and lock acquisitions wait for that peer (rustfs#9586). The
+// state is keyed by dial address, so every channel class to one peer shares it. Only transport
+// evidence records a loss: a reconnect, a cached channel whose transport ended, or an eviction
+// after a transport failure. Timeouts of a connected peer and channels RustFS drops record nothing.
+static LOST_CONNECTIONS: LazyLock<StdMutex<HashMap<String, LostConnection>>> = LazyLock::new(|| StdMutex::new(HashMap::new()));
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LostConnectionRedial {
+    Normal,
+    Bounded(Duration),
+    FailNow,
+}
+
+fn lost_connection_connect_timeout() -> Duration {
+    Duration::from_millis(rustfs_utils::get_env_u64(
+        rustfs_config::ENV_INTERNODE_REDIAL_CONNECT_TIMEOUT_MS,
+        rustfs_config::DEFAULT_INTERNODE_REDIAL_CONNECT_TIMEOUT_MS,
+    ))
+    .min(internode_connect_timeout())
+}
+
+fn lost_connection_redial_error(message: &'static str) -> ConnectorError {
+    Box::new(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
+}
+
+/// Record that the transport of a channel still in use ended. An earlier record that is still
+/// within its window keeps its time and its last failed redial.
+fn record_connection_lost(peer: &str) {
+    if lost_connection_connect_timeout().is_zero() {
+        return;
+    }
+    let mut lost = LOST_CONNECTIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if lost
+        .get(peer)
+        .is_some_and(|state| state.lost_at.elapsed() < LOST_CONNECTION_REDIAL_WINDOW)
+    {
+        return;
+    }
+    if lost.len() >= LOST_CONNECTION_STATE_CAPACITY
+        && !lost.contains_key(peer)
+        && let Some(victim) = lost.keys().next().cloned()
+    {
+        lost.remove(&victim);
+    }
+    lost.insert(
+        peer.to_owned(),
+        LostConnection {
+            lost_at: Instant::now(),
+            failed_at: None,
+        },
+    );
+}
+
+fn redial_after_connection_loss(peer: &str) -> LostConnectionRedial {
+    let limit = lost_connection_connect_timeout();
+    let mut lost = LOST_CONNECTIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(state) = lost.get(peer).copied() else {
+        return LostConnectionRedial::Normal;
+    };
+    if limit.is_zero() || state.lost_at.elapsed() >= LOST_CONNECTION_REDIAL_WINDOW {
+        lost.remove(peer);
+        return LostConnectionRedial::Normal;
+    }
+    // Redials queued behind a failed one share its result instead of each waiting again.
+    if state.failed_at.is_some_and(|failed_at| failed_at.elapsed() < limit) {
+        LostConnectionRedial::FailNow
+    } else {
+        LostConnectionRedial::Bounded(limit)
+    }
+}
+
+fn record_lost_connection_redial_failure(peer: &str) {
+    if let Some(state) = LOST_CONNECTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_mut(peer)
+    {
+        state.failed_at = Some(Instant::now());
+    }
+}
+
+fn clear_connection_lost(peer: &str) {
+    LOST_CONNECTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(peer);
+}
+
+/// Bounded reasons that make RustFS discard a cached channel and establish another one.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ChannelRebuildReason {
     RpcFailure,
     OperationTimeout,
@@ -3840,7 +4219,7 @@ fn complete_pending_rebuild_on_cache_hit(dial_addr: &str, cache_key: &str) -> bo
 }
 
 // Limits transport response futures; client RPC metrics separately cover unary body decoding.
-pub const INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT: usize = 256;
+pub const INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT: usize = 1024;
 
 // Quorum reads cancel surplus metadata RPCs in bursts. Keep bounded reset state
 // for their in-flight replies through the HTTP/2 grace period without spending
@@ -3925,7 +4304,31 @@ fn bulk_cache_key(addr: &str, idx: usize) -> String {
     format!("{addr}\u{0}bulk\u{0}{idx}")
 }
 
+/// Return the cached channel unless the peer has closed its transport.
+///
+/// Tonic would reconnect such a channel inside the caller's next RPC. Every queued RPC then waits
+/// for its own connect attempt, after the caller has treated the RPC as dispatched. When a peer
+/// stops and stops answering connection attempts, a PUT can wait seconds for its rename to that
+/// peer although write quorum was reached (rustfs#9586). Retiring the channel makes the caller
+/// dial under its own pre-dispatch deadline instead, with concurrent callers sharing one dial.
 async fn cached_channel_for_tls_generation(dial_addr: &str, cache_key: &str) -> Option<InternodeChannel> {
+    let channel = cached_channel_for_current_tls_generation(dial_addr, cache_key).await?;
+    let Some(state) = channel.connection_state.as_ref().filter(|state| state.transport_closed()) else {
+        return Some(channel);
+    };
+    // Match the eviction lock order: TLS generation guard before the common connection cache.
+    let mut generations = TLS_GENERATION_CACHE.write().await;
+    if remove_tracked_connection_if_current(cache_key, state.channel_id()).await {
+        mark_channel_rebuild(cache_key, ChannelRebuildReason::TransportFailure);
+        generations.remove(cache_key);
+        // The cached channel was in use when its transport ended, so the peer closed it or
+        // stopped answering: bound the redials that follow.
+        record_connection_lost(dial_addr);
+    }
+    None
+}
+
+async fn cached_channel_for_current_tls_generation(dial_addr: &str, cache_key: &str) -> Option<InternodeChannel> {
     if !dial_addr.starts_with(RUSTFS_HTTPS_PREFIX) {
         return cached_connection_with_state(cache_key)
             .await
@@ -4188,26 +4591,58 @@ async fn build_channel_until(
             let _ = complete_pending_rebuild_on_cache_hit(dial_addr, cache_key);
             return Ok(channel);
         }
-        let slot = DialLock::for_key(cache_key);
-        let _guard = slot.mutex.lock().await;
+        let slot = DialSlot::for_key(cache_key);
+        let observed_failures = slot.completed_failures.load(Ordering::Acquire);
+        let mut last_failure = slot.last_failure.clone().lock_owned().await;
         loop {
             // A successful concurrent miss has already populated this exact key.
             if let Some(channel) = cached_channel_for_tls_generation(dial_addr, cache_key).await {
                 let _ = complete_pending_rebuild_on_cache_hit(dial_addr, cache_key);
                 return Ok(channel);
             }
-            let mut rebuild_metrics =
+            if slot.completed_failures.load(Ordering::Relaxed) != observed_failures
+                && let Some(kind) = *last_failure
+            {
+                return Err(std::io::Error::new(kind, "transport error: concurrent internode dial failed").into());
+            }
+
+            let rebuild_metrics =
                 ChannelRebuildMetricsGuard::new(channel_cache_class(dial_addr, cache_key), pending_channel_rebuild(cache_key));
-            let (channel, generation) = dial_channel(dial_addr, cache_key, rpc_timeout).await?;
-            if cache_dialed_channel(dial_addr, cache_key, &channel, generation).await {
-                rebuild_metrics.published(dial_addr, cache_key);
-                if let Some(channel) = cached_channel_for_tls_generation(dial_addr, cache_key).await {
-                    debug!(
-                        "Successfully created and cached gRPC channel to: {} (cache key: {})",
-                        dial_addr, cache_key
-                    );
-                    return Ok(channel);
+            let prepared = match prepare_dial(dial_addr, cache_key, rpc_timeout).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    publish_dial_failure(&slot, &mut last_failure, error.as_ref());
+                    return Err(error);
                 }
+            };
+            // The connection attempt owns the slot until it completes, on its own task. A caller
+            // whose deadline expires first stops waiting, but the attempt still publishes its
+            // channel or its failure to the callers queued behind it. Otherwise every caller with
+            // a deadline shorter than the connect timeout would cancel its own attempt, and an
+            // unreachable peer would never be reported as failed (rustfs#9586).
+            let attempt = tokio::spawn(finish_dial(
+                prepared,
+                slot.clone(),
+                last_failure,
+                rebuild_metrics,
+                dial_addr.to_owned(),
+                cache_key.to_owned(),
+            ));
+            let (guard, published) = attempt
+                .await
+                .map_err(|error| Box::new(std::io::Error::other(error)) as Box<dyn Error>)?;
+            last_failure = guard;
+            // Re-check only the TLS generation: a channel whose transport closed right after
+            // publication is still returned, so its caller's RPC reports the failure instead of
+            // this loop dialing again until the deadline.
+            if published.map_err(|error| error as Box<dyn Error>)?
+                && let Some(channel) = cached_channel_for_current_tls_generation(dial_addr, cache_key).await
+            {
+                debug!(
+                    "Successfully created and cached gRPC channel to: {} (cache key: {})",
+                    dial_addr, cache_key
+                );
+                return Ok(channel);
             }
             // A generation published during dial cannot be returned; rebuilding
             // shares the original deadline with lock wait and all earlier dials.
@@ -4215,6 +4650,46 @@ async fn build_channel_until(
     })
     .await
     .map_err(channel_acquisition_timeout)?
+}
+
+type DialFailureGuard = tokio::sync::OwnedMutexGuard<Option<std::io::ErrorKind>>;
+
+// Publish to callers already waiting on this slot. Later callers can dial immediately.
+fn publish_dial_failure(slot: &DialSlot, last_failure: &mut DialFailureGuard, error: &(dyn Error + 'static)) {
+    let kind = error
+        .downcast_ref::<std::io::Error>()
+        .map_or(std::io::ErrorKind::NotConnected, std::io::Error::kind);
+    **last_failure = Some(kind);
+    slot.completed_failures.fetch_add(1, Ordering::Release);
+}
+
+/// Connect a prepared dial, bounded by the connect timeout, and publish its outcome to the slot.
+async fn finish_dial(
+    prepared: PreparedDial,
+    slot: Arc<DialSlot>,
+    mut last_failure: DialFailureGuard,
+    mut rebuild_metrics: ChannelRebuildMetricsGuard,
+    dial_addr: String,
+    cache_key: String,
+) -> (DialFailureGuard, Result<bool, ConnectorError>) {
+    let connected = tokio::time::timeout(internode_connect_timeout(), prepared.connect())
+        .await
+        .map_err(|error| Box::new(channel_acquisition_timeout(error)) as ConnectorError)
+        .and_then(std::convert::identity);
+    let result = match connected {
+        Ok((channel, generation)) => {
+            let published = cache_dialed_channel(&dial_addr, &cache_key, &channel, generation).await;
+            if published {
+                rebuild_metrics.published(&dial_addr, &cache_key);
+            }
+            Ok(published)
+        }
+        Err(error) => {
+            publish_dial_failure(&slot, &mut last_failure, error.as_ref());
+            Err(error)
+        }
+    };
+    (last_failure, result)
 }
 
 struct GrpcDialMetricsGuard {
@@ -4286,11 +4761,45 @@ impl hyper::rt::Executor<std::pin::Pin<Box<dyn std::future::Future<Output = ()> 
     }
 }
 
+/// A dial whose endpoint, TLS configuration and connector are ready; only the connection remains.
+struct PreparedDial {
+    dial_addr: String,
+    endpoint: Endpoint,
+    connector: ConnectionGenerationConnector<HttpConnector>,
+    connection_state: GrpcConnectionState,
+    generation: Option<u64>,
+    metrics: GrpcDialMetricsGuard,
+}
+
+impl PreparedDial {
+    async fn connect(mut self) -> Result<(InternodeChannel, Option<u64>), ConnectorError> {
+        match self.endpoint.connect_with_connector(self.connector).await {
+            Ok(channel) => {
+                self.metrics.connected = true;
+                // A successful dial marks the peer online (grpc-optimization P3). Keyed by the real
+                // peer address, so control and bulk channels to one peer share health state.
+                runtime_sources::record_peer_reachable(&self.dial_addr);
+                Ok((InternodeChannel::tracked(channel, self.connection_state), self.generation))
+            }
+            Err(err) => {
+                runtime_sources::record_peer_unreachable(&self.dial_addr, internode_offline_failure_threshold());
+                Err(err.into())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 async fn dial_channel(
     dial_addr: &str,
     cache_key: &str,
     rpc_timeout: Option<Duration>,
 ) -> Result<(InternodeChannel, Option<u64>), Box<dyn Error>> {
+    let prepared = prepare_dial(dial_addr, cache_key, rpc_timeout).await?;
+    prepared.connect().await.map_err(|error| error as Box<dyn Error>)
+}
+
+async fn prepare_dial(dial_addr: &str, cache_key: &str, rpc_timeout: Option<Duration>) -> Result<PreparedDial, Box<dyn Error>> {
     debug!("Creating new gRPC channel to: {} (cache key: {})", dial_addr, cache_key);
     let dial_started_at = Instant::now();
     let connect_timeout = internode_connect_timeout();
@@ -4346,7 +4855,7 @@ async fn dial_channel(
         endpoint = endpoint.executor(InternodeHttp2TracingExecutor);
     }
 
-    let mut dial_metrics = GrpcDialMetricsGuard {
+    let dial_metrics = GrpcDialMetricsGuard {
         started_at: dial_started_at,
         connected: false,
     };
@@ -4376,22 +4885,15 @@ async fn dial_channel(
     tcp_connector.set_connect_timeout(Some(connect_timeout));
     tcp_connector.set_keepalive(Some(tcp_keepalive));
     tcp_connector.set_nodelay(internode_rpc_tcp_nodelay());
-    let generation_connector = ConnectionGenerationConnector::new(tcp_connector, connection_state.clone());
-    let channel = match endpoint.connect_with_connector(generation_connector).await {
-        Ok(channel) => {
-            dial_metrics.connected = true;
-            // A successful dial marks the peer online (grpc-optimization P3). Keyed by the real
-            // peer address, so control and bulk channels to one peer share health state.
-            runtime_sources::record_peer_reachable(dial_addr);
-            channel
-        }
-        Err(err) => {
-            runtime_sources::record_peer_unreachable(dial_addr, internode_offline_failure_threshold());
-            return Err(err.into());
-        }
-    };
-
-    Ok((InternodeChannel::tracked(channel, connection_state), generation))
+    let connector = ConnectionGenerationConnector::new(tcp_connector, connection_state.clone(), dial_addr);
+    Ok(PreparedDial {
+        dial_addr: dial_addr.to_owned(),
+        endpoint,
+        connector,
+        connection_state,
+        generation,
+        metrics: dial_metrics,
+    })
 }
 
 /// Evict a connection from the cache after a failure.
@@ -4426,30 +4928,160 @@ pub async fn evict_failed_connection_with_log_level(addr: &str, log_level: Conne
     evict_failed_connection_with_reason(addr, ChannelRebuildReason::RpcFailure, log_level).await;
 }
 
-/// Evict every cached channel for one peer and retain a bounded reason for the next dial attempt.
+const EVICTION_LOG_COALESCE_WINDOW: Duration = Duration::from_secs(5);
+const EVICTION_LOG_MAX_ENTRIES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EvictionLogDecision {
+    Emit { suppressed: u64 },
+    Suppress,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EvictionLogState {
+    last_logged_at: Instant,
+    suppressed: u64,
+}
+
+/// Bounded per-`(addr, reason)` rate limiter for gRPC eviction logs.
+///
+/// Only controls log emission; connection eviction itself still executes
+/// immediately on every failure.
+struct EvictionLogRateLimiter {
+    window: Duration,
+    max_entries: usize,
+    total_entries: usize,
+    entries: HashMap<String, Vec<(ChannelRebuildReason, EvictionLogState)>>,
+}
+
+impl EvictionLogRateLimiter {
+    fn new(window: Duration, max_entries: usize) -> Self {
+        Self {
+            window,
+            max_entries: max_entries.max(1),
+            total_entries: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn check_at(&mut self, addr: &str, reason: ChannelRebuildReason, now: Instant) -> EvictionLogDecision {
+        if let Some(reasons) = self.entries.get_mut(addr)
+            && let Some((_, state)) = reasons.iter_mut().find(|(entry_reason, _)| *entry_reason == reason)
+        {
+            if now.saturating_duration_since(state.last_logged_at) >= self.window {
+                let suppressed = std::mem::take(&mut state.suppressed);
+                state.last_logged_at = now;
+                return EvictionLogDecision::Emit { suppressed };
+            }
+            state.suppressed = state.suppressed.saturating_add(1);
+            return EvictionLogDecision::Suppress;
+        }
+
+        if self.total_entries >= self.max_entries {
+            self.prune_expired(now);
+            if self.total_entries >= self.max_entries {
+                self.evict_oldest();
+            }
+        }
+
+        self.entries.entry(addr.to_owned()).or_default().push((
+            reason,
+            EvictionLogState {
+                last_logged_at: now,
+                suppressed: 0,
+            },
+        ));
+        self.total_entries = self.total_entries.saturating_add(1);
+        EvictionLogDecision::Emit { suppressed: 0 }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let window = self.window;
+        let mut removed = 0usize;
+        self.entries.retain(|_, reasons| {
+            let before = reasons.len();
+            reasons.retain(|(_, state)| now.saturating_duration_since(state.last_logged_at) < window);
+            removed = removed.saturating_add(before.saturating_sub(reasons.len()));
+            !reasons.is_empty()
+        });
+        self.total_entries = self.total_entries.saturating_sub(removed);
+    }
+
+    fn evict_oldest(&mut self) {
+        let oldest = self
+            .entries
+            .iter()
+            .flat_map(|(addr, reasons)| {
+                reasons
+                    .iter()
+                    .enumerate()
+                    .map(move |(idx, (_, state))| (state.last_logged_at, addr, idx))
+            })
+            .min_by_key(|(last_logged_at, _, _)| *last_logged_at)
+            .map(|(_, addr, idx)| (addr.clone(), idx));
+        if let Some((addr, idx)) = oldest
+            && let Some(reasons) = self.entries.get_mut(&addr)
+        {
+            reasons.swap_remove(idx);
+            self.total_entries = self.total_entries.saturating_sub(1);
+            if reasons.is_empty() {
+                self.entries.remove(&addr);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.total_entries
+    }
+}
+
+static EVICTION_LOG_RATE_LIMITER: LazyLock<StdMutex<EvictionLogRateLimiter>> =
+    LazyLock::new(|| StdMutex::new(EvictionLogRateLimiter::new(EVICTION_LOG_COALESCE_WINDOW, EVICTION_LOG_MAX_ENTRIES)));
+
+fn record_eviction_log(addr: &str, reason: ChannelRebuildReason) -> EvictionLogDecision {
+    EVICTION_LOG_RATE_LIMITER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .check_at(addr, reason, Instant::now())
+}
+
+/// Evict cached channels for one peer and retain a bounded reason for the next dial attempt.
+///
+/// [`ChannelRebuildReason::LockTimeout`] only evicts the control path and does not advance
+/// the shared peer-offline counter so isolated [`ChannelClass::Bulk`] channels and data RPCs
+/// remain unaffected when lock RPCs are slow.
 pub async fn evict_failed_connection_with_reason(
     addr: &str,
     reason: ChannelRebuildReason,
     log_level: ConnectionEvictionLogLevel,
 ) {
-    match log_level {
-        ConnectionEvictionLogLevel::Warn => {
-            warn!(
-                addr = %addr,
-                "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
-            );
-        }
-        ConnectionEvictionLogLevel::Info => {
-            info!(
-                addr = %addr,
-                "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
-            );
-        }
-        ConnectionEvictionLogLevel::Debug => {
-            debug!(
-                addr = %addr,
-                "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
-            );
+    if let EvictionLogDecision::Emit { suppressed } = record_eviction_log(addr, reason) {
+        match log_level {
+            ConnectionEvictionLogLevel::Warn => {
+                warn!(
+                    addr = %addr,
+                    reason = reason.as_str(),
+                    suppressed,
+                    "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
+                );
+            }
+            ConnectionEvictionLogLevel::Info => {
+                info!(
+                    addr = %addr,
+                    reason = reason.as_str(),
+                    suppressed,
+                    "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
+                );
+            }
+            ConnectionEvictionLogLevel::Debug => {
+                debug!(
+                    addr = %addr,
+                    reason = reason.as_str(),
+                    suppressed,
+                    "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
+                );
+            }
         }
     }
 
@@ -4462,12 +5094,22 @@ pub async fn evict_failed_connection_with_reason(
 
     // An RPC-triggered eviction is a peer-failure signal; feed it into the online/offline state so
     // the peer flips offline after enough consecutive failures (grpc-optimization P3).
-    runtime_sources::record_peer_unreachable(addr, internode_offline_failure_threshold());
+    // Skip `LockTimeout`: a slow lock control path must not increment the shared peer offline
+    // counter and mark a healthy peer offline for data RPCs.
+    if reason != ChannelRebuildReason::LockTimeout {
+        runtime_sources::record_peer_unreachable(addr, internode_offline_failure_threshold());
+    }
+    // Only a transport failure of the evicted connection bounds the redials that follow.
+    if matches!(reason, ChannelRebuildReason::TransportFailure | ChannelRebuildReason::LockTransport) {
+        record_connection_lost(addr);
+    }
 
     // A peer failure typically affects every channel to that peer, so also drop any isolated
     // bulk channels rather than leaving a half-dead connection cached. Round-robin selection
     // means the caller cannot know which bulk index it hit, so evict the whole pool.
-    if channel_isolation_enabled() {
+    // A lock RPC deadline (`LockTimeout`) is scoped to the control lock path: a slow lock
+    // peer must not tear down established, healthy bulk data channels and force them to re-dial.
+    if channel_isolation_enabled() && reason != ChannelRebuildReason::LockTimeout {
         for idx in 0..bulk_channel_pool_size() {
             let cache_key = bulk_cache_key(addr, idx);
             evict_cached_channel_for_reason(&cache_key, cache_log_level, Some(reason)).await;
@@ -5462,8 +6104,8 @@ mod tests {
     async fn tls02_concurrent_waiters_share_bounded_total_deadlines_and_release_registry() {
         let _test_guard = TLS02_TEST_LOCK.lock().await;
         let addr = "http://tls02-contended-dial.invalid:9000";
-        let owner = DialLock::for_key(addr);
-        let guard = owner.mutex.lock().await;
+        let owner = DialSlot::for_key(addr);
+        let guard = owner.last_failure.lock().await;
         let mut tasks = Vec::new();
         for _ in 0..8 {
             tasks.push(tokio::spawn(async move {
@@ -5497,13 +6139,47 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn concurrent_failed_dial_is_shared_only_with_registered_waiters() {
+        // The kernel cannot establish a connection to destination port zero.
+        let addr = "http://127.0.0.1:0";
+        let owner = DialSlot::for_key(addr);
+        let guard = owner.last_failure.lock().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut first = std::pin::pin!(build_channel_until(addr, addr, deadline, None));
+        let mut waiting = std::pin::pin!(build_channel_until(addr, addr, deadline, None));
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        drop(guard);
+        assert!(first.await.is_err(), "the first dial must fail");
+        let shared = waiting
+            .await
+            .map(drop)
+            .expect_err("queued waiter must receive the completed dial failure");
+        assert_eq!(shared.to_string(), "transport error: concurrent internode dial failed");
+        assert_eq!(owner.completed_failures.load(Ordering::Acquire), 1, "one physical attempt for the cohort");
+
+        let result = build_channel(addr, addr).await;
+        assert!(result.is_err(), "the independent caller must run its own failed dial");
+        assert_eq!(
+            owner.completed_failures.load(Ordering::Acquire),
+            2,
+            "old failures cannot throttle a new caller"
+        );
+    }
+
     #[test]
     fn tls02_dial_registry_reclaims_unique_keys_and_preserves_live_lock_identity() {
         for index in 0..1000 {
             let key = format!("http://tls02-registry-{index}.invalid");
-            let first = DialLock::for_key(&key);
-            let second = DialLock::for_key(&key);
-            assert!(Arc::ptr_eq(&first.mutex, &second.mutex), "TLS02_INVARIANT one live lock per cache key");
+            let first = DialSlot::for_key(&key);
+            let second = DialSlot::for_key(&key);
+            assert!(Arc::ptr_eq(&first, &second), "TLS02_INVARIANT one live lock per cache key");
             drop(first);
             assert!(DIAL_LOCK_REGISTRY.lock().expect("dial registry").contains_key(&key));
             drop(second);
@@ -5512,6 +6188,26 @@ mod tests {
                 "TLS02_INVARIANT last owner removes its own weak entry"
             );
         }
+    }
+
+    #[test]
+    fn tls02_dial_registry_old_destructor_keeps_replacement() {
+        let key = "http://tls02-registry-replacement.invalid";
+        let old = DialSlot::for_key(key);
+        let replacement = Arc::new(DialSlot {
+            key: key.to_owned(),
+            last_failure: Arc::new(tokio::sync::Mutex::new(None)),
+            completed_failures: AtomicUsize::new(0),
+        });
+        DIAL_LOCK_REGISTRY
+            .lock()
+            .expect("dial registry")
+            .insert(key.to_owned(), Arc::downgrade(&replacement));
+
+        drop(old);
+        assert!(Arc::ptr_eq(&DialSlot::for_key(key), &replacement));
+        drop(replacement);
+        assert!(!DIAL_LOCK_REGISTRY.lock().expect("dial registry").contains_key(key));
     }
 
     #[test]
@@ -5538,6 +6234,96 @@ mod tests {
         assert!(!rustfs_common::has_cached_connection(addr).await);
         assert_eq!(pending_channel_rebuild(addr), Some(ChannelRebuildReason::TransportFailure));
         clear_channel_rebuild(addr, ChannelRebuildReason::TransportFailure);
+    }
+
+    #[tokio::test]
+    async fn evict_failed_connection_lock_timeout_preserves_isolated_bulk_channels() {
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_INTERNODE_CHANNEL_ISOLATION, Some("true")),
+                (rustfs_config::ENV_INTERNODE_BULK_CHANNELS, Some("2")),
+            ],
+            async {
+                let addr = "http://evict-lock-timeout-preserves-bulk-test:9000";
+                let bulk0 = bulk_cache_key(addr, 0);
+                let bulk1 = bulk_cache_key(addr, 1);
+
+                for key in [addr, bulk0.as_str(), bulk1.as_str()] {
+                    cache_connection(key.to_owned(), Endpoint::from_static("http://127.0.0.1:1").connect_lazy()).await;
+                    assert!(rustfs_common::has_cached_connection(key).await);
+                }
+
+                evict_failed_connection_with_reason(addr, ChannelRebuildReason::LockTimeout, ConnectionEvictionLogLevel::Debug)
+                    .await;
+
+                assert!(
+                    !rustfs_common::has_cached_connection(addr).await,
+                    "LockTimeout must evict the cached control channel"
+                );
+                assert_eq!(pending_channel_rebuild(addr), Some(ChannelRebuildReason::LockTimeout));
+                assert!(
+                    rustfs_common::has_cached_connection(&bulk0).await,
+                    "LockTimeout must preserve isolated bulk channel 0"
+                );
+                assert!(
+                    rustfs_common::has_cached_connection(&bulk1).await,
+                    "LockTimeout must preserve isolated bulk channel 1"
+                );
+                assert_eq!(pending_channel_rebuild(&bulk0), None);
+                assert_eq!(pending_channel_rebuild(&bulk1), None);
+                clear_channel_rebuild(addr, ChannelRebuildReason::LockTimeout);
+
+                for reason in [ChannelRebuildReason::LockTransport, ChannelRebuildReason::TransportFailure] {
+                    for key in [addr, bulk0.as_str(), bulk1.as_str()] {
+                        cache_connection(key.to_owned(), Endpoint::from_static("http://127.0.0.1:1").connect_lazy()).await;
+                    }
+                    evict_failed_connection_with_reason(addr, reason, ConnectionEvictionLogLevel::Debug).await;
+
+                    for key in [addr, bulk0.as_str(), bulk1.as_str()] {
+                        assert!(
+                            !rustfs_common::has_cached_connection(key).await,
+                            "{reason:?} must evict both control and isolated bulk channels ({key})"
+                        );
+                        assert_eq!(pending_channel_rebuild(key), Some(reason));
+                        clear_channel_rebuild(key, reason);
+                    }
+                }
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn evict_failed_connection_lock_timeout_does_not_mark_peer_offline() {
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        temp_env::async_with_vars([(rustfs_config::ENV_INTERNODE_OFFLINE_FAILURE_THRESHOLD, Some("2"))], async {
+            let addr = "http://evict-lock-timeout-keeps-peer-online-test:9000";
+            rustfs_io_metrics::internode_metrics::record_peer_reachable(addr);
+
+            for _ in 0..4 {
+                cache_connection(addr.to_owned(), Endpoint::from_static("http://127.0.0.1:1").connect_lazy()).await;
+                evict_failed_connection_with_reason(addr, ChannelRebuildReason::LockTimeout, ConnectionEvictionLogLevel::Debug)
+                    .await;
+            }
+            assert!(
+                !rustfs_io_metrics::internode_metrics::cluster_peer_is_offline(addr),
+                "repeated LockTimeout evictions must not mark the peer offline for data RPCs"
+            );
+            clear_channel_rebuild(addr, ChannelRebuildReason::LockTimeout);
+
+            for _ in 0..2 {
+                evict_failed_connection_with_reason(addr, ChannelRebuildReason::LockTransport, ConnectionEvictionLogLevel::Debug)
+                    .await;
+            }
+            assert!(
+                rustfs_io_metrics::internode_metrics::cluster_peer_is_offline(addr),
+                "transport evictions must continue to advance the peer offline counter"
+            );
+            clear_channel_rebuild(addr, ChannelRebuildReason::LockTransport);
+            rustfs_io_metrics::internode_metrics::record_peer_reachable(addr);
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -5641,6 +6427,206 @@ mod tests {
             .expect("replacement reconnect server task")
             .expect("replacement reconnect server result");
         evict_cached_channel(&addr, ConnectionEvictionLogLevel::Debug).await;
+    }
+
+    #[tokio::test]
+    async fn cache_redials_a_channel_whose_peer_closed_its_transport() {
+        use tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
+
+        async fn serve_until_shutdown(
+            listener: std::net::TcpListener,
+            shutdown: tokio::sync::oneshot::Receiver<()>,
+        ) -> Result<(), tonic::transport::Error> {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener from nonblocking socket");
+            tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = shutdown.await;
+                })
+                .await
+        }
+
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closing peer");
+        listener.set_nonblocking(true).expect("nonblocking closing peer");
+        let first_listener = listener.try_clone().expect("clone first peer listener");
+        let second_listener = listener.try_clone().expect("clone second peer listener");
+        let addr = format!("http://{}", listener.local_addr().expect("closing peer address"));
+        drop(listener);
+
+        let (first_shutdown, first_stopped) = tokio::sync::oneshot::channel();
+        let first_server = tokio::spawn(serve_until_shutdown(first_listener, first_stopped));
+        let first = get_internode_channel_for_class(&addr, ChannelClass::Control)
+            .await
+            .expect("first cached channel");
+        let first_state = first.connection_state().expect("cached channels are tracked");
+        let status = NodeServiceClient::new(first.clone())
+            .ping(proto_gen::node_service::PingRequest::default())
+            .await
+            .expect_err("empty router response");
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+
+        first_shutdown.send(()).expect("stop first peer");
+        tokio::time::timeout(Duration::from_secs(3), first_server)
+            .await
+            .expect("first peer stops")
+            .expect("first peer task")
+            .expect("first peer result");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !first_state.transport_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the client should observe that the stopped peer closed its transport");
+
+        let (second_shutdown, second_stopped) = tokio::sync::oneshot::channel();
+        let second_server = tokio::spawn(serve_until_shutdown(second_listener, second_stopped));
+        let second = tokio::time::timeout(Duration::from_secs(3), get_internode_channel_for_class(&addr, ChannelClass::Control))
+            .await
+            .expect("the cache lookup completes")
+            .expect("replacement channel");
+        let second_state = second.connection_state().expect("cached channels are tracked");
+        assert_ne!(
+            second_state.channel_id(),
+            first_state.channel_id(),
+            "the cache returned a channel whose peer closed its transport; its next RPC would reconnect after dispatch"
+        );
+        assert!(!second_state.transport_closed(), "the replacement must hold an open transport");
+
+        second_shutdown.send(()).expect("stop second peer");
+        tokio::time::timeout(Duration::from_secs(3), second_server)
+            .await
+            .expect("second peer stops")
+            .expect("second peer task")
+            .expect("second peer result");
+        evict_cached_channel(&addr, ConnectionEvictionLogLevel::Debug).await;
+    }
+
+    /// Bind `addr` without accepting and fill its accept queue: Linux then drops every new SYN,
+    /// as a Docker Swarm virtual IP does once its task has stopped (rustfs#9586).
+    #[cfg(target_os = "linux")]
+    async fn unanswered_address(addr: std::net::SocketAddr) -> (tokio::net::TcpListener, tokio::net::TcpStream) {
+        let socket = tokio::net::TcpSocket::new_v4().expect("unanswered socket");
+        socket.set_reuseaddr(true).expect("reuse the peer port");
+        socket.bind(addr).expect("bind the peer port");
+        let listener = socket.listen(0).expect("listen without accepting");
+        let queued = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("one connection fills the accept queue");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), tokio::net::TcpStream::connect(addr))
+                .await
+                .is_err(),
+            "a full accept queue must leave new connection attempts unanswered (net.ipv4.tcp_abort_on_overflow=0)"
+        );
+        (listener, queued)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn redials_after_a_peer_closed_its_connections_fail_within_the_redial_timeout() {
+        use tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
+
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind closing peer");
+        let socket_addr = listener.local_addr().expect("closing peer address");
+        let addr = format!("http://{socket_addr}");
+        let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = stopped.await;
+                })
+                .await
+        });
+        let channel = get_internode_channel_for_class(&addr, ChannelClass::Control)
+            .await
+            .expect("first cached channel");
+        let state = channel.connection_state().expect("cached channels are tracked");
+        let status = NodeServiceClient::new(channel.clone())
+            .ping(proto_gen::node_service::PingRequest::default())
+            .await
+            .expect_err("empty router response");
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+
+        shutdown.send(()).expect("stop peer");
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("peer stops")
+            .expect("peer task")
+            .expect("peer result");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !state.transport_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the client should observe that the stopped peer closed its transport");
+        let (_unanswered, _queued) = unanswered_address(socket_addr).await;
+
+        // RPCs that already hold the channel reconnect inside tonic, one connect attempt each.
+        let mut held = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let mut client = NodeServiceClient::new(channel.clone());
+            held.spawn(async move { client.ping(proto_gen::node_service::PingRequest::default()).await });
+        }
+        let held = tokio::time::timeout(Duration::from_millis(1500), held.join_all())
+            .await
+            .expect("queued RPCs on a held channel each waited for the full connect timeout");
+        assert!(held.iter().all(Result::is_err), "a peer that drops new connections cannot answer");
+
+        // A caller that asks the cache dials again under the same bound.
+        let redial =
+            tokio::time::timeout(Duration::from_millis(1500), get_internode_channel_for_class(&addr, ChannelClass::Control))
+                .await
+                .expect("the cache redial waited for the full connect timeout");
+        assert!(redial.is_err(), "a peer that drops new connections cannot be dialed");
+        evict_cached_channel(&addr, ConnectionEvictionLogLevel::Debug).await;
+        clear_connection_lost(&addr);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_dial_whose_caller_deadline_expired_still_reports_its_failure() {
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a port");
+        let socket_addr = probe.local_addr().expect("reserved address");
+        drop(probe);
+        let (_unanswered, _queued) = unanswered_address(socket_addr).await;
+        let addr = format!("http://{socket_addr}");
+        temp_env::async_with_vars([(rustfs_config::ENV_INTERNODE_CONNECT_TIMEOUT_SECS, Some("1"))], async {
+            let errors_before = runtime_sources::grpc_dial_errors_total();
+            let first = build_channel_until(&addr, &addr, tokio::time::Instant::now() + Duration::from_millis(100), None).await;
+            assert!(
+                first
+                    .err()
+                    .and_then(|error| error.downcast_ref::<std::io::Error>().map(std::io::Error::kind))
+                    == Some(std::io::ErrorKind::TimedOut),
+                "the first caller gives up at its own deadline"
+            );
+
+            let second = tokio::time::timeout(
+                Duration::from_secs(3),
+                build_channel_until(&addr, &addr, tokio::time::Instant::now() + Duration::from_secs(3), None),
+            )
+            .await
+            .expect("the second caller is bounded by the connect timeout")
+            .map(drop)
+            .expect_err("a peer that drops new connections cannot be dialed");
+            assert_eq!(
+                second.to_string(),
+                "transport error: concurrent internode dial failed",
+                "the attempt of a caller whose deadline expired must still report its failure to later waiters"
+            );
+            assert_eq!(
+                runtime_sources::grpc_dial_errors_total() - errors_before,
+                1,
+                "both callers share one physical attempt"
+            );
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -6061,6 +7047,113 @@ mod tests {
             evict_failed_connection_with_log_level(addr, ConnectionEvictionLogLevel::Debug).await;
         })
         .await;
+    }
+
+    #[test]
+    fn eviction_log_rate_limiter_coalesces_within_window_emits_suppressed_count_and_bounds_size() {
+        let mut limiter = EvictionLogRateLimiter::new(Duration::from_secs(5), 3);
+        let t0 = Instant::now();
+
+        // Immediate emission on first occurrence.
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0),
+            EvictionLogDecision::Emit { suppressed: 0 }
+        );
+        // Repeated identical (addr, reason) within the 5s window is suppressed.
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(1)),
+            EvictionLogDecision::Suppress
+        );
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(4)),
+            EvictionLogDecision::Suppress
+        );
+        // Distinct reason or distinct peer still emits immediately.
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::OperationTimeout, t0 + Duration::from_secs(2)),
+            EvictionLogDecision::Emit { suppressed: 0 }
+        );
+        assert_eq!(
+            limiter.check_at("http://node2:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(3)),
+            EvictionLogDecision::Emit { suppressed: 0 }
+        );
+        assert_eq!(limiter.len(), 3);
+
+        // Once the window elapses, re-emission carries the exact suppressed count and resets it.
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(5)),
+            EvictionLogDecision::Emit { suppressed: 2 }
+        );
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(6)),
+            EvictionLogDecision::Suppress
+        );
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(10)),
+            EvictionLogDecision::Emit { suppressed: 1 }
+        );
+
+        // Exceeding max_entries keeps map cardinality strictly bounded.
+        let t_burst = t0 + Duration::from_secs(11);
+        for idx in 0..20 {
+            let addr = format!("http://burst-node-{idx}:9000");
+            assert_eq!(
+                limiter.check_at(&addr, ChannelRebuildReason::TransportFailure, t_burst),
+                EvictionLogDecision::Emit { suppressed: 0 }
+            );
+            assert!(
+                limiter.len() <= 3,
+                "eviction log limiter must stay bounded at max_entries=3, got {}",
+                limiter.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn evict_failed_connection_with_reason_still_evicts_every_time_when_log_suppressed() {
+        use tracing::{Event, Level, Subscriber, instrument::WithSubscriber as _};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        struct WarnCountLayer(Arc<StdMutex<usize>>);
+
+        impl<S: Subscriber> Layer<S> for WarnCountLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                if *event.metadata().level() == Level::WARN {
+                    *self.0.lock().expect("warn count lock") += 1;
+                }
+            }
+        }
+
+        let addr = format!("http://evict-suppressed-{}.local:9000", Uuid::new_v4());
+        let endpoint = Endpoint::from_shared(addr.clone()).expect("valid endpoint");
+        let warn_count = Arc::new(StdMutex::new(0usize));
+
+        cache_connection(addr.clone(), endpoint.connect_lazy()).await;
+        assert!(rustfs_common::cached_connection(&addr).await.is_some());
+        evict_failed_connection_with_reason(&addr, ChannelRebuildReason::RpcFailure, ConnectionEvictionLogLevel::Warn)
+            .with_subscriber(Registry::default().with(WarnCountLayer(Arc::clone(&warn_count))))
+            .await;
+        assert!(
+            rustfs_common::cached_connection(&addr).await.is_none(),
+            "first eviction must remove cached channel immediately"
+        );
+        assert_eq!(*warn_count.lock().expect("warn count lock"), 1);
+
+        // Re-populate immediately within the 5s log suppression window and evict again.
+        cache_connection(addr.clone(), endpoint.connect_lazy()).await;
+        assert!(rustfs_common::cached_connection(&addr).await.is_some());
+        evict_failed_connection_with_reason(&addr, ChannelRebuildReason::RpcFailure, ConnectionEvictionLogLevel::Warn)
+            .with_subscriber(Registry::default().with(WarnCountLayer(Arc::clone(&warn_count))))
+            .await;
+        assert!(
+            rustfs_common::cached_connection(&addr).await.is_none(),
+            "suppressed eviction log must never skip actual channel eviction"
+        );
+        assert_eq!(
+            *warn_count.lock().expect("warn count lock"),
+            1,
+            "second eviction within the 5s window should suppress duplicate WARN log"
+        );
     }
 }
 

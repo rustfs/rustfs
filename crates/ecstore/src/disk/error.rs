@@ -137,6 +137,10 @@ pub enum DiskError {
     #[error("file is corrupted")]
     FileCorrupt,
 
+    /// A coordinator-local diagnosis after combining replies from an erasure set.
+    #[error("Live object metadata and null delete markers disagree")]
+    MetadataGenerationSplit,
+
     #[error("short write")]
     ShortWrite,
 
@@ -332,8 +336,8 @@ impl DiskError {
         io::Error::new(source.kind(), ConditionalFileNotCommittedError { source })
     }
 
-    /// Whether a local conditional-file replacement failed before the target
-    /// publication rename and therefore cannot have committed new owner bytes.
+    /// Whether a local conditional-file update was rejected before it could
+    /// publish a change. An unmarked error may require committed-state readback.
     pub fn is_conditional_file_not_committed(&self) -> bool {
         matches!(
             self,
@@ -676,7 +680,7 @@ impl From<rustfs_protos::proto_gen::node_service::Error> for DiskError {
 impl From<DiskError> for rustfs_protos::proto_gen::node_service::Error {
     fn from(e: DiskError) -> Self {
         rustfs_protos::proto_gen::node_service::Error {
-            code: e.to_u32(),
+            code: e.peer_wire_code(),
             error_info: e.to_string(),
         }
     }
@@ -777,6 +781,7 @@ impl Clone for DiskError {
             DiskError::VolumeAccessDenied => DiskError::VolumeAccessDenied,
             DiskError::FileAccessDenied => DiskError::FileAccessDenied,
             DiskError::FileCorrupt => DiskError::FileCorrupt,
+            DiskError::MetadataGenerationSplit => DiskError::MetadataGenerationSplit,
             DiskError::BitrotHashAlgoInvalid => DiskError::BitrotHashAlgoInvalid,
             DiskError::CrossDeviceLink => DiskError::CrossDeviceLink,
             DiskError::LessData => DiskError::LessData,
@@ -848,6 +853,17 @@ impl DiskError {
             DiskError::ConditionalDeleteConflict => 0x2C,
             DiskError::GuardedDeleteUnsupported => 0x2D,
             DiskError::DeleteRecoveryWorkLimit => 0x2E,
+            DiskError::MetadataGenerationSplit => 0x2F,
+        }
+    }
+
+    /// Encode a disk reply for a peer. The metadata split identifier is local
+    /// to the coordinator. The legacy corruption code causes older peers to
+    /// reject the reply if this error reaches a generic encoder.
+    pub fn peer_wire_code(&self) -> u32 {
+        match self {
+            Self::MetadataGenerationSplit => Self::FileCorrupt.to_u32(),
+            _ => self.to_u32(),
         }
     }
 
@@ -899,6 +915,7 @@ impl DiskError {
             0x2C => Some(DiskError::ConditionalDeleteConflict),
             0x2D => Some(DiskError::GuardedDeleteUnsupported),
             0x2E => Some(DiskError::DeleteRecoveryWorkLimit),
+            0x2F => Some(DiskError::MetadataGenerationSplit),
             _ => None,
         }
     }
@@ -1691,6 +1708,18 @@ mod tests {
             let io_error: std::io::Error = error.clone().into();
             assert_eq!(DiskError::from(io_error), error);
         }
+    }
+
+    #[test]
+    fn metadata_generation_split_uses_legacy_peer_failure_code() {
+        let split = DiskError::MetadataGenerationSplit;
+        assert_eq!(split.to_u32(), 0x2F);
+        assert_eq!(split.peer_wire_code(), 0x1B);
+        let encoded: rustfs_protos::proto_gen::node_service::Error = split.into();
+        assert_eq!(encoded.code, 0x1B);
+        let legacy = DiskError::from(encoded);
+        assert_eq!(legacy, DiskError::FileCorrupt);
+        assert!(!DiskError::is_err_object_not_found(&legacy));
     }
 
     #[test]

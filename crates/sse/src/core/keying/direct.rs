@@ -16,12 +16,13 @@
 
 #[cfg(not(feature = "m-compatible"))]
 use crate::core::keying::material::EncryptionKeyKind;
+use crate::core::keying::metadata::recode_minio_kms_context;
 #[cfg(not(feature = "m-compatible"))]
 use crate::core::keying::{NewObjectKey, SealedEtag};
 use crate::core::keying::{StoredDataKey, StoredKeyMode};
 use crate::error::SseError;
 use crate::host::SseHost;
-use base64_simd::STANDARD as BASE64_STANDARD;
+use base64_simd::{AsOut, STANDARD as BASE64_STANDARD};
 use md5::{Digest as Md5Digest, Md5};
 #[cfg(not(feature = "m-compatible"))]
 use rand::Rng;
@@ -30,9 +31,11 @@ use rustfs_kms::DataKey;
 #[cfg(not(feature = "m-compatible"))]
 use rustfs_utils::http::object_encryption_keys::SSEType;
 use rustfs_utils::http::object_encryption_keys::{
-    INTERNAL_ENCRYPTION_ALGORITHM_HEADER, INTERNAL_ENCRYPTION_IV_HEADER, INTERNAL_ENCRYPTION_KEY_HEADER,
-    MINIO_INTERNAL_ENCRYPTION_IV_HEADER,
+    INTERNAL_ENCRYPTION_ALGORITHM_HEADER, INTERNAL_ENCRYPTION_CONTEXT_HEADER, INTERNAL_ENCRYPTION_IV_HEADER,
+    INTERNAL_ENCRYPTION_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_IV_HEADER, managed_encryption_context,
+    managed_encryption_metadata_value,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// SSE-C: record the base nonce the object is encrypted under.
@@ -42,11 +45,9 @@ use std::collections::HashMap;
 /// repo convention. This covers a single PUT and a multipart session alike:
 /// CreateMultipartUpload builds the session metadata through the same call.
 pub(crate) fn record_customer_key_nonce(metadata: &mut HashMap<String, String>, base_nonce: [u8; 12]) {
-    metadata.insert(INTERNAL_ENCRYPTION_IV_HEADER.to_string(), BASE64_STANDARD.encode_to_string(base_nonce));
-    metadata.insert(
-        MINIO_INTERNAL_ENCRYPTION_IV_HEADER.to_string(),
-        BASE64_STANDARD.encode_to_string(base_nonce),
-    );
+    let encoded = BASE64_STANDARD.encode_to_string(base_nonce);
+    metadata.insert(INTERNAL_ENCRYPTION_IV_HEADER.to_owned(), encoded.clone());
+    metadata.insert(MINIO_INTERNAL_ENCRYPTION_IV_HEADER.to_owned(), encoded);
 }
 
 /// Managed SSE: record the wrapped data key, the nonce issued with it, and the cipher.
@@ -65,39 +66,38 @@ pub(crate) fn record_wrapped_data_key(
 }
 
 /// Managed SSE: read back what [`record_wrapped_data_key`] stored.
-///
-/// `normalized_metadata` is the object's metadata with the managed keys normalized.
 pub(crate) async fn read_wrapped_data_key(
     host: &dyn SseHost,
-    normalized_metadata: &HashMap<String, String>,
+    metadata: &HashMap<String, String>,
 ) -> Result<StoredDataKey, SseError> {
+    let get = |header: &str| managed_encryption_metadata_value(metadata, header);
     let (wrapped, iv, algorithm) = if let Some(service) = host.encryption_service().await {
-        // Production mode: use service for metadata parsing
+        // A running service applies the strict KMS header contract.
         let parsed = service
-            .headers_to_metadata(normalized_metadata)
+            .parse_encryption_headers(|header| {
+                if header == INTERNAL_ENCRYPTION_CONTEXT_HEADER {
+                    managed_encryption_context(metadata, recode_minio_kms_context)
+                } else {
+                    get(header).map(Cow::Borrowed)
+                }
+            })
             .map_err(|e| SseError::internal(format!("Failed to parse encryption metadata: {e}")))?;
 
         (parsed.encrypted_data_key, parsed.iv, parsed.algorithm)
     } else {
-        // Test mode: parse metadata manually
-        let encrypted_key_b64 = normalized_metadata
-            .get(INTERNAL_ENCRYPTION_KEY_HEADER)
-            .ok_or_else(|| SseError::internal("Missing encrypted key in metadata"))?;
+        // Local-only objects need the wrapped key, IV, and recorded cipher.
+        let encrypted_key_b64 =
+            get(INTERNAL_ENCRYPTION_KEY_HEADER).ok_or_else(|| SseError::internal("Missing encrypted key in metadata"))?;
         let encrypted_data_key = BASE64_STANDARD
             .decode_to_vec(encrypted_key_b64)
             .map_err(|e| SseError::internal(format!("Failed to decode encrypted key: {e}")))?;
 
-        let iv_b64 = normalized_metadata
-            .get(INTERNAL_ENCRYPTION_IV_HEADER)
-            .ok_or_else(|| SseError::internal("Missing IV in metadata"))?;
+        let iv_b64 = get(INTERNAL_ENCRYPTION_IV_HEADER).ok_or_else(|| SseError::internal("Missing IV in metadata"))?;
         let iv = BASE64_STANDARD
             .decode_to_vec(iv_b64)
             .map_err(|e| SseError::internal(format!("Failed to decode IV: {e}")))?;
 
-        let algorithm = normalized_metadata
-            .get(INTERNAL_ENCRYPTION_ALGORITHM_HEADER)
-            .cloned()
-            .unwrap_or_else(|| "AES256".to_string());
+        let algorithm = get(INTERNAL_ENCRYPTION_ALGORITHM_HEADER).unwrap_or("AES256").to_owned();
 
         (encrypted_data_key, iv, algorithm)
     };
@@ -121,24 +121,25 @@ pub(crate) async fn read_wrapped_data_key(
 /// deterministic `generate_ssec_nonce(bucket, key)` value they were originally encrypted
 /// with, so previously stored objects still decrypt correctly.
 pub(crate) fn read_stored_ssec_nonce(metadata: &HashMap<String, String>, bucket: &str, key: &str) -> [u8; 12] {
-    metadata
-        .get(INTERNAL_ENCRYPTION_IV_HEADER)
-        .or_else(|| metadata.get(MINIO_INTERNAL_ENCRYPTION_IV_HEADER))
-        .and_then(|encoded| BASE64_STANDARD.decode_to_vec(encoded).ok())
-        .and_then(|bytes| <[u8; 12]>::try_from(bytes.as_slice()).ok())
-        .unwrap_or_else(|| generate_ssec_nonce(bucket, key))
+    let mut nonce = [0; 12];
+    if let Some(encoded) = managed_encryption_metadata_value(metadata, INTERNAL_ENCRYPTION_IV_HEADER).map(str::as_bytes)
+        && BASE64_STANDARD.decoded_length(encoded).ok() == Some(nonce.len())
+        && BASE64_STANDARD.decode(encoded, nonce.as_mut_slice().as_out()).is_ok()
+    {
+        return nonce;
+    }
+    generate_ssec_nonce(bucket, key)
 }
 
-/// Generate deterministic nonce for SSE-C encryption
-///
-/// The nonce is derived from the bucket and key to ensure:
-/// 1. Same object always gets the same nonce (required for SSE-C)
-/// 2. Different objects get different nonces
+/// Reproduce the base nonce for Direct SSE-C records written without an IV.
 pub(crate) fn generate_ssec_nonce(bucket: &str, key: &str) -> [u8; 12] {
-    let nonce_source = format!("{bucket}-{key}");
-    let nonce_hash: [u8; 16] = Md5::digest(nonce_source.as_bytes()).into();
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&nonce_hash[..12]);
+    let mut hasher = Md5::new();
+    hasher.update(bucket.as_bytes());
+    hasher.update(b"-");
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let mut nonce = [0; 12];
+    nonce.copy_from_slice(&digest[..12]);
     nonce
 }
 

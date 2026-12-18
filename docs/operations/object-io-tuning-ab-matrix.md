@@ -1,7 +1,7 @@
 # Object I/O (GET/PUT) tuning A/B matrix runbook
 
 **Use this when:** you want to measure the effect of changing one `RUSTFS_*` runtime knob at a time against a fixed binary, or you need the catalog of GET/PUT tuning knobs, their defaults, and the stage metric that validates each.
-**Source of truth:** `crates/io-metrics/src/lib.rs` (stage histogram names and stage tokens); `crates/config/src/constants/object.rs` and `crates/ecstore/src/erasure/coding/encode.rs` (knob defaults); `crates/ecstore/src/set_disk/mod.rs` (codec-streaming rollout and engine defaults); `rustfs/src/app/object/get.rs` (GET experimental switches).
+**Source of truth:** `crates/io-metrics/src/lib.rs` (stage histogram names and stage tokens); `crates/config/src/constants/object.rs` and `crates/ecstore/src/erasure/coding/encode.rs` (knob defaults); `crates/ecstore/src/set_disk/mod.rs` (codec-streaming rollout and engine defaults); `rustfs/src/app/object/get.rs` (GET experimental switches); `rustfs/src/main.rs` (Linux mimalloc purge-delay fallback, removed by #10124).
 
 Scope: **parameter tuning** with a fixed binary. The code-change A/B gate that compares a baseline binary against a candidate binary is [`hotpath-warp-ab-runbook.md`](hotpath-warp-ab-runbook.md); when a knob change turns out to need a code change, validate it there and come back here for the knob-level sweep.
 
@@ -69,18 +69,32 @@ iostat -xz 5 > telemetry/iostat.txt &
 | Knob | Default | Controls | Validating stage | Risk if widened |
 | --- | --- | --- | --- | --- |
 | `RUSTFS_ERASURE_SHARD_BYTES` | `0` | `erasure_block_size_for` in `crates/filemeta/src/fileinfo.rs` derives a new user-object block from data-shard count times this byte value. Zero selects the historical 1 MiB block. Validation limits live in `crates/config/src/constants/object.rs`. Cached at first use. | Stripe count, `erasure_encode_cpu`, GET path, range bytes, TTFB and RSS | Changes geometry across pools and storage classes, direct-write eligibility and bitrot frame size |
-| `RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES` | 32MiB (`crates/ecstore/src/erasure/coding/encode.rs`) | EC encode producer/consumer memory budget (blocks queued between encode and shard write) | `set_disk_encode` P95 + `rustfs_ec_encode_inflight_bytes_current` | RSS growth under high concurrency |
+| `RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES` | 32 MiB without an automatic profile | Fixed per-stream encode queue capacity input in integer bytes. An explicit valid value overrides the automatic profile. | `set_disk_encode` P95 + `rustfs_ec_encode_inflight_bytes_current` | RSS growth under high concurrency |
 | `RUSTFS_ERASURE_ENCODE_BYTESMUT_INGEST` | `true` | Streaming encode reads into an owned, EC-sized buffer, avoiding the input-to-encoder block copy. Set `false` to select the previous streaming Vec ingest path; batched encode always uses owned buffers. Cached at first use. | `erasure_encode_cpu`, PUT throughput and RSS | No disk-format change; queue budget does not bound total process memory |
 | `RUSTFS_OBJECT_IO_BUFFER_SIZE` | 128KiB (`crates/config/src/constants/object.rs`) | Streaming read-in / write-out block size | `ingress_prepare`, `set_disk_encode` | Larger buffers = fewer polls, more resident memory |
 | `RUSTFS_OBJECT_DUPLEX_BUFFER_SIZE` | 4MiB (`crates/config/src/constants/object.rs`) | Duplex pipe capacity (shared; PUT uses it less than GET) | `set_disk_encode` feed smoothness | Memory per in-flight request |
 | `RUSTFS_DURABILITY_MODE` / `RUSTFS_DRIVE_SYNC_ENABLE` | mode-dependent | Per-shard fsync/sync discipline on commit | `set_disk_rename` P99 | Weakening it changes the durability contract — a deliberate tradeoff, never a free win |
 | `RUSTFS_RUNTIME_WORKER_THREADS` / `RUSTFS_RUNTIME_MAX_BLOCKING_THREADS` | Tokio defaults | Async workers + `spawn_blocking` pool feeding per-block encode | `set_disk_encode` P95 + mpstat | Oversubscription |
 
-#### Per-disk fsync worker concurrency experiment
+#### Automatic encode queue sizing
 
-Use `RUSTFS_EXPERIMENTAL_FSYNC_WORKERS_PER_DISK` to compare a cap of `4` active workers with the default `8` on the foreground Fsync lane of each disk. An unset value or a value other than `4` or `8` selects `8`. The process reads it at first queue creation. Restart every participating server per leg with the same binary, using `8` for A1/A2 and `4` for B1/B2.
+Leave `RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES` unset and set all three profile inputs to positive integers before starting RustFS. For example, set `RUSTFS_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC=70`, `RUSTFS_ERASURE_ENCODE_AUTO_BUFFER_MS=80`, and `RUSTFS_ERASURE_ENCODE_AUTO_PEAK_STREAMS=24`. Measure sustainable logical MiB/s per stream with the intended CPU quota, disks, peer network, EC layout, and write concurrency. Use a short producer stall you intend to buffer for the window, and count peak simultaneous EC encode streams across the process, including all pools, PUTs, and multipart parts.
 
-Qualify the same-build A/A baseline before comparing the caps. Keep the effective bucket mode at `strict`, the offered workload and idle policy fixed, and record the start-of-round disk state. Compare throughput, PUT p99/p99.9, and the worker dispatch and execution stages. A lower cap can move time from filesystem waits into the worker queue, so use end-to-end PUT latency to evaluate it. The namespace and isolated lanes use their own worker policies.
+Storage startup snapshots the profile and effective host or cgroup memory. The per-stream allowance is the smaller of 5% of effective total memory and half of available memory, divided by peak streams. Each streaming or batched pipeline converts the target window into blocks using its actual logical block size, then limits the selected tier using the encoded shard size and space for the queue, producer, writer, and ingest buffer. Automatic sizing keeps at least one slot even when the estimate cannot fit. Overall process memory also includes codec workspace, transport buffers, allocators, and other workloads.
+
+An incomplete, zero, or invalid profile or unavailable memory detection uses the historical 32 MiB input. A malformed explicit byte override likewise falls back to 32 MiB. An explicit zero keeps the historical one-slot behavior. Restart to apply changes and check the `ec_encode_queue_budget` startup event for the selected automatic allowance. To return to fixed sizing, set the byte override or remove the automatic profile.
+
+Set `RUSTFS_ERASURE_ENCODE_AUTO_ADAPTIVE=true` alongside a complete automatic profile to refresh the budget for new encode streams. When writes arrive, the first stream after a two-second sampling interval schedules a refreshed host or cgroup memory observation off the async executor. Each new stream divides the budget by the larger of configured peak streams and the current active count. The startup node allowance remains the ceiling.
+
+At 10% memory headroom or below, with an unavailable sample, or while the last observation is six seconds old, new streams use one slot. Two sends that each waited at least 50 ms on a full queue in a sampling window halve the logical buffering target. Three consecutive observations with at least 20% memory headroom and lower pressure restore the corresponding tier. Existing streams keep the capacity selected when they opened. The estimate leaves admission and total process memory to their respective controls. An explicit byte override also takes precedence over adaptive mode.
+
+The `ec_encode_queue_pressure` event records pressure changes. Enable debug logging for `rustfs_ecstore::erasure::coding::encode` to see `ec_encode_queue_capacity` with the selected blocks for each new adaptive stream.
+
+#### Per-disk fsync worker concurrency
+
+`RUSTFS_FSYNC_WORKERS_PER_DISK` sets how many workers of each disk's foreground Fsync lane can wait in `fsync` at once (1 to 128). Unset, RustFS derives it on Linux from the block device queue of the disk: one worker per eight entries of `queue/nr_requests` (of the partition's disk for a partition), between 8 and 64. Where the device cannot be read, the default stays at 8. The process reads it when it registers each disk.
+
+Every metadata barrier of PUT and DELETE runs on this lane, and the filesystem journal commits all waiting `fsync` callers together. The worker count is therefore how many barriers one journal commit can carry. With 8, sixteen concurrent deletes queued behind eight commits at a time: on a virtio disk with `nr_requests=256` (default 32), DELETE went from ~850 to ~1,150 obj/s one by one and from ~1,000 to ~1,800 obj/s in batches of 100, with the same `fsync` calls in the same order. Compare caps with the same build and the same start-of-round disk state, and look at end-to-end latency as well as throughput: a lower cap moves time from filesystem waits into the worker queue.
 
 #### Fsync worker idle policy experiment
 
@@ -161,6 +175,36 @@ NO_PROXY='*' no_proxy='*' cargo nextest run -p rustfs --lib --no-tests fail \
 | `RUSTFS_GET_OUTPUT_HANDOFF_ATTRIBUTION_ENABLE` [^latched] | `false` | Attributes output-handoff timing to the `response_handoff` stage (metrics only) | `response_handoff` | Small per-request bookkeeping cost; set by `scripts/run_get_codec_streaming_smoke.sh` and `scripts/test_get_1mib_abba_stage_metrics.sh` |
 
 [^latched]: Both switches are startup-latched `OnceLock` booleans in `rustfs/src/app/object/get.rs` (`ENV_RUSTFS_GET_SEEK_BUFFER_ENABLE` / `is_get_seek_buffer_enabled`, `ENV_RUSTFS_GET_OUTPUT_HANDOFF_ATTRIBUTION_ENABLE` / `is_get_output_handoff_attribution_enabled`), read once via `get_env_bool(.., false)`; changing a value requires a process restart. They exist to support A/B runs, are referenced only by the harness scripts named above, and are kept deliberately — do not remove either switch or the seek-buffer path as dead code. Leave both unset in production. The codec-streaming switches above are startup-latched as well.
+
+#### Allocator purge delay for page-cached range GETs
+
+On Linux releases through 1.0.7, including the commits before [PR #10124](https://github.com/rustfs/rustfs/pull/10124), `rustfs/src/main.rs` sets mimalloc's purge delay to `0` with `MiMalloc::option_set_default`, so free arena ranges return to the kernel immediately unless `MIMALLOC_PURGE_DELAY` overrides the fallback at startup. PR #10124 removes that override on main and lets the bundled allocator use its native 1000 ms delay; check the running release before applying this section. A workload that repeatedly serves multi-MiB range GETs from the OS page cache allocates and frees multi-MiB buffers per request; immediate purging makes the next request fault in and zero fresh pages. The single-host A/B reported on [issue #10059](https://github.com/rustfs/rustfs/issues/10059) measured this on RustFS 1.0.7, a 4-core Intel N100, Ubuntu 22.04, cgroup v2, one disk, and 100% page-cache hits.
+
+| `MIMALLOC_PURGE_DELAY` | Minor faults per 4 MiB GET | Minor faults per range (736-GET trace) | System CPU at 0.75 CPU | Anonymous RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `0` (default) | ~4,700 | 1,230 | 3,304 ms | 25-27 MiB |
+| `100` | 123 | 24 | 1,192 ms | ~52 MiB |
+| `1000` | 67 | 9 | 1,207 ms | 45-47 MiB |
+
+The default's roughly 4,700 faults per 4 MiB GET represent about 18 MiB of zeroed pages for a 4 MiB response. Values `100` and `1000` removed 97%-99% of the faults and about 64% of system CPU in that cell; object CPU fell from 5,592 ms to 3,235-3,435 ms against MinIO's 4,216 ms in the same cell. Anonymous RSS rose by about 20-25 MiB, still far below MinIO's 253-267 MiB. Across the tested cells the reporter measured 56%-64% less system CPU.
+
+`MIMALLOC_PURGE_DELAY` is read by mimalloc before startup, and the RustFS fallback does not overwrite an explicit environment value; restart the process to change it. The value is in milliseconds: `0` purges immediately, `-1` disables purging entirely and retained 96-117 MiB anonymous RSS in the reported cells, and mimalloc's own default is `1000`. The reported run could not distinguish `100` from `1000`: `10` returned memory within 20-40 s idle but was slower on the 4 MiB sweep, and neither `100` nor `1000` returned memory within a 60 s idle window. Whether the periodic `allocator_reclaim` path lowers RSS after longer idling was not measured.
+
+Set `MIMALLOC_PURGE_DELAY=100` or `1000` only when the workload matches this profile and the running release still forces immediate purging: repeated 1-4 MiB range GETs on page-cached objects, kernel CPU dominated by page faults, and 20-25 MiB of added anonymous RSS acceptable. The evidence comes from one host and one release, so mixed, write-heavy, or cold-cache workloads may show a different balance. This is an operator workaround for affected releases pending a buffer-pool decision; after #10124 the main default is mimalloc's 1000 ms, and this section does not change any default.
+
+#### Single-drive Range GET
+
+For plain single-part objects on one local drive (EC:0), ordinary 1–4 MiB Range GETs without a specific version or part number use a single-shard range reader when the on-disk stripe is at most 1 MiB and the shard has no legacy padding. It uses the existing shard open strategy and reads only the covering authenticated frames from the persisted layout. When an object uses smaller read-quantum frames, range edges are aligned to those frames. Verified slices can then be served directly from owned buffers. Set `RUSTFS_GET_MID_SIZE_STREAMING_ENABLE=false` at startup to restore the legacy range reader. This switch also controls the existing bounded reader for whole objects larger than 128 KiB and up to 512 KiB.
+
+#### Runtime workers for small-object GETs
+
+RustFS sizes its default Tokio worker pool from the effective CPU count, capped at 16. On a four-node cluster with four effective CPUs per node, try `RUSTFS_RUNTIME_WORKER_THREADS=3` as a deployment override for a workload dominated by 32 KiB GETs. The [four-node worker-count experiment](https://github.com/rustfs/backlog/issues/3418#issuecomment-7439441894) used a diagnostic build at 1,500 GET/s across the cluster, balanced across all four ingress nodes, with 64 clients reading 64 fixed objects and ReadVersion coalescing disabled.
+
+1. Keep the binary, topology, workload, coalescing mode, and all other settings fixed. Restart each test instance to apply its worker setting. Check `rustfs_runtime_worker_threads` on every node before and after each run.
+2. Run four independent deployments with four workers per node. For the reference workload, warm each deployment with 180,224 GETs, then measure 196,608 GETs with the same clients and reused connections. Require achieved rates within 1% of the target and of each other, and p50 and p99 within 10% of the first run. Once that baseline passes, repeat with four, three, three, and four workers per node. Check the two four-worker anchors against the same latency drift limit.
+3. Compare achieved throughput, GET p50 and p99, process CPU time, and peak RSS. Use the same CPU accounting window in every run and record whether it includes warm-up. Verify response bytes and keep the results with the experiment issue.
+
+Before rolling out the override, repeat the comparison with the production build, including PUTs, mixed GET/PUT traffic, and peak load. To roll back, restore the previous worker setting or remove the override to use automatic sizing, then restart and verify the worker gauge.
 
 ## 6. A/B matrix
 

@@ -19,10 +19,12 @@
 
 use crate::storage::authorization::{AuthorizationRequest, req_info_ref};
 use crate::storage::storage_api::ecstore_bucket::replication::OperatorRuleContract;
+use futures::future::BoxFuture;
 use http::StatusCode;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 use std::collections::HashSet;
-use std::future::Future;
+
+type ReplicationEditContext = (HashSet<String>, OperatorRuleContract);
 
 #[cfg(test)]
 pub(crate) static SITE_REPLICATION_GATE_TEST_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -33,14 +35,16 @@ pub(crate) const SITE_REPLICATION_GATE_FORCE_DISABLED: u8 = 1;
 #[cfg(test)]
 pub(crate) const SITE_REPLICATION_GATE_FORCE_ENABLED: u8 = 2;
 
-async fn site_replication_gate_enabled() -> S3Result<bool> {
-    #[cfg(test)]
-    match SITE_REPLICATION_GATE_TEST_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
-        SITE_REPLICATION_GATE_FORCE_DISABLED => return Ok(false),
-        SITE_REPLICATION_GATE_FORCE_ENABLED => return Ok(true),
-        _ => {}
-    }
-    crate::admin::handlers::site_replication::site_replication_enabled().await
+fn site_replication_gate_enabled() -> BoxFuture<'static, S3Result<bool>> {
+    Box::pin(async move {
+        #[cfg(test)]
+        match SITE_REPLICATION_GATE_TEST_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+            SITE_REPLICATION_GATE_FORCE_DISABLED => return Ok(false),
+            SITE_REPLICATION_GATE_FORCE_ENABLED => return Ok(true),
+            _ => {}
+        }
+        crate::admin::handlers::site_replication::site_replication_enabled().await
+    })
 }
 
 /// Remote site-replication peer deployment ids and the operator-rule contract
@@ -49,14 +53,16 @@ async fn site_replication_gate_enabled() -> S3Result<bool> {
 /// peer will (issue #1948). Read here, in the interface layer, because the
 /// usecase must not import the admin handlers (layer guard); a state-read
 /// failure propagates so the edit fails closed.
-async fn site_replication_edit_context() -> S3Result<(HashSet<String>, OperatorRuleContract)> {
-    // While the gate override is in effect the test exercises the deny/allow
-    // branch, not the peer set; there is no persisted state to read.
-    #[cfg(test)]
-    if SITE_REPLICATION_GATE_TEST_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-        return Ok((HashSet::new(), OperatorRuleContract::Derived));
-    }
-    crate::admin::handlers::site_replication::site_replication_edit_context().await
+fn site_replication_edit_context() -> BoxFuture<'static, S3Result<ReplicationEditContext>> {
+    Box::pin(async move {
+        // While the gate override is in effect the test exercises the deny/allow
+        // branch, not the peer set; there is no persisted state to read.
+        #[cfg(test)]
+        if SITE_REPLICATION_GATE_TEST_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            return Ok((HashSet::new(), OperatorRuleContract::Derived));
+        }
+        crate::admin::handlers::site_replication::site_replication_edit_context().await
+    })
 }
 
 /// MinIO `ErrReplicationDenyEditError`.
@@ -82,14 +88,14 @@ fn replication_deny_edit_error() -> S3Error {
 /// handlers.
 pub(crate) fn prepare_replication_config_edit<R: AuthorizationRequest + ?Sized>(
     request: &R,
-) -> impl Future<Output = S3Result<(HashSet<String>, OperatorRuleContract)>> + Send + use<R> {
+) -> BoxFuture<'static, S3Result<ReplicationEditContext>> {
     let is_owner = req_info_ref(request).map(|info| info.is_owner);
-    async move {
+    Box::pin(async move {
         if !is_owner? && site_replication_gate_enabled().await? {
             return Err(replication_deny_edit_error());
         }
         site_replication_edit_context().await
-    }
+    })
 }
 
 #[cfg(test)]

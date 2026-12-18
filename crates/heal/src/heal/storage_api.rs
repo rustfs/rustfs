@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) use rustfs_ecstore::api::bucket::utils::is_meta_bucketname as ecstore_is_meta_bucketname;
 pub(crate) use rustfs_ecstore::api::capacity::is_reserved_or_invalid_bucket as ecstore_is_reserved_or_invalid_bucket;
 pub(crate) use rustfs_ecstore::api::data_usage::{
     DATA_USAGE_CACHE_NAME as ECSTORE_DATA_USAGE_CACHE_NAME,

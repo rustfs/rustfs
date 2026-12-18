@@ -13,19 +13,20 @@
 // limitations under the License.
 
 use super::init_format::{
-    check_format_erasure_values, formats_match_reference_slots, legacy_format_max_bytes, read_legacy_format_bytes,
-    retain_format_quorum_members_with_mode, write_format_file,
+    FormatJsonTemplate, check_format_erasure_values, formats_match_reference_slots, legacy_format_max_bytes,
+    read_legacy_format_bytes, retain_format_quorum_members_with_mode, write_format_file,
 };
 use crate::disk::{DiskAPI, DiskStore, RUSTFS_META_BUCKET, error::DiskError, format::FormatV3};
 use crate::error::{Error, Result};
 use crate::runtime::instance::InstanceContext;
-use futures::{StreamExt, future::join_all, stream};
+use futures::{StreamExt, stream};
 use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::disk::FORMAT_BOOTSTRAP_DONE_FILE;
 pub(super) use crate::disk::FORMAT_BOOTSTRAP_FILE;
-const FORMAT_BOOTSTRAP_READ_CONCURRENCY: usize = 16;
+const FORMAT_BOOTSTRAP_READ_CONCURRENCY: usize = 64;
+const FORMAT_BOOTSTRAP_WRITE_CONCURRENCY: usize = 64;
 
 pub(super) fn project_format_slots(reference: &FormatV3) -> Vec<Option<FormatV3>> {
     reference
@@ -90,13 +91,104 @@ pub(super) async fn write_format_bootstrap_intents(disks: &[Option<DiskStore>], 
     first
         .write_format_control(FORMAT_BOOTSTRAP_FILE, anchor.to_json()?.into_bytes().into())
         .await?;
-    let writes = disks.iter().zip(formats).skip(1).map(|(disk, format)| async move {
-        let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
-        let format = format.as_ref().ok_or(DiskError::CorruptedFormat)?;
-        disk.write_format_control(FORMAT_BOOTSTRAP_FILE, format.to_json()?.into_bytes().into())
-            .await
-    });
-    for result in join_all(writes).await {
+    let writes = stream::iter((1..disks.len()).map(|idx| {
+        let disk = disks[idx].clone();
+        let format = formats[idx].clone();
+        async move {
+            let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
+            let format = format.as_ref().ok_or(DiskError::CorruptedFormat)?;
+            let json = format.to_json()?;
+            disk.write_format_control(FORMAT_BOOTSTRAP_FILE, json.into_bytes().into())
+                .await
+        }
+    }))
+    .buffer_unordered(FORMAT_BOOTSTRAP_WRITE_CONCURRENCY);
+    tokio::pin!(writes);
+    while let Some(result) = writes.next().await {
+        result?;
+    }
+    Ok(())
+}
+
+/// Streams bootstrap intent writes lazily from a single reference `FormatV3`
+/// without allocating `N` full `FormatV3` clones or `N` simultaneous JSON buffers
+/// (critical for 4,096-drive clusters on constrained RAM nodes).
+pub(super) async fn write_format_bootstrap_intents_from_reference(
+    disks: &[Option<DiskStore>],
+    reference: &FormatV3,
+) -> Result<()> {
+    let slot_ids: Vec<Uuid> = reference.erasure.sets.iter().flatten().copied().collect();
+    if disks.is_empty() || disks.len() != slot_ids.len() {
+        return Err(Error::CorruptedFormat);
+    }
+    if disks.iter().any(Option::is_none) {
+        return Err(DiskError::DiskNotFound.into());
+    }
+    let first = disks[0].as_ref().ok_or(DiskError::DiskNotFound)?;
+    let max_bytes = legacy_format_max_bytes(disks.len())?;
+    match first.read_format_control(RUSTFS_META_BUCKET, FORMAT_BOOTSTRAP_FILE).await {
+        Ok(reader) => {
+            let data = read_legacy_format_bytes(reader, max_bytes).await?;
+            let existing = FormatV3::try_from(data.as_slice())?;
+            if existing.shared_identity() != reference.shared_identity() || existing.erasure.this != slot_ids[0] {
+                return Err(Error::CorruptedFormat);
+            }
+        }
+        Err(DiskError::FileNotFound) => {
+            let reads = stream::iter(disks.iter().skip(1).cloned().map(|disk| async move {
+                let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    disk.read_format_control(RUSTFS_META_BUCKET, FORMAT_BOOTSTRAP_FILE),
+                )
+                .await
+                {
+                    Ok(Err(DiskError::FileNotFound)) => Ok(()),
+                    Ok(Ok(_)) => Err(DiskError::CorruptedFormat),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(DiskError::Timeout),
+                }
+            }))
+            .buffer_unordered(FORMAT_BOOTSTRAP_READ_CONCURRENCY);
+            tokio::pin!(reads);
+            while let Some(result) = reads.next().await {
+                result?;
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let template = FormatJsonTemplate::from_reference(reference).ok().map(Arc::new);
+    {
+        let payload = if let Some(template) = template.as_ref() {
+            template.render_for_slot(slot_ids[0])
+        } else {
+            let mut anchor = reference.clone();
+            anchor.erasure.this = slot_ids[0];
+            anchor.to_json()?.into_bytes().into()
+        };
+        first.write_format_control(FORMAT_BOOTSTRAP_FILE, payload).await?;
+    }
+    let shared_ref = Arc::new(reference.clone());
+    let writes = stream::iter((1..disks.len()).map(|idx| {
+        let disk = disks[idx].clone();
+        let slot_id = slot_ids[idx];
+        let template = template.clone();
+        let shared_ref = Arc::clone(&shared_ref);
+        async move {
+            let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
+            let payload = if let Some(template) = template.as_ref() {
+                template.render_for_slot(slot_id)
+            } else {
+                let mut slot_format = (*shared_ref).clone();
+                slot_format.erasure.this = slot_id;
+                slot_format.to_json()?.into_bytes().into()
+            };
+            disk.write_format_control(FORMAT_BOOTSTRAP_FILE, payload).await
+        }
+    }))
+    .buffer_unordered(FORMAT_BOOTSTRAP_WRITE_CONCURRENCY);
+    tokio::pin!(writes);
+    while let Some(result) = writes.next().await {
         result?;
     }
     Ok(())
@@ -205,18 +297,31 @@ pub(super) async fn resume_format_bootstrap(
 
     // Every intent and existing format has been checked before the first
     // mutation. A retry always publishes the same deployment and slot IDs.
-    let writes = disks
-        .iter()
-        .zip(&projected)
-        .zip(formats)
-        .filter_map(|((disk, intent), existing)| {
-            if existing.is_some() {
-                return None;
-            }
-            Some(write_format_file(disk.as_ref()?, intent.as_ref()?))
-        });
-    for result in join_all(writes).await {
-        result?;
+    {
+        // Collect owned pairs so the stream future does not borrow slice references across `.await`
+        // (avoids higher-ranked `Send` lifetime errors inside `Box::pin` callers).
+        #[allow(clippy::needless_collect)]
+        let pending_writes: Vec<(DiskStore, FormatV3)> = disks
+            .iter()
+            .zip(&projected)
+            .zip(formats)
+            .filter_map(|((disk, intent), existing)| {
+                if existing.is_some() {
+                    return None;
+                }
+                Some((disk.clone()?, intent.clone()?))
+            })
+            .collect();
+        let writes = stream::iter(
+            pending_writes
+                .into_iter()
+                .map(|(disk, intent)| async move { write_format_file(&disk, &intent).await }),
+        )
+        .buffer_unordered(FORMAT_BOOTSTRAP_WRITE_CONCURRENCY);
+        tokio::pin!(writes);
+        while let Some(result) = writes.next().await {
+            result?;
+        }
     }
     let mut format = reference.clone();
     format.erasure.this = Uuid::nil();

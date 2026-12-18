@@ -447,7 +447,12 @@ async fn assert_coordinator_partial_progress(resume_mixed_plan: bool, fail_cycle
         assert_eq!(event["fields"]["leader_epoch"], 1);
         assert_eq!(event["fields"]["partial_stage"], "mixed_plan_recertification_pending");
         let report = global_metrics().report().await;
-        assert_eq!(report.last_cycle_partial_reason, "unknown");
+        assert_eq!(report.last_cycle_partial_reason, "incomplete_coverage");
+        assert_eq!(report.last_cycle_partial_source, "usage");
+        assert!(
+            !report.pacing_pressure.last_cycle_budget_limited,
+            "incomplete coverage must not trigger cycle_budget pacing pressure"
+        );
         if fail_cycle_save == Some(false) {
             assert_eq!(report.last_cycle_partial_stage.as_deref(), Some("cycle_state_not_durable"));
         } else {
@@ -789,4 +794,103 @@ async fn owner_cancellation_stops_waiting_for_ack_without_reporting_completion()
     );
     let live_owner = CancellationToken::new();
     assert_eq!(await_scanner_dirty_ack_with_owner(&live_owner, async { false }).await, Some(false));
+}
+
+#[tokio::test]
+#[serial]
+async fn issue_9629_await_observed_cycle_preserves_non_budget_partial_reason() {
+    let metrics = rustfs_scanner_metrics::metrics::Metrics::new();
+    let ctx = CancellationToken::new();
+    let budget = ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default());
+
+    let wait = await_observed_scanner_cycle(
+        &metrics,
+        4,
+        1623,
+        &ctx,
+        &budget,
+        async {
+            metrics.record_scan_cycle_partial_with_source(
+                Duration::from_millis(200),
+                ScanCyclePartialReason::IncompleteCoverage,
+                Some(ScannerWorkSource::Usage),
+            );
+            ScannerCycleOutcome::Partial
+        },
+        std::future::pending::<()>(),
+    )
+    .await;
+
+    assert!(matches!(wait, ScannerCycleWaitOutcome::Completed(ScannerCycleOutcome::Partial)));
+    let obs = metrics.scanner_node_observation().await;
+    let attempt = obs.last_attempt.expect("cluster attempt should be recorded");
+    assert_eq!(attempt.result, "partial");
+    assert_eq!(
+        attempt.partial_reason,
+        Some("incomplete_coverage"),
+        "non-budget partial cycle must surface its concrete reason on cluster_scanner.last_attempt"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn issue_9629_cycle_deadline_with_unstopped_worker_records_runtime_partial_reason() {
+    let (_dir, store) = setup_scanner_cycle_store().await;
+    let mut cycle_info = CurrentCycle {
+        current: 9,
+        next: 10,
+        ..Default::default()
+    };
+    let mut leader_epoch = 1u64;
+    save_config(
+        store.clone(),
+        DATA_USAGE_BLOOM_NAME_PATH.as_str(),
+        encode_scanner_cycle_state(&cycle_info, leader_epoch).expect("encode cycle state"),
+    )
+    .await
+    .expect("persist cycle state");
+    let (_, mut cycle_revision) = read_config_with_revision(store.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str())
+        .await
+        .expect("read cycle revision");
+    let lock = store
+        .new_ns_lock(RUSTFS_META_BUCKET, "leader.lock")
+        .await
+        .expect("leader lock");
+    let mut guard = lock
+        .get_write_lock_quiet(Duration::from_secs(1))
+        .await
+        .expect("acquire leader lock");
+
+    let ctx = CancellationToken::new();
+    let budget = ScannerCycleBudget::new(
+        &ctx,
+        ScannerCycleBudgetConfig {
+            max_duration: Some(Duration::from_secs(60)),
+            ..Default::default()
+        },
+    );
+    // Reset last_scan_cycle via a prior completion, then simulate a deadline where
+    // the worker did not stop before drain expired (`worker_stopped = false`).
+    global_metrics().record_scan_cycle_complete(true, Duration::from_secs(1));
+    let service_cohort = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
+    let continuation = handle_scanner_cycle_deadline(
+        &ctx,
+        store.clone(),
+        ScannerCycleDeadlineState {
+            cycle_info: &mut cycle_info,
+            cycle_revision: &mut cycle_revision,
+            leader_epoch: &mut leader_epoch,
+            cycle_budget: &budget,
+            service_cohort,
+            allow_bootstrap_pending: false,
+        },
+        false,
+        &mut guard,
+    )
+    .await;
+    assert!(continuation.is_none(), "unstopped worker deadline requires recovery");
+    let report = global_metrics().report().await;
+    assert_eq!(report.last_cycle_result, "partial");
+    assert_eq!(report.last_cycle_partial_reason, "runtime");
+    assert_eq!(report.last_cycle_partial_stage.as_deref(), Some("cycle_state_not_durable"));
 }

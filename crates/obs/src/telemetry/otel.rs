@@ -102,12 +102,22 @@ const LOCAL_BATCH_DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
 const OBJECT_LOCK_DURATION_HISTOGRAM_METRICS: &[&str] = &[
     "rustfs_object_lock_diag_acquire_duration_seconds",
     "rustfs_object_lock_diag_hold_duration_seconds",
+    "rustfs_commit_lock_hold_seconds",
+    "rustfs_commit_lock_wait_seconds",
+    "rustfs_commit_lock_held_rename_seconds",
 ];
 
 // Resolve millisecond acquisitions without losing long-held delete and recovery locks.
 const OBJECT_LOCK_DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
     0.0001, 0.00025, 0.0005, 0.00075, 0.001, 0.0015, 0.002, 0.003, 0.004, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.075,
     0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0, 120.0,
+];
+
+// Default sub-second boundaries (50 us .. 60 s) for any `rustfs_*_seconds` histogram
+// not listed in a specialized family above, preventing fallback to OpenTelemetry SDK's
+// millisecond-oriented `[0.0, 5.0, 10.0, 25.0, ...]` default buckets.
+const DEFAULT_RUSTFS_SECONDS_HISTOGRAM_BUCKETS: &[f64] = &[
+    0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
 
 const INTERNODE_DURATION_HISTOGRAM_METRICS: &[&str] = &[
@@ -119,6 +129,27 @@ const INTERNODE_DURATION_HISTOGRAM_METRICS: &[&str] = &[
 const INTERNODE_DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0, 50.0, 75.0, 100.0, 250.0,
     500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0, 60000.0, 120000.0,
+];
+
+// Powers of four from 256 B to 64 GiB for any `rustfs_*_bytes` histogram, so object,
+// request, and buffer sizes do not all land in the `+Inf` bucket of the SDK default
+// `[0.0, 5.0, ..., 10000.0]` boundaries.
+const BYTE_SIZE_HISTOGRAM_BUCKETS: &[f64] = &[
+    256.0,
+    1_024.0,
+    4_096.0,
+    16_384.0,
+    65_536.0,
+    262_144.0,
+    1_048_576.0,
+    4_194_304.0,
+    16_777_216.0,
+    67_108_864.0,
+    268_435_456.0,
+    1_073_741_824.0,
+    4_294_967_296.0,
+    17_179_869_184.0,
+    68_719_476_736.0,
 ];
 
 const DEFAULT_OTLP_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -541,7 +572,10 @@ fn build_meter_provider(
 }
 
 fn duration_histogram_view(instrument: &Instrument) -> Option<Stream> {
-    let boundaries = duration_histogram_buckets(instrument.name())?;
+    if !matches!(instrument.kind(), opentelemetry_sdk::metrics::InstrumentKind::Histogram) {
+        return None;
+    }
+    let boundaries = duration_histogram_buckets(instrument.name()).or_else(|| byte_size_histogram_buckets(instrument.name()))?;
 
     Stream::builder()
         .with_aggregation(Aggregation::ExplicitBucketHistogram {
@@ -561,8 +595,13 @@ fn duration_histogram_buckets(name: &str) -> Option<&'static [f64]> {
         _ if GET_OBJECT_DURATION_HISTOGRAM_METRICS.contains(&name) => Some(GET_OBJECT_DURATION_HISTOGRAM_BUCKETS),
         _ if OBJECT_LOCK_DURATION_HISTOGRAM_METRICS.contains(&name) => Some(OBJECT_LOCK_DURATION_HISTOGRAM_BUCKETS),
         _ if INTERNODE_DURATION_HISTOGRAM_METRICS.contains(&name) => Some(INTERNODE_DURATION_HISTOGRAM_BUCKETS),
+        _ if name.starts_with("rustfs_") && name.ends_with("_seconds") => Some(DEFAULT_RUSTFS_SECONDS_HISTOGRAM_BUCKETS),
         _ => None,
     }
+}
+
+fn byte_size_histogram_buckets(name: &str) -> Option<&'static [f64]> {
+    (name.starts_with("rustfs_") && name.ends_with("_bytes")).then_some(BYTE_SIZE_HISTOGRAM_BUCKETS)
 }
 
 /// Build an optional [`SdkLoggerProvider`] for the given log endpoint.
@@ -857,10 +896,16 @@ mod tests {
         let ca_pem = certified.cert.pem();
         let private_key = rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
             .expect("convert TLS server private key");
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certified.cert.der().clone()], private_key)
-            .expect("build TLS server config");
+        let config = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .expect("installed test TLS provider"),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("test TLS protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], private_key)
+        .expect("build TLS server config");
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind TLS test server");
         let endpoint = format!("https://{}", listener.local_addr().expect("read TLS test server address"));
@@ -1182,11 +1227,23 @@ mod tests {
         }
         for name in [
             "rustfs_io_put_object_request_duration_seconds",
+            "rustfs_io_disk_permit_wait_duration_seconds",
+            "rustfs_s3_http_entry_to_dispatch_duration_seconds",
+            "rustfs_io_get_object_shard_read_duration_seconds",
+            "rustfs_io_get_object_shard_bitrot_verify_duration_seconds",
+            "rustfs_delete_tail_activity_duration_seconds",
+            "rustfs_local_walk_duration_seconds",
+            "rustfs_scanner_cache_save_duration_seconds",
+        ] {
+            assert_eq!(duration_histogram_buckets(name), Some(DEFAULT_RUSTFS_SECONDS_HISTOGRAM_BUCKETS));
+        }
+        for name in [
             "rustfs_io_get_object_response_size_bytes",
             "rustfs_io_get_object_local_batch_shards",
             "rustfs_object_lock_diag_slow_acquire_total",
             "rustfs_object_lock_diag_acquire_duration_seconds_bucket",
             "rustfs_http_server_response_body_chunk_size_bytes",
+            "process_cpu_seconds",
         ] {
             assert!(duration_histogram_buckets(name).is_none());
         }
@@ -1319,6 +1376,91 @@ mod tests {
         }
         assert_eq!(checked, 5, "lock and internode duration histograms were exported");
         provider.shutdown().expect("stop lock histogram test provider");
+    }
+
+    #[test]
+    fn test_byte_size_histogram_metric_match_is_scoped() {
+        assert!(BYTE_SIZE_HISTOGRAM_BUCKETS.windows(2).all(|pair| pair[0] < pair[1]));
+        for name in [
+            "rustfs_s3_put_object_size_bytes",
+            "rustfs_http_server_response_body_chunk_size_bytes",
+            "rustfs_system_network_internode_operation_payload_bytes",
+        ] {
+            assert_eq!(byte_size_histogram_buckets(name), Some(BYTE_SIZE_HISTOGRAM_BUCKETS));
+        }
+        for name in [
+            "rustfs_io_get_object_request_duration_seconds",
+            "rustfs_io_get_object_local_batch_shards",
+            "rustfs_s3_put_object_size_bytes_bucket",
+            "process_resident_memory_bytes",
+        ] {
+            assert!(byte_size_histogram_buckets(name).is_none());
+        }
+    }
+
+    #[test]
+    fn byte_size_histograms_export_kib_to_gib_buckets() {
+        use metrics::Recorder as _;
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter,
+            data::{AggregatedMetrics, MetricData},
+        };
+
+        let exporter = InMemoryMetricExporter::default();
+        let reader = PeriodicReader::builder(exporter.clone())
+            .with_interval(Duration::from_secs(60))
+            .build();
+        let (provider, recorder) = Recorder::builder("byte-size-histogram-test")
+            .with_meter_provider(|builder| builder.with_reader(reader).with_view(duration_histogram_view))
+            .build();
+        let metadata = metrics::Metadata::new(module_path!(), metrics::Level::INFO, None);
+        let names = [
+            "rustfs_s3_put_object_size_bytes",
+            "rustfs_s3_get_object_size_bytes",
+            "rustfs_http_server_request_body_size_bytes",
+        ];
+        for name in names {
+            let histogram = recorder.register_histogram(&metrics::Key::from_name(name), &metadata);
+            for bytes in [512.0, 1_048_576.0, 5.0 * 1_048_576.0] {
+                histogram.record(bytes);
+            }
+        }
+        provider.force_flush().expect("export byte-size observations");
+        let exported = exporter.get_finished_metrics().expect("read exported byte-size histograms");
+        let mut checked = 0;
+        for metric in exported
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+        {
+            if !names.contains(&metric.name()) {
+                continue;
+            }
+            let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+                panic!("byte size must export as an f64 histogram");
+            };
+            let points: Vec<_> = histogram.data_points().collect();
+            assert_eq!(points.len(), 1, "one time series for each byte-size instrument");
+            let point = points[0];
+            assert_eq!(point.count(), 3, "all observations reach the exporter");
+            let counts: Vec<_> = point.bucket_counts().collect();
+            assert_eq!(
+                counts.last(),
+                Some(&0),
+                "{}: observations do not fall into the overflow bucket",
+                metric.name()
+            );
+            let occupied: Vec<_> = point.bounds().zip(counts).filter(|(_, count)| *count != 0).collect();
+            assert_eq!(
+                occupied,
+                [(1024.0, 1), (1_048_576.0, 1), (16_777_216.0, 1)],
+                "{}: KiB and MiB sizes remain distinct",
+                metric.name()
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, names.len(), "byte-size histograms were exported");
+        provider.shutdown().expect("stop byte-size histogram test provider");
     }
 
     #[test]

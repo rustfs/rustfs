@@ -36,6 +36,7 @@ use crate::{
     },
     server::ADMIN_PREFIX,
 };
+use futures::future::BoxFuture;
 use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, StatusCode};
 use hyper::Method;
@@ -155,181 +156,183 @@ fn checked_versioning_xml(validated: &VersioningConfiguration, raw: Vec<u8>) -> 
 /// exported configuration — a fabricated default here would reach an importer
 /// as a real one — and its variant tells the caller whether the failure belongs
 /// to the stored bytes or to this build's own output; see [`ExportConfigError`].
-async fn exported_bucket_config(bucket: &str, conf: &str) -> Result<Option<Vec<u8>>, ExportConfigError> {
-    match conf {
-        BUCKET_POLICY_CONFIG => {
-            let config: BucketPolicy = match metadata_sys::get_bucket_policy(bucket).await {
-                Ok((res, _)) => res,
-                Err(e) => {
-                    if e == StorageError::ConfigNotFound {
-                        return Ok(None);
+fn exported_bucket_config<'a>(bucket: &'a str, conf: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ExportConfigError>> {
+    Box::pin(async move {
+        match conf {
+            BUCKET_POLICY_CONFIG => {
+                let config: BucketPolicy = match metadata_sys::get_bucket_policy(bucket).await {
+                    Ok((res, _)) => res,
+                    Err(e) => {
+                        if e == StorageError::ConfigNotFound {
+                            return Ok(None);
+                        }
+                        return Err(ExportConfigError::unreadable(format!("failed to load bucket metadata: {e}")));
                     }
-                    return Err(ExportConfigError::unreadable(format!("failed to load bucket metadata: {e}")));
-                }
-            };
-            let config_json = serde_json::to_vec(&config)
-                .map_err(|e| ExportConfigError::internal(format!("failed to serialize config: {e}")))?;
-            Ok(Some(config_json))
-        }
-        BUCKET_NOTIFICATION_CONFIG => {
-            let metadata = metadata_sys::get(bucket)
-                .await
-                .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?;
-            if metadata.notification_config_xml.is_empty() {
-                return Ok(None);
+                };
+                let config_json = serde_json::to_vec(&config)
+                    .map_err(|e| ExportConfigError::internal(format!("failed to serialize config: {e}")))?;
+                Ok(Some(config_json))
             }
-            let config = metadata
-                .notification_config
-                .as_ref()
-                .ok_or_else(|| ExportConfigError::unreadable("persisted bucket notification configuration is invalid"))?;
-            let config_xml = checked_raw_xml(
-                config,
-                metadata.notification_config_xml.clone(),
-                deserialize::<PersistedNotificationConfiguration>,
-            )?;
-            Ok(Some(config_xml))
-        }
-        BUCKET_LIFECYCLE_CONFIG => {
-            let metadata = metadata_sys::get(bucket)
-                .await
-                .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?;
-            if metadata.lifecycle_config_xml.is_empty() {
-                return Ok(None);
+            BUCKET_NOTIFICATION_CONFIG => {
+                let metadata = metadata_sys::get(bucket)
+                    .await
+                    .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?;
+                if metadata.notification_config_xml.is_empty() {
+                    return Ok(None);
+                }
+                let config = metadata
+                    .notification_config
+                    .as_ref()
+                    .ok_or_else(|| ExportConfigError::unreadable("persisted bucket notification configuration is invalid"))?;
+                let config_xml = checked_raw_xml(
+                    config,
+                    metadata.notification_config_xml.clone(),
+                    deserialize::<PersistedNotificationConfiguration>,
+                )?;
+                Ok(Some(config_xml))
             }
-            let config = metadata
-                .lifecycle_config
-                .as_ref()
-                .ok_or_else(|| ExportConfigError::unreadable("persisted bucket lifecycle configuration is invalid"))?;
-            let config_xml = checked_raw_xml(
-                config,
-                metadata.lifecycle_config_xml.clone(),
-                deserialize::<PersistedLifecycleConfiguration>,
-            )?;
-            Ok(Some(config_xml))
-        }
-        BUCKET_TAGGING_CONFIG => {
-            let metadata = metadata_sys::get(bucket)
-                .await
-                .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?;
-            if metadata.tagging_config_xml.is_empty() {
-                return Ok(None);
+            BUCKET_LIFECYCLE_CONFIG => {
+                let metadata = metadata_sys::get(bucket)
+                    .await
+                    .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?;
+                if metadata.lifecycle_config_xml.is_empty() {
+                    return Ok(None);
+                }
+                let config = metadata
+                    .lifecycle_config
+                    .as_ref()
+                    .ok_or_else(|| ExportConfigError::unreadable("persisted bucket lifecycle configuration is invalid"))?;
+                let config_xml = checked_raw_xml(
+                    config,
+                    metadata.lifecycle_config_xml.clone(),
+                    deserialize::<PersistedLifecycleConfiguration>,
+                )?;
+                Ok(Some(config_xml))
             }
-            let config = metadata
-                .tagging_config
-                .as_ref()
-                .ok_or_else(|| ExportConfigError::unreadable("persisted bucket tagging configuration is invalid"))?;
-            let config_xml = checked_raw_xml(config, metadata.tagging_config_xml.clone(), deserialize::<Tagging>)?;
-            Ok(Some(config_xml))
-        }
-        BUCKET_QUOTA_CONFIG_FILE => {
-            let config: BucketQuota = match metadata_sys::get_quota_config(bucket).await {
-                Ok((res, _)) => res,
-                Err(e) => {
-                    if e == StorageError::ConfigNotFound {
-                        return Ok(None);
-                    }
-                    return Err(ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")));
+            BUCKET_TAGGING_CONFIG => {
+                let metadata = metadata_sys::get(bucket)
+                    .await
+                    .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?;
+                if metadata.tagging_config_xml.is_empty() {
+                    return Ok(None);
                 }
-            };
-            let config_json =
-                serde_json::to_vec(&config).map_err(|e| ExportConfigError::internal(format!("serialize config failed: {e}")))?;
-
-            Ok(Some(config_json))
-        }
-        OBJECT_LOCK_CONFIG => {
-            let config = match metadata_sys::get_object_lock_config(bucket).await {
-                Ok((res, _)) => res,
-                Err(e) => {
-                    if e == StorageError::ConfigNotFound {
-                        return Ok(None);
+                let config = metadata
+                    .tagging_config
+                    .as_ref()
+                    .ok_or_else(|| ExportConfigError::unreadable("persisted bucket tagging configuration is invalid"))?;
+                let config_xml = checked_raw_xml(config, metadata.tagging_config_xml.clone(), deserialize::<Tagging>)?;
+                Ok(Some(config_xml))
+            }
+            BUCKET_QUOTA_CONFIG_FILE => {
+                let config: BucketQuota = match metadata_sys::get_quota_config(bucket).await {
+                    Ok((res, _)) => res,
+                    Err(e) => {
+                        if e == StorageError::ConfigNotFound {
+                            return Ok(None);
+                        }
+                        return Err(ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")));
                     }
-                    return Err(ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")));
-                }
-            };
-            let raw_config = metadata_sys::get(bucket)
-                .await
-                .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?
-                .object_lock_config_xml
-                .clone();
-            let config_xml = checked_raw_xml(&config, raw_config, deserialize::<ObjectLockConfiguration>)?;
+                };
+                let config_json = serde_json::to_vec(&config)
+                    .map_err(|e| ExportConfigError::internal(format!("serialize config failed: {e}")))?;
 
-            Ok(Some(config_xml))
-        }
-        BUCKET_SSECONFIG => {
-            let config = match metadata_sys::get_sse_config(bucket).await {
-                Ok((res, _)) => res,
-                Err(e) => {
-                    if e == StorageError::ConfigNotFound {
-                        return Ok(None);
+                Ok(Some(config_json))
+            }
+            OBJECT_LOCK_CONFIG => {
+                let config = match metadata_sys::get_object_lock_config(bucket).await {
+                    Ok((res, _)) => res,
+                    Err(e) => {
+                        if e == StorageError::ConfigNotFound {
+                            return Ok(None);
+                        }
+                        return Err(ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")));
                     }
-                    return Err(ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")));
-                }
-            };
-            let raw_config = metadata_sys::get(bucket)
-                .await
-                .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?
-                .encryption_config_xml
-                .clone();
-            let config_xml = checked_raw_xml(&config, raw_config, deserialize::<ServerSideEncryptionConfiguration>)?;
+                };
+                let raw_config = metadata_sys::get(bucket)
+                    .await
+                    .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?
+                    .object_lock_config_xml
+                    .clone();
+                let config_xml = checked_raw_xml(&config, raw_config, deserialize::<ObjectLockConfiguration>)?;
 
-            Ok(Some(config_xml))
-        }
-        BUCKET_VERSIONING_CONFIG => {
-            let config = match metadata_sys::get_versioning_config(bucket).await {
-                Ok((res, _)) => res,
-                Err(e) => {
-                    if e == StorageError::ConfigNotFound {
-                        return Ok(None);
+                Ok(Some(config_xml))
+            }
+            BUCKET_SSECONFIG => {
+                let config = match metadata_sys::get_sse_config(bucket).await {
+                    Ok((res, _)) => res,
+                    Err(e) => {
+                        if e == StorageError::ConfigNotFound {
+                            return Ok(None);
+                        }
+                        return Err(ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")));
                     }
-                    return Err(ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")));
-                }
-            };
-            let raw_config = metadata_sys::get(bucket)
-                .await
-                .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?
-                .versioning_config_xml
-                .clone();
-            let config_xml = checked_versioning_xml(&config, raw_config)?;
+                };
+                let raw_config = metadata_sys::get(bucket)
+                    .await
+                    .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?
+                    .encryption_config_xml
+                    .clone();
+                let config_xml = checked_raw_xml(&config, raw_config, deserialize::<ServerSideEncryptionConfiguration>)?;
 
-            Ok(Some(config_xml))
-        }
-        BUCKET_REPLICATION_CONFIG => {
-            let config = match metadata_sys::get_replication_config(bucket).await {
-                Ok((res, _)) => res,
-                Err(e) => {
-                    if e == StorageError::ConfigNotFound {
-                        return Ok(None);
+                Ok(Some(config_xml))
+            }
+            BUCKET_VERSIONING_CONFIG => {
+                let config = match metadata_sys::get_versioning_config(bucket).await {
+                    Ok((res, _)) => res,
+                    Err(e) => {
+                        if e == StorageError::ConfigNotFound {
+                            return Ok(None);
+                        }
+                        return Err(ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")));
                     }
-                    return Err(ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")));
-                }
-            };
-            let raw_config = metadata_sys::get(bucket)
-                .await
-                .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?
-                .replication_config_xml
-                .clone();
-            let config_xml = checked_raw_xml(&config, raw_config, deserialize::<PersistedReplicationConfiguration>)?;
+                };
+                let raw_config = metadata_sys::get(bucket)
+                    .await
+                    .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?
+                    .versioning_config_xml
+                    .clone();
+                let config_xml = checked_versioning_xml(&config, raw_config)?;
 
-            Ok(Some(config_xml))
-        }
-        BUCKET_TARGETS_FILE => {
-            let config: BucketTargets = match metadata_sys::get_bucket_targets_config(bucket).await {
-                Ok(res) => res,
-                Err(e) => {
-                    if e == StorageError::ConfigNotFound {
-                        return Ok(None);
+                Ok(Some(config_xml))
+            }
+            BUCKET_REPLICATION_CONFIG => {
+                let config = match metadata_sys::get_replication_config(bucket).await {
+                    Ok((res, _)) => res,
+                    Err(e) => {
+                        if e == StorageError::ConfigNotFound {
+                            return Ok(None);
+                        }
+                        return Err(ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")));
                     }
-                    return Err(ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")));
-                }
-            };
+                };
+                let raw_config = metadata_sys::get(bucket)
+                    .await
+                    .map_err(|e| ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")))?
+                    .replication_config_xml
+                    .clone();
+                let config_xml = checked_raw_xml(&config, raw_config, deserialize::<PersistedReplicationConfiguration>)?;
 
-            let config_json = serde_json::to_vec(&config.redacted_credentials())
-                .map_err(|e| ExportConfigError::internal(format!("serialize config failed: {e}")))?;
+                Ok(Some(config_xml))
+            }
+            BUCKET_TARGETS_FILE => {
+                let config: BucketTargets = match metadata_sys::get_bucket_targets_config(bucket).await {
+                    Ok(res) => res,
+                    Err(e) => {
+                        if e == StorageError::ConfigNotFound {
+                            return Ok(None);
+                        }
+                        return Err(ExportConfigError::unreadable(format!("get bucket metadata failed: {e}")));
+                    }
+                };
 
-            Ok(Some(config_json))
+                let config_json = serde_json::to_vec(&config.redacted_credentials())
+                    .map_err(|e| ExportConfigError::internal(format!("serialize config failed: {e}")))?;
+
+                Ok(Some(config_json))
+            }
+            _ => Ok(None),
         }
-        _ => Ok(None),
-    }
+    })
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -399,6 +402,12 @@ impl Operation for ExportBucketMetadata {
                 .await
                 .map_err(|e| s3_error!(InternalError, "failed to list buckets: {e}"))?
         } else {
+            if BucketMetadata::is_canonical_vector_storage_bucket_id(&query.bucket) {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "vector storage buckets are not managed via S3 bucket metadata export"
+                ));
+            }
             let bucket = store
                 .get_bucket_info(&query.bucket, &BucketOptions::default())
                 .await
@@ -410,6 +419,9 @@ impl Operation for ExportBucketMetadata {
         let mut errors = Vec::new();
 
         for bucket in buckets {
+            if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                continue;
+            }
             for &conf in BUCKET_METADATA_CONFIG_FILES {
                 let conf_path = path_join_buf(&[bucket.name.as_str(), conf]);
                 let config = match exported_bucket_config(&bucket.name, conf).await {
@@ -537,14 +549,17 @@ impl Operation for ImportBucketMetadata {
         .map_err(|e| s3_error!(InternalError, "bucket metadata import decompression task failed: {e}"))??;
 
         let durable_quota_import = imported_quota_requires_fleet_proof(&file_contents)?;
-        let quota_fleet_proof =
-            if durable_quota_import {
-                Some(crate::admin::storage_api::acquire_cross_pool_fence_fleet_proof().ok_or_else(|| {
-                    s3_error!(ServiceUnavailable, "durable quota capability is not confirmed across the cluster")
-                })?)
-            } else {
-                None
-            };
+        let quota_fleet_proof = if durable_quota_import {
+            Some(
+                crate::admin::storage_api::acquire_or_probe_cross_pool_fence_fleet_proof()
+                    .await
+                    .ok_or_else(|| {
+                        s3_error!(ServiceUnavailable, "durable quota capability is not confirmed across the cluster")
+                    })?,
+            )
+        } else {
+            None
+        };
 
         // Extract bucket names
         let mut bucket_names = Vec::new();
@@ -565,6 +580,9 @@ impl Operation for ImportBucketMetadata {
             }
 
             let bucket_name = file_path_split[0].to_string();
+            if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket_name) {
+                continue;
+            }
             if !bucket_names.contains(&bucket_name) {
                 bucket_names.push(bucket_name);
             }
@@ -628,6 +646,9 @@ impl Operation for ImportBucketMetadata {
             }
 
             let bucket_name = file_path_split[0];
+            if BucketMetadata::is_canonical_vector_storage_bucket_id(bucket_name) {
+                continue;
+            }
             let conf_name = file_path_split[1];
 
             // create bucket if not exists
@@ -904,9 +925,12 @@ fn imported_quota_requires_fleet_proof(file_contents: &[(String, Vec<u8>)]) -> S
     let mut durable = false;
     for (file_path, content) in file_contents {
         let mut parts = file_path.split(SLASH_SEPARATOR);
-        let Some(_bucket) = parts.next() else {
+        let Some(bucket) = parts.next() else {
             continue;
         };
+        if BucketMetadata::is_canonical_vector_storage_bucket_id(bucket) {
+            continue;
+        }
         if parts.next() != Some(BUCKET_QUOTA_CONFIG_FILE) {
             continue;
         }
@@ -1119,6 +1143,16 @@ mod import_expansion_tests {
         writer.finish().expect("finish test archive").into_inner()
     }
 
+    fn build_zip_with_compression(entries: &[(&str, &[u8])], method: zip::CompressionMethod) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(method);
+        for (name, payload) in entries {
+            writer.start_file(*name, options).expect("start test archive entry");
+            writer.write_all(payload).expect("write test archive entry");
+        }
+        writer.finish().expect("finish test archive").into_inner()
+    }
+
     #[test]
     fn import_member_read_enforces_per_member_and_shared_archive_budgets() {
         let oversized = vec![b'a'; 1024];
@@ -1164,6 +1198,26 @@ mod import_expansion_tests {
             .expect("member exactly matching both limits must be accepted");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].1.len(), EXPANDED_SIZE);
+    }
+
+    #[test]
+    fn bucket_metadata_import_archive_reads_supported_compression_methods_byte_for_byte() {
+        let path = format!("demo/{BUCKET_VERSIONING_CONFIG}");
+        let versioning = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+        for method in [
+            zip::CompressionMethod::Bzip2,
+            zip::CompressionMethod::Stored,
+            zip::CompressionMethod::Deflated,
+        ] {
+            let archive = build_zip_with_compression(&[(&path, versioning)], method);
+            let entries = read_bucket_metadata_import_archive(
+                &archive,
+                MAX_BUCKET_METADATA_IMPORT_MEMBER_SIZE,
+                MAX_BUCKET_METADATA_IMPORT_EXPANDED_SIZE,
+            )
+            .expect("bucket metadata import should decode supported ZIP compression methods");
+            assert_eq!(entries, vec![(path.clone(), versioning.to_vec())], "compression {method:?}");
+        }
     }
 
     #[test]
@@ -1647,6 +1701,15 @@ mod import_persist_tests {
             serde_json::to_vec(&BucketQuota::new(Some(1024))).expect("durable quota should encode"),
         )];
         assert!(imported_quota_requires_fleet_proof(&durable).expect("durable quota should pass preflight"));
+
+        let skipped_vector = vec![(
+            format!("rustfs-v-0123456789abcdef0123456789abcdef/{BUCKET_QUOTA_CONFIG_FILE}"),
+            serde_json::to_vec(&BucketQuota::new_sharded(1024)).expect("sharded vector quota should encode"),
+        )];
+        assert!(
+            !imported_quota_requires_fleet_proof(&skipped_vector)
+                .expect("canonical vector storage buckets are skipped during S3 bucket-meta import")
+        );
     }
 }
 

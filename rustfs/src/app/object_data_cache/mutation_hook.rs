@@ -23,7 +23,7 @@ use crate::app::object_data_cache::ObjectDataCacheAdapter;
 use crate::storage::storage_api::ecstore_object::{
     ObjectMutationHook, register_object_mutation_hook, unregister_object_mutation_hook,
 };
-use rustfs_object_data_cache::{ObjectDataCacheIdentity, ObjectDataCacheInvalidationReason};
+use rustfs_object_data_cache::ObjectDataCacheInvalidationReason;
 use std::sync::Arc;
 
 /// Adapter-backed implementation of ecstore's object mutation hook.
@@ -46,10 +46,7 @@ impl ObjectMutationHook for ObjectDataCacheMutationHook {
     async fn after_object_mutation(&self, bucket: &str, object: &str) {
         let _ = self
             .adapter
-            .invalidate_object(
-                ObjectDataCacheIdentity::new(bucket, object),
-                ObjectDataCacheInvalidationReason::AfterLifecycleExpiry,
-            )
+            .invalidate_object(bucket, object, ObjectDataCacheInvalidationReason::AfterLifecycleExpiry)
             .await;
     }
 }

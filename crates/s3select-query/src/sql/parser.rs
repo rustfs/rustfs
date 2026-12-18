@@ -24,7 +24,9 @@ use rustfs_s3select_api::{
     QueryError,
     query::{
         ast::ExtStatement,
-        parser::{Parser as RustFsParser, validate_compound_identifier_depth, validate_set_operator_budget},
+        parser::{
+            Parser as RustFsParser, SELECT_SQL_RECURSION_LIMIT, validate_compound_identifier_depth, validate_set_operator_budget,
+        },
     },
 };
 
@@ -68,7 +70,9 @@ impl<'a> ExtParser<'a> {
         validate_projection_width(&tokens)?;
         rewrite_source_object_wildcards(&mut tokens);
         Ok(ExtParser {
-            parser: Parser::new(dialect).with_tokens(tokens),
+            parser: Parser::new(dialect)
+                .with_tokens(tokens)
+                .with_recursion_limit(SELECT_SQL_RECURSION_LIMIT),
         })
     }
 
@@ -388,6 +392,7 @@ mod tests {
             or_chain(4096),
             is_null_chain(4096),
             union_chain(10_000),
+            format!("SELECT {}1{} FROM S3Object", "(".repeat(96), ")".repeat(96)),
         ] {
             assert!(sql.len() <= MAX_SQL_EXPRESSION_BYTES, "test SQL must exercise parser, not byte cap");
             let result = std::thread::Builder::new()

@@ -43,6 +43,7 @@ use crate::admin::utils::is_compat_admin_request;
 use crate::runtime_capabilities::{EndpointTopologySnapshotProvider, RustFsObservabilitySnapshotProvider};
 use crate::server::ADMIN_PREFIX;
 use crate::workload_admission::workload_admission_registry_snapshot;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
@@ -435,24 +436,25 @@ struct ServerInfoResponse {
 struct StorageInfoResponse {
     info: StorageInfo,
     admin_discovery: SystemAdminDiscovery,
-    backend: StorageInfoDriveCounts,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StorageInfoDriveCounts {
-    online_disks: usize,
-    offline_disks: usize,
-    unknown_disks: usize,
+    backend: rustfs_madmin::ErasureBackend,
 }
 
 impl StorageInfoResponse {
     fn new(mut info: StorageInfo, admin_discovery: SystemAdminDiscovery) -> Self {
         let (online, offline, unknown) = get_online_offline_disks_stats(&info.disks);
-        let backend = StorageInfoDriveCounts {
+        let backend_type = match info.backend.backend_type {
+            rustfs_madmin::BackendByte::FS => rustfs_madmin::BackendType::FsType,
+            rustfs_madmin::BackendByte::Erasure | rustfs_madmin::BackendByte::Unknown => rustfs_madmin::BackendType::ErasureType,
+        };
+        let backend = rustfs_madmin::ErasureBackend {
+            backend_type,
             online_disks: online.sum(),
             offline_disks: offline.sum(),
             unknown_disks: unknown.sum(),
+            standard_sc_parity: info.backend.standard_sc_parity,
+            rr_sc_parity: info.backend.rr_sc_parity,
+            total_sets: info.backend.total_sets.clone(),
+            drives_per_set: info.backend.drives_per_set.clone(),
         };
         info.backend.online_disks = online;
         info.backend.offline_disks = offline;
@@ -483,7 +485,8 @@ fn server_info_inventory_requested(uri: &http::Uri) -> bool {
 }
 
 /// Same split as [`encode_server_info_response`]: madmin decodes `StorageInfo`
-/// from the bare body.
+/// from the bare body, while `/rustfs/admin/v3/storageinfo` exposes the envelope
+/// alongside a top-level `backend` summary for direct health probes.
 fn encode_storage_info_response(path: &str, response: &StorageInfoResponse) -> serde_json::Result<Vec<u8>> {
     if is_compat_admin_request(path) {
         serde_json::to_vec(&response.info)
@@ -1052,44 +1055,46 @@ impl StorageClassCapabilities {
 
 pub struct RuntimeCapabilitiesHandler {}
 
-pub(crate) async fn build_runtime_capabilities_response()
--> Result<RuntimeCapabilitiesResponse, crate::admin::storage_api::cluster::CapabilitySnapshotError> {
-    let usecase = default_admin_usecase();
-    let observability_provider = RustFsObservabilitySnapshotProvider;
-    let observability = observability_provider.observability_snapshot().await?;
-    let workload_admission = workload_admission_registry_snapshot();
-    let cluster_snapshot_discovery = cluster_snapshot::build_cluster_snapshot_discovery_response().await;
-    let local_drive_count = crate::storage::all_local_disk().await.len();
+pub(crate) fn build_runtime_capabilities_response()
+-> BoxFuture<'static, Result<RuntimeCapabilitiesResponse, crate::admin::storage_api::cluster::CapabilitySnapshotError>> {
+    Box::pin(async move {
+        let usecase = default_admin_usecase();
+        let observability_provider = RustFsObservabilitySnapshotProvider;
+        let observability = observability_provider.observability_snapshot().await?;
+        let workload_admission = workload_admission_registry_snapshot();
+        let cluster_snapshot_discovery = cluster_snapshot::build_cluster_snapshot_discovery_response().await;
+        let local_drive_count = crate::storage::all_local_disk().await.len();
 
-    let (topology, topology_status) = if let Some(endpoint_pools) = current_endpoints_handle() {
-        let topology_provider = EndpointTopologySnapshotProvider::new(endpoint_pools);
-        let topology = topology_provider.topology_snapshot().await?;
-        (Some(topology), CapabilityStatus::supported())
-    } else {
-        (None, CapabilityStatus::unknown().with_reason(TOPOLOGY_SNAPSHOT_NOT_AVAILABLE))
-    };
-    let summary = build_runtime_capabilities_summary(
-        &observability,
-        topology.as_ref(),
-        &topology_status,
-        cluster_snapshot_discovery.summary.as_ref(),
-    );
+        let (topology, topology_status) = if let Some(endpoint_pools) = current_endpoints_handle() {
+            let topology_provider = EndpointTopologySnapshotProvider::new(endpoint_pools);
+            let topology = topology_provider.topology_snapshot().await?;
+            (Some(topology), CapabilityStatus::supported())
+        } else {
+            (None, CapabilityStatus::unknown().with_reason(TOPOLOGY_SNAPSHOT_NOT_AVAILABLE))
+        };
+        let summary = build_runtime_capabilities_summary(
+            &observability,
+            topology.as_ref(),
+            &topology_status,
+            cluster_snapshot_discovery.summary.as_ref(),
+        );
 
-    Ok(RuntimeCapabilitiesResponse {
-        summary,
-        advertised: advertised_admin_capabilities(),
-        replication: ReplicationCapabilities::current(),
-        manual_transition_jobs: ManualTransitionJobCapabilities::current(),
-        diagnostic_probes: DiagnosticProbeCapabilities::current(),
-        inspect_archive: super::inspect_archive::InspectArchiveCapability::current(local_drive_count),
-        storage_classes: StorageClassCapabilities::current(),
-        site_replication_repair: SiteReplicationRepairCapabilities::current(),
-        cluster_snapshot_path: usecase.cluster_snapshot_route().to_string(),
-        cluster_snapshot_summary: cluster_snapshot_discovery.summary,
-        observability,
-        workload_admission,
-        topology,
-        topology_status,
+        Ok(RuntimeCapabilitiesResponse {
+            summary,
+            advertised: advertised_admin_capabilities(),
+            replication: ReplicationCapabilities::current(),
+            manual_transition_jobs: ManualTransitionJobCapabilities::current(),
+            diagnostic_probes: DiagnosticProbeCapabilities::current(),
+            inspect_archive: super::inspect_archive::InspectArchiveCapability::current(local_drive_count),
+            storage_classes: StorageClassCapabilities::current(),
+            site_replication_repair: SiteReplicationRepairCapabilities::current(),
+            cluster_snapshot_path: usecase.cluster_snapshot_route().to_string(),
+            cluster_snapshot_summary: cluster_snapshot_discovery.summary,
+            observability,
+            workload_admission,
+            topology,
+            topology_status,
+        })
     })
 }
 
@@ -2021,6 +2026,14 @@ mod tests {
                 ..Default::default()
             })
             .collect(),
+            backend: rustfs_madmin::BackendInfo {
+                backend_type: rustfs_madmin::BackendByte::Erasure,
+                standard_sc_parity: Some(2),
+                rr_sc_parity: Some(2),
+                total_sets: vec![1],
+                drives_per_set: vec![4],
+                ..Default::default()
+            },
             ..Default::default()
         };
         let discovery = || system_admin_discovery(&DefaultAdminUsecase::without_context());
@@ -2039,18 +2052,28 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
         assert!(value["info"]["disks"].is_array(), "RustFS body must keep the envelope: {value}");
         assert_eq!(value["admin_discovery"]["clusterSnapshot"], "/rustfs/admin/v4/cluster/snapshot");
+        assert_eq!(value["backend"]["backendType"], "Erasure");
         assert_eq!(value["backend"]["onlineDisks"], 1);
         assert_eq!(value["backend"]["offlineDisks"], 1);
         assert_eq!(value["backend"]["unknownDisks"], 1);
 
         info.disks[1].state = info.disks[0].state.clone();
-        let healed = super::StorageInfoResponse::new(info, discovery());
+        let healed = super::StorageInfoResponse::new(info.clone(), discovery());
         let body = super::encode_storage_info_response("/rustfs/admin/v3/storageinfo", &healed)
             .expect("recovered storage info should encode");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
         assert_eq!(value["backend"]["onlineDisks"], 2);
         assert_eq!(value["backend"]["offlineDisks"], 0);
         assert_eq!(value["backend"]["unknownDisks"], 1);
+
+        info.disks[2].state = info.disks[0].state.clone();
+        let fully_recovered = super::StorageInfoResponse::new(info, discovery());
+        let body = super::encode_storage_info_response("/rustfs/admin/v3/storageinfo", &fully_recovered)
+            .expect("fully recovered storage info should encode");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
+        assert_eq!(value["backend"]["onlineDisks"], 3);
+        assert_eq!(value["backend"]["offlineDisks"], 0);
+        assert_eq!(value["backend"]["unknownDisks"], 0);
     }
 
     #[test]

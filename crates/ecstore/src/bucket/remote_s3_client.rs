@@ -175,12 +175,23 @@ pub struct RemoteS3EndpointSpec {
 }
 
 impl RemoteS3EndpointSpec {
-    /// Full endpoint URL (`scheme://host[:port]`) as handed to the SDK.
+    /// Full endpoint URL (`scheme://host[:port]`) in its configured form.
+    ///
+    /// Replication destination identity (fingerprints persisted with retry
+    /// records) is derived from this form, so it keeps an explicit
+    /// scheme-default port. The SDK receives the parsed form instead; see
+    /// `sdk_endpoint_url`.
     pub fn endpoint_url(&self) -> String {
+        let trimmed = self.endpoint.trim();
+        if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            return trimmed.to_string();
+        }
         if self.secure {
-            format!("https://{}", self.endpoint)
+            format!("https://{trimmed}")
         } else {
-            format!("http://{}", self.endpoint)
+            format!("http://{trimmed}")
         }
     }
 
@@ -430,11 +441,35 @@ pub async fn build_remote_s3_config(spec: &RemoteS3EndpointSpec) -> Result<aws_s
     };
     let creds = remote_sdk_credentials(credentials, SystemTime::now()).map_err(RemoteS3ClientError::Credentials)?;
 
-    let endpoint = spec.endpoint_url();
-    let parsed_endpoint = Url::parse(&endpoint).map_err(|err| RemoteS3ClientError::InvalidEndpoint(err.to_string()))?;
+    let parsed_endpoint = parse_endpoint_url(spec)?;
     validate_remote_endpoint(&parsed_endpoint).map_err(RemoteS3ClientError::EndpointNotAllowed)?;
     let dns_resolver = build_remote_endpoint_dns_resolver(&parsed_endpoint)?;
-    build_remote_s3_config_with_creds_and_resolver(spec, creds, dns_resolver).await
+    build_remote_s3_config_with_creds_and_resolver(spec, &parsed_endpoint, creds, dns_resolver).await
+}
+
+fn parse_endpoint_url(spec: &RemoteS3EndpointSpec) -> Result<Url, RemoteS3ClientError> {
+    Url::parse(&spec.endpoint_url()).map_err(|err| RemoteS3ClientError::InvalidEndpoint(err.to_string()))
+}
+
+/// The endpoint handed to the SDK: the parsed URL, which has no
+/// scheme-default port.
+///
+/// SigV4 signs the host without a scheme-default port, while HTTP/2 sends the
+/// request URI authority verbatim as `:authority`. A stored `host:443` passed
+/// through unchanged therefore reaches the target, or a proxy that forwards
+/// `:authority` as `Host`, as a host that no longer matches the signature.
+///
+/// Besides dropping the default port, `Url` lowercases the host, encodes IDN
+/// hosts as punycode, and normalizes IP literals and percent-encoding.
+fn sdk_endpoint_url(endpoint: &Url) -> String {
+    let rendered = endpoint.as_str();
+    // `Url` serializes an empty path as `/`; omit it so an endpoint without a
+    // path stays a bare `scheme://authority`, as configured.
+    if endpoint.path() == "/" && endpoint.query().is_none() && endpoint.fragment().is_none() {
+        rendered.strip_suffix('/').unwrap_or(rendered).to_owned()
+    } else {
+        rendered.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -446,15 +481,16 @@ async fn build_remote_s3_config_with_resolver(
         return Err(RemoteS3ClientError::MissingCredentials);
     };
     let creds = remote_sdk_credentials(credentials, SystemTime::now()).map_err(RemoteS3ClientError::Credentials)?;
-    build_remote_s3_config_with_creds_and_resolver(spec, creds, dns_resolver).await
+    build_remote_s3_config_with_creds_and_resolver(spec, &parse_endpoint_url(spec)?, creds, dns_resolver).await
 }
 
 async fn build_remote_s3_config_with_creds_and_resolver(
     spec: &RemoteS3EndpointSpec,
+    endpoint: &Url,
     creds: SdkCredentials,
     dns_resolver: OutboundDnsResolver,
 ) -> Result<aws_sdk_s3::config::Builder, RemoteS3ClientError> {
-    let endpoint = spec.endpoint_url();
+    let endpoint = sdk_endpoint_url(endpoint);
     let http_client = build_aws_s3_http_client_for_spec_with_resolver(spec, dns_resolver).await?;
 
     let mut config_builder = S3Config::builder()
@@ -581,12 +617,6 @@ where
     }
 }
 
-pub(crate) fn ensure_rustls_crypto_provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    }
-}
-
 /// Env opt-in that re-enables loopback replication targets. Loopback (`127.0.0.1`,
 /// `::1`, `localhost`) is a classic SSRF vector and stays rejected by default, but
 /// single-host multi-instance dev setups and the e2e harness legitimately replicate
@@ -618,11 +648,44 @@ pub(crate) fn replication_request_checksum_calculation() -> RequestChecksumCalcu
     }
 }
 
+fn url_matches_cluster_peer_pools(url: &Url, pools: &crate::layout::endpoints::EndpointServerPools) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback());
+    if is_loopback {
+        return false;
+    }
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    let scheme = url.scheme();
+    pools.0.iter().any(|pool| {
+        pool.endpoints.as_ref().iter().any(|ep| {
+            ep.url.scheme().eq_ignore_ascii_case(scheme)
+                && ep
+                    .url
+                    .host_str()
+                    .is_some_and(|peer_host| peer_host.eq_ignore_ascii_case(host))
+                && ep.url.port_or_known_default() == Some(port)
+        })
+    })
+}
+
+pub(crate) fn url_matches_configured_cluster_peer(url: &Url) -> bool {
+    let Some(pools) = crate::runtime::global::get_global_endpoints_opt() else {
+        return false;
+    };
+    url_matches_cluster_peer_pools(url, &pools)
+}
+
 /// Outbound gate for operator-configured remote endpoints (replication
 /// targets, on-demand migration sources). See
 /// `docs/operations/outbound-connection-policy.md`.
 pub fn validate_remote_endpoint(url: &Url) -> Result<(), OutboundUrlError> {
-    validate_remote_endpoint_inner(url, loopback_replication_targets_allowed())
+    validate_remote_endpoint_inner(url, loopback_replication_targets_allowed() || url_matches_configured_cluster_peer(url))
 }
 
 pub(crate) fn validate_remote_endpoint_inner(url: &Url, allow_loopback: bool) -> Result<(), OutboundUrlError> {
@@ -694,15 +757,18 @@ fn outbound_policy_error_to_remote_client_error(err: OutboundPolicyError) -> Rem
 /// storage endpoint (replication target or on-demand migration source).
 pub fn build_remote_endpoint_dns_resolver(url: &Url) -> Result<OutboundDnsResolver, RemoteS3ClientError> {
     OutboundPolicy::default()
-        .resolver_for_storage_endpoint(url, true, loopback_replication_targets_allowed())
+        .resolver_for_storage_endpoint(
+            url,
+            true,
+            loopback_replication_targets_allowed() || url_matches_configured_cluster_peer(url),
+        )
         .map_err(outbound_policy_error_to_remote_client_error)
 }
 
 #[cfg(test)]
 pub(crate) fn build_insecure_aws_s3_http_client() -> SharedHttpClient {
-    ensure_rustls_crypto_provider();
-
-    let tls_config = rustls::ClientConfig::builder()
+    let tls_config = rustfs_tls_runtime::client_config_builder()
+        .expect("test TLS provider")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier))
         .with_no_client_auth();
@@ -721,10 +787,11 @@ pub(crate) fn build_insecure_aws_s3_http_client() -> SharedHttpClient {
     http_client_fn(move |_settings, _components| connector.clone())
 }
 
-fn build_insecure_aws_s3_http_client_with_resolver(dns_resolver: OutboundDnsResolver) -> SharedHttpClient {
-    ensure_rustls_crypto_provider();
-
-    let tls_config = rustls::ClientConfig::builder()
+fn build_insecure_aws_s3_http_client_with_resolver(
+    dns_resolver: OutboundDnsResolver,
+) -> Result<SharedHttpClient, RemoteS3ClientError> {
+    let tls_config = rustfs_tls_runtime::client_config_builder()
+        .map_err(|error| RemoteS3ClientError::InvalidEndpoint(format!("cannot configure TLS client: {error}")))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier))
         .with_no_client_auth();
@@ -742,7 +809,7 @@ fn build_insecure_aws_s3_http_client_with_resolver(dns_resolver: OutboundDnsReso
     let client = client_builder.build(https);
     let connector = SharedHttpConnector::new(TargetHyperHttpConnector { client });
 
-    http_client_fn(move |_settings, _components| connector.clone())
+    Ok(http_client_fn(move |_settings, _components| connector.clone()))
 }
 
 fn validate_ca_pem_bundle(ca_cert_pem: &[u8]) -> Result<(), String> {
@@ -918,7 +985,7 @@ async fn build_aws_s3_http_client_for_spec_with_resolver(
     }
 
     if spec.skip_tls_verify {
-        return Ok(build_insecure_aws_s3_http_client_with_resolver(dns_resolver));
+        return build_insecure_aws_s3_http_client_with_resolver(dns_resolver);
     }
 
     if let Some(ca_cert_pem) = spec.custom_ca_pem() {
@@ -1431,6 +1498,74 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Debug)]
+    struct RecordingUriConnector {
+        request_uris: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SmithyHttpConnector for RecordingUriConnector {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            self.request_uris
+                .lock()
+                .expect("recorded URI lock should not be poisoned")
+                .push(request.uri().to_string());
+            HttpConnectorFuture::ready(Ok(HttpResponse::new(
+                SmithyStatusCode::try_from(200_u16).expect("200 should be a valid response status"),
+                SdkBody::empty(),
+            )))
+        }
+    }
+
+    // See `sdk_endpoint_url` for why a scheme-default port must not reach the wire.
+    #[tokio::test]
+    async fn sdk_requests_leave_scheme_default_port_implicit() {
+        for (endpoint, secure, expected_authority, expected_path) in [
+            ("remote.example.com:443", true, "remote.example.com", Some("/bucket/")),
+            ("https://remote.example.com:443", false, "remote.example.com", Some("/bucket/")),
+            ("remote.example.com:80", false, "remote.example.com", Some("/bucket/")),
+            ("remote.example.com", true, "remote.example.com", Some("/bucket/")),
+            ("remote.example.com:9443", true, "remote.example.com:9443", Some("/bucket/")),
+            ("remote.example.com:443", false, "remote.example.com:443", Some("/bucket/")),
+            ("remote.example.com:80", true, "remote.example.com:80", Some("/bucket/")),
+            ("[fd00::1]:443", true, "[fd00::1]", Some("/bucket/")),
+            // The SDK joins an endpoint path to the request path itself; only the
+            // authority is asserted for a path-bearing endpoint.
+            ("remote.example.com:443/prefix", true, "remote.example.com", None),
+        ] {
+            let request_uris = Arc::new(Mutex::new(Vec::new()));
+            let connector = SharedHttpConnector::new(RecordingUriConnector {
+                request_uris: Arc::clone(&request_uris),
+            });
+            let config = build_remote_s3_config(&spec(endpoint, secure))
+                .await
+                .expect("spec should build")
+                .http_client(http_client_fn(move |_settings, _components| connector.clone()))
+                .build();
+            S3Client::from_conf(config)
+                .head_bucket()
+                .bucket("bucket")
+                .send()
+                .await
+                .expect("recording connector should accept the request");
+
+            let recorded = request_uris.lock().expect("recorded URI lock should not be poisoned");
+            let uri: Uri = recorded[0].parse().expect("recorded request URI should parse");
+            assert_eq!(
+                uri.authority().map(|authority| authority.as_str()),
+                Some(expected_authority),
+                "endpoint {endpoint} (secure={secure}) sent {uri}"
+            );
+            if let Some(expected_path) = expected_path {
+                assert_eq!(uri.path(), expected_path, "endpoint {endpoint} (secure={secure}) sent {uri}");
+            }
+        }
+        assert_eq!(
+            spec("remote.example.com:443", true).endpoint_url(),
+            "https://remote.example.com:443",
+            "the configured form, and the destination identity derived from it, must not change"
+        );
+    }
+
     #[test]
     fn storage_dns_keeps_the_replication_loopback_setting_independent() {
         let host = "storage.example.test";
@@ -1596,5 +1731,73 @@ mod tests {
             find_outbound_dns_policy_rejection(&insecure_err).is_some(),
             "skip_tls_verify DNS rejection must remain in error chain: {insecure_err:?}"
         );
+    }
+
+    #[test]
+    fn configured_cluster_peer_matches_full_origin_not_just_hostname() {
+        use crate::layout::{
+            endpoint::Endpoint,
+            endpoints::{EndpointServerPools, Endpoints, PoolEndpoints},
+        };
+
+        let peer = Endpoint::try_from("http://node-a:9000/data1").expect("valid peer endpoint");
+        let pools = EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 1,
+            endpoints: Endpoints::from(vec![peer]),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]);
+
+        assert!(
+            url_matches_cluster_peer_pools(&Url::parse("http://node-a:9000").expect("valid url"), &pools),
+            "configured peer origin http://node-a:9000 must be allowed"
+        );
+        assert!(
+            url_matches_cluster_peer_pools(&Url::parse("HTTP://NODE-A:9000/bucket").expect("valid url"), &pools),
+            "case-insensitive scheme and host with matching port must be allowed"
+        );
+        assert!(
+            !url_matches_cluster_peer_pools(&Url::parse("http://node-a:8080").expect("valid url"), &pools),
+            "different port http://node-a:8080 on configured peer host must be rejected"
+        );
+        assert!(
+            !url_matches_cluster_peer_pools(&Url::parse("https://node-a:9000").expect("valid url"), &pools),
+            "different scheme https://node-a:9000 on configured peer host/port must be rejected"
+        );
+        assert!(
+            !url_matches_cluster_peer_pools(&Url::parse("http://node-b:9000").expect("valid url"), &pools),
+            "unconfigured host must be rejected"
+        );
+
+        let default_port_peer = Endpoint::try_from("http://node-c/data1").expect("valid default-port peer");
+        let loopback_peers = EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 4,
+            endpoints: Endpoints::from(vec![
+                default_port_peer,
+                Endpoint::try_from("http://localhost:9000/data1").expect("localhost peer"),
+                Endpoint::try_from("http://127.0.0.1:9000/data2").expect("ipv4 loopback peer"),
+                Endpoint::try_from("http://[::1]:9000/data3").expect("ipv6 loopback peer"),
+            ]),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]);
+        assert!(
+            url_matches_cluster_peer_pools(&Url::parse("http://node-c:80").expect("valid url"), &loopback_peers),
+            "explicit default port must match implicit default port for the same scheme"
+        );
+        assert!(
+            !url_matches_cluster_peer_pools(&Url::parse("https://node-c:443").expect("valid url"), &loopback_peers),
+            "https default port must not match http peer"
+        );
+        for loopback in ["http://localhost:9000", "http://127.0.0.1:9000", "http://[::1]:9000"] {
+            assert!(
+                !url_matches_cluster_peer_pools(&Url::parse(loopback).expect("valid loopback url"), &loopback_peers),
+                "loopback target {loopback} must never be implicitly allowed by peer list"
+            );
+        }
     }
 }

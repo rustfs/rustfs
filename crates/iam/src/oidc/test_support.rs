@@ -331,9 +331,8 @@ where
 }
 #[cfg(test)]
 pub(super) fn oidc_es256_key_and_jwk(kid: &str) -> (EncodingKey, serde_json::Value) {
-    let certified = rcgen::generate_simple_self_signed(vec![format!("{kid}.invalid")]).expect("OIDC signing key should generate");
-    let encoding_key =
-        EncodingKey::from_ec_pem(certified.signing_key.serialize_pem().as_bytes()).expect("OIDC signing key should encode");
+    let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("OIDC signing key should generate");
+    let encoding_key = EncodingKey::from_ec_pem(signing_key.serialize_pem().as_bytes()).expect("OIDC signing key should encode");
     let mut jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&encoding_key, Algorithm::ES256)
         .expect("OIDC public JWK should derive from signing key");
     jwk.common.key_id = Some(kid.to_string());
@@ -360,14 +359,20 @@ where
     let certified =
         rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("generate OIDC TLS test certificate");
     let cert_pem = certified.cert.pem();
-    let server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![certified.cert.der().clone()],
-            rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
-                .expect("convert OIDC TLS test private key"),
-        )
-        .expect("build OIDC TLS mock server config");
+    let server_config = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .expect("installed test TLS provider"),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("test TLS protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certified.cert.der().clone()],
+        rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+            .expect("convert OIDC TLS test private key"),
+    )
+    .expect("build OIDC TLS mock server config");
 
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => listener,

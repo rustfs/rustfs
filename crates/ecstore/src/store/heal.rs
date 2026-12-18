@@ -22,7 +22,7 @@ use crate::storage_api_contracts::namespace::NamespaceLocking as _;
 use rustfs_common::mrf_channel::MrfDeleteMarkerPurge;
 use rustfs_lock::NamespaceLockGuard;
 use std::collections::BTreeSet;
-use tracing::trace;
+use tracing::{Instrument as _, trace};
 
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_HEAL: &str = "heal";
@@ -295,70 +295,72 @@ impl ECStore {
         bucket_heal_scope_for_object(bucket, object).is_some_and(|scope| std::ptr::eq(Arc::as_ptr(&scope.store), self))
     }
 
-    pub async fn purge_delete_marker_with_proof(
-        self: &Arc<Self>,
-        bucket: &str,
-        object: &str,
-        version_id: &str,
-        purge: &MrfDeleteMarkerPurge,
-        opts: &HealOpts,
-    ) -> Result<bool> {
-        if opts.dry_run || opts.no_lock || !purge.is_valid() {
-            return Err(StorageError::PreconditionFailed);
-        }
-        let version = Uuid::parse_str(version_id)
-            .ok()
-            .filter(|version| !version.is_nil())
-            .ok_or(StorageError::PreconditionFailed)?;
-        let (Some(pool_index), Some(set_index)) = (opts.pool, opts.set) else {
-            return Err(StorageError::PreconditionFailed);
-        };
-        let mut marker = rustfs_filemeta::MetaDeleteMarker::default();
-        let consumed = marker.unmarshal_msg(&purge.marker)?;
-        if usize::try_from(consumed).ok() != Some(purge.marker.len())
-            || marker.version_id != Some(version)
-            || marker.stable_identity() != purge.marker_identity
-        {
-            return Err(StorageError::PreconditionFailed);
-        }
-        let marker_info = marker.clone().into_fileinfo(bucket, object, false)?;
-        if !marker_info.is_canonical_delete_marker()
-            || marker_info.delete_marker_incarnation() != Some(purge.marker_incarnation_id)
-        {
-            return Err(StorageError::PreconditionFailed);
-        }
-
-        let current = self.bucket_incarnation_id_from_disk(bucket).await?;
-        if current.is_nil() {
-            return Err(StorageError::BucketNotFound(bucket.to_owned()));
-        }
-        let original = purge.bucket_incarnation_id;
-        let object = object.to_owned();
-        self.run_bucket_heal_at_incarnation(bucket, current, opts, move |store, bucket, _opts| async move {
-            let scope = bucket_heal_scope(&bucket).ok_or(StorageError::PreconditionFailed)?;
-            scope.check()?;
-            if original != current {
-                let retirement_store = crate::bucket::metadata_sys::object_store_if_initialized_in(&store.ctx)
-                    .await
-                    .ok_or(StorageError::PreconditionFailed)?;
-                if !crate::bucket::retirement::is_retired(retirement_store, &bucket, original).await? {
-                    return Err(StorageError::PreconditionFailed);
-                }
+    pub fn purge_delete_marker_with_proof<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
+        object: &'a str,
+        version_id: &'a str,
+        purge: &'a MrfDeleteMarkerPurge,
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            if opts.dry_run || opts.no_lock || !purge.is_valid() {
+                return Err(StorageError::PreconditionFailed);
             }
-            let pool = store
-                .pools
-                .get(pool_index)
-                .ok_or_else(|| invalid_heal_pool_index(pool_index, store.pools.len()))?;
-            let set = pool.disk_set.get(set_index).cloned().ok_or_else(|| {
-                StorageError::InvalidArgument(
-                    "heal".to_string(),
-                    "set".to_string(),
-                    format!("invalid heal set index {set_index} for pool {pool_index}"),
-                )
-            })?;
-            set.purge_delete_marker_exact(&bucket, &object, version, marker).await
+            let version = Uuid::parse_str(version_id)
+                .ok()
+                .filter(|version| !version.is_nil())
+                .ok_or(StorageError::PreconditionFailed)?;
+            let (Some(pool_index), Some(set_index)) = (opts.pool, opts.set) else {
+                return Err(StorageError::PreconditionFailed);
+            };
+            let mut marker = rustfs_filemeta::MetaDeleteMarker::default();
+            let consumed = marker.unmarshal_msg(&purge.marker)?;
+            if usize::try_from(consumed).ok() != Some(purge.marker.len())
+                || marker.version_id != Some(version)
+                || marker.stable_identity() != purge.marker_identity
+            {
+                return Err(StorageError::PreconditionFailed);
+            }
+            let marker_info = marker.clone().into_fileinfo(bucket, object, false)?;
+            if !marker_info.is_canonical_delete_marker()
+                || marker_info.delete_marker_incarnation() != Some(purge.marker_incarnation_id)
+            {
+                return Err(StorageError::PreconditionFailed);
+            }
+
+            let current = self.bucket_incarnation_id_from_disk(bucket).await?;
+            if current.is_nil() {
+                return Err(StorageError::BucketNotFound(bucket.to_owned()));
+            }
+            let original = purge.bucket_incarnation_id;
+            let object = object.to_owned();
+            self.run_bucket_heal_at_incarnation(bucket, current, opts, move |store, bucket, _opts| async move {
+                let scope = bucket_heal_scope(&bucket).ok_or(StorageError::PreconditionFailed)?;
+                scope.check()?;
+                if original != current {
+                    let retirement_store = crate::bucket::metadata_sys::object_store_if_initialized_in(&store.ctx)
+                        .await
+                        .ok_or(StorageError::PreconditionFailed)?;
+                    if !crate::bucket::retirement::is_retired(retirement_store, &bucket, original).await? {
+                        return Err(StorageError::PreconditionFailed);
+                    }
+                }
+                let pool = store
+                    .pools
+                    .get(pool_index)
+                    .ok_or_else(|| invalid_heal_pool_index(pool_index, store.pools.len()))?;
+                let set = pool.disk_set.get(set_index).cloned().ok_or_else(|| {
+                    StorageError::InvalidArgument(
+                        "heal".to_string(),
+                        "set".to_string(),
+                        format!("invalid heal set index {set_index} for pool {pool_index}"),
+                    )
+                })?;
+                set.purge_delete_marker_exact(&bucket, &object, version, marker).await
+            })
+            .await
         })
-        .await
     }
 
     pub(super) async fn run_bucket_heal_at_incarnation<T, F, Fut>(
@@ -388,6 +390,16 @@ impl ECStore {
                 if matches!(self.is_bucket_incarnation_retired(bucket, expected).await, Ok(true)) {
                     return Err(StorageError::BucketNotFound(bucket.to_owned()));
                 }
+                if matches!(
+                    self.get_bucket_info_from_sets(
+                        bucket,
+                        &crate::storage_api_contracts::bucket::BucketOptions::default(),
+                    )
+                    .await,
+                    Err(ref info_err) if crate::error::is_err_strict_volume_not_found(info_err)
+                ) {
+                    return Err(StorageError::BucketNotFound(bucket.to_owned()));
+                }
                 return Err(err);
             }
         };
@@ -415,39 +427,115 @@ impl ECStore {
         .map_err(|error| Error::other_with_context("bucket heal owner task failed", error))?
     }
 
+    /// Preflight or finish selected historical delete-marker transactions for one object.
+    ///
+    /// Apply requires the fingerprint of a complete dry-run. If a disk operation fails partway
+    /// through apply, inspect a fresh dry-run before repeating. The completed groups retain receipts.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid targets and stale or unsafe evidence before applying any group.
+    /// Disk and quorum errors can require a fresh dry-run after a partially completed apply.
+    pub async fn heal_historical_marker_transactions(
+        self: &Arc<Self>,
+        mut request: super::HistoricalMarkerHealRequest,
+    ) -> Result<super::HistoricalMarkerHealReport> {
+        request.validate()?;
+        check_valid_bucket_name_strict(&request.bucket)?;
+        check_object_args(&request.bucket, &request.object)?;
+        if crate::bucket::utils::is_meta_bucketname(&request.bucket) || request.object.ends_with('/') {
+            return Err(StorageError::PreconditionFailed);
+        }
+        let bucket = request.bucket.clone();
+        let incarnation = request.incarnation;
+        self.run_bucket_heal_at_incarnation(&bucket, incarnation, &HealOpts::default(), move |store, bucket, _| async move {
+            let scope = bucket_heal_scope(&bucket).ok_or(StorageError::PreconditionFailed)?;
+            let gate = store.ctx.data_movement_operation_gate();
+            let _movement_guard = gate.read().await;
+            let pool = store
+                .pools
+                .get(request.pool)
+                .ok_or_else(|| invalid_heal_pool_index(request.pool, store.pools.len()))?;
+            if store.is_suspended(request.pool).await || store.is_pool_rebalancing(request.pool).await {
+                return Err(StorageError::SlowDown);
+            }
+            let object = encode_dir_object(&request.object);
+            let set = pool
+                .disk_set
+                .get(request.set)
+                .filter(|set| Arc::ptr_eq(set, &pool.get_disks_by_key(&object)))
+                .ok_or(StorageError::PreconditionFailed)?;
+            let disks = pool
+                .format
+                .erasure
+                .sets
+                .get(request.set)
+                .ok_or(StorageError::PreconditionFailed)?;
+            set.recover_historical_markers(&object, request, disks, scope.clone(), &|| scope.check().is_ok())
+                .await
+        })
+        .await
+    }
+
+    /// Admit heal against a persisted generation, even when bucket directories
+    /// have fallen below ordinary read quorum. Initialize missing legacy
+    /// identity only through the fenced mutation admission.
+    ///
+    /// # Errors
+    /// Fails if the persisted identity is invalid, retired, or cannot be safely initialized.
+    pub async fn admit_bucket_heal(&self, bucket: &str) -> Result<uuid::Uuid> {
+        if let Some(incarnation) = metadata_sys::find_bucket_incarnation_id_in(&self.ctx, bucket).await? {
+            if self.is_bucket_incarnation_retired(bucket, incarnation).await? {
+                return Err(StorageError::BucketNotFound(bucket.to_owned()));
+            }
+            return Ok(incarnation);
+        }
+        self.admit_bucket_mutation(bucket).await
+    }
+
     /// Recover hidden delete journals through the lifecycle-owned heal boundary.
-    pub async fn recover_delete_transactions(self: &Arc<Self>, bucket: &str, opts: &HealOpts) -> Result<HealResultItem> {
-        Ok(self
-            .recover_delete_transactions_at_incarnation(bucket, None, None, opts)
-            .await?
-            .unwrap_or_else(|| HealResultItem {
-                heal_item_type: HealItemType::Bucket.to_string(),
-                bucket: bucket.to_owned(),
-                detail: "delete recovery: discovered=0".to_owned(),
-                ..Default::default()
-            }))
+    pub fn recover_delete_transactions<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<HealResultItem>> {
+        Box::pin(async move {
+            Ok(self
+                .recover_delete_transactions_at_incarnation(bucket, None, None, opts)
+                .await?
+                .unwrap_or_else(|| HealResultItem {
+                    heal_item_type: HealItemType::Bucket.to_string(),
+                    bucket: bucket.to_owned(),
+                    detail: "delete recovery: discovered=0".to_owned(),
+                    ..Default::default()
+                }))
+        })
     }
 
-    pub async fn recover_delete_transactions_at_incarnation(
-        self: &Arc<Self>,
-        bucket: &str,
-        object: Option<&str>,
+    pub fn recover_delete_transactions_at_incarnation<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
+        object: Option<&'a str>,
         expected: Option<Uuid>,
-        opts: &HealOpts,
-    ) -> Result<Option<HealResultItem>> {
-        self.recover_delete_transactions_in_scope(bucket, object, None, expected, opts)
-            .await
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<Option<HealResultItem>>> {
+        Box::pin(async move {
+            self.recover_delete_transactions_in_scope(bucket, object, None, expected, opts)
+                .await
+        })
     }
 
-    pub async fn recover_delete_prefix_at_incarnation(
-        self: &Arc<Self>,
-        bucket: &str,
-        prefix: &str,
+    pub fn recover_delete_prefix_at_incarnation<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
+        prefix: &'a str,
         expected: Option<Uuid>,
-        opts: &HealOpts,
-    ) -> Result<Option<HealResultItem>> {
-        self.recover_delete_transactions_in_scope(bucket, None, Some(prefix), expected, opts)
-            .await
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<Option<HealResultItem>>> {
+        Box::pin(async move {
+            self.recover_delete_transactions_in_scope(bucket, None, Some(prefix), expected, opts)
+                .await
+        })
     }
 
     async fn recover_delete_transactions_in_scope(
@@ -467,7 +555,22 @@ impl ECStore {
         }
         let expected = match expected {
             Some(expected) => expected,
-            None => self.bucket_incarnation_id_from_disk(bucket).await?,
+            None => match self.bucket_incarnation_id_from_disk(bucket).await {
+                Ok(expected) => expected,
+                Err(err) => {
+                    if matches!(
+                        self.get_bucket_info_from_sets(
+                            bucket,
+                            &crate::storage_api_contracts::bucket::BucketOptions::default(),
+                        )
+                        .await,
+                        Err(ref info_err) if crate::error::is_err_strict_volume_not_found(info_err)
+                    ) {
+                        return Err(StorageError::BucketNotFound(bucket.to_owned()));
+                    }
+                    return Err(err);
+                }
+            },
         };
         let scan_cancel = object.is_none().then(tokio_util::sync::CancellationToken::new);
         // The bucket owner can outlive the waiter. Cancel discovery when the
@@ -538,8 +641,11 @@ impl ECStore {
             if object.is_some() && summary.pending > 0 {
                 return Err(StorageError::ErasureReadQuorum);
             }
-            if let Some(object) = &object && !opts.dry_run && summary.blocked > 0 {
-                return Err(summary.generation_conflict_error(&bucket, object).unwrap_or(StorageError::SlowDown));
+            if let Some(object) = &object
+                && !opts.dry_run
+                && summary.blocked > 0
+            {
+                return Err(summary.unresolved_heal_error(&bucket, object).unwrap_or(StorageError::SlowDown));
             }
             let delete_recovery = rustfs_madmin::heal_commands::DeleteRecoveryStatus {
                 pending: summary.pending,
@@ -576,78 +682,88 @@ impl ECStore {
         .await
     }
 
-    pub async fn heal_bucket_at_incarnation(
-        self: &Arc<Self>,
-        bucket: &str,
+    pub fn heal_bucket_at_incarnation<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
         expected: uuid::Uuid,
-        opts: &HealOpts,
-    ) -> Result<HealResultItem> {
-        self.run_bucket_heal_at_incarnation(bucket, expected, opts, move |store, bucket, mut opts| async move {
-            if !opts.recreate && !opts.remove {
-                let mut missing = false;
-                for (pool, set) in store.heal_erasure_set_scopes(&opts).await? {
-                    missing |= store.pools[pool].get_disks(set).bucket_needs_reconstruction(&bucket).await?;
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<HealResultItem>> {
+        Box::pin(async move {
+            self.run_bucket_heal_at_incarnation(bucket, expected, opts, move |store, bucket, mut opts| async move {
+                if !opts.recreate && !opts.remove {
+                    let mut missing = false;
+                    for (pool, set) in store.heal_erasure_set_scopes(&opts).await? {
+                        missing |= store.pools[pool].get_disks(set).bucket_needs_reconstruction(&bucket).await?;
+                    }
+                    if missing {
+                        crate::bucket::metadata_sys::validate_bucket_reconstruction_in(&store.ctx, &bucket, expected).await?;
+                        opts.recreate = true;
+                    }
                 }
-                if missing {
-                    crate::bucket::metadata_sys::validate_bucket_reconstruction_in(&store.ctx, &bucket, expected).await?;
-                    opts.recreate = true;
-                }
-            }
-            store.heal_bucket(&bucket, &opts).await
+                store.heal_bucket(&bucket, &opts).await
+            })
+            .await
         })
-        .await
     }
 
-    pub async fn heal_local_bucket_at_incarnation(
-        self: &Arc<Self>,
-        bucket: &str,
+    pub fn heal_local_bucket_at_incarnation<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
         expected: uuid::Uuid,
-        opts: &HealOpts,
+        opts: &'a HealOpts,
         fenced_pools: Vec<usize>,
         pools: Option<Vec<usize>>,
-    ) -> Result<HealResultItem> {
-        self.run_bucket_heal_at_incarnation(bucket, expected, opts, |store, bucket, opts| async move {
-            let peer =
-                crate::cluster::rpc::peer_s3_client::LocalPeerS3Client::new_with_instance_ctx(None, pools, store.ctx.clone());
-            crate::cluster::rpc::peer_s3_client::PeerS3Client::heal_bucket_with_fence(&peer, &bucket, &opts, &fenced_pools)
-                .await
-                .map_err(Error::from)
+    ) -> futures::future::BoxFuture<'a, Result<HealResultItem>> {
+        Box::pin(async move {
+            self.run_bucket_heal_at_incarnation(bucket, expected, opts, |store, bucket, opts| async move {
+                let peer =
+                    crate::cluster::rpc::peer_s3_client::LocalPeerS3Client::new_with_instance_ctx(None, pools, store.ctx.clone());
+                crate::cluster::rpc::peer_s3_client::PeerS3Client::heal_bucket_with_fence(&peer, &bucket, &opts, &fenced_pools)
+                    .await
+                    .map_err(Error::from)
+            })
+            .await
         })
-        .await
     }
 
-    pub async fn heal_object_at_incarnation(
-        self: &Arc<Self>,
-        bucket: &str,
-        object: &str,
-        version_id: &str,
+    pub fn heal_object_at_incarnation<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
+        object: &'a str,
+        version_id: &'a str,
         expected: uuid::Uuid,
-        opts: &HealOpts,
-    ) -> Result<HealObjectStorageResult> {
-        let object = object.to_owned();
-        let version_id = version_id.to_owned();
-        self.run_bucket_heal_at_incarnation(bucket, expected, opts, |store, bucket, opts| async move {
-            store.heal_object_with_proof(&bucket, &object, &version_id, &opts).await
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<HealObjectStorageResult>> {
+        Box::pin(async move {
+            let object = object.to_owned();
+            let version_id = version_id.to_owned();
+            self.run_bucket_heal_at_incarnation(bucket, expected, opts, |store, bucket, opts| async move {
+                store
+                    .heal_object_with_absence_proof(&bucket, &object, &version_id, &opts, false)
+                    .await
+            })
+            .await
         })
-        .await
     }
 
-    pub async fn heal_mrf_object_at_incarnation(
-        self: &Arc<Self>,
-        bucket: &str,
-        object: &str,
-        version_id: &str,
+    pub fn heal_mrf_object_at_incarnation<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
+        object: &'a str,
+        version_id: &'a str,
         expected: uuid::Uuid,
-        opts: &HealOpts,
-    ) -> Result<HealObjectStorageResult> {
-        let object = object.to_owned();
-        let version_id = version_id.to_owned();
-        self.run_bucket_heal_at_incarnation(bucket, expected, opts, |store, bucket, opts| async move {
-            store
-                .heal_object_with_authoritative_absence_proof(&bucket, &object, &version_id, &opts)
-                .await
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<HealObjectStorageResult>> {
+        Box::pin(async move {
+            let object = object.to_owned();
+            let version_id = version_id.to_owned();
+            self.run_bucket_heal_at_incarnation(bucket, expected, opts, |store, bucket, opts| async move {
+                store
+                    .heal_object_with_authoritative_absence_proof(&bucket, &object, &version_id, &opts)
+                    .await
+            })
+            .await
         })
-        .await
     }
 
     /// Check whether an unversioned MRF target is absent from its original set.
@@ -655,46 +771,48 @@ impl ECStore {
     ///
     /// # Errors
     /// Returns an error if storage cannot establish identity, locks, or complete reads.
-    pub async fn probe_mrf_unversioned_absence(
-        &self,
-        anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor,
-    ) -> Result<bool> {
-        use rustfs_common::mrf_channel::MrfKind;
+    pub fn probe_mrf_unversioned_absence<'a>(
+        &'a self,
+        anchor: &'a rustfs_common::mrf_channel::MrfDurableRepairAnchor,
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            use rustfs_common::mrf_channel::MrfKind;
 
-        let (Some(scope), None, MrfKind::PartialWrite) = (anchor.scope, anchor.version_id, anchor.kind) else {
-            return Ok(false);
-        };
-        let bucket = anchor.bucket.as_ref();
-        let object = anchor.object.as_ref();
-        if anchor.bucket_incarnation_id.is_nil()
-            || self.ctx.lock_manager().is_disabled()
-            || super::utils::is_reserved_or_invalid_bucket(bucket, false)
-            || object.ends_with('/')
-        {
-            return Ok(false);
-        }
-        let pool_index = scope.pool_index as usize;
-        let set_index = scope.set_index as usize;
-        let opts = HealOpts {
-            pool: Some(pool_index),
-            set: Some(set_index),
-            ..Default::default()
-        };
-        let bucket_guard = self
-            .acquire_bucket_incarnation_fence(bucket, anchor.bucket_incarnation_id)
-            .await?;
-        let pool = self
-            .pools
-            .get(pool_index)
-            .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
-        if self.pool_meta.read().await.is_suspended(pool_index) {
-            return Ok(false);
-        }
-        let set = pool.get_disks_for_heal_object(object, &opts)?;
-        let capacity_store = (!self.single_pool()).then_some(self);
-        let absent = set.probe_mrf_unversioned_absence(bucket, object, capacity_store).await?;
-        self.validate_bucket_incarnation_fence(&bucket_guard, bucket)?;
-        Ok(absent)
+            let (Some(scope), None, MrfKind::PartialWrite) = (anchor.scope, anchor.version_id, anchor.kind) else {
+                return Ok(false);
+            };
+            let bucket = anchor.bucket.as_ref();
+            let object = anchor.object.as_ref();
+            if anchor.bucket_incarnation_id.is_nil()
+                || self.ctx.lock_manager().is_disabled()
+                || super::utils::is_reserved_or_invalid_bucket(bucket, false)
+                || object.ends_with('/')
+            {
+                return Ok(false);
+            }
+            let pool_index = scope.pool_index as usize;
+            let set_index = scope.set_index as usize;
+            let opts = HealOpts {
+                pool: Some(pool_index),
+                set: Some(set_index),
+                ..Default::default()
+            };
+            let bucket_guard = self
+                .acquire_bucket_incarnation_fence(bucket, anchor.bucket_incarnation_id)
+                .await?;
+            let pool = self
+                .pools
+                .get(pool_index)
+                .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
+            if self.pool_meta.read().await.is_suspended(pool_index) {
+                return Ok(false);
+            }
+            let set = pool.get_disks_for_heal_object(object, &opts)?;
+            let capacity_store = (!self.single_pool()).then_some(self);
+            let absent = set.probe_mrf_unversioned_absence(bucket, object, capacity_store).await?;
+            self.validate_bucket_incarnation_fence(&bucket_guard, bucket)?;
+            Ok(absent)
+        })
     }
 
     async fn acquire_heal_format_fence(
@@ -1069,523 +1187,602 @@ impl ECStore {
 
     /// Read the published bucket identity without fabricating or migrating metadata.
     /// Absence is distinct from quorum, corruption and transaction-fence failures.
-    pub async fn replacement_bucket_incarnation_from_disk(self: &Arc<Self>, bucket: &str) -> Result<Option<uuid::Uuid>> {
-        let transaction =
-            crate::bucket::metadata_sys::acquire_bucket_metadata_transaction_read_lock_in(&self.ctx, bucket).await?;
-        let incarnation = crate::bucket::metadata::load_bucket_incarnation(self.clone(), bucket).await?;
-        if transaction.is_lock_lost() {
-            return Err(Error::PreconditionFailed);
-        }
-        Ok(incarnation)
-    }
-
-    /// Restore the bucket configuration and incarnation before retiring a replacement marker.
-    pub async fn heal_replacement_bucket_metadata(
-        self: &Arc<Self>,
-        bucket: &str,
-        opts: &HealOpts,
-        targets: &[String],
-    ) -> Result<()> {
-        // Reject an invalid request before touching the drives so callers keep
-        // the PreconditionFailed contract for bad buckets and options.
-        if opts.pool.is_none()
-            || opts.set.is_none()
-            || targets.is_empty()
-            || opts.dry_run
-            || opts.no_lock
-            || check_valid_bucket_name_strict(bucket).is_err()
-        {
-            return Err(Error::PreconditionFailed);
-        }
-        let expected = self.bucket_incarnation_id_from_disk(bucket).await?;
-        self.heal_replacement_bucket_metadata_at_incarnation(bucket, expected, opts, targets)
-            .await
-    }
-
-    /// Keep a replacement pass bound to its admitted bucket through metadata commit.
-    pub async fn heal_replacement_bucket_metadata_at_incarnation(
-        self: &Arc<Self>,
-        bucket: &str,
-        expected: uuid::Uuid,
-        opts: &HealOpts,
-        targets: &[String],
-    ) -> Result<()> {
-        use crate::bucket::metadata::{BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE};
-        use crate::bucket::metadata_sys::acquire_bucket_metadata_transaction_read_lock_in;
-
-        let (Some(pool_index), Some(set_index)) = (opts.pool, opts.set) else {
-            return Err(Error::PreconditionFailed);
-        };
-        if targets.is_empty() || opts.dry_run || opts.no_lock || check_valid_bucket_name_strict(bucket).is_err() {
-            return Err(Error::PreconditionFailed);
-        }
-        let pool = self
-            .pools
-            .get(pool_index)
-            .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
-        let target_set = pool.get_disks_for_heal_object(BUCKET_METADATA_FILE, opts)?;
-        if targets.iter().any(|target| {
-            target_set
-                .set_endpoints
-                .iter()
-                .filter(|endpoint| endpoint.to_string() == *target)
-                .count()
-                != 1
-        }) {
-            return Err(Error::PreconditionFailed);
-        }
-        let objects: Vec<_> = [BUCKET_METADATA_FILE, BUCKET_INCARNATION_FILE]
-            .into_iter()
-            .map(|file| format!("{}/{bucket}/{file}", disk::BUCKET_META_PREFIX))
-            .filter(|object| Arc::ptr_eq(&target_set, &pool.get_disks_by_key(object)))
-            .collect();
-        if objects.is_empty() {
-            return Ok(());
-        }
-
-        // Read the persisted identity without lazy migration: a replacement
-        // must never turn lost configuration into newly fabricated defaults.
-        let targets = targets.to_vec();
-        self.run_bucket_heal_at_incarnation(bucket, expected, opts, move |store, bucket, opts| async move {
-            // Match config writers: lifecycle, metadata transaction, object locks.
-            // Keep the transaction stable through target readback, including when
-            // the caller is cancelled and the storage owner finishes its write.
-            let transaction = acquire_bucket_metadata_transaction_read_lock_in(&store.ctx, &bucket).await?;
-            for object in objects {
-                let scope = bucket_heal_scope(&bucket).ok_or(Error::PreconditionFailed)?;
-                scope.check()?;
-                if transaction.is_lock_lost() {
-                    return Err(Error::PreconditionFailed);
-                }
-                // Config objects occupy one pool, unlike pool.bin. Require a
-                // successful all-pool lookup before accepting another pool's ownership.
-                if !store.single_pool() {
-                    let (owner, _) = store
-                        .get_pool_info_for_delete_marker(RUSTFS_META_BUCKET, &object, &ObjectOptions::default())
-                        .await?;
-                    if owner.index != pool_index {
-                        continue;
-                    }
-                }
-                let metadata_opts = HealOpts { remove: false, ..opts };
-                let (result, error) = store.heal_object(RUSTFS_META_BUCKET, &object, "", &metadata_opts).await?;
-                if let Some(error) = error {
-                    return Err(error);
-                }
-                for target in &targets {
-                    let mut drives = result.after.drives.iter().filter(|drive| &drive.endpoint == target);
-                    if !drives.next().is_some_and(|drive| drive.state == "ok") || drives.next().is_some() {
-                        return Err(Error::PreconditionFailed);
-                    }
-                }
-                if !store
-                    .replacement_targets_have_version(RUSTFS_META_BUCKET, &object, "", pool_index, set_index, &targets)
-                    .await?
-                {
-                    return Err(Error::PreconditionFailed);
-                }
-            }
+    pub fn replacement_bucket_incarnation_from_disk<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<Option<uuid::Uuid>>> {
+        Box::pin(async move {
+            let transaction =
+                crate::bucket::metadata_sys::acquire_bucket_metadata_transaction_read_lock_in(&self.ctx, bucket).await?;
+            let incarnation = crate::bucket::metadata::load_bucket_incarnation(self.clone(), bucket).await?;
             if transaction.is_lock_lost() {
                 return Err(Error::PreconditionFailed);
             }
-            Ok(())
+            Ok(incarnation)
         })
-        .await
+    }
+
+    /// Restore the bucket configuration and incarnation before retiring a replacement marker.
+    pub fn heal_replacement_bucket_metadata<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
+        opts: &'a HealOpts,
+        targets: &'a [String],
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // Reject an invalid request before touching the drives so callers keep
+            // the PreconditionFailed contract for bad buckets and options.
+            if opts.pool.is_none()
+                || opts.set.is_none()
+                || targets.is_empty()
+                || opts.dry_run
+                || opts.no_lock
+                || check_valid_bucket_name_strict(bucket).is_err()
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            let expected = self.bucket_incarnation_id_from_disk(bucket).await?;
+            self.heal_replacement_bucket_metadata_at_incarnation(bucket, expected, opts, targets)
+                .await
+        })
+    }
+
+    /// Keep a replacement pass bound to its admitted bucket through metadata commit.
+    pub fn heal_replacement_bucket_metadata_at_incarnation<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
+        expected: uuid::Uuid,
+        opts: &'a HealOpts,
+        targets: &'a [String],
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            use crate::bucket::metadata::{BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE};
+            use crate::bucket::metadata_sys::acquire_bucket_metadata_transaction_read_lock_in;
+
+            let (Some(pool_index), Some(set_index)) = (opts.pool, opts.set) else {
+                return Err(Error::PreconditionFailed);
+            };
+            if targets.is_empty() || opts.dry_run || opts.no_lock || check_valid_bucket_name_strict(bucket).is_err() {
+                return Err(Error::PreconditionFailed);
+            }
+            let pool = self
+                .pools
+                .get(pool_index)
+                .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
+            let target_set = pool.get_disks_for_heal_object(BUCKET_METADATA_FILE, opts)?;
+            if targets.iter().any(|target| {
+                target_set
+                    .set_endpoints
+                    .iter()
+                    .filter(|endpoint| endpoint.to_string() == *target)
+                    .count()
+                    != 1
+            }) {
+                return Err(Error::PreconditionFailed);
+            }
+            let objects: Vec<_> = [BUCKET_METADATA_FILE, BUCKET_INCARNATION_FILE]
+                .into_iter()
+                .map(|file| format!("{}/{bucket}/{file}", disk::BUCKET_META_PREFIX))
+                .filter(|object| Arc::ptr_eq(&target_set, &pool.get_disks_by_key(object)))
+                .collect();
+            if objects.is_empty() {
+                return Ok(());
+            }
+
+            // Read the persisted identity without lazy migration: a replacement
+            // must never turn lost configuration into newly fabricated defaults.
+            let targets = targets.to_vec();
+            self.run_bucket_heal_at_incarnation(bucket, expected, opts, move |store, bucket, opts| async move {
+                // Match config writers: lifecycle, metadata transaction, object locks.
+                // Keep the transaction stable through target readback, including when
+                // the caller is cancelled and the storage owner finishes its write.
+                let transaction = acquire_bucket_metadata_transaction_read_lock_in(&store.ctx, &bucket).await?;
+                for object in objects {
+                    let scope = bucket_heal_scope(&bucket).ok_or(Error::PreconditionFailed)?;
+                    scope.check()?;
+                    if transaction.is_lock_lost() {
+                        return Err(Error::PreconditionFailed);
+                    }
+                    // Config objects occupy one pool, unlike pool.bin. Require a
+                    // successful all-pool lookup before accepting another pool's ownership.
+                    if !store.single_pool() {
+                        let (owner, _) = store
+                            .get_pool_info_for_delete_marker(RUSTFS_META_BUCKET, &object, &ObjectOptions::default())
+                            .await?;
+                        if owner.index != pool_index {
+                            continue;
+                        }
+                    }
+                    let metadata_opts = HealOpts { remove: false, ..opts };
+                    let (result, error) = store.heal_object(RUSTFS_META_BUCKET, &object, "", &metadata_opts).await?;
+                    if let Some(error) = error {
+                        return Err(error);
+                    }
+                    for target in &targets {
+                        let mut drives = result.after.drives.iter().filter(|drive| &drive.endpoint == target);
+                        if !drives.next().is_some_and(|drive| drive.state == "ok") || drives.next().is_some() {
+                            return Err(Error::PreconditionFailed);
+                        }
+                    }
+                    if !store
+                        .replacement_targets_have_version(RUSTFS_META_BUCKET, &object, "", pool_index, set_index, &targets)
+                        .await?
+                    {
+                        return Err(Error::PreconditionFailed);
+                    }
+                }
+                if transaction.is_lock_lost() {
+                    return Err(Error::PreconditionFailed);
+                }
+                Ok(())
+            })
+            .await
+        })
     }
 
     /// Return online formatted drive counts for every live `(pool_idx, set_idx)` in the cluster.
-    pub async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
-        let mut counts = Vec::new();
-        for pool in &self.pools {
-            let Ok(pool_idx) = u32::try_from(pool.pool_idx) else {
-                continue;
-            };
-            for set in &pool.disk_set {
-                let Ok(set_idx) = u32::try_from(set.set_index) else {
+    pub fn online_drive_counts_by_set(&self) -> futures::future::BoxFuture<'_, Vec<((u32, u32), usize)>> {
+        Box::pin(async move {
+            let mut counts = Vec::new();
+            for pool in &self.pools {
+                let Ok(pool_idx) = u32::try_from(pool.pool_idx) else {
                     continue;
                 };
-                let (disks, _) = set.get_online_disks_with_healing(false).await;
-                counts.push(((pool_idx, set_idx), disks.len()));
+                for set in &pool.disk_set {
+                    let Ok(set_idx) = u32::try_from(set.set_index) else {
+                        continue;
+                    };
+                    let (disks, _) = set.get_online_disks_with_healing(false).await;
+                    counts.push(((pool_idx, set_idx), disks.len()));
+                }
             }
-        }
-        counts
+            counts
+        })
     }
 
     /// Return every live erasure set selected by an object-heal scope.
-    pub async fn heal_erasure_set_scopes(&self, opts: &HealOpts) -> Result<Vec<(usize, usize)>> {
-        let pools = self.get_pools_for_heal_object(opts)?;
-        let pool_meta = self.pool_meta.read().await;
-        let mut scopes = Vec::new();
+    pub fn heal_erasure_set_scopes<'a>(
+        &'a self,
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<Vec<(usize, usize)>>> {
+        Box::pin(async move {
+            let pools = self.get_pools_for_heal_object(opts)?;
+            let pool_meta = self.pool_meta.read().await;
+            let mut scopes = Vec::new();
 
-        for pool in pools {
-            let suspended_complete = pool_meta.is_suspended(pool.pool_idx).then(|| {
-                pool_meta
-                    .pools
-                    .get(pool.pool_idx)
-                    .and_then(|status| status.decommission.as_ref())
-                    .is_some_and(|decommission| decommission.complete)
-            });
-            if let Some(complete) = suspended_complete {
-                if opts.pool.is_some() {
-                    return Err(if complete {
-                        StorageError::InvalidArgument(
+            for pool in pools {
+                let suspended_complete = pool_meta.is_suspended(pool.pool_idx).then(|| {
+                    pool_meta
+                        .pools
+                        .get(pool.pool_idx)
+                        .and_then(|status| status.decommission.as_ref())
+                        .is_some_and(|decommission| decommission.complete)
+                });
+                if let Some(complete) = suspended_complete {
+                    if opts.pool.is_some() {
+                        return Err(if complete {
+                            StorageError::InvalidArgument(
+                                "heal".to_string(),
+                                "pool".to_string(),
+                                format!("heal pool {} has completed decommission", pool.pool_idx),
+                            )
+                        } else {
+                            Error::SlowDown
+                        });
+                    }
+                    continue;
+                }
+
+                if let Some(set_idx) = opts.set {
+                    if set_idx >= pool.disk_set.len() {
+                        return Err(StorageError::InvalidArgument(
                             "heal".to_string(),
-                            "pool".to_string(),
-                            format!("heal pool {} has completed decommission", pool.pool_idx),
-                        )
-                    } else {
-                        Error::SlowDown
-                    });
+                            "set".to_string(),
+                            format!(
+                                "invalid heal set index {set_idx} for pool {} with {} sets",
+                                pool.pool_idx,
+                                pool.disk_set.len()
+                            ),
+                        ));
+                    }
+                    scopes.push((pool.pool_idx, set_idx));
+                } else {
+                    scopes.extend((0..pool.disk_set.len()).map(|set_idx| (pool.pool_idx, set_idx)));
                 }
-                continue;
             }
 
-            if let Some(set_idx) = opts.set {
-                if set_idx >= pool.disk_set.len() {
-                    return Err(StorageError::InvalidArgument(
-                        "heal".to_string(),
-                        "set".to_string(),
-                        format!(
-                            "invalid heal set index {set_idx} for pool {} with {} sets",
-                            pool.pool_idx,
-                            pool.disk_set.len()
-                        ),
-                    ));
-                }
-                scopes.push((pool.pool_idx, set_idx));
-            } else {
-                scopes.extend((0..pool.disk_set.len()).map(|set_idx| (pool.pool_idx, set_idx)));
+            if scopes.is_empty() {
+                return Err(Error::SlowDown);
             }
-        }
 
-        if scopes.is_empty() {
-            return Err(Error::SlowDown);
-        }
-
-        Ok(scopes)
+            Ok(scopes)
+        })
     }
 
-    #[instrument(skip(self))]
-    pub(super) async fn handle_heal_format(&self, dry_run: bool) -> Result<(HealResultItem, Option<Error>)> {
-        let mut r = HealResultItem {
-            heal_item_type: HealItemType::Metadata.to_string(),
-            detail: "disk-format".to_string(),
-            ..Default::default()
-        };
+    pub(super) fn handle_heal_format(
+        &self,
+        dry_run: bool,
+    ) -> futures::future::BoxFuture<'_, Result<(HealResultItem, Option<Error>)>> {
+        let span = tracing::info_span!("handle_heal_format", dry_run);
+        Box::pin(
+            async move {
+                let mut r = HealResultItem {
+                    heal_item_type: HealItemType::Metadata.to_string(),
+                    detail: "disk-format".to_string(),
+                    ..Default::default()
+                };
 
-        let mut count_no_heal = 0;
-        let mut count_completed = 0;
-        let mut first_error = None;
-        for (pool_idx, pool) in self.pools.iter().enumerate() {
-            let (mut write_state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) =
-                self.acquire_heal_format_fence(false).await?;
-            if pool_guard.is_lock_lost() || rebalance_guard.is_lock_lost() {
-                first_error.get_or_insert(heal_format_fence_lost_error());
-                break;
-            }
-            if let Some(skip) =
-                classify_heal_format_pool(pool_idx, &pool.endpoints.cmd_line, &pool_meta, rebalance_meta.current())
-            {
-                if matches!(skip, HealFormatPoolSkip::Completed) {
-                    count_completed += 1;
-                } else {
-                    first_error.get_or_insert(heal_format_pool_skip_error(skip));
-                }
-                continue;
-            }
-
-            let fence_lost = || {
-                let lost = pool_guard.is_lock_lost()
-                    || rebalance_guard.is_lock_lost()
-                    || write_state.ensure_write_safe("heal format write fence failed").is_err();
-                if lost {
-                    write_state.block_writes_after_fence_loss();
-                }
-                lost
-            };
-            let (mut result, err) = pool.heal_format_with_fence(dry_run, fence_lost).await?;
-            if let Some(err) = err {
-                match err {
-                    StorageError::NoHealRequired => {
-                        count_no_heal += 1;
+                let mut count_no_heal = 0;
+                let mut count_completed = 0;
+                let mut first_error = None;
+                for (pool_idx, pool) in self.pools.iter().enumerate() {
+                    let (mut write_state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) =
+                        self.acquire_heal_format_fence(false).await?;
+                    if pool_guard.is_lock_lost() || rebalance_guard.is_lock_lost() {
+                        first_error.get_or_insert(heal_format_fence_lost_error());
+                        break;
                     }
-                    err => {
-                        first_error.get_or_insert(err);
+                    if let Some(skip) =
+                        classify_heal_format_pool(pool_idx, &pool.endpoints.cmd_line, &pool_meta, rebalance_meta.current())
+                    {
+                        if matches!(skip, HealFormatPoolSkip::Completed) {
+                            count_completed += 1;
+                        } else {
+                            first_error.get_or_insert(heal_format_pool_skip_error(skip));
+                        }
+                        continue;
+                    }
+
+                    let fence_lost = || {
+                        let lost = pool_guard.is_lock_lost()
+                            || rebalance_guard.is_lock_lost()
+                            || write_state.ensure_write_safe("heal format write fence failed").is_err();
+                        if lost {
+                            write_state.block_writes_after_fence_loss();
+                        }
+                        lost
+                    };
+                    let (mut result, err) = pool.heal_format_with_fence(dry_run, fence_lost).await?;
+                    if let Some(err) = err {
+                        match err {
+                            StorageError::NoHealRequired => {
+                                count_no_heal += 1;
+                            }
+                            err => {
+                                first_error.get_or_insert(err);
+                            }
+                        }
+                    }
+                    r.disk_count += result.disk_count;
+                    r.set_count += result.set_count;
+                    r.before.drives.append(&mut result.before.drives);
+                    r.after.drives.append(&mut result.after.drives);
+
+                    // A lease can be lost after the final write; fail closed before
+                    // reporting the pool as successfully healed.
+                    let fence_lost = pool_guard.is_lock_lost()
+                        || rebalance_guard.is_lock_lost()
+                        || write_state.ensure_write_safe("heal format publication fence failed").is_err();
+                    if fence_lost {
+                        write_state.block_writes_after_fence_loss();
+                        first_error.get_or_insert(heal_format_fence_lost_error());
+                        break;
                     }
                 }
+                if let Some(err) = first_error {
+                    return Ok((r, Some(err)));
+                }
+                if count_no_heal + count_completed == self.pools.len() {
+                    info!(
+                        event = EVENT_HEAL_FORMAT_COMPLETED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_HEAL,
+                        dry_run,
+                        result = "no_heal_required",
+                        pool_count = self.pools.len(),
+                        "Heal format completed"
+                    );
+                    return Ok((r, Some(StorageError::NoHealRequired)));
+                }
+                info!(
+                    event = EVENT_HEAL_FORMAT_COMPLETED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_HEAL,
+                    dry_run,
+                    result = "healed_or_inspected",
+                    disk_count = r.disk_count,
+                    set_count = r.set_count,
+                    "Heal format completed"
+                );
+                Ok((r, None))
             }
-            r.disk_count += result.disk_count;
-            r.set_count += result.set_count;
-            r.before.drives.append(&mut result.before.drives);
-            r.after.drives.append(&mut result.after.drives);
-
-            // A lease can be lost after the final write; fail closed before
-            // reporting the pool as successfully healed.
-            let fence_lost = pool_guard.is_lock_lost()
-                || rebalance_guard.is_lock_lost()
-                || write_state.ensure_write_safe("heal format publication fence failed").is_err();
-            if fence_lost {
-                write_state.block_writes_after_fence_loss();
-                first_error.get_or_insert(heal_format_fence_lost_error());
-                break;
-            }
-        }
-        if let Some(err) = first_error {
-            return Ok((r, Some(err)));
-        }
-        if count_no_heal + count_completed == self.pools.len() {
-            info!(
-                event = EVENT_HEAL_FORMAT_COMPLETED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_HEAL,
-                dry_run,
-                result = "no_heal_required",
-                pool_count = self.pools.len(),
-                "Heal format completed"
-            );
-            return Ok((r, Some(StorageError::NoHealRequired)));
-        }
-        info!(
-            event = EVENT_HEAL_FORMAT_COMPLETED,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_HEAL,
-            dry_run,
-            result = "healed_or_inspected",
-            disk_count = r.disk_count,
-            set_count = r.set_count,
-            "Heal format completed"
-        );
-        Ok((r, None))
+            .instrument(span),
+        )
     }
 
     /// Read-only admission for one legacy pre-format recovery handoff. The
     /// caller holds the target execution leases and validates their owners.
-    pub async fn replacement_preformat_retry_is_safe(
-        &self,
+    pub fn replacement_preformat_retry_is_safe<'a>(
+        &'a self,
         pool_index: usize,
         set_index: usize,
-        targets: &[String],
-    ) -> Result<bool> {
-        let pool = self
-            .pools
-            .get(pool_index)
-            .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
-        let Some(set) = pool.disk_set.get(set_index) else {
-            return Err(StorageError::PreconditionFailed);
-        };
-        let (write_state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) = self.acquire_heal_format_fence(false).await?;
-        if !matches!(rebalance_meta, HealFormatRebalance::Historical)
-            || classify_heal_format_pool(pool_index, &pool.endpoints.cmd_line, &pool_meta, None).is_some()
-            || targets.is_empty()
-        {
-            return Ok(false);
-        }
-
-        let mut slots = BTreeSet::new();
-        let mut target_disks = Vec::with_capacity(targets.len());
-        for target in targets {
-            let Some((slot, endpoint)) = set
-                .set_endpoints
-                .iter()
-                .enumerate()
-                .find(|(_, endpoint)| endpoint.to_string() == *target)
-            else {
-                return Ok(false);
+        targets: &'a [String],
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let pool = self
+                .pools
+                .get(pool_index)
+                .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
+            let Some(set) = pool.disk_set.get(set_index) else {
+                return Err(StorageError::PreconditionFailed);
             };
-            if !endpoint.is_local || !slots.insert(slot) {
+            let (write_state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) =
+                self.acquire_heal_format_fence(false).await?;
+            if !matches!(rebalance_meta, HealFormatRebalance::Historical)
+                || classify_heal_format_pool(pool_index, &pool.endpoints.cmd_line, &pool_meta, None).is_some()
+                || targets.is_empty()
+            {
                 return Ok(false);
             }
-            // Open the current mounted target; a cached disk handle can still
-            // refer to the previous disk at the same endpoint.
-            let target_disk = disk::new_disk(
-                endpoint,
-                &disk::DiskOption {
-                    cleanup: false,
-                    health_check: false,
-                },
-            )
-            .await?;
-            if !target_disk.is_blank_replacement_target().await? {
-                return Ok(false);
-            }
-            target_disks.push(target_disk);
-        }
 
-        let (_, error) = set
-            .heal_replacement_format_with_fence(true, targets, || pool_guard.is_lock_lost() || rebalance_guard.is_lock_lost())
-            .await?;
-        write_state.ensure_write_safe("pre-format recovery admission fence failed")?;
-        if pool_guard.is_lock_lost() || rebalance_guard.is_lock_lost() {
-            return Err(heal_format_fence_lost_error());
-        }
-        for target_disk in target_disks {
-            if !target_disk.is_blank_replacement_target().await? {
-                return Ok(false);
+            let mut slots = BTreeSet::new();
+            let mut target_disks = Vec::with_capacity(targets.len());
+            for target in targets {
+                let Some((slot, endpoint)) = set
+                    .set_endpoints
+                    .iter()
+                    .enumerate()
+                    .find(|(_, endpoint)| endpoint.to_string() == *target)
+                else {
+                    return Ok(false);
+                };
+                if !endpoint.is_local || !slots.insert(slot) {
+                    return Ok(false);
+                }
+                // Open the current mounted target; a cached disk handle can still
+                // refer to the previous disk at the same endpoint.
+                let target_disk = disk::new_disk(
+                    endpoint,
+                    &disk::DiskOption {
+                        cleanup: false,
+                        health_check: false,
+                    },
+                )
+                .await?;
+                if !target_disk.is_blank_replacement_target().await? {
+                    return Ok(false);
+                }
+                target_disks.push(target_disk);
             }
-        }
-        Ok(error.is_none())
+
+            let (_, error) = set
+                .heal_replacement_format_with_fence(true, targets, || pool_guard.is_lock_lost() || rebalance_guard.is_lock_lost())
+                .await?;
+            write_state.ensure_write_safe("pre-format recovery admission fence failed")?;
+            if pool_guard.is_lock_lost() || rebalance_guard.is_lock_lost() {
+                return Err(heal_format_fence_lost_error());
+            }
+            for target_disk in target_disks {
+                if !target_disk.is_blank_replacement_target().await? {
+                    return Ok(false);
+                }
+            }
+            Ok(error.is_none())
+        })
     }
 
-    #[instrument(skip(self, targets), fields(pool_index, set_index, target_count = targets.len()))]
-    pub async fn heal_replacement_format(
-        &self,
+    pub fn heal_replacement_format<'a>(
+        &'a self,
         dry_run: bool,
         pool_index: usize,
         set_index: usize,
-        targets: &[String],
-    ) -> Result<(HealResultItem, Option<Error>)> {
-        let pool = self
-            .pools
-            .get(pool_index)
-            .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
-        let set = pool.disk_set.get(set_index).cloned().ok_or_else(|| {
-            StorageError::InvalidArgument(
-                "heal".to_string(),
-                "set".to_string(),
-                format!("invalid heal set index {set_index} for pool {pool_index}"),
-            )
-        })?;
+        targets: &'a [String],
+    ) -> futures::future::BoxFuture<'a, Result<(HealResultItem, Option<Error>)>> {
+        let span = tracing::info_span!("heal_replacement_format", dry_run, pool_index, set_index, target_count = targets.len());
+        Box::pin(
+            async move {
+                let pool = self
+                    .pools
+                    .get(pool_index)
+                    .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
+                let set = pool.disk_set.get(set_index).cloned().ok_or_else(|| {
+                    StorageError::InvalidArgument(
+                        "heal".to_string(),
+                        "set".to_string(),
+                        format!("invalid heal set index {set_index} for pool {pool_index}"),
+                    )
+                })?;
 
-        let (mut write_state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) =
-            self.acquire_heal_format_fence(false).await?;
-        if let Some(skip) = classify_heal_format_pool(pool_index, &pool.endpoints.cmd_line, &pool_meta, rebalance_meta.current())
-        {
-            return Ok((HealResultItem::default(), Some(heal_format_pool_skip_error(skip))));
-        }
+                let (mut write_state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) =
+                    self.acquire_heal_format_fence(false).await?;
+                if let Some(skip) =
+                    classify_heal_format_pool(pool_index, &pool.endpoints.cmd_line, &pool_meta, rebalance_meta.current())
+                {
+                    return Ok((HealResultItem::default(), Some(heal_format_pool_skip_error(skip))));
+                }
 
-        let fence_lost = || {
-            let lost = pool_guard.is_lock_lost()
-                || rebalance_guard.is_lock_lost()
-                || write_state
-                    .ensure_write_safe("replacement format write fence failed")
-                    .is_err();
-            if lost {
-                write_state.block_writes_after_fence_loss();
+                let fence_lost = || {
+                    let lost = pool_guard.is_lock_lost()
+                        || rebalance_guard.is_lock_lost()
+                        || write_state
+                            .ensure_write_safe("replacement format write fence failed")
+                            .is_err();
+                    if lost {
+                        write_state.block_writes_after_fence_loss();
+                    }
+                    lost
+                };
+                let result = set.heal_replacement_format_with_fence(dry_run, targets, fence_lost).await?;
+                let fence_lost = pool_guard.is_lock_lost()
+                    || rebalance_guard.is_lock_lost()
+                    || write_state
+                        .ensure_write_safe("replacement format publication fence failed")
+                        .is_err();
+                if fence_lost {
+                    write_state.block_writes_after_fence_loss();
+                    return Ok((result.0, Some(heal_format_fence_lost_error())));
+                }
+                Ok(result)
             }
-            lost
-        };
-        let result = set.heal_replacement_format_with_fence(dry_run, targets, fence_lost).await?;
-        let fence_lost = pool_guard.is_lock_lost()
-            || rebalance_guard.is_lock_lost()
-            || write_state
-                .ensure_write_safe("replacement format publication fence failed")
-                .is_err();
-        if fence_lost {
-            write_state.block_writes_after_fence_loss();
-            return Ok((result.0, Some(heal_format_fence_lost_error())));
-        }
-        Ok(result)
+            .instrument(span),
+        )
     }
 
-    #[instrument(skip(self, targets), fields(pool_index, set_index, target_count = targets.len()))]
-    pub async fn replacement_targets_have_version(
-        &self,
-        bucket: &str,
-        object: &str,
-        version_id: &str,
+    pub fn replacement_targets_have_version<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        version_id: &'a str,
         pool_index: usize,
         set_index: usize,
-        targets: &[String],
-    ) -> Result<bool> {
-        let object = encode_dir_object(object);
-        let pool = self
-            .pools
-            .get(pool_index)
-            .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
-        let set = pool.disk_set.get(set_index).cloned().ok_or_else(|| {
-            StorageError::InvalidArgument(
-                "heal".to_string(),
-                "set".to_string(),
-                format!("invalid heal set index {set_index} for pool {pool_index}"),
-            )
-        })?;
-
-        set.replacement_targets_have_version(bucket, &object, version_id, targets)
-            .await
-            .map_err(Into::into)
-    }
-
-    #[instrument(skip(self))]
-    pub(super) async fn handle_heal_bucket(&self, bucket: &str, opts: &HealOpts) -> Result<HealResultItem> {
-        let movement_gate = self.ctx.data_movement_operation_gate();
-        let _movement_guard = movement_gate.read().await;
-        let save_guard = self.pool_meta_save_gate.write().await;
-        save_guard.ensure_write_safe("bucket heal cannot run while pool metadata requires recovery")?;
-        let mut fenced_pools = BTreeSet::new();
-        {
-            let pool_meta = self.pool_meta.read().await;
-            fenced_pools.extend((0..pool_meta.pools.len()).filter(|pool_idx| pool_meta.is_suspended(*pool_idx)));
-            if let Some(pool_idx) = opts.pool {
-                if pool_idx >= pool_meta.pools.len() {
-                    return Err(invalid_heal_pool_index(pool_idx, pool_meta.pools.len()));
-                }
-                if pool_meta.is_suspended(pool_idx) {
-                    let complete = pool_meta.pools[pool_idx]
-                        .decommission
-                        .as_ref()
-                        .is_some_and(|decommission| decommission.complete);
-                    return Err(if complete {
-                        StorageError::InvalidArgument(
-                            "heal".to_string(),
-                            "pool".to_string(),
-                            format!("heal pool {pool_idx} has completed decommission"),
-                        )
-                    } else {
-                        Error::SlowDown
-                    });
-                }
-            }
-        }
-
-        let dispatch_fenced_pools = fenced_pools.iter().copied().collect::<Vec<_>>();
-        drop(save_guard);
-        let mut res = self
-            .peer_sys
-            .heal_bucket_with_fence_from_movement_guarded_coordinator(bucket, opts, &dispatch_fenced_pools)
-            .await?;
-        {
-            let pool_meta = self.pool_meta.read().await;
-            fenced_pools.extend((0..pool_meta.pools.len()).filter(|pool_idx| pool_meta.is_suspended(*pool_idx)));
-        }
-        if !fenced_pools.is_empty() {
-            let pools = fenced_pools.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
-            res.detail = format!("skipped: bucket-volume heal fenced on decommission-suspended pool(s): {pools}");
-        }
-
-        Ok(res)
-    }
-
-    #[instrument(level = "trace", skip(self, opts), fields(bucket = %bucket, object = %object, version_id = %version_id))]
-    pub(super) async fn handle_heal_object(
-        &self,
-        bucket: &str,
-        object: &str,
-        version_id: &str,
-        opts: &HealOpts,
-    ) -> Result<(HealResultItem, Option<Error>)> {
-        self.handle_heal_object_with_absence(
+        targets: &'a [String],
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
+        let span = tracing::info_span!(
+            "replacement_targets_have_version",
             bucket,
             object,
             version_id,
-            opts,
-            &mut None,
-            crate::set_disk::AbsenceProofRequest {
-                retirement: None,
-                allow_unversioned: false,
-            },
+            pool_index,
+            set_index,
+            target_count = targets.len()
+        );
+        Box::pin(
+            async move {
+                let object = encode_dir_object(object);
+                let pool = self
+                    .pools
+                    .get(pool_index)
+                    .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
+                let set = pool.disk_set.get(set_index).ok_or_else(|| {
+                    StorageError::InvalidArgument(
+                        "heal".to_string(),
+                        "set".to_string(),
+                        format!("invalid heal set index {set_index} for pool {pool_index}"),
+                    )
+                })?;
+
+                set.replacement_targets_have_version(bucket, &object, version_id, targets)
+                    .await
+                    .map_err(Into::into)
+            }
+            .instrument(span),
         )
-        .await
     }
 
-    pub async fn heal_object_with_proof(
-        &self,
-        bucket: &str,
-        object: &str,
-        version_id: &str,
-        opts: &HealOpts,
-    ) -> Result<HealObjectStorageResult> {
-        self.heal_object_with_absence_proof(bucket, object, version_id, opts, false)
-            .await
+    pub(super) fn handle_heal_bucket<'a>(
+        &'a self,
+        bucket: &'a str,
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<HealResultItem>> {
+        let span = tracing::info_span!("handle_heal_bucket", bucket, ?opts);
+        Box::pin(
+            async move {
+                let movement_gate = self.ctx.data_movement_operation_gate();
+                let _movement_guard = movement_gate.read().await;
+                let save_guard = self.pool_meta_save_gate.write().await;
+                save_guard.ensure_write_safe("bucket heal cannot run while pool metadata requires recovery")?;
+                let mut fenced_pools = BTreeSet::new();
+                {
+                    let pool_meta = self.pool_meta.read().await;
+                    fenced_pools.extend((0..pool_meta.pools.len()).filter(|pool_idx| pool_meta.is_suspended(*pool_idx)));
+                    if let Some(pool_idx) = opts.pool {
+                        if pool_idx >= pool_meta.pools.len() {
+                            return Err(invalid_heal_pool_index(pool_idx, pool_meta.pools.len()));
+                        }
+                        if pool_meta.is_suspended(pool_idx) {
+                            let complete = pool_meta.pools[pool_idx]
+                                .decommission
+                                .as_ref()
+                                .is_some_and(|decommission| decommission.complete);
+                            return Err(if complete {
+                                StorageError::InvalidArgument(
+                                    "heal".to_string(),
+                                    "pool".to_string(),
+                                    format!("heal pool {pool_idx} has completed decommission"),
+                                )
+                            } else {
+                                Error::SlowDown
+                            });
+                        }
+                    }
+                }
+
+                let dispatch_fenced_pools = fenced_pools.iter().copied().collect::<Vec<_>>();
+                drop(save_guard);
+                let mut res = self
+                    .peer_sys
+                    .heal_bucket_with_fence_from_movement_guarded_coordinator(bucket, opts, &dispatch_fenced_pools)
+                    .await?;
+                {
+                    let pool_meta = self.pool_meta.read().await;
+                    fenced_pools.extend((0..pool_meta.pools.len()).filter(|pool_idx| pool_meta.is_suspended(*pool_idx)));
+                }
+                if !fenced_pools.is_empty() {
+                    let pools = fenced_pools.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+                    res.detail = format!("skipped: bucket-volume heal fenced on decommission-suspended pool(s): {pools}");
+                }
+
+                Ok(res)
+            }
+            .instrument(span),
+        )
+    }
+
+    pub(super) fn handle_heal_object<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        version_id: &'a str,
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<(HealResultItem, Option<Error>)>> {
+        let span = tracing::trace_span!(
+            "handle_heal_object",
+            bucket = %bucket,
+            object = %object,
+            version_id = %version_id
+        );
+        Box::pin(
+            async move {
+                self.handle_heal_object_with_absence(
+                    bucket,
+                    object,
+                    version_id,
+                    opts,
+                    &mut None,
+                    crate::set_disk::AbsenceProofRequest {
+                        retirement: None,
+                        allow_unversioned: false,
+                    },
+                )
+                .await
+            }
+            .instrument(span),
+        )
+    }
+
+    pub fn heal_object_with_proof<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
+        object: &'a str,
+        version_id: &'a str,
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<HealObjectStorageResult>> {
+        Box::pin(async move {
+            if !opts.dry_run
+                && !opts.no_lock
+                && !self.ctx.lock_manager().is_disabled()
+                && !super::utils::is_reserved_or_invalid_bucket(bucket, false)
+                && bucket_heal_scope(bucket).is_none_or(|scope| !std::ptr::eq(scope.store.as_ref(), self.as_ref()))
+                && let Ok(expected) = self.bucket_incarnation_id_from_disk(bucket).await
+                && !expected.is_nil()
+            {
+                return self
+                    .heal_object_at_incarnation(bucket, object, version_id, expected, opts)
+                    .await;
+            }
+            self.heal_object_with_absence_proof(bucket, object, version_id, opts, false)
+                .await
+        })
     }
 
     async fn heal_object_with_authoritative_absence_proof(
@@ -1912,42 +2109,52 @@ impl ECStore {
         Ok((after, error, None))
     }
 
-    #[instrument(level = "trace", skip(self))]
-    pub(super) async fn handle_check_abandoned_parts(&self, bucket: &str, object: &str, opts: &HealOpts) -> Result<()> {
-        let object = encode_dir_object(object);
-        let pools = self.get_pools_for_heal_object(opts)?;
+    pub(super) fn handle_check_abandoned_parts<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        let span = tracing::trace_span!("handle_check_abandoned_parts", bucket, object, ?opts);
+        Box::pin(
+            async move {
+                let object = encode_dir_object(object);
+                let pools = self.get_pools_for_heal_object(opts)?;
 
-        let mut futures = Vec::with_capacity(pools.len());
-        for pool in pools.iter() {
-            futures.push(pool.check_abandoned_parts(bucket, &object, opts));
-        }
+                let mut futures = Vec::with_capacity(pools.len());
+                for pool in pools.iter() {
+                    futures.push(pool.check_abandoned_parts(bucket, &object, opts));
+                }
 
-        let mut first_error = None;
-        for result in join_all(futures).await {
-            if let Err(err) = result
-                && first_error.is_none()
-            {
-                first_error = Some(err);
+                let mut first_error = None;
+                for result in join_all(futures).await {
+                    if let Err(err) = result
+                        && first_error.is_none()
+                    {
+                        first_error = Some(err);
+                    }
+                }
+
+                if let Some(err) = first_error {
+                    return Err(err);
+                }
+
+                trace!(
+                    event = EVENT_HEAL_ABANDONED_PARTS,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_HEAL,
+                    state = "completed",
+                    result = "ok",
+                    bucket,
+                    object,
+                    dry_run = opts.dry_run,
+                    "Heal abandoned parts completed"
+                );
+
+                Ok(())
             }
-        }
-
-        if let Some(err) = first_error {
-            return Err(err);
-        }
-
-        trace!(
-            event = EVENT_HEAL_ABANDONED_PARTS,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_HEAL,
-            state = "completed",
-            result = "ok",
-            bucket,
-            object,
-            dry_run = opts.dry_run,
-            "Heal abandoned parts completed"
-        );
-
-        Ok(())
+            .instrument(span),
+        )
     }
 }
 
@@ -3389,6 +3596,22 @@ mod tests {
                 .await
                 .expect("readback")
         );
+        let two_targets = set.set_endpoints[..2].iter().map(ToString::to_string).collect::<Vec<_>>();
+        let null_version = Uuid::nil().to_string();
+        assert!(
+            store
+                .replacement_targets_have_version(bucket, object, &null_version, 0, 0, &two_targets)
+                .await
+                .expect("null version on both targets")
+        );
+        for (version, targets) in [("invalid-version", targets.as_slice()), ("", &["unknown-disk".to_string()])] {
+            assert!(
+                !store
+                    .replacement_targets_have_version(bucket, object, version, 0, 0, targets)
+                    .await
+                    .expect("reject malformed version or unknown target")
+            );
+        }
         let disk = set.disks.read().await[0].clone().expect("target disk");
         disk.delete(
             bucket,
@@ -6144,5 +6367,274 @@ mod tests {
             .await
             .expect("completed pools should be reported as a no-op");
         assert!(matches!(err, Some(StorageError::NoHealRequired)));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_local_version_and_path_at_incarnation_preserve_disk_error_variants() {
+        use crate::disk::{
+            DeleteOptions, DiskAPI, OVERWRITE_ABORT_RECEIPT, OverwriteRollbackProof, STORAGE_FORMAT_FILE,
+            STORAGE_FORMAT_FILE_BACKUP,
+        };
+
+        let (temp_dir, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("peer-disk-err-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        let object = "cas-mismatch.bin";
+        store
+            .put_object(
+                &bucket,
+                object,
+                &mut PutObjReader::from_vec(b"version-1-payload".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("put V1");
+
+        let disk_path = temp_dir.path().join("pool0-disk0");
+        let obj_dir = disk_path.join(&bucket).join(object);
+        let v1_bytes = tokio::fs::read(obj_dir.join(STORAGE_FORMAT_FILE))
+            .await
+            .expect("read V1 xl.meta");
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        store
+            .put_object(
+                &bucket,
+                object,
+                &mut PutObjReader::from_vec(b"version-2-payload".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("put V2");
+
+        let v2_bytes = tokio::fs::read(obj_dir.join(STORAGE_FORMAT_FILE))
+            .await
+            .expect("read V2 xl.meta");
+        let rollback_dir = Uuid::new_v4();
+        let backup_dir = obj_dir.join(rollback_dir.to_string());
+        tokio::fs::create_dir_all(&backup_dir).await.expect("create backup dir");
+        tokio::fs::write(backup_dir.join(STORAGE_FORMAT_FILE_BACKUP), &v1_bytes)
+            .await
+            .expect("write xl.meta.bkp");
+        let real_proof = OverwriteRollbackProof::from_metadata(&v2_bytes, &v1_bytes);
+        tokio::fs::write(backup_dir.join(OVERWRITE_ABORT_RECEIPT), real_proof.receipt())
+            .await
+            .expect("write abort receipt");
+
+        let disk_ref = store.pools[0].endpoints.endpoints.as_ref()[0].to_string();
+        let disk = store.pools[0].disk_set[0].disks.read().await[0]
+            .clone()
+            .expect("local disk 0");
+        let fi = disk
+            .read_version("", &bucket, object, "", &crate::disk::ReadOptions::default())
+            .await
+            .expect("read V2 FileInfo");
+
+        // Mismatched expected_overwrite proof must preserve DiskError::DiskOngoingReq (not DiskError::Other).
+        let wrong_proof = OverwriteRollbackProof::from_metadata(b"wrong-live", b"wrong-backup");
+        let mismatch_err = store
+            .delete_local_version_at_incarnation(
+                &disk_ref,
+                (&bucket, object),
+                fi.clone(),
+                false,
+                DeleteOptions {
+                    undo_write: true,
+                    old_data_dir: Some(rollback_dir),
+                    expected_overwrite: Some(wrong_proof.clone()),
+                    ..Default::default()
+                },
+                incarnation,
+            )
+            .await
+            .expect_err("mismatched expected_overwrite must fail");
+        assert_eq!(
+            mismatch_err,
+            DiskError::DiskOngoingReq,
+            "expected DiskError::DiskOngoingReq without variant erasure, got {mismatch_err:?}"
+        );
+
+        // Missing object on undo_write must preserve DiskError::FileNotFound.
+        let missing_version_err = store
+            .delete_local_version_at_incarnation(
+                &disk_ref,
+                (&bucket, "does-not-exist.bin"),
+                fi,
+                false,
+                DeleteOptions {
+                    undo_write: true,
+                    old_data_dir: Some(rollback_dir),
+                    expected_overwrite: Some(wrong_proof),
+                    ..Default::default()
+                },
+                incarnation,
+            )
+            .await
+            .expect_err("missing object must fail");
+        assert_eq!(
+            missing_version_err,
+            DiskError::FileNotFound,
+            "expected DiskError::FileNotFound without variant erasure, got {missing_version_err:?}"
+        );
+
+        // Unknown local disk ref on delete_local_path_at_incarnation must preserve DiskError::DiskNotFound.
+        let missing_disk_err = store
+            .delete_local_path_at_incarnation(
+                "http://127.0.0.1:9999/nonexistent-disk",
+                (&bucket, "missing/subpath"),
+                DeleteOptions::default(),
+                incarnation,
+            )
+            .await
+            .expect_err("unknown local disk must fail");
+        assert_eq!(
+            missing_disk_err,
+            DiskError::DiskNotFound,
+            "expected DiskError::DiskNotFound from delete_local_path_at_incarnation, got {missing_disk_err:?}"
+        );
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn degraded_set_object_heal_proceeds_when_quorum_has_no_delete_tx_and_fails_closed_when_tx_present() {
+        use crate::disk::DeleteOptions;
+
+        let (temp_dir, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("degraded-heal-quorum-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let object = "payload.bin";
+        let body = vec![0x6b; 64 * 1024];
+        store
+            .put_object(&bucket, object, &mut PutObjReader::from_vec(body), &ObjectOptions::default())
+            .await
+            .expect("put object");
+
+        let set = &store.pools[0].disk_set[0];
+        let orig_disks = set.disks.read().await.clone();
+        let disk2 = orig_disks[2].clone().expect("disk 2");
+
+        // Take disk 3 offline (3 of 4 online > N/2 -> strict majority confirms no delete tx).
+        set.disks.write().await[3] = None;
+
+        // 1. Shared-lock degraded heal (remove=false) repairs damaged online disk 2 instead of SlowDown.
+        disk2
+            .delete(
+                &bucket,
+                object,
+                DeleteOptions {
+                    recursive: true,
+                    immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("delete disk 2 shard");
+        let shared_opts = HealOpts {
+            remove: false,
+            scan_mode: rustfs_heal_contracts::heal_channel::HealScanMode::Deep,
+            ..Default::default()
+        };
+        let shared_res = store
+            .heal_object_with_proof(&bucket, object, "", &shared_opts)
+            .await
+            .expect("degraded shared-lock heal must not return SlowDown when quorum has no delete tx");
+        assert!(shared_res.error.is_none(), "shared-lock heal error: {:?}", shared_res.error);
+        assert!(
+            disk2.read_xl(&bucket, object, false).await.is_ok(),
+            "disk 2 must be repaired while disk 3 is offline"
+        );
+
+        // 2. Exclusive write-lock degraded heal (remove=true) also repairs damaged online disk 2.
+        disk2
+            .delete(
+                &bucket,
+                object,
+                DeleteOptions {
+                    recursive: true,
+                    immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("delete disk 2 shard again");
+        let remove_opts = HealOpts {
+            remove: true,
+            scan_mode: rustfs_heal_contracts::heal_channel::HealScanMode::Deep,
+            ..Default::default()
+        };
+        let remove_res = store
+            .heal_object_with_proof(&bucket, object, "", &remove_opts)
+            .await
+            .expect("degraded write-lock heal must not return SlowDown when quorum has no delete tx");
+        assert!(remove_res.error.is_none(), "write-lock heal error: {:?}", remove_res.error);
+        assert!(
+            disk2.read_xl(&bucket, object, false).await.is_ok(),
+            "disk 2 must be repaired under remove=true while disk 3 is offline"
+        );
+
+        // 3. When an active delete-transaction marker exists on an online drive while disk 3 is offline,
+        //    BOTH shared-lock and write-lock heals must still fail closed with SlowDown.
+        let tx_dir = temp_dir
+            .path()
+            .join("pool0-disk0")
+            .join(&bucket)
+            .join(object)
+            .join(Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&tx_dir).await.expect("create tx dir");
+        tokio::fs::write(tx_dir.join("delete-prepared"), b"pending-tx")
+            .await
+            .expect("write delete-prepared marker");
+
+        let assert_slowdown = |res: Result<HealObjectStorageResult>, label: &str| match res {
+            Ok(out) => {
+                assert!(
+                    matches!(out.error, Some(StorageError::SlowDown)),
+                    "{label}: expected Some(SlowDown), got {:?}",
+                    out.error
+                );
+                assert!(out.absence.is_none(), "{label}: must not return absence proof on SlowDown");
+            }
+            Err(err) => {
+                assert!(matches!(err, StorageError::SlowDown), "{label}: expected Err(SlowDown), got {err:?}");
+            }
+        };
+
+        assert_slowdown(
+            store.heal_object_with_proof(&bucket, object, "", &shared_opts).await,
+            "shared-lock heal with active delete tx",
+        );
+        assert_slowdown(
+            store.heal_object_with_proof(&bucket, object, "", &remove_opts).await,
+            "write-lock heal with active delete tx",
+        );
+
+        tokio::fs::remove_dir_all(&tx_dir).await.expect("remove tx dir");
+
+        // 4. When <= N/2 drives are online (2 of 4 offline -> no strict majority), both paths fail closed.
+        set.disks.write().await[2] = None;
+        assert_slowdown(
+            store.heal_object_with_proof(&bucket, object, "", &shared_opts).await,
+            "shared-lock heal without strict majority",
+        );
+        assert_slowdown(
+            store.heal_object_with_proof(&bucket, object, "", &remove_opts).await,
+            "write-lock heal without strict majority",
+        );
+
+        *set.disks.write().await = orig_disks;
+        shutdown.cancel();
     }
 }

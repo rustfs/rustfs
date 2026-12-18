@@ -1,0 +1,59 @@
+# Copyright 2026 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "rustfs-s3tables-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+description = "Stateless AWS S3 Tables control-plane gateway dialect, Apache Iceberg REST Catalog v1 wire protocol, and RustFS catalog operational DTOs."
+keywords = ["s3tables", "iceberg", "protocol", "gateway", "rustfs"]
+categories = ["network-programming", "web-programming", "data-structures"]
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = []
+fips = ["rustfs-gateway/fips"]
+hotpath = []
+hotpath-alloc = ["hotpath"]
+hotpath-cpu = ["hotpath"]
+
+[dependencies]
+base64-simd = { workspace = true }
+bytes = { workspace = true }
+hex-simd = { workspace = true }
+http = { workspace = true }
+percent-encoding = { workspace = true }
+rustfs-gateway = { workspace = true }
+rustfs-gateway-core = { workspace = true }
+rustfs-gateway-types = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true, features = ["formatting"] }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }

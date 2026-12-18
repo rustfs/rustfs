@@ -12,13 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod connect {
-    pub use rustfs::connect::DeviceIdentity;
-}
-
-#[allow(dead_code)]
-#[path = "../src/connect/diagnostics/perf_drive.rs"]
-mod perf_drive;
+use rustfs::connect;
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -32,10 +26,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64_simd::URL_SAFE_NO_PAD;
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier as _};
 use p256::pkcs8::DecodePublicKey as _;
-use perf_drive::{
+use rustfs_connect::diagnostics::test_util::{
+    DriveCollectorLease, MAX_DRIVE_ARCHIVE_BYTES, MAX_DRIVE_DURATION, MAX_DRIVE_ENVELOPE_BYTES,
+    MAX_DRIVE_IO_BYTES as MAX_IO_BYTES, MAX_DRIVE_RESULT_BYTES, MAX_DRIVE_TEMPORARY_BYTES as MAX_TEMPORARY_BYTES,
+    classify_drive_io as classify_io, failed_drive_measurement,
+};
+use rustfs_connect::diagnostics::{
     DRIVE_CAPABILITY, DriveOutcome, DrivePerformanceError, DrivePerformanceRequest, DriveProvenance, DriveReadMode,
-    DriveReasonCode, DriveTargetReasonCode, LocalDriveConsent, MAX_DRIVE_DURATION, MAX_IO_BYTES, MAX_TEMPORARY_BYTES,
-    classify_io, measure_drive, save_signed_drive_export, sign_drive_export,
+    DriveReasonCode, DriveTargetReasonCode, LocalDriveConsent, measure_drive, save_signed_drive_export, sign_drive_export,
 };
 use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -202,7 +200,7 @@ async fn cancellation_and_single_collector_leave_no_scratch() {
     let mut request = request(root.path());
     request.scratch_bytes = MAX_IO_BYTES / 2;
     request.block_bytes = 1_024;
-    let held = perf_drive::CollectorLease::acquire().expect("hold collector");
+    let held = DriveCollectorLease::acquire().expect("hold collector");
     assert!(matches!(
         measure_drive(&request, &CancellationToken::new()).await,
         Err(DrivePerformanceError::Busy)
@@ -349,7 +347,7 @@ fn runtime_timeout_and_full_drive_use_schema_valid_failed_reason() {
     let root = tempfile::tempdir().expect("scratch root");
     let request = request(root.path());
     for target_reason in [DriveTargetReasonCode::TimedOut, DriveTargetReasonCode::LimitExceeded] {
-        let measurement = perf_drive::failed_measurement(&request, Duration::from_millis(10), target_reason, 0, 0, 0);
+        let measurement = failed_drive_measurement(&request, Duration::from_millis(10), target_reason, 0, 0, 0);
         assert_eq!(measurement.result.outcome(), DriveOutcome::Failed);
         assert_eq!(measurement.result.reason_code(), DriveReasonCode::CollectionFailed);
         assert_eq!(measurement.target.reason_code, target_reason);
@@ -382,9 +380,9 @@ async fn successful_result_has_signed_bounded_private_offline_export() {
     );
     let identity = connect::DeviceIdentity::generate();
     let export = sign_drive_export(&request, &measurement, &identity, &CancellationToken::new()).expect("signed export");
-    assert!(export.result_json.len() <= perf_drive::MAX_RESULT_BYTES);
-    assert!(export.envelope_json.len() <= perf_drive::MAX_ENVELOPE_BYTES);
-    assert!(export.archive_bytes.len() <= perf_drive::MAX_ARCHIVE_BYTES);
+    assert!(export.result_json.len() <= MAX_DRIVE_RESULT_BYTES);
+    assert!(export.envelope_json.len() <= MAX_DRIVE_ENVELOPE_BYTES);
+    assert!(export.archive_bytes.len() <= MAX_DRIVE_ARCHIVE_BYTES);
     assert_eq!(export.archive_sha256, hex_lower(&Sha256::digest(&export.archive_bytes)));
 
     let mut archive = zip::ZipArchive::new(Cursor::new(&export.archive_bytes)).expect("three-file archive");
@@ -477,7 +475,7 @@ async fn successful_result_has_signed_bounded_private_offline_export() {
         Err(DrivePerformanceError::InvalidRequest)
     ));
     let mut oversized = export.clone();
-    oversized.archive_bytes = vec![0; perf_drive::MAX_ARCHIVE_BYTES + 1];
+    oversized.archive_bytes = vec![0; MAX_DRIVE_ARCHIVE_BYTES + 1];
     oversized.archive_sha256 = hex_lower(&Sha256::digest(&oversized.archive_bytes));
     assert!(matches!(
         save_signed_drive_export(&output_root.path().join("oversized.zip"), &oversized, &CancellationToken::new()),

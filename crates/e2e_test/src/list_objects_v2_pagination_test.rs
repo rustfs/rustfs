@@ -592,10 +592,14 @@ mod tests {
 
         assert_eq!(output.contents().len(), 1000);
         assert_eq!(output.key_count(), Some(1000));
-        assert_eq!(output.max_keys(), Some(1000));
+        assert_eq!(
+            output.max_keys(),
+            Some(1001),
+            "MaxKeys must echo the requested value while the page stays capped at 1000 entries"
+        );
         assert!(
             output.is_truncated().unwrap_or(false),
-            "IsTruncated should be true when more objects remain after capped max_keys"
+            "IsTruncated should be true when more objects remain after the 1000-entry page cap"
         );
 
         let next_token = output
@@ -617,6 +621,7 @@ mod tests {
         .expect("Failed to list objects with continuation token");
 
         assert_eq!(output.contents().len(), 2);
+        assert_eq!(output.max_keys(), Some(1001), "MaxKeys must keep echoing the requested value");
         assert!(!output.is_truncated().unwrap_or(false));
         assert!(output.next_continuation_token().is_none());
 
@@ -1032,8 +1037,8 @@ mod tests {
         env.stop_server();
     }
 
-    /// Regression test: pagination with MaxKeys exceeding S3 limit (1000) and delimiter.
-    /// The server caps MaxKeys to 1000. With delimiter="/", many raw keys collapse into
+    /// Regression test: pagination with MaxKeys exceeding the 1000-entry page size and delimiter.
+    /// The server echoes the requested MaxKeys while capping each page to 1000 entries. With delimiter="/", many raw keys collapse into
     /// few CommonPrefixes. Visible results (prefixes) < capped MaxKeys → IsTruncated=false.
     ///
     /// This complements test_list_objects_v2_max_keys_above_limit_returns_token which
@@ -1087,7 +1092,7 @@ mod tests {
         );
         let deadline = Instant::now() + PAGINATION_TIMEOUT;
 
-        // With delimiter: 12 CommonPrefixes visible, all fit within capped 1000
+        // With delimiter: 12 CommonPrefixes visible, all fit within the 1000-entry page cap
         let output =
             listing_request_before(deadline, client.list_objects_v2().bucket(bucket).delimiter("/").max_keys(2000).send())
                 .await
@@ -1110,15 +1115,19 @@ mod tests {
         assert_eq!(prefixes, expected_prefixes);
         assert!(output.contents().is_empty(), "all fixture objects must collapse into prefixes");
         assert_eq!(output.key_count(), Some(i32::try_from(dir_count).expect("fixture count fits i32")));
-        assert_eq!(output.max_keys(), Some(1000));
+        assert_eq!(
+            output.max_keys(),
+            Some(2000),
+            "MaxKeys must echo the requested value while the page stays capped at 1000 entries"
+        );
         assert!(
             output.next_continuation_token().is_none(),
             "a complete listing must not return a continuation token"
         );
-        // 12 visible < 1000 capped MaxKeys → not truncated
+        // 12 visible < 1000-entry page cap → not truncated
         assert!(
             !output.is_truncated().unwrap_or(false),
-            "BUG: IsTruncated should be false when visible ({}) < capped MaxKeys (1000)",
+            "BUG: IsTruncated should be false when visible ({}) < the 1000-entry page cap",
             output.common_prefixes().len()
         );
 

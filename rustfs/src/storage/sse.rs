@@ -23,8 +23,8 @@
 
 use super::StorageError;
 use super::storage_api::ecstore_object::{
-    EncryptionResolutionError, EncryptionResolutionErrorKind, ObjectEncryptionResolver, ReadEncryptionMaterial,
-    ReadEncryptionMode, ReadEncryptionRequest,
+    EncryptionResolutionError, EncryptionResolutionErrorKind, ObjectEncryptionResolver, PreparedGetObjectReader,
+    ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest, SelectObjectSnapshot,
 };
 use super::{Error, WriteEncryption, get_bucket_sse_config};
 use crate::error::ApiError;
@@ -45,8 +45,9 @@ use rustfs_sse::{
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
+pub(crate) use rustfs_kms::BucketKeyRewrapCache;
 pub(crate) use rustfs_sse::startup::init as init_sse_startup;
 #[cfg(test)]
 pub(crate) use rustfs_sse::testing::{RecordingKmsKeyAuthorizer, sse_kms_object_metadata};
@@ -86,6 +87,13 @@ impl SseHost for RustfsSseHost {
     async fn bucket_encryption(&self, bucket: &str) -> Result<Option<BucketEncryption>, SseError> {
         match get_bucket_sse_config(bucket).await {
             Ok((config, _updated_at)) => Ok(Some(BucketEncryption {
+                bucket_key_enabled: config.rules.first().is_some_and(|rule| {
+                    rule.bucket_key_enabled == Some(true)
+                        && rule
+                            .apply_server_side_encryption_by_default
+                            .as_ref()
+                            .is_some_and(|sse| sse.sse_algorithm.as_str() == "aws:kms")
+                }),
                 default_rule: config
                     .rules
                     .first()
@@ -98,6 +106,16 @@ impl SseHost for RustfsSseHost {
             Err(Error::ConfigNotFound) => Ok(None),
             Err(err) => Err(sse_error(ApiError::from(err))),
         }
+    }
+
+    fn bucket_key_writes_enabled(&self) -> bool {
+        static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+            rustfs_utils::get_env_bool(
+                rustfs_config::ENV_RUSTFS_SSE_KMS_BUCKET_KEYS_ENABLE,
+                rustfs_config::DEFAULT_SSE_KMS_BUCKET_KEYS_ENABLE,
+            )
+        });
+        *ENABLED
     }
 
     fn kms_key_authorizer(&self) -> &dyn KmsKeyAuthorizer {
@@ -214,6 +232,10 @@ impl SseHost for ManagedSseHost {
 
     async fn bucket_encryption(&self, bucket: &str) -> Result<Option<BucketEncryption>, SseError> {
         HOST.bucket_encryption(bucket).await
+    }
+
+    fn bucket_key_writes_enabled(&self) -> bool {
+        HOST.bucket_key_writes_enabled()
     }
 
     fn kms_key_authorizer(&self) -> &dyn KmsKeyAuthorizer {
@@ -418,6 +440,20 @@ pub async fn authorize_sse_kms_multipart_write(
     Ok(rustfs_sse::authorize_sse_kms_multipart_write(&HOST, principal, metadata).await?)
 }
 
+pub(crate) async fn sse_encryption_with_bucket_key(
+    request: EncryptionRequest<'_>,
+    bucket_key_enabled: Option<bool>,
+) -> Result<Option<EncryptionMaterial>, ApiError> {
+    Ok(rustfs_sse::sse_encryption_with_bucket_key(&HOST, request, bucket_key_enabled).await?)
+}
+
+pub(crate) async fn sse_prepare_encryption_with_bucket_key(
+    request: PrepareEncryptionRequest<'_>,
+    bucket_key_enabled: Option<bool>,
+) -> Result<Option<EncryptionMaterial>, ApiError> {
+    Ok(rustfs_sse::sse_prepare_encryption_with_bucket_key(&HOST, request, bucket_key_enabled).await?)
+}
+
 pub async fn sse_encryption(request: EncryptionRequest<'_>) -> Result<Option<EncryptionMaterial>, ApiError> {
     Ok(rustfs_sse::sse_encryption(&HOST, request).await?)
 }
@@ -485,8 +521,9 @@ pub(crate) async fn rewrap_object_encryption_metadata(
     bucket: &str,
     key: &str,
     metadata: &HashMap<String, String>,
+    cache: &mut BucketKeyRewrapCache,
 ) -> Result<ObjectDekRewrapOutcome, ApiError> {
-    Ok(rustfs_sse::rewrap_object_encryption_metadata(&HOST, bucket, key, metadata).await?)
+    Ok(rustfs_sse::rewrap_object_encryption_metadata_with_cache(&HOST, bucket, key, metadata, cache).await?)
 }
 
 // ============================================================================
@@ -645,15 +682,17 @@ pub(crate) async fn validate_conditional_read(
         principal,
     })
     .await?;
-    SseObjectEncryptionResolver
-        .resolve_read_material(ReadEncryptionRequest {
+    resolve_sse_read_material(
+        ReadEncryptionRequest {
             bucket,
             object,
             metadata: &metadata,
             headers,
-        })
-        .await
-        .map_err(|error| map_get_object_reader_error(StorageError::Io(std::io::Error::other(error))))?;
+        },
+        bucket_key_read_principal(&metadata, principal),
+    )
+    .await
+    .map_err(|error| map_get_object_reader_error(StorageError::Io(std::io::Error::other(error))))?;
     Ok(())
 }
 
@@ -667,6 +706,39 @@ impl ObjectEncryptionResolver for SseObjectEncryptionResolver {
         // entering this resolver. Maintenance uses its operation-bound resolver.
         resolve_sse_read_material(request, None).await
     }
+}
+
+/// Bind only Bucket Key reads to the authenticated requester. A normal read
+/// retains the existing runtime resolver and incurs no per-read allocation.
+pub(crate) fn bind_bucket_key_reader(
+    prepared: PreparedGetObjectReader,
+    principal: Option<&SseKmsPrincipal>,
+) -> PreparedGetObjectReader {
+    let info = prepared.object_info();
+    if let Some(principal) = bucket_key_read_principal(&info.user_defined, principal) {
+        let resolver = managed_read_encryption_resolver(info.bucket.clone(), info.name.clone(), principal.clone());
+        return prepared.with_encryption_resolver(resolver);
+    }
+    prepared
+}
+
+pub(crate) fn bind_select_bucket_key_reader(
+    snapshot: SelectObjectSnapshot,
+    principal: Option<&SseKmsPrincipal>,
+) -> SelectObjectSnapshot {
+    let info = snapshot.object_info();
+    if let Some(principal) = bucket_key_read_principal(&info.user_defined, principal) {
+        let resolver = managed_read_encryption_resolver(info.bucket.clone(), info.name.clone(), principal.clone());
+        return snapshot.with_encryption_resolver(resolver);
+    }
+    snapshot
+}
+
+fn bucket_key_read_principal<'a>(
+    metadata: &HashMap<String, String>,
+    principal: Option<&'a SseKmsPrincipal>,
+) -> Option<&'a SseKmsPrincipal> {
+    principal.filter(|_| rustfs_sse::stored_bucket_key_enabled(metadata) == Some(true))
 }
 
 struct ManagedReadEncryptionResolver {

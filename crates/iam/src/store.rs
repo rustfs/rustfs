@@ -148,6 +148,11 @@ pub trait Store: Clone + Send + Sync + 'static {
 
     async fn load_all(&self, cache: &Cache) -> Result<()>;
 
+    /// Total drives in the underlying storage cluster (0 for in-memory/test stores).
+    fn total_cluster_drives(&self) -> usize {
+        0
+    }
+
     /// Stored, case-sensitive bucket tags for OPA. A confirmed missing or untagged
     /// bucket has an empty map; unavailable metadata must return an error.
     async fn load_bucket_tags(&self, _bucket: &str) -> Result<HashMap<String, String>> {

@@ -130,9 +130,9 @@ pub const ENV_LOCKLESS_CACHE_BUCKETS: &str = "RUSTFS_LOCKLESS_CACHE_BUCKETS";
 /// instead of inline on the request's task. The ETag and Content-MD5
 /// checks are unchanged; `0` keeps every MD5 inline.
 ///
-/// Each offloaded upload holds one blocking-pool thread until its body ends,
-/// and that pool also serves disk I/O, so size the threshold against the
-/// expected number of concurrent large uploads before enabling it.
+/// Offloaded uploads release the blocking thread while waiting for input.
+/// Hashing still shares the pool with disk I/O, so size the threshold
+/// against the expected number of concurrent large uploads.
 pub const ENV_OBJECT_ETAG_MD5_OFFLOAD_MIN_BYTES: &str = "RUSTFS_OBJECT_ETAG_MD5_OFFLOAD_MIN_BYTES";
 
 /// Default: disabled; every ETag MD5 is computed inline. Set
@@ -151,6 +151,16 @@ pub const DEFAULT_SHARD_INTEGRITY_WRITE: bool = false;
 /// or a fence against an old binary rejoining the fleet.
 pub const ENV_SHARD_INTEGRITY_FLEET_CONFIRMED: &str = "RUSTFS_SHARD_INTEGRITY_FLEET_CONFIRMED";
 pub const DEFAULT_SHARD_INTEGRITY_FLEET_CONFIRMED: bool = false;
+
+/// Sustainable logical MiB/s per encode stream at the expected write load.
+pub const ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC: &str = "RUSTFS_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC";
+/// Short producer stalls the automatic encode queue should absorb, in milliseconds.
+pub const ENV_ERASURE_ENCODE_AUTO_BUFFER_MS: &str = "RUSTFS_ERASURE_ENCODE_AUTO_BUFFER_MS";
+/// Peak simultaneous encode streams across the local process.
+pub const ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS: &str = "RUSTFS_ERASURE_ENCODE_AUTO_PEAK_STREAMS";
+/// Refresh an automatic encode queue budget while writes are active.
+pub const ENV_ERASURE_ENCODE_AUTO_ADAPTIVE: &str = "RUSTFS_ERASURE_ENCODE_AUTO_ADAPTIVE";
+pub const DEFAULT_ERASURE_ENCODE_AUTO_ADAPTIVE: bool = false;
 
 /// Request parsing switch for the per-object erasure-code block-size hint.
 /// The default keeps the feature inert during rolling upgrades.
@@ -791,7 +801,7 @@ pub const DEFAULT_OBJECT_LOCK_RPC_DETACHED_LIMIT: usize = 256;
 pub const ENV_OBJECT_LOCK_RPC_REQUEST_LIMIT: &str = "RUSTFS_OBJECT_LOCK_RPC_REQUEST_LIMIT";
 
 /// Default per-peer in-flight lock acquisition RPC admission limit.
-pub const DEFAULT_OBJECT_LOCK_RPC_REQUEST_LIMIT: usize = 128;
+pub const DEFAULT_OBJECT_LOCK_RPC_REQUEST_LIMIT: usize = 256;
 
 /// Environment variable to enable object namespace lock diagnostics.
 ///

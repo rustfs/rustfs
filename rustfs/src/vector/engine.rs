@@ -4,11 +4,12 @@
 //! Strict engine-neutral boundary for S3 Vectors service and pagination layers.
 
 use std::{
+    collections::BTreeMap,
     num::{NonZeroU8, NonZeroU64, NonZeroUsize},
     sync::Arc,
 };
 
-use futures::stream::BoxStream;
+use futures::{future::BoxFuture, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -24,8 +25,8 @@ use super::{filter::ValidatedFilter, model::VectorDistanceMetric};
 pub(crate) use super::lance::{
     DatasetError as VectorDatasetError, LanceManifestError as VectorManifestError, LanceNumericProofCache as VectorEngineCache,
     LanceOperationContext as VectorOperationContext, ManagedManifestObjects as ManagedVectorObjects,
-    ManifestIoLimits as VectorIoLimits, ManifestPrepareRequest as VectorPrepareRequest, ProjectedVector,
-    VectorIndexManifestSpec as VectorIndexSpec, VectorProjection, VectorRecord, decode_initialization_payload,
+    ManifestIoLimits as VectorIoLimits, ManifestPrepareRequest as VectorPrepareRequest, ProjectedVector, SearchConfiguration,
+    VectorIndexManifestSpec as VectorIndexSpec, VectorIndexMode, VectorProjection, VectorRecord, decode_initialization_payload,
     encode_initialization_payload, plan_initial_manifest, validate_record_keys,
 };
 
@@ -49,7 +50,9 @@ impl EngineRowLocator {
 pub(crate) struct QueryMatch {
     pub key: String,
     pub locator: EngineRowLocator,
-    pub distance_f64: f64,
+    pub distance_f64: Option<f64>,
+    pub bm25: BTreeMap<String, f32>,
+    pub fused: Option<f64>,
 }
 
 #[async_trait::async_trait]
@@ -69,7 +72,8 @@ pub(crate) trait VectorSnapshotOps: Send + Sync {
 
     async fn query_matches(
         &self,
-        query: &[f32],
+        query: Option<&[f32]>,
+        fields: &[(&str, &str)],
         top_k: NonZeroUsize,
         filter: Option<ValidatedFilter>,
     ) -> Result<Vec<QueryMatch>, VectorDatasetError>;
@@ -108,54 +112,73 @@ impl<B: TableCatalogObjectBackend> VectorEngine<B> {
         Ok(Self { inner })
     }
 
-    pub(crate) async fn prepare_reserved_initial_manifest(
-        &self,
-        access: &ManagedObjectAccess,
+    pub(crate) fn prepare_reserved_initial_manifest<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
         request: VectorPrepareRequest,
-        reserved: &CatalogMetadataRef,
-    ) -> Result<PreparedCatalogCommit, VectorManifestError> {
-        let plan = plan_initial_manifest(&request.parts.resource_identity, &request.index, &request.parts.commit_id).await?;
-        plan.verify_reserved_reference(reserved)?;
-        self.inner.prepare_initial_manifest(access, request, &plan, reserved).await
+        reserved: &'a CatalogMetadataRef,
+    ) -> BoxFuture<'a, Result<PreparedCatalogCommit, VectorManifestError>> {
+        Box::pin(async move {
+            let plan = plan_initial_manifest(&request.parts.resource_identity, &request.index, &request.parts.commit_id).await?;
+            plan.verify_reserved_reference(reserved)?;
+            self.inner.prepare_initial_manifest(access, request, &plan, reserved).await
+        })
     }
 
-    pub(crate) async fn open_catalog_entry(
-        &self,
-        access: &ManagedObjectAccess,
-        entry: &VectorCatalogEntry,
-    ) -> Result<VectorSnapshot<B>, VectorManifestError> {
-        let snapshot = self.inner.open_catalog_entry(access, entry).await?;
-        Ok(VectorSnapshot { inner: snapshot })
+    pub(crate) fn open_catalog_entry<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
+        entry: &'a VectorCatalogEntry,
+    ) -> BoxFuture<'a, Result<VectorSnapshot<B>, VectorManifestError>> {
+        Box::pin(async move {
+            let snapshot = self.inner.open_catalog_entry(access, entry).await?;
+            Ok(VectorSnapshot { inner: snapshot })
+        })
     }
 
-    pub(crate) async fn open_committed_version(
-        &self,
-        access: &ManagedObjectAccess,
-        resource: &CatalogResourceIdentity,
+    pub(crate) fn open_committed_version<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
+        resource: &'a CatalogResourceIdentity,
         version: NonZeroU64,
-    ) -> Result<VectorSnapshot<B>, VectorManifestError> {
-        let snapshot = self.inner.open_committed_version(access, resource, version).await?;
-        Ok(VectorSnapshot { inner: snapshot })
+    ) -> BoxFuture<'a, Result<VectorSnapshot<B>, VectorManifestError>> {
+        Box::pin(async move {
+            let snapshot = self.inner.open_committed_version(access, resource, version).await?;
+            Ok(VectorSnapshot { inner: snapshot })
+        })
     }
 
-    pub(crate) async fn put_vectors(
-        &self,
-        access: &ManagedObjectAccess,
+    pub(crate) fn update_metadata_configuration<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
         request: VectorPrepareRequest,
-        records: &[VectorRecord],
-    ) -> Result<VectorSnapshot<B>, VectorDatasetError> {
-        let snapshot = self.inner.put_vectors(access, request, records).await?;
-        Ok(VectorSnapshot { inner: snapshot })
+        fields: BTreeMap<String, Option<String>>,
+    ) -> BoxFuture<'a, Result<SearchConfiguration, VectorDatasetError>> {
+        self.inner.update_metadata_configuration(access, request, fields)
     }
 
-    pub(crate) async fn delete_vectors(
-        &self,
-        access: &ManagedObjectAccess,
+    pub(crate) fn put_vectors<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
         request: VectorPrepareRequest,
-        keys: &[String],
-    ) -> Result<VectorSnapshot<B>, VectorDatasetError> {
-        let snapshot = self.inner.delete_vectors(access, request, keys).await?;
-        Ok(VectorSnapshot { inner: snapshot })
+        records: &'a [VectorRecord],
+    ) -> BoxFuture<'a, Result<VectorSnapshot<B>, VectorDatasetError>> {
+        Box::pin(async move {
+            let snapshot = self.inner.put_vectors(access, request, records).await?;
+            Ok(VectorSnapshot { inner: snapshot })
+        })
+    }
+
+    pub(crate) fn delete_vectors<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
+        request: VectorPrepareRequest,
+        keys: &'a [String],
+    ) -> BoxFuture<'a, Result<VectorSnapshot<B>, VectorDatasetError>> {
+        Box::pin(async move {
+            let snapshot = self.inner.delete_vectors(access, request, keys).await?;
+            Ok(VectorSnapshot { inner: snapshot })
+        })
     }
 
     #[cfg(test)]
@@ -201,19 +224,74 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
 
     async fn query_matches(
         &self,
-        query: &[f32],
+        query: Option<&[f32]>,
+        fields: &[(&str, &str)],
         top_k: NonZeroUsize,
         filter: Option<ValidatedFilter>,
     ) -> Result<Vec<QueryMatch>, VectorDatasetError> {
-        let matches: Vec<super::lance::QueryMatch> = self.inner.query_matches(query, top_k, filter).await?;
-        Ok(matches
+        let vector_matches = if let Some(query) = query {
+            self.inner.query_matches(query, top_k, filter.clone()).await?
+        } else {
+            Vec::new()
+        };
+        let vectors: Vec<_> = vector_matches
             .into_iter()
-            .map(|candidate| QueryMatch {
-                key: candidate.key,
-                locator: EngineRowLocator::from_raw(candidate.row_id),
-                distance_f64: candidate.distance_f64,
+            .map(|row| QueryMatch {
+                key: row.key,
+                locator: EngineRowLocator::from_raw(row.row_id),
+                distance_f64: Some(row.distance_f64),
+                bm25: BTreeMap::new(),
+                fused: None,
             })
-            .collect())
+            .collect();
+        if fields.is_empty() {
+            return Ok(vectors);
+        }
+        let text_matches = self.inner.text_matches(fields, top_k, filter).await?;
+        let texts = text_matches.into_iter().map(|row| QueryMatch {
+            key: row.key,
+            locator: EngineRowLocator::from_raw(row.row_id),
+            distance_f64: None,
+            bm25: row.scores,
+            fused: None,
+        });
+        if query.is_none() {
+            return Ok(texts.collect());
+        }
+
+        // Equal weight for the two independent one-based ranks.
+        const RRF_K: f64 = 60.0;
+        let reciprocal = |position: usize| 1.0 / (RRF_K + (position + 1) as f64);
+        let mut merged = BTreeMap::new();
+        for (rank, mut row) in vectors.into_iter().enumerate() {
+            row.fused = Some(reciprocal(rank));
+            merged.insert(row.key.clone(), row);
+        }
+        for (rank, text) in texts.enumerate() {
+            use std::collections::btree_map::Entry;
+            match merged.entry(text.key.clone()) {
+                Entry::Occupied(mut entry) => {
+                    let row = entry.get_mut();
+                    row.bm25 = text.bm25;
+                    *row.fused.get_or_insert(0.0) += reciprocal(rank);
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(QueryMatch {
+                        fused: Some(reciprocal(rank)),
+                        ..text
+                    });
+                }
+            }
+        }
+        let mut matches: Vec<_> = merged.into_values().collect();
+        matches.sort_unstable_by(|a, b| {
+            b.fused
+                .unwrap_or_default()
+                .total_cmp(&a.fused.unwrap_or_default())
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        matches.truncate(top_k.get());
+        Ok(matches)
     }
 
     async fn hydrate_rows(

@@ -1002,7 +1002,7 @@ async fn retry_request_carries_remaining_timeout_budget() {
     let mut request = HealRequest::bucket("bucket".to_string());
     request.options.timeout = Some(Duration::from_secs(100));
     let task = HealTask::from_request(request, storage.clone());
-    *task.task_start_instant.write().await = Some(Instant::now() - Duration::from_secs(40));
+    *task.task_start_instant.write().await = Some(task.runtime().now_instant() - Duration::from_secs(40));
 
     let retry = task
         .retry_request_with_remaining_timeout()
@@ -1013,7 +1013,7 @@ async fn retry_request_carries_remaining_timeout_budget() {
     assert!(first_remaining > Duration::from_secs(59));
 
     let retry_task = HealTask::from_request(retry, storage);
-    *retry_task.task_start_instant.write().await = Some(Instant::now() - Duration::from_secs(20));
+    *retry_task.task_start_instant.write().await = Some(retry_task.runtime().now_instant() - Duration::from_secs(20));
     let second_retry = retry_task
         .retry_request_with_remaining_timeout()
         .await
@@ -1701,6 +1701,7 @@ struct MockStorage {
     listing_tokens: Mutex<Vec<Option<String>>>,
     healed_objects: Mutex<Vec<String>>,
     heal_object_calls: Mutex<Vec<String>>,
+    heal_object_at_incarnation_calls: Mutex<Vec<(String, Uuid)>>,
     heal_object_version_ids: Mutex<Vec<Option<String>>>,
     bucket_heal_opts: Mutex<Vec<HealOpts>>,
     object_heal_opts: Mutex<Vec<HealOpts>>,
@@ -1736,6 +1737,7 @@ struct MockStorage {
     bucket_heal_calls: Mutex<Vec<String>>,
     delete_recovery_results: Mutex<HashMap<String, Result<Option<HealResultItem>>>>,
     delete_recovery_calls: Mutex<Vec<String>>,
+    delete_recovery_incarnations: Mutex<Vec<Option<Uuid>>>,
     block_heal_object: Mutex<bool>,
     resume_disk: Mutex<Option<DiskStore>>,
     replacement_resume_disk: Mutex<Option<DiskStore>>,
@@ -2141,6 +2143,70 @@ async fn object_dry_run_does_not_adopt_bucket_incarnation() {
 }
 
 #[tokio::test]
+async fn non_recursive_object_and_read_repair_heal_uses_bucket_incarnation_scope() {
+    let incarnation = Uuid::new_v4();
+
+    // ReadRepair single-object heal must dispatch through heal_object_at_incarnation so
+    // BUCKET_HEAL_SCOPE is installed for remote guarded overwrite rollbacks.
+    let rr_storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(incarnation)),
+        ..Default::default()
+    });
+    let mut rr_request = HealRequest::object("bucket-a".to_owned(), "rr-obj".to_owned(), None);
+    rr_request.source = HealRequestSource::ReadRepair;
+    HealTask::from_request(rr_request, rr_storage.clone())
+        .execute()
+        .await
+        .expect("read-repair object heal");
+    assert_eq!(
+        rr_storage.heal_object_at_incarnation_calls.lock().unwrap().as_slice(),
+        [("rr-obj".to_string(), incarnation)]
+    );
+
+    // Non-recursive admin/internal single-object heal also dispatches through heal_object_at_incarnation.
+    let obj_storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(incarnation)),
+        ..Default::default()
+    });
+    HealTask::from_request(
+        HealRequest::object("bucket-a".to_owned(), "single-obj".to_owned(), None),
+        obj_storage.clone(),
+    )
+    .execute()
+    .await
+    .expect("non-recursive object heal");
+    assert_eq!(
+        obj_storage.heal_object_at_incarnation_calls.lock().unwrap().as_slice(),
+        [("single-obj".to_string(), incarnation)]
+    );
+
+    // dry_run and no_lock must not acquire an incarnation-bound scope.
+    let dry_storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(incarnation)),
+        ..Default::default()
+    });
+    let mut dry_req = HealRequest::object("bucket-a".to_owned(), "dry-obj".to_owned(), None);
+    dry_req.options.dry_run = true;
+    HealTask::from_request(dry_req, dry_storage.clone())
+        .execute()
+        .await
+        .expect("dry-run object heal");
+    assert!(dry_storage.heal_object_at_incarnation_calls.lock().unwrap().is_empty());
+
+    let nolock_storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(incarnation)),
+        ..Default::default()
+    });
+    let mut nolock_req = HealRequest::object("bucket-a".to_owned(), "nolock-obj".to_owned(), None);
+    nolock_req.options.no_lock = true;
+    HealTask::from_request(nolock_req, nolock_storage.clone())
+        .execute()
+        .await
+        .expect("no-lock object heal");
+    assert!(nolock_storage.heal_object_at_incarnation_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn transient_quorum_object_heal_rejects_matching_positive_storage_receipt() {
     let incarnation = Uuid::new_v4();
     let storage = Arc::new(MockStorage {
@@ -2485,6 +2551,10 @@ impl HealStorageAPI for MockStorage {
         opts: &HealOpts,
     ) -> Result<HealStorageObjectResult> {
         self.validate_bucket_incarnation(bucket, Some(expected)).await?;
+        self.heal_object_at_incarnation_calls
+            .lock()
+            .unwrap()
+            .push((object.to_string(), expected));
         self.heal_object_with_receipt(bucket, object, version_id, opts).await
     }
 
@@ -2768,13 +2838,17 @@ impl HealStorageAPI for MockStorage {
         &self,
         bucket: &str,
         _object: Option<&str>,
-        _expected: Option<Uuid>,
+        expected: Option<Uuid>,
         _opts: &HealOpts,
     ) -> Result<Option<HealResultItem>> {
         self.delete_recovery_calls
             .lock()
             .expect("recovery calls")
             .push(bucket.to_owned());
+        self.delete_recovery_incarnations
+            .lock()
+            .expect("recovery incarnations")
+            .push(expected);
         self.delete_recovery_results
             .lock()
             .expect("recovery results")
@@ -3600,7 +3674,7 @@ async fn read_repair_object_heal_is_not_failed_by_flat_task_timeout() {
     assert!(futures::poll!(&mut execution).is_pending());
     assert!(storage.object_heal_opts.lock().expect("heal options")[0].read_repair);
 
-    *task.task_start_instant.write().await = Some(Instant::now() - Duration::from_millis(2));
+    *task.task_start_instant.write().await = Some(task.runtime().now_instant() - Duration::from_millis(2));
     assert!(matches!(task.remaining_timeout().await, Err(Error::TaskTimeout)));
     tokio::time::advance(Duration::from_millis(20)).await;
     assert!(
@@ -3633,7 +3707,7 @@ async fn read_repair_preflight_still_rejects_an_expired_task_budget() {
     request.source = HealRequestSource::ReadRepair;
     request.options.timeout = Some(Duration::from_millis(1));
     let task = HealTask::from_request(request, storage.clone());
-    *task.task_start_instant.write().await = Some(Instant::now() - Duration::from_millis(2));
+    *task.task_start_instant.write().await = Some(task.runtime().now_instant() - Duration::from_millis(2));
 
     assert!(matches!(task.heal_object("bucket", "object", None).await, Err(Error::TaskTimeout)));
     assert!(storage.object_heal_opts.lock().expect("heal options").is_empty());
@@ -4556,8 +4630,51 @@ async fn test_prefix_heal_lists_and_repairs_objects_under_prefix() {
 }
 
 #[tokio::test]
+async fn admin_object_and_prefix_heal_pin_identity_before_delete_recovery() {
+    for heal_type in [
+        HealType::Object {
+            bucket: "bucket-a".to_owned(),
+            object: "object-a".to_owned(),
+            version_id: None,
+        },
+        HealType::Prefix {
+            bucket: "bucket-a".to_owned(),
+            prefix: "logs/".to_owned(),
+        },
+    ] {
+        for dry_run in [false, true] {
+            let incarnation = Uuid::from_u128(1);
+            let storage = Arc::new(MockStorage {
+                bucket_incarnation_id: Mutex::new(Some(incarnation)),
+                ..Default::default()
+            });
+            let mut request = HealRequest::new(
+                heal_type.clone(),
+                HealOptions {
+                    dry_run,
+                    ..Default::default()
+                },
+                HealPriority::Normal,
+            );
+            request.source = HealRequestSource::Admin;
+            HealTask::from_request(request, storage.clone())
+                .execute()
+                .await
+                .expect("admin heal should run delete recovery");
+            assert_eq!(
+                *storage.delete_recovery_incarnations.lock().expect("recovery incarnations"),
+                [(!dry_run).then_some(incarnation)]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn admin_object_heal_fails_when_drive_remains_unhealthy() {
-    let storage = Arc::new(MockStorage::default());
+    let storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(Uuid::from_u128(1))),
+        ..Default::default()
+    });
     storage.heal_object_outcomes.lock().expect("outcomes").insert(
         "object-a".to_string(),
         VecDeque::from([MockHealObjectOutcome::UnavailableDrive(DriveState::Missing)]),
@@ -4748,6 +4865,7 @@ async fn test_heal_admin_missing_object_dir_does_not_canonicalize_plain_object()
     object_exists_by_name.insert("x.rnd/".to_string(), MockObjectExists::Exists(false));
     object_exists_by_name.insert("x.rnd".to_string(), MockObjectExists::Exists(true));
     let storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(Uuid::from_u128(1))),
         object_exists_by_name: Mutex::new(object_exists_by_name),
         heal_object_outcome: Mutex::new(Some(MockHealObjectOutcome::ErrOther("File not found"))),
         ..Default::default()

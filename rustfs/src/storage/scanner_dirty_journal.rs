@@ -1145,4 +1145,69 @@ mod tests {
         state.record_mutation("photos".to_string(), "2026/object", 7, SegmentInvalidationProducerIdentity::Unknown);
         assert!(state.buckets.is_empty());
     }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn maintenance_change_flushes_and_replays_cleanly_without_invalidating_journal() {
+        struct MutationObserverGuard(Option<rustfs_scanner::ScannerDirtyUsageMutationObserver>);
+
+        impl Drop for MutationObserverGuard {
+            fn drop(&mut self) {
+                rustfs_scanner::set_scanner_dirty_usage_mutation_observer(self.0.take());
+            }
+        }
+
+        let env = journal_test_env().await;
+        let owner = durable_dirty_usage_owner("maintenance-change:9000").expect("owner");
+        let shared = Arc::new(SharedJournal {
+            pending: Mutex::new(PendingJournal::default()),
+            changed: Arc::new(Notify::new()),
+            failed_attempts: std::sync::atomic::AtomicU64::new(0),
+        });
+        let handle = DurableDirtyUsageJournal {
+            shared: Some(shared.clone()),
+        };
+        let observer_handle = handle.clone();
+        let observer_guard = MutationObserverGuard(rustfs_scanner::set_scanner_dirty_usage_mutation_observer(Some(Arc::new(
+            move |bucket, object, producer| {
+                observer_handle.record_committed_mutation(bucket, object, producer);
+            },
+        ))));
+
+        rustfs_scanner::record_scanner_maintenance_change("bkt");
+        drop(observer_guard);
+
+        let snapshot = shared.pending.lock().expect("state").state.clone();
+        assert!(!snapshot.invalidated, "maintenance change must not invalidate dirty journal");
+        let entry = snapshot.buckets.get("bkt").expect("bucket must be tracked in journal");
+        assert_eq!(entry.scope, super::JournalScope::WholeBucket);
+        assert!(entry.producers.contains(&SegmentInvalidationProducerIdentity::BucketMetadata));
+        assert!(flush_durable_dirty_usage_journal(env.ecstore.clone(), &owner, &snapshot).await);
+
+        let path = durable_dirty_usage_replay_object(&owner);
+        let bytes = super::super::read_config(env.ecstore.clone(), &path)
+            .await
+            .expect("flushed maintenance change journal");
+        let (decoded, _) = decode_owned_replay_record(&owner, &bytes).expect("flushed journal must decode cleanly");
+        assert!(!decoded.invalidated);
+        assert!(decoded.buckets.contains_key("bkt"));
+
+        let dirty = rustfs_scanner::scanner_dirty_usage_state();
+        rustfs_scanner::acknowledge_dirty_usage_generation(rustfs_scanner::scanner_activity_epoch(), dirty.generation)
+            .expect("clear dirty state before replay");
+
+        let replayed = replay_durable_dirty_usage_journal(env.ecstore.clone(), &owner).await;
+        assert!(
+            !replayed.invalidated,
+            "maintenance change journal must replay cleanly instead of replay_unverified"
+        );
+        assert_eq!(replayed, snapshot);
+        assert!(replayed.buckets.contains_key("bkt"));
+        assert!(rustfs_scanner::scanner_dirty_usage_bucket_generation("bkt").is_some());
+
+        let dirty = rustfs_scanner::scanner_dirty_usage_state();
+        rustfs_scanner::acknowledge_dirty_usage_generation(rustfs_scanner::scanner_activity_epoch(), dirty.generation)
+            .expect("clear replayed dirty state");
+        assert!(flush_durable_dirty_usage_journal(env.ecstore.clone(), &owner, &JournalState::default()).await);
+    }
 }

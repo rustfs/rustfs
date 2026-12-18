@@ -71,9 +71,15 @@ pub trait SseHost: Send + Sync {
     /// # Errors
     ///
     /// Any failure to read the configuration, already classified for the S3
-    /// response. A write must not proceed as if the bucket had no default when
-    /// the configuration could not be read.
+    /// response. A write that needs this configuration to resolve the scheme
+    /// or KMS key must propagate this failure.
     async fn bucket_encryption(&self, bucket: &str) -> Result<Option<BucketEncryption>, SseError>;
+
+    /// Whether this server may write the Bucket Key wrapping format.
+    /// Existing Bucket Key objects remain readable independently of this switch.
+    fn bucket_key_writes_enabled(&self) -> bool {
+        false
+    }
 
     /// The authorizer deciding per-key KMS permissions on the data path.
     fn kms_key_authorizer(&self) -> &dyn KmsKeyAuthorizer;
@@ -82,6 +88,8 @@ pub trait SseHost: Send + Sync {
 /// A bucket's stored encryption configuration, reduced to what a write consults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BucketEncryption {
+    /// Whether the first SSE-KMS rule enables Bucket Keys.
+    pub bucket_key_enabled: bool,
     /// The default-encryption rule of the first configuration rule, if it has one.
     pub default_rule: Option<BucketDefaultEncryption>,
 }

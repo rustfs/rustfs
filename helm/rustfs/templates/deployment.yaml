@@ -39,10 +39,8 @@ spec:
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with .Values.podAnnotations }}
       annotations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "rustfs.podAnnotations" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "rustfs.serviceAccountName" . }}
       {{- with include "chart.imagePullSecrets" . }}
@@ -158,6 +156,9 @@ spec:
             - name: data
               mountPath: /data
             {{- end }}
+        {{- with .Values.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       volumes:
       {{- with $tmpVolumeName }}
         - name: {{ . }}

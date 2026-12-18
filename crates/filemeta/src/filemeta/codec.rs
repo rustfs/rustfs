@@ -48,6 +48,28 @@ impl FileMeta {
         Ok((xl, inline_buf))
     }
 
+    /// Loads the predecessor for an inline replacement with `replacement`.
+    ///
+    /// The replaced payload may be omitted. Callers must add the same
+    /// replacement before serializing the loaded metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same decoding errors as [`Self::load`].
+    pub fn load_for_inline_replacement(buf: &[u8], replacement: &FileInfo) -> Result<Self> {
+        if replacement.data.is_none() {
+            return Self::load(buf);
+        }
+
+        let (mut loaded, inline) = Self::load_with_borrowed_inline_data(buf)?;
+        let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
+        let key = data_key_for_version(replacement.version_id, &mut key_buffer);
+        if !inline.is_empty() && !InlineData::has_only_key(inline, key) {
+            loaded.data.update(inline);
+        }
+        Ok(loaded)
+    }
+
     /// Read (major, minor, header_ver, meta_ver) from xl.meta without full parse.
     /// Returns Err if format is not feat (e.g. legacy  uses rmp_serde in meta block).
     pub fn read_format_versions(buf: &[u8]) -> Result<(u16, u16, u8, u8)> {
@@ -225,6 +247,26 @@ impl FileMeta {
 
     #[inline]
     pub(super) fn read_next_raw_slices<'a>(meta: &'a [u8], cur: &mut Cursor<&'a [u8]>) -> Result<(&'a [u8], &'a [u8])> {
+        // Bin8 and Bin16 are the common version frames. A wide or incomplete
+        // frame follows the cursor path, including its precise errors and progress.
+        #[inline]
+        fn short_bin(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+            let (len, bytes) = match buf {
+                [0xc4, n, bytes @ ..] => (usize::from(*n), bytes),
+                [0xc5, hi, lo, bytes @ ..] => (usize::from(u16::from_be_bytes([*hi, *lo])), bytes),
+                _ => return None,
+            };
+            bytes.split_at_checked(len)
+        }
+
+        if let Ok(start) = usize::try_from(cur.position())
+            && let Some((header, rest)) = meta.get(start..).and_then(short_bin)
+            && let Some((body, remaining)) = short_bin(rest)
+        {
+            cur.set_position((meta.len() - remaining.len()) as u64);
+            return Ok((header, body));
+        }
+
         let bin_len = rmp::decode::read_bin_len(cur).map_err(|e| {
             error!("failed to read binary length for version header: {}", e);
             Error::other(format!("failed to read binary length for version header: {e}"))
@@ -267,12 +309,17 @@ impl FileMeta {
         header_ver: u8,
     ) -> Result<(FileMetaVersionHeader, &'a [u8])> {
         let (header_raw, ver_meta) = Self::read_next_raw_slices(meta, cur)?;
+        Ok((Self::decode_shallow_header(header_ver, header_raw)?, ver_meta))
+    }
+
+    #[inline]
+    pub(super) fn decode_shallow_header(header_ver: u8, header_raw: &[u8]) -> Result<FileMetaVersionHeader> {
         let mut header = FileMetaVersionHeader::default();
         header.unmarshal_v(header_ver, header_raw).map_err(|e| {
             error!("failed to unmarshal version header: {}", e);
             e
         })?;
-        Ok((header, ver_meta))
+        Ok(header)
     }
 
     #[hotpath::measure(impl_type = "FileMeta")]
@@ -731,8 +778,30 @@ impl FileMeta {
 
     #[hotpath::measure(impl_type = "FileMeta")]
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr =
-            Vec::with_capacity(24 + self.versions.iter().map(|v| 48 + v.meta.len()).sum::<usize>() + self.data.as_slice().len());
+        let mut wr = self.marshal_versions(self.data.as_slice().len())?;
+        wr.write_all(self.data.as_slice())?;
+        Ok(wr)
+    }
+
+    /// Encode a single inline update into the validated map borrowed from
+    /// [`Self::load_with_borrowed_inline_data`]. The version headers must already
+    /// include the update. The old and new shards go straight into the output.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a missing or ambiguous update, a map decoding error, or a
+    /// serialization error.
+    pub fn marshal_msg_with_inline_replacement(&self, previous: &[u8], version: Uuid) -> Result<Vec<u8>> {
+        let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
+        let key = data_key_for_version(Some(version), &mut key_buffer);
+        let value = InlineData::only_value(self.data.as_slice(), key).ok_or(Error::FileCorrupt)?;
+        InlineData::encode_replacement(previous, key, value, legacy_data_key_for_version(Some(version)), |size| {
+            self.marshal_versions(size)
+        })
+    }
+
+    fn marshal_versions(&self, inline_size: usize) -> Result<Vec<u8>> {
+        let mut wr = Vec::with_capacity(24 + self.versions.iter().map(|v| 48 + v.meta.len()).sum::<usize>() + inline_size);
 
         // header
         wr.write_all(XL_FILE_HEADER.as_slice())?;
@@ -755,13 +824,8 @@ impl FileMeta {
 
         rmp::encode::write_sint(&mut wr, self.versions.len() as i64)?;
 
-        let mut hbuf = [0u8; 48];
         for ver in self.versions.iter() {
-            let mut hcur = Cursor::new(&mut hbuf[..]);
-            ver.header.encode_to(&mut hcur)?;
-            let hlen = hcur.position() as usize;
-            rmp::encode::write_bin(&mut wr, &hbuf[..hlen])?;
-
+            ver.header.append_bin_to(&mut wr)?;
             rmp::encode::write_bin(&mut wr, &ver.meta)?;
         }
 
@@ -775,9 +839,6 @@ impl FileMeta {
         byteorder::BigEndian::write_u32(&mut crc_buf[1..], crc);
 
         wr.write_all(&crc_buf)?;
-
-        wr.write_all(self.data.as_slice())?;
-
         Ok(wr)
     }
 
@@ -952,4 +1013,94 @@ pub(crate) fn reconcile_headers<'a>(
         }
     }
     Some(prefer_self.unwrap_or(true))
+}
+
+#[cfg(any(test, kani))]
+mod codec_verification {
+    use super::*;
+
+    pub(super) fn assert_xl2_header_and_bytes_frame_invariants(buf: &[u8]) {
+        match FileMeta::check_xl2_v1(buf) {
+            Ok((rest, major, minor)) => {
+                assert!(buf.len() >= 8);
+                assert_eq!(&buf[0..4], &XL_FILE_HEADER);
+                assert!(major <= XL_FILE_VERSION_MAJOR);
+                assert_eq!(rest.len(), buf.len() - 8);
+                assert_eq!(minor, u16::from_le_bytes([buf[6], buf[7]]));
+            }
+            Err(err) => {
+                if buf.len() < 8 || buf[0..4] != XL_FILE_HEADER {
+                    assert!(matches!(err, Error::FileCorrupt));
+                } else {
+                    let major = u16::from_le_bytes([buf[4], buf[5]]);
+                    assert!(major > XL_FILE_VERSION_MAJOR);
+                }
+            }
+        }
+
+        match FileMeta::read_bytes_header(buf) {
+            Ok((bin_len, remaining)) => {
+                assert!(buf.len() >= 5);
+                assert_eq!(remaining.len(), buf.len() - 5);
+                match buf[0] {
+                    0xc4 => assert_eq!(bin_len, u32::from(buf[1])),
+                    0xc5 => assert_eq!(bin_len, u32::from(u16::from_be_bytes([buf[1], buf[2]]))),
+                    0xc6 => assert_eq!(bin_len, u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]])),
+                    _ => panic!("read_bytes_header must reject non-bin msgpack markers"),
+                }
+            }
+            Err(err) => {
+                assert!(matches!(err, Error::FileCorrupt));
+                if buf.len() >= 5 {
+                    assert!(!matches!(buf[0], 0xc4..=0xc6));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod kani_paired_tests {
+    use super::codec_verification;
+    use proptest::prelude::*;
+
+    #[test]
+    fn xl2_header_and_bytes_frame_invariants_cover_boundaries() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"XL2",
+            b"XL2 \x01\x00\x03",
+            b"XL2 \x01\x00\x03\x00",
+            b"XL2 \x02\x00\x03\x00extra",
+            b"BAD!\x01\x00\x03\x00",
+            &[0xc4, 0x07, 0x00, 0x00, 0x00, 0xaa],
+            &[0xc5, 0x01, 0x02, 0x00, 0x00, 0xbb],
+            &[0xc6, 0x00, 0x00, 0x04, 0x00, 0xcc],
+            &[0x00, 0x01, 0x02, 0x03, 0x04],
+        ];
+        for case in cases {
+            codec_verification::assert_xl2_header_and_bytes_frame_invariants(case);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn prop_xl2_header_and_bytes_frame_invariants(buf in prop::collection::vec(any::<u8>(), 0..=24)) {
+            codec_verification::assert_xl2_header_and_bytes_frame_invariants(&buf);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::codec_verification;
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn verify_xl2_v1_header_and_bytes_header_no_panic() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        codec_verification::assert_xl2_header_and_bytes_frame_invariants(&buf[..len]);
+    }
 }

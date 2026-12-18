@@ -28,7 +28,7 @@ worst-first, followed by the workspace TOTAL row.
 Canonicalizes source file paths before per-crate aggregation so files compiled
 both via normal module paths and via ``#[path = "../src/..."]`` in integration
 tests (such as ``rustfs/tests/connect_logs.rs`` ->
-``rustfs/src/connect/diagnostics/logs.rs``) are merged onto their single
+``crates/connect/src/diagnostics/logs.rs``) are merged onto their single
 canonical source file rather than double-counted or misattributed as 0%.
 Consumed by ``.github/workflows/coverage.yml`` and ``make coverage``
 (backlog#1153 infra-5, backlog#2679 T07). Stdlib only.
@@ -194,7 +194,7 @@ class CoveragePerCrateTests(unittest.TestCase):
     def test_path_alias_entries_merge_onto_single_canonical_source_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            target = root / "rustfs/src/connect/diagnostics/logs.rs"
+            target = root / "crates/connect/src/diagnostics/logs.rs"
             target.parent.mkdir(parents=True)
             (root / "rustfs/tests").mkdir(parents=True)
             target.write_text("// logs\n", encoding="utf-8")
@@ -208,7 +208,7 @@ class CoveragePerCrateTests(unittest.TestCase):
                                 "summary": {"lines": {"covered": 0, "count": 400}},
                             },
                             {
-                                "filename": str(root / "rustfs/tests/../src/connect/diagnostics/logs.rs"),
+                                "filename": str(root / "rustfs/tests/../../crates/connect/src/diagnostics/logs.rs"),
                                 "summary": {"lines": {"covered": 320, "count": 400}},
                             },
                         ],
@@ -220,21 +220,21 @@ class CoveragePerCrateTests(unittest.TestCase):
             cov_json.write_text(json.dumps(export), encoding="utf-8")
 
             attributed, _ = load_file_attribution(str(cov_json), str(root))
-            key = "rustfs/src/connect/diagnostics/logs.rs"
+            key = "crates/connect/src/diagnostics/logs.rs"
             self.assertIn(key, attributed)
-            self.assertEqual(attributed[key]["crate"], "rustfs")
+            self.assertEqual(attributed[key]["crate"], "crates/connect")
             self.assertEqual((attributed[key]["covered"], attributed[key]["count"]), (320, 400))
             self.assertEqual(len(attributed[key]["raw_entries"]), 2)
             self.assertTrue(attributed[key]["has_path_alias"])
 
             crates, _ = load_coverage(str(cov_json), str(root))
             # Must NOT double-count 400 + 400 = 800 lines in the denominator.
-            self.assertEqual(crates["rustfs"], [320, 400])
+            self.assertEqual(crates["crates/connect"], [320, 400])
 
     def test_segment_union_merges_disjoint_covered_lines(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            target = root / "rustfs/src/connect/diagnostics/logs.rs"
+            target = root / "crates/connect/src/diagnostics/logs.rs"
             target.parent.mkdir(parents=True)
             target.write_text("// logs\n", encoding="utf-8")
             export = {
@@ -249,7 +249,7 @@ class CoveragePerCrateTests(unittest.TestCase):
                                              [30, 1, 0, True, True, False]],
                             },
                             {
-                                "filename": str(root / "rustfs/tests/../src/connect/diagnostics/logs.rs"),
+                                "filename": str(root / "rustfs/tests/../../crates/connect/src/diagnostics/logs.rs"),
                                 "summary": {"lines": {"covered": 1, "count": 3}},
                                 "segments": [[10, 1, 0, True, True, False], [10, 2, 0, False, False, False],
                                              [20, 1, 4, True, True, False], [20, 2, 0, False, False, False],
@@ -263,7 +263,7 @@ class CoveragePerCrateTests(unittest.TestCase):
             cov_json = root / "coverage.json"
             cov_json.write_text(json.dumps(export), encoding="utf-8")
             attributed, _ = load_file_attribution(str(cov_json), str(root))
-            rec = attributed["rustfs/src/connect/diagnostics/logs.rs"]
+            rec = attributed["crates/connect/src/diagnostics/logs.rs"]
             self.assertEqual(rec["merge_method"], "segments_union")
             self.assertEqual((rec["covered"], rec["count"]), (2, 3))
 
@@ -283,7 +283,7 @@ class CoveragePerCrateTests(unittest.TestCase):
     def test_single_parent_traversal_entry_marks_has_path_alias(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            target = root / "rustfs/src/connect/diagnostics/logs.rs"
+            target = root / "crates/connect/src/diagnostics/logs.rs"
             target.parent.mkdir(parents=True)
             (root / "rustfs/tests").mkdir(parents=True)
             target.write_text("// logs\n", encoding="utf-8")
@@ -292,7 +292,7 @@ class CoveragePerCrateTests(unittest.TestCase):
                     {
                         "files": [
                             {
-                                "filename": str(root / "rustfs/tests/../src/connect/diagnostics/logs.rs"),
+                                "filename": str(root / "rustfs/tests/../../crates/connect/src/diagnostics/logs.rs"),
                                 "summary": {"lines": {"covered": 120, "count": 200}},
                             },
                         ],
@@ -303,8 +303,8 @@ class CoveragePerCrateTests(unittest.TestCase):
             cov_json = root / "coverage.json"
             cov_json.write_text(json.dumps(export), encoding="utf-8")
             attributed, _ = load_file_attribution(str(cov_json), str(root))
-            rec = attributed["rustfs/src/connect/diagnostics/logs.rs"]
-            self.assertEqual(rec["canonical_path"], "rustfs/src/connect/diagnostics/logs.rs")
+            rec = attributed["crates/connect/src/diagnostics/logs.rs"]
+            self.assertEqual(rec["canonical_path"], "crates/connect/src/diagnostics/logs.rs")
             self.assertTrue(rec["has_path_alias"])
             self.assertEqual((rec["covered"], rec["count"]), (120, 200))
 

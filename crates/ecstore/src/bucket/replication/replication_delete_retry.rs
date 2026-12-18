@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use futures_util::future::join_all;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -44,6 +45,7 @@ use super::replication_target_boundary::BucketTarget;
 use super::replication_target_boundary::{
     ReplicationTargetStore, VersionIdentityCapability, configured_delete_retry_target, delete_retry_target_matches,
 };
+use super::replication_target_config_bridge::ReplicationTargetConfigBridge;
 use rustfs_lifecycle::VersionPurgeStatusType as LifecycleVersionPurgeStatus;
 use rustfs_lock::{NamespaceLockGuard, distributed_lock::LockLostSignal};
 use rustfs_utils::{crypto::hex, path};
@@ -55,6 +57,8 @@ use tracing::warn;
 const RETRY_PREFIX: &str = "config/replication/delete-retry-v1/";
 const EVENT_REPLICATION_DELETE_RETRY_PENDING: &str = "replication_delete_retry_pending";
 const REPLAY_PAGE_SIZE: i32 = 100;
+// Bound decoded rows and outstanding target requests independently of page size.
+const REPLAY_CONCURRENCY: usize = 16;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 fn retry_record_path(record: &DeleteRetryRecord) -> Result<String> {
@@ -258,11 +262,18 @@ fn target_pending(delete: &DeletedObjectReplicationInfo, arn: &str) -> bool {
     }
 }
 
+/// The targets a pending version purge is still owed to under this
+/// metadata; see [`ReplicationTargetConfigBridge::purge_owed_target_arns`].
 fn configured_target_arns(metadata: &BucketMetadata) -> HashSet<String> {
+    let defined: HashSet<String> = metadata
+        .bucket_target_config
+        .as_ref()
+        .map(|targets| targets.targets.iter().map(|target| target.arn.clone()).collect())
+        .unwrap_or_default();
     metadata
         .replication_config
         .as_ref()
-        .map(|config| config.configured_target_arns())
+        .map(|config| ReplicationTargetConfigBridge::purge_owed_target_arns(config, &defined))
         .unwrap_or_default()
 }
 
@@ -291,23 +302,36 @@ pub(crate) fn is_live_client_delete(delete: &DeletedObjectReplicationInfo) -> bo
     delete.event_type == REPLICATE_INCOMING_DELETE
 }
 
+/// The source version a live client delete is journaled under, or `None` when
+/// the ordinary worker keeps the delete.
+///
+/// A delete that removes a replicated delete marker by its version is never
+/// journaled. The source drops that marker in the commit that accepts the
+/// delete and keeps no tombstone for it, so a replay finds no source
+/// generation and retires the record without sending the purge. The ordinary
+/// worker sends it from the replication state captured at that commit.
+fn journaled_version(delete: &DeletedObjectReplicationInfo) -> Option<Uuid> {
+    let object = &delete.delete_object;
+    let version = object
+        .version_id
+        .or(object.delete_marker_version_id)
+        .filter(|id| !id.is_nil())?;
+    let purges_delete_marker = !object.delete_marker && object.delete_marker_version_id.is_some();
+    if object.force_delete || object.delete_marker_mtime.is_none() || !is_live_client_delete(delete) || purges_delete_marker {
+        return None;
+    }
+    Some(version)
+}
+
 /// Persist source admission before it is sent to an in-memory worker. Already
 /// committed source metadata remains Pending if the journal itself is unavailable.
 pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &DeletedObjectReplicationInfo) -> Result<bool> {
     let Some(incarnation) = delete.notification_bucket_incarnation.filter(|id| !id.is_nil()) else {
         return Ok(false);
     };
-    let version = delete
-        .delete_object
-        .version_id
-        .or(delete.delete_object.delete_marker_version_id);
-    if version.is_none_or(|id| id.is_nil())
-        || delete.delete_object.force_delete
-        || delete.delete_object.delete_marker_mtime.is_none()
-        || !is_live_client_delete(delete)
-    {
+    let Some(version) = journaled_version(delete) else {
         return Ok(false);
-    }
+    };
     let Some(store) = super::runtime_boundary::object_store_handle() else {
         return Ok(false);
     };
@@ -316,7 +340,7 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
     let configured = configured_target_arns(&metadata);
     let mut marker_purge = delete_replication_creates_marker(&delete.delete_object).then(|| ObjectOpts {
         name: delete.delete_object.object_name.clone(),
-        version_id: version,
+        version_id: Some(version),
         delete_marker: true,
         op_type: ReplicationType::Delete,
         ..Default::default()
@@ -373,14 +397,14 @@ async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStor
     if store.ctx.lock_manager().is_disabled() {
         return Err(Error::PreconditionFailed);
     }
-    record.validated_version().map_err(map_replication_error)?;
+    let version = record.validated_version().map_err(map_replication_error)?;
     // The normal worker already takes the replication lock before source
     // writeback. Keep that direction, then acquire lifecycle, metadata and
     // exact object namespace in the same order as S3 storage mutations.
     let replication_lock = store
         .new_ns_lock(
             &record.entry.bucket,
-            &super::replication_resyncer::replication_lock_key(&record.entry.object),
+            &super::replication_resyncer::replication_lock_key(&record.entry.object, Some(version)),
         )
         .await?;
     let serialization = replication_lock
@@ -397,8 +421,7 @@ async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStor
     let mut opts = ObjectOptions::default();
     bucket.attach_to_object_options(&mut opts);
     let mut opts =
-        capture_commit_metadata_snapshot_for_options_in(&store.ctx, &record.entry.bucket, Some(record.incarnation), &opts)
-            .await?;
+        capture_commit_metadata_snapshot_for_options_in(&store.ctx, &record.entry.bucket, Some(record.incarnation), opts).await?;
     let metadata_guard = opts
         .object_lock_config_snapshot
         .as_ref()
@@ -489,25 +512,17 @@ pub(crate) async fn replay(recovery: &NamespaceLockGuard) -> Result<bool> {
                 false,
             )
             .await?;
-        for object in page.objects {
+        for batch in page.objects.chunks(REPLAY_CONCURRENCY) {
             if recovery.is_lock_lost() {
                 return Ok(true);
             }
-            match replay_record(&store, &object.name, recovery).await {
-                Ok(true) => {}
-                Ok(false) => pending = true,
-                Err(error) => {
-                    pending = true;
-                    warn!(
-                        event = EVENT_REPLICATION_DELETE_RETRY_PENDING,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION,
-                        entry = %object.name,
-                        error = %error,
-                        "Retaining replication delete retry until its outcome can be verified"
-                    );
-                }
-            }
+            let records = join_all(
+                batch
+                    .iter()
+                    .map(async |object| (object.name.as_str(), read_record(&store, &object.name).await)),
+            )
+            .await;
+            pending |= replay_batch(&records, |file, record| replay_record(&store, file, record, recovery)).await;
         }
         if !page.is_truncated {
             return Ok(pending);
@@ -516,13 +531,65 @@ pub(crate) async fn replay(recovery: &NamespaceLockGuard) -> Result<bool> {
     }
 }
 
-async fn replay_record(store: &Arc<ReplicationObjectStore>, file: &str, recovery: &NamespaceLockGuard) -> Result<bool> {
-    let record = match read_record(store, file).await {
-        Ok(record) => record,
-        Err(Error::ConfigNotFound) => return Ok(true),
-        Err(error) => return Err(error),
-    };
-    if replay_one(&record, store.clone()).await? && !recovery.is_lock_lost() {
+// Journal paths are hashes, so adjacent rows need not be for the same key.
+// Preserve listing order for each key and drain all in-flight work before advancing.
+async fn replay_batch<'a, F: Future<Output = Result<bool>>>(
+    records: &'a [(&str, Result<DeleteRetryRecord>)],
+    replay: impl Fn(&'a str, &'a DeleteRetryRecord) -> F,
+) -> bool {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    let mut pending = false;
+    for (file, record) in records {
+        match record {
+            Ok(record) => groups
+                .entry((&record.entry.bucket, &record.entry.object))
+                .or_default()
+                .push((*file, record)),
+            Err(Error::ConfigNotFound) => {}
+            Err(error) => {
+                warn_pending(file, error);
+                pending = true;
+            }
+        }
+    }
+    let retained = join_all(groups.into_values().map(async |group| {
+        let mut pending = false;
+        for (file, record) in group {
+            match replay(file, record).await {
+                Ok(completed) => pending |= !completed,
+                Err(error) => {
+                    warn_pending(file, &error);
+                    pending = true;
+                }
+            }
+        }
+        pending
+    }))
+    .await;
+    pending || retained.contains(&true)
+}
+
+fn warn_pending(file: &str, error: &Error) {
+    warn!(
+        event = EVENT_REPLICATION_DELETE_RETRY_PENDING,
+        component = LOG_COMPONENT_ECSTORE,
+        subsystem = LOG_SUBSYSTEM_REPLICATION,
+        entry = %file,
+        error = %error,
+        "Retaining replication delete retry until its outcome can be verified"
+    );
+}
+
+async fn replay_record(
+    store: &Arc<ReplicationObjectStore>,
+    file: &str,
+    record: &DeleteRetryRecord,
+    recovery: &NamespaceLockGuard,
+) -> Result<bool> {
+    if recovery.is_lock_lost() {
+        return Ok(false);
+    }
+    if replay_one(record, store.clone()).await? && !recovery.is_lock_lost() {
         // The immutable path includes the source incarnation, version, action
         // and timestamp. Admission cannot replace it with a different delete.
         match ReplicationConfigStore::delete(store.clone(), file).await {
@@ -568,6 +635,44 @@ mod tests {
         .expect("valid admitted delete")
     }
 
+    #[tokio::test]
+    async fn delete_retry_overlaps_distinct_keys_but_serializes_each_key() {
+        let first = record(Uuid::from_u128(1), Uuid::from_u128(2), true);
+        let mut other = first.clone();
+        other.entry.object = "z-other".to_owned();
+        let purge = record(first.incarnation, Uuid::from_u128(3), false);
+        let rows = [("first", Ok(first)), ("other", Ok(other)), ("purge", Ok(purge))];
+        let started = &std::cell::RefCell::new(Vec::new());
+        let release = &tokio::sync::Notify::new();
+        let mut replay = std::pin::pin!(replay_batch(&rows, |file, _| async move {
+            started.borrow_mut().push(file);
+            if file == "first" {
+                release.notified().await;
+            }
+            Ok(file != "other")
+        }));
+
+        assert!(futures_util::poll!(&mut replay).is_pending());
+        assert_eq!(started.borrow().len(), 2);
+        assert!(started.borrow().contains(&"first"));
+        assert!(started.borrow().contains(&"other"));
+        release.notify_one();
+        assert!(replay.await, "an incomplete row must keep the replay pending");
+        assert_eq!(started.borrow().len(), 3);
+        assert_eq!(started.borrow().last(), Some(&"purge"));
+    }
+
+    #[tokio::test]
+    async fn delete_retry_retains_errors_and_skips_vanished_rows() {
+        let missing = ("missing", Err(Error::ConfigNotFound));
+        let corrupt = ("corrupt", Err(Error::CorruptedFormat));
+        let valid = ("valid", Ok(record(Uuid::from_u128(1), Uuid::from_u128(2), true)));
+        assert!(!replay_batch(&[missing], |_, _| std::future::ready(Ok(false))).await);
+        assert!(replay_batch(&[corrupt], |_, _| std::future::ready(Ok(true))).await);
+        assert!(!replay_batch(std::slice::from_ref(&valid), |_, _| std::future::ready(Ok(true))).await);
+        assert!(replay_batch(&[valid], |_, _| std::future::ready(Err(Error::PreconditionFailed))).await);
+    }
+
     #[test]
     fn delete_retry_path_preserves_bucket_incarnation_and_operation() {
         let incarnation = Uuid::from_u128(1);
@@ -585,6 +690,45 @@ mod tests {
             marker,
             retry_record_path(&record(incarnation, Uuid::from_u128(3), true)).expect("other marker path")
         );
+    }
+
+    fn live_delete(version: Uuid, delete_marker: bool, addresses_marker: bool) -> DeletedObjectReplicationInfo {
+        DeletedObjectReplicationInfo {
+            delete_object: ReplicationDeletedObject {
+                object_name: "path/key".to_owned(),
+                version_id: (!addresses_marker).then_some(version),
+                delete_marker_version_id: addresses_marker.then_some(version),
+                delete_marker,
+                delete_marker_mtime: Some(OffsetDateTime::UNIX_EPOCH),
+                ..Default::default()
+            },
+            bucket: "source".to_owned(),
+            event_type: REPLICATE_INCOMING_DELETE.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn delete_marker_version_purge_is_not_journaled() {
+        let version = Uuid::from_u128(7);
+        // A record whose version is gone from the source is retired unsent.
+        let retired = record(Uuid::from_u128(2), version, false);
+        assert!(
+            current_source(&retired, &[])
+                .expect("an absent source version is not an error")
+                .is_none()
+        );
+
+        // The source holds the new marker, and the tombstone of a purged data
+        // version, until every target confirmed: both stay journaled.
+        assert_eq!(journaled_version(&live_delete(version, true, true)), Some(version));
+        assert_eq!(journaled_version(&live_delete(version, false, false)), Some(version));
+
+        // Removing a replicated marker by its version leaves no such evidence.
+        let marker_purge = live_delete(version, false, true);
+        assert!(is_version_delete_replication(&marker_purge.delete_object));
+        assert!(!delete_replication_creates_marker(&marker_purge.delete_object));
+        assert_eq!(journaled_version(&marker_purge), None);
     }
 
     #[test]

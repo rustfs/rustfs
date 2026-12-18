@@ -154,6 +154,7 @@ pub struct TestECStoreEnvBuilder {
     disk_count: usize,
     prefix: String,
     base_dir: Option<PathBuf>,
+    use_volume_pool_identity: bool,
     init_bucket_metadata: bool,
     shutdown: CancellationToken,
 }
@@ -164,6 +165,7 @@ impl Default for TestECStoreEnvBuilder {
             disk_count: 4,
             prefix: "rustfs_test_utils".to_string(),
             base_dir: None,
+            use_volume_pool_identity: false,
             init_bucket_metadata: true,
             shutdown: CancellationToken::new(),
         }
@@ -188,6 +190,13 @@ impl TestECStoreEnvBuilder {
     /// of creating `/tmp/<prefix>_<uuid>`. The caller keeps cleanup ownership.
     pub fn base_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.base_dir = Some(dir.into());
+        self
+    }
+
+    /// Use the local drive arguments as the persisted pool identity so this
+    /// fixture can be reopened through the server's normal volume parser.
+    pub fn use_volume_pool_identity(mut self) -> Self {
+        self.use_volume_pool_identity = true;
         self
     }
 
@@ -240,7 +249,15 @@ impl TestECStoreEnvBuilder {
             set_count: 1,
             drives_per_set: self.disk_count,
             endpoints: Endpoints::from(endpoints),
-            cmd_line: "test".to_string(),
+            cmd_line: if self.use_volume_pool_identity {
+                disk_paths
+                    .iter()
+                    .map(|path| path.to_str().expect("utf-8 disk path"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                "test".to_string()
+            },
             platform: format!("OS: {} | Arch: {}", std::env::consts::OS, std::env::consts::ARCH),
         };
         let endpoint_pools = EndpointServerPools::from(vec![pool_endpoints]);

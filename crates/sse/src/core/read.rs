@@ -25,12 +25,13 @@ use crate::core::request::{SseKmsPrincipal, operation_host};
 use crate::core::s3::authorization::authorize_sse_kms_key;
 use crate::core::s3::headers::{SseReadResponseHeaders, managed_sse_public_header};
 use crate::core::s3::scheme::resolve_stored_kms_key_id;
-use crate::core::s3::ssec::{SsecParams, require_matching_ssec_key, stored_ssec_algorithm, validate_ssec_params};
+use crate::core::s3::ssec::{require_matching_ssec_key, stored_ssec_algorithm, validate_ssec_params};
 use crate::error::SseError;
 use crate::host::SseHost;
 use rustfs_policy::policy::action::KmsAction;
 use rustfs_utils::http::headers::AMZ_ENCRYPTION_AES;
 use rustfs_utils::http::object_encryption_keys::{SSEType, contains_managed_encryption_metadata, stored_managed_encryption_key};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 impl std::fmt::Debug for DecryptionRequest<'_> {
@@ -143,11 +144,7 @@ pub async fn classify_sse_read_response(
         let (key, key_md5) = require_matching_ssec_key(request.metadata, request.sse_customer_key, request.sse_customer_key_md5)?;
 
         let algorithm = stored_ssec_algorithm(request.metadata);
-        validate_ssec_params(SsecParams {
-            algorithm: algorithm.to_string(),
-            key: key.to_string(),
-            key_md5: key_md5.to_string(),
-        })?;
+        validate_ssec_params(algorithm, key, key_md5)?;
 
         return Ok(Some(SseReadResponseHeaders {
             server_side_encryption: String::from(AMZ_ENCRYPTION_AES),
@@ -270,8 +267,7 @@ pub fn classify_unrecorded_sse_response(
     let ssekms_key_id = if matches!(stored.sse_type, SSEType::SseKms) {
         stored
             .recorded_kms_key_id
-            .clone()
-            .map(|kms_key_id| stored.response_kms_key_id(kms_key_id))
+            .map(|kms_key_id| stored.response_kms_key_id(Cow::Borrowed(kms_key_id)))
     } else {
         None
     };
@@ -309,8 +305,7 @@ pub async fn sealed_etag_for_response(host: &dyn SseHost, request: DecryptionReq
 
     let host = operation_host(host, request.principal);
     let (stored, kms_key_id) = resolve_stored_managed_key(host, request.metadata).await?;
-    let bound = request.principal.is_some_and(|principal| principal.maintenance.is_some());
-    let (opened, _) = open_under_stored_data_key(host, request.bucket, request.key, &stored, &kms_key_id, bound)
+    let (opened, _) = open_under_stored_data_key(host, request.bucket, request.key, &stored, &kms_key_id, request.principal)
         .await
         .ok()?;
     open_sealed_etag(opened.key_kind, opened.key_bytes, &sealed)
@@ -334,9 +329,9 @@ pub fn stored_etag_may_be_sealed(stored_etag: &str) -> bool {
 async fn resolve_stored_managed_key<'m>(
     host: &dyn SseHost,
     metadata: &'m HashMap<String, String>,
-) -> Option<(StoredManagedKey<'m>, String)> {
+) -> Option<(StoredManagedKey<'m>, Cow<'m, str>)> {
     let stored = recognize_stored_managed_key(metadata)?;
-    let kms_key_id = resolve_stored_kms_key_id(host, stored.recorded_kms_key_id.clone()).await;
+    let kms_key_id = resolve_stored_kms_key_id(host, stored.recorded_kms_key_id).await;
     Some((stored, kms_key_id))
 }
 
@@ -347,17 +342,9 @@ pub(crate) async fn apply_ssec_decryption_material(
     sse_key: &str,
     sse_key_md5: &str,
 ) -> Result<DecryptionMaterial, SseError> {
-    // Validate provided key
     let algorithm = stored_ssec_algorithm(metadata);
-
-    let params = SsecParams {
-        algorithm: algorithm.to_string(),
-        key: sse_key.to_string(),
-        key_md5: sse_key_md5.to_string(),
-    };
-
-    let validated = validate_ssec_params(params)?;
-    let opened = open_under_customer_key(metadata, validated.key_bytes, bucket, key)?;
+    let key_bytes = validate_ssec_params(algorithm, sse_key, sse_key_md5)?;
+    let opened = open_under_customer_key(metadata, key_bytes, bucket, key)?;
 
     Ok(DecryptionMaterial {
         sse_type: SSEType::SseC,
@@ -424,8 +411,7 @@ async fn apply_managed_decryption_material_inner(
     // key beyond "not yours" — not whether it is disabled, pending deletion, or unreadable.
     authorize_sse_kms_key(host, principal, stored.sse_type, KmsAction::DecryptAction, &kms_key_id).await?;
 
-    let bound = principal.is_some_and(|principal| principal.maintenance.is_some());
-    let (opened, algorithm) = open_under_stored_data_key(host, bucket, key, &stored, &kms_key_id, bound).await?;
+    let (opened, algorithm) = open_under_stored_data_key(host, bucket, key, &stored, &kms_key_id, principal).await?;
 
     Ok(Some(DecryptionMaterial {
         sse_type: stored.sse_type,
@@ -434,7 +420,7 @@ async fn apply_managed_decryption_material_inner(
         // exactly why the scheme had to be inferred. MinIO synthesizes the same
         // header onto its own responses.
         server_side_encryption: managed_sse_public_header(stored.sse_type).to_string(),
-        kms_key_id: Some(kms_key_id),
+        kms_key_id: Some(kms_key_id.into_owned()),
         algorithm,
         customer_key_md5: None,
 

@@ -17,9 +17,11 @@
 
 use rustfs_storage_api as storage_contracts;
 
+pub(crate) use crate::storage::storage_api::set_build_commit_id;
+
 pub(crate) mod capacity {
     pub(crate) use crate::storage::storage_api::ecstore_capacity::{
-        is_pool_activation_fleet_proof_error, is_pool_activation_lock_timeout,
+        is_pool_activation_fleet_proof_error, is_pool_activation_lock_timeout, is_retryable_pool_activation_error,
     };
 
     pub(crate) mod service {
@@ -124,7 +126,9 @@ pub(crate) mod kms {
 
     pub(crate) use crate::storage::storage_api::{ECStore, StorageError};
     pub(crate) type StorageObjectOptions = crate::storage::storage_api::StorageObjectOptions;
-    pub(crate) use crate::storage::storage_api::{ObjectDekRewrapOutcome, rewrap_object_encryption_metadata};
+    pub(crate) use crate::storage::storage_api::{
+        BucketKeyRewrapCache, ObjectDekRewrapOutcome, rewrap_object_encryption_metadata,
+    };
 
     /// Bucket SSE configuration for the KMS deletion reference gate;
     /// `Err(StorageError::ConfigNotFound)` when the bucket has none.
@@ -194,15 +198,23 @@ pub(crate) mod server {
 
     pub(crate) mod http {
         #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::ecstore_cluster::{
+            CapabilityBits, FleetCapabilityRuntime, fleet_capability_runtime,
+        };
+        #[cfg(test)]
         pub(crate) use crate::storage::storage_api::ecstore_disk::{
             DiskAPI, DiskOption, new_disk, with_background_resource_unit,
         };
         #[cfg(test)]
-        pub(crate) use crate::storage::storage_api::ecstore_rpc::RpcReplayCacheAdmissionError;
+        pub(crate) use crate::storage::storage_api::ecstore_rpc::{
+            AuthenticatedPeerCapabilityBitset, CapabilityBitsetAdvertisement, PeerCapabilityBitsetObservation,
+            RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
+            RpcReplayCacheAdmissionError,
+        };
         pub(crate) use crate::storage::storage_api::{
             RemoteBackgroundIo, ServerContextSlot, TONIC_RPC_PREFIX, normalize_tonic_rpc_audience,
             rpc_auth_is_resource_exhausted, rpc_background_admission, tonic_boot_epoch_challenge,
-            tonic_boot_epoch_response_headers_with_msgpack_capability, tonic_msgpack_manifest_capability_requested,
+            tonic_boot_epoch_response_headers_with_local_fleet_capabilities, tonic_msgpack_manifest_capability_requested,
             tonic_rpc_auth_failure_reason, verify_tonic_rpc_signature_with_bootstrap_and_peer, with_remote_background_io,
         };
 
@@ -215,7 +227,8 @@ pub(crate) mod server {
             Endpoint, EndpointServerPools, Endpoints, PeerRestClient, PoolEndpoints, ScannerScopedDirtyUsageAckEntry,
             find_local_disk_by_ref, gen_signature_headers, gen_tonic_replay_scope_headers, gen_tonic_signature_headers,
             get_global_lock_client, get_global_lock_clients, init_local_disks, init_lock_clients,
-            tonic_boot_epoch_response_headers, verify_tonic_boot_epoch_response,
+            tonic_boot_epoch_response_headers, tonic_boot_epoch_response_headers_with_capabilities,
+            verify_tonic_boot_epoch_response, verify_tonic_peer_capability_bitset_response,
         };
 
         pub(crate) mod request_context {
@@ -288,7 +301,7 @@ pub(crate) mod server {
 
         pub(crate) mod request_context {
             pub(crate) use crate::storage::storage_api::request_context_consumer::{
-                RequestContext, extract_request_id_from_headers, in_propagated_request_id, spawn_traced,
+                RequestContext, extract_request_id_from_headers, in_propagated_request_id,
             };
         }
     }
@@ -308,6 +321,10 @@ pub(crate) mod server {
         }
 
         pub(crate) use crate::storage::storage_api::ecstore_disk::DiskStore;
+        pub(crate) use crate::storage::storage_api::ecstore_notification::{
+            acquire_cross_pool_fence_fleet_proof, acquire_or_probe_cross_pool_fence_fleet_proof,
+            trigger_fleet_capability_probe_refresh,
+        };
         pub(crate) use crate::storage::storage_api::ecstore_rpc::PeerDriveAdmissionView;
         pub(crate) use crate::storage::storage_api::{
             Endpoint, EndpointServerPools, PeerRestClient, get_global_notification_sys, is_dist_erasure,
@@ -356,16 +373,10 @@ pub(crate) mod site_replication {
     };
     pub(crate) use crate::storage::storage_api::ecstore_object::WriteCommitGuard;
 
-    #[cfg(test)]
-    pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::merge_incoming_replication_config;
-    pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::{
-        OperatorRuleContract, assign_site_replication_rule_priorities, is_site_replication_role,
-        replication_target_arn_deployment_id, site_replication_rule_deployment_id,
-    };
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::OperatorRuleContract;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::target::{
-        ARN, BucketTarget, BucketTargetType, BucketTargets, Credentials,
+        BucketTarget, BucketTargetType, BucketTargets, Credentials, LatencyStat,
     };
-    pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::{deserialize, serialize};
     pub(crate) use crate::storage::storage_api::ecstore_bucket::versioning::VersioningApi;
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::ecstore_config::com::save_config;
@@ -384,20 +395,6 @@ pub(crate) mod site_replication {
             capture_bucket_metadata_incarnation, get, get_replication_config, get_versioning_config, list_bucket_targets,
             update_if_incarnation, update_under_transaction_lock,
         };
-    }
-
-    /// S3 wire types for the service module, funneled here so the module
-    /// itself stays off the direct s3s surface (s3s footprint ratchet).
-    pub(crate) mod s3 {
-        pub(crate) use rustfs_gateway_types::dto::Status;
-        pub(crate) use rustfs_gateway_types::persistence::PersistedVersioningConfiguration as VersioningConfiguration;
-        pub(crate) use rustfs_gateway_types::persistence::{
-            PersistedLifecycleConfiguration, PersistedLifecycleRule, PersistedOptionalReplicationStatus,
-            PersistedReplicationConfiguration, PersistedReplicationDestination, PersistedReplicationRule,
-            PersistedReplicationStatus, PersistedSourceSelectionCriteria,
-        };
-        #[cfg(test)]
-        pub(crate) use rustfs_gateway_types::persistence::{PersistedLifecycleExpiration, PersistedTransition};
     }
 }
 
@@ -426,7 +423,7 @@ pub(crate) mod startup {
         }
 
         pub(crate) use crate::storage::storage_api::{
-            ECStore, Error, Result, get_global_replication_pool, init_bucket_metadata_sys,
+            ECStore, Error, Result, get_global_replication_pool, init_background_replication, init_bucket_metadata_sys,
             reconcile_bucket_resync_target_intents, try_migrate_bucket_metadata, try_migrate_iam_config,
         };
     }
@@ -515,14 +512,17 @@ pub(crate) mod startup {
             INLINE_BLOCK_ENV, OPTIMIZE_ENV, RRS_ENV, STANDARD_ENV,
         };
         pub(crate) use crate::storage::storage_api::ecstore_storage::DynamicECStoreHandle;
+        #[cfg(all(feature = "nixl", target_os = "linux"))]
+        pub(crate) use crate::storage::storage_api::rpc_consumer::nixl_server;
         #[cfg(feature = "internode-transport")]
         pub(crate) use crate::storage::storage_api::rpc_consumer::{
             ExternalControlService, InstalledControlService, InternodeDataTransport, PeerControlClient,
         };
         pub(crate) use crate::storage::storage_api::{
             ECStore, EndpointServerPools, InstanceContext, bootstrap_instance_ctx, global_config_init_error_is_deterministic,
-            init_background_replication, init_compression_total_memory_from_backend, init_ecstore_config, init_global_config_sys,
-            init_local_disks_with_instance_ctx, init_lock_clients, new_instance_ctx, prewarm_local_disk_id_map_with_instance_ctx,
+            init_compression_total_memory_from_backend, init_ecstore_config, init_global_config_sys,
+            init_local_disks_with_instance_ctx, init_lock_clients, init_scanner_dirty_usage_journal, new_instance_ctx,
+            prewarm_local_disk_id_map_with_instance_ctx, refresh_lock_clients, stage_prefix_local_disks_preserving_rpc_map,
             try_migrate_server_config,
         };
     }
@@ -546,11 +546,12 @@ pub(crate) mod vector {
         AccountNamespaceId, BucketIncarnation, BucketPublicName, StorageBucketId,
     };
     pub(crate) use crate::storage::storage_api::managed::{
-        BucketHandle, BucketIdentityError, BucketKind, ManagedObjectAccess, ManagedObjectOperation, ManagedTableId,
+        BucketHandle, BucketKind, ManagedObjectAccess, ManagedObjectOperation, ManagedTableId,
     };
 }
 
 pub(crate) mod table {
+    #[cfg(test)]
     pub(crate) mod managed {
         pub(crate) use crate::storage::storage_api::managed::{
             AccountNamespaceId, BucketHandle, BucketIncarnation, BucketIncarnationFenceGuard, BucketKind, BucketPublicName,
@@ -558,67 +559,54 @@ pub(crate) mod table {
         };
     }
 
-    pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::check_valid_bucket_name_strict;
-    pub(crate) use crate::storage::storage_api::ecstore_object::{WriteCommitGuard, WriteCompletion};
-    pub(crate) use crate::storage::storage_api::request_context_consumer::spawn_traced_join;
+    #[cfg(test)]
     pub(crate) mod contract {
-        pub(crate) mod http {
-            pub(crate) use super::super::super::storage_contracts::HTTPPreconditions;
-        }
-
-        pub(crate) mod list {
-            pub(crate) use super::super::super::storage_contracts::{
-                AuthoritativeListOperations, ListObjectVersionsInfo, ListObjectsV2Info, ListOperations, ObjectInfoOrErr,
-                WalkOptions,
-            };
-        }
-
-        pub(crate) mod namespace {
-            pub(crate) use super::super::super::storage_contracts::NamespaceLocking;
-        }
-
-        pub(crate) mod multipart {
-            pub(crate) use super::super::super::storage_contracts::MultipartUploadInspection;
-        }
-
         pub(crate) mod object {
-            pub(crate) use super::super::super::storage_contracts::{ObjectIO, ObjectOperations};
-        }
-
-        pub(crate) mod range {
-            pub(crate) use super::super::super::storage_contracts::HTTPRangeSpec;
+            pub(crate) use super::super::super::storage_contracts::ObjectIO;
         }
     }
 
+    pub(crate) use crate::storage::storage_api::get_bucket_metadata;
+    #[cfg(test)]
     pub(crate) use crate::storage::storage_api::{
-        BUCKET_TABLE_CATALOG_META_PREFIX, BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX, BUCKET_TABLE_CONFIG,
-        BUCKET_TABLE_RESERVED_PREFIX, Error, RUSTFS_META_BUCKET, StorageDeletedObject, StorageError, StorageGetObjectReader,
-        StorageObjectInfo, StorageObjectOptions, StorageObjectToDelete, StoragePutObjReader, get_bucket_metadata,
-        get_lock_acquire_timeout, table_catalog_path_hash,
+        RUSTFS_META_BUCKET, StorageError, StorageObjectOptions, StorageObjectToDelete, StoragePutObjReader,
+        get_lock_acquire_timeout,
     };
 
     #[cfg(test)]
     pub(crate) mod test_support {
-        pub(crate) use crate::storage::storage_api::contract::bucket::{
-            BUCKET_LIFECYCLE_LOCK_OBJECT, BucketOperations, MakeBucketOptions,
-        };
+        pub(crate) use crate::storage::storage_api::contract::bucket::{BucketOperations, MakeBucketOptions};
         pub(crate) use crate::storage::storage_api::managed::HealOpts;
     }
 }
 
 pub(crate) mod pool_reload {
     pub(crate) use crate::storage::storage_api::ecstore_config::com::{read_config, save_config};
+    pub(crate) use crate::storage::storage_api::ecstore_config::storageclass;
     pub(crate) use crate::storage::storage_api::ecstore_layout::{EndpointServerPools, SetupType};
     pub(crate) use crate::storage::storage_api::ecstore_notification::{
         NotificationSys, has_decommission_target_fence_fleet_proof, trigger_fleet_capability_probe_refresh,
     };
     pub(crate) use crate::storage::storage_api::ecstore_rpc::PeerRestClient;
+    pub(crate) use crate::storage::storage_api::ecstore_runtime::current_ctx;
     pub(crate) use crate::storage::storage_api::ecstore_storage::{
         CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, PoolGeometrySummary, TopologyDiff, TopologyReloadMode,
         TopologyTransitionKind, analyze_topology_transition, summarize_endpoint_pools,
     };
     pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::compute_heal_topology_fingerprint;
     pub(crate) use crate::storage::storage_api::{StorageError, get_global_notification_sys};
+}
+
+pub(crate) mod bucket_engine {
+    pub(crate) use crate::storage::storage_api::ECStore;
+    pub(crate) use crate::storage::storage_api::contract::list::ListOperations;
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata::{BUCKET_ENGINE_CONFIG, BucketMetadata};
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
+        capture_bucket_metadata_incarnation, get as get_bucket_metadata, register_bucket_config_subscriber, update_if_incarnation,
+    };
+    pub(crate) use crate::storage::storage_api::{
+        StorageError, get_bucket_sse_config, get_global_endpoints_opt, get_global_notification_sys,
+    };
 }
 
 pub(crate) mod on_demand_migration {
@@ -629,7 +617,7 @@ pub(crate) mod on_demand_migration {
     };
     pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
-        BUCKET_CONFIG_PUBLISH_HOOK, get_on_demand_migration_config, get_on_demand_migration_config_in,
+        get_on_demand_migration_config, get_on_demand_migration_config_in, register_bucket_config_subscriber,
     };
     pub(crate) use crate::storage::storage_api::ecstore_bucket::remote_s3_client;
     pub(crate) use crate::storage::storage_api::ecstore_config::com::{read_config_with_metadata, save_config_with_opts};

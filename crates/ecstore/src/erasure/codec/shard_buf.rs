@@ -20,14 +20,14 @@
 //! Shard buffers for the erasure read path.
 //!
 //! A [`ShardBuf`] is the owned buffer one erasure shard is read into, verified
-//! in, reconstructed from, and emitted from. It is either a plain `Vec<u8>` or
+//! in, reconstructed from, and emitted from. It uses a recyclable heap buffer or
 //! a block of a registered [`ShardArena`] (memory an RDMA device can DMA from
 //! directly). The decoder never cares which; a consumer that can RDMA-write
 //! straight from the buffer asks for its [`ShardBuf::arena_block`] and takes
 //! the buffer over instead of copying it.
 
-use bytes::BufMut;
 use bytes::buf::UninitSlice;
+use bytes::{BufMut, Bytes};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
@@ -291,8 +291,33 @@ pub fn shard_arena() -> Option<&'static Arc<dyn ShardArena>> {
     SHARD_ARENA.get()
 }
 
+// A complete verified frame can be emitted and checked for parity directly.
+// Keep the reserved allocation for reconstruction and for the next stripe.
+// While a frame is attached, the vector stays empty.
+struct HeapShard {
+    buffer: Vec<u8>,
+    frame: Option<Bytes>,
+}
+
+impl HeapShard {
+    const fn new(buffer: Vec<u8>) -> Self {
+        Self { buffer, frame: None }
+    }
+
+    fn data(&self) -> &[u8] {
+        self.frame.as_deref().unwrap_or(&self.buffer)
+    }
+
+    fn writable(&mut self) -> &mut Vec<u8> {
+        if let Some(frame) = self.frame.take() {
+            self.buffer.extend_from_slice(&frame);
+        }
+        &mut self.buffer
+    }
+}
+
 enum Storage {
-    Heap(Vec<u8>),
+    Heap(HeapShard),
     Arena { block: ArenaBlock, len: usize },
 }
 
@@ -311,13 +336,17 @@ impl Default for ShardBuf {
 impl ShardBuf {
     pub const fn new() -> Self {
         Self {
-            storage: Storage::Heap(Vec::new()),
+            storage: Storage::Heap(HeapShard::new(Vec::new())),
         }
     }
 
     /// An empty buffer with room for `capacity` bytes: an arena block when an
-    /// arena is installed and the block fits, otherwise heap memory.
+    /// arena is installed and the block fits, otherwise a pooled or fresh heap allocation.
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::with_capacity_in_pool(capacity, crate::erasure::codec::buffer_pool::ec_vec_pool())
+    }
+
+    pub(crate) fn with_capacity_in_pool(capacity: usize, pool: &rustfs_rio::buffer_pool::ShardedBufferPool<Vec<u8>>) -> Self {
         if let Some(arena) = shard_arena()
             && capacity <= arena.block_len()
             && let Some(block) = arena.alloc()
@@ -326,19 +355,29 @@ impl ShardBuf {
                 storage: Storage::Arena { block, len: 0 },
             };
         }
-        Self::with_heap_capacity(capacity)
+        Self::from_vec(pool.checkout(capacity))
     }
 
     /// An empty heap buffer with room for `capacity` bytes.
     pub fn with_heap_capacity(capacity: usize) -> Self {
         Self {
-            storage: Storage::Heap(Vec::with_capacity(capacity)),
+            storage: Storage::Heap(HeapShard::new(Vec::with_capacity(capacity))),
         }
     }
 
     pub fn from_vec(vec: Vec<u8>) -> Self {
         Self {
-            storage: Storage::Heap(vec),
+            storage: Storage::Heap(HeapShard::new(vec)),
+        }
+    }
+
+    /// Extracts the underlying scratch `Vec<u8>` for pool recycling (dropping any
+    /// attached `Bytes` frame without copying), or returns `None` (releasing the
+    /// arena block back to its arena) when arena-backed.
+    pub(crate) fn into_recyclable_heap_vec(self) -> Option<Vec<u8>> {
+        match self.storage {
+            Storage::Heap(heap) => Some(heap.buffer),
+            Storage::Arena { .. } => None,
         }
     }
 
@@ -361,7 +400,7 @@ impl ShardBuf {
         if !self.is_arena() {
             return None;
         }
-        match std::mem::replace(&mut self.storage, Storage::Heap(Vec::new())) {
+        match std::mem::replace(&mut self.storage, Storage::Heap(HeapShard::new(Vec::new()))) {
             Storage::Arena { block, len } => Some((block, len)),
             Storage::Heap(_) => unreachable!("checked above"),
         }
@@ -370,14 +409,17 @@ impl ShardBuf {
     /// The bytes as an owned `Vec`, copying out of an arena block.
     pub fn into_vec(self) -> Vec<u8> {
         match self.storage {
-            Storage::Heap(vec) => vec,
+            Storage::Heap(mut heap) => {
+                heap.writable();
+                heap.buffer
+            }
             Storage::Arena { block, len } => block.as_slice(len).to_vec(),
         }
     }
 
     pub fn len(&self) -> usize {
         match &self.storage {
-            Storage::Heap(vec) => vec.len(),
+            Storage::Heap(heap) => heap.data().len(),
             Storage::Arena { len, .. } => *len,
         }
     }
@@ -388,21 +430,39 @@ impl ShardBuf {
 
     pub fn capacity(&self) -> usize {
         match &self.storage {
-            Storage::Heap(vec) => vec.capacity(),
+            Storage::Heap(heap) => heap.buffer.capacity(),
             Storage::Arena { block, .. } => block.len(),
+        }
+    }
+
+    pub(crate) fn append_verified(&mut self, frame: Bytes) {
+        if let Storage::Heap(heap) = &mut self.storage
+            && heap.frame.is_none()
+            && heap.buffer.is_empty()
+            && heap.buffer.capacity() >= frame.len()
+        {
+            heap.frame = Some(frame);
+        } else {
+            self.extend_from_slice(&frame);
         }
     }
 
     pub fn clear(&mut self) {
         match &mut self.storage {
-            Storage::Heap(vec) => vec.clear(),
+            Storage::Heap(heap) => {
+                heap.frame = None;
+                heap.buffer.clear();
+            }
             Storage::Arena { len, .. } => *len = 0,
         }
     }
 
     pub fn truncate(&mut self, new_len: usize) {
         match &mut self.storage {
-            Storage::Heap(vec) => vec.truncate(new_len),
+            Storage::Heap(heap) => match &mut heap.frame {
+                Some(frame) => frame.truncate(new_len),
+                None => heap.buffer.truncate(new_len),
+            },
             Storage::Arena { len, .. } => {
                 if new_len < *len {
                     *len = new_len;
@@ -419,23 +479,23 @@ impl ShardBuf {
         {
             let mut vec = Vec::with_capacity(required);
             vec.extend_from_slice(block.as_slice(*len));
-            self.storage = Storage::Heap(vec);
+            self.storage = Storage::Heap(HeapShard::new(vec));
         }
     }
 
     pub fn reserve(&mut self, additional: usize) {
         let required = self.len().saturating_add(additional);
         self.ensure_capacity(required);
-        if let Storage::Heap(vec) = &mut self.storage {
-            vec.reserve(additional);
+        if let Storage::Heap(heap) = &mut self.storage {
+            heap.writable().reserve(additional);
         }
     }
 
     pub fn reserve_exact(&mut self, additional: usize) {
         let required = self.len().saturating_add(additional);
         self.ensure_capacity(required);
-        if let Storage::Heap(vec) = &mut self.storage {
-            vec.reserve_exact(additional);
+        if let Storage::Heap(heap) = &mut self.storage {
+            heap.writable().reserve_exact(additional);
         }
     }
 
@@ -443,7 +503,7 @@ impl ShardBuf {
         let required = self.len().saturating_add(other.len());
         self.ensure_capacity(required);
         match &mut self.storage {
-            Storage::Heap(vec) => vec.extend_from_slice(other),
+            Storage::Heap(heap) => heap.writable().extend_from_slice(other),
             Storage::Arena { block, len } => {
                 let start = *len;
                 block.as_mut_slice(required)[start..].copy_from_slice(other);
@@ -455,7 +515,7 @@ impl ShardBuf {
     pub fn resize(&mut self, new_len: usize, value: u8) {
         self.ensure_capacity(new_len);
         match &mut self.storage {
-            Storage::Heap(vec) => vec.resize(new_len, value),
+            Storage::Heap(heap) => heap.writable().resize(new_len, value),
             Storage::Arena { block, len } => {
                 if new_len > *len {
                     let start = *len;
@@ -468,14 +528,14 @@ impl ShardBuf {
 
     pub fn as_slice(&self) -> &[u8] {
         match &self.storage {
-            Storage::Heap(vec) => vec.as_slice(),
+            Storage::Heap(heap) => heap.data(),
             Storage::Arena { block, len } => block.as_slice(*len),
         }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         match &mut self.storage {
-            Storage::Heap(vec) => vec.as_mut_slice(),
+            Storage::Heap(heap) => heap.writable().as_mut_slice(),
             Storage::Arena { block, len } => block.as_mut_slice(*len),
         }
     }
@@ -483,7 +543,7 @@ impl ShardBuf {
     /// Splits off the bytes from `at` into a new heap buffer.
     pub fn split_off(&mut self, at: usize) -> ShardBuf {
         match &mut self.storage {
-            Storage::Heap(vec) => ShardBuf::from_vec(vec.split_off(at)),
+            Storage::Heap(heap) => ShardBuf::from_vec(heap.writable().split_off(at)),
             Storage::Arena { block, len } => {
                 let tail = block.as_slice(*len)[at..].to_vec();
                 *len = at;
@@ -596,7 +656,7 @@ impl fmt::Debug for ShardBuf {
 unsafe impl BufMut for ShardBuf {
     fn remaining_mut(&self) -> usize {
         match &self.storage {
-            Storage::Heap(vec) => vec.remaining_mut(),
+            Storage::Heap(heap) => heap.buffer.remaining_mut() - heap.frame.as_ref().map_or(0, Bytes::len),
             Storage::Arena { block, len } => block.len() - *len,
         }
     }
@@ -604,7 +664,7 @@ unsafe impl BufMut for ShardBuf {
     unsafe fn advance_mut(&mut self, cnt: usize) {
         match &mut self.storage {
             // SAFETY: forwarded to `Vec<u8>`, which upholds the same contract.
-            Storage::Heap(vec) => unsafe { vec.advance_mut(cnt) },
+            Storage::Heap(heap) => unsafe { heap.writable().advance_mut(cnt) },
             Storage::Arena { block, len } => {
                 assert!(*len + cnt <= block.len(), "advance_mut past the arena block");
                 *len += cnt;
@@ -614,7 +674,7 @@ unsafe impl BufMut for ShardBuf {
 
     fn chunk_mut(&mut self) -> &mut UninitSlice {
         match &mut self.storage {
-            Storage::Heap(vec) => vec.chunk_mut(),
+            Storage::Heap(heap) => heap.writable().chunk_mut(),
             Storage::Arena { block, len } => {
                 let spare = block.len() - *len;
                 // SAFETY: the spare area is valid, writable memory of the block.
@@ -735,6 +795,36 @@ mod tests {
         buf.clear();
         assert!(buf.is_empty());
         assert!(!buf.is_arena());
+    }
+
+    #[test]
+    fn verified_frame_preserves_append_and_copy_on_write() {
+        let frame = Bytes::from_static(b"verified");
+        let mut buf = ShardBuf::with_heap_capacity(16);
+        let scratch = buf.as_ptr();
+        let remaining = buf.remaining_mut();
+        buf.append_verified(frame.clone());
+        assert_eq!(buf.as_ptr(), frame.as_ptr());
+        assert_eq!(buf.remaining_mut(), remaining - frame.len());
+        buf.truncate(4);
+        assert_eq!(buf.as_ptr(), frame.as_ptr());
+        buf.put_slice(b"fy");
+        assert_eq!(buf.as_slice(), b"verify");
+        assert_eq!(buf.as_ptr(), scratch);
+        assert_eq!(frame.as_ref(), b"verified");
+        buf.append_verified(Bytes::from_static(b"!"));
+        assert_eq!(buf.as_slice(), b"verify!");
+
+        buf.clear();
+        buf.append_verified(frame.clone());
+        let rest = buf.split_off(4);
+        assert_eq!(rest.as_slice(), &frame[4..]);
+        assert_eq!(buf.into_vec(), &frame[..4]);
+        let arena = SlabArena::new(1, 16);
+        let mut registered = arena_buf(&arena, 16);
+        registered.append_verified(frame.clone());
+        assert!(registered.is_arena());
+        assert_eq!(registered.as_slice(), frame.as_ref());
     }
 
     #[test]

@@ -84,6 +84,11 @@ jobs:
       INTEROP_FILTER: "test(minio_generated_read_test::)"
       INTEROP_REQUIRED_TESTS: '["reads_minio_generated_sse_s3_multipart_fixture", "reads_minio_generated_sse_kms_multipart_fixture", "rejects_minio_generated_sse_s3_fixture_with_wrong_kms_key", "rejects_minio_generated_sse_s3_fixture_with_truncated_ciphertext"]'
     steps:
+      - name: Reclaim hosted runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
@@ -95,6 +100,7 @@ jobs:
           rust-version: stable
           cache-shared-key: ci-e2e-distributed-hosted
           cache-save-if: 'false'
+          install-build-packaging-tools: 'false'
 
       - name: Generate real MinIO fixtures via Docker
         env:
@@ -115,8 +121,8 @@ jobs:
       - name: Assert the interop selector still matches tests
         run: |
           set -euo pipefail
-          selection="$(cargo nextest list --run-ignored ignored-only \
-            -p "$INTEROP_PACKAGE" --features "$INTEROP_FEATURES" \
+          selection="$(cargo nextest list --locked --run-ignored ignored-only \
+            -p "$INTEROP_PACKAGE" --lib --features "$INTEROP_FEATURES" \
             -E "$INTEROP_FILTER" --message-format json \
             | python3 -c 'import json,os,sys; d=json.load(sys.stdin); required=json.loads(os.environ["INTEROP_REQUIRED_TESTS"]); matched=[name for suite in d.get("rust-suites", {}).values() for name,test in suite.get("testcases", {}).items() if test.get("filter-match", {}).get("status") == "matches"]; missing=[test for test in required if not any(name.endswith("minio_generated_read_test::" + test) for name in matched)]; print(len(matched)); print(",".join(missing))')"
           count="$(printf '%s\n' "$selection" | sed -n '1p')"
@@ -131,8 +137,8 @@ jobs:
         env:
           RUSTFS_MINIO_STATIC_KMS_KEY_B64: IyqsU3kMFloCNup4BsZtf/rmfHVcTgznO2F25CkEH1g=
         run: |
-          cargo nextest run --run-ignored ignored-only --no-tests=fail \
-            -p "$INTEROP_PACKAGE" --features "$INTEROP_FEATURES" \
+          cargo nextest run --locked --run-ignored ignored-only --no-tests=fail \
+            -p "$INTEROP_PACKAGE" --lib --features "$INTEROP_FEATURES" \
             -E "$INTEROP_FILTER"
 
   alert-on-failure:

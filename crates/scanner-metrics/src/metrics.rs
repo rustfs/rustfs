@@ -1061,12 +1061,17 @@ pub struct Metrics {
     last_scan_cycle_heal_objects: AtomicU64,
     last_scan_cycle_replication_checks: AtomicU64,
     last_scan_cycle_usage_saves: AtomicU64,
+    completed_scan_cycles: AtomicU64,
     failed_scan_cycles: AtomicU64,
     superseded_scan_cycles: AtomicU64,
     partial_scan_cycles_unknown: AtomicU64,
     partial_scan_cycles_runtime: AtomicU64,
     partial_scan_cycles_objects: AtomicU64,
     partial_scan_cycles_directories: AtomicU64,
+    partial_scan_cycles_cache_cycle_ahead: AtomicU64,
+    partial_scan_cycles_activity_unverified: AtomicU64,
+    partial_scan_cycles_incomplete_coverage: AtomicU64,
+    partial_scan_cycles_cancelled: AtomicU64,
     partial_scan_cycles_by_source: Vec<AtomicU64>,
     scanner_yield_duration_millis: AtomicU64,
     scanner_throttle_sleep_duration_millis: AtomicU64,
@@ -1177,6 +1182,10 @@ pub enum ScanCyclePartialReason {
     Runtime = 1,
     Objects = 2,
     Directories = 3,
+    CacheCycleAhead = 4,
+    ActivityUnverified = 5,
+    IncompleteCoverage = 6,
+    Cancelled = 7,
 }
 
 impl ScanCyclePartialReason {
@@ -1186,6 +1195,10 @@ impl ScanCyclePartialReason {
             Self::Runtime => "runtime",
             Self::Objects => "objects",
             Self::Directories => "directories",
+            Self::CacheCycleAhead => "cache_cycle_ahead",
+            Self::ActivityUnverified => "activity_unverified",
+            Self::IncompleteCoverage => "incomplete_coverage",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -1194,6 +1207,10 @@ impl ScanCyclePartialReason {
             Self::Runtime => Some("runtime_budget"),
             Self::Objects => Some("object_budget"),
             Self::Directories => Some("directory_budget"),
+            Self::CacheCycleAhead => Some("cache_cycle_ahead"),
+            Self::ActivityUnverified => Some("activity_baseline_unverified"),
+            Self::IncompleteCoverage => Some("root_coverage_incomplete"),
+            Self::Cancelled => Some("owner_cancelled"),
             Self::Unknown => None,
         }
     }
@@ -1538,6 +1555,8 @@ pub struct ScannerMetricsReport {
     pub current_cycle_active: bool,
     pub current_started: Timestamp,
     pub cycles_completed_at: Vec<Timestamp>,
+    #[serde(default)]
+    pub cycles_completed: u64,
     pub ongoing_buckets: usize,
     #[serde(default)]
     pub active_scan_paths: usize,
@@ -1664,6 +1683,14 @@ pub struct ScannerMetricsReport {
     pub partial_cycles_objects: u64,
     #[serde(default)]
     pub partial_cycles_directories: u64,
+    #[serde(default)]
+    pub partial_cycles_cache_cycle_ahead: u64,
+    #[serde(default)]
+    pub partial_cycles_activity_unverified: u64,
+    #[serde(default)]
+    pub partial_cycles_incomplete_coverage: u64,
+    #[serde(default)]
+    pub partial_cycles_cancelled: u64,
     #[serde(default)]
     pub partial_cycles_by_source: Vec<ScannerSourceCycleSnapshot>,
     #[serde(default)]
@@ -2291,12 +2318,17 @@ impl Metrics {
             last_scan_cycle_heal_objects: AtomicU64::new(0),
             last_scan_cycle_replication_checks: AtomicU64::new(0),
             last_scan_cycle_usage_saves: AtomicU64::new(0),
+            completed_scan_cycles: AtomicU64::new(0),
             failed_scan_cycles: AtomicU64::new(0),
             superseded_scan_cycles: AtomicU64::new(0),
             partial_scan_cycles_unknown: AtomicU64::new(0),
             partial_scan_cycles_runtime: AtomicU64::new(0),
             partial_scan_cycles_objects: AtomicU64::new(0),
             partial_scan_cycles_directories: AtomicU64::new(0),
+            partial_scan_cycles_cache_cycle_ahead: AtomicU64::new(0),
+            partial_scan_cycles_activity_unverified: AtomicU64::new(0),
+            partial_scan_cycles_incomplete_coverage: AtomicU64::new(0),
+            partial_scan_cycles_cancelled: AtomicU64::new(0),
             partial_scan_cycles_by_source: ScannerWorkSource::all().iter().map(|_| AtomicU64::new(0)).collect(),
             scanner_yield_duration_millis: AtomicU64::new(0),
             scanner_throttle_sleep_duration_millis: AtomicU64::new(0),
@@ -3315,6 +3347,7 @@ impl Metrics {
 
     pub fn record_scan_cycle_complete(&self, success: bool, duration: Duration) {
         let result = if success {
+            self.completed_scan_cycles.fetch_add(1, Ordering::Relaxed);
             SCAN_CYCLE_RESULT_SUCCESS
         } else {
             self.failed_scan_cycles.fetch_add(1, Ordering::Relaxed);
@@ -3385,6 +3418,10 @@ impl Metrics {
             ScanCyclePartialReason::Runtime => &self.partial_scan_cycles_runtime,
             ScanCyclePartialReason::Objects => &self.partial_scan_cycles_objects,
             ScanCyclePartialReason::Directories => &self.partial_scan_cycles_directories,
+            ScanCyclePartialReason::CacheCycleAhead => &self.partial_scan_cycles_cache_cycle_ahead,
+            ScanCyclePartialReason::ActivityUnverified => &self.partial_scan_cycles_activity_unverified,
+            ScanCyclePartialReason::IncompleteCoverage => &self.partial_scan_cycles_incomplete_coverage,
+            ScanCyclePartialReason::Cancelled => &self.partial_scan_cycles_cancelled,
         }
         .fetch_add(1, Ordering::Relaxed);
         if let Some(source) = source
@@ -3405,6 +3442,18 @@ impl Metrics {
         PartialCycleObservation {
             latest: &self.last_scan_cycle,
             sequence,
+        }
+    }
+
+    /// Return the classified partial-reason label of the latest cycle when it
+    /// ended partial with a known reason. Used by cluster attempt summaries so
+    /// non-budget partial cycles surface their concrete reason rather than `None`.
+    pub fn last_cycle_partial_reason_if_partial(&self) -> Option<&'static str> {
+        let last = *self.last_scan_cycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.result == SCAN_CYCLE_RESULT_PARTIAL && last.partial_reason != ScanCyclePartialReason::Unknown {
+            Some(last.partial_reason.as_str())
+        } else {
+            None
         }
     }
 
@@ -3923,11 +3972,18 @@ impl Metrics {
             let has_cycle = if let Some(cycle) = cycle.as_ref() {
                 m.current_cycle = cycle.current;
                 m.cycles_completed_at = cycle.cycle_completed.clone();
+                if !cycle.cycle_completed.is_empty() {
+                    m.cycles_completed = cycle.next.max(cycle.cycle_completed.len() as u64);
+                }
                 m.current_started = cycle.started;
                 true
             } else {
                 false
             };
+            m.cycles_completed = m
+                .cycles_completed
+                .max(self.completed_scan_cycles.load(Ordering::Relaxed))
+                .max(m.cycles_completed_at.len() as u64);
             m.current_cycle_active = self.current_scan_cycle_work_active.load(Ordering::Acquire);
             if m.current_cycle_active {
                 // Keep cycle_info before cycle-baseline locks so active scrapes cannot mix two cycle identities.
@@ -4037,6 +4093,10 @@ impl Metrics {
         m.partial_cycles_runtime = self.partial_scan_cycles_runtime.load(Ordering::Relaxed);
         m.partial_cycles_objects = self.partial_scan_cycles_objects.load(Ordering::Relaxed);
         m.partial_cycles_directories = self.partial_scan_cycles_directories.load(Ordering::Relaxed);
+        m.partial_cycles_cache_cycle_ahead = self.partial_scan_cycles_cache_cycle_ahead.load(Ordering::Relaxed);
+        m.partial_cycles_activity_unverified = self.partial_scan_cycles_activity_unverified.load(Ordering::Relaxed);
+        m.partial_cycles_incomplete_coverage = self.partial_scan_cycles_incomplete_coverage.load(Ordering::Relaxed);
+        m.partial_cycles_cancelled = self.partial_scan_cycles_cancelled.load(Ordering::Relaxed);
         m.partial_cycles_by_source = ScannerWorkSource::all()
             .iter()
             .filter_map(|source| {
@@ -5540,6 +5600,60 @@ mod tests {
             .find(|source| source.source == ScannerWorkSource::Usage.as_str())
             .expect("usage partial source count should be visible");
         assert_eq!(usage.cycles, 1);
+    }
+
+    #[tokio::test]
+    async fn issue_9629_non_budget_partial_reasons_report_specific_labels_without_budget_pressure() {
+        let metrics = Metrics::new();
+        for (reason, expected_label, expected_code, expected_source) in [
+            (
+                ScanCyclePartialReason::CacheCycleAhead,
+                "cache_cycle_ahead",
+                4u64,
+                Some(ScannerWorkSource::Usage),
+            ),
+            (
+                ScanCyclePartialReason::ActivityUnverified,
+                "activity_unverified",
+                5u64,
+                Some(ScannerWorkSource::Usage),
+            ),
+            (
+                ScanCyclePartialReason::IncompleteCoverage,
+                "incomplete_coverage",
+                6u64,
+                Some(ScannerWorkSource::Usage),
+            ),
+            (ScanCyclePartialReason::Cancelled, "cancelled", 7u64, None),
+        ] {
+            metrics.record_scan_cycle_partial_with_source(Duration::from_secs(1), reason, expected_source);
+            assert_eq!(metrics.last_cycle_partial_reason_if_partial(), Some(expected_label));
+            let report = metrics.report().await;
+            assert_eq!(report.last_cycle_result, SCAN_CYCLE_RESULT_PARTIAL_LABEL);
+            assert_eq!(report.last_cycle_partial_reason, expected_label);
+            assert_eq!(report.last_cycle_partial_reason_code, expected_code);
+            assert_eq!(
+                report.last_cycle_partial_source,
+                expected_source
+                    .map(ScannerWorkSource::as_str)
+                    .unwrap_or(SCAN_CYCLE_RESULT_UNKNOWN_LABEL)
+            );
+            assert!(
+                !report.pacing_pressure.last_cycle_budget_limited,
+                "non-budget partial reason {expected_label} must not trigger cycle_budget pacing pressure"
+            );
+        }
+
+        let report = metrics.report().await;
+        assert_eq!(report.partial_cycles, 4);
+        assert_eq!(report.partial_cycles_unknown, 0);
+        assert_eq!(report.partial_cycles_cache_cycle_ahead, 1);
+        assert_eq!(report.partial_cycles_activity_unverified, 1);
+        assert_eq!(report.partial_cycles_incomplete_coverage, 1);
+        assert_eq!(report.partial_cycles_cancelled, 1);
+
+        metrics.record_scan_cycle_complete(true, Duration::from_secs(1));
+        assert_eq!(metrics.last_cycle_partial_reason_if_partial(), None);
     }
 
     #[tokio::test]

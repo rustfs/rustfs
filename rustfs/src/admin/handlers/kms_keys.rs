@@ -24,6 +24,7 @@ use crate::admin::utils::extract_query_params;
 use crate::auth::{check_key_valid, get_session_token};
 use crate::kms_deletion_gate::current_key_impact;
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use hyper::{HeaderMap, Method, StatusCode};
 use matchit::Params;
@@ -246,9 +247,11 @@ fn kms_service_manager_from_context() -> Option<std::sync::Arc<rustfs_kms::KmsSe
     current_kms_runtime_service_manager()
 }
 
-async fn kms_encryption_service_from_context() -> Option<std::sync::Arc<rustfs_kms::ObjectEncryptionService>> {
-    let manager = current_or_init_kms_runtime_service_manager();
-    manager.get_encryption_service().await
+fn kms_encryption_service_from_context() -> BoxFuture<'static, Option<std::sync::Arc<rustfs_kms::ObjectEncryptionService>>> {
+    Box::pin(async move {
+        let manager = current_or_init_kms_runtime_service_manager();
+        manager.get_encryption_service().await
+    })
 }
 
 fn kms_create_key_actions() -> Vec<Action> {
@@ -2441,11 +2444,17 @@ fn wants_key_impact(uri: &hyper::Uri) -> Result<bool, String> {
 }
 
 /// Configuration impact of the described key, collected only when requested.
-async fn key_impact_if_requested(requested: bool, key_id: &str, default_key_id: Option<&str>) -> Option<KeyImpactReport> {
-    if !requested {
-        return None;
-    }
-    Some(current_key_impact(key_id, default_key_id).await)
+fn key_impact_if_requested<'a>(
+    requested: bool,
+    key_id: &'a str,
+    default_key_id: Option<&'a str>,
+) -> BoxFuture<'a, Option<KeyImpactReport>> {
+    Box::pin(async move {
+        if !requested {
+            return None;
+        }
+        Some(current_key_impact(key_id, default_key_id).await)
+    })
 }
 
 /// The key id named by the `{key_id}` path segment, percent-decoded.

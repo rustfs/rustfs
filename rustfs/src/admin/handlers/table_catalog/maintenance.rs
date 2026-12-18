@@ -37,21 +37,6 @@ impl Operation for RestTableMetadataMaintenanceHandler {
     }
 }
 
-async fn configured_table_metadata_maintenance_response<B>(
-    store: &crate::table_catalog::ConfiguredTableCatalogStore<B>,
-    metadata_backend: &B,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-    request: TableMetadataMaintenanceRequest,
-) -> S3Result<crate::table_catalog::TableMetadataMaintenanceReport>
-where
-    B: crate::table_catalog::TableCatalogObjectBackend + Clone,
-{
-    let crate::table_catalog::ConfiguredTableCatalogStore::ObjectBacked(store) = store;
-    table_metadata_maintenance_response(store, metadata_backend, bucket, namespace, table, request).await
-}
-
 pub struct GetTableMaintenanceConfigHandler {}
 
 #[async_trait::async_trait]

@@ -35,9 +35,10 @@ use aws_sdk_s3::types::{
 use http::{Method, StatusCode};
 use serde_json::Value;
 use std::future::Future;
-use std::io::Write;
+use std::io::{SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
@@ -46,6 +47,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const SOURCE_BINARY_ENV: &str = "RUSTFS_UPGRADE_SOURCE_BINARY";
 const G09_EVIDENCE_DIR_ENV: &str = "RUSTFS_SCANNER_HEAL_G09_EVIDENCE_DIR";
+const LEGACY_SETS_TARGET: &str = concat!("rustfs_ecstore", "::core::sets");
+const LEGACY_LOCKING_TARGET: &str = concat!("rustfs_ecstore", "::set_disk::ops::locking");
 const BETA11_COMMIT: &str = "1c8088d0b2af0a1afc8df128014b2176037a0622";
 const RC2_COMMIT: &str = "e9f53180273b32a9c2b0aa8b5a384047bc7e875c";
 const RC5_COMMIT: &str = "40a2470feb567201165a5b809b7598bb4b1f68f5";
@@ -1313,14 +1316,136 @@ fn previous_baseline_writers(clients: &[Client], restarted_node: usize) -> &[Cli
     &clients[..ready_end]
 }
 
+fn needs_rollback_quiescence(revision: &str) -> bool {
+    matches!(revision, BETA11_COMMIT | RC5_COMMIT)
+}
+
+fn capture_rollback_reconnect_offsets(
+    cluster: &mut RustFSTestClusterEnvironment,
+    nodes: impl IntoIterator<Item = usize>,
+) -> Result<Vec<(PathBuf, u64)>, BoxError> {
+    nodes
+        .into_iter()
+        .map(|node| {
+            let path = if let Some(path) = &cluster.node_capture_log_paths[node] {
+                PathBuf::from(path)
+            } else {
+                let path = Path::new(&cluster.temp_dir).join(format!("rollback-reconnect-node-{node}.log"));
+                cluster.set_node_capture_log_path(node, path.to_string_lossy().into_owned())?;
+                path
+            };
+            let offset = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata.len(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(error.into()),
+            };
+            Ok((path, offset))
+        })
+        .collect()
+}
+
+fn rollback_reconnect_sweep_complete(log: &[u8], drives: &[&str]) -> bool {
+    let mut monitor_started = false;
+    let mut next = 0;
+    for line in log.split(|byte| *byte == b'\n') {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let message = record["message"].as_str().unwrap_or_default();
+        match record["target"].as_str() {
+            Some(LEGACY_SETS_TARGET) if message == "start monitor_and_connect_endpoints" => {
+                monitor_started = true;
+                next = 0;
+            }
+            Some(LEGACY_LOCKING_TARGET) if monitor_started => {
+                if message.starts_with("will renew disk,") {
+                    next = 0;
+                    continue;
+                }
+                let Some(endpoint) = message
+                    .strip_prefix("Disk \"")
+                    .and_then(|value| value.strip_suffix("\" is online"))
+                else {
+                    continue;
+                };
+                if drives.get(next).is_some_and(|drive| endpoint.ends_with(*drive)) {
+                    next += 1;
+                    if next == drives.len() {
+                        return true;
+                    }
+                } else {
+                    next = usize::from(drives.first().is_some_and(|drive| endpoint.ends_with(*drive)));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn rollback_has_complete_idle_heal(status: &Value) -> bool {
+    let operations = &status["healOperations"];
+    status["clusterStatusComplete"] == Value::Bool(true)
+        && status["state"].as_str() == Some("idle")
+        && ["queueLength", "activeTasks", "retryingTasks"]
+            .into_iter()
+            .all(|counter| operations[counter].as_u64() == Some(0))
+}
+
+async fn wait_for_rollback_quiescence(
+    cluster: &RustFSTestClusterEnvironment,
+    offsets: &[(PathBuf, u64)],
+    phase: &str,
+) -> TestResult {
+    let drives: Vec<_> = cluster.nodes.iter().map(|node| node.data_dir.as_str()).collect();
+    let url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].url);
+    let deadline = Instant::now() + DRIVE_READMISSION_TIMEOUT;
+    let mut saw_reconnect = vec![false; offsets.len()];
+    let mut heal_state = String::from("waiting for disk reconnect");
+    while Instant::now() < deadline {
+        for ((path, offset), ready) in offsets.iter().zip(&mut saw_reconnect) {
+            if *ready {
+                continue;
+            }
+            let mut log = tokio::fs::File::open(path).await?;
+            log.seek(SeekFrom::Start(*offset)).await?;
+            let mut contents = Vec::new();
+            log.read_to_end(&mut contents).await?;
+            *ready = rollback_reconnect_sweep_complete(&contents, &drives);
+        }
+        if saw_reconnect.iter().all(|ready| *ready) {
+            let status = tokio::time::timeout_at(deadline.min(Instant::now() + Duration::from_secs(2)), async {
+                let response = signed_request(Method::POST, &url, &cluster.access_key, &cluster.secret_key, None, None).await?;
+                let response = response.error_for_status()?;
+                Ok::<Value, BoxError>(response.json().await?)
+            })
+            .await;
+            match status {
+                Ok(Ok(status)) if rollback_has_complete_idle_heal(&status) => return Ok(()),
+                Ok(Ok(status)) => {
+                    heal_state = format!(
+                        "state={}, complete={}, operations={}",
+                        status["state"], status["clusterStatusComplete"], status["healOperations"]
+                    )
+                }
+                Ok(Err(error)) => heal_state = error.to_string(),
+                Err(_) => heal_state = "Heal status request timed out".into(),
+            }
+        }
+        tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(500))).await;
+    }
+    Err(format!("{phase}: rollback did not settle; reconnect={saw_reconnect:?}; {heal_state}").into())
+}
+
 async fn prepare_previous_release_baseline(cluster: &mut RustFSTestClusterEnvironment, previous_binary: &Path) -> TestResult {
-    prepare_release_baseline(cluster, previous_binary, "previous").await
+    prepare_release_baseline(cluster, previous_binary, "previous", false).await
 }
 
 async fn prepare_release_baseline(
     cluster: &mut RustFSTestClusterEnvironment,
     previous_binary: &Path,
     prefix: &str,
+    wait_for_reconnect: bool,
 ) -> TestResult {
     let clients: Vec<_> = cluster.create_all_clients()?.iter().map(upgrade_probe_client).collect();
     // rc.5 can latch a non-elected node's write fence while its first startup
@@ -1336,6 +1461,10 @@ async fn prepare_release_baseline(
     // restart may retain the startup write fence and cannot coordinate a PUT.
     for node in [1, 2, 3, 0] {
         cluster.stop_node(node)?;
+        // Node 0 is last. Check the baseline immediately after its RRS writes.
+        let reconnect = (wait_for_reconnect && node != 0)
+            .then(|| capture_rollback_reconnect_offsets(cluster, [node]))
+            .transpose()?;
         cluster.start_node_from_binary(node, previous_binary).await?;
         let context = format!("{prefix}-restart-{node}");
         wait_for_upgrade_write_readiness(
@@ -1352,6 +1481,9 @@ async fn prepare_release_baseline(
             DRIVE_READMISSION_TIMEOUT,
         )
         .await?;
+        if let Some(offsets) = reconnect {
+            wait_for_rollback_quiescence(cluster, &offsets, &context).await?;
+        }
     }
 
     wait_for_upgrade_write_readiness(&clients, MIXED_BUCKET, &format!("{prefix}-baseline"), LISTING_CONVERGENCE_TIMEOUT).await?;
@@ -1820,20 +1952,29 @@ mod upgrade_write_readiness_tests {
 }
 
 async fn stop_scanner_handoff_server(env: &mut RustFSTestEnvironment) -> TestResult {
-    let process = env.process.as_mut().ok_or("handoff server is not running")?;
-    signal_process(process.id(), "TERM")?;
-    tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
-            if let Some(status) = process.try_wait()? {
-                assert!(status.success(), "handoff shutdown failed: {status}");
-                return Ok::<(), BoxError>(());
+    #[cfg(windows)]
+    {
+        env.process.as_ref().ok_or("handoff server is not running")?;
+        crate::common::stop_windows_child(&mut env.process, Duration::from_secs(90)).await?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let process = env.process.as_mut().ok_or("handoff server is not running")?;
+        signal_process(process.id(), "TERM")?;
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                if let Some(status) = process.try_wait()? {
+                    assert!(status.success(), "handoff shutdown failed: {status}");
+                    return Ok::<(), BoxError>(());
+                }
+                sleep(Duration::from_millis(50)).await;
             }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
-    env.process.take();
-    Ok(())
+        })
+        .await??;
+        env.process.take();
+        Ok(())
+    }
 }
 
 fn scanner_handoff_identity(env: &RustFSTestEnvironment) -> Result<String, BoxError> {
@@ -1862,6 +2003,10 @@ async fn scanner_read_only_handoff_requires_explicit_opt_in() -> TestResult {
     const HANDOFF: &str = "RUSTFS_SCANNER_READ_ONLY_HANDOFF";
     assert!(std::env::var_os(HANDOFF).is_none(), "this scenario tests the unset default");
     let mut env = RustFSTestEnvironment::new().await?;
+    #[cfg(windows)]
+    {
+        env.private_console = true;
+    }
     let marker = Path::new(&env.temp_dir).join(".rustfs.sys/unclean-shutdown");
     env.start_rustfs_server_without_cleanup(vec![]).await?;
     stop_scanner_handoff_server(&mut env).await?;
@@ -1893,6 +2038,10 @@ async fn scanner_read_only_handoff_requires_explicit_opt_in() -> TestResult {
 async fn assert_scanner_handoff_prepares_legacy_rollback(previous_binary: &Path) -> TestResult {
     const HANDOFF: &str = "RUSTFS_SCANNER_READ_ONLY_HANDOFF";
     let mut env = RustFSTestEnvironment::new().await?;
+    #[cfg(windows)]
+    {
+        env.private_console = true;
+    }
     let marker = Path::new(&env.temp_dir).join(".rustfs.sys/unclean-shutdown");
     if binary_source_revision(previous_binary).await? == BETA11_COMMIT {
         // 1.0.0-beta.11 predates pool.bin v3 written for fresh current deployments;
@@ -2650,8 +2799,24 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
     // No MPU mutation runs during a heterogeneous downgrade. All current
     // callbacks and source controls settle before old binaries reopen volumes.
     cluster.stop();
+    let previous_revision = binary_source_revision(&previous_binary).await?;
+    let wait_for_reconnect = needs_rollback_quiescence(&previous_revision);
+    // Both beta.11 and rc.5 predate #7189. A successful PUT can precede the
+    // first reconnect sweep. Let it and background Heal settle before the next restart.
+    let reconnect = if wait_for_reconnect {
+        cluster.set_env(
+            "RUST_LOG",
+            format!("rustfs=warn,rustfs_notify=warn,{LEGACY_SETS_TARGET}=info,{LEGACY_LOCKING_TARGET}=info"),
+        );
+        Some(capture_rollback_reconnect_offsets(&mut cluster, 0..MIXED_NODE_COUNT)?)
+    } else {
+        None
+    };
     cluster.start_with_binary(&previous_binary).await?;
-    prepare_release_baseline(&mut cluster, &previous_binary, "rollback").await?;
+    if let Some(offsets) = reconnect {
+        wait_for_rollback_quiescence(&cluster, &offsets, "rollback-initial").await?;
+    }
+    prepare_release_baseline(&mut cluster, &previous_binary, "rollback", wait_for_reconnect).await?;
     let old_clients = cluster.create_all_clients()?;
     assert_mixed_deletes_visible(&old_clients, &mixed_deleted_keys).await?;
     assert_resumed_multipart(&old_clients, &completed_pending).await?;
@@ -2660,7 +2825,6 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
     // a node while background heal holds an object lock; retry transient 503s on
     // rolled-back legacy readers past that lease TTL while keeping strict checks
     // on current-build and newer-release readers.
-    let previous_revision = binary_source_revision(&previous_binary).await?;
     let legacy_rollback_read_timeout =
         matches!(previous_revision.as_str(), BETA11_COMMIT | RC5_COMMIT).then_some(Duration::from_secs(45));
     for phase in ["homogeneous-previous", "homogeneous-current"] {
@@ -4667,6 +4831,51 @@ mod tests {
                 .expect("valid mock response"),
         )
         .expect("valid smithy response")
+    }
+
+    #[test]
+    fn rollback_quiescence_is_scoped_to_affected_releases() {
+        assert!(needs_rollback_quiescence(BETA11_COMMIT));
+        assert!(needs_rollback_quiescence(RC5_COMMIT));
+        for revision in [RC2_COMMIT, STABLE_1_0_1_COMMIT, STABLE_1_0_5_COMMIT] {
+            assert!(!needs_rollback_quiescence(revision), "{revision}");
+        }
+    }
+
+    #[test]
+    fn rollback_quiescence_requires_a_complete_reconnect_sweep() {
+        let start = serde_json::json!({
+            "target": LEGACY_SETS_TARGET,
+            "message": "start monitor_and_connect_endpoints"
+        });
+        let disk_event = |message: &str| serde_json::json!({"target": LEGACY_LOCKING_TARGET, "message": message});
+        let disk0 = disk_event(r#"Disk "/data/node0" is online"#);
+        let disk1 = disk_event(r#"Disk "http://127.0.0.1:9001/data/node1" is online"#);
+        let renewing = disk_event("will renew disk, opdisk: Some(disk)");
+        let drives = ["/data/node0", "/data/node1"];
+        let before_monitor = format!("{disk0}\n{disk1}\n{start}\n");
+        assert!(!rollback_reconnect_sweep_complete(before_monitor.as_bytes(), &drives));
+        let interrupted = format!("{start}\n{disk0}\n{renewing}\n{disk1}\n");
+        assert!(!rollback_reconnect_sweep_complete(interrupted.as_bytes(), &drives));
+        let complete = format!("{interrupted}{disk0}\n{disk1}\n");
+        assert!(rollback_reconnect_sweep_complete(complete.as_bytes(), &drives));
+    }
+
+    #[test]
+    fn rollback_quiescence_requires_complete_idle_heal() {
+        let mut status = serde_json::json!({
+            "clusterStatusComplete": true,
+            "state": "idle",
+            "healOperations": {"queueLength": 0, "activeTasks": 0, "retryingTasks": 0}
+        });
+        assert!(rollback_has_complete_idle_heal(&status));
+        status["clusterStatusComplete"] = Value::Bool(false);
+        assert!(!rollback_has_complete_idle_heal(&status));
+        status["clusterStatusComplete"] = Value::Bool(true);
+        status["healOperations"]["retryingTasks"] = Value::from(1);
+        assert!(!rollback_has_complete_idle_heal(&status));
+        status["healOperations"]["retryingTasks"] = Value::Null;
+        assert!(!rollback_has_complete_idle_heal(&status));
     }
 
     #[test]

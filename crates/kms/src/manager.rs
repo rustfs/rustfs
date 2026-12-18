@@ -16,6 +16,7 @@
 
 use crate::audit::{KmsAuditOperation, KmsAuditRecord, KmsAuditSink};
 use crate::backends::KmsBackend;
+use crate::bucket_key::BucketKeyCache;
 use crate::cache::{KmsCache, KmsCacheStats};
 use crate::config::{ENV_KMS_ALLOW_IMMEDIATE_DELETION, ENV_KMS_ROTATION_MAX_AGE_SECS, ENV_KMS_ROTATION_MAX_WRAPS, KmsConfig};
 use crate::deletion_worker::DeletionReferenceChecker;
@@ -106,6 +107,7 @@ fn parse_rotation_max_wraps(value: Option<&str>) -> Option<u64> {
 pub struct KmsManager {
     backend: Arc<dyn KmsBackend>,
     cache: Arc<RwLock<KmsCache>>,
+    bucket_keys: Arc<BucketKeyCache>,
     default_key_id: Option<String>,
     enable_cache: bool,
     backend_kind: &'static str,
@@ -131,6 +133,7 @@ impl KmsManager {
         Self {
             backend,
             cache,
+            bucket_keys: Arc::new(BucketKeyCache::new()),
             default_key_id: config.default_key_id,
             enable_cache: config.enable_cache,
             backend_kind: config.backend.as_str(),
@@ -140,6 +143,14 @@ impl KmsManager {
             rotation_max_age: configured_rotation_max_age(),
             rotation_max_wraps: configured_rotation_max_wraps(),
         }
+    }
+
+    pub(crate) fn bucket_keys(&self) -> &Arc<BucketKeyCache> {
+        &self.bucket_keys
+    }
+
+    pub(crate) fn backend_kind(&self) -> &'static str {
+        self.backend_kind
     }
 
     /// Consult `checker` before immediate deletion destroys key material.
@@ -407,6 +418,7 @@ impl KmsManager {
 
     /// Clear the cache
     pub async fn clear_cache(&self) -> Result<()> {
+        self.bucket_keys.invalidate();
         if self.enable_cache {
             let mut cache = self.cache.write().await;
             cache.clear().await;
@@ -450,6 +462,7 @@ impl KmsManager {
         }
 
         let response = self.backend.delete_key(request).await?;
+        self.bucket_keys.invalidate();
 
         // Remove from cache if enabled and key is being deleted
         if self.enable_cache {
@@ -605,6 +618,7 @@ impl KmsManager {
             self.backend.disable_key(key_id).await
         };
         if result.is_ok() {
+            self.bucket_keys.invalidate();
             self.invalidate_cached_metadata(key_id).await;
         }
         self.audit(KmsAuditOperation::DisableKey, context, Some(key_id), started, &result);
@@ -624,6 +638,7 @@ impl KmsManager {
         let started = Instant::now();
         let result = self.backend.rotate_key(key_id).await;
         if result.is_ok() {
+            self.bucket_keys.invalidate();
             self.invalidate_cached_metadata(key_id).await;
         }
         self.audit(KmsAuditOperation::RotateKey, context, Some(key_id), started, &result);

@@ -12,21 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::adaptive_queue::{AdaptiveQueue, EncodeStream, QueuePressure, node_queue_bytes};
 use crate::disk::error::Error;
 use crate::disk::error_reduce::{
     OBJECT_OP_IGNORED_ERRS, WriteQuorumFailureSummary, build_write_quorum_failure_summary, reduce_write_quorum_errs,
 };
+use crate::erasure::codec::buffer_pool::{PooledEncodeBytesMut, checkout_encode_bytes_mut, return_encode_bytes_mut};
 use crate::erasure::coding::BitrotWriterWrapper;
 use crate::erasure::coding::Erasure;
 use crate::erasure::coding::erasure::EncodedBlock;
 use crate::io_support::shard_integrity::{IntegrityBuilder, PreparedIntegrity};
+use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
 use crate::runtime::sources as runtime_sources;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use rustfs_utils::HashAlgorithm;
-use std::pin::Pin;
-use std::sync::Arc;
+use rustfs_config::{
+    DEFAULT_ERASURE_ENCODE_AUTO_ADAPTIVE, ENV_ERASURE_ENCODE_AUTO_ADAPTIVE, ENV_ERASURE_ENCODE_AUTO_BUFFER_MS,
+    ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS, ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC,
+};
+use rustfs_object_data_cache::{EffectiveMemory, resolve_effective_memory};
+use rustfs_utils::{EnvParseOutcome, HashAlgorithm};
+use smallvec::SmallVec;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use std::vec;
 use tokio::io::AsyncRead;
@@ -41,9 +49,16 @@ const ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES: &str = "RUSTFS_ERASURE_ENCOD
 const ENV_RUSTFS_ERASURE_ENCODE_BATCH_BLOCKS: &str = "RUSTFS_ERASURE_ENCODE_BATCH_BLOCKS";
 const ENV_RUSTFS_ERASURE_ENCODE_BYTESMUT_INGEST: &str = "RUSTFS_ERASURE_ENCODE_BYTESMUT_INGEST";
 const DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES: usize = 32 * 1024 * 1024;
+const SMALL_MEMORY_ENCODE_QUEUE_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const SMALL_MEMORY_ENCODE_QUEUE_MIN_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BLOCKS: usize = 32;
 const DEFAULT_RUSTFS_ERASURE_ENCODE_BATCH_BLOCKS: usize = 4;
 const DEFAULT_RUSTFS_ERASURE_ENCODE_BYTESMUT_INGEST: bool = true;
+const ENCODE_QUEUE_BLOCK_TIERS: [usize; 8] = [1, 2, 4, 8, 12, 16, 24, DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BLOCKS];
+const EVENT_EC_ENCODE_QUEUE_BUDGET: &str = "ec_encode_queue_budget";
+const EVENT_EC_ENCODE_QUEUE_CAPACITY: &str = "ec_encode_queue_capacity";
+const LOG_COMPONENT_ECSTORE: &str = "ecstore";
+const LOG_SUBSYSTEM_ERASURE_ENCODE: &str = "erasure_encode";
 
 pub(crate) enum IntegrityEncodeMode {
     Inline(usize),
@@ -52,11 +67,110 @@ pub(crate) enum IntegrityEncodeMode {
     Batched,
 }
 
-/// Cached value of `RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES` env var.
-/// Read once at first use via `OnceLock` to avoid per-encode syscall.
-static CACHED_MAX_INFLIGHT_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static CACHED_BATCH_BLOCKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static CACHED_BYTESMUT_INGEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static ENCODE_QUEUE_BUDGET: OnceLock<EncodeQueueBudget> = OnceLock::new();
+static ADAPTIVE_QUEUE: OnceLock<AdaptiveQueue> = OnceLock::new();
+static FIXED_ENCODE_QUEUE_BYTES: OnceLock<EnvParseOutcome<usize>> = OnceLock::new();
+static CACHED_BATCH_BLOCKS: OnceLock<usize> = OnceLock::new();
+static CACHED_BYTESMUT_INGEST: OnceLock<bool> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+enum EncodeQueueBudget {
+    Fixed(usize),
+    Auto {
+        target_logical_bytes: u64,
+        memory: EffectiveMemory,
+        peak_streams: u64,
+    },
+}
+
+impl EncodeQueueBudget {
+    fn resolve(fixed: EnvParseOutcome<usize>, auto: impl FnOnce() -> Option<Self>) -> Self {
+        Self::resolve_with_fallback(fixed, auto, || DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES)
+    }
+
+    fn resolve_with_fallback(
+        fixed: EnvParseOutcome<usize>,
+        auto: impl FnOnce() -> Option<Self>,
+        absent_fallback_bytes: impl FnOnce() -> usize,
+    ) -> Self {
+        match fixed {
+            EnvParseOutcome::Parsed(bytes) => Self::Fixed(bytes),
+            EnvParseOutcome::Invalid => Self::Fixed(DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES),
+            EnvParseOutcome::Absent => auto().unwrap_or_else(|| Self::Fixed(absent_fallback_bytes())),
+        }
+    }
+
+    fn auto(
+        stream_mib_per_sec: u64,
+        buffer_ms: u64,
+        peak_streams: u64,
+        memory: impl FnOnce() -> EffectiveMemory,
+    ) -> Option<Self> {
+        if stream_mib_per_sec == 0 || buffer_ms == 0 || peak_streams == 0 {
+            return None;
+        }
+        let target_logical_bytes = stream_mib_per_sec
+            .checked_mul(buffer_ms)?
+            .checked_mul(1024 * 1024)?
+            .div_ceil(1000);
+        let memory = memory();
+        if memory.total_bytes == 0 {
+            return None;
+        }
+        Some(Self::Auto {
+            target_logical_bytes,
+            memory,
+            peak_streams,
+        })
+    }
+
+    fn capacity(
+        self,
+        block_size: usize,
+        expanded_block_bytes: usize,
+        batch_blocks: usize,
+        stream: Option<&EncodeStream>,
+    ) -> usize {
+        match self {
+            Self::Fixed(bytes) => encode_channel_capacity(expanded_block_bytes, bytes),
+            Self::Auto {
+                mut target_logical_bytes,
+                memory,
+                peak_streams,
+            } => {
+                let mut node_bytes = node_queue_bytes(memory);
+                let mut streams = peak_streams;
+                if let Some(stream) = stream {
+                    match stream.pressure {
+                        QueuePressure::Clear => {}
+                        QueuePressure::Writer => target_logical_bytes /= 2,
+                        QueuePressure::Memory => return 1,
+                    }
+                    node_bytes = stream.node_bytes;
+                    streams = streams.max(stream.active);
+                }
+                let per_stream_bytes = node_bytes / streams;
+                let target_blocks = u128::from(target_logical_bytes).div_ceil(block_size as u128);
+                let top_tier = ENCODE_QUEUE_BLOCK_TIERS
+                    .iter()
+                    .position(|&blocks| blocks as u128 >= target_blocks)
+                    .unwrap_or(ENCODE_QUEUE_BLOCK_TIERS.len() - 1);
+                ENCODE_QUEUE_BLOCK_TIERS[..=top_tier]
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&blocks| {
+                        let batch = batch_blocks.min(blocks);
+                        let queued = blocks.div_ceil(batch) * batch;
+                        // Reserve one producer batch, one writer batch, and an ingest block.
+                        let buffered = queued + 2 * batch + 1;
+                        buffered as u128 * expanded_block_bytes as u128 <= u128::from(per_stream_bytes)
+                    })
+                    .unwrap_or(1)
+            }
+        }
+    }
+}
 
 #[inline(always)]
 fn stage_timer_if_enabled() -> Option<Instant> {
@@ -87,13 +201,113 @@ fn encode_batch_block_count() -> usize {
     })
 }
 
-fn erasure_encode_max_inflight_bytes() -> usize {
-    *CACHED_MAX_INFLIGHT_BYTES.get_or_init(|| {
-        rustfs_utils::get_env_usize(
-            ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES,
-            DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES,
-        )
+fn fixed_encode_queue_bytes() -> EnvParseOutcome<usize> {
+    FIXED_ENCODE_QUEUE_BYTES
+        .get_or_init(|| {
+            let key = ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES;
+            let outcome = rustfs_utils::get_env_parse_outcome(key);
+            if matches!(outcome, EnvParseOutcome::Absent) && std::env::var_os(key).is_some() {
+                // The shared parser also reports a non-Unicode value as absent.
+                return EnvParseOutcome::Invalid;
+            }
+            outcome
+        })
+        .clone()
+}
+
+fn encode_queue_budget() -> EncodeQueueBudget {
+    ENCODE_QUEUE_BUDGET
+        .get()
+        .copied()
+        .unwrap_or_else(|| EncodeQueueBudget::resolve(fixed_encode_queue_bytes(), || None))
+}
+
+fn start_encode_queue(block_size: usize, expanded_block_bytes: usize, batch_blocks: usize) -> (usize, Option<EncodeStream>) {
+    let budget = encode_queue_budget();
+    let stream = match budget {
+        EncodeQueueBudget::Auto { .. } => ADAPTIVE_QUEUE.get().map(AdaptiveQueue::start_stream),
+        EncodeQueueBudget::Fixed(_) => None,
+    };
+    let capacity = budget.capacity(block_size, expanded_block_bytes, batch_blocks, stream.as_ref());
+    if let Some(stream) = &stream {
+        tracing::debug!(
+            event = EVENT_EC_ENCODE_QUEUE_CAPACITY,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_ERASURE_ENCODE,
+            state = stream.pressure.as_str(),
+            capacity_blocks = capacity,
+            active_streams = stream.active,
+            node_bytes = stream.node_bytes,
+            expanded_block_bytes,
+            "Selected adaptive encode queue capacity"
+        );
+    }
+    (capacity, stream)
+}
+
+fn default_encode_queue_bytes_for_memory(total_bytes: u64) -> usize {
+    if total_bytes == 0 || total_bytes > SMALL_MEMORY_ENCODE_QUEUE_THRESHOLD_BYTES {
+        return DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES;
+    }
+    // On small-memory hosts (<= 8 GiB), an uncapped 32 MiB per-PUT channel lets
+    // concurrent large PUTs pin 200+ MiB in heap and starve Linux Page Cache.
+    // Scaling to ~total_bytes / 1024 (4 MiB on 4 GiB nodes -> 2 queued + 1
+    // encoding + 1 writing = 4 blocks pipelined) preserves producer/writer
+    // overlap while capping peak per-PUT memory.
+    usize::try_from(total_bytes / 1024)
+        .unwrap_or(DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES)
+        .clamp(SMALL_MEMORY_ENCODE_QUEUE_MIN_BYTES, DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES)
+}
+
+pub(crate) async fn init_encode_queue_budget() {
+    if ENCODE_QUEUE_BUDGET.get().is_some() {
+        return;
+    }
+    // Standalone encoders and an interrupted startup probe use the fixed policy.
+    let _ = tokio::task::spawn_blocking(|| {
+        ENCODE_QUEUE_BUDGET.get_or_init(|| {
+            let fixed = fixed_encode_queue_bytes();
+            let auto_stream = rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC);
+            let auto_buffer = rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_BUFFER_MS);
+            let auto_streams = rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS);
+            let any_auto_env = auto_stream.is_some() || auto_buffer.is_some() || auto_streams.is_some();
+            let budget = EncodeQueueBudget::resolve_with_fallback(
+                fixed,
+                || EncodeQueueBudget::auto(auto_stream?, auto_buffer?, auto_streams?, resolve_effective_memory),
+                || {
+                    if any_auto_env {
+                        DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES
+                    } else {
+                        default_encode_queue_bytes_for_memory(resolve_effective_memory().total_bytes)
+                    }
+                },
+            );
+            if let EncodeQueueBudget::Auto {
+                target_logical_bytes,
+                memory,
+                peak_streams,
+            } = budget
+            {
+                let adaptive = rustfs_utils::get_env_bool(ENV_ERASURE_ENCODE_AUTO_ADAPTIVE, DEFAULT_ERASURE_ENCODE_AUTO_ADAPTIVE);
+                if adaptive {
+                    let _ = ADAPTIVE_QUEUE.set(AdaptiveQueue::new(memory));
+                }
+                let per_stream_bytes = node_queue_bytes(memory) / peak_streams;
+                tracing::info!(
+                    event = EVENT_EC_ENCODE_QUEUE_BUDGET,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_ERASURE_ENCODE,
+                    state = "auto",
+                    target_logical_bytes,
+                    per_stream_bytes,
+                    adaptive,
+                    "Initialized encode queue budget"
+                );
+            }
+            budget
+        });
     })
+    .await;
 }
 
 fn use_bytesmut_ingest() -> bool {
@@ -170,6 +384,67 @@ async fn ready_producer_state<R>(task: &mut AbortOnDropTask<std::io::Result<(R, 
     }
 }
 
+trait EncodeIngestBuffer {
+    fn is_buf_empty(&self) -> bool;
+    fn buf_len(&self) -> usize;
+    fn as_ingest_buf_mut(&mut self) -> impl bytes::BufMut + '_;
+}
+
+impl EncodeIngestBuffer for BytesMut {
+    #[inline]
+    fn is_buf_empty(&self) -> bool {
+        self.is_empty()
+    }
+
+    #[inline]
+    fn buf_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn as_ingest_buf_mut(&mut self) -> impl bytes::BufMut + '_ {
+        self
+    }
+}
+
+impl EncodeIngestBuffer for PooledEncodeBytesMut {
+    #[inline]
+    fn is_buf_empty(&self) -> bool {
+        self.is_empty()
+    }
+
+    #[inline]
+    fn buf_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn as_ingest_buf_mut(&mut self) -> impl bytes::BufMut + '_ {
+        self.as_buf_mut()
+    }
+}
+
+async fn read_all_into_bytes_mut<R, B>(reader: &mut R, buf: &mut B) -> std::io::Result<usize>
+where
+    R: AsyncRead + Unpin,
+    B: EncodeIngestBuffer,
+{
+    use tokio::io::AsyncReadExt;
+
+    loop {
+        let read_res = {
+            let mut target = buf.as_ingest_buf_mut();
+            reader.read_buf(&mut target).await
+        };
+        match read_res {
+            Ok(0) => return Ok(buf.buf_len()),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Read up to `limit` bytes into `buf`'s uninitialized spare capacity, appending after its
 /// current length, and distinguish a clean EOF from a short read.
 ///
@@ -178,19 +453,23 @@ async fn ready_producer_state<R>(task: &mut AbortOnDropTask<std::io::Result<(R, 
 /// `InvalidData` errors (e.g. checksum mismatches) raised after a partial fill, and wraps other
 /// partial-fill errors as `UnexpectedEof`. Unlike `resize` followed by a slice read, the spare
 /// capacity is never zero-filled first, so full-block ingest skips a per-block memset.
-async fn read_full_buf_or_eof<R>(reader: &mut R, buf: &mut BytesMut, limit: usize) -> std::io::Result<Option<usize>>
+async fn read_full_buf_or_eof<R, B>(reader: &mut R, buf: &mut B, limit: usize) -> std::io::Result<Option<usize>>
 where
     R: AsyncRead + Unpin,
+    B: EncodeIngestBuffer,
 {
     use bytes::BufMut as _;
     use tokio::io::AsyncReadExt as _;
 
-    debug_assert!(buf.is_empty(), "block ingest buffer must start empty");
+    debug_assert!(buf.is_buf_empty(), "block ingest buffer must start empty");
     debug_assert!(limit > 0, "limit must be non-zero (block_size is validated upstream)");
     let mut total = 0;
     while total < limit {
-        let mut limited = (&mut *buf).limit(limit - total);
-        let n = match reader.read_buf(&mut limited).await {
+        let read_res = {
+            let mut limited = buf.as_ingest_buf_mut().limit(limit - total);
+            reader.read_buf(&mut limited).await
+        };
+        let n = match read_res {
             Ok(n) => n,
             Err(e) => {
                 if total == 0 {
@@ -269,7 +548,17 @@ async fn send_queued<T>(
     entry: T,
     bytes: usize,
 ) -> Result<(), mpsc::error::SendError<InflightEntry<T>>> {
-    sender.send(InflightEntry::new(entry, bytes)).await
+    let wait = ADAPTIVE_QUEUE
+        .get()
+        .filter(|_| sender.capacity() == 0)
+        .map(|adaptive| (adaptive, Instant::now()));
+    let result = sender.send(InflightEntry::new(entry, bytes)).await;
+    if let Some((adaptive, started)) = wait
+        && result.is_ok()
+    {
+        adaptive.observe_send_wait(started.elapsed());
+    }
+    result
 }
 
 fn queued_batch_bytes(batch: &[EncodedBlock]) -> usize {
@@ -381,7 +670,12 @@ impl ShardWritePolicy {
 /// Once quorum exists, waiting out that whole budget pins the caller for as
 /// long as the client request timeout, so the client gives up on a write the
 /// remaining disks have already accepted.
-const WRITE_QUORUM_STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+///
+/// 1500ms remains 20x shorter than the 30s stall budget so truly hung peers are
+/// dropped promptly, while giving healthy cloud/NVMe disks enough headroom for
+/// normal 250-800ms write/fdatasync tail latency spikes without triggering
+/// false degraded writes and metastable background heal storms.
+const WRITE_QUORUM_STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 fn post_quorum_straggler_grace(stall_timeout: Option<std::time::Duration>) -> Option<std::time::Duration> {
     stall_timeout.map(|stall| stall.min(WRITE_QUORUM_STRAGGLER_GRACE))
@@ -397,23 +691,23 @@ async fn await_write_quorum<F>(
     slot_count: usize,
     post_quorum: PostQuorumPolicy,
     mut futures: FuturesUnordered<F>,
-) -> Vec<bool>
+) -> SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>
 where
     F: std::future::Future<Output = (usize, bool)>,
 {
-    let mut saw = vec![false; slot_count];
+    let mut saw = smallvec::smallvec![false; slot_count];
     let mut successes = 0usize;
-    let mut grace: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut grace = std::pin::pin!(None::<tokio::time::Sleep>);
     loop {
         if futures.is_empty() {
             break;
         }
-        let completed = match grace.as_mut() {
+        let completed = match grace.as_mut().as_pin_mut() {
             Some(sleep) => {
                 tokio::select! {
                     biased;
                     item = futures.next() => item,
-                    () = sleep.as_mut() => break,
+                    () = sleep => break,
                 }
             }
             None => futures.next().await,
@@ -431,7 +725,7 @@ where
                 && grace.is_none()
                 && let Some(delay) = post_quorum_straggler_grace(stall_timeout)
             {
-                grace = Some(Box::pin(tokio::time::sleep(delay)));
+                grace.set(Some(tokio::time::sleep(delay)));
             }
         }
     }
@@ -514,7 +808,7 @@ impl<'a> MultiWriter<'a> {
     async fn write_shard_bytes(
         writer_opt: &mut Option<BitrotWriterWrapper>,
         err: &mut Option<Error>,
-        digest_slot: &mut Option<[u8; 32]>,
+        digest_slot: Option<&mut Option<[u8; 32]>>,
         shard: Bytes,
         integrity_spec: Option<(rustfs_filemeta::shard_integrity::PartIntegrity, u32, usize)>,
     ) {
@@ -522,7 +816,9 @@ impl<'a> MultiWriter<'a> {
         match writer_opt {
             Some(writer) => match writer.write_shard_bytes(shard, integrity_spec).await {
                 Ok((n, digest)) => {
-                    *digest_slot = digest;
+                    if let Some(slot) = digest_slot {
+                        *slot = digest;
+                    }
                     if n < shard_len {
                         *err = Some(Error::ShortWrite);
                         *writer_opt = None; // Mark as failed
@@ -542,23 +838,26 @@ impl<'a> MultiWriter<'a> {
     }
 
     pub async fn write(&mut self, data: Vec<Bytes>) -> std::io::Result<()> {
-        let mut digests = vec![None; self.writers.len()];
-        self.write_shards_bytes(data.into_iter(), &mut digests, None).await
+        self.write_shards_bytes(data.into_iter(), (0..self.writers.len()).map(|_| None), None)
+            .await
     }
 
     async fn write_block(&mut self, block: &EncodedBlock) -> std::io::Result<()> {
-        if let Some(integrity) = &self.integrity
-            && block.shards().len() != integrity.part().layout.shards()
-        {
+        let Some(integrity_part) = self.integrity.as_ref().map(|builder| builder.part().clone()) else {
+            return self
+                .write_shards_bytes(block.shards_bytes(), (0..self.writers.len()).map(|_| None), None)
+                .await;
+        };
+        if block.shards().len() != integrity_part.layout.shards() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "shard integrity verification failed",
             ));
         }
+
         let mut digests = vec![None; self.writers.len()];
-        let integrity_part = self.integrity.as_ref().map(|b| b.part().clone());
         let write_res = self
-            .write_shards_bytes(block.shards_bytes(), &mut digests, integrity_part.as_ref())
+            .write_shards_bytes(block.shards_bytes(), digests.iter_mut().map(Some), Some(&integrity_part))
             .await;
         if let Some(integrity) = &mut self.integrity {
             // Commit every coding index, including disks absent from the write.
@@ -567,14 +866,14 @@ impl<'a> MultiWriter<'a> {
         write_res
     }
 
-    async fn write_shards_bytes(
+    async fn write_shards_bytes<'digest>(
         &mut self,
         shards: impl ExactSizeIterator<Item = Bytes>,
-        digests: &mut [Option<[u8; 32]>],
+        digest_slots: impl ExactSizeIterator<Item = Option<&'digest mut Option<[u8; 32]>>>,
         integrity_part: Option<&rustfs_filemeta::shard_integrity::PartIntegrity>,
     ) -> std::io::Result<()> {
         assert_eq!(shards.len(), self.writers.len());
-        assert_eq!(digests.len(), self.writers.len());
+        assert_eq!(digest_slots.len(), self.writers.len());
 
         let budget = self.next_progress_budget();
         let stall_timeout = self.policy.stall_timeout;
@@ -586,7 +885,7 @@ impl<'a> MultiWriter<'a> {
                 .writers
                 .iter_mut()
                 .zip(self.errs.iter_mut())
-                .zip(digests.iter_mut())
+                .zip(digest_slots)
                 .zip(shards)
                 .enumerate()
             {
@@ -848,9 +1147,13 @@ impl Erasure {
         Ok((res?, returned_buf))
     }
 
-    async fn encode_block_bytes_mut(self: Arc<Self>, encode_buf: BytesMut, len: usize) -> std::io::Result<EncodedBlock> {
+    async fn encode_block_bytes_mut(
+        self: Arc<Self>,
+        encode_buf: PooledEncodeBytesMut,
+        len: usize,
+    ) -> std::io::Result<EncodedBlock> {
         let encode_stage_start = stage_timer_if_enabled();
-        let encode_once = move || self.encode_data_bytes_mut_block(encode_buf, len);
+        let encode_once = move || self.encode_pooled_bytes_mut_block(encode_buf, len);
 
         let res = match tokio::runtime::Handle::current().runtime_flavor() {
             // Same rationale as encode_block: inline the short EC burst on the
@@ -883,31 +1186,44 @@ impl Erasure {
     {
         use tokio::io::AsyncReadExt;
 
-        let mut buf = Vec::with_capacity(small_ingest_capacity(&self, size_hint));
-        let total = if require_single_block {
-            let read_limit = self
-                .block_size
-                .checked_add(1)
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "erasure block_size is too large"))?;
-            let read_limit = u64::try_from(read_limit)
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "erasure block_size exceeds u64"))?;
-            (&mut reader).take(read_limit).read_to_end(&mut buf).await?
+        // Reserve 1 extra byte beyond the target capacity so the final `read_buf`
+        // EOF check sees spare capacity even on zero-parity (`EC:0`) layouts.
+        let mut buf = checkout_encode_bytes_mut(small_ingest_capacity(&self, size_hint).saturating_add(1).max(32));
+        let read_res = if require_single_block {
+            let read_limit = match self.block_size.checked_add(1).and_then(|n| u64::try_from(n).ok()) {
+                Some(limit) => limit,
+                None => {
+                    return_encode_bytes_mut(buf);
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "erasure block_size is too large"));
+                }
+            };
+            let mut limited = (&mut reader).take(read_limit);
+            read_all_into_bytes_mut(&mut limited, &mut buf).await
         } else {
-            reader.read_to_end(&mut buf).await?
+            read_all_into_bytes_mut(&mut reader, &mut buf).await
+        };
+        let total = match read_res {
+            Ok(total) => total,
+            Err(err) => {
+                return_encode_bytes_mut(buf);
+                return Err(err);
+            }
         };
 
         if total == 0 {
+            return_encode_bytes_mut(buf);
             return Ok((reader, 0));
         }
 
         if require_single_block && total > self.block_size {
+            return_encode_bytes_mut(buf);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "single-block non-inline fast path expects total <= block_size",
             ));
         }
 
-        let block = self.encode_data_owned_block(buf)?;
+        let block = self.encode_pooled_bytes_mut_block(buf, total)?;
         let mut mw = MultiWriter::new(writers, write_policy);
         mw.integrity = integrity;
         mw.write_block(&block).await?;
@@ -940,25 +1256,22 @@ impl Erasure {
     where
         R: AsyncRead + Send + Sync + Unpin,
     {
-        use tokio::io::AsyncReadExt;
-
-        // Match read_to_end's minimum allocation; a zero-capacity BytesMut
-        // otherwise grows to 64 bytes even when its first read reaches EOF.
-        let mut buf = BytesMut::with_capacity(inline_ingest_capacity(&self, size_hint)?.max(32));
-        loop {
-            match reader.read_buf(&mut buf).await {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
+        // Match read_to_end's minimum allocation and keep 1 extra spare byte so
+        // the EOF `read_buf` check never grows an exact-sized buffer.
+        let mut buf = checkout_encode_bytes_mut(inline_ingest_capacity(&self, size_hint)?.saturating_add(1).max(32));
+        let total = match read_all_into_bytes_mut(&mut reader, &mut buf).await {
+            Ok(total) => total,
+            Err(err) => {
+                return_encode_bytes_mut(buf);
+                return Err(err);
             }
-        }
-        let total = buf.len();
+        };
         if total == 0 {
+            return_encode_bytes_mut(buf);
             return Ok((reader, 0, Vec::new()));
         }
 
-        let block = self.encode_buffer_mut(buf, total)?;
+        let block = self.encode_pooled_buffer_mut(buf, total)?;
         if let Some(integrity) = integrity {
             integrity.push(block.shards()).await?;
         }
@@ -1007,8 +1320,7 @@ impl Erasure {
         // Bound queued encoded blocks by a queue budget; this does not bound
         // reader, encoder, writer, allocator, or process-RSS memory.
         let expanded_block_bytes = self.shard_size().saturating_mul(self.total_shard_count());
-        let max_inflight_bytes = erasure_encode_max_inflight_bytes();
-        let inflight_blocks = encode_channel_capacity(expanded_block_bytes, max_inflight_bytes);
+        let (inflight_blocks, _stream) = start_encode_queue(self.block_size, expanded_block_bytes, 1);
         let (tx, mut rx) = mpsc::channel::<InflightEntry<EncodedBlock>>(inflight_blocks);
 
         let mut task = AbortOnDropTask::new(tokio::spawn(async move {
@@ -1021,7 +1333,7 @@ impl Erasure {
                 // capacity and never reallocates. Reading into uninitialized spare capacity
                 // (instead of resize + slice read) also skips zero-filling each fresh buffer.
                 let ingest_capacity = expanded_block_bytes.max(block_size);
-                let mut buf = BytesMut::with_capacity(ingest_capacity);
+                let mut buf = checkout_encode_bytes_mut(ingest_capacity);
                 loop {
                     match read_full_buf_or_eof(&mut reader, &mut buf, block_size).await {
                         Ok(Some(n)) => {
@@ -1037,11 +1349,16 @@ impl Erasure {
                                 return Err(std::io::Error::other(format!("Failed to send encoded data : {err}")));
                             }
                             record_internal_stage_if_enabled("erasure_encode_send_wait", send_wait_stage_start);
-                            // Encoded shards own the previous allocation until writing completes.
-                            buf = BytesMut::with_capacity(ingest_capacity);
+                            // Encoded shards recycle the previous allocation via `freeze_pooled_bytes_mut`
+                            // once all shard writers drop their `Bytes` slices.
+                            buf = checkout_encode_bytes_mut(ingest_capacity);
                         }
-                        Ok(None) => break,
+                        Ok(None) => {
+                            return_encode_bytes_mut(buf);
+                            break;
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            return_encode_bytes_mut(buf);
                             if let Some(inner) = e.get_ref()
                                 && rustfs_rio::is_checksum_mismatch(inner)
                             {
@@ -1049,7 +1366,10 @@ impl Erasure {
                             }
                             return Err(e);
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            return_encode_bytes_mut(buf);
+                            return Err(e);
+                        }
                     }
                 }
             } else {
@@ -1170,9 +1490,9 @@ impl Erasure {
         }
 
         let expanded_block_bytes = self.shard_size().saturating_mul(self.total_shard_count());
-        let max_inflight_bytes = erasure_encode_max_inflight_bytes();
-        let inflight_blocks = encode_channel_capacity(expanded_block_bytes, max_inflight_bytes);
-        let batch_blocks = encode_batch_block_count().min(inflight_blocks);
+        let batch_blocks = encode_batch_block_count();
+        let (inflight_blocks, _stream) = start_encode_queue(self.block_size, expanded_block_bytes, batch_blocks);
+        let batch_blocks = batch_blocks.min(inflight_blocks);
         let channel_capacity = inflight_blocks.div_ceil(batch_blocks).max(1);
         let (tx, mut rx) = mpsc::channel::<InflightEntry<Vec<EncodedBlock>>>(channel_capacity);
 
@@ -1180,7 +1500,7 @@ impl Erasure {
             let block_size = self.block_size;
             let mut total = 0;
             let ingest_capacity = expanded_block_bytes.max(block_size);
-            let mut buf = BytesMut::with_capacity(ingest_capacity);
+            let mut buf = checkout_encode_bytes_mut(ingest_capacity);
             let mut pending_batch = Vec::with_capacity(batch_blocks);
             let mut pending_batch_bytes = 0usize;
             let mut pending_batch_stage = None;
@@ -1190,7 +1510,7 @@ impl Erasure {
                         debug_assert!(n > 0, "non-zero block_size prevents zero-length reads");
                         total += n;
                         let res = self.clone().encode_block_bytes_mut(buf, n).await?;
-                        buf = BytesMut::with_capacity(ingest_capacity);
+                        buf = checkout_encode_bytes_mut(ingest_capacity);
                         let queued_bytes = res.queued_bytes();
                         pending_batch_bytes = pending_batch_bytes.saturating_add(queued_bytes);
                         pending_batch.push(res);
@@ -1200,6 +1520,7 @@ impl Erasure {
                         if pending_batch.len() >= batch_blocks {
                             let send_wait_stage_start = stage_timer_if_enabled();
                             if let Err(err) = send_queued(&tx, pending_batch, pending_batch_bytes).await {
+                                return_encode_bytes_mut(buf);
                                 return Err(std::io::Error::other(format!("Failed to send encoded data : {err}")));
                             }
                             record_internal_stage_if_enabled("erasure_encode_batched_send_wait", send_wait_stage_start);
@@ -1209,9 +1530,11 @@ impl Erasure {
                         }
                     }
                     Ok(None) => {
+                        return_encode_bytes_mut(buf);
                         break;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        return_encode_bytes_mut(buf);
                         if let Some(inner) = e.get_ref()
                             && rustfs_rio::is_checksum_mismatch(inner)
                         {
@@ -1220,6 +1543,7 @@ impl Erasure {
                         return Err(e);
                     }
                     Err(e) => {
+                        return_encode_bytes_mut(buf);
                         return Err(e);
                     }
                 }
@@ -2098,9 +2422,12 @@ mod tests {
         };
         rustfs_io_metrics::set_put_stage_metrics_enabled(true);
         let erasure = Arc::new(Erasure::new(1, 0, block_size));
-        let batch_blocks = encode_batch_block_count().min(encode_channel_capacity(
+        let configured_batch_blocks = encode_batch_block_count();
+        let batch_blocks = configured_batch_blocks.min(encode_queue_budget().capacity(
+            erasure.block_size,
             erasure.shard_size().saturating_mul(erasure.total_shard_count()),
-            erasure_encode_max_inflight_bytes(),
+            configured_batch_blocks,
+            None,
         ));
         let blocks_before_pending = match pipeline {
             EncodePipeline::Batched => batch_blocks,
@@ -2188,9 +2515,12 @@ mod tests {
         const BLOCK_SIZE: usize = 16;
 
         let erasure = Arc::new(Erasure::new(1, 0, BLOCK_SIZE));
-        let batch_blocks = encode_batch_block_count().min(encode_channel_capacity(
+        let configured_batch_blocks = encode_batch_block_count();
+        let batch_blocks = configured_batch_blocks.min(encode_queue_budget().capacity(
+            erasure.block_size,
             erasure.shard_size().saturating_mul(erasure.total_shard_count()),
-            erasure_encode_max_inflight_bytes(),
+            configured_batch_blocks,
+            None,
         ));
         let blocks_before_error = match pipeline {
             EncodePipeline::Batched => batch_blocks,
@@ -2228,9 +2558,11 @@ mod tests {
         let writer_baseline = rustfs_io_metrics::current_ec_encode_writer_bytes();
         rustfs_io_metrics::set_put_stage_metrics_enabled(true);
         let erasure = Arc::new(Erasure::new(1, 0, BLOCK_SIZE));
-        let inflight_blocks = encode_channel_capacity(
+        let inflight_blocks = encode_queue_budget().capacity(
+            erasure.block_size,
             erasure.shard_size().saturating_mul(erasure.total_shard_count()),
-            erasure_encode_max_inflight_bytes(),
+            1,
+            None,
         );
         let (reader, _reader_blocked, reader_dropped, final_block) =
             BlocksThenPendingReader::new(inflight_blocks + 2, BLOCK_SIZE);
@@ -2688,6 +3020,44 @@ mod tests {
         assert!(
             writers.iter().all(Option::is_some),
             "a shard that finishes within the grace window must not be dropped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_writer_quorum_keeps_cloud_disk_tail_straggler_at_600ms() {
+        let committed: Vec<Arc<Mutex<Vec<u8>>>> = (0..4).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
+        let mut writers = vec![
+            Some(bitrot_writer_plain(SlowWriter::new(Duration::from_millis(600)), 64)),
+            Some(bitrot_writer_plain(DeferredCommitWriter::new(committed[1].clone()), 64)),
+            Some(bitrot_writer_plain(DeferredCommitWriter::new(committed[2].clone()), 64)),
+            Some(bitrot_writer_plain(DeferredCommitWriter::new(committed[3].clone()), 64)),
+        ];
+
+        {
+            let policy = WriteProgressPolicy::new(Duration::from_secs(5), Duration::ZERO);
+            let mut mw = MultiWriter::with_policy(&mut writers, ShardWritePolicy::object(3), policy);
+            mw.write(four_shards())
+                .await
+                .expect("a healthy disk experiencing a 600ms tail spike must finish within grace");
+        }
+
+        assert!(
+            writers.iter().all(Option::is_some),
+            "healthy disk with 600ms tail latency must not be dropped into a degraded write"
+        );
+    }
+
+    #[test]
+    fn default_encode_queue_bytes_for_memory_bounds_small_hosts_and_preserves_large_hosts() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(default_encode_queue_bytes_for_memory(0), DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES);
+        assert_eq!(default_encode_queue_bytes_for_memory(2 * GIB), 4 * MIB);
+        assert_eq!(default_encode_queue_bytes_for_memory(4 * GIB), 4 * MIB);
+        assert_eq!(default_encode_queue_bytes_for_memory(8 * GIB), 8 * MIB);
+        assert_eq!(
+            default_encode_queue_bytes_for_memory(16 * GIB),
+            DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES
         );
     }
 
@@ -3272,9 +3642,11 @@ mod tests {
     async fn encode_block_bytes_mut_works_on_current_thread_runtime() {
         let erasure = Arc::new(Erasure::new(2, 2, 64));
         let payload = b"bytesmut current-thread payload";
+        let mut encode_buf = checkout_encode_bytes_mut(erasure.encoded_capacity_for_data_len(payload.len()));
+        encode_buf.extend_from_slice(payload);
         let shards = erasure
             .clone()
-            .encode_block_bytes_mut(bytes::BytesMut::from(&payload[..]), payload.len())
+            .encode_block_bytes_mut(encode_buf, payload.len())
             .await
             .expect("bytesmut encode should succeed on current-thread runtime");
 
@@ -3853,6 +4225,147 @@ mod tests {
         assert_eq!(encode_channel_capacity(1536 * 1024, 32 * 1024 * 1024), 21);
         assert_eq!(encode_channel_capacity(16 * 1024 * 1024, 32 * 1024 * 1024), 2);
         assert_eq!(encode_channel_capacity(1, usize::MAX), DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BLOCKS);
+    }
+
+    #[tokio::test]
+    async fn encode_queue_budget_startup_honors_environment_precedence() {
+        const CHILD_CASE: &str = "RUSTFS_TEST_ENCODE_QUEUE_BUDGET_CASE";
+        const MIB: usize = 1024 * 1024;
+
+        if let Ok(case) = std::env::var(CHILD_CASE) {
+            init_encode_queue_budget().await;
+            let memory_detected = resolve_effective_memory().total_bytes > 0;
+            let expected = match case.as_str() {
+                "auto" | "adaptive" if memory_detected => 1,
+                "fixed" | "fixed_with_adaptive" => 4,
+                "auto" | "adaptive" | "invalid" | "non_unicode" | "incomplete" => 16,
+                _ => panic!("unexpected encode queue budget case: {case}"),
+            };
+            assert_eq!(encode_queue_budget().capacity(MIB, 2 * MIB, 4, None), expected, "case {case}");
+            assert_eq!(ADAPTIVE_QUEUE.get().is_some(), case == "adaptive" && memory_detected, "case {case}");
+            return;
+        }
+
+        let cases = [
+            "auto",
+            "adaptive",
+            "fixed",
+            "fixed_with_adaptive",
+            "invalid",
+            "incomplete",
+            #[cfg(unix)]
+            "non_unicode",
+        ];
+        for case in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().expect("encode queue budget test executable"));
+            child.args([
+                "--exact",
+                "erasure::coding::encode::tests::encode_queue_budget_startup_honors_environment_precedence",
+                "--nocapture",
+            ]);
+            child
+                .env(CHILD_CASE, case)
+                .env_remove(ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES)
+                .env_remove(ENV_ERASURE_ENCODE_AUTO_BUFFER_MS)
+                .env_remove(ENV_ERASURE_ENCODE_AUTO_ADAPTIVE)
+                .env(ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC, "1")
+                .env(ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS, "1");
+            if case != "incomplete" {
+                child.env(ENV_ERASURE_ENCODE_AUTO_BUFFER_MS, "1");
+            }
+            if matches!(case, "adaptive" | "fixed_with_adaptive") {
+                child.env(ENV_ERASURE_ENCODE_AUTO_ADAPTIVE, "true");
+            }
+            match case {
+                "fixed" | "fixed_with_adaptive" => child.env(ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES, (8 * MIB).to_string()),
+                "invalid" => child.env(ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES, "invalid"),
+                #[cfg(unix)]
+                "non_unicode" => {
+                    use std::os::unix::ffi::OsStrExt;
+                    child.env(ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES, std::ffi::OsStr::from_bytes(&[0xff]))
+                }
+                _ => &mut child,
+            };
+            let output = child.output().expect("start isolated encode queue budget test");
+            assert!(
+                output.status.success(),
+                "encode queue budget case {case} failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+
+    #[test]
+    fn encode_queue_budget_auto_limits_capacity_by_geometry_and_batch_rounding() {
+        const MIB: usize = 1024 * 1024;
+        let memory = || EffectiveMemory {
+            total_bytes: 8 << 30,
+            available_bytes: 184 << 20,
+            basis: rustfs_object_data_cache::MemoryBasis::Cgroup,
+        };
+        let budget = EncodeQueueBudget::auto(70, 80, 4, memory).expect("complete auto profile");
+        // The rate and window round up to tier 8. The memory budget is 23 MiB per stream.
+        let erasure = Erasure::new(4, 2, MIB);
+        let expanded = erasure.shard_size() * erasure.total_shard_count();
+        assert_eq!(budget.capacity(erasure.block_size, expanded, 1, None), 8);
+        assert_eq!(budget.capacity(erasure.block_size, expanded, 3, None), 4); // Tier 8 retains 9 + 6 + 1 blocks.
+        let budget_with_low_limit = EncodeQueueBudget::auto(70, 80, 4, || EffectiveMemory {
+            total_bytes: 1 << 30,
+            available_bytes: 1 << 30,
+            ..memory()
+        })
+        .expect("complete profile on a small node");
+        assert_eq!(budget_with_low_limit.capacity(erasure.block_size, expanded, 1, None), 4);
+        let erasure = Erasure::new(4, 4, 2 * MIB);
+        let expanded = erasure.shard_size() * erasure.total_shard_count();
+        assert_eq!(budget.capacity(erasure.block_size, expanded, 4, None), 1);
+    }
+
+    #[test]
+    fn encode_queue_budget_auto_rejects_invalid_inputs_and_keeps_minimum_on_pressure() {
+        let memory = || EffectiveMemory {
+            total_bytes: 1 << 30,
+            available_bytes: 0,
+            basis: rustfs_object_data_cache::MemoryBasis::Cgroup,
+        };
+        for (rate, window, streams) in [(0, 1, 1), (1, 0, 1), (1, 1, 0), (u64::MAX, 2, 1)] {
+            assert!(EncodeQueueBudget::auto(rate, window, streams, memory).is_none());
+        }
+        assert!(
+            EncodeQueueBudget::auto(1, 1, 1, || EffectiveMemory {
+                total_bytes: 0,
+                ..memory()
+            })
+            .is_none()
+        );
+        let budget = EncodeQueueBudget::auto(100, 100, 1, memory).expect("known limit with zero headroom");
+        assert_eq!(budget.capacity(1024, 2048, 4, None), 1);
+    }
+
+    #[tokio::test]
+    async fn encode_queue_capacity_uses_live_pressure_and_stream_count() {
+        const MIB: usize = 1024 * 1024;
+        static ADAPTIVE: OnceLock<AdaptiveQueue> = OnceLock::new();
+        let memory = || EffectiveMemory {
+            total_bytes: 1200 << 20,
+            available_bytes: 1200 << 20,
+            basis: rustfs_object_data_cache::MemoryBasis::Cgroup,
+        };
+        let budget = EncodeQueueBudget::auto(200, 100, 1, memory).expect("complete auto profile");
+        let adaptive = ADAPTIVE.get_or_init(|| AdaptiveQueue::new(memory()));
+        let first = adaptive.start_stream();
+        assert_eq!(budget.capacity(MIB, 2 * MIB, 1, Some(&first)), 24);
+        let mut second = adaptive.start_stream();
+        assert_eq!(budget.capacity(MIB, 2 * MIB, 1, Some(&second)), 12);
+        drop(first);
+        drop(second);
+        second = adaptive.start_stream();
+        assert_eq!(second.active, 1);
+        second.pressure = QueuePressure::Writer;
+        assert_eq!(budget.capacity(MIB, 2 * MIB, 1, Some(&second)), 12);
+        second.pressure = QueuePressure::Memory;
+        assert_eq!(budget.capacity(MIB, 2 * MIB, 1, Some(&second)), 1);
     }
 
     #[tokio::test]
