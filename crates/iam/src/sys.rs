@@ -40,7 +40,10 @@ use rustfs_policy::auth::{
 };
 use rustfs_policy::policy::Args;
 use rustfs_policy::policy::opa;
-use rustfs_policy::policy::{Policy, PolicyDoc, iam_policy_claim_name_sa, policy_needs_existing_object_tag_for_args};
+use rustfs_policy::policy::{
+    Policy, PolicyDoc, iam_policy_claim_name_sa, policy_needs_existing_object_tag_for_args,
+    policy_needs_multipart_sse_conditions_for_args,
+};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -489,6 +492,46 @@ impl PreparedIamAuth {
                     }
                     || matches!(mode, PreparedServicePolicyMode::SessionBound)
                         && prepared_session_policy_needs_existing_object_tag_for_args(session_policy, args).await
+            }
+        }
+    }
+
+    /// Evaluate whether the already-prepared IAM context needs stored multipart
+    /// SSE conditions for the provided request args.
+    pub async fn needs_multipart_sse_conditions_for_args(&self, args: &Args<'_>) -> bool {
+        match &self.mode {
+            PreparedIamMode::Opa => true,
+            PreparedIamMode::Owner | PreparedIamMode::Deny | PreparedIamMode::TerminalDeny => false,
+            PreparedIamMode::Regular { combined_policy } => {
+                policy_needs_multipart_sse_conditions_for_args(combined_policy, args).await
+            }
+            PreparedIamMode::Sts {
+                combined_policy,
+                session_policy,
+                ..
+            }
+            | PreparedIamMode::PluginAttemptSts {
+                combined_policy,
+                session_policy,
+                ..
+            } => {
+                policy_needs_multipart_sse_conditions_for_args(combined_policy, args).await
+                    || prepared_session_policy_needs_multipart_sse_conditions_for_args(session_policy, args).await
+            }
+            PreparedIamMode::ServiceAccount {
+                combined_policy,
+                federated_boundary,
+                mode,
+                session_policy,
+                ..
+            } => {
+                policy_needs_multipart_sse_conditions_for_args(combined_policy, args).await
+                    || match federated_boundary {
+                        Some(policy) => policy_needs_multipart_sse_conditions_for_args(policy, args).await,
+                        None => false,
+                    }
+                    || matches!(mode, PreparedServicePolicyMode::SessionBound)
+                        && prepared_session_policy_needs_multipart_sse_conditions_for_args(session_policy, args).await
             }
         }
     }
@@ -3348,6 +3391,16 @@ fn opa_bucket_tag_conditions(
 async fn prepared_session_policy_needs_existing_object_tag_for_args(policy: &PreparedSessionPolicy, args: &Args<'_>) -> bool {
     match policy {
         PreparedSessionPolicy::Policy(p) => policy_needs_existing_object_tag_for_args(p, args).await,
+        PreparedSessionPolicy::None | PreparedSessionPolicy::DenyAll => false,
+    }
+}
+
+async fn prepared_session_policy_needs_multipart_sse_conditions_for_args(
+    policy: &PreparedSessionPolicy,
+    args: &Args<'_>,
+) -> bool {
+    match policy {
+        PreparedSessionPolicy::Policy(p) => policy_needs_multipart_sse_conditions_for_args(p, args).await,
         PreparedSessionPolicy::None | PreparedSessionPolicy::DenyAll => false,
     }
 }

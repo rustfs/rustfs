@@ -648,6 +648,7 @@ impl OidcSys {
         // (the crate verifies signature/expiry/nonce; we decode payload for non-standard claims)
         let raw_jwt = id_token.to_string();
         let raw = decode_jwt_payload(&raw_jwt);
+        enforce_group_allowlist(&session.provider_id, config, &raw)?;
         let sub = extract_string_claim(&raw, "sub");
 
         let mut profile = FederatedProfile::from_provider_claims(&raw, &config.username_claim, &config.email_claim);
@@ -862,6 +863,8 @@ impl OidcSys {
                 .map_err(|retry_err| format!("ID token verification failed after JWKS refresh: {retry_err}"))?;
         }
 
+        enforce_group_allowlist(&provider_id, &config, &raw_claims)?;
+
         // Extract claims using the provider's claim configuration
         let claims = OidcClaims {
             sub: extract_string_claim(&raw_claims, "sub"),
@@ -988,6 +991,72 @@ fn extract_canonical_group_values(
     groups.sort();
     groups.dedup();
     groups
+}
+
+fn allowlisted_group_claim_name(config: &OidcProviderConfig) -> &str {
+    let configured = config.allowed_groups_claim.trim();
+    if configured.is_empty() {
+        config.groups_claim.trim()
+    } else {
+        configured
+    }
+}
+
+/// Reject authentication unless the identity token names at least one configured
+/// allowed group with an exact match. An unset allowlist keeps existing behavior.
+fn enforce_group_allowlist(
+    provider_id: &str,
+    config: &OidcProviderConfig,
+    raw_claims: &HashMap<String, serde_json::Value>,
+) -> Result<(), String> {
+    let allowed_groups: Vec<&str> = config
+        .allowed_groups
+        .iter()
+        .map(|group| group.trim())
+        .filter(|group| !group.is_empty())
+        .collect();
+    if allowed_groups.is_empty() {
+        return Ok(());
+    }
+
+    let claim_name = allowlisted_group_claim_name(config);
+    let observed_groups = if claim_name.is_empty() {
+        Vec::new()
+    } else {
+        extract_groups_claim(raw_claims, claim_name)
+    };
+    if !claim_name.is_empty()
+        && observed_groups
+            .iter()
+            .any(|group| allowed_groups.iter().any(|allowed| group == allowed))
+    {
+        return Ok(());
+    }
+
+    let reason = if claim_name.is_empty() {
+        "claim_not_configured"
+    } else if observed_groups.is_empty() {
+        match get_claim_case_insensitive(raw_claims, claim_name) {
+            ClaimLookup::Missing => "claim_missing",
+            ClaimLookup::Ambiguous => "claim_ambiguous",
+            ClaimLookup::Found(_) => "claim_empty",
+        }
+    } else {
+        "no_matching_group"
+    };
+    warn!(
+        event = EVENT_OIDC_DIAGNOSTICS,
+        component = LOG_COMPONENT_IAM,
+        subsystem = LOG_SUBSYSTEM_OIDC,
+        result = "group_allowlist_rejected",
+        provider_id = %provider_id,
+        claim_name = %claim_name,
+        reason = reason,
+        allowed_group_count = allowed_groups.len(),
+        observed_group_count = observed_groups.len(),
+        "OIDC group allowlist rejected authentication"
+    );
+    Err(format!("group allowlist rejected authentication: {reason}"))
 }
 
 fn verified_identity(provider: FederatedProviderRef, claims: OidcClaims) -> VerifiedFederatedIdentity {

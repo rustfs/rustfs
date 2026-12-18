@@ -3897,6 +3897,8 @@ fn oidc_snapshot_provider(id: &str, client_id: &str) -> rustfs_iam::oidc::Source
             role_policy: "readwrite".to_string(),
             display_name: id.to_string(),
             groups_claim: "groups".to_string(),
+            allowed_groups: Vec::new(),
+            allowed_groups_claim: String::new(),
             roles_claim: String::new(),
             email_claim: "email".to_string(),
             username_claim: "username".to_string(),

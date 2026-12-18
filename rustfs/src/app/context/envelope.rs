@@ -32,11 +32,11 @@ use crate::app::storage_api::context::{
     AuditRequestView, AuthorizationRequest, DenialAuditor, DenialScope, authorize_request_core,
 };
 use crate::app::storage_api::context::{
-    BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard, MultipartStagingOperation,
-    ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders,
-    PostObjectRequestMarker, ReqInfo, RequestContext, RequestedCopySource, RequestedObjectLegalHold,
-    RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags, StagedMultipartPartAuthorization,
-    TableDataPlaneListAccess, TableDataPlanePublicationGuards,
+    BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard, MultipartSseConditions,
+    MultipartSseOperation, MultipartStagingOperation, ObjectTagConditions, OdmReadGenerationGuard,
+    PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders, PostObjectRequestMarker, ReqInfo, RequestContext,
+    RequestedCopySource, RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention,
+    RequestedObjectTags, StagedMultipartPartAuthorization, TableDataPlaneListAccess, TableDataPlanePublicationGuards,
 };
 use crate::auth::{VerifiedPresignedRequest, VerifiedSigV4Request};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
@@ -210,6 +210,8 @@ pub struct RequestEnvelope {
     table_publication_guards: Option<TableDataPlanePublicationGuards>,
     table_list_access: Option<TableDataPlaneListAccess>,
     object_tag_conditions: Option<ObjectTagConditions>,
+    multipart_sse_conditions: Option<MultipartSseConditions>,
+    multipart_sse_operation: Option<MultipartSseOperation>,
     multipart_staging_operation: Option<MultipartStagingOperation>,
     staged_multipart_part_authorization: Option<StagedMultipartPartAuthorization>,
     requested_object_lock_retention: Option<RequestedObjectLockRetention>,
@@ -240,6 +242,7 @@ pub(crate) struct DirectEnvelopeParts {
 /// for [`crate::server::gateway_stack::EarlyAuthHandoff`].
 pub(crate) struct EarlyHandoffEnvelopeParts {
     pub(crate) req_info: Option<ReqInfo>,
+    pub(crate) multipart_sse_conditions: Option<MultipartSseConditions>,
     pub(crate) headers: HeaderMap,
     pub(crate) request_context: Option<RequestContext>,
     pub(crate) region: Option<String>,
@@ -252,6 +255,7 @@ impl RequestEnvelope {
     pub(crate) fn into_early_handoff_parts(self) -> EarlyHandoffEnvelopeParts {
         EarlyHandoffEnvelopeParts {
             req_info: self.req_info,
+            multipart_sse_conditions: self.multipart_sse_conditions,
             headers: self.headers,
             request_context: self.request_context,
             region: self.region,
@@ -292,6 +296,8 @@ impl RequestEnvelope {
             table_publication_guards: None,
             table_list_access: None,
             object_tag_conditions: None,
+            multipart_sse_conditions: None,
+            multipart_sse_operation: parts.markers.multipart_sse_operation(),
             multipart_staging_operation: parts.markers.staging(),
             staged_multipart_part_authorization: None,
             requested_object_lock_retention: None,
@@ -344,6 +350,8 @@ impl RequestEnvelope {
             table_publication_guards: extensions.remove(),
             table_list_access: extensions.remove(),
             object_tag_conditions: extensions.remove(),
+            multipart_sse_conditions: extensions.remove(),
+            multipart_sse_operation: extensions.remove(),
             multipart_staging_operation: extensions.remove(),
             staged_multipart_part_authorization: extensions.remove(),
             requested_object_lock_retention: extensions.remove(),
@@ -395,6 +403,8 @@ impl RequestEnvelope {
             table_publication_guards: self.table_publication_guards.clone(),
             table_list_access: self.table_list_access.clone(),
             object_tag_conditions: self.object_tag_conditions.clone(),
+            multipart_sse_conditions: self.multipart_sse_conditions.clone(),
+            multipart_sse_operation: self.multipart_sse_operation,
             multipart_staging_operation: self.multipart_staging_operation,
             staged_multipart_part_authorization: self.staged_multipart_part_authorization.clone(),
             requested_object_lock_retention: self.requested_object_lock_retention.clone(),
@@ -473,6 +483,7 @@ impl RequestEnvelope {
 
     pub(crate) fn set_permission_probe_operation(&mut self, operation: &str) {
         if self.permission_probe {
+            self.multipart_sse_operation = MultipartSseOperation::for_operation(operation);
             self.multipart_staging_operation = MultipartStagingOperation::for_operation(operation);
         }
     }
@@ -656,6 +667,18 @@ impl RequestEnvelope {
         self.object_tag_conditions = Some(conditions);
     }
 
+    pub(crate) fn multipart_sse_conditions(&self) -> Option<&MultipartSseConditions> {
+        self.multipart_sse_conditions.as_ref()
+    }
+
+    pub(crate) fn install_multipart_sse_conditions(&mut self, conditions: MultipartSseConditions) {
+        self.multipart_sse_conditions = Some(conditions);
+    }
+
+    pub(crate) fn multipart_sse_operation(&self) -> Option<MultipartSseOperation> {
+        self.multipart_sse_operation
+    }
+
     pub(crate) fn multipart_staging_operation(&self) -> Option<&MultipartStagingOperation> {
         self.multipart_staging_operation.as_ref()
     }
@@ -834,6 +857,15 @@ impl AuthorizationRequest for RequestEnvelope {
     }
     fn install_object_tag_conditions(&mut self, conditions: ObjectTagConditions) {
         self.install_object_tag_conditions(conditions);
+    }
+    fn multipart_sse_conditions(&self) -> Option<&MultipartSseConditions> {
+        self.multipart_sse_conditions()
+    }
+    fn install_multipart_sse_conditions(&mut self, conditions: MultipartSseConditions) {
+        self.multipart_sse_conditions = Some(conditions);
+    }
+    fn multipart_sse_operation(&self) -> Option<MultipartSseOperation> {
+        self.multipart_sse_operation()
     }
     fn publication_guards(&self) -> Option<&TableDataPlanePublicationGuards> {
         self.table_publication_guards()

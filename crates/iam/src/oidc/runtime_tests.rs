@@ -85,6 +85,46 @@ fn test_extract_canonical_group_values_roles_only() {
     assert_eq!(merged, vec!["bucket-reader", "consoleAdmin"]);
 }
 #[test]
+fn group_allowlist_requires_an_exact_match_in_the_configured_claim() {
+    let claims = |pairs: &[(&str, serde_json::Value)]| -> HashMap<String, serde_json::Value> {
+        pairs.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect()
+    };
+    let mut config = test_config("test");
+    config.groups_claim = "groups".to_string();
+
+    // Unset allowlist preserves the existing behavior.
+    assert!(enforce_group_allowlist("test", &config, &claims(&[])).is_ok());
+
+    config.allowed_groups = vec!["company/devops".to_string()];
+    assert!(enforce_group_allowlist("test", &config, &claims(&[])).is_err());
+    assert!(enforce_group_allowlist("test", &config, &claims(&[("groups", serde_json::json!([]))])).is_err());
+    assert!(enforce_group_allowlist("test", &config, &claims(&[("groups", serde_json::json!(""))])).is_err());
+    assert!(enforce_group_allowlist("test", &config, &claims(&[("groups", serde_json::json!(42))])).is_err());
+    assert!(
+        enforce_group_allowlist("test", &config, &claims(&[("groups", serde_json::json!(["company/devops/child"]))]))
+            .unwrap_err()
+            .contains("no_matching_group")
+    );
+    assert!(
+        enforce_group_allowlist("test", &config, &claims(&[("groups", serde_json::json!(["company/devops-tools"]))]))
+            .unwrap_err()
+            .contains("no_matching_group")
+    );
+    assert!(enforce_group_allowlist("test", &config, &claims(&[("groups", serde_json::json!(["company/devops"]))])).is_ok());
+    assert!(enforce_group_allowlist("test", &config, &claims(&[("groups", serde_json::json!("company/devops"))])).is_ok());
+
+    // The allowlist reads only its configured claim, not roles_claim or other claims.
+    config.allowed_groups_claim = "groups_direct".to_string();
+    assert!(enforce_group_allowlist("test", &config, &claims(&[("groups", serde_json::json!(["company/devops"]))])).is_err());
+    assert!(
+        enforce_group_allowlist("test", &config, &claims(&[("groups_direct", serde_json::json!(["company/devops"]))])).is_ok()
+    );
+
+    config.allowed_groups_claim = String::new();
+    config.roles_claim = "roles".to_string();
+    assert!(enforce_group_allowlist("test", &config, &claims(&[("roles", serde_json::json!(["company/devops"]))])).is_err());
+}
+#[test]
 fn test_extract_string_claim_case_insensitive() {
     let mut claims = HashMap::new();
     claims.insert("policyminio".to_string(), serde_json::json!("consoleAdmin"));
@@ -207,6 +247,183 @@ async fn web_identity_verification_refreshes_rotated_jwks() {
     assert_eq!(claims.groups, vec!["readwrite"]);
     handle.join().expect("rotating JWKS mock server should exit cleanly");
 }
+#[tokio::test]
+async fn web_identity_verification_enforces_group_allowlist() {
+    let (key, jwk) = oidc_es256_key_and_jwk("allowlist");
+    let jwks = serde_json::json!({ "keys": [jwk] }).to_string();
+    let Some((base, handle)) = start_mock_oidc_discovery_server_with_jwks(
+        |base| (base.to_string(), format!("{base}/jwks"), "/jwks".to_string()),
+        8,
+        "ES256",
+        false,
+        move |_| jwks.clone(),
+    ) else {
+        return;
+    };
+
+    let mut config = build_mocked_oidc_provider_config("allowlist", &base);
+    config.allowed_groups = vec!["company/devops".to_string()];
+    let policy = OutboundPolicy::from_allowed_origins(&base).expect("loopback origin should be allowed");
+    let http_client = ReqwestHttpClient::with_policy(policy);
+    let state = discover_provider(&config, &http_client)
+        .await
+        .expect("initial OIDC discovery should succeed");
+    let client_id = config.client_id.clone();
+    let issuer = base.clone();
+    let sys = OidcSys {
+        configs: HashMap::from([(config.id.clone(), test_sourced_config(config))]),
+        provider_runtime: ProviderRuntime::new(http_client, HashMap::from([("allowlist".to_string(), state)])),
+        state_store: OidcStateStore::new(),
+        pending_discovery: Default::default(),
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock should be after Unix epoch")
+        .as_secs();
+    let token = |groups: serde_json::Value| {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some("allowlist".to_string());
+        jsonwebtoken::encode(
+            &header,
+            &serde_json::json!({
+                "iss": issuer.clone(),
+                "sub": "allowlist-user",
+                "aud": client_id.clone(),
+                "iat": now,
+                "exp": now + 300,
+                "groups": groups,
+            }),
+            &key,
+        )
+        .expect("allowlist OIDC token should sign")
+    };
+
+    let denied = sys
+        .verify_web_identity_token(&token(serde_json::json!(["company/devops/child"])))
+        .await
+        .expect_err("nested child group must not match an exact allowlist entry");
+    assert!(denied.contains("group allowlist rejected authentication"));
+
+    let (claims, provider_id) = sys
+        .verify_web_identity_token(&token(serde_json::json!(["company/devops"])))
+        .await
+        .expect("exact allowlisted group should authenticate");
+    assert_eq!(provider_id, "allowlist");
+    assert_eq!(claims.groups, vec!["company/devops"]);
+    handle.join().expect("allowlist JWKS mock server should exit cleanly");
+}
+#[tokio::test]
+async fn console_code_exchange_enforces_group_allowlist() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut config = build_mocked_oidc_provider_config("console", &format!("{base}/.well-known/openid-configuration"));
+    config.redirect_uri = None;
+    config.redirect_uri_dynamic = true;
+    config.claim_name = "groups".into();
+    config.client_secret = Some("secret".to_string());
+    config.allowed_groups = vec!["company/devops".to_string()];
+    let redirect = "https://console.example.com/oauth_callback";
+    let (key, jwk) = oidc_es256_key_and_jwk("console");
+    let (nonce_tx, nonce_rx) = tokio::sync::oneshot::channel::<String>();
+    let server_base = base.clone();
+    let server_config = config.clone();
+    let server = tokio::spawn(async move {
+        let mut nonce_rx = Some(nonce_rx);
+        for expected_path in ["/.well-known/openid-configuration", "/jwks", "/token"] {
+            let (mut stream, _) = listener.accept().await.expect("console mock request");
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                bytes.push(stream.read_u8().await.expect("console request header"));
+                if bytes.ends_with(b"\r\n\r\n") {
+                    break bytes.len();
+                }
+            };
+            let headers = String::from_utf8(bytes).expect("utf8 console request headers");
+            let request_line = headers.lines().next().expect("request line");
+            assert_eq!(request_line.split_whitespace().nth(1), Some(expected_path));
+            let headers_map: HashMap<_, _> = headers
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
+                .collect();
+            let body = match expected_path {
+                "/.well-known/openid-configuration" => serde_json::json!({
+                    "issuer": server_base,
+                    "authorization_endpoint": format!("{server_base}/authorize"),
+                    "token_endpoint": format!("{server_base}/token"),
+                    "jwks_uri": format!("{server_base}/jwks"),
+                    "response_types_supported": ["code"],
+                    "subject_types_supported": ["public"],
+                    "id_token_signing_alg_values_supported": ["ES256"]
+                })
+                .to_string(),
+                "/jwks" => serde_json::json!({"keys": [jwk]}).to_string(),
+                "/token" => {
+                    let length: usize = headers_map["content-length"].parse().expect("content length");
+                    assert!(header_end + length < 16384);
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).await.expect("token request body");
+                    let form: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
+                    assert_eq!(form["code"], "test-authorization-code");
+                    let nonce = nonce_rx.take().expect("one token request").await.expect("nonce");
+                    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                    let mut header = Header::new(Algorithm::ES256);
+                    header.kid = Some("console".into());
+                    let token = jsonwebtoken::encode(
+                        &header,
+                        &serde_json::json!({
+                            "iss": server_base,
+                            "sub": "console-user",
+                            "aud": server_config.client_id,
+                            "iat": now,
+                            "exp": now + 300,
+                            "nonce": nonce,
+                            "groups": ["company/devops/child"]
+                        }),
+                        &key,
+                    )
+                    .expect("console allowlist token");
+                    serde_json::json!({"access_token": "test-access-token", "token_type": "Bearer", "id_token": token})
+                        .to_string()
+                }
+                _ => unreachable!(),
+            };
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("console mock response");
+        }
+    });
+
+    let http_client = ReqwestHttpClient::with_policy(OutboundPolicy::from_allowed_origins(&base).unwrap());
+    let sys = OidcSys::new_with_config_snapshot(http_client, OidcConfigSnapshot::new(vec![test_sourced_config(config)]))
+        .await
+        .expect("OIDC initialization");
+    let auth_url = sys.authorize_url("console", redirect, None).await.expect("authorization URL");
+    let auth: HashMap<String, String> = Url::parse(&auth_url)
+        .expect("authorization URL parse")
+        .query_pairs()
+        .into_owned()
+        .collect();
+    nonce_tx.send(auth["nonce"].clone()).expect("send nonce");
+    let denied = sys
+        .exchange_code("console", &auth["state"], "test-authorization-code", redirect)
+        .await
+        .expect_err("non-allowlisted group must reject console login before issuing credentials");
+    assert!(denied.contains("group allowlist rejected authentication"));
+    server.await.expect("console mock server");
+}
+
 #[tokio::test]
 async fn complete_provider_console_login_preserves_hidden_and_issuer_modes() {
     assert_complete_console_login(false).await;

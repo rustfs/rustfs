@@ -213,7 +213,7 @@ fn test_event_name_mask_matches_expansion() {
 
     let start = Instant::now();
     for event in events {
-        let union = event.expand().iter().fold(0u64, |acc, leaf| acc | leaf.mask());
+        let union = event.expand().iter().fold(0u128, |acc, leaf| acc | leaf.mask());
         assert_eq!(event.mask(), union, "{event:?} mask must equal the union of its expansion");
     }
     println!("Event mask check took: {:?}", start.elapsed());

@@ -409,6 +409,12 @@ impl VectorMaintenanceTaskObservation {
         let data = self.data.lock().take();
         let completion = data.map(|mut data| {
             let (result, state, error) = match result {
+                Ok(Ok(VectorMaintenanceWorkerResult::TextRetry {
+                    diagnostic: Some(error), ..
+                })) => (VectorMaintenanceObservedResult::Error, None, Some(self.failure(data.phase, error))),
+                Ok(Ok(VectorMaintenanceWorkerResult::TextRetry { diagnostic: None, .. })) => {
+                    (VectorMaintenanceObservedResult::Skipped, None, None)
+                }
                 Ok(Ok(VectorMaintenanceWorkerResult::Prepared)) => (VectorMaintenanceObservedResult::Prepared, None, None),
                 Ok(Ok(VectorMaintenanceWorkerResult::Finished(state))) => {
                     let error = (*state == VectorMaintenanceJobState::Failed)

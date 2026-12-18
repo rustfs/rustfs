@@ -1,0 +1,192 @@
+# Delete propagation under bucket and site replication
+
+**Use this when:** changing how a delete is decided, journaled, sent to a replication target, accepted as a replica, retried, or healed, or diagnosing a delete that did not reach every site.
+
+**Source of truth:** [delete handler](../../rustfs/src/app/object/delete.rs), [delete decision](../../crates/ecstore/src/bucket/replication/replication_object_config.rs), [delete retry journal](../../crates/ecstore/src/bucket/replication/replication_delete_retry.rs), [replication pool and replay loop](../../crates/ecstore/src/bucket/replication/replication_pool.rs), [delete worker](../../crates/ecstore/src/bucket/replication/replication_resyncer.rs), [delete work item](../../crates/replication/src/delete.rs), and [site replication rule builder](../../crates/site-replication/src/hooks.rs).
+
+[中文版](replication-delete-flow.zh-CN.md)
+
+## Site replication is bucket replication
+
+Site replication has no data channel of its own. For every bucket it derives one bucket replication rule per peer site (`build_site_replication_rule`, `build_site_replication_config`). The rule id starts with `SITE_REPLICATION_RULE_ID_PREFIX` followed by the peer's deployment id, and the target ARN carries the same deployment id. Delete marker replication, delete replication, existing object replication, and replica modifications are all enabled.
+
+The topology is a full mesh: every site has a rule for every other site. The site that accepts a client delete delivers it to each peer itself. A peer that receives the delete does not forward it along site replication rules.
+
+Everything below therefore applies to an operator-written bucket replication rule as well. The differences are called out where they exist.
+
+## Two delete shapes
+
+| | Delete without a version id | Delete with a version id |
+|---|---|---|
+| Effect on the source | creates a delete marker | removes that version |
+| Per-target state on the source | replication status (`targets`) | purge status (`purge_targets`) |
+| Request sent to the target | no `versionId` query; the source version travels in internal headers | carries the `versionId` query |
+| Effect on the target | a delete marker with the source's version id | that version is removed |
+| Source after completion | the marker stays, status becomes `COMPLETED` | the version is physically removed only after every target completed |
+
+Until every target has completed a version delete, the source keeps that version in `xl.meta` in a purge-pending state that clients cannot see.
+
+## Main path
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as Site A (accepts the delete)
+    participant J as Delete retry journal on A
+    participant B as Site B
+    participant S as Site C
+    C->>A: DELETE object
+    A->>A: authorize, snapshot bucket configuration
+    A->>A: decide per target and commit locally as PENDING, under the object lock
+    A->>J: admit a durable record
+    A-->>C: 204
+    J->>A: wake the replay loop
+    par one request per peer
+        A->>B: DELETE with replica headers
+        B->>B: commit with the same version id as REPLICA, no forwarding
+        B-->>A: 204
+    and
+        A->>S: DELETE with replica headers
+        S->>S: commit with the same version id as REPLICA, no forwarding
+        S-->>A: 204
+    end
+    A->>A: write back COMPLETED
+    A->>J: remove the record
+```
+
+### 1. Authorize and snapshot the bucket configuration
+
+`execute_delete_object_owned` treats a request carrying `x-amz-bucket-replication-status: REPLICA` as a replica delete and requires `s3:ReplicateDelete` for it. It loads versioning and replication configuration once (`load_delete_config_snapshot`) and uses that snapshot for both the decision and the commit, so a configuration change in between cannot split them.
+
+### 2. Decide and commit locally
+
+The decision is made in the storage layer while the object lock is held (`check_replicate_delete_with_config`, applied with `set_delete_replication_state`). It evaluates the rules against the object and yields, for each target, whether the delete replicates. Nothing replicates when the request is itself a replication request, the bucket is unversioned, or the bucket has no replication configuration.
+
+The per-target state is written with the delete at write quorum as `PENDING`. Only the per-target statuses are persisted. The decision string is not written to `xl.meta`, so nothing downstream may assume it can be read back later.
+
+### 3. Admit the delete to the retry journal
+
+A live client delete is first admitted to the delete retry journal (`admit`). The record lives under `RETRY_PREFIX` in the system bucket. Its path includes the bucket incarnation, the version, and a timestamp. It stores a fingerprint of each pending target so a later replay can tell that the target behind an ARN was replaced.
+
+After the record is persisted the replay loop is woken and the client is answered. Replication is asynchronous: when the client receives its response the peers have not applied the delete yet.
+
+`admit` declines, and the delete goes to the in-memory worker queue instead, when any of these hold:
+
+- the delete removes a replicated delete marker by its version (`journaled_version` explains why a replay could not rebuild it);
+- it is a forced prefix delete, or the delete carries no marker modification time or bucket incarnation;
+- a pending target cannot be bound to a stored target that is still configured;
+- the rule replicates marker creation but not marker purge;
+- the target allocates its own version id for a delete marker.
+
+If the journal itself is unavailable, a live delete falls back to the in-memory worker. The source metadata is already committed as `PENDING`, so the scanner can still find it.
+
+Batch deletes (`DeleteObjects`) take the same path per key through `schedule_replication_deletes`, with bounded admission concurrency.
+
+### 4. The replay loop delivers the delete
+
+`replay_mrf_journal` runs one pass at a time for the whole cluster, guarded by a recovery leader lock. A pass replays the legacy `mrf.bin` entries and pages through the delete retry journal with bounded concurrency (`REPLAY_PAGE_SIZE`, `REPLAY_CONCURRENCY`).
+
+For each record, `replay_one` takes, in this order: the replication lock, the bucket incarnation fence, the bucket metadata transaction guard, and the object read lock. It then reads the source version history to confirm that the delete is still current and rebuilds the delete from the source rather than from the record alone.
+
+`replicate_delete_attempt_inner` sends one request per target concurrently. Before sending:
+
+- a target the heartbeat marked offline is recorded as `FAILED` without a network call (`target_is_offline`);
+- a target whose recorded status is already `COMPLETED` is skipped;
+- for a delete marker, the worker first issues a version-addressed `HEAD` on the target. A marker with that version already there counts as completed, a regular object there fails closed, and an ambiguous answer is `FAILED`.
+
+`build_remove_object_headers` sets the headers that make the request a replica delete: the replication request flag, the `REPLICA` status, the source version id, the source modification time, and whether a delete marker is being created. `resolve_delete_api_version_id` drops the `versionId` query for marker creation.
+
+### 5. The receiving site commits the replica
+
+`del_opts_with_versioning` takes the source version id and modification time from the internal headers. The receiver writes the delete marker with the same version id and records its own status as `REPLICA`.
+
+Redelivery is idempotent (`redelivers_replica_delete_marker_create`): sending the same marker creation again does not remove and recreate it.
+
+The receiver does not forward along site replication rules. `replica_delete_fanout_state_from_config` skips every rule that names a current site peer, because the originating site already delivers to all peers and forwarding would echo the delete back. An operator-written rule with replica modifications enabled still forwards, which is what makes a chained A → B → C layout work.
+
+A replicated version delete is still subject to object lock on the receiver. Governance retention is bypassed only when the replication credential holds `s3:BypassGovernanceRetention` (`delete_may_bypass_governance`); see [replication target permissions](../operations/replication-target-permissions.md).
+
+### 6. Write back and retire
+
+The worker merges the per-target results and writes them back to the source with a delete that only updates replication state.
+
+- Every target completed: the status becomes `COMPLETED`, `ObjectReplicationComplete` is emitted, and the journal record is removed. For a version delete this is the step that physically removes the source version.
+- Any target failed: the status becomes `FAILED`, `ObjectReplicationFailed` is emitted, and the journal record is kept.
+
+## Failure handling
+
+```mermaid
+flowchart TD
+    D[Delete committed on the source as PENDING] --> Q{Admitted to the retry journal?}
+    Q -- yes --> R[Replay pass]
+    Q -- no --> W[In-memory worker]
+    R --> T{Every pending target completed?}
+    W --> T
+    T -- yes --> OK[COMPLETED, record removed]
+    T -- "no: offline, refused, object lock" --> K[FAILED written back]
+    K -- journaled --> R
+    K -- not journaled --> H
+    R -- "target no longer configured" --> X[Record retires]
+    X --> H[Scanner heal re-decides each cycle]
+    W -- "source not readable" --> M[Fast retries, then mrf.bin]
+    M --> W
+    H --> W
+```
+
+### Target unreachable or refusing
+
+The target heartbeat (`heartbeat` in the bucket target system) probes on the interval set by `RUSTFS_REPL_HEALTH_CHECK_INTERVAL_MS` and more often while any target is offline. A target coming back online wakes the replay loop.
+
+A record that was not retired is replayed again. The loop is woken by new records after `MRF_WAKE_REPLAY_DEBOUNCE`, backs off up to `MRF_RETAINED_RETRY_MAX_INTERVAL` while records remain, and falls back to `MRF_REPLAY_INTERVAL` when idle.
+
+While a record exists, the scanner sees the `FAILED` status but does not queue a second attempt: `queue_replica_delete_task` asks the journal (`owns`), skips the item, and wakes the replay loop. A version delete refused by object lock has its own backoff so it is not resent every scanner cycle.
+
+### Source temporarily unavailable
+
+This applies to deletes on the in-memory worker queue. When the replication lock cannot be taken or the source state cannot be read, the worker does not touch the target (`process_replication_operation`).
+
+- A delete marker gets a few fast in-memory retries (`SOURCE_DEFERRED_FAST_RETRY_MAX`, `spawn_fast_delete_retry`) and is then written to `mrf.bin`.
+- A version delete is written to `mrf.bin` at once, so a crash cannot lose it.
+- A full worker queue also falls back to `mrf.bin`. The same replay loop re-queues those entries.
+
+A journaled delete in the same situation simply keeps its record for the next pass.
+
+### Target removed or replaced
+
+During replay, a target that is no longer in the configuration is handled by shape. For a delete marker the target is skipped, and the record retires when no target is left. For a version delete the target is settled as abandoned so the source version can be released.
+
+When the ARN is the same but the fingerprint changed, for example an edited endpoint, the record is kept and a warning is logged. The replay never sends to an endpoint the record was not admitted for.
+
+After a record retires, a source version still marked `PENDING` or `FAILED` belongs to the scanner.
+
+### Scanner heal
+
+`heal_replication` in the scanner calls `queue_replication_heal_internal` for every version whose replication is unfinished. For a delete, the heal decision is computed from the current state, not read back (`heal_delete_decision`):
+
+- A delete marker goes to the targets the current configuration replicates this delete to.
+- A version delete goes to the purge targets still recorded as `PENDING` or `FAILED`, and to no other target.
+
+The recorded purge targets are the complete list of targets a version delete was admitted for. A target configured later never held that version. Sending the purge there is not harmless: a target that assigns its own version ids looks an unknown version up by content and could remove an unrelated version with the same content, and an unreachable target would pin the hidden version on the source. Only a version delete with no recorded purge target falls back to the current configuration.
+
+The work item carries that decision in `heal_target_arns` (`heal_deleted_object_replication_info`), and the worker drives exactly those targets. This is what lets a delete marker whose recorded state names only a removed target reach the target that replaced it. A version delete owed to a removed target is named too, and the worker settles it as abandoned, the same way the journal replay does.
+
+`admitted_target_arns` resolves the targets of a delete work item in a fixed order. Each producer owns one source:
+
+1. a single named target (resync);
+2. the heal decision (scanner heal);
+3. the targets captured by a forced prefix delete;
+4. the keys of the persisted per-target status maps (every other producer).
+
+A producer that needs a target outside the persisted status keys must name it explicitly. Falling through to the fourth source silently limits the worker to targets that already have a recorded status.
+
+### Resync
+
+A resync walks every version for one target and re-drives it for that target, including delete markers and pending version deletes (`resync_existing_delete_replication_info`). It names its own target and does not depend on the recorded state. It is the operator's last resort when a delete did not converge.
+
+## Known limits
+
+- The client is answered before replication. A delete acknowledged on one site is not yet visible on the others.
+- When a source delete marker is removed shortly after it was created, a detached task (`watch_and_purge_source_delete_marker`) removes the marker already delivered to the targets. Its intent is not durable across a process exit.
+- Replay is a single pass at a time for the whole cluster. The catch-up rate of a large delete backlog is bounded by it.
+- A delete marker whose only recorded target is gone, in a bucket where no rule replicates that delete any more, keeps its `FAILED` status. A delete marker written back with no replication status is removed from the source, so the stale status is kept instead.
+- Scanner heal uses the current configuration. A `PENDING` or `FAILED` delete marker therefore also reaches a target that was added after the delete.

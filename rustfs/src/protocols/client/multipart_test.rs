@@ -438,6 +438,7 @@ fn multipart_create_output_matches_original_for_stored_names_and_empty_values() 
                 bucket: name.into(),
                 key: "key".into(),
                 upload_id: value.into(),
+                version_id: None,
                 sse_customer_algorithm: Some(value.into()),
                 sse_customer_key_md5: Some(value.into()),
                 ssekms_key_id: Some(value.into()),

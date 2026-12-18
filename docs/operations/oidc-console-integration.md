@@ -36,6 +36,7 @@ Every provider key can be set as `RUSTFS_IDENTITY_OPENID_<KEY>` in the process e
 | `redirect_uri_dynamic` | `RUSTFS_IDENTITY_OPENID_REDIRECT_URI_DYNAMIC` | `on` derives the callback from request headers. Keep `off` behind proxies. |
 | `claim_name`, `claim_prefix` | `RUSTFS_IDENTITY_OPENID_CLAIM_NAME`, `RUSTFS_IDENTITY_OPENID_CLAIM_PREFIX` | Policy claim name and a fixed string prepended to each value. `claim_prefix` is not a mapping table. |
 | `groups_claim`, `roles_claim` | `RUSTFS_IDENTITY_OPENID_GROUPS_CLAIM`, `RUSTFS_IDENTITY_OPENID_ROLES_CLAIM` | Flat top-level array claims whose values are RustFS policy names. |
+| `allowed_groups`, `allowed_groups_claim` | `RUSTFS_IDENTITY_OPENID_ALLOWED_GROUPS`, `RUSTFS_IDENTITY_OPENID_ALLOWED_GROUPS_CLAIM` | Optional comma-separated exact group allowlist and the claim to read it from (defaults to `groups_claim`). Authentication is rejected before STS credentials are issued, for both Console SSO and `AssumeRoleWithWebIdentity`, when the claim is missing, empty, or matches none of the listed groups; nested paths match only exactly (`company/devops` does not match `company/devops/child` or `company/devops-tools`). Leave `allowed_groups` unset to preserve existing behavior. |
 | `email_claim`, `username_claim` | `RUSTFS_IDENTITY_OPENID_EMAIL_CLAIM`, `RUSTFS_IDENTITY_OPENID_USERNAME_CLAIM` | Identity claims shown in the Console. |
 | `role_policy` | `RUSTFS_IDENTITY_OPENID_ROLE_POLICY` | One fixed policy for every login from this provider. Connectivity testing only. |
 | `display_name` | `RUSTFS_IDENTITY_OPENID_DISPLAY_NAME` | Login button label. |
@@ -67,6 +68,8 @@ export RUSTFS_IDENTITY_OPENID_REDIRECT_URI="https://rustfs.example.com/rustfs/ad
 export RUSTFS_IDENTITY_OPENID_REDIRECT_URI_DYNAMIC=off
 export RUSTFS_IDENTITY_OPENID_DISPLAY_NAME="<IdP name>"
 export RUSTFS_IDENTITY_OPENID_GROUPS_CLAIM="groups"
+export RUSTFS_IDENTITY_OPENID_ALLOWED_GROUPS="company/devops,company/sre"
+export RUSTFS_IDENTITY_OPENID_ALLOWED_GROUPS_CLAIM="groups_direct"
 export RUSTFS_IDENTITY_OPENID_ROLES_CLAIM="roles"
 export RUSTFS_IDENTITY_OPENID_EMAIL_CLAIM="email"
 export RUSTFS_IDENTITY_OPENID_USERNAME_CLAIM="preferred_username"

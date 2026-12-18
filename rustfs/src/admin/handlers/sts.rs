@@ -134,6 +134,9 @@ fn sanitize_web_identity_verification_error(message: &str) -> &'static str {
         .next()
         .unwrap_or(message);
     let lower = client_reason.to_ascii_lowercase();
+    if lower.contains("group allowlist") {
+        return "token verification failed: group is not allowed";
+    }
     if lower.contains("missing 'iss' claim") {
         return "token verification failed: missing issuer claim";
     }

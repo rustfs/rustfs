@@ -43,7 +43,7 @@ pub struct BucketRulesSnapshot<R>
 where
     R: RulesContainer + ?Sized,
 {
-    pub event_mask: u64,
+    pub event_mask: u128,
     pub rules: Arc<R>,
 }
 
@@ -93,7 +93,7 @@ where
     pub fn debug_assert_mask_consistent(&self) {
         #[cfg(debug_assertions)]
         {
-            let mut recomputed = 0u64;
+            let mut recomputed = 0u128;
             for rule in self.rules.iter_rules() {
                 for ev in rule.subscribed_events() {
                     recomputed |= ev.mask();

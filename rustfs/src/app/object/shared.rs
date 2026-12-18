@@ -962,7 +962,7 @@ pub(super) fn apply_standard_object_metadata(
     Ok(())
 }
 
-pub(super) fn response_storage_class_name(info: &ObjectInfo, metadata: &HashMap<String, String>) -> Option<String> {
+pub(crate) fn response_storage_class_name(info: &ObjectInfo, metadata: &HashMap<String, String>) -> Option<String> {
     let stored_class = info
         .storage_class
         .as_deref()
