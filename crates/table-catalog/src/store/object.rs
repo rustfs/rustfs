@@ -686,6 +686,209 @@ where
         ))
     }
 
+    pub fn default_vector_index_list_object_scan_limit(limit: NonZeroUsize) -> NonZeroUsize {
+        let scaled = limit.get().saturating_mul(2).clamp(64, TABLE_CATALOG_LIST_MAX_KEYS);
+        NonZeroUsize::new(scaled).unwrap_or(NonZeroUsize::MIN)
+    }
+
+    /// Reads one committed active Vector index page, seeking directly to `prefix` or `cursor`
+    /// along the ordered `table_entries_prefix` key path and stopping as soon as leaving `prefix`.
+    pub fn list_vector_indexes_page<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        namespace: &'a Namespace,
+        prefix: Option<&'a VectorIndexListPrefix>,
+        cursor: Option<&'a str>,
+        limit: NonZeroUsize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogListPage<TableEntry>>> {
+        self.list_vector_indexes_page_with_scan_limit(
+            bucket,
+            namespace,
+            prefix,
+            cursor,
+            limit,
+            Self::default_vector_index_list_object_scan_limit(limit),
+        )
+    }
+
+    pub fn list_vector_indexes_page_with_scan_limit<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        namespace: &'a Namespace,
+        prefix: Option<&'a VectorIndexListPrefix>,
+        cursor: Option<&'a str>,
+        limit: NonZeroUsize,
+        object_scan_limit: NonZeroUsize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogListPage<TableEntry>>> {
+        Box::pin(async move {
+            if self.paths.scope != CatalogScope::Vector
+                || self.vector_bucket_for(bucket.storage_bucket_id().as_str())? != bucket
+                || namespace.public_name() != "indexes"
+            {
+                return Err(TableCatalogStoreError::Conflict(
+                    "Vector operation identity differs from the store".into(),
+                ));
+            }
+            let table_bucket = bucket.storage_bucket_id().as_str();
+            let effective_object_scan_limit =
+                NonZeroUsize::new(object_scan_limit.get().min(TABLE_CATALOG_LIST_MAX_KEYS)).unwrap_or(NonZeroUsize::MIN);
+            self.with_catalog_restore_read(table_bucket, async {
+                let read_version = self.table_rename_read_version(table_bucket).await?;
+                let page = match prefix {
+                    Some(VectorIndexListPrefix::Unmatchable) => {
+                        if cursor.is_some() {
+                            return Err(TableCatalogStoreError::Invalid(
+                                "page cursor does not match this vector index list operation".to_string(),
+                            ));
+                        }
+                        TableCatalogListPage {
+                            entries: Vec::new(),
+                            next_cursor: None,
+                        }
+                    }
+                    None => {
+                        self.list_vector_index_entry_page(
+                            table_bucket,
+                            namespace,
+                            None,
+                            cursor,
+                            limit,
+                            effective_object_scan_limit,
+                        )
+                        .await?
+                    }
+                    Some(VectorIndexListPrefix::Match(index_prefix)) => {
+                        self.list_vector_index_entry_page(
+                            table_bucket,
+                            namespace,
+                            Some(index_prefix),
+                            cursor,
+                            limit,
+                            effective_object_scan_limit,
+                        )
+                        .await?
+                    }
+                };
+                self.finish_table_rename_read(table_bucket, read_version.as_deref()).await?;
+                Ok(page)
+            })
+            .await
+        })
+    }
+
+    fn list_vector_index_entry_page<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a Namespace,
+        index_prefix: Option<&'a VectorIndexNamePrefix>,
+        cursor: Option<&'a str>,
+        limit: NonZeroUsize,
+        object_scan_limit: NonZeroUsize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogListPage<TableEntry>>> {
+        Box::pin(async move {
+            let table_entries_prefix = self.paths.table_entries_prefix(table_bucket, namespace);
+            let scan_prefix = self.paths.vector_index_entries_prefix(table_bucket, namespace, index_prefix);
+            let upper_bound = index_prefix.map(|prefix| prefix.exclusive_upper_bound_for_object_prefix(&table_entries_prefix));
+
+            let cursor = catalog_list_cursor(cursor, OBJECT_CATALOG_LIST_CURSOR_PREFIX)?;
+            if let Some(cursor) = cursor
+                && (!cursor.starts_with(&scan_prefix) || upper_bound.as_deref().is_some_and(|upper| cursor >= upper))
+            {
+                return Err(TableCatalogStoreError::Invalid(
+                    "page cursor does not match this vector index list operation".to_string(),
+                ));
+            }
+
+            let mut entries = Vec::with_capacity(limit.get());
+            let mut last_entry_path = None;
+            let page = self
+                .backend
+                .list_objects_page(self.catalog_bucket(), &scan_prefix, cursor, object_scan_limit)
+                .await?;
+            let last_scanned_path = page.objects.last().cloned();
+            if page.is_truncated && last_scanned_path.is_none() {
+                return Err(TableCatalogStoreError::Internal("catalog object pagination made no progress".to_string()));
+            }
+            if cursor
+                .zip(last_scanned_path.as_deref())
+                .is_some_and(|(cursor, last)| last <= cursor)
+            {
+                return Err(TableCatalogStoreError::Internal("catalog object pagination did not advance".to_string()));
+            }
+
+            let entry_suffix = format!("/{TABLE_ENTRY_FILE}");
+            let mut left_prefix_range = false;
+            let mut last_in_range_path = None;
+
+            for object in page.objects {
+                if upper_bound.as_deref().is_some_and(|upper| object.as_str() >= upper) || !object.starts_with(&scan_prefix) {
+                    if object.as_str() > scan_prefix.as_str() {
+                        left_prefix_range = true;
+                        break;
+                    }
+                    continue;
+                }
+                last_in_range_path = Some(object.clone());
+                let Some(relative) = object.strip_prefix(&table_entries_prefix) else {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "catalog table entry object is outside its table entries prefix".to_string(),
+                    ));
+                };
+                let Some(candidate_name) = relative.strip_suffix(&entry_suffix) else {
+                    continue;
+                };
+                if candidate_name.contains('/') {
+                    continue;
+                }
+                if let Some(index_prefix) = index_prefix
+                    && !index_prefix.matches(candidate_name)
+                {
+                    left_prefix_range = true;
+                    break;
+                }
+                if entries.len() == limit.get() {
+                    let last_entry_path = last_entry_path.ok_or_else(|| {
+                        TableCatalogStoreError::Internal("catalog page cursor is missing its last entry".to_string())
+                    })?;
+                    return Ok(TableCatalogListPage {
+                        entries,
+                        next_cursor: Some(format!("{OBJECT_CATALOG_LIST_CURSOR_PREFIX}{last_entry_path}")),
+                    });
+                }
+                let Some((entry, _)) = self.read_entry::<TableEntry>(self.catalog_bucket(), &object).await? else {
+                    continue;
+                };
+                validate_table_entry_object(&self.paths, &object, &entry)?;
+                if let Some(index_prefix) = index_prefix
+                    && !index_prefix.matches(&entry.table)
+                {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "catalog vector index entry name contradicts its prefixed object path".to_string(),
+                    ));
+                }
+                if entry.state != TableCatalogEntryState::Active {
+                    continue;
+                }
+                last_entry_path = Some(object);
+                entries.push(entry);
+            }
+
+            let next_cursor = if !left_prefix_range && page.is_truncated {
+                if entries.len() == limit.get() {
+                    let last_entry_path = last_entry_path.ok_or_else(|| {
+                        TableCatalogStoreError::Internal("catalog page cursor is missing its last entry".to_string())
+                    })?;
+                    Some(format!("{OBJECT_CATALOG_LIST_CURSOR_PREFIX}{last_entry_path}"))
+                } else {
+                    last_in_range_path.map(|path| format!("{OBJECT_CATALOG_LIST_CURSOR_PREFIX}{path}"))
+                }
+            } else {
+                None
+            };
+            Ok(TableCatalogListPage { entries, next_cursor })
+        })
+    }
+
     fn vector_bucket_for(&self, bucket: &str) -> TableCatalogStoreResult<&BucketHandle> {
         self.vector_bucket
             .as_ref()

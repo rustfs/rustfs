@@ -1488,6 +1488,18 @@ impl TableCatalogObjectPaths {
         )
     }
 
+    pub fn vector_index_entries_prefix(
+        &self,
+        table_bucket: &str,
+        namespace: &Namespace,
+        prefix: Option<&VectorIndexNamePrefix>,
+    ) -> String {
+        match prefix {
+            Some(prefix) => format!("{}{}", self.table_entries_prefix(table_bucket, namespace), prefix.as_str()),
+            None => self.table_entries_prefix(table_bucket, namespace),
+        }
+    }
+
     pub fn table_entry_path(&self, table_bucket: &str, namespace: &Namespace, table: &impl AsRef<str>) -> String {
         format!(
             "{}{}/{}",

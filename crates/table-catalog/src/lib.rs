@@ -86,7 +86,7 @@ pub use identifier::{
     table_identity_from_metadata_object_key, table_metadata_dir_path_for_entry, table_metadata_file_path_for_entry,
     validate_bucket_object_mutation,
 };
-pub use identifier::{IdentifierSegment, Namespace, is_reserved_table_object_key};
+pub use identifier::{IdentifierSegment, Namespace, VectorIndexListPrefix, VectorIndexNamePrefix, is_reserved_table_object_key};
 pub use maintenance::*;
 pub use model::*;
 pub use rename_recovery::spawn_table_rename_recovery;

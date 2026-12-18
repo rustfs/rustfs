@@ -11,7 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIST_INDEXES_PREFIX_PAGE_FLOOR: usize = 160;
 const LIST_INDEXES_MAX_SCANNED_PAGES: usize = 80;
 const LIST_INDEXES_SCAN_DEADLINE: Duration = Duration::from_secs(15);
 
@@ -75,12 +74,12 @@ struct ListIndexesScanBudgetGuard;
 
 #[cfg(test)]
 impl ListIndexesScanBudgetGuard {
-    fn install(bucket: BucketHandle, prefix_page_floor: usize, max_scanned_pages: usize) -> Self {
+    fn install(bucket: BucketHandle, object_scan_limit: usize, max_scanned_pages: usize) -> Self {
         let mut slot = LIST_INDEXES_SCAN_BUDGET_OVERRIDE
             .lock()
             .expect("list indexes scan budget override");
         assert!(slot.is_none(), "list indexes scan budget override already installed");
-        *slot = Some((bucket, prefix_page_floor, max_scanned_pages));
+        *slot = Some((bucket, object_scan_limit, max_scanned_pages));
         Self
     }
 }
@@ -97,31 +96,106 @@ impl Drop for ListIndexesScanBudgetGuard {
 #[cfg(test)]
 pub(super) async fn with_list_indexes_scan_budget_for_test<F, T>(
     bucket: &BucketHandle,
-    prefix_page_floor: usize,
+    object_scan_limit: usize,
     max_scanned_pages: usize,
     future: F,
 ) -> T
 where
     F: std::future::Future<Output = T>,
 {
-    let _guard = ListIndexesScanBudgetGuard::install(bucket.clone(), prefix_page_floor, max_scanned_pages);
+    let _guard = ListIndexesScanBudgetGuard::install(bucket.clone(), object_scan_limit, max_scanned_pages);
     future.await
 }
 
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ListIndexesScanObservation {
+    pub(super) catalog_pages_fetched: usize,
+    pub(super) catalog_entries_listed: usize,
+    pub(super) indexes_opened: usize,
+}
+
+#[cfg(test)]
+static LIST_INDEXES_SCAN_OBSERVATION: std::sync::Mutex<Option<(BucketHandle, ListIndexesScanObservation)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+struct ListIndexesScanObservationGuard;
+
+#[cfg(test)]
+impl ListIndexesScanObservationGuard {
+    fn install(bucket: BucketHandle) -> Self {
+        let mut slot = LIST_INDEXES_SCAN_OBSERVATION.lock().expect("list indexes scan observation");
+        assert!(slot.is_none(), "list indexes scan observation already installed");
+        *slot = Some((bucket, ListIndexesScanObservation::default()));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ListIndexesScanObservationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = LIST_INDEXES_SCAN_OBSERVATION.lock() {
+            *slot = None;
+        }
+    }
+}
+
+#[cfg(test)]
+fn record_list_indexes_catalog_page(bucket: &BucketHandle, entries_listed: usize) {
+    if let Ok(mut slot) = LIST_INDEXES_SCAN_OBSERVATION.lock()
+        && let Some((target, stats)) = slot.as_mut()
+        && target == bucket
+    {
+        stats.catalog_pages_fetched += 1;
+        stats.catalog_entries_listed += entries_listed;
+    }
+}
+
+#[cfg(test)]
+fn record_list_indexes_opened_index(bucket: &BucketHandle) {
+    if let Ok(mut slot) = LIST_INDEXES_SCAN_OBSERVATION.lock()
+        && let Some((target, stats)) = slot.as_mut()
+        && target == bucket
+    {
+        stats.indexes_opened += 1;
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn observe_list_indexes_scan_for_test<F, T>(bucket: &BucketHandle, future: F) -> (T, ListIndexesScanObservation)
+where
+    F: std::future::Future<Output = T>,
+{
+    let _guard = ListIndexesScanObservationGuard::install(bucket.clone());
+    let output = future.await;
+    let observation = LIST_INDEXES_SCAN_OBSERVATION
+        .lock()
+        .expect("list indexes scan observation")
+        .as_ref()
+        .map(|(_, stats)| *stats)
+        .unwrap_or_default();
+    (output, observation)
+}
+
 #[cfg_attr(not(test), allow(unused_variables))]
-fn list_indexes_scan_limits(bucket: &BucketHandle) -> (usize, usize) {
+fn list_indexes_scan_limits(bucket: &BucketHandle, page_size: NonZeroUsize) -> (NonZeroUsize, usize) {
     #[cfg(test)]
     {
         let guard = LIST_INDEXES_SCAN_BUDGET_OVERRIDE
             .lock()
             .expect("list indexes scan budget override");
-        if let Some((target, prefix_page_floor, max_scanned_pages)) = guard.as_ref()
+        if let Some((target, object_scan_limit, max_scanned_pages)) = guard.as_ref()
             && target == bucket
         {
-            return (*prefix_page_floor, *max_scanned_pages);
+            let scan_limit = NonZeroUsize::new(*object_scan_limit).unwrap_or(NonZeroUsize::MIN);
+            return (scan_limit, *max_scanned_pages);
         }
     }
-    (LIST_INDEXES_PREFIX_PAGE_FLOOR, LIST_INDEXES_MAX_SCANNED_PAGES)
+    (
+        Catalog::default_vector_index_list_object_scan_limit(page_size),
+        LIST_INDEXES_MAX_SCANNED_PAGES,
+    )
 }
 
 pub(super) fn authorization_facts(
@@ -762,7 +836,7 @@ impl DefaultVectorUsecase {
         input: &'a dto::ListIndexesInput,
     ) -> BoxFuture<'a, Result<Response, ProtocolError>> {
         async move {
-            use crate::table_catalog::TableCatalogStore;
+            use crate::table_catalog::VectorIndexListPrefix;
 
             // Authorize against the authoritative bucket state before touching the Catalog,
             // then drop the fence so Catalog list/read methods do not nest lifecycle locks.
@@ -777,15 +851,16 @@ impl DefaultVectorUsecase {
             let position = pagination
                 .decode(input.next_token.as_deref())
                 .map_err(normalize_resource_list_error)?;
+            let list_prefix = input
+                .prefix
+                .as_deref()
+                .map(VectorIndexListPrefix::from_requested)
+                .transpose()
+                .map_err(|error| normalize_resource_list_error(catalog_error(error)))?;
             let max = usize::try_from(input.max_results.unwrap_or(500)).map_err(|_| denied())?;
-            let (prefix_page_floor, max_scanned_pages) = list_indexes_scan_limits(bucket);
             let raw_page_size = max.checked_add(1).ok_or_else(unavailable)?;
-            let bounded_page_size = if input.prefix.is_some() {
-                raw_page_size.max(prefix_page_floor)
-            } else {
-                raw_page_size
-            };
-            let page_size = NonZeroUsize::new(bounded_page_size).ok_or_else(unavailable)?;
+            let page_size = NonZeroUsize::new(raw_page_size).ok_or_else(unavailable)?;
+            let (object_scan_limit, max_scanned_pages) = list_indexes_scan_limits(bucket, page_size);
             let catalog = match self.catalog(bucket, authorization.reader.clone()).await {
                 Ok(catalog) => catalog,
                 Err(error) => {
@@ -865,11 +940,13 @@ impl DefaultVectorUsecase {
                 scanned_pages += 1;
 
                 let page = match catalog
-                    .list_tables_page(
-                        bucket.storage_bucket_id().as_str(),
-                        &namespace.public_name(),
+                    .list_vector_indexes_page_with_scan_limit(
+                        bucket,
+                        &namespace,
+                        list_prefix.as_ref(),
                         cursor.as_deref(),
                         page_size,
+                        object_scan_limit,
                     )
                     .await
                 {
@@ -886,11 +963,15 @@ impl DefaultVectorUsecase {
                     }
                 };
                 #[cfg(test)]
+                record_list_indexes_catalog_page(bucket, page.entries.len());
+                #[cfg(test)]
                 maybe_pause_vector_bucket(bucket, VectorBucketPausePoint::AfterListIndexesPageFetched).await;
 
                 for listed in page.entries {
-                    if input.prefix.as_ref().is_some_and(|prefix| !listed.table.starts_with(prefix)) {
-                        continue;
+                    if let Some(prefix) = input.prefix.as_deref()
+                        && !listed.table.starts_with(prefix)
+                    {
+                        break 'pages;
                     }
                     if indexes.len() == max {
                         let (name, table_id) = last_returned.as_ref().ok_or_else(unavailable)?;
@@ -898,6 +979,8 @@ impl DefaultVectorUsecase {
                         break 'pages;
                     }
                     let name = CatalogName::parse(&listed.table).map_err(|_| unavailable())?;
+                    #[cfg(test)]
+                    record_list_indexes_opened_index(bucket);
                     let Some((operation, current)) = self.open_listed_vector_index(&catalog, bucket, &namespace, &name).await?
                     else {
                         continue;
