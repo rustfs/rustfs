@@ -3000,6 +3000,7 @@ pub fn get_heal_replicate_object_info<'a>(
             user_tags: (*oi.user_tags).clone(),
             checksum: oi.checksum.clone(),
             retry_count: 0,
+            ..Default::default()
         })
     })
 }
@@ -5667,6 +5668,16 @@ async fn prepare_replica_origins<S: ReplicationStorage>(
     Ok(writes)
 }
 
+/// Append carried target metadata entries unless this attempt produced a
+/// fresher value for the same target ARN.
+fn extend_carried_writeback_entries(target: &mut Vec<(String, String)>, carried: &[(String, String)]) {
+    for (arn, value) in carried {
+        if !target.iter().any(|(existing, _)| existing == arn) {
+            target.push((arn.clone(), value.clone()));
+        }
+    }
+}
+
 pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
     roi: &ReplicateObjectInfo,
     storage: Arc<S>,
@@ -5890,19 +5901,21 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                 ReplicationAttemptDisposition::Persisted
             };
             let mut suppress_terminal_publication = false;
-            let target_version_ledger: Vec<(String, String)> = rinfos
+            let mut target_version_ledger: Vec<(String, String)> = rinfos
                 .targets
                 .iter()
                 .filter(|target| !target.is_empty())
                 .filter_map(|target| Some((target.arn.clone(), target.target_version_id.clone()?)))
                 .collect();
-            let resync_stamps: Vec<(String, String)> = rinfos
+            extend_carried_writeback_entries(&mut target_version_ledger, &roi.carried_target_version_ledger);
+            let mut resync_stamps: Vec<(String, String)> = rinfos
                 .targets
                 .iter()
                 .filter(|target| !target.is_empty() && !target.resync_timestamp.is_empty())
                 .map(|target| (target.arn.clone(), target.resync_timestamp.clone()))
                 .collect();
-            let expired_retention_rejections: Vec<_> = rinfos
+            extend_carried_writeback_entries(&mut resync_stamps, &roi.carried_resync_stamps);
+            let mut expired_retention_rejections: Vec<_> = rinfos
                 .targets
                 .iter()
                 .filter(|target| !target.is_empty())
@@ -5916,9 +5929,11 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                     Some((target.arn.clone(), deadline))
                 })
                 .collect();
+            extend_carried_writeback_entries(&mut expired_retention_rejections, &roi.carried_expired_retention_rejections);
             let state_update_needed = roi.replication_status_internal != new_replication_internal
                 || rinfos.replication_resynced()
                 || !target_version_ledger.is_empty()
+                || !resync_stamps.is_empty()
                 || !expired_retention_rejections.is_empty();
             let writeback_mode = replication_status_writeback_mode(state_update_needed);
             let mut pending_status_writeback = None;
@@ -11272,6 +11287,9 @@ mod tests {
             ..Default::default()
         };
         let generation3 = source_info3.replication_generation_snapshot();
+        let carried_arn = "arn:rustfs:replication:us-east-1:target:carried-sync";
+        let carried_stamp = "2026-12-18T00:00:00Z;sync-run";
+        let carried_deadline = "2026-12-19T00:00:00Z";
 
         let roi3 = ReplicateObjectInfo {
             bucket: "source".to_string(),
@@ -11287,6 +11305,9 @@ mod tests {
             size: 4,
             actual_size: 4,
             replication_generation: generation3.clone(),
+            carried_target_version_ledger: vec![(carried_arn.to_string(), "carried-target-version".to_string())],
+            carried_resync_stamps: vec![(carried_arn.to_string(), carried_stamp.to_string())],
+            carried_expired_retention_rejections: vec![(carried_arn.to_string(), carried_deadline.to_string())],
             ..Default::default()
         };
         let storage3 = Arc::new(ReplayTestStorage {
@@ -11315,10 +11336,21 @@ mod tests {
             pending_writeback.expected_target_statuses,
             HashMap::from([(target3.arn.clone(), ReplicationStatusType::Pending)])
         );
-        assert!(pending_writeback.expected_resync_stamps.is_empty());
+        assert_eq!(pending_writeback.expected_resync_stamps, HashMap::from([(carried_arn.to_string(), None)]));
         assert_eq!(
             pending_writeback.target_version_ledger,
-            vec![(target3.arn.clone(), "target-assigned-v3".to_string())]
+            vec![
+                (target3.arn.clone(), "target-assigned-v3".to_string()),
+                (carried_arn.to_string(), "carried-target-version".to_string()),
+            ]
+        );
+        assert_eq!(
+            pending_writeback.resync_stamps,
+            vec![(carried_arn.to_string(), carried_stamp.to_string())]
+        );
+        assert_eq!(
+            pending_writeback.expired_retention_rejections,
+            vec![(carried_arn.to_string(), carried_deadline.to_string())]
         );
         let expected_internal = format!("{}=COMPLETED;", target3.arn);
         assert_eq!(pending_writeback.replication_status_internal.as_deref(), Some(expected_internal.as_str()));
@@ -11358,6 +11390,21 @@ mod tests {
         assert_eq!(
             rustfs_utils::http::metadata_compat::get_str(&eval, &ledger_key).as_deref(),
             Some("target-assigned-v3")
+        );
+        let carried_ledger_key = format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{carried_arn}");
+        assert_eq!(
+            rustfs_utils::http::metadata_compat::get_str(&eval, &carried_ledger_key).as_deref(),
+            Some("carried-target-version")
+        );
+        let carried_stamp_key = format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{carried_arn}");
+        assert_eq!(
+            rustfs_utils::http::metadata_compat::get_str(&eval, &carried_stamp_key).as_deref(),
+            Some(carried_stamp)
+        );
+        let carried_deadline_key = format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}{carried_arn}");
+        assert_eq!(
+            rustfs_utils::http::metadata_compat::get_str(&eval, &carried_deadline_key).as_deref(),
+            Some(carried_deadline)
         );
         assert_eq!(*storage3.last_put_generation.lock().expect("generation lock"), Some(generation3));
 

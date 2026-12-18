@@ -969,6 +969,15 @@ pub struct ReplicateObjectInfo {
     /// write-back after remote I/O.
     #[serde(default)]
     pub replication_generation: ReplicationGenerationSnapshot,
+    /// Metadata from synchronous targets carried into an asynchronous
+    /// continuation so its status write keeps the completed sync verdict's
+    /// target version ledger, stamps and retention deadlines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_target_version_ledger: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_resync_stamps: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_expired_retention_rejections: Vec<(String, String)>,
     pub ssec: bool,
     pub user_tags: String,
     pub checksum: Option<Bytes>,

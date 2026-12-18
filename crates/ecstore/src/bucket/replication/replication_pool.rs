@@ -17,8 +17,8 @@ use super::replication_delete_retry;
 use super::replication_error_boundary::{Error as EcstoreError, is_err_object_not_found, is_err_version_not_found};
 use super::replication_filemeta_boundary::{
     MrfOpKind, MrfReplicateEntry, PendingReplicationStatusWriteback, REPLICATE_HEAL_DELETE, ReplicateDecision,
-    ReplicateObjectInfo, ReplicatedTargetInfo, ReplicationGenerationSnapshot, ReplicationStatusType, ReplicationType,
-    ReplicationWorkerOperation, ResyncDecision, replicate_decision_for_admitted_targets,
+    ReplicateObjectInfo, ReplicatedTargetInfo, ReplicationGenerationSnapshot, ReplicationState, ReplicationStatusType,
+    ReplicationType, ReplicationWorkerOperation, ResyncDecision, replicate_decision_for_admitted_targets,
 };
 use super::replication_lock_boundary::ReplicationLockTiming;
 use super::replication_logging::{EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION};
@@ -3967,39 +3967,66 @@ pub(crate) fn schedule_replication<S: ReplicationStorage>(
     Box::pin(async move {
         let (synchronous, asynchronous) = dsc.partition_by_sync();
         let mut async_oi = oi;
+        let mut pending_status_writeback = None;
 
         if synchronous.replicate_any() {
             let ri =
                 replicate_object_info_from_object_info(async_oi.clone(), synchronous, op_type, notification_bucket_incarnation)
                     .await;
-            let (state, _, pending_status_writeback) =
-                replicate_object_with_outcome(&ri, o.clone(), ReplicationAttemptOrigin::Live).await;
-            if let Some(pending) = pending_status_writeback
-                && journal_pending_status_writeback(&ri, &pending).await != ReplicationQueueAdmission::Queued
+            let (state, _, pending) = replicate_object_with_outcome(&ri, o.clone(), ReplicationAttemptOrigin::Live).await;
+            if let Some(pending) = pending.as_ref()
+                && journal_pending_status_writeback(&ri, pending).await != ReplicationQueueAdmission::Queued
             {
                 let _ = persist_pending_replication_status_writeback(
                     &ri.bucket,
                     &ri.name,
                     ri.version_id,
                     ri.op_type,
-                    &pending,
+                    pending,
                     o.clone(),
                     &async_oi,
                 )
                 .await;
             }
-            async_oi.replication_status_internal = state.replication_status_internal;
-            async_oi.version_purge_status_internal = state.version_purge_status_internal;
+            apply_synchronous_replication_state(&mut async_oi, &state);
+            pending_status_writeback = pending;
         }
 
         if asynchronous.replicate_any()
             && let Some(pool) = runtime_sources::replication_pool()
         {
-            let ri =
-                replicate_object_info_from_object_info(async_oi, asynchronous, op_type, notification_bucket_incarnation).await;
+            let ri = build_async_replication_info(
+                async_oi,
+                asynchronous,
+                op_type,
+                notification_bucket_incarnation,
+                pending_status_writeback.as_ref(),
+            )
+            .await;
             let _ = pool.queue_replica_task(ri).await;
         }
     })
+}
+
+fn apply_synchronous_replication_state(oi: &mut ObjectInfo, state: &ReplicationState) {
+    oi.replication_status_internal = state.replication_status_internal.clone();
+    oi.version_purge_status_internal = state.version_purge_status_internal.clone();
+}
+
+async fn build_async_replication_info(
+    async_oi: ObjectInfo,
+    asynchronous: ReplicateDecision,
+    op_type: ReplicationType,
+    notification_bucket_incarnation: Option<uuid::Uuid>,
+    pending_status_writeback: Option<&PendingReplicationStatusWriteback>,
+) -> ReplicateObjectInfo {
+    let mut ri = replicate_object_info_from_object_info(async_oi, asynchronous, op_type, notification_bucket_incarnation).await;
+    if let Some(pending) = pending_status_writeback {
+        ri.carried_target_version_ledger = pending.target_version_ledger.clone();
+        ri.carried_resync_stamps = pending.resync_stamps.clone();
+        ri.carried_expired_retention_rejections = pending.expired_retention_rejections.clone();
+    }
+    ri
 }
 
 async fn replicate_object_info_from_object_info(
@@ -4050,6 +4077,7 @@ async fn replicate_object_info_from_object_info(
         event_type: "".to_string(),
         existing_obj_resync: ResyncDecision::default(),
         ssec,
+        ..Default::default()
     }
 }
 
@@ -6737,6 +6765,60 @@ mod tests {
 
         assert!(ri.ssec);
         assert_eq!(ri.checksum, Some(checksum));
+    }
+
+    #[tokio::test]
+    async fn mixed_sync_async_schedule_carries_pending_status_metadata() {
+        let arn_sync = "arn:rustfs:replication:us-east-1:target:sync";
+        let arn_async = "arn:rustfs:replication:us-east-1:target:async";
+        let mut dsc = ReplicateDecision::default();
+        dsc.set(ReplicateTargetDecision::new(arn_sync.to_string(), true, true));
+        dsc.set(ReplicateTargetDecision::new(arn_async.to_string(), true, false));
+        let (_, asynchronous) = dsc.partition_by_sync();
+        let expected_async = asynchronous.clone();
+        let version = Uuid::new_v4();
+        let mut async_oi = ObjectInfo {
+            bucket: "source".to_string(),
+            name: "object".to_string(),
+            version_id: Some(version),
+            replication_status_internal: Some(format!("{arn_sync}=PENDING;{arn_async}=PENDING;")),
+            etag: Some("9a0364b9e99bb480dd25e1f0284c8555".to_string()),
+            size: 4,
+            actual_size: 4,
+            ..Default::default()
+        };
+        let completed_async_pending = format!("{arn_sync}=COMPLETED;{arn_async}=PENDING;");
+        let pending = PendingReplicationStatusWriteback {
+            replication_generation: async_oi.replication_generation_snapshot(),
+            replication_status_internal: Some(completed_async_pending.clone()),
+            expected_target_statuses: HashMap::from([
+                (arn_sync.to_string(), ReplicationStatusType::Pending),
+                (arn_async.to_string(), ReplicationStatusType::Pending),
+            ]),
+            expected_resync_stamps: HashMap::new(),
+            target_version_ledger: vec![(arn_sync.to_string(), "sync-assigned".to_string())],
+            resync_stamps: vec![(arn_sync.to_string(), "2026-12-18T00:00:00Z;run-1".to_string())],
+            expired_retention_rejections: vec![(arn_sync.to_string(), "2026-12-19T00:00:00Z".to_string())],
+            target_statuses: HashMap::from([
+                (arn_sync.to_string(), ReplicationStatusType::Completed),
+                (arn_async.to_string(), ReplicationStatusType::Pending),
+            ]),
+            replication_status: ReplicationStatusType::Completed,
+        };
+        let state = ReplicationState {
+            replication_status_internal: Some(completed_async_pending.clone()),
+            targets: pending.target_statuses.clone(),
+            ..Default::default()
+        };
+
+        apply_synchronous_replication_state(&mut async_oi, &state);
+        let ri = build_async_replication_info(async_oi, asynchronous, ReplicationType::Object, None, Some(&pending)).await;
+
+        assert_eq!(ri.replication_status_internal.as_deref(), Some(completed_async_pending.as_str()));
+        assert_eq!(ri.carried_target_version_ledger, pending.target_version_ledger);
+        assert_eq!(ri.carried_resync_stamps, pending.resync_stamps);
+        assert_eq!(ri.carried_expired_retention_rejections, pending.expired_retention_rejections);
+        assert_eq!(ri.dsc.to_string(), expected_async.to_string());
     }
 
     #[tokio::test]
