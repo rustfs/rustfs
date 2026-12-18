@@ -1232,6 +1232,10 @@ pub(crate) mod bucket {
                         force_delete_generation: Some(i64::try_from(generation.unix_timestamp_nanos()).unwrap_or(i64::MAX)),
                         force_delete_local_commit: false,
                         pending_replication_status_writeback: None,
+                        carried_target_statuses: Default::default(),
+                        carried_target_version_ledger: Default::default(),
+                        carried_resync_stamps: Default::default(),
+                        carried_expired_retention_rejections: Default::default(),
                     },
                 )
                 .await
