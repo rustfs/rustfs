@@ -1614,7 +1614,7 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
     use time::{Duration, OffsetDateTime};
     use tokio::time::{Duration as TokioDuration, Instant, timeout};
 
-    for enable_override in [None, Some("off")] {
+    for enable_override in [None, Some("on"), Some("off")] {
         temp_env::with_vars(
             [
                 (rustfs_config::ENV_S3VECTORS_ENABLE, Some("true")),
@@ -1780,7 +1780,7 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                                 VectorMaintenanceExecutionIdentityV1::try_new(sys_id.account().into(), *sys_id.user_generation())
                                     .unwrap();
                             let config = VectorMaintenanceRuntimeConfig {
-                                enabled: false,
+                                enabled: enable_override == Some("on"),
                                 execution_account: String::new(),
                                 queue_capacity: NonZeroUsize::new(queue_capacity).unwrap(),
                                 retry_initial_backoff: TokioDuration::from_secs(1),
@@ -1818,11 +1818,13 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                             .into_parts();
                         assert!(next.is_none() && !jobs.is_empty());
                         for job in &jobs {
-                            assert!(
-                                job.job().kind().is_necessary_maintenance(),
-                                "unexpected performance optimization job {:?} under enable={enable_override:?}",
-                                job.job().kind()
-                            );
+                            if enable_override != Some("on") {
+                                assert!(
+                                    job.job().kind().is_necessary_maintenance(),
+                                    "unexpected performance optimization job {:?} under enable={enable_override:?}",
+                                    job.job().kind()
+                                );
+                            }
                             assert_eq!(*job.job().state(), VectorMaintenanceJobState::Succeeded);
                         }
 
@@ -2197,8 +2199,10 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                         .into_parts();
                     assert_eq!(seeded_jobs.len(), 2);
                     let paths = crate::table_catalog::test_support::vector_catalog_paths();
-                    let mut claimed_ids = Vec::new();
-                    for (idx, seeded) in seeded_jobs.into_iter().enumerate() {
+                    let mut delete_intent_job_id = None;
+                    let mut partial_gc_job_id = None;
+                    let overlay_before_partial = observed_overlay_usage(&storage_bucket).await.unwrap();
+                    for seeded in seeded_jobs {
                         let job_id = *seeded.job().job_id();
                         let current_res = catalog
                             .read_vector_maintenance_resource(&takeover_id, &takeover_ns, &takeover_name)
@@ -2217,64 +2221,104 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                         else {
                             panic!("node A must claim initial job");
                         };
-                        if idx == 0 {
-                            // First job enters RecoveryRequired (interrupted node stop).
-                            let dispatch = catalog.begin_vector_maintenance_dispatch(work.lease()).await.unwrap();
-                            let interrupted = catalog
-                                .finish_vector_maintenance_job(
-                                    &dispatch,
-                                    *work.snapshot().job().revision(),
-                                    VectorMaintenanceExecutionOutcome::Unknown {
-                                        reason: VectorMaintenanceFailureCode::Interrupted,
-                                    },
-                                )
-                                .await
-                                .unwrap();
-                            assert_eq!(*interrupted.job().state(), VectorMaintenanceJobState::RecoveryRequired);
-                        } else {
-                            // Second job stays Running with an expired lease on disk (abrupt node crash).
-                            let mut json_job = serde_json::to_value(work.snapshot().job()).unwrap();
-                            let past_exp = OffsetDateTime::now_utc() - Duration::seconds(5);
-                            let past_hb =
-                                past_exp - Duration::seconds(*work.snapshot().job().policy().lease_timeout_seconds() as i64);
-                            let fmt_ts = |ts: OffsetDateTime| {
-                                format!(
-                                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
-                                    ts.year(),
-                                    u8::from(ts.month()),
-                                    ts.day(),
-                                    ts.hour(),
-                                    ts.minute(),
-                                    ts.second(),
-                                    ts.nanosecond()
-                                )
-                            };
-                            let hb_str = fmt_ts(past_hb);
-                            let exp_str = fmt_ts(past_exp);
-                            json_job["created_at"] = json!(hb_str);
-                            json_job["updated_at"] = json!(hb_str);
-                            json_job["lease"]["claimed_at"] = json!(hb_str);
-                            json_job["lease"]["heartbeat_at"] = json!(hb_str);
-                            json_job["lease"]["expires_at"] = json!(exp_str);
-                            let expired_bytes = serde_json::to_vec(&json_job).unwrap();
-                            let expired_job = decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&expired_bytes).unwrap();
-                            let job_key = work.snapshot().observed_object().object_key().as_str().to_owned();
-                            let _ = &paths;
-                            source_a
-                                .backend
-                                .put_object(
-                                    RUSTFS_META_BUCKET,
-                                    &job_key,
-                                    encode_vector_maintenance_record(&expired_job).unwrap(),
-                                    TableCatalogPutPrecondition::IfMatch(
-                                        work.snapshot().observed_object().etag().unwrap().into(),
-                                    ),
-                                )
-                                .await
-                                .unwrap();
+                        match *work.snapshot().job().kind() {
+                            VectorMaintenanceKind::DeleteRecovery => {
+                                // Catalog-only recovery job enters RecoveryRequired (interrupted node stop).
+                                let dispatch = catalog.begin_vector_maintenance_dispatch(work.lease()).await.unwrap();
+                                let interrupted = catalog
+                                    .finish_vector_maintenance_job(
+                                        &dispatch,
+                                        *work.snapshot().job().revision(),
+                                        VectorMaintenanceExecutionOutcome::Unknown {
+                                            reason: VectorMaintenanceFailureCode::Interrupted,
+                                        },
+                                    )
+                                    .await
+                                    .unwrap();
+                                assert_eq!(*interrupted.job().state(), VectorMaintenanceJobState::RecoveryRequired);
+                                delete_intent_job_id = Some(job_id);
+                            }
+                            VectorMaintenanceKind::HistoryGc => {
+                                // Node A publishes the retirement authorization and commits 1 real object delete (releasing
+                                // partial quota for ordinal 0 while leaving ordinals 1..3 Pending), then crashes with an
+                                // expired Running lease on disk!
+                                let dispatch = Arc::new(catalog.begin_vector_maintenance_dispatch(work.lease()).await.unwrap());
+                                let partial_progress = executor_a
+                                    .execute_gc_single_target_for_test(
+                                        catalog.clone(),
+                                        &work,
+                                        control_a.clone().with_dispatch(dispatch),
+                                    )
+                                    .await
+                                    .unwrap();
+                                assert_ne!(*partial_progress.state(), VectorRetirementProgressState::Completed);
+                                assert!(
+                                    partial_progress.targets().len() >= 2,
+                                    "HistoryGc must span multiple targets to exercise partial delete takeover"
+                                );
+                                assert_eq!(*partial_progress.targets()[0].state(), VectorRetirementTargetState::DeleteCommitted);
+                                assert!(
+                                    partial_progress.targets()[1..]
+                                        .iter()
+                                        .all(|target| *target.state() == VectorRetirementTargetState::Pending)
+                                );
+                                let overlay_after_partial = observed_overlay_usage(&storage_bucket).await.unwrap();
+                                assert!(
+                                    overlay_after_partial < overlay_before_partial
+                                        && overlay_after_partial > QUOTA_OVERLAY_BASELINE,
+                                    "Node A partial delete must decrement quota for ordinal 0 only before lease takeover"
+                                );
+
+                                let latest_job = catalog
+                                    .read_vector_maintenance_job(&takeover_id, job_id)
+                                    .await
+                                    .unwrap()
+                                    .unwrap();
+                                let mut json_job = serde_json::to_value(latest_job.job()).unwrap();
+                                let past_exp = OffsetDateTime::now_utc() - Duration::seconds(5);
+                                let past_hb =
+                                    past_exp - Duration::seconds(*latest_job.job().policy().lease_timeout_seconds() as i64);
+                                let fmt_ts = |ts: OffsetDateTime| {
+                                    format!(
+                                        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
+                                        ts.year(),
+                                        u8::from(ts.month()),
+                                        ts.day(),
+                                        ts.hour(),
+                                        ts.minute(),
+                                        ts.second(),
+                                        ts.nanosecond()
+                                    )
+                                };
+                                let hb_str = fmt_ts(past_hb);
+                                let exp_str = fmt_ts(past_exp);
+                                json_job["created_at"] = json!(hb_str);
+                                json_job["updated_at"] = json!(hb_str);
+                                json_job["lease"]["claimed_at"] = json!(hb_str);
+                                json_job["lease"]["heartbeat_at"] = json!(hb_str);
+                                json_job["lease"]["expires_at"] = json!(exp_str);
+                                let expired_bytes = serde_json::to_vec(&json_job).unwrap();
+                                let expired_job =
+                                    decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&expired_bytes).unwrap();
+                                let job_key = latest_job.observed_object().object_key().as_str().to_owned();
+                                let _ = &paths;
+                                source_a
+                                    .backend
+                                    .put_object(
+                                        RUSTFS_META_BUCKET,
+                                        &job_key,
+                                        encode_vector_maintenance_record(&expired_job).unwrap(),
+                                        TableCatalogPutPrecondition::IfMatch(latest_job.observed_object().etag().unwrap().into()),
+                                    )
+                                    .await
+                                    .unwrap();
+                                partial_gc_job_id = Some(job_id);
+                            }
+                            other => panic!("unexpected seeded job kind: {other:?}"),
                         }
-                        claimed_ids.push(job_id);
                     }
+                    let delete_intent_job_id = delete_intent_job_id.expect("DeleteRecovery(DeleteIntent) seeded");
+                    let partial_gc_job_id = partial_gc_job_id.expect("HistoryGc seeded");
 
                     // Start Node B (fresh ServerContextSlot with zero notifications in memory) AND a duplicate concurrent scheduler!
                     let slot_b = crate::runtime_sources::ServerContextSlot::new();
@@ -2375,21 +2419,61 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                         .await
                         .unwrap();
 
-                    // Verify Node B actually took over the expired leases at attempt >= 2 and marked them Succeeded!
-                    for job_id in claimed_ids {
-                        let recovered = catalog
-                            .read_vector_maintenance_job(&takeover_id, job_id)
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        assert_eq!(*recovered.job().state(), VectorMaintenanceJobState::Succeeded);
-                        assert!(*recovered.job().attempt() >= 2, "lease takeover must advance attempt");
-                        assert_ne!(
-                            recovered.job().lease().as_ref().unwrap().worker_id(),
-                            "stopped-node-a",
-                            "Node B must take over lease ownership from stopped Node A"
-                        );
-                    }
+                    // Verify Node B took over DeleteRecovery(DeleteIntent) at attempt >= 2, recovered Node A's partially
+                    // executed HistoryGc retirement via DeleteRecovery(RetirementAuthorization) without double-releasing
+                    // ordinal 0, and resolved Node A's expired HistoryGc job to Succeeded!
+                    let recovered_delete_intent = catalog
+                        .read_vector_maintenance_job(&takeover_id, delete_intent_job_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(*recovered_delete_intent.job().state(), VectorMaintenanceJobState::Succeeded);
+                    assert!(
+                        *recovered_delete_intent.job().attempt() >= 2,
+                        "lease takeover on catalog-only recovery must advance attempt"
+                    );
+                    assert_ne!(
+                        recovered_delete_intent.job().lease().as_ref().unwrap().worker_id(),
+                        "stopped-node-a",
+                        "Node B must take over lease ownership from stopped Node A"
+                    );
+
+                    let recovered_partial_gc = catalog
+                        .read_vector_maintenance_job(&takeover_id, partial_gc_job_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(*recovered_partial_gc.job().state(), VectorMaintenanceJobState::Succeeded);
+
+                    let final_budget = VectorMaintenanceDiscoveryBudget::new(
+                        CancellationToken::new(),
+                        Instant::now() + TokioDuration::from_secs(10),
+                        NonZeroUsize::new(128).unwrap(),
+                    );
+                    let (final_jobs, _) = catalog
+                        .list_vector_maintenance_jobs(&takeover_id, None, NonZeroU16::new(64).unwrap(), &final_budget)
+                        .await
+                        .unwrap()
+                        .into_parts();
+                    let retirement_recovery = final_jobs
+                        .iter()
+                        .find(|job| {
+                            *job.job().kind() == VectorMaintenanceKind::DeleteRecovery
+                                && job
+                                    .job()
+                                    .input()
+                                    .source()
+                                    .as_ref()
+                                    .is_some_and(|source| *source.kind() == VectorMaintenanceSourceKind::RetirementAuthorization)
+                        })
+                        .expect("Node B must create and complete DeleteRecovery(RetirementAuthorization) for partial HistoryGc");
+                    assert_eq!(*retirement_recovery.job().state(), VectorMaintenanceJobState::Succeeded);
+                    assert_ne!(
+                        retirement_recovery.job().lease().as_ref().unwrap().worker_id(),
+                        "stopped-node-a",
+                        "Node B must execute retirement recovery for Node A's partially deleted authorization"
+                    );
+
                     verify_single_quota_accounting(&takeover_id, usage_takeover).await;
                     assert_eq!(
                         observed_bucket_accounted_usage(&fixture.app, &bucket).await,
@@ -2405,4 +2489,114 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
             },
         );
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn active_resource_aged_objects_probe_scans_past_fresh_prefixes_without_false_positives() {
+    use crate::app::storage_api::object_usecase::StorageObjectOptions;
+    use crate::app::storage_api::test::contract::object::ObjectOperations as _;
+    use std::num::NonZeroUsize;
+    use time::{Duration, OffsetDateTime};
+    use tokio::time::{Duration as TokioDuration, Instant};
+
+    run_large_stack_test("vector-pr01-aged-object-probe", || async {
+        let (fixture, executor, catalog, initial, _) = fixture().await;
+        let identity = initial.head().resource_identity().clone();
+        let storage_bucket = identity.storage_bucket_id();
+        let table_id = identity.table_id().as_str();
+        let native = fixture.app.object_store();
+        let make_budget = || {
+            VectorMaintenanceDiscoveryBudget::new(
+                CancellationToken::new(),
+                Instant::now() + TokioDuration::from_secs(10),
+                NonZeroUsize::new(32).unwrap(),
+            )
+        };
+        let put_with_age = async |key: &str, age: Duration| {
+            executor
+                .source
+                .backend
+                .put_object(storage_bucket, key, vec![0x42; 32], TableCatalogPutPrecondition::Any)
+                .await
+                .unwrap();
+            native
+                .put_object_metadata(
+                    storage_bucket,
+                    key,
+                    &StorageObjectOptions {
+                        mod_time: Some(OffsetDateTime::now_utc() - age),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        };
+
+        // 1. Fresh index + fresh data file + 20m-old pagination session (< 1h session retention) -> false (no false positive).
+        let fresh_data = format!(".rustfs-table/{table_id}/dataset/data/0000-fresh.lance");
+        let fresh_session = format!(".rustfs-table/{table_id}/query-results/{}.session", "0".repeat(64));
+        put_with_age(&fresh_data, Duration::minutes(2)).await;
+        put_with_age(&fresh_session, Duration::minutes(20)).await;
+        let observed = catalog
+            .read_vector_maintenance_resource(&identity, initial.head().namespace(), initial.head().name())
+            .await
+            .unwrap();
+        assert_eq!(
+            executor
+                .source
+                .active_resource_has_aged_objects(&observed, &make_budget())
+                .await
+                .unwrap(),
+            Some(false),
+            "20m-old pagination session (<60m) and fresh data file (<15m) must not trigger aged-object probe"
+        );
+
+        // 2. Aged pagination session (>60m) sorting lexicographically AFTER the fresh session -> true.
+        let aged_session = format!(".rustfs-table/{table_id}/query-results/{}.session", "f".repeat(64));
+        put_with_age(&aged_session, Duration::minutes(65)).await;
+        assert_eq!(
+            executor
+                .source
+                .active_resource_has_aged_objects(&observed, &make_budget())
+                .await
+                .unwrap(),
+            Some(true),
+            "aged pagination session (>60m) sorting after a fresh session must be discovered"
+        );
+        native
+            .delete_object(storage_bucket, &aged_session, StorageObjectOptions::default())
+            .await
+            .unwrap();
+
+        // 3. Aged data file (>15m) sorting lexicographically AFTER the fresh data file -> true.
+        let aged_data = format!(".rustfs-table/{table_id}/dataset/data/ffff-aged.lance");
+        put_with_age(&aged_data, Duration::minutes(20)).await;
+        assert_eq!(
+            executor
+                .source
+                .active_resource_has_aged_objects(&observed, &make_budget())
+                .await
+                .unwrap(),
+            Some(true),
+            "aged data file (>15m) sorting after fresh data files must be discovered"
+        );
+        native
+            .delete_object(storage_bucket, &aged_data, StorageObjectOptions::default())
+            .await
+            .unwrap();
+
+        // 4. Orphan transaction file under dataset/_transactions/ (>15m) with no aged _versions/ or data/ -> true.
+        let aged_txn = format!(".rustfs-table/{table_id}/dataset/_transactions/0-orphan.txn");
+        put_with_age(&aged_txn, Duration::minutes(20)).await;
+        assert_eq!(
+            executor
+                .source
+                .active_resource_has_aged_objects(&observed, &make_budget())
+                .await
+                .unwrap(),
+            Some(true),
+            "aged orphan transaction file under _transactions/ must be discovered"
+        );
+    });
 }

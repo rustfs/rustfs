@@ -489,41 +489,62 @@ impl MaintenanceSource {
         Ok(Some(!page.objects.is_empty()))
     }
 
-    async fn active_resource_has_aged_objects(
+    pub(super) async fn active_resource_has_aged_objects(
         &self,
-        identity: &CatalogResourceIdentity,
+        observed: &VectorMaintenanceResourceSnapshot,
         budget: &VectorMaintenanceDiscoveryBudget,
     ) -> TableCatalogStoreResult<Option<bool>> {
-        let cutoff = OffsetDateTime::now_utc() - time::Duration::seconds(TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS);
-        let one = NonZeroUsize::new(1).ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery limit".into()))?;
-        let table_id = identity.table_id().as_str();
-        for prefix in [
-            format!(".rustfs-table/{table_id}/dataset/_versions/"),
-            format!(".rustfs-table/{table_id}/query-results/"),
-            format!(".rustfs-table/{table_id}/dataset/data/"),
-        ] {
+        let identity = observed.resource();
+        if self
+            .gc_scan
+            .lock()
+            .as_ref()
+            .is_some_and(|scan| scan.resource.identity().ok().as_ref() == Some(identity))
+        {
+            return Ok(Some(true));
+        }
+        let now = OffsetDateTime::now_utc();
+        let dataset_cutoff = now - time::Duration::seconds(TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS);
+        let session_cutoff = now - time::Duration::seconds(VECTOR_QUERY_RESULTS_RETENTION_SECONDS);
+        let live_manifest_key = observed.head().map(|head| head.binding().metadata.object_key.as_str());
+        let page_limit =
+            NonZeroUsize::new(128).ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery limit".into()))?;
+        let prefix = format!(".rustfs-table/{}/", identity.table_id().as_str());
+        let query_results_prefix = format!("{prefix}query-results/");
+        let mut after: Option<String> = None;
+        for _ in 0..4 {
             if !budget.try_start_call() {
                 return Ok(None);
             }
             let page = self
                 .backend
-                .list_catalog_objects_page(identity.storage_bucket_id(), &prefix, None, one)
+                .list_catalog_objects_page(identity.storage_bucket_id(), &prefix, after.as_deref(), page_limit)
                 .await?;
-            for candidate in page.objects {
-                if !budget.try_start_call() {
-                    return Ok(None);
+            for candidate in &page.objects {
+                if live_manifest_key == Some(candidate.key.as_str()) {
+                    continue;
                 }
-                if let Some(meta) = self
-                    .backend
-                    .object_metadata(identity.storage_bucket_id(), &candidate.key)
-                    .await?
-                    && meta.mod_time.is_none_or(|mod_time| mod_time <= cutoff)
-                {
+                if vector_retirement_object_prefix(identity, &candidate.key).is_err() {
+                    continue;
+                }
+                let cutoff = if candidate.key.starts_with(&query_results_prefix) {
+                    session_cutoff
+                } else {
+                    dataset_cutoff
+                };
+                if candidate.mod_time.is_none_or(|mod_time| mod_time <= cutoff) {
                     return Ok(Some(true));
                 }
             }
+            if !page.is_truncated {
+                return Ok(Some(false));
+            }
+            after = page.objects.last().map(|candidate| candidate.key.clone());
+            if after.is_none() {
+                return Ok(Some(false));
+            }
         }
-        Ok(Some(false))
+        Ok(Some(true))
     }
 
     async fn classify_preparation(
@@ -538,7 +559,7 @@ impl MaintenanceSource {
                     let should_enroll = if budget.include_optimizations() {
                         true
                     } else {
-                        let Some(has_aged) = self.active_resource_has_aged_objects(observed.resource(), budget).await? else {
+                        let Some(has_aged) = self.active_resource_has_aged_objects(observed, budget).await? else {
                             return Ok(None);
                         };
                         has_aged
@@ -985,7 +1006,7 @@ impl MaintenanceSource {
                         } else if budget.include_optimizations() {
                             true
                         } else {
-                            let Some(has_aged) = self.active_resource_has_aged_objects(observed.resource(), budget).await? else {
+                            let Some(has_aged) = self.active_resource_has_aged_objects(observed, budget).await? else {
                                 return Ok(Advance::Continue);
                             };
                             has_aged

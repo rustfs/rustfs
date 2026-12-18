@@ -931,6 +931,47 @@ impl MaintenanceExecutor {
         }
         .boxed()
     }
+
+    #[cfg(test)]
+    pub(super) async fn execute_gc_single_target_for_test(
+        &self,
+        catalog: Arc<Catalog>,
+        work: &VectorMaintenanceWork,
+        control: VectorMaintenanceControl,
+    ) -> Result<VectorRetirementProgressV1, VectorMaintenanceExecutionError> {
+        control.check_admission()?;
+        let guard = Arc::new(control.dispatch_guard()?.clone());
+        self.source
+            .authorize_actions_with_guard(&catalog, &guard, &[S3VectorsAction::DeleteVectorsAction])
+            .await?;
+        let plan = work
+            .snapshot()
+            .job()
+            .input()
+            .plan_ref()
+            .as_ref()
+            .ok_or_else(|| conflict("GC task has no exact plan"))?;
+        let plan = CatalogMetadataRef::try_from(plan)?;
+        let prepared = catalog.read_prepared_vector_retirement_with_guard(&guard, &plan).await?;
+        let authorization = self
+            .publish_gc_retirement(catalog.clone(), guard.clone(), work, &control, prepared)
+            .await?;
+        let progress = catalog.read_vector_retirement_progress(&guard, &authorization).await?;
+        let resources = self.gc_state.reserve(work, &control)?;
+        let VectorRetirementDispatchAdmission::Ready(permit) = catalog
+            .begin_vector_retirement_delete(&guard, &authorization, 0, *progress.revision(), Uuid::new_v4())
+            .await?
+        else {
+            return Err(conflict("expected ready retirement permit for first target"));
+        };
+        let committed = self
+            .execute_retirement_permit(catalog.clone(), work, &control, *permit, resources)
+            .await?;
+        if !committed {
+            return Err(conflict("expected first target retirement delete to commit"));
+        }
+        Ok(catalog.read_vector_retirement_progress(&guard, &authorization).await?)
+    }
 }
 
 fn run_admitted_native_recovery(
