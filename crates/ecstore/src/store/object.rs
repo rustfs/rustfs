@@ -4027,6 +4027,8 @@ impl ECStore {
             crate::set_disk::is_get_object_metadata_cache_distributed_proof_enabled() && is_dist_erasure;
         let distributed_pool_hint_proof = is_dist_erasure
             && !self.single_pool()
+            && super::rebalance::is_multipool_read_location_hint_enabled()
+            && !self.ctx.lock_manager().is_disabled()
             && !opts.versioned
             && !opts.version_suspended
             && opts.version_id.is_none()

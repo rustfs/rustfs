@@ -196,6 +196,22 @@ struct DegradedPartMd5Writer<'a, W> {
     hasher: rustfs_utils::hash::FastMd5,
 }
 
+fn reject_part_md5_mismatch(
+    outcome: &mut coding::decode::DecodeOutcome,
+    part_length: usize,
+    expected_digest: [u8; 16],
+    actual_digest: Option<[u8; 16]>,
+) {
+    if outcome.exact_quorum
+        && outcome.error.is_none()
+        && outcome.written == part_length
+        && actual_digest.is_some_and(|digest| digest != expected_digest)
+    {
+        outcome.written = 0;
+        outcome.error = Some(std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent read source shards"));
+    }
+}
+
 impl<'a, W> DegradedPartMd5Writer<'a, W> {
     fn new(inner: &'a mut W, exact_quorum: &'a AtomicBool, mode: PartMd5Mode) -> Self {
         Self {
@@ -2984,11 +3000,15 @@ impl SetDisks {
                 )
                 .await;
                 if outcome.error.is_none() && outcome.written == part_length {
-                    if outcome.exact_quorum && rustfs_utils::hash::FastMd5::digest(&staged) != expected_digest {
-                        outcome.written = 0;
-                        outcome.error =
-                            Some(std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent read source shards"));
-                    } else if let Err(write_err) = writer.write_all(&staged).await {
+                    reject_part_md5_mismatch(
+                        &mut outcome,
+                        part_length,
+                        expected_digest,
+                        Some(rustfs_utils::hash::FastMd5::digest(&staged)),
+                    );
+                    if outcome.error.is_none()
+                        && let Err(write_err) = writer.write_all(&staged).await
+                    {
                         outcome.written = 0;
                         outcome.error = Some(write_err);
                     }
@@ -3023,15 +3043,8 @@ impl SetDisks {
                         Some(DegradedPartMd5Writer::accepted),
                     )
                     .await;
-                if let Some(actual_digest) = hashing_writer.finish_digest()
-                    && outcome.exact_quorum
-                    && outcome.error.is_none()
-                    && outcome.written == part_length
-                    && actual_digest != expected_digest
-                {
-                    outcome.error = Some(std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent read source shards"));
-                    outcome.written = 0;
-                }
+                let actual_digest = hashing_writer.finish_digest();
+                reject_part_md5_mismatch(&mut outcome, part_length, expected_digest, actual_digest);
                 outcome
             } else {
                 erasure
@@ -12724,6 +12737,22 @@ mod tests {
             .expect("quorum should still succeed");
         assert_eq!(responses.iter().filter(|item| item.is_some()).count(), 2);
         assert_eq!(errors.iter().filter(|item| item.is_none()).count(), 2);
+    }
+
+    #[test]
+    fn exact_quorum_md5_mismatch_fails_closed_before_terminal_success() {
+        let mut outcome = coding::decode::DecodeOutcome {
+            written: 4,
+            exact_quorum: true,
+            ..Default::default()
+        };
+
+        reject_part_md5_mismatch(&mut outcome, 4, [0x11; 16], Some([0x22; 16]));
+
+        assert_eq!(outcome.written, 0);
+        let error = outcome.error.expect("digest mismatch must fail the read");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("inconsistent read source shards"));
     }
 
     #[tokio::test]

@@ -33,7 +33,7 @@ const DEFAULT_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE: bool = true;
 const POOL_LOCATION_HINT_SHARDS: usize = 16;
 const POOL_LOCATION_HINT_GENERATION_CAP: usize = 2048;
 
-fn is_multipool_read_location_hint_enabled() -> bool {
+pub(super) fn is_multipool_read_location_hint_enabled() -> bool {
     #[cfg(test)]
     {
         rustfs_utils::get_env_bool(
@@ -4150,6 +4150,20 @@ mod tests {
             .expect_err("future identity version must latch the runtime side-effect gate");
 
         shutdown.cancel();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn multipool_location_hint_switch_defaults_on_and_honors_override() {
+        temp_env::with_var(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, None::<&str>, || {
+            assert!(is_multipool_read_location_hint_enabled());
+        });
+        temp_env::with_var(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, Some("false"), || {
+            assert!(!is_multipool_read_location_hint_enabled());
+        });
+        temp_env::with_var(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, Some("true"), || {
+            assert!(is_multipool_read_location_hint_enabled());
+        });
     }
 
     #[test]

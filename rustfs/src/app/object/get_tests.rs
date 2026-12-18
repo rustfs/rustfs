@@ -6977,6 +6977,7 @@ async fn get_object_chunk_sink_streams_exact_bytes_and_surfaces_short_or_overlon
     let mut stream = GetObjectChunkReaderStream {
         reader: Some(streaming_reader),
         primed_chunk: Some(first),
+        held_last: None,
         strategy: "standard",
         buffer_source: "default",
         remaining: 21,
@@ -7016,6 +7017,7 @@ async fn get_object_chunk_sink_streams_exact_bytes_and_surfaces_short_or_overlon
     let mut short_stream = GetObjectChunkReaderStream {
         reader: Some(short_reader),
         primed_chunk: Some(first_short),
+        held_last: None,
         strategy: "standard",
         buffer_source: "default",
         remaining: 10,
@@ -7067,6 +7069,7 @@ async fn get_object_chunk_sink_streams_exact_bytes_and_surfaces_short_or_overlon
     let mut over_stream = GetObjectChunkReaderStream {
         reader: Some(over_reader),
         primed_chunk: Some(first_over),
+        held_last: None,
         strategy: "standard",
         buffer_source: "default",
         remaining: 4,
@@ -7074,8 +7077,8 @@ async fn get_object_chunk_sink_streams_exact_bytes_and_surfaces_short_or_overlon
         expected: 4,
         diagnostics: GetObjectReaderStreamDiagnostics::default(),
     };
-    let head_over = over_stream.next().await.expect("bounded chunk").expect("4 bytes");
-    assert_eq!(head_over.as_ref(), b"abcd");
+    let head_over = over_stream.next().await.expect("bounded chunk").expect("3 visible bytes");
+    assert_eq!(head_over.as_ref(), b"abc");
     let trailing_err = over_stream
         .next()
         .await
@@ -7111,6 +7114,7 @@ async fn get_object_chunk_sink_streams_exact_bytes_and_surfaces_short_or_overlon
     let mut unpolled_stream = GetObjectChunkReaderStream {
         reader: Some(drop_reader),
         primed_chunk: Some(primed),
+        held_last: None,
         strategy: "standard",
         buffer_source: "default",
         remaining: 8,
@@ -7163,4 +7167,69 @@ async fn get_object_chunk_sink_streams_exact_bytes_and_surfaces_short_or_overlon
         "chunk pipe close must wrap BrokenPipe in downstream-closed marker"
     );
     drop(shared_bridge);
+}
+
+#[tokio::test]
+async fn get_object_chunk_sink_holds_final_byte_until_terminal_status_reaches_http_body() {
+    use http_body::Body as _;
+
+    let (sink, rx) = crate::app::storage_api::object_usecase::new_get_object_chunk_sink(64 * 1024);
+    let (mut writer, _) = sink.take().expect("take terminal-error sink").into_parts();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        writer.write_all(b"abcd").await.expect("write complete chunk");
+    });
+
+    let inner = ErrAfterReader {
+        data: cursor_reader(b""),
+        fail_after: 0,
+        emitted: 0,
+    };
+    let mut reader = GetObjectStreamingReader::new(
+        inner,
+        "test-bucket",
+        "terminal-error.bin",
+        "req-terminal-error",
+        None,
+        4,
+        Duration::from_secs(5),
+        GetObjectBodyLifecycle::disabled(),
+        None,
+    )
+    .with_chunk_receiver(rx, None);
+    let primed = std::future::poll_fn(|cx| reader.poll_read_chunk(cx, 4))
+        .await
+        .expect("preflight complete chunk")
+        .expect("4-byte primed chunk");
+    let stream = GetObjectChunkReaderStream {
+        reader: Some(reader),
+        primed_chunk: Some(primed),
+        held_last: None,
+        strategy: "standard",
+        buffer_source: "default",
+        remaining: 4,
+        emitted: 0,
+        expected: 4,
+        diagnostics: GetObjectReaderStreamDiagnostics::default(),
+    };
+    let stream = rustfs_gateway_stream::ByteStream::new(Box::pin(stream)).expect("known-length chunk stream");
+    let mut body = stream.into_body();
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    let first = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+        .await
+        .expect("first body frame")
+        .expect("three visible bytes");
+    assert_eq!(first.into_data().expect("data frame"), Bytes::from_static(b"abc"));
+    assert_eq!(body.size_hint().exact(), Some(1));
+    assert!(!body.is_end_stream(), "the transport must still poll terminal status");
+
+    let error = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+        .await
+        .expect("terminal read error must reach the HTTP body")
+        .expect_err("producer error must fail before final byte");
+    assert!(error.to_string().contains("injected mid-stream read error"));
+    assert!(body.is_end_stream());
+    assert!(matches!(Pin::new(&mut body).poll_frame(&mut cx), Poll::Ready(None)));
 }

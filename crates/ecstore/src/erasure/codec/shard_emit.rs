@@ -48,8 +48,9 @@ pub trait ShardEmitter: Send {
     }
 
     /// Variant of [`Self::poll_emit_shard`] that invokes `on_accept` with the
-    /// exact emitted byte slice immediately before taking ownership, and only
-    /// when returning `Ready(Ok(true))`.
+    /// exact byte slice after capacity is reserved and immediately before
+    /// taking ownership. A concurrent downstream close can still make the poll
+    /// return an error after this observation.
     fn poll_emit_shard_observed(
         &mut self,
         cx: &mut Context<'_>,

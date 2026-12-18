@@ -1357,15 +1357,11 @@ impl tokio::io::AsyncWrite for ChunkPipeAsyncWriter {
                     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "GetObject chunk receiver closed"),
                 )));
             }
-            if state.queued_bytes > 0 && state.queued_bytes >= state.capacity {
+            let room = state.capacity.saturating_sub(state.queued_bytes).min(buf.len());
+            if room == 0 {
                 state.producer_waker = Some(cx.waker().clone());
                 return std::task::Poll::Pending;
             }
-            let room = if state.queued_bytes == 0 {
-                buf.len()
-            } else {
-                (state.capacity - state.queued_bytes).max(1).min(buf.len())
-            };
             let chunk = Bytes::copy_from_slice(&buf[..room]);
             state.queued_bytes = state.queued_bytes.saturating_add(chunk.len());
             state.chunks.push_back(chunk);
@@ -1428,25 +1424,47 @@ impl crate::erasure::codec::shard_emit::ShardEmitter for ChunkPipeShardEmitter {
                 "shard range exceeds shard length",
             )));
         }
-        let waker = {
+        let emit_len = range.len();
+        {
             let mut state = self.producer.state.lock();
             if state.consumer_closed {
                 return std::task::Poll::Ready(Err(crate::diagnostics::get::mark_get_object_downstream_closed(
                     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "GetObject chunk receiver closed"),
                 )));
             }
-            let emit_len = range.len();
-            if state.queued_bytes > 0 && state.queued_bytes.saturating_add(emit_len) > state.capacity {
+            if emit_len > state.capacity {
+                return std::task::Poll::Ready(Ok(false));
+            }
+            if state.queued_bytes.saturating_add(emit_len) > state.capacity {
                 state.producer_waker = Some(cx.waker().clone());
                 return std::task::Poll::Pending;
             }
-            let Some(shard_buf) = shard.as_mut() else {
-                return std::task::Poll::Ready(Ok(false));
-            };
-            on_accept(&shard_buf[range.clone()]);
-            let chunk = shard_buf.take_slice_as_bytes(range);
+            state.queued_bytes = state.queued_bytes.saturating_add(emit_len);
+        }
+        let Some(shard_buf) = shard.as_mut() else {
+            let mut state = self.producer.state.lock();
+            state.queued_bytes = state.queued_bytes.saturating_sub(emit_len);
+            return std::task::Poll::Ready(Ok(false));
+        };
+        on_accept(&shard_buf[range.clone()]);
+        let chunk = shard_buf.take_slice_as_bytes(range);
+        if emit_len != 0 && chunk.is_empty() {
+            let mut state = self.producer.state.lock();
+            state.queued_bytes = state.queued_bytes.saturating_sub(emit_len);
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "GetObject chunk emitter produced an empty shard slice",
+            )));
+        }
+        let waker = {
+            let mut state = self.producer.state.lock();
+            if state.consumer_closed {
+                state.queued_bytes = state.queued_bytes.saturating_sub(chunk.len());
+                return std::task::Poll::Ready(Err(crate::diagnostics::get::mark_get_object_downstream_closed(
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "GetObject chunk receiver closed"),
+                )));
+            }
             if !chunk.is_empty() {
-                state.queued_bytes = state.queued_bytes.saturating_add(chunk.len());
                 state.chunks.push_back(chunk);
             }
             state.consumer_waker.take()
@@ -3307,6 +3325,88 @@ mod tests {
     mod m_compatible;
     #[cfg(not(feature = "m-compatible"))]
     mod native;
+
+    #[test]
+    fn chunk_pipe_writer_never_queues_more_than_capacity() {
+        let capacity = 64 * 1024;
+        let (sink, mut receiver) = new_get_object_chunk_sink(capacity);
+        let (mut writer, _emitter) = sink.take().expect("take chunk sink").into_parts();
+        let payload = vec![0x5a; capacity + 1];
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        let first = tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut writer), &mut cx, &payload);
+        assert!(matches!(first, std::task::Poll::Ready(Ok(n)) if n == capacity));
+        let pending = tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut writer), &mut cx, &payload[capacity..]);
+        assert!(pending.is_pending(), "a full chunk pipe must apply backpressure");
+
+        let chunk = receiver.poll_next_chunk(&mut cx, capacity);
+        assert!(matches!(chunk, std::task::Poll::Ready(Some(ref bytes)) if bytes.len() == capacity));
+        let final_write = tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut writer), &mut cx, &payload[capacity..]);
+        assert!(matches!(final_write, std::task::Poll::Ready(Ok(1))));
+    }
+
+    #[test]
+    fn chunk_pipe_observer_does_not_block_receiver_drop() {
+        let (sink, receiver) = new_get_object_chunk_sink(64 * 1024);
+        let (_writer, emitter) = sink.take().expect("take chunk sink").into_parts();
+        let mut emitter = emitter.expect("chunk emitter");
+        let mut shard = crate::erasure::codec::shard_buf::ShardBuf::with_heap_capacity(64);
+        shard.extend_from_slice(b"data");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            emitter.poll_emit_shard_observed(&mut cx, &mut Some(shard), 0..4, &mut |bytes| {
+                assert_eq!(bytes, b"data");
+                entered_tx.send(()).expect("observer entered");
+                release_rx.recv().expect("release observer");
+            })
+        });
+        entered_rx.recv().expect("observer must run");
+
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let drop_receiver = std::thread::spawn(move || {
+            drop(receiver);
+            dropped_tx.send(()).expect("receiver dropped");
+        });
+        let receiver_dropped_while_observing = dropped_rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok();
+        release_tx.send(()).expect("release observer");
+
+        let outcome = producer.join().expect("producer thread must not panic");
+        drop_receiver.join().expect("receiver thread must not panic");
+        assert!(receiver_dropped_while_observing, "observer must not hold the chunk pipe mutex");
+        assert!(matches!(
+            outcome,
+            std::task::Poll::Ready(Err(ref err)) if err.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+    }
+
+    #[test]
+    fn chunk_pipe_rejects_an_oversized_zero_copy_slice_without_taking_it() {
+        let (sink, mut receiver) = new_get_object_chunk_sink(64 * 1024);
+        let (_writer, emitter) = sink.take().expect("take chunk sink").into_parts();
+        let mut emitter = emitter.expect("chunk emitter");
+        let mut shard = crate::erasure::codec::shard_buf::ShardBuf::with_heap_capacity(128 * 1024);
+        shard.extend_from_slice(&vec![0x5a; 64 * 1024 + 1]);
+        let mut shard = Some(shard);
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        let outcome = emitter.poll_emit_shard_observed(&mut cx, &mut shard, 0..64 * 1024 + 1, &mut |_| {
+            panic!("an oversized shard must decline before observer hashing");
+        });
+
+        assert!(matches!(outcome, std::task::Poll::Ready(Ok(false))));
+        assert_eq!(
+            shard.as_ref().map(crate::erasure::codec::shard_buf::ShardBuf::len),
+            Some(64 * 1024 + 1),
+            "fallback path must retain the full shard"
+        );
+        assert!(matches!(receiver.poll_next_chunk(&mut cx, 1), std::task::Poll::Pending));
+    }
 
     #[test]
     fn bulk_delete_windows_share_io_permits_only_for_the_same_erasure_set_and_request() {

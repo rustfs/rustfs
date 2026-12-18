@@ -2554,6 +2554,7 @@ impl<R: AsyncRead + Unpin> GetObjectStreamingReader<R> {
 struct GetObjectChunkReaderStream<R> {
     reader: Option<GetObjectStreamingReader<R>>,
     primed_chunk: Option<Bytes>,
+    held_last: Option<Bytes>,
     strategy: &'static str,
     buffer_source: &'static str,
     remaining: usize,
@@ -2568,6 +2569,77 @@ impl<R> GetObjectChunkReaderStream<R> {
             && let Some(reader) = self.reader.as_mut()
         {
             reader.emitted = reader.emitted.saturating_sub(primed.len());
+        }
+        if let Some(held) = self.held_last.take()
+            && let Some(reader) = self.reader.as_mut()
+        {
+            reader.emitted = reader.emitted.saturating_sub(held.len());
+        }
+    }
+
+    fn forward_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
+        let len = chunk.len().min(self.remaining);
+        if len == 0 {
+            return None;
+        }
+        let visible = if len == self.remaining {
+            // Keep HTTP/1 from ending the body before the producer's terminal
+            // status is polled; only the final byte remains outstanding.
+            self.held_last = Some(chunk.slice(len - 1..len));
+            len - 1
+        } else {
+            len
+        };
+        self.remaining -= visible;
+        self.emitted += visible;
+        (visible > 0).then(|| chunk.slice(..visible))
+    }
+}
+
+impl<R: AsyncRead + Unpin> GetObjectChunkReaderStream<R> {
+    fn poll_terminal(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, S3StdError>>> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let attribution_start = is_get_output_handoff_attribution_enabled().then(std::time::Instant::now);
+        match reader.poll_read_chunk(cx, 0) {
+            Poll::Ready(Ok(_)) => {
+                self.reader = None;
+                if let Some(held) = self.held_last.take() {
+                    let remaining_before = self.remaining;
+                    self.remaining -= held.len();
+                    self.emitted += held.len();
+                    if let Some(start) = attribution_start {
+                        rustfs_io_metrics::record_get_object_reader_stream_poll(
+                            self.strategy,
+                            self.buffer_source,
+                            GET_READER_STREAM_POLL_READY_DATA,
+                            remaining_before,
+                            held.len(),
+                            start.elapsed().as_secs_f64(),
+                        );
+                    }
+                    Poll::Ready(Some(Ok(held)))
+                } else {
+                    Poll::Ready(None)
+                }
+            }
+            Poll::Ready(Err(err)) => {
+                self.reader = None;
+                self.held_last = None;
+                let error_class = classify_get_object_stream_read_error(&err);
+                record_get_object_reader_stream_failure(
+                    get_object_stream_failure_reason(error_class),
+                    error_class,
+                    self.strategy,
+                    self.buffer_source,
+                    self.expected,
+                    self.emitted,
+                    self.remaining,
+                );
+                Poll::Ready(Some(Err(Box::new(err) as S3StdError)))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -2588,58 +2660,35 @@ impl<R: AsyncRead + Unpin> futures::Stream for GetObjectChunkReaderStream<R> {
         let poll_start = attribution_enabled.then(std::time::Instant::now);
 
         if let Some(chunk) = this.primed_chunk.take() {
-            let len = chunk.len().min(this.remaining);
-            let chunk = if len < chunk.len() { chunk.slice(..len) } else { chunk };
-            this.remaining -= chunk.len();
-            this.emitted += chunk.len();
-            if attribution_enabled {
-                rustfs_io_metrics::record_get_object_reader_stream_poll(
-                    this.strategy,
-                    this.buffer_source,
-                    GET_READER_STREAM_POLL_READY_DATA,
-                    remaining_before,
-                    chunk.len(),
-                    poll_start.map_or(0.0, |start| start.elapsed().as_secs_f64()),
-                );
+            if let Some(chunk) = this.forward_chunk(chunk) {
+                if attribution_enabled {
+                    rustfs_io_metrics::record_get_object_reader_stream_poll(
+                        this.strategy,
+                        this.buffer_source,
+                        GET_READER_STREAM_POLL_READY_DATA,
+                        remaining_before,
+                        chunk.len(),
+                        poll_start.map_or(0.0, |start| start.elapsed().as_secs_f64()),
+                    );
+                }
+                return Poll::Ready(Some(Ok(chunk)));
             }
-            return Poll::Ready(Some(Ok(chunk)));
+        }
+
+        if this.reader.is_some() && (this.remaining == 0 || (this.remaining == 1 && this.held_last.is_some())) {
+            return this.poll_terminal(cx);
         }
 
         let Some(reader) = this.reader.as_mut() else {
             return Poll::Ready(None);
         };
-
-        if this.remaining == 0 {
-            return match reader.poll_read_chunk(cx, 0) {
-                Poll::Ready(Ok(_)) => {
-                    this.reader = None;
-                    Poll::Ready(None)
-                }
-                Poll::Ready(Err(err)) => {
-                    this.reader = None;
-                    let error_class = classify_get_object_stream_read_error(&err);
-                    record_get_object_reader_stream_failure(
-                        get_object_stream_failure_reason(error_class),
-                        error_class,
-                        this.strategy,
-                        this.buffer_source,
-                        this.expected,
-                        this.emitted,
-                        this.remaining,
-                    );
-                    Poll::Ready(Some(Err(Box::new(err) as S3StdError)))
-                }
-                Poll::Pending => Poll::Pending,
-            };
-        }
-
         let result: Poll<Option<Self::Item>> = match reader.poll_read_chunk(cx, this.remaining) {
             Poll::Ready(Ok(Some(bytes))) if !bytes.is_empty() => {
-                let len = bytes.len().min(this.remaining);
-                let bytes = if len < bytes.len() { bytes.slice(..len) } else { bytes };
-                this.remaining -= bytes.len();
-                this.emitted += bytes.len();
-                Poll::Ready(Some(Ok(bytes)))
+                if let Some(bytes) = this.forward_chunk(bytes) {
+                    Poll::Ready(Some(Ok(bytes)))
+                } else {
+                    return this.poll_terminal(cx);
+                }
             }
             Poll::Ready(Ok(_)) => {
                 this.reader = None;
@@ -3627,6 +3676,7 @@ impl DefaultObjectUsecase {
             let stream = GetObjectChunkReaderStream {
                 reader: Some(reader),
                 primed_chunk,
+                held_last: None,
                 strategy: stream_strategy.as_str(),
                 buffer_source,
                 remaining: expected,
