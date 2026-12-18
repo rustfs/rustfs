@@ -450,6 +450,39 @@ class AwsCliDriver:
         help_raw = subprocess.check_output([aws_bin, "s3vectors", "help"], text=True, env={**os.environ, "AWS_PAGER": ""})
         help_clean = re.sub(r".\x08", "", help_raw)
         self.cli_subcommands = set(re.findall(r"^\s+[+o*]\s+(?:o\s+)?([a-z0-9-]+)\s*$", help_clean, re.MULTILINE))
+        self._subcommand_help_cache: dict[str, str] = {}
+
+    def _subcommand_help(self, sub: str) -> str:
+        cached = self._subcommand_help_cache.get(sub)
+        if cached is None:
+            raw = subprocess.check_output(
+                [self.aws_bin, "s3vectors", sub, "help"],
+                text=True,
+                env={**os.environ, "AWS_PAGER": ""},
+            )
+            cached = re.sub(r".\x08", "", raw)
+            self._subcommand_help_cache[sub] = cached
+        return cached
+
+    def _subcommand_supports_params(self, sub: str, params: dict[str, Any]) -> bool:
+        if sub not in self.cli_subcommands:
+            return False
+        checked_fields: list[tuple[str, str]] = [
+            ("queryTexts", "--query-texts"),
+            ("returnScores", "--return-scores"),
+            ("queryMode", "--query-mode"),
+            ("defaultIndexMode", "--default-index-mode"),
+            ("indexMode", "--index-mode"),
+        ]
+        needed_tokens: list[str] = [
+            cli_flag for field_name, cli_flag in checked_fields if field_name in params
+        ]
+        if "textSearchConfigurations" in json.dumps(params):
+            needed_tokens.append("textSearchConfigurations")
+        if not needed_tokens:
+            return True
+        sub_help = self._subcommand_help(sub)
+        return all(token in sub_help for token in needed_tokens)
 
     def describe_driver(self) -> dict[str, Any]:
         supported = sorted(op for op in ACTIVE_OPERATIONS if camel_to_kebab(op) in self.cli_subcommands)
@@ -462,12 +495,9 @@ class AwsCliDriver:
 
     def call(self, operation: str, params: dict[str, Any]) -> S3VectorsResponse:
         sub = camel_to_kebab(operation)
-        # Newer d35cf006 fields (queryTexts, returnScores, textSearchConfigurations, defaultIndexMode)
-        # may not exist in older bundled AWS CLI models; fall back to SigV4 wire when requested.
-        uses_newer_d35cf_fields = any(
-            k in params for k in ("queryTexts", "returnScores", "queryMode", "defaultIndexMode", "indexMode")
-        ) or ("textSearchConfigurations" in json.dumps(params))
-        if sub not in self.cli_subcommands or uses_newer_d35cf_fields:
+        # Check cached `aws s3vectors <sub> help` so CLIs bundling botocore >= d35cf006 execute natively
+        # and only older CLIs lacking newer d35cf006 fields fall back (when `--allow-wire-fallback` is set).
+        if not self._subcommand_supports_params(sub, params):
             if self._allow_fallback:
                 return self._fallback.call(operation, params)
             raise RuntimeError(f"AWS CLI ({self.version}) does not natively model {operation} / d35cf006 fields")
@@ -485,8 +515,7 @@ class AwsCliDriver:
         if self._fallback.session_token:
             env["AWS_SESSION_TOKEN"] = self._fallback.session_token
 
-        # Avoid AWS CLI's automatic paginator swallowing `nextToken` / `maxResults` by invoking
-        # `--no-paginate` when explicit `maxResults` or `nextToken` are tested!
+        # Avoid AWS CLI's automatic paginator swallowing `nextToken` / `maxResults` across all 4 paginators.
         cmd = [
             self.aws_bin,
             "s3vectors",
@@ -499,7 +528,7 @@ class AwsCliDriver:
             "--output",
             "json",
         ]
-        if operation in ("ListVectorBuckets", "ListIndexes", "ListVectors"):
+        if operation in ("ListVectorBuckets", "ListIndexes", "ListVectors", "QueryVectors"):
             cmd.append("--no-paginate")
         cmd.extend(["--cli-input-json", json.dumps(params)])
 
@@ -841,6 +870,12 @@ def run_self_test() -> dict[str, Any]:
     assert below_dec * per_rec < SIXTY_MB_DECIMAL_BYTES < (below_dec + 1) * per_rec
     assert below_bin * per_rec < SIXTY_MIB_BINARY_BYTES < (below_bin + 1) * per_rec
 
+    # Verify CLI arg parser BooleanOptionalAction supports both `--allow-wire-fallback` and `--no-allow-wire-fallback`.
+    p = build_arg_parser()
+    assert p.parse_args([]).allow_wire_fallback is True
+    assert p.parse_args(["--allow-wire-fallback"]).allow_wire_fallback is True
+    assert p.parse_args(["--no-allow-wire-fallback"]).allow_wire_fallback is False
+
     return {
         "self_test": "passed",
         "generator_version": DATASET_GENERATOR_VERSION,
@@ -865,12 +900,17 @@ def build_driver(name: str, wire: SigV4Driver, allow_fallback: bool) -> Any:
     raise ValueError(f"Unknown driver {name}")
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--self-test", action="store_true", help="Run offline deterministic generator & boundary self-tests")
     parser.add_argument("--target", choices=("rustfs", "aws", "dual"), default="rustfs")
     parser.add_argument("--driver", choices=("sigv4", "boto3", "aws-cli"), default="sigv4")
-    parser.add_argument("--allow-wire-fallback", action="store_true", default=True)
+    parser.add_argument(
+        "--allow-wire-fallback",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Allow SigV4 wire fallback when an older installed boto3/aws-cli lacks newer d35cf006 ops/fields",
+    )
     parser.add_argument("--rustfs-endpoint", default=os.environ.get("RUSTFS_ENDPOINT"))
     parser.add_argument("--rustfs-binary", help="Optional path to rustfs binary to spawn locally")
     parser.add_argument("--rustfs-region", default=os.environ.get("RUSTFS_REGION", "us-east-1"))
@@ -880,6 +920,11 @@ def main() -> int:
     parser.add_argument("--aws-endpoint", default=os.environ.get("RUSTFS_S3VECTORS_COMPAT_AWS_ENDPOINT_URL"))
     parser.add_argument("--list-vectors-profile", choices=("none", "1mib", "60mb", "all"), default="1mib")
     parser.add_argument("--output-json", help="Optional file path to write JSON compatibility report")
+    return parser
+
+
+def main() -> int:
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     if args.self_test:

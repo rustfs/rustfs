@@ -725,7 +725,7 @@ pub(crate) async fn execute_list_vectors_boundary_suite(target: &CompatTarget) -
             "Issue #3557 PR 10 replaces current serialized-JSON 1 MiB accumulation with bounded-memory 60 MB processed-dataset metering while preserving column projection, segment stride, dynamic maxResults, and snapshot isolation.".to_owned(),
         ],
         pending_aws_live_confirmation_for_pr10: vec![
-            "60 MB threshold unit on live AWS: decimal 60,000,000 B (612 x 98,083 B records) vs binary 60 MiB / 62,914,560 B (642 x 98,083 B records) — probed by `pr10_sixty_mb_boundary_specs` cases 2 & 3.".to_owned(),
+            "60 MB threshold unit on live AWS: decimal 60,000,000 B (612 x 98,090 B records) vs binary 60 MiB / 62,914,560 B (642 x 98,090 B records) — probed by `pr10_sixty_mb_boundary_specs` cases 2 & 3.".to_owned(),
             "Key-only projection (`returnData=false, returnMetadata=false, maxResults=1000`) over > 60 MB raw stored metadata on live AWS: whether unprojected metadata/vector columns count toward the 60 MB processed-dataset budget or only projected columns + response payload cap apply.".to_owned(),
             "16-segment (`segmentCount=16`) scan over > 60 MB total index (~3.93 MiB/segment): whether live AWS charges 60 MB per segment output/take or across underlying table scan.".to_owned(),
         ],
@@ -740,6 +740,27 @@ pub(crate) async fn execute_list_vectors_boundary_suite(target: &CompatTarget) -
         segmented_sweeps,
         pr10_sixty_mb_boundary_specs: build_pr10_sixty_mb_boundary_specs(),
         findings,
+    }
+}
+
+fn assert_run_sample_matches_committed(expected: &ListVectorsRunSample, actual: &ListVectorsRunSample) {
+    assert_eq!(expected.case_id, actual.case_id);
+    assert_eq!(expected.dataset_id, actual.dataset_id);
+    assert_eq!(expected.request, actual.request);
+    assert_eq!(expected.total_pages, actual.total_pages);
+    assert_eq!(expected.total_items, actual.total_items);
+    assert_eq!(expected.unique_keys, actual.unique_keys);
+    assert_eq!(expected.pages.len(), actual.pages.len());
+    for (ep, ap) in expected.pages.iter().zip(&actual.pages) {
+        assert_eq!(ep.page_index, ap.page_index);
+        assert_eq!(ep.requested_max_results, ap.requested_max_results);
+        assert_eq!(ep.item_count, ap.item_count);
+        assert_eq!(ep.first_key, ap.first_key);
+        assert_eq!(ep.last_key, ap.last_key);
+        assert_eq!(ep.serialized_vectors_json_bytes, ap.serialized_vectors_json_bytes);
+        assert_eq!(ep.raw_logical_dataset_bytes, ap.raw_logical_dataset_bytes);
+        assert_eq!(ep.projected_raw_column_bytes, ap.projected_raw_column_bytes);
+        assert_eq!(ep.has_next_token, ap.has_next_token);
     }
 }
 
@@ -852,36 +873,45 @@ fn vector_compat_list_vectors_boundary_samples_verify_metering_and_match_pr10_fi
                 return;
             }
 
-            // Verify committed PR 10 fixture matches deterministic report (ignoring volatile wire_response_body_bytes token length jitter if any).
+            // Verify committed PR 10 fixture matches deterministic report across every section
+            // (ignoring only volatile `wire_response_body_bytes` token length jitter if any).
             let fixture_bytes = include_bytes!("../fixtures/list_vectors_pagination_samples.json");
             let committed: ListVectorsBoundaryReport =
                 serde_json::from_slice(fixture_bytes).expect("valid committed ListVectors boundary fixture JSON");
             assert_eq!(committed.manifest, report.manifest);
+            assert_eq!(committed.target, report.target);
             assert_eq!(committed.pr10_sixty_mb_boundary_specs, report.pr10_sixty_mb_boundary_specs);
+            assert_eq!(committed.findings, report.findings);
+
             assert_eq!(committed.projection_matrix.len(), report.projection_matrix.len());
             for (expected, actual) in committed.projection_matrix.iter().zip(&report.projection_matrix) {
-                assert_eq!(expected.case_id, actual.case_id);
-                assert_eq!(expected.total_pages, actual.total_pages);
-                assert_eq!(expected.total_items, actual.total_items);
-                for (ep, ap) in expected.pages.iter().zip(&actual.pages) {
-                    assert_eq!(ep.item_count, ap.item_count);
-                    assert_eq!(ep.first_key, ap.first_key);
-                    assert_eq!(ep.last_key, ap.last_key);
-                    assert_eq!(ep.serialized_vectors_json_bytes, ap.serialized_vectors_json_bytes);
-                    assert_eq!(ep.raw_logical_dataset_bytes, ap.raw_logical_dataset_bytes);
-                    assert_eq!(ep.projected_raw_column_bytes, ap.projected_raw_column_bytes);
-                    assert_eq!(ep.has_next_token, ap.has_next_token);
-                }
+                assert_run_sample_matches_committed(expected, actual);
             }
+
+            assert_eq!(committed.single_byte_boundaries.len(), report.single_byte_boundaries.len());
             for (expected, actual) in committed.single_byte_boundaries.iter().zip(&report.single_byte_boundaries) {
-                assert_eq!(expected.case_id, actual.case_id);
-                assert_eq!(expected.total_pages, actual.total_pages);
-                for (ep, ap) in expected.pages.iter().zip(&actual.pages) {
-                    assert_eq!(ep.item_count, ap.item_count);
-                    assert_eq!(ep.first_key, ap.first_key);
-                    assert_eq!(ep.last_key, ap.last_key);
-                    assert_eq!(ep.serialized_vectors_json_bytes, ap.serialized_vectors_json_bytes);
-                    assert_eq!(ep.has_next_token, ap.has_next_token);
+                assert_run_sample_matches_committed(expected, actual);
+            }
+
+            assert_eq!(committed.max_results_and_dynamic.len(), report.max_results_and_dynamic.len());
+            for (expected, actual) in committed.max_results_and_dynamic.iter().zip(&report.max_results_and_dynamic) {
+                assert_run_sample_matches_committed(expected, actual);
+            }
+
+            assert_eq!(committed.segmented_sweeps.len(), report.segmented_sweeps.len());
+            for (es, asw) in committed.segmented_sweeps.iter().zip(&report.segmented_sweeps) {
+                assert_eq!(es.case_id, asw.case_id);
+                assert_eq!(es.dataset_id, asw.dataset_id);
+                assert_eq!(es.segment_count, asw.segment_count);
+                assert_eq!(es.return_data, asw.return_data);
+                assert_eq!(es.return_metadata, asw.return_metadata);
+                assert_eq!(es.max_results, asw.max_results);
+                assert_eq!(es.pairwise_disjoint, asw.pairwise_disjoint);
+                assert_eq!(es.union_matches_full_dataset, asw.union_matches_full_dataset);
+                assert_eq!(es.total_unique_keys, asw.total_unique_keys);
+                assert_eq!(es.segments.len(), asw.segments.len());
+                for (expected_seg, actual_seg) in es.segments.iter().zip(&asw.segments) {
+                    assert_run_sample_matches_committed(expected_seg, actual_seg);
                 }
             }
 

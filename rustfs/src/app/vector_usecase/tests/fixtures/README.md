@@ -56,19 +56,16 @@ Generated deterministically by `vector_compat_list_vectors_boundary_samples_veri
 
 ```bash
 # 1. Local RustFS SDK + SigV4 22-operation, authz/revocation/token-tampering, and ListVectors sample tests:
-CARGO_TARGET_DIR=/data/rustfs/.swarm-3557-group1/target-pr09 CARGO_BUILD_JOBS=6 \
-  cargo test -p rustfs --lib vector_compat_
+cargo test -p rustfs --lib vector_compat_
 
 # 2. Export / refresh ListVectors pagination boundary fixture JSON:
 RUSTFS_S3VECTORS_EXPORT_LIST_VECTORS_SAMPLES="$PWD/rustfs/src/app/vector_usecase/tests/fixtures/list_vectors_pagination_samples.json" \
-CARGO_TARGET_DIR=/data/rustfs/.swarm-3557-group1/target-pr09 CARGO_BUILD_JOBS=6 \
   cargo test -p rustfs --lib vector_compat_list_vectors_boundary_samples_verify_metering_and_match_pr10_fixture
 
 # 3. Dual-target (RustFS + Live AWS) execution in cargo test:
 RUSTFS_S3VECTORS_COMPAT_LIVE_AWS=1 \
 RUSTFS_S3VECTORS_COMPAT_AWS_REGION=us-east-1 \
 AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
-CARGO_TARGET_DIR=/data/rustfs/.swarm-3557-group1/target-pr09 CARGO_BUILD_JOBS=6 \
   cargo test -p rustfs --lib vector_compat_
 
 # 4. Python Boto3 / AWS CLI / SigV4 dual-target runner:

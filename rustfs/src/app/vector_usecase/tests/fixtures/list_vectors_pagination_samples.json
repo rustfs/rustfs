@@ -1731,7 +1731,7 @@
       "Issue #3557 PR 10 replaces current serialized-JSON 1 MiB accumulation with bounded-memory 60 MB processed-dataset metering while preserving column projection, segment stride, dynamic maxResults, and snapshot isolation."
     ],
     "pending_aws_live_confirmation_for_pr10": [
-      "60 MB threshold unit on live AWS: decimal 60,000,000 B (612 x 98,083 B records) vs binary 60 MiB / 62,914,560 B (642 x 98,083 B records) — probed by `pr10_sixty_mb_boundary_specs` cases 2 & 3.",
+      "60 MB threshold unit on live AWS: decimal 60,000,000 B (612 x 98,090 B records) vs binary 60 MiB / 62,914,560 B (642 x 98,090 B records) — probed by `pr10_sixty_mb_boundary_specs` cases 2 & 3.",
       "Key-only projection (`returnData=false, returnMetadata=false, maxResults=1000`) over > 60 MB raw stored metadata on live AWS: whether unprojected metadata/vector columns count toward the 60 MB processed-dataset budget or only projected columns + response payload cap apply.",
       "16-segment (`segmentCount=16`) scan over > 60 MB total index (~3.93 MiB/segment): whether live AWS charges 60 MB per segment output/take or across underlying table scan."
     ]
