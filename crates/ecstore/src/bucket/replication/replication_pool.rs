@@ -5654,6 +5654,8 @@ mod tests {
         let pending = PendingReplicationStatusWriteback {
             replication_generation: generation.clone(),
             replication_status_internal: Some(format!("{arn}=COMPLETED;")),
+            expected_target_statuses: HashMap::from([(arn.to_string(), ReplicationStatusType::Pending)]),
+            expected_resync_stamps: HashMap::new(),
             target_version_ledger: vec![(arn.to_string(), "target-assigned".to_string())],
             resync_stamps: Vec::new(),
             expired_retention_rejections: Vec::new(),

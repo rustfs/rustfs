@@ -737,6 +737,8 @@ mod tests {
                     invalid: false,
                 },
                 replication_status_internal: Some(format!("{arn}=COMPLETED;")),
+                expected_target_statuses: HashMap::from([(arn.clone(), ReplicationStatusType::Pending)]),
+                expected_resync_stamps: HashMap::from([(arn.clone(), Some("old-stamp".to_string()))]),
                 target_version_ledger: vec![(arn.clone(), "target-assigned".to_string())],
                 resync_stamps: vec![(arn.clone(), "2026-12-18T00:00:00Z;run-1".to_string())],
                 expired_retention_rejections: vec![(arn.clone(), "2026-12-19T00:00:00Z".to_string())],

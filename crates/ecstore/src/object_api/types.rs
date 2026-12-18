@@ -1568,11 +1568,24 @@ pub struct ObjectOptions {
     pub decommission_capacity_admission: Option<Arc<crate::store::ECStore>>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ReplicationWritebackStateExpectation {
+    /// Per-target replication statuses that were stored before the attempt.
+    pub(crate) target_statuses: HashMap<String, ReplicationStatusType>,
+    /// Pre-attempt resync stamp for each target whose stamp the writeback sets.
+    /// `None` means the stamp was absent.
+    pub(crate) resync_stamps: HashMap<String, Option<String>>,
+}
+
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)]
 pub struct ReplicationStatusWritebackCondition {
     pub(crate) expected_generation: ReplicationGenerationSnapshot,
     pub(crate) mode: ReplicationStatusWritebackMode,
+    /// When set, the writeback is rejected if same-generation commits changed
+    /// per-target statuses or the stamps it is about to overwrite.
+    pub(crate) expected_state: Option<ReplicationWritebackStateExpectation>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

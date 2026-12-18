@@ -54,7 +54,7 @@ use super::replication_resync_boundary::{RESYNC_META_FORMAT, RESYNC_META_VERSION
 use super::replication_storage_boundary::{
     EcstoreObjectOperations, GetObjectReader, HTTPPreconditions, HTTPRangeSpec, ObjectInfo, ObjectOptions, ObjectToDelete,
     ReplicationObjectIO, ReplicationStatusWritebackCondition, ReplicationStatusWritebackMode, ReplicationStorage,
-    StorageObjectInfoOrErr, WalkOptions,
+    ReplicationWritebackStateExpectation, StorageObjectInfoOrErr, WalkOptions,
 };
 #[cfg(test)]
 use super::replication_storage_boundary::{NamespaceLockFence, NamespaceLockSignalTestFence, ReplicationDeletedObject};
@@ -5295,6 +5295,11 @@ struct ReplicationStatusWriteback<'a> {
     /// `(arn, resync stamp)` for targets this attempt resynced.
     resync_stamps: &'a [(String, String)],
     expired_retention_rejections: &'a [(String, String)],
+    /// Pre-attempt target statuses that must remain current before a retained
+    /// pending writeback can overwrite them.
+    expected_target_statuses: Option<&'a HashMap<String, ReplicationStatusType>>,
+    /// Pre-attempt resync stamps for the target stamps this writeback sets.
+    expected_resync_stamps: Option<&'a HashMap<String, Option<String>>>,
 }
 
 /// Publish a worker's status with a storage-enforced compare-and-set token.
@@ -5312,6 +5317,8 @@ fn replication_status_writeback_options(
         target_version_ledger,
         resync_stamps,
         expired_retention_rejections,
+        expected_target_statuses,
+        expected_resync_stamps,
     } = writeback;
     let mut eval_metadata = HashMap::new();
     if let Some(status) = replication_internal {
@@ -5340,12 +5347,18 @@ fn replication_status_writeback_options(
             deadline.clone(),
         );
     }
+    let expected_state =
+        (expected_target_statuses.is_some() || expected_resync_stamps.is_some()).then(|| ReplicationWritebackStateExpectation {
+            target_statuses: expected_target_statuses.cloned().unwrap_or_default(),
+            resync_stamps: expected_resync_stamps.cloned().unwrap_or_default(),
+        });
     let mut write_opts = ObjectOptions {
         version_id: roi.version_id.map(|version_id| version_id.to_string()),
         eval_metadata: Some(eval_metadata),
         replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
             expected_generation: roi.replication_generation.clone(),
             mode,
+            expected_state,
         })),
         ..Default::default()
     };
@@ -5385,6 +5398,27 @@ fn persist_replication_state_if_current<'a, S: ReplicationStorage>(
     })
 }
 
+fn expected_pending_resync_stamps(
+    previous_state: &ReplicationState,
+    resync_stamps: &[(String, String)],
+) -> HashMap<String, Option<String>> {
+    let prefix = SUFFIX_REPLICATION_RESET_ARN_PREFIX;
+    let mut previous_stamps = HashMap::new();
+    for (key, value) in &previous_state.reset_statuses_map {
+        let rest = strip_internal_prefix_preserving_case(key).unwrap_or(key.as_str());
+        let arn = if rest.len() >= prefix.len() && rest.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) {
+            &rest[prefix.len()..]
+        } else {
+            rest
+        };
+        previous_stamps.insert(arn.to_string(), value.clone());
+    }
+    resync_stamps
+        .iter()
+        .map(|(arn, _)| (arn.clone(), previous_stamps.get(arn).cloned()))
+        .collect()
+}
+
 pub(crate) fn persist_pending_replication_status_writeback<'a, S: ReplicationStorage>(
     bucket: &'a str,
     object: &'a str,
@@ -5419,6 +5453,8 @@ pub(crate) fn persist_pending_replication_status_writeback<'a, S: ReplicationSto
             target_version_ledger: &pending.target_version_ledger,
             resync_stamps: &pending.resync_stamps,
             expired_retention_rejections: &pending.expired_retention_rejections,
+            expected_target_statuses: Some(&pending.expected_target_statuses),
+            expected_resync_stamps: Some(&pending.expected_resync_stamps),
         };
         let mut updated_info = oi.clone();
         match persist_replication_state_if_current(
@@ -5896,6 +5932,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                     target_version_ledger: &target_version_ledger,
                     resync_stamps: &resync_stamps,
                     expired_retention_rejections: &expired_retention_rejections,
+                    ..Default::default()
                 },
                 writeback_mode,
                 &mut object_info,
@@ -5924,6 +5961,12 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                         pending_status_writeback = Some(PendingReplicationStatusWriteback {
                             replication_generation: roi.replication_generation.clone(),
                             replication_status_internal: new_replication_internal.clone(),
+                            expected_target_statuses: if roi.replication_state.is_some() {
+                                previous_state.targets.clone()
+                            } else {
+                                roi.target_statuses.clone()
+                            },
+                            expected_resync_stamps: expected_pending_resync_stamps(&previous_state, &resync_stamps),
                             target_version_ledger: target_version_ledger.clone(),
                             resync_stamps: resync_stamps.clone(),
                             expired_retention_rejections: expired_retention_rejections.clone(),
@@ -7922,6 +7965,33 @@ mod tests {
                 .collect(),
         );
         state
+    }
+
+    #[test]
+    fn expected_pending_resync_stamps_normalizes_bare_and_internal_keys() {
+        let mut state = ReplicationState::default();
+        state.reset_statuses_map.insert("arn:a".to_string(), "old-a".to_string());
+        state.reset_statuses_map.insert(
+            format!(
+                "{}{}arn:b",
+                rustfs_utils::http::RUSTFS_INTERNAL_PREFIX,
+                SUFFIX_REPLICATION_RESET_ARN_PREFIX
+            ),
+            "old-b".to_string(),
+        );
+        let resync_stamps = vec![
+            ("arn:a".to_string(), "new-a".to_string()),
+            ("arn:b".to_string(), "new-b".to_string()),
+            ("arn:c".to_string(), "new-c".to_string()),
+        ];
+        assert_eq!(
+            expected_pending_resync_stamps(&state, &resync_stamps),
+            HashMap::from([
+                ("arn:a".to_string(), Some("old-a".to_string())),
+                ("arn:b".to_string(), Some("old-b".to_string())),
+                ("arn:c".to_string(), None),
+            ])
+        );
     }
 
     #[test]
@@ -11210,6 +11280,7 @@ mod tests {
             op_type: ReplicationType::Object,
             replication_status: ReplicationStatusType::Pending,
             replication_status_internal: Some(pending_status3),
+            replication_state: Some(source_info3.replication_state()),
             target_statuses: HashMap::from([(target3.arn.clone(), ReplicationStatusType::Pending)]),
             dsc: replicate_decision_for_admitted_targets(std::slice::from_ref(&target3.arn)),
             etag: Some(DRIFTED_ETAG.to_string()),
@@ -11240,6 +11311,11 @@ mod tests {
             pending_writeback.target_statuses.get(&target3.arn),
             Some(&ReplicationStatusType::Completed)
         );
+        assert_eq!(
+            pending_writeback.expected_target_statuses,
+            HashMap::from([(target3.arn.clone(), ReplicationStatusType::Pending)])
+        );
+        assert!(pending_writeback.expected_resync_stamps.is_empty());
         assert_eq!(
             pending_writeback.target_version_ledger,
             vec![(target3.arn.clone(), "target-assigned-v3".to_string())]

@@ -653,9 +653,48 @@ const EVENT_LIFECYCLE_TRANSITIONED_DELETE_CLEANUP_OWNER: &str = "lifecycle_trans
 const EVENT_LIFECYCLE_RESTORE_CLEANUP: &str = "lifecycle_restore_cleanup";
 const EVENT_DELETE_VERSION_QUORUM: &str = "delete_version_quorum";
 
+fn replication_resync_stamps(object_info: &ObjectInfo) -> Option<HashMap<String, String>> {
+    let prefix = rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX;
+    let mut stamps = HashMap::new();
+    for (key, value) in object_info.user_defined.iter() {
+        let Some(rest) = rustfs_utils::http::strip_internal_prefix_preserving_case(key) else {
+            continue;
+        };
+        if rest.len() < prefix.len() || !rest.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) {
+            continue;
+        }
+        let arn = &rest[prefix.len()..];
+        if let Some(existing) = stamps.get(arn)
+            && existing != value
+        {
+            return None;
+        }
+        stamps.insert(arn.to_string(), value.clone());
+    }
+    Some(stamps)
+}
+
 fn replication_status_writeback_is_current(object_info: &ObjectInfo, condition: &ReplicationStatusWritebackCondition) -> bool {
     let current = object_info.replication_generation_snapshot();
-    !condition.expected_generation.invalid && !current.invalid && current == condition.expected_generation
+    if condition.expected_generation.invalid || current.invalid || current != condition.expected_generation {
+        return false;
+    }
+    let Some(expected) = condition.expected_state.as_ref() else {
+        return true;
+    };
+    if object_info.replication_state().targets != expected.target_statuses {
+        return false;
+    }
+    if expected.resync_stamps.is_empty() {
+        return true;
+    }
+    let Some(current_stamps) = replication_resync_stamps(object_info) else {
+        return false;
+    };
+    expected
+        .resync_stamps
+        .iter()
+        .all(|(arn, expected)| current_stamps.get(arn) == expected.as_ref())
 }
 
 /// Merge storage-authored evaluated metadata without leaving compatibility
@@ -1325,6 +1364,65 @@ mod replication_status_writeback_tests {
                 ..Default::default()
             }
         ));
+    }
+
+    #[test]
+    fn replication_status_writeback_rejects_newer_same_generation_status_and_resync_stamp() {
+        let arn_a = "arn:target:a";
+        let arn_b = "arn:target:b";
+        let stamp_suffix = format!("{}{arn_a}", rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX);
+        let mut metadata = HashMap::new();
+        rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP, "same".to_string());
+        rustfs_utils::http::insert_str(
+            &mut metadata,
+            rustfs_utils::http::SUFFIX_REPLICATION_GENERATION,
+            Uuid::from_u128(1).to_string(),
+        );
+        rustfs_utils::http::insert_str(
+            &mut metadata,
+            rustfs_utils::http::SUFFIX_REPLICATION_STATUS,
+            format!("{arn_a}=PENDING;{arn_b}=PENDING;"),
+        );
+        rustfs_utils::http::insert_str(&mut metadata, &stamp_suffix, "old-stamp".to_string());
+        let object_info = ObjectInfo {
+            replication_status_internal: Some(format!("{arn_a}=PENDING;{arn_b}=PENDING;")),
+            user_defined: Arc::new(metadata),
+            ..Default::default()
+        };
+        let expected_generation = object_info.replication_generation_snapshot();
+        let expected_state = crate::object_api::ReplicationWritebackStateExpectation {
+            target_statuses: HashMap::from([
+                (arn_a.to_string(), ReplicationStatusType::Pending),
+                (arn_b.to_string(), ReplicationStatusType::Pending),
+            ]),
+            resync_stamps: HashMap::from([(arn_a.to_string(), Some("old-stamp".to_string())), (arn_b.to_string(), None)]),
+        };
+        let condition = ReplicationStatusWritebackCondition {
+            expected_generation: expected_generation.clone(),
+            expected_state: Some(expected_state.clone()),
+            ..Default::default()
+        };
+        assert!(replication_status_writeback_is_current(&object_info, &condition));
+
+        let mut status_changed = object_info.clone();
+        status_changed.replication_status_internal = Some(format!("{arn_a}=COMPLETED;{arn_b}=COMPLETED;"));
+        assert!(!replication_status_writeback_is_current(&status_changed, &condition));
+
+        let mut stamp_changed = object_info;
+        let mut metadata = (*stamp_changed.user_defined).clone();
+        rustfs_utils::http::insert_str(&mut metadata, &stamp_suffix, "new-stamp".to_string());
+        stamp_changed.user_defined = Arc::new(metadata);
+        assert!(!replication_status_writeback_is_current(&stamp_changed, &condition));
+
+        let reopened = ReplicationStatusWritebackCondition {
+            expected_generation,
+            expected_state: Some(expected_state),
+            ..Default::default()
+        };
+        let mut same_state = status_changed;
+        same_state.replication_status_internal = Some(format!("{arn_a}=PENDING;{arn_b}=PENDING;"));
+        same_state.user_defined = stamp_changed.user_defined;
+        assert!(!replication_status_writeback_is_current(&same_state, &reopened));
     }
 }
 
@@ -21300,6 +21398,7 @@ mod metadata_mutation_generation_tests {
                     replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
                         expected_generation: expected_generation.clone(),
                         mode: ReplicationStatusWritebackMode::ValidateOnly,
+                        expected_state: None,
                     })),
                     ..Default::default()
                 },
@@ -21537,6 +21636,227 @@ mod metadata_mutation_generation_tests {
     }
 
     #[tokio::test]
+    async fn replication_status_writeback_cas_rejects_newer_same_generation_status_and_resync_stamp_changes() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "replication-status-writeback-state-cas";
+        for disk in &disk_stores {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+        let generation = "2026-09-02T12:34:56.123456789+08:00[Asia/Shanghai]";
+        let mutation = Uuid::from_u128(9).to_string();
+        let arn_a = "arn:test:a";
+        let arn_b = "arn:test:b";
+        let stamp_suffix = format!("{}{arn_a}", rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX);
+        let initial_status = format!("{arn_a}=PENDING;{arn_b}=PENDING;");
+        let pending_status = format!("{arn_a}=COMPLETED;{arn_b}=PENDING;");
+        let completed_status = format!("{arn_a}=COMPLETED;{arn_b}=COMPLETED;");
+
+        async fn seed(
+            set_disks: &Arc<SetDisks>,
+            bucket: &str,
+            object: &str,
+            generation: &str,
+            mutation: &str,
+            status: &str,
+            stamp_suffix: &str,
+        ) -> crate::bucket::replication::ReplicationGenerationSnapshot {
+            let mut reader = PutObjReader::from_vec(format!("payload for {object}").into_bytes());
+            set_disks
+                .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+                .await
+                .expect("source object should be written");
+            let mut initial = replication_metadata(Some(generation), Some(mutation), status);
+            rustfs_utils::http::insert_str(&mut initial, stamp_suffix, "old-stamp".to_string());
+            set_disks
+                .put_object_metadata(
+                    bucket,
+                    object,
+                    &ObjectOptions {
+                        eval_metadata: Some(initial),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("initial replication state should be installed");
+            set_disks
+                .get_object_info(bucket, object, &ObjectOptions::default())
+                .await
+                .expect("initial replication state should be readable")
+                .replication_generation_snapshot()
+        }
+
+        let expected_state = || crate::object_api::ReplicationWritebackStateExpectation {
+            target_statuses: HashMap::from([
+                (arn_a.to_string(), ReplicationStatusType::Pending),
+                (arn_b.to_string(), ReplicationStatusType::Pending),
+            ]),
+            resync_stamps: HashMap::from([(arn_a.to_string(), Some("old-stamp".to_string())), (arn_b.to_string(), None)]),
+        };
+        let mut pending_metadata = HashMap::new();
+        rustfs_utils::http::insert_str(
+            &mut pending_metadata,
+            rustfs_utils::http::SUFFIX_REPLICATION_STATUS,
+            pending_status.clone(),
+        );
+        rustfs_utils::http::insert_str(&mut pending_metadata, &stamp_suffix, "new-stamp".to_string());
+
+        // Unchanged pre-attempt status and stamp let the retained verdict apply.
+        let applied_object = "pending-writeback-applies.txt";
+        let snapshot = seed(&set_disks, bucket, applied_object, generation, &mutation, &initial_status, &stamp_suffix).await;
+        let applied = set_disks
+            .put_object_metadata(
+                bucket,
+                applied_object,
+                &ObjectOptions {
+                    eval_metadata: Some(pending_metadata.clone()),
+                    replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                        expected_generation: snapshot,
+                        mode: ReplicationStatusWritebackMode::Update,
+                        expected_state: Some(expected_state()),
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("unchanged pre-attempt state must accept the pending writeback");
+        assert_eq!(applied.replication_status_internal.as_deref(), Some(pending_status.as_str()));
+        assert_eq!(
+            rustfs_utils::http::get_str(applied.user_defined.as_ref(), &stamp_suffix).as_deref(),
+            Some("new-stamp")
+        );
+
+        // A same-generation commit that advanced another target must win over the pending verdict.
+        let status_object = "pending-writeback-status-guard.txt";
+        let snapshot = seed(&set_disks, bucket, status_object, generation, &mutation, &initial_status, &stamp_suffix).await;
+        set_disks
+            .put_object_metadata(
+                bucket,
+                status_object,
+                &ObjectOptions {
+                    eval_metadata: Some(replication_metadata(None, None, &completed_status)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("same-generation status commit should succeed");
+        let rejected = set_disks
+            .put_object_metadata(
+                bucket,
+                status_object,
+                &ObjectOptions {
+                    eval_metadata: Some(pending_metadata.clone()),
+                    replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                        expected_generation: snapshot,
+                        mode: ReplicationStatusWritebackMode::Update,
+                        expected_state: Some(expected_state()),
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("pending writeback must not revert a newer same-generation target status");
+        assert!(matches!(rejected, Error::PreconditionFailed));
+        let current = set_disks
+            .get_object_info(bucket, status_object, &ObjectOptions::default())
+            .await
+            .expect("newer status should remain readable");
+        assert_eq!(current.replication_status_internal.as_deref(), Some(completed_status.as_str()));
+        assert_eq!(
+            rustfs_utils::http::get_str(current.user_defined.as_ref(), &stamp_suffix).as_deref(),
+            Some("old-stamp")
+        );
+
+        // A newer same-generation resync stamp must also reject the pending writeback.
+        let stamp_object = "pending-writeback-stamp-guard.txt";
+        let snapshot = seed(&set_disks, bucket, stamp_object, generation, &mutation, &initial_status, &stamp_suffix).await;
+        let mut newer_stamp = HashMap::new();
+        rustfs_utils::http::insert_str(&mut newer_stamp, &stamp_suffix, "newer-stamp".to_string());
+        set_disks
+            .put_object_metadata(
+                bucket,
+                stamp_object,
+                &ObjectOptions {
+                    eval_metadata: Some(newer_stamp),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("same-generation resync stamp commit should succeed");
+        let rejected = set_disks
+            .put_object_metadata(
+                bucket,
+                stamp_object,
+                &ObjectOptions {
+                    eval_metadata: Some(pending_metadata),
+                    replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                        expected_generation: snapshot,
+                        mode: ReplicationStatusWritebackMode::Update,
+                        expected_state: Some(expected_state()),
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("pending writeback must not overwrite a newer same-generation resync stamp");
+        assert!(matches!(rejected, Error::PreconditionFailed));
+        let current = set_disks
+            .get_object_info(bucket, stamp_object, &ObjectOptions::default())
+            .await
+            .expect("newer stamp should remain readable");
+        assert_eq!(current.replication_status_internal.as_deref(), Some(initial_status.as_str()));
+        assert_eq!(
+            rustfs_utils::http::get_str(current.user_defined.as_ref(), &stamp_suffix).as_deref(),
+            Some("newer-stamp")
+        );
+
+        // A non-offline FAILED verdict retained for replay must not overwrite a later COMPLETED commit.
+        let failed_object = "pending-writeback-failed-guard.txt";
+        let failed_initial = format!("{arn_a}=PENDING;");
+        let failed_pending = format!("{arn_a}=FAILED;");
+        let failed_completed = format!("{arn_a}=COMPLETED;");
+        let snapshot = seed(&set_disks, bucket, failed_object, generation, &mutation, &failed_initial, &stamp_suffix).await;
+        let failed_expected = || crate::object_api::ReplicationWritebackStateExpectation {
+            target_statuses: HashMap::from([(arn_a.to_string(), ReplicationStatusType::Pending)]),
+            resync_stamps: HashMap::new(),
+        };
+        set_disks
+            .put_object_metadata(
+                bucket,
+                failed_object,
+                &ObjectOptions {
+                    eval_metadata: Some(replication_metadata(None, None, &failed_completed)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("same-generation completed commit should succeed");
+        let mut failed_metadata = HashMap::new();
+        rustfs_utils::http::insert_str(&mut failed_metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS, failed_pending);
+        let rejected = set_disks
+            .put_object_metadata(
+                bucket,
+                failed_object,
+                &ObjectOptions {
+                    eval_metadata: Some(failed_metadata),
+                    replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                        expected_generation: snapshot,
+                        mode: ReplicationStatusWritebackMode::Update,
+                        expected_state: Some(failed_expected()),
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("a retained FAILED verdict must not overwrite a later COMPLETED commit");
+        assert!(matches!(rejected, Error::PreconditionFailed));
+        let current = set_disks
+            .get_object_info(bucket, failed_object, &ObjectOptions::default())
+            .await
+            .expect("newer completed status should remain readable");
+        assert_eq!(current.replication_status_internal.as_deref(), Some(failed_completed.as_str()));
+    }
+
+    #[tokio::test]
     async fn metadata_mutations_canonicalize_mixed_case_minio_generation_aliases() {
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
         let bucket = "replication-mixed-case-generation";
@@ -21753,6 +22073,7 @@ mod metadata_mutation_generation_tests {
                     replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
                         expected_generation: snapshot.clone(),
                         mode: ReplicationStatusWritebackMode::ValidateOnly,
+                        expected_state: None,
                     })),
                     ..Default::default()
                 },
@@ -21777,6 +22098,7 @@ mod metadata_mutation_generation_tests {
                     replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
                         expected_generation: stale,
                         mode: ReplicationStatusWritebackMode::ValidateOnly,
+                        expected_state: None,
                     })),
                     ..Default::default()
                 },
@@ -21795,6 +22117,7 @@ mod metadata_mutation_generation_tests {
                     replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
                         expected_generation: snapshot,
                         mode: ReplicationStatusWritebackMode::ValidateOnly,
+                        expected_state: None,
                     })),
                     ..Default::default()
                 },
@@ -21837,6 +22160,7 @@ mod metadata_mutation_generation_tests {
             replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
                 expected_generation: snapshot.clone(),
                 mode: ReplicationStatusWritebackMode::Update,
+                expected_state: None,
             })),
             ..Default::default()
         };
@@ -21867,6 +22191,7 @@ mod metadata_mutation_generation_tests {
             replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
                 expected_generation: snapshot,
                 mode: ReplicationStatusWritebackMode::Update,
+                expected_state: None,
             })),
             ..Default::default()
         };
@@ -21921,6 +22246,7 @@ mod metadata_mutation_generation_tests {
                         replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
                             expected_generation: expected_generation.clone(),
                             mode: ReplicationStatusWritebackMode::ValidateOnly,
+                            expected_state: None,
                         })),
                         ..Default::default()
                     },
@@ -21945,6 +22271,7 @@ mod metadata_mutation_generation_tests {
                         replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
                             expected_generation,
                             mode: ReplicationStatusWritebackMode::Update,
+                            expected_state: None,
                         })),
                         ..Default::default()
                     },

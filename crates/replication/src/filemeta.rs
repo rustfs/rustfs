@@ -627,6 +627,10 @@ pub struct PendingReplicationStatusWriteback {
     pub replication_generation: ReplicationGenerationSnapshot,
     #[serde(rename = "replicationStatusInternal", skip_serializing_if = "Option::is_none", default)]
     pub replication_status_internal: Option<String>,
+    #[serde(rename = "expectedTargetStatuses", skip_serializing_if = "HashMap::is_empty", default)]
+    pub expected_target_statuses: HashMap<String, ReplicationStatusType>,
+    #[serde(rename = "expectedResyncStamps", skip_serializing_if = "HashMap::is_empty", default)]
+    pub expected_resync_stamps: HashMap<String, Option<String>>,
     #[serde(rename = "targetVersionLedger", skip_serializing_if = "Vec::is_empty", default)]
     pub target_version_ledger: Vec<(String, String)>,
     #[serde(rename = "resyncStamps", skip_serializing_if = "Vec::is_empty", default)]
