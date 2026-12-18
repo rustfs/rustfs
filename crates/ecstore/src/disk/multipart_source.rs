@@ -1695,6 +1695,7 @@ fn decode_metadata<T: serde::de::DeserializeOwned>(metadata: &HashMap<String, St
 #[cfg(test)]
 mod multipart_proof_authority_tests {
     use super::*;
+    use crate::cluster::rpc::http_auth::with_test_rpc_secrets;
     use crate::layout::endpoints::{EndpointServerPools, PoolEndpoints};
 
     fn topology(remote_later_pool: bool) -> EndpointServerPools {
@@ -2706,6 +2707,83 @@ mod multipart_proof_authority_tests {
             |_| Err(DiskError::UnsupportedDisk),
         );
         assert!(matches!(result, Err(DiskError::UnsupportedDisk)));
+    }
+
+    const SIGNING_RPC_SECRET: &str = "rotation-signing-secret";
+    const ACCEPT_ONLY_RPC_SECRET: &str = "rotation-accept-only-secret";
+
+    fn issue_cluster_claim(
+        rpc_secret: &str,
+        round: MultipartRecoveryRound,
+        snapshot: MultipartSourceSnapshot,
+    ) -> MultipartSourceProof {
+        with_test_rpc_secrets(&[rpc_secret], || {
+            MultipartSourceProof::issue(
+                &ProofVerificationContext::RpcOnly,
+                MultipartProofKind::Claimed,
+                round.round,
+                Some(round),
+                snapshot,
+            )
+        })
+        .expect("cluster proof should issue")
+    }
+
+    #[test]
+    fn multipart_cluster_proof_accepts_signing_and_accept_only_rpc_secrets() {
+        let issue = |rpc_secret: &str| {
+            let (round, snapshot) = fixture();
+            issue_cluster_claim(rpc_secret, round, snapshot)
+        };
+        let verify = |rpc_secrets: &[&str], proof: &MultipartSourceProof| with_test_rpc_secrets(rpc_secrets, || proof.verify());
+        let rotating = [SIGNING_RPC_SECRET, ACCEPT_ONLY_RPC_SECRET];
+        let signed_with_accept_only = issue(ACCEPT_ONLY_RPC_SECRET);
+        assert!(matches!(signed_with_accept_only.authentication, ProofAuthentication::ClusterHmac(_)));
+
+        verify(&rotating, &issue(SIGNING_RPC_SECRET)).expect("signing secret must be accepted");
+        verify(&rotating, &signed_with_accept_only).expect("accept-only secret must be accepted");
+        assert!(verify(&rotating, &issue("rotation-unrelated-secret")).is_err());
+        assert!(
+            verify(&[SIGNING_RPC_SECRET], &signed_with_accept_only).is_err(),
+            "a proof signed with a secret that is no longer accepted must be rejected"
+        );
+
+        // A proof that already carries a cluster MAC is verified, never re-signed.
+        let mut wire = signed_with_accept_only.clone();
+        with_test_rpc_secrets(&rotating, || wire.prepare_wire()).expect("accepted proof should stay wire-ready");
+        assert_eq!(wire.authentication, signed_with_accept_only.authentication);
+    }
+
+    #[test]
+    fn multipart_cluster_certificate_accepts_proofs_signed_with_either_accepted_rpc_secret() {
+        let (round, snapshot) = fixture();
+        let disk_ids = (0..4).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+        let proofs = disk_ids
+            .iter()
+            .enumerate()
+            .map(|(slot, id)| {
+                let mut snapshot = snapshot.clone();
+                snapshot.disk_id = *id;
+                snapshot.physical_slot = slot;
+                // During a rolling rotation some nodes already sign with the new secret.
+                let rpc_secret = if slot % 2 == 0 {
+                    SIGNING_RPC_SECRET
+                } else {
+                    ACCEPT_ONLY_RPC_SECRET
+                };
+                issue_cluster_claim(rpc_secret, round.clone(), snapshot)
+            })
+            .collect();
+        let certificate = MultipartCertificate { round, disk_ids, proofs };
+        let verify =
+            |rpc_secrets: &[&str]| with_test_rpc_secrets(rpc_secrets, || certificate.verify(MultipartProofKind::Claimed, 4));
+
+        verify(&[SIGNING_RPC_SECRET, ACCEPT_ONLY_RPC_SECRET]).expect("a node that already rotated must accept both");
+        verify(&[ACCEPT_ONLY_RPC_SECRET, SIGNING_RPC_SECRET]).expect("a node that has not rotated yet must accept both");
+        assert!(
+            verify(&[SIGNING_RPC_SECRET]).is_err(),
+            "a persisted certificate stops verifying once one of its signing secrets is no longer accepted"
+        );
     }
 }
 
