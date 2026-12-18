@@ -5353,7 +5353,11 @@ impl ECStore {
                 )
                 .await;
             if let Err(err) = &result {
-                self.ctx.pool_space_cache.forget_after_write_error(idx, target_set_idx, err);
+                self.ctx.pool_space_cache.forget_after_write_error(
+                    super::rebalance::pool_space_id(&self.pools[idx]),
+                    target_set_idx,
+                    err,
+                );
             }
             transition_opts.no_lock = request_opts.no_lock;
             let result = enqueue_transition_after_write(self, result, LcEventSrc::S3PutObject, &transition_opts).await;

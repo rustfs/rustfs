@@ -739,7 +739,10 @@ impl ECStore {
                 .await;
             let res = self
                 .run_decommission_capacity_temporary_mutation(idx, capacity_owner, None, || async {
-                    self.pools[idx].new_multipart_upload(bucket, object, &opts).await
+                    self.pools[idx]
+                        .new_multipart_upload(bucket, object, &opts)
+                        .await
+                        .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
                 })
                 .await?;
             return Ok((res, idx, opts.expected_bucket_incarnation_id));
@@ -774,7 +777,12 @@ impl ECStore {
                         &lock_object,
                         object,
                         opts,
-                        |opts| async move { self.pools[idx].new_multipart_upload(bucket, object, &opts).await },
+                        |opts| async move {
+                            self.pools[idx]
+                                .new_multipart_upload(bucket, object, &opts)
+                                .await
+                                .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
+                        },
                     )
                     .await?;
                 return Ok((res, idx, expected_bucket_incarnation_id));
@@ -797,13 +805,21 @@ impl ECStore {
                 idx,
                 DecommissionCapacityOwner::from_options(&opts),
                 None,
-                || async { self.pools[idx].new_multipart_upload(bucket, object, &opts).await },
+                || async {
+                    self.pools[idx]
+                        .new_multipart_upload(bucket, object, &opts)
+                        .await
+                        .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
+                },
             )
             .await?
         } else {
             let lock_object = encode_dir_object(object);
             self.run_external_decommission_capacity_object_mutation(idx, bucket, &lock_object, object, opts, |opts| async move {
-                self.pools[idx].new_multipart_upload(bucket, object, &opts).await
+                self.pools[idx]
+                    .new_multipart_upload(bucket, object, &opts)
+                    .await
+                    .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
             })
             .await?
         };
@@ -908,6 +924,7 @@ impl ECStore {
             },
         )
         .await
+        .inspect_err(|err| self.forget_pool_space_after_write_error(target_pool_idx, object, err))
     }
 
     /// Observe active upload metadata and its recorded owner from the same storage snapshot.
@@ -1606,7 +1623,8 @@ impl ECStore {
                             .await
                     },
                 )
-                .await;
+                .await
+                .inspect_err(|err| self.forget_pool_space_after_write_error(target_pool_idx, object, err));
             drop(publication_guard);
             transition_opts.no_lock = request_opts.no_lock;
             let result =

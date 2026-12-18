@@ -321,6 +321,13 @@ enum LatestObjectInfoPolicy {
     ReplicationProxy,
 }
 
+/// Identifies a pool in the pool-space cache by its `Sets` object rather than
+/// its index. A hot reload that removes a pool shifts the indices of the pools
+/// after it, and the old and new stores briefly place writes side by side.
+pub(super) fn pool_space_id(pool: &Arc<crate::core::sets::Sets>) -> usize {
+    Arc::as_ptr(pool) as usize
+}
+
 impl ECStore {
     #[instrument(level = "debug", skip(self))]
     pub(super) async fn delete_all(&self, bucket: &str, prefix: &str) -> Result<()> {
@@ -598,7 +605,8 @@ impl ECStore {
 
             let set = pool.get_disks_by_key(object);
             let set_idx = set.set_index;
-            let disk_infos = if let Some(cached) = self.ctx.pool_space_cache.get(topology_generation, idx, set_idx) {
+            let pool_id = pool_space_id(pool);
+            let disk_infos = if let Some(cached) = self.ctx.pool_space_cache.get(topology_generation, pool_id, set_idx) {
                 cached
             } else {
                 let read_started = std::time::Instant::now();
@@ -611,7 +619,7 @@ impl ECStore {
                 if !fetched.is_empty() && all_present_healthy {
                     self.ctx
                         .pool_space_cache
-                        .insert(topology_generation, idx, set_idx, fetched.clone(), read_started);
+                        .insert(topology_generation, pool_id, set_idx, fetched.clone(), read_started);
                 }
                 fetched
             };
@@ -637,7 +645,7 @@ impl ECStore {
         if let Some(pool) = self.pools.get(pool_idx) {
             self.ctx
                 .pool_space_cache
-                .forget_after_write_error(pool_idx, pool.get_disks_by_key(object).set_index, err);
+                .forget_after_write_error(pool_space_id(pool), pool.get_disks_by_key(object).set_index, err);
         }
     }
 
@@ -3830,7 +3838,9 @@ mod pool_space_cache_tests {
         for (pool_idx, pool) in store.pools.iter().enumerate() {
             let set_idx = pool.get_disks_by_key(object).set_index;
             assert!(
-                cache.get_with_ttl(generation, pool_idx, set_idx, NO_EXPIRY).is_some(),
+                cache
+                    .get_with_ttl(generation, pool_space_id(pool), set_idx, NO_EXPIRY)
+                    .is_some(),
                 "placement must cache the space it read from pool {pool_idx}"
             );
         }
@@ -3848,7 +3858,8 @@ mod pool_space_cache_tests {
         let generation = store.ctx.topology_generation();
         let cache = &store.ctx.pool_space_cache;
         let set_idx = |pool_idx: usize| store.pools[pool_idx].get_disks_by_key(object).set_index;
-        let cached = |pool_idx: usize| cache.get_with_ttl(generation, pool_idx, set_idx(pool_idx), NO_EXPIRY);
+        let cached =
+            |pool_idx: usize| cache.get_with_ttl(generation, pool_space_id(&store.pools[pool_idx]), set_idx(pool_idx), NO_EXPIRY);
 
         assert!(store.get_available_pool_idx(bucket, object, 4).await.is_some());
         assert!(cached(0).is_some() && cached(1).is_some(), "placement must cache both pools");

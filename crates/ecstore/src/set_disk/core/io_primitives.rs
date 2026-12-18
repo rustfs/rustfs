@@ -9017,31 +9017,37 @@ pub(in crate::set_disk) mod cleanup_fault_injection {
 ///
 /// This entire module is `#[cfg(test)]`, so it never compiles into production.
 /// The registry is keyed by object name because the disk mutations happen in
-/// spawned fan-out tasks; each test uses a unique object and clears the
-/// registry through the returned guard.
+/// spawned fan-out tasks. Each test uses a unique object, and its guard removes
+/// only its own registration, so tests running in parallel do not disturb
+/// each other's faults.
 #[cfg(test)]
 pub(crate) mod rename_fault_injection {
     use super::DiskError;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    #[derive(Default)]
-    struct FaultState {
-        object: Option<String>,
-        fail_indices: Vec<usize>,
+    /// Failing disk indices per object, with the id of the guard that set them.
+    type Faults = HashMap<String, (u64, Vec<usize>)>;
+
+    fn state() -> &'static Mutex<Faults> {
+        static STATE: OnceLock<Mutex<Faults>> = OnceLock::new();
+        STATE.get_or_init(Mutex::default)
     }
 
-    fn state() -> &'static Mutex<FaultState> {
-        static STATE: OnceLock<Mutex<FaultState>> = OnceLock::new();
-        STATE.get_or_init(|| Mutex::new(FaultState::default()))
+    /// Guard that removes its object's fault on drop, unless a later guard
+    /// replaced it.
+    pub struct FaultGuard {
+        object: String,
+        id: u64,
     }
-
-    /// Guard that clears the fault registry on drop.
-    pub struct FaultGuard;
 
     impl Drop for FaultGuard {
         fn drop(&mut self) {
-            if let Ok(mut s) = state().lock() {
-                *s = FaultState::default();
+            if let Ok(mut faults) = state().lock()
+                && faults.get(&self.object).is_some_and(|(id, _)| *id == self.id)
+            {
+                faults.remove(&self.object);
             }
         }
     }
@@ -9050,20 +9056,24 @@ pub(crate) mod rename_fault_injection {
     /// fail with a transient error, until the returned guard is dropped.
     #[must_use]
     pub fn fail_rename_on(object: &str, indices: &[usize]) -> FaultGuard {
-        let mut s = state().lock().expect("rename fault registry poisoned");
-        s.object = Some(object.to_string());
-        s.fail_indices = indices.to_vec();
-        FaultGuard
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        state()
+            .lock()
+            .expect("rename fault registry poisoned")
+            .insert(object.to_string(), (id, indices.to_vec()));
+        FaultGuard {
+            object: object.to_string(),
+            id,
+        }
     }
 
     pub(super) fn injected_error(object: &str, disk_index: usize) -> Option<DiskError> {
-        let s = state().lock().expect("rename fault registry poisoned");
-        match &s.object {
-            Some(target) if target == object && s.fail_indices.contains(&disk_index) => {
-                Some(DiskError::other("injected rename failure (test-only)"))
-            }
-            _ => None,
-        }
+        let faults = state().lock().expect("rename fault registry poisoned");
+        faults
+            .get(object)
+            .is_some_and(|(_, indices)| indices.contains(&disk_index))
+            .then(|| DiskError::other("injected rename failure (test-only)"))
     }
 }
 

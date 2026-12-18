@@ -82,18 +82,23 @@ pub(crate) const SCANNER_PUBLICATION_LEASE_TTL: std::time::Duration = std::time:
 
 const POOL_SPACE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 const POOL_SPACE_CACHE_MAX_ENTRIES: usize = 1024;
-/// How long after a failed write a set's reading is not cached again. Drives
-/// keep their own 2 s capacity cache and refresh it on the first read after it
-/// expires, so readings taken in this window can still predate the failure.
-/// Placements in the window read the set's drives themselves, which also
-/// triggers that refresh.
+/// How long after a failed write a reading of that set that starts is not
+/// cached. Drives keep their own 2 s capacity cache and refresh it on the first
+/// read after it expires, so readings started in this window can still predate
+/// the failure. Placements in the window read the set's drives themselves,
+/// which also triggers that refresh.
 const POOL_SPACE_RECACHE_HOLD_OFF: std::time::Duration = std::time::Duration::from_secs(4);
 
 type PoolSpaceCacheKey = (u64, usize, usize);
 type PoolSpaceCacheEntry = (std::time::Instant, Vec<Option<crate::disk::DiskInfo>>);
 
 /// Bounded short-TTL cache of healthy set-level `DiskInfo` vectors for multi-pool
-/// write placement, automatically scoped by topology hot-reload generation.
+/// write placement, scoped by topology hot-reload generation.
+///
+/// Pools are identified by a caller-chosen `pool_id` that must stay unique for
+/// as long as the pool's object is alive (the store uses the address of its
+/// `Sets`), not by pool index: a hot reload that removes a pool shifts the
+/// indices of later pools while the old and new stores briefly run together.
 #[derive(Debug, Default)]
 pub(crate) struct PoolSpaceDiskInfoCache {
     state: parking_lot::RwLock<PoolSpaceCacheState>,
@@ -102,53 +107,41 @@ pub(crate) struct PoolSpaceDiskInfoCache {
 #[derive(Debug, Default)]
 struct PoolSpaceCacheState {
     entries: HashMap<PoolSpaceCacheKey, PoolSpaceCacheEntry>,
-    /// When a failed write last dropped each set's reading, keyed by (pool, set).
+    /// When a failed write last dropped each set's reading, keyed by (pool id, set).
     failed_at: HashMap<(usize, usize), std::time::Instant>,
 }
 
 impl PoolSpaceDiskInfoCache {
-    pub(crate) fn get(&self, generation: u64, pool_idx: usize, set_idx: usize) -> Option<Vec<Option<crate::disk::DiskInfo>>> {
-        self.get_with_ttl(generation, pool_idx, set_idx, POOL_SPACE_CACHE_TTL)
+    pub(crate) fn get(&self, generation: u64, pool_id: usize, set_idx: usize) -> Option<Vec<Option<crate::disk::DiskInfo>>> {
+        self.get_with_ttl(generation, pool_id, set_idx, POOL_SPACE_CACHE_TTL)
     }
 
     pub(crate) fn get_with_ttl(
         &self,
         generation: u64,
-        pool_idx: usize,
+        pool_id: usize,
         set_idx: usize,
         ttl: std::time::Duration,
     ) -> Option<Vec<Option<crate::disk::DiskInfo>>> {
         let state = self.state.read();
-        let (cached_at, infos) = state.entries.get(&(generation, pool_idx, set_idx))?;
+        let (cached_at, infos) = state.entries.get(&(generation, pool_id, set_idx))?;
         (cached_at.elapsed() < ttl).then(|| infos.clone())
     }
 
     /// Cache a reading of the set's drives that started at `read_started`,
-    /// unless a failed write dropped this set's reading after the reading
-    /// started or within `POOL_SPACE_RECACHE_HOLD_OFF` before now.
+    /// unless it started before `POOL_SPACE_RECACHE_HOLD_OFF` had passed since
+    /// a failed write last dropped this set's reading.
     pub(crate) fn insert(
         &self,
         generation: u64,
-        pool_idx: usize,
+        pool_id: usize,
         set_idx: usize,
         infos: Vec<Option<crate::disk::DiskInfo>>,
         read_started: std::time::Instant,
-    ) {
-        self.insert_at(generation, pool_idx, set_idx, infos, read_started, std::time::Instant::now());
-    }
-
-    fn insert_at(
-        &self,
-        generation: u64,
-        pool_idx: usize,
-        set_idx: usize,
-        infos: Vec<Option<crate::disk::DiskInfo>>,
-        read_started: std::time::Instant,
-        now: std::time::Instant,
     ) {
         let mut state = self.state.write();
-        if let Some(&failed_at) = state.failed_at.get(&(pool_idx, set_idx))
-            && (failed_at >= read_started || now.saturating_duration_since(failed_at) < POOL_SPACE_RECACHE_HOLD_OFF)
+        if let Some(&failed_at) = state.failed_at.get(&(pool_id, set_idx))
+            && read_started.saturating_duration_since(failed_at) < POOL_SPACE_RECACHE_HOLD_OFF
         {
             return;
         }
@@ -157,21 +150,23 @@ impl PoolSpaceDiskInfoCache {
                 .entries
                 .retain(|&(entry_gen, _, _), (ts, _)| entry_gen == generation && ts.elapsed() < POOL_SPACE_CACHE_TTL);
         }
-        state.entries.insert((generation, pool_idx, set_idx), (now, infos));
+        state
+            .entries
+            .insert((generation, pool_id, set_idx), (std::time::Instant::now(), infos));
     }
 
-    /// After a write to set `set_idx` of pool `pool_idx` fails with an error a
+    /// After a write to set `set_idx` of pool `pool_id` fails with an error a
     /// full drive can cause, drop that set's reading so placements read its
     /// drives again. Returns whether the reading was dropped.
-    pub(crate) fn forget_after_write_error(&self, pool_idx: usize, set_idx: usize, err: &crate::error::Error) -> bool {
+    pub(crate) fn forget_after_write_error(&self, pool_id: usize, set_idx: usize, err: &crate::error::Error) -> bool {
         if !is_write_capacity_or_quorum_error(err) {
             return false;
         }
         let mut state = self.state.write();
         state
             .entries
-            .retain(|&(_, entry_pool, entry_set), _| (entry_pool, entry_set) != (pool_idx, set_idx));
-        state.failed_at.insert((pool_idx, set_idx), std::time::Instant::now());
+            .retain(|&(_, entry_pool, entry_set), _| (entry_pool, entry_set) != (pool_id, set_idx));
+        state.failed_at.insert((pool_id, set_idx), std::time::Instant::now());
         true
     }
 }
@@ -3035,9 +3030,8 @@ mod multipart_instance_authority_tests {
         let cache = PoolSpaceDiskInfoCache::default();
         let read_started = std::time::Instant::now();
         assert!(cache.forget_after_write_error(0, 0, &crate::error::Error::StorageFull));
-        let after_hold_off = std::time::Instant::now() + POOL_SPACE_RECACHE_HOLD_OFF;
 
-        cache.insert_at(1, 0, 0, sample(), read_started, after_hold_off);
+        cache.insert(1, 0, 0, sample(), read_started);
         assert!(
             cache.get(1, 0, 0).is_none(),
             "a reading that started before the failure must not be cached"
@@ -3050,6 +3044,7 @@ mod multipart_instance_authority_tests {
     fn pool_space_disk_info_cache_holds_off_recaching_a_failed_set() {
         let sample = || vec![Some(crate::disk::DiskInfo::default())];
         let cache = PoolSpaceDiskInfoCache::default();
+        let before_failure = std::time::Instant::now();
         assert!(cache.forget_after_write_error(0, 0, &crate::error::Error::StorageFull));
 
         cache.insert(1, 0, 0, sample(), std::time::Instant::now());
@@ -3057,9 +3052,15 @@ mod multipart_instance_authority_tests {
             cache.get(1, 0, 0).is_none(),
             "drives may still serve a capacity reading from before the failure"
         );
+        let late_in_hold_off = before_failure + POOL_SPACE_RECACHE_HOLD_OFF - std::time::Duration::from_millis(1);
+        cache.insert(1, 0, 0, sample(), late_in_hold_off);
+        assert!(
+            cache.get(1, 0, 0).is_none(),
+            "a reading that started in the hold-off must not be cached, however late it finishes"
+        );
 
         let after_hold_off = std::time::Instant::now() + POOL_SPACE_RECACHE_HOLD_OFF;
-        cache.insert_at(1, 0, 0, sample(), after_hold_off, after_hold_off);
-        assert!(cache.get_with_ttl(1, 0, 0, POOL_SPACE_RECACHE_HOLD_OFF * 2).is_some());
+        cache.insert(1, 0, 0, sample(), after_hold_off);
+        assert!(cache.get(1, 0, 0).is_some());
     }
 }
