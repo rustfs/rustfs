@@ -191,17 +191,17 @@ rustfs-dst-runtime = { path = "vendor/rustfs-dst-runtime", default-features = fa
 rustfs-dst-faults = { path = "vendor/rustfs-dst-faults", default-features = false }
 
 # Pin all Gateway crates to the same revision through rustfs/gateway#1925.
-rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "d391ab5b2f63f3ae9aa0b46f9a973ed1ffc7b43c", version = "0.51.0", default-features = false }
-rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "d391ab5b2f63f3ae9aa0b46f9a973ed1ffc7b43c", version = "0.3.0", default-features = false }
+rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "1c32e647560be3cf41aecec2d3978ce7f6c951f9", version = "0.51.0", default-features = false }
+rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "1c32e647560be3cf41aecec2d3978ce7f6c951f9", version = "0.3.0", default-features = false }
 # The gateway framework itself, consumed for its extension traits by the ring-2
 # adapter. `default-features = false` keeps the `server` feature, and with it the
 # server crate, out of the build.
-rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "d391ab5b2f63f3ae9aa0b46f9a973ed1ffc7b43c", version = "0.77.1", default-features = false }
+rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "1c32e647560be3cf41aecec2d3978ce7f6c951f9", version = "0.77.1", default-features = false }
 # Test-only: builds the `EffectiveHost` a host-resolution test queries with.
-rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "d391ab5b2f63f3ae9aa0b46f9a973ed1ffc7b43c", default-features = false }
-rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "d391ab5b2f63f3ae9aa0b46f9a973ed1ffc7b43c", version = "0.75.0", default-features = false }
-rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "d391ab5b2f63f3ae9aa0b46f9a973ed1ffc7b43c", version = "0.2.0", default-features = false }
-rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "d391ab5b2f63f3ae9aa0b46f9a973ed1ffc7b43c", version = "0.16.0", default-features = false }
+rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "1c32e647560be3cf41aecec2d3978ce7f6c951f9", default-features = false }
+rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "1c32e647560be3cf41aecec2d3978ce7f6c951f9", version = "0.75.0", default-features = false }
+rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "1c32e647560be3cf41aecec2d3978ce7f6c951f9", version = "0.2.0", default-features = false }
+rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "1c32e647560be3cf41aecec2d3978ce7f6c951f9", version = "0.16.0", default-features = false }
 
 # Async Runtime and Networking
 async-channel = "2.5.0"
