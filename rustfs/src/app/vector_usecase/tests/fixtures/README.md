@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Protocol Model | `boto/botocore` `d35cf0069c50e5234db964ba441221409cfa79f9` (`2025-07-15`) | 24 modeled operations: 22 active in `Operation::ALL` + 2 deferred logging ops (`PutVectorBucketLogging`, `GetVectorBucketLogging`) |
 | AWS SDK for Rust | `aws-sdk-s3vectors = 1.56.0` | Paired with `SigV4WireClient` (`SigService::S3Vectors`) so all 22 active `d35cf006` ops and fields (`UpdateMetadataConfiguration`, `queryTexts`, `returnScores`, `textSearchConfigurations`) run against both targets |
-| Boto3 / Botocore | Recommended `boto3==1.42.79` (`botocore` `d35cf006`) | Executed via `scripts/test/s3vectors_dual_compat.py --driver boto3` |
+| Boto3 / Botocore | `boto3==1.42.79`, `botocore==1.42.97` | The runner uses SigV4 for requests with unmodeled fields such as `metadataConfiguration.textSearchConfigurations`. Use `--no-allow-wire-fallback` to require native support. |
 | AWS CLI | `aws-cli/2.34.0` (`aws s3vectors`) | Executed via `scripts/test/s3vectors_dual_compat.py --driver aws-cli` |
 | Deterministic Generator | `rustfs-s3vectors-splitmix64-v1` (seed `0x3557000920250715`) | Bit-exact across Rust (`compat_harness/datasets.rs`) and Python (`scripts/test/s3vectors_dual_compat.py`); golden 4x8D+64B SHA-256 `fcf300a8e3c1ec008a1c5dfd1a05eb324cdfc6a93d1dac72b5ff9aa41b88180f` |
 
@@ -45,14 +45,16 @@ Generated deterministically by `vector_compat_list_vectors_boundary_samples_veri
 
 ### AWS Documented Contract & Pending Live Confirmation Probes for PR 10
 
-`list_vectors_pagination_samples.json` (`pr10_sixty_mb_boundary_specs`) defines 4 exact 60 MB discriminating boundary probes (`98,090` B raw logical bytes/record, `dimension = 512`, `non_filterable_blob_bytes = 96,000`, `maxResults = 1000`):
+`list_vectors_pagination_samples.json` (`pr10_sixty_mb_boundary_specs`) defines 4 exact 60 MB discriminating boundary probes (`98,089–98,092` B per record, summed individually because `seq` and `tier` vary in length, `dimension = 512`, `non_filterable_blob_bytes = 96,000`, `maxResults = 1000`):
 
-1. `60mb-key-only-below-decimal-60mb` (`611` records = `59,932,990` B `< 60,000,000` B): 1-page baseline.
-2. `60mb-key-only-crosses-decimal-60mb` (`612` records = `60,031,080` B `> 60,000,000` B, `< 62,914,560` B): discriminates decimal `60,000,000` B vs binary `60 MiB` (`62,914,560` B) and whether `returnData=false, returnMetadata=false` meters unprojected columns.
-3. `60mib-key-only-crosses-binary-60mib` (`642` records = `62,973,780` B `> 62,914,560` B): crosses binary `60 MiB` within a single `maxResults = 1000` window.
+1. `60mb-key-only-below-decimal-60mb` (`611` records = `59,933,898` B `< 60,000,000` B): 1-page baseline.
+2. `60mb-key-only-crosses-decimal-60mb` (`612` records = `60,031,990` B `> 60,000,000` B, `< 62,914,560` B): discriminates decimal `60,000,000` B vs binary `60 MiB` (`62,914,560` B) and whether `returnData=false, returnMetadata=false` meters unprojected columns.
+3. `60mib-key-only-crosses-binary-60mib` (`642` records = `62,974,740` B `> 62,914,560` B): crosses binary `60 MiB` within a single `maxResults = 1000` window.
 4. `60mib-full-projection-16-segments` (`642` records, `segmentCount = 16`, `returnData = true, returnMetadata = true`): verifies 16-segment partition completeness and per-segment vs whole-table 60 MB metering.
 
 ## 4. Reproducing Locally and Against Live AWS
+
+The live suites create temporary buckets and indexes. They record each successful create and attempt cleanup in dependency order even if a check fails. Inspect cleanup errors for resources that may need manual deletion. The default Rust tests use two local targets. Only an explicitly enabled live run measures AWS behavior.
 
 ```bash
 # 1. Local RustFS SDK + SigV4 22-operation, authz/revocation/token-tampering, and ListVectors sample tests:
@@ -69,6 +71,7 @@ AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
   cargo test -p rustfs --lib vector_compat_
 
 # 4. Python Boto3 / AWS CLI / SigV4 dual-target runner:
+python3 scripts/test/test_s3vectors_dual_compat.py
 python3 scripts/test/s3vectors_dual_compat.py --self-test
 python3 scripts/test/s3vectors_dual_compat.py --target rustfs --driver aws-cli --rustfs-binary target/debug/rustfs
 python3 scripts/test/s3vectors_dual_compat.py --target dual --driver boto3 --rustfs-endpoint http://127.0.0.1:9000 --aws-region us-east-1 --list-vectors-profile all --output-json /tmp/s3vectors-dual-report.json

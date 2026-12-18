@@ -1654,8 +1654,7 @@
       "dimension": 512,
       "record_count": 611,
       "non_filterable_blob_bytes": 96000,
-      "per_record_raw_logical_bytes": 98090,
-      "total_raw_logical_bytes": 59932990,
+      "total_raw_logical_bytes": 59933898,
       "request": {
         "max_results": 1000,
         "return_data": false,
@@ -1671,8 +1670,7 @@
       "dimension": 512,
       "record_count": 612,
       "non_filterable_blob_bytes": 96000,
-      "per_record_raw_logical_bytes": 98090,
-      "total_raw_logical_bytes": 60031080,
+      "total_raw_logical_bytes": 60031990,
       "request": {
         "max_results": 1000,
         "return_data": false,
@@ -1688,8 +1686,7 @@
       "dimension": 512,
       "record_count": 642,
       "non_filterable_blob_bytes": 96000,
-      "per_record_raw_logical_bytes": 98090,
-      "total_raw_logical_bytes": 62973780,
+      "total_raw_logical_bytes": 62974740,
       "request": {
         "max_results": 1000,
         "return_data": false,
@@ -1701,12 +1698,11 @@
     },
     {
       "case_id": "60mib-full-projection-16-segments",
-      "description": "Full projection (returnData=true, returnMetadata=true) across 16 parallel segments (~3.93 MiB/segment, 62.97 MiB total)",
+      "description": "Full projection (returnData=true, returnMetadata=true) across 16 parallel segments (~3.75 MiB/segment, 60.06 MiB total)",
       "dimension": 512,
       "record_count": 642,
       "non_filterable_blob_bytes": 96000,
-      "per_record_raw_logical_bytes": 98090,
-      "total_raw_logical_bytes": 62973780,
+      "total_raw_logical_bytes": 62974740,
       "request": {
         "max_results": 1000,
         "return_data": true,
@@ -1731,9 +1727,9 @@
       "Issue #3557 PR 10 replaces current serialized-JSON 1 MiB accumulation with bounded-memory 60 MB processed-dataset metering while preserving column projection, segment stride, dynamic maxResults, and snapshot isolation."
     ],
     "pending_aws_live_confirmation_for_pr10": [
-      "60 MB threshold unit on live AWS: decimal 60,000,000 B (612 x 98,090 B records) vs binary 60 MiB / 62,914,560 B (642 x 98,090 B records) — probed by `pr10_sixty_mb_boundary_specs` cases 2 & 3.",
+      "60 MB threshold unit on live AWS: decimal 60,000,000 B (612 records) vs binary 60 MiB / 62,914,560 B (642 records) — probed by `pr10_sixty_mb_boundary_specs` cases 2 & 3.",
       "Key-only projection (`returnData=false, returnMetadata=false, maxResults=1000`) over > 60 MB raw stored metadata on live AWS: whether unprojected metadata/vector columns count toward the 60 MB processed-dataset budget or only projected columns + response payload cap apply.",
-      "16-segment (`segmentCount=16`) scan over > 60 MB total index (~3.93 MiB/segment): whether live AWS charges 60 MB per segment output/take or across underlying table scan."
+      "16-segment (`segmentCount=16`) scan over > 60 MB total index (~3.75 MiB/segment): whether live AWS charges 60 MB per segment output/take or across underlying table scan."
     ]
   }
 }

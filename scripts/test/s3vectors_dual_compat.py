@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dual-target (RustFS vs AWS) S3 Vectors compatibility & ListVectors sample runner.
 
-Aligned with botocore `2025-07-15` (`d35cf0069c50e5234db964ba441221409cfa79f9`, boto3>=1.42.79).
+Reference model: botocore `2025-07-15` (`d35cf0069c50e5234db964ba441221409cfa79f9`).
 Uses the exact same SplitMix64 deterministic vector & large-metadata record generator as
 `rustfs/src/app/vector_usecase/tests/compat_harness/datasets.rs`.
 
@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -367,6 +368,21 @@ class SigV4Driver:
         return S3VectorsResponse(status=status, body=parsed_body, raw_bytes=raw, error_code=error_code)
 
 
+def supports_input(shape: Any, value: Any) -> bool:
+    """Inspect modeled members recursively, leaving free-form documents to botocore."""
+    if shape is None:
+        return not value
+    if shape.type_name == "structure" and shape.is_document_type:
+        return True
+    if shape.type_name == "structure" and isinstance(value, dict):
+        return all(key in shape.members and supports_input(shape.members[key], item) for key, item in value.items())
+    if shape.type_name == "list" and isinstance(value, list):
+        return all(supports_input(shape.member, item) for item in value)
+    if shape.type_name == "map" and isinstance(value, dict):
+        return all(supports_input(shape.value, item) for item in value.values())
+    return True
+
+
 class Boto3Driver:
     """Native boto3 `s3vectors` driver with explicit model inspection."""
 
@@ -389,6 +405,7 @@ class Boto3Driver:
             config=Config(proxies={}, connect_timeout=5, read_timeout=30, retries={"total_max_attempts": 1}),
         )
         self.native_ops = set(self.client.meta.service_model.operation_names)
+        self.wire_operations: set[str] = set()
 
     def describe_driver(self) -> dict[str, Any]:
         return {
@@ -396,20 +413,20 @@ class Boto3Driver:
             "boto3_version": self._boto3.__version__,
             "botocore_version": self._botocore.__version__,
             "native_operations": sorted(self.native_ops),
-            "wire_supplemented_operations": sorted(set(ACTIVE_OPERATIONS) - self.native_ops),
+            "wire_supplemented_operations": sorted(self.wire_operations),
         }
 
     def call(self, operation: str, params: dict[str, Any]) -> S3VectorsResponse:
-        from botocore.exceptions import ClientError, ParamValidationError  # type: ignore[import-not-found]
+        from botocore.exceptions import ClientError  # type: ignore[import-not-found]
 
         op_model = self.client.meta.service_model.operation_model(operation) if operation in self.native_ops else None
-        input_members = set(op_model.input_shape.members.keys()) if (op_model and op_model.input_shape) else set()
-        if op_model is None or not set(params.keys()).issubset(input_members):
+        if op_model is None or not supports_input(op_model.input_shape, params):
             if self._allow_fallback:
+                self.wire_operations.add(operation)
                 return self._fallback.call(operation, params)
             raise RuntimeError(
-                f"Installed botocore {self._botocore.__version__} lacks {operation} or members {sorted(set(params) - input_members)}; "
-                f"upgrade to boto3>={RECOMMENDED_BOTO3_VERSION} (botocore {PINNED_BOTOCORE_COMMIT[:8]}) or pass --allow-wire-fallback"
+                f"Installed botocore {self._botocore.__version__} cannot model this {operation} request. "
+                "Upgrade the service model or pass --allow-wire-fallback."
             )
         method = getattr(self.client, camel_to_snake(operation))
         try:
@@ -435,8 +452,6 @@ class Boto3Driver:
             status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 400)
             code = exc.response.get("Error", {}).get("Code")
             return S3VectorsResponse(status=status, body=exc.response, raw_bytes=b"", error_code=code)
-        except ParamValidationError as exc:
-            return S3VectorsResponse(status=400, body={"message": str(exc)}, raw_bytes=b"", error_code="ValidationException")
 
 
 class AwsCliDriver:
@@ -451,6 +466,7 @@ class AwsCliDriver:
         help_clean = re.sub(r".\x08", "", help_raw)
         self.cli_subcommands = set(re.findall(r"^\s+[+o*]\s+(?:o\s+)?([a-z0-9-]+)\s*$", help_clean, re.MULTILINE))
         self._subcommand_help_cache: dict[str, str] = {}
+        self.wire_operations: set[str] = set()
 
     def _subcommand_help(self, sub: str) -> str:
         cached = self._subcommand_help_cache.get(sub)
@@ -490,7 +506,7 @@ class AwsCliDriver:
             "driver": "aws-cli",
             "aws_cli_version": self.version,
             "native_operations": supported,
-            "wire_supplemented_operations": sorted(set(ACTIVE_OPERATIONS) - set(supported)),
+            "wire_supplemented_operations": sorted(self.wire_operations),
         }
 
     def call(self, operation: str, params: dict[str, Any]) -> S3VectorsResponse:
@@ -499,6 +515,7 @@ class AwsCliDriver:
         # and only older CLIs lacking newer d35cf006 fields fall back (when `--allow-wire-fallback` is set).
         if not self._subcommand_supports_params(sub, params):
             if self._allow_fallback:
+                self.wire_operations.add(operation)
                 return self._fallback.call(operation, params)
             raise RuntimeError(f"AWS CLI ({self.version}) does not natively model {operation} / d35cf006 fields")
 
@@ -540,7 +557,9 @@ class AwsCliDriver:
 
         stderr = proc.stderr.strip()
         match = re.search(r"An error occurred \(([^)]+)\) when calling", stderr)
-        code = match.group(1) if match else "ValidationException"
+        if not match:
+            raise RuntimeError(f"AWS CLI {operation} exited with {proc.returncode}: {stderr}")
+        code = match.group(1)
         status_map = {
             "ValidationException": 400,
             "ServiceQuotaExceededException": 402,
@@ -549,11 +568,14 @@ class AwsCliDriver:
             "ConflictException": 409,
             "ServiceUnavailableException": 503,
         }
-        return S3VectorsResponse(status=status_map.get(code, 400), body={"stderr": stderr}, raw_bytes=b"", error_code=code)
+        if code not in status_map:
+            raise RuntimeError(f"Unexpected AWS CLI error for {operation}: {stderr}")
+        return S3VectorsResponse(status=status_map[code], body={"stderr": stderr}, raw_bytes=b"", error_code=code)
 
 
 @contextmanager
 def spawned_rustfs_server(binary: str, region: str = "us-east-1"):
+    binary = str(Path(shutil.which(binary) or binary).expanduser().resolve(strict=True))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         address = f"127.0.0.1:{sock.getsockname()[1]}"
@@ -625,8 +647,61 @@ def normalize_for_comparison(value: Any, prefix: str) -> Any:
     return value
 
 
+class CreatedResources:
+    """Track successful creates by requested name, including responses with missing ARNs."""
+
+    def __init__(self, wire: SigV4Driver, is_rustfs: bool) -> None:
+        self.wire = wire
+        self.is_rustfs = is_rustfs
+        self.buckets: list[str] = []
+        self.indexes: list[tuple[str, str]] = []
+
+    def __enter__(self) -> CreatedResources:
+        return self
+
+    def __exit__(self, exc_type: Any, error: BaseException | None, traceback: Any) -> None:
+        requests = [
+            ("DeleteIndex", {"vectorBucketName": bucket, "indexName": index})
+            for bucket, index in reversed(self.indexes)
+        ]
+        requests.extend(("DeleteVectorBucket", {"vectorBucketName": bucket}) for bucket in reversed(self.buckets))
+        failures = []
+        for op, params in requests:
+            try:
+                response = self.wire.call(op, params)
+                # Retired local indexes can keep a bucket nonempty until collection.
+                if self.is_rustfs and op == "DeleteVectorBucket" and response.status == 409:
+                    continue
+                if response.status not in (200, 404):
+                    failures.append(f"{op} {params} returned {response.status} ({response.error_code})")
+            except Exception as exc:
+                failures.append(f"{op} {params} failed with {exc}")
+        if failures:
+            message = "S3 Vectors cleanup failed: " + ", ".join(failures)
+            if error is None:
+                raise RuntimeError(message)
+            if hasattr(error, "add_note"):
+                error.add_note(message)
+            else:
+                print(message, file=sys.stderr)
+
+
+def checked_next_token(body: dict[str, Any], seen: set[str], label: str) -> str | None:
+    token = body.get("nextToken")
+    if token is not None:
+        if not isinstance(token, str) or not token or token in seen or len(seen) + 1 >= 2_000:
+            raise AssertionError(f"{label}: invalid or non-terminating pagination")
+        seen.add(token)
+    return token
+
+
 def run_22_op_suite(driver: Any, wire_driver: SigV4Driver, is_rustfs: bool, run_prefix: str) -> dict[str, Any]:
     """Executes all 22 active S3 Vectors operations and returns normalized outputs + pagination traversals."""
+    with CreatedResources(wire_driver, is_rustfs) as owned:
+        return _run_operations(driver, owned, run_prefix)
+
+
+def _run_operations(driver: Any, owned: CreatedResources, run_prefix: str) -> dict[str, Any]:
     steps: dict[str, Any] = {}
     executed: set[str] = set()
     bkt_main = f"{run_prefix}-main"
@@ -640,8 +715,10 @@ def run_22_op_suite(driver: Any, wire_driver: SigV4Driver, is_rustfs: bool, run_
         return res
 
     r_create = expect_ok("CreateVectorBucket", {"vectorBucketName": bkt_main, "tags": {"env": "compat", "role": "pr09"}})
+    owned.buckets.append(bkt_main)
     bkt_arn = r_create.body["vectorBucketArn"]
     expect_ok("CreateVectorBucket", {"vectorBucketName": bkt_sib})
+    owned.buckets.append(bkt_sib)
 
     dup = driver.call("CreateVectorBucket", {"vectorBucketName": bkt_main})
     assert dup.status == 409 and dup.error_code == "ConflictException", f"expected 409 ConflictException, got {dup.status}/{dup.error_code}"
@@ -651,6 +728,7 @@ def run_22_op_suite(driver: Any, wire_driver: SigV4Driver, is_rustfs: bool, run_
 
     # Independent token traversal on ListVectorBuckets
     listed_buckets: list[str] = []
+    seen_tokens: set[str] = set()
     tok: str | None = None
     while True:
         req: dict[str, Any] = {"prefix": run_prefix, "maxResults": 1}
@@ -658,13 +736,13 @@ def run_22_op_suite(driver: Any, wire_driver: SigV4Driver, is_rustfs: bool, run_
             req["nextToken"] = tok
         page = expect_ok("ListVectorBuckets", req)
         listed_buckets.extend(b["vectorBucketName"] for b in page.body["vectorBuckets"])
-        tok = page.body.get("nextToken")
-        if not tok:
+        tok = checked_next_token(page.body, seen_tokens, "ListVectorBuckets")
+        if tok is None:
             break
-    assert len(listed_buckets) == 2
+    assert sorted(listed_buckets) == sorted([bkt_main, bkt_sib])
 
     expect_ok("PutVectorBucketDefaultIndexMode", {"vectorBucketName": bkt_main, "defaultIndexMode": "ENHANCED"})
-    if is_rustfs:
+    if owned.is_rustfs:
         classic = driver.call("PutVectorBucketDefaultIndexMode", {"vectorBucketName": bkt_main, "defaultIndexMode": "CLASSIC"})
         assert classic.status == 400 and classic.error_code == "ValidationException"
 
@@ -706,6 +784,7 @@ def run_22_op_suite(driver: Any, wire_driver: SigV4Driver, is_rustfs: bool, run_
             },
         },
     )
+    owned.indexes.append((bkt_main, "idx.search"))
     idx_arn = r_idx.body["indexArn"]
     expect_ok("GetIndex", {"indexArn": idx_arn})
     r_li = expect_ok("ListIndexes", {"vectorBucketName": bkt_main, "prefix": "idx."})
@@ -752,25 +831,31 @@ def run_22_op_suite(driver: Any, wire_driver: SigV4Driver, is_rustfs: bool, run_
     assert non_empty_bkt_del.status == 409 and non_empty_bkt_del.error_code == "ConflictException"
 
     expect_ok("DeleteIndex", {"indexArn": idx_arn})
+    owned.indexes.remove((bkt_main, "idx.search"))
     expect_ok("DeleteVectorBucket", {"vectorBucketName": bkt_sib})
+    owned.buckets.remove(bkt_sib)
     sib_after = driver.call("GetVectorBucket", {"vectorBucketName": bkt_sib})
     assert sib_after.status == 404 and sib_after.error_code == "NotFoundException"
 
     main_del = driver.call("DeleteVectorBucket", {"vectorBucketName": bkt_main})
-    if is_rustfs:
+    if owned.is_rustfs:
         assert main_del.status in (200, 409), f"unexpected local bucket cleanup status {main_del.status}: {main_del.body}"
     else:
         assert main_del.status == 200, f"live AWS bucket cleanup failed {main_del.status}: {main_del.body}"
+    owned.buckets.remove(bkt_main)
 
     assert executed == set(ACTIVE_OPERATIONS), f"missing operations: {set(ACTIVE_OPERATIONS) - executed}"
-    return {"executed_operations": sorted(executed), "normalized_steps": steps, "wire_endpoint": wire_driver.endpoint_url}
+    return {"executed_operations": sorted(executed), "normalized_steps": steps, "wire_endpoint": owned.wire.endpoint_url}
 
 
-def collect_list_vectors_samples(wire: SigV4Driver, profile: str, run_prefix: str) -> list[dict[str, Any]]:
+def collect_list_vectors_samples(wire: SigV4Driver, profile: str, run_prefix: str, *, is_rustfs: bool = False) -> list[dict[str, Any]]:
     bucket = f"{run_prefix}-lv"
-    assert wire.call("CreateVectorBucket", {"vectorBucketName": bucket}).status == 200
     samples: list[dict[str, Any]] = []
-    try:
+    with CreatedResources(wire, is_rustfs) as owned:
+        created_bucket = wire.call("CreateVectorBucket", {"vectorBucketName": bucket})
+        if created_bucket.status != 200:
+            raise AssertionError(f"CreateVectorBucket failed with {created_bucket.status}: {created_bucket.body}")
+        owned.buckets.append(bucket)
         configs: list[tuple[str, int, int, int]] = [("16x96k_1mib", 16, 256, 96_000)]
         if profile in ("60mb", "all"):
             configs.append(("642x96k_60mib", 642, 512, 96_000))
@@ -788,7 +873,9 @@ def collect_list_vectors_samples(wire: SigV4Driver, profile: str, run_prefix: st
                     "metadataConfiguration": {"nonFilterableMetadataKeys": [NON_FILTERABLE_BLOB_KEY]},
                 },
             )
-            assert created.status == 200, created.body
+            if created.status != 200:
+                raise AssertionError(f"CreateIndex failed with {created.status}: {created.body}")
+            owned.indexes.append((bucket, idx_name))
             idx_arn = created.body["indexArn"]
             records = [
                 generate_large_metadata_record(DEFAULT_COMPAT_SEED, i, dim, NON_FILTERABLE_BLOB_KEY, blob_len)
@@ -809,7 +896,8 @@ def collect_list_vectors_samples(wire: SigV4Driver, profile: str, run_prefix: st
             ]:
                 pages = []
                 tok = None
-                total_items = 0
+                seen_keys: set[str] = set()
+                seen_tokens: set[str] = set()
                 while True:
                     req: dict[str, Any] = {"indexArn": idx_arn, "maxResults": 1000}
                     if rd is not None:
@@ -821,30 +909,36 @@ def collect_list_vectors_samples(wire: SigV4Driver, profile: str, run_prefix: st
                     res = wire.call("ListVectors", req)
                     assert res.status == 200, res.body
                     vecs = res.body["vectors"]
+                    for vector in vecs:
+                        key = vector["key"]
+                        if key not in by_key or key in seen_keys:
+                            raise AssertionError(f"{label}/{proj_label}: unexpected or repeated key {key}")
+                        seen_keys.add(key)
                     raw_logical = sum(by_key[v["key"]]["accounting"]["raw_logical_record_bytes"] for v in vecs)
-                    ser_items = sum(len(compact_json_bytes(v)) for v in vecs)
-                    tok = res.body.get("nextToken")
+                    serialized_bytes = sum(len(compact_json_bytes(v)) for v in vecs)
+                    tok = checked_next_token(res.body, seen_tokens, f"{label}/{proj_label}")
                     pages.append(
                         {
                             "page_index": len(pages),
                             "item_count": len(vecs),
                             "first_key": vecs[0]["key"] if vecs else None,
                             "last_key": vecs[-1]["key"] if vecs else None,
-                            "serialized_vectors_json_bytes": ser_items,
+                            "serialized_vectors_json_bytes": serialized_bytes,
                             "wire_response_body_bytes": len(res.raw_bytes),
                             "raw_logical_dataset_bytes": raw_logical,
                             "has_next_token": tok is not None,
                         }
                     )
-                    total_items += len(vecs)
                     if tok is None:
                         break
-                assert total_items == count
-                samples.append({"dataset": label, "projection": proj_label, "total_items": total_items, "pages": pages})
+                if seen_keys != by_key.keys():
+                    raise AssertionError(f"{label}/{proj_label}: missing {len(by_key.keys() - seen_keys)} keys")
+                samples.append({"dataset": label, "projection": proj_label, "total_items": len(seen_keys), "pages": pages})
 
-            assert wire.call("DeleteIndex", {"indexArn": idx_arn}).status == 200
-    finally:
-        wire.call("DeleteVectorBucket", {"vectorBucketName": bucket})
+            deleted = wire.call("DeleteIndex", {"indexArn": idx_arn})
+            if deleted.status != 200:
+                raise AssertionError(f"DeleteIndex failed with {deleted.status}: {deleted.body}")
+            owned.indexes.remove((bucket, idx_name))
     return samples
 
 
@@ -863,12 +957,13 @@ def run_self_test() -> dict[str, Any]:
     total_exact = sum(r["accounting"]["list_json_bytes_metadata_only"] for r in [*first_15, r_exact])
     assert total_exact == ONE_MIB_BYTES
 
-    sample_60 = generate_large_metadata_record(DEFAULT_COMPAT_SEED, 0, 512, NON_FILTERABLE_BLOB_KEY, 96_000)
-    per_rec = sample_60["accounting"]["raw_logical_record_bytes"]
-    below_dec = SIXTY_MB_DECIMAL_BYTES // per_rec
-    below_bin = SIXTY_MIB_BINARY_BYTES // per_rec
-    assert below_dec * per_rec < SIXTY_MB_DECIMAL_BYTES < (below_dec + 1) * per_rec
-    assert below_bin * per_rec < SIXTY_MIB_BINARY_BYTES < (below_bin + 1) * per_rec
+    # The ASCII payload needs no JSON escaping. Compute the variable overhead for each key.
+    totals = [0]
+    for index in range(642):
+        empty = generate_large_metadata_record(DEFAULT_COMPAT_SEED, index, 512, NON_FILTERABLE_BLOB_KEY, 0)
+        totals.append(totals[-1] + empty["accounting"]["raw_logical_record_bytes"] + 96_000)
+    assert totals[611] < SIXTY_MB_DECIMAL_BYTES < totals[612]
+    assert totals[641] < SIXTY_MIB_BINARY_BYTES < totals[642]
 
     # Verify CLI arg parser BooleanOptionalAction supports both `--allow-wire-fallback` and `--no-allow-wire-fallback`.
     p = build_arg_parser()
@@ -886,7 +981,7 @@ def run_self_test() -> dict[str, Any]:
         "sample_4x8d_64b_sha256": digest,
         "vector_0_4d": v0,
         "exact_1mib_bytes": total_exact,
-        "per_record_60mb_probe_bytes": per_rec,
+        "raw_logical_bytes_by_record_count": {str(count): totals[count] for count in (611, 612, 642)},
     }
 
 
@@ -949,7 +1044,7 @@ def main() -> int:
         prefix = f"pycompat-rfs-{secrets.token_hex(4)}"
         suite = run_22_op_suite(drv, wire, True, prefix)
         lv = (
-            collect_list_vectors_samples(wire, args.list_vectors_profile, prefix)
+            collect_list_vectors_samples(wire, args.list_vectors_profile, prefix, is_rustfs=True)
             if args.list_vectors_profile != "none"
             else []
         )

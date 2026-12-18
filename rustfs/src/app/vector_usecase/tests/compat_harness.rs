@@ -10,6 +10,7 @@
 //! `botocore` `d35cf0069c50e5234db964ba441221409cfa79f9`).
 
 pub(super) mod authz_pagination;
+mod cleanup;
 pub(super) mod datasets;
 pub(super) mod dual_target;
 pub(super) mod list_vectors_samples;
@@ -113,13 +114,20 @@ impl SigV4Credentials {
 }
 
 pub(super) fn build_sdk_client(endpoint_url: Option<&str>, region: &str, credentials: &SigV4Credentials) -> Client {
+    use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
+
     // Bypass ambient proxy environment variables explicitly so local loopback and direct AWS probes are deterministic.
-    let http_client = aws_smithy_http_client::Builder::new().build_with_connector_fn(|settings, components| {
+    let use_tls = !endpoint_url.is_some_and(|url| url.starts_with("http://"));
+    let http_client = aws_smithy_http_client::Builder::new().build_with_connector_fn(move |settings, components| {
         let mut builder =
             aws_smithy_http_client::Connector::builder().proxy_config(aws_smithy_http_client::proxy::ProxyConfig::disabled());
         builder.set_connector_settings(settings.cloned());
         builder.set_sleep_impl(components.and_then(|runtime| runtime.sleep_impl()));
-        builder.build_http()
+        if use_tls {
+            builder.tls_provider(Provider::rustls(CryptoMode::AwsLc)).build()
+        } else {
+            builder.build_http()
+        }
     });
     let mut config = aws_sdk_s3vectors::Config::builder()
         .behavior_version(BehaviorVersion::latest())
@@ -138,6 +146,31 @@ pub(super) fn build_sdk_client(endpoint_url: Option<&str>, region: &str, credent
         config = config.endpoint_url(url);
     }
     Client::from_conf(config.build())
+}
+
+#[tokio::test]
+async fn sdk_https_endpoint_starts_a_tls_handshake() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("https://{}", listener.local_addr().unwrap());
+    let creds = SigV4Credentials {
+        access_key: uuid::Uuid::new_v4().to_string(),
+        secret_key: uuid::Uuid::new_v4().to_string(),
+        session_token: None,
+    };
+    let client = build_sdk_client(Some(&endpoint), "us-east-1", &creds);
+    let handshake = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = [0; 6];
+        stream.read_exact(&mut header).await.unwrap();
+        // TLS handshake record followed by a ClientHello.
+        assert_eq!((header[0], header[1], header[5]), (22, 3, 1));
+    };
+    let (received, response) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(5), handshake),
+        client.list_vector_buckets().send()
+    );
+    received.expect("SDK never connected to the HTTPS endpoint");
+    assert!(response.is_err(), "the probe closes before returning a certificate");
 }
 
 pub(super) struct SdkServer {

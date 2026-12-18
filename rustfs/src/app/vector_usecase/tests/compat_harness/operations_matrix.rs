@@ -8,6 +8,7 @@
 //! BM25/hybrid RRF ranking & `returnScores` invariance, and independent pagination traversals
 //! against `RustFsLocal` and (when env-configured) `AwsLive`, comparing normalized results side-by-side.
 
+use super::cleanup::CreatedResources;
 use super::datasets::{DEFERRED_LOGGING_OPERATIONS, PinnedCompatManifest};
 use super::dual_target::{CompatTarget, PaginatedTraversal, normalize_wire_response_for_comparison, traverse_paginated_wire};
 use super::{SdkServer, cleanup_iam, run_large_stack_test};
@@ -78,6 +79,12 @@ fn canonicalize_dynamic_names(value: &Value, prefix: &str) -> Value {
 /// Executes all 22 registered S3 Vectors operations against `target` using a unique `run_prefix`
 /// and returns normalized step snapshots + pagination traversals for cross-target comparison.
 pub(crate) async fn execute_22_operation_suite(target: &CompatTarget, run_prefix: &str) -> DualComparisonSnapshot {
+    target
+        .with_resources(async |owned| run_operations(target, run_prefix, owned).await)
+        .await
+}
+
+async fn run_operations(target: &CompatTarget, run_prefix: &str, owned: &mut CreatedResources) -> DualComparisonSnapshot {
     let mut normalized_steps = BTreeMap::new();
     let mut traversals = BTreeMap::new();
     let mut executed = BTreeSet::new();
@@ -101,6 +108,7 @@ pub(crate) async fn execute_22_operation_suite(target: &CompatTarget, run_prefix
         .send()
         .await
         .expect("SDK CreateVectorBucket main");
+    owned.bucket_created(&bucket_main);
     let bucket_main_arn = created_main.vector_bucket_arn().expect("vectorBucketArn").to_owned();
     target.assert_bucket_arn(&bucket_main_arn, &bucket_main);
     executed.insert("CreateVectorBucket".to_owned());
@@ -132,6 +140,7 @@ pub(crate) async fn execute_22_operation_suite(target: &CompatTarget, run_prefix
         .call("CreateVectorBucket", json!({ "vectorBucketName": bucket_sibling }))
         .await;
     assert_eq!(created_sib.status, http::StatusCode::OK, "{:?}", created_sib.json);
+    owned.bucket_created(&bucket_sibling);
     let bucket_sib_arn = created_sib.json["vectorBucketArn"].as_str().unwrap().to_owned();
     target.assert_bucket_arn(&bucket_sib_arn, &bucket_sibling);
     record_step(&mut normalized_steps, "01_create_sibling_bucket", "CreateVectorBucket", &created_sib.json);
@@ -363,6 +372,7 @@ pub(crate) async fn execute_22_operation_suite(target: &CompatTarget, run_prefix
         .send()
         .await
         .expect("SDK CreateIndex plain");
+    owned.index_created(&bucket_main, "idx.plain");
     let plain_arn = plain_sdk.index_arn().unwrap().to_owned();
     target.assert_index_arn(&plain_arn, &bucket_main, "idx.plain");
 
@@ -387,6 +397,7 @@ pub(crate) async fn execute_22_operation_suite(target: &CompatTarget, run_prefix
         )
         .await;
     assert_eq!(search_wire.status, http::StatusCode::OK, "{:?}", search_wire.json);
+    owned.index_created(&bucket_main, "idx.search");
     let search_arn = search_wire.json["indexArn"].as_str().unwrap().to_owned();
     target.assert_index_arn(&search_arn, &bucket_main, "idx.search");
 
@@ -401,6 +412,7 @@ pub(crate) async fn execute_22_operation_suite(target: &CompatTarget, run_prefix
         .send()
         .await
         .expect("SDK CreateIndex paging");
+    owned.index_created(&bucket_main, "idx.paging");
     let paging_arn = paging_sdk.index_arn().unwrap().to_owned();
     assert_sdk_err!(
         target
@@ -924,7 +936,11 @@ pub(crate) async fn execute_22_operation_suite(target: &CompatTarget, run_prefix
         409,
         "ConflictException"
     );
-    for arn in [&plain_arn, &search_arn, &paging_arn] {
+    for (name, arn) in [
+        ("idx.plain", &plain_arn),
+        ("idx.search", &search_arn),
+        ("idx.paging", &paging_arn),
+    ] {
         target
             .sdk
             .delete_index()
@@ -932,6 +948,7 @@ pub(crate) async fn execute_22_operation_suite(target: &CompatTarget, run_prefix
             .send()
             .await
             .expect("SDK DeleteIndex");
+        owned.index_deleted(&bucket_main, name);
         assert_sdk_err!(target.sdk.get_index().index_arn(arn).send().await, 404, "NotFoundException");
     }
     executed.insert("DeleteIndex".to_owned());
@@ -944,6 +961,7 @@ pub(crate) async fn execute_22_operation_suite(target: &CompatTarget, run_prefix
         .send()
         .await
         .expect("SDK DeleteVectorBucket on empty sibling bucket");
+    owned.bucket_deleted(&bucket_sibling);
     assert_sdk_err!(
         target
             .sdk
@@ -955,6 +973,7 @@ pub(crate) async fn execute_22_operation_suite(target: &CompatTarget, run_prefix
         "NotFoundException"
     );
     target.cleanup_retired_index_bucket(&bucket_main).await;
+    owned.bucket_deleted(&bucket_main);
     executed.insert("DeleteVectorBucket".to_owned());
 
     assert_eq!(
@@ -1032,7 +1051,7 @@ fn vector_compat_22_operations_dual_target_suite_and_deferred_ops_contract() {
 
 #[test]
 #[serial_test::serial]
-fn vector_compat_python_sigv4_and_aws_cli_runner_against_local_endpoint() {
+fn vector_compat_python_drivers_against_local_endpoint() {
     run_large_stack_test("vector-compat-python-cli-runner", || async {
         let target = CompatTarget::new_rustfs_local().await;
         let result = AssertUnwindSafe(async {
@@ -1047,11 +1066,21 @@ fn vector_compat_python_sigv4_and_aws_cli_runner_against_local_endpoint() {
                 .join("scripts/test/s3vectors_dual_compat.py");
             assert!(script.is_file(), "missing Python compat runner at {}", script.display());
 
+            let has_boto3 = std::process::Command::new("python3")
+                .args([
+                    "-c",
+                    "import boto3\nraise SystemExit('s3vectors' not in boto3.Session().get_available_services())",
+                ])
+                .output()
+                .is_ok_and(|out| out.status.success());
             let has_aws_cli = std::process::Command::new("aws")
                 .arg("--version")
                 .output()
                 .is_ok_and(|out| out.status.success());
             let mut drivers = vec!["sigv4"];
+            if has_boto3 {
+                drivers.push("boto3");
+            }
             if has_aws_cli {
                 drivers.push("aws-cli");
             }
@@ -1094,6 +1123,7 @@ fn vector_compat_python_sigv4_and_aws_cli_runner_against_local_endpoint() {
                     String::from_utf8_lossy(&output.stderr)
                 );
                 let parsed: Value = serde_json::from_slice(&output.stdout).expect("valid JSON report from Python runner");
+                assert_eq!(parsed["targets"]["rustfs"]["driver"]["driver"], driver);
                 assert_eq!(
                     parsed["targets"]["rustfs"]["suite"]["executed_operations"]
                         .as_array()
@@ -1117,7 +1147,7 @@ fn vector_compat_python_sigv4_and_aws_cli_runner_against_local_endpoint() {
 #[serial_test::serial]
 fn vector_compat_encryption_inheritance_matrix_across_unencrypted_aes256_and_kms() {
     run_large_stack_test("vector-compat-encryption-inheritance", || async {
-        let prefix = format!("enc-inh-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let prefix = format!("enc-inherit-{}", &Uuid::new_v4().simple().to_string()[..10]);
 
         // Part A: Unencrypted inheritance + explicit aws:kms override + aws:kms bucket inheritance.
         let kms_fixture = sdk_acceptance::encryption::EncryptionFixture::new(false).await;

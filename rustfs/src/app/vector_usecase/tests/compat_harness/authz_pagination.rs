@@ -1047,62 +1047,65 @@ fn vector_compat_pagination_token_parameter_changes_and_tampering_matrix() {
         if let Some(aws_target) = CompatTarget::from_live_aws_env() {
             let _optional_kms = aws_target.live_kms_key_arn();
             if let Some(qo_wire) = aws_target.live_query_only_wire() {
-                let aws_bkt = format!("aws-qo-{}", &Uuid::new_v4().simple().to_string()[..10]);
-                let created_bkt = aws_target
-                    .wire
-                    .call("CreateVectorBucket", json!({ "vectorBucketName": aws_bkt }))
-                    .await;
-                assert_eq!(created_bkt.status, http::StatusCode::OK);
-                let created_idx = aws_target
-                    .wire
-                    .call(
-                        "CreateIndex",
-                        json!({
-                            "vectorBucketName": aws_bkt,
-                            "indexName": "idx.qo",
-                            "dataType": "float32",
-                            "dimension": 2,
-                            "distanceMetric": "euclidean"
-                        }),
-                    )
-                    .await;
-                let aws_idx_arn = created_idx.json["indexArn"].as_str().unwrap().to_owned();
                 aws_target
-                    .wire
-                    .call(
-                        "PutVectors",
-                        json!({
-                            "indexArn": aws_idx_arn,
-                            "vectors": [{ "key": "v1", "data": { "float32": [1.0, 0.0] }, "metadata": { "g": "a" } }]
-                        }),
-                    )
-                    .await;
-                let ok_qo = qo_wire
-                    .call(
-                        "QueryVectors",
-                        json!({ "indexArn": aws_idx_arn, "topK": 1, "queryVector": { "float32": [1.0, 0.0] } }),
-                    )
-                    .await;
-                assert_eq!(ok_qo.status, http::StatusCode::OK);
-                assert_wire_refused!(
-                    qo_wire
-                        .call(
-                            "QueryVectors",
-                            json!({
-                                "indexArn": aws_idx_arn,
-                                "topK": 1,
-                                "queryVector": { "float32": [1.0, 0.0] },
-                                "returnMetadata": true
-                            }),
-                        )
-                        .await,
-                    http::StatusCode::FORBIDDEN,
-                    "AccessDeniedException"
-                );
-                aws_target.wire.call("DeleteIndex", json!({ "indexArn": aws_idx_arn })).await;
-                aws_target
-                    .wire
-                    .call("DeleteVectorBucket", json!({ "vectorBucketName": aws_bkt }))
+                    .with_resources(async |owned| {
+                        let aws_bkt = format!("aws-qo-{}", &Uuid::new_v4().simple().to_string()[..10]);
+                        let created_bkt = aws_target
+                            .wire
+                            .call("CreateVectorBucket", json!({ "vectorBucketName": aws_bkt }))
+                            .await;
+                        assert_eq!(created_bkt.status, http::StatusCode::OK);
+                        owned.bucket_created(&aws_bkt);
+                        let created_idx = aws_target
+                            .wire
+                            .call(
+                                "CreateIndex",
+                                json!({
+                                    "vectorBucketName": aws_bkt,
+                                    "indexName": "idx.qo",
+                                    "dataType": "float32",
+                                    "dimension": 2,
+                                    "distanceMetric": "euclidean"
+                                }),
+                            )
+                            .await;
+                        assert_eq!(created_idx.status, http::StatusCode::OK);
+                        owned.index_created(&aws_bkt, "idx.qo");
+                        let aws_idx_arn = created_idx.json["indexArn"].as_str().unwrap().to_owned();
+                        let put = aws_target
+                            .wire
+                            .call(
+                                "PutVectors",
+                                json!({
+                                    "indexArn": aws_idx_arn,
+                                    "vectors": [{ "key": "v1", "data": { "float32": [1.0, 0.0] }, "metadata": { "g": "a" } }]
+                                }),
+                            )
+                            .await;
+                        assert_eq!(put.status, http::StatusCode::OK);
+                        let ok_qo = qo_wire
+                            .call(
+                                "QueryVectors",
+                                json!({ "indexArn": aws_idx_arn, "topK": 1, "queryVector": { "float32": [1.0, 0.0] } }),
+                            )
+                            .await;
+                        assert_eq!(ok_qo.status, http::StatusCode::OK);
+                        assert_wire_refused!(
+                            qo_wire
+                                .call(
+                                    "QueryVectors",
+                                    json!({
+                                        "indexArn": aws_idx_arn,
+                                        "topK": 1,
+                                        "queryVector": { "float32": [1.0, 0.0] },
+                                        "returnMetadata": true
+                                    }),
+                                )
+                                .await,
+                            http::StatusCode::FORBIDDEN,
+                            "AccessDeniedException"
+                        );
+                    })
                     .await;
             }
             aws_target.shutdown().await;

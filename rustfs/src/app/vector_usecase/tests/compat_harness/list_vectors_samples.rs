@@ -4,6 +4,7 @@
 //! Deterministic `ListVectors` large-metadata pagination boundary generator, collector,
 //! and structured evidence report for PR 10 (`rustfs/backlog#3557` lines 151-170).
 
+use super::cleanup::CreatedResources;
 use super::datasets::{
     DEFAULT_COMPAT_SEED, GeneratedVectorRecord, PinnedCompatManifest, generate_exact_serialized_size_record,
     generate_large_metadata_record,
@@ -117,7 +118,6 @@ pub(crate) struct SixtyMbBoundaryCaseSpec {
     pub(crate) dimension: usize,
     pub(crate) record_count: usize,
     pub(crate) non_filterable_blob_bytes: usize,
-    pub(crate) per_record_raw_logical_bytes: usize,
     pub(crate) total_raw_logical_bytes: usize,
     pub(crate) request: ListVectorsRequestSpec,
     pub(crate) discriminating_question: String,
@@ -328,12 +328,18 @@ pub(crate) async fn collect_list_vectors_sample(
 
 /// Builds the deterministic 60 MB processed-dataset boundary specifications for PR 10.
 pub(crate) fn build_pr10_sixty_mb_boundary_specs() -> Vec<SixtyMbBoundaryCaseSpec> {
-    let sample_record = generate_large_metadata_record(DEFAULT_COMPAT_SEED, 0, 512, NON_FILTERABLE_BLOB_KEY, 96_000);
-    let per_record = sample_record.accounting.raw_logical_record_bytes;
-    let below_decimal = SIXTY_MB_DECIMAL_BYTES / per_record;
-    let above_decimal = below_decimal + 1;
-    let below_binary = SIXTY_MIB_BINARY_BYTES / per_record;
-    let above_binary = below_binary + 1;
+    // The decimal length of seq and the tier string vary with the record number.
+    // Index totals by record count so every probe uses the same deterministic prefix.
+    let mut totals = vec![0_usize];
+    let mut bytes = 0;
+    while bytes <= SIXTY_MIB_BINARY_BYTES {
+        let record = generate_large_metadata_record(DEFAULT_COMPAT_SEED, totals.len() - 1, 512, NON_FILTERABLE_BLOB_KEY, 96_000);
+        bytes += record.accounting.raw_logical_record_bytes;
+        totals.push(bytes);
+    }
+    let above_decimal = totals.partition_point(|total| *total <= SIXTY_MB_DECIMAL_BYTES);
+    let below_decimal = above_decimal - 1;
+    let above_binary = totals.len() - 1;
 
     vec![
         SixtyMbBoundaryCaseSpec {
@@ -342,8 +348,7 @@ pub(crate) fn build_pr10_sixty_mb_boundary_specs() -> Vec<SixtyMbBoundaryCaseSpe
             dimension: 512,
             record_count: below_decimal,
             non_filterable_blob_bytes: 96_000,
-            per_record_raw_logical_bytes: per_record,
-            total_raw_logical_bytes: below_decimal * per_record,
+            total_raw_logical_bytes: totals[below_decimal],
             request: ListVectorsRequestSpec {
                 max_results: Some(1000),
                 return_data: Some(false),
@@ -359,8 +364,7 @@ pub(crate) fn build_pr10_sixty_mb_boundary_specs() -> Vec<SixtyMbBoundaryCaseSpe
             dimension: 512,
             record_count: above_decimal,
             non_filterable_blob_bytes: 96_000,
-            per_record_raw_logical_bytes: per_record,
-            total_raw_logical_bytes: above_decimal * per_record,
+            total_raw_logical_bytes: totals[above_decimal],
             request: ListVectorsRequestSpec {
                 max_results: Some(1000),
                 return_data: Some(false),
@@ -376,8 +380,7 @@ pub(crate) fn build_pr10_sixty_mb_boundary_specs() -> Vec<SixtyMbBoundaryCaseSpe
             dimension: 512,
             record_count: above_binary,
             non_filterable_blob_bytes: 96_000,
-            per_record_raw_logical_bytes: per_record,
-            total_raw_logical_bytes: above_binary * per_record,
+            total_raw_logical_bytes: totals[above_binary],
             request: ListVectorsRequestSpec {
                 max_results: Some(1000),
                 return_data: Some(false),
@@ -389,12 +392,11 @@ pub(crate) fn build_pr10_sixty_mb_boundary_specs() -> Vec<SixtyMbBoundaryCaseSpe
         },
         SixtyMbBoundaryCaseSpec {
             case_id: "60mib-full-projection-16-segments".to_owned(),
-            description: "Full projection (returnData=true, returnMetadata=true) across 16 parallel segments (~3.93 MiB/segment, 62.97 MiB total)".to_owned(),
+            description: "Full projection (returnData=true, returnMetadata=true) across 16 parallel segments (~3.75 MiB/segment, 60.06 MiB total)".to_owned(),
             dimension: 512,
             record_count: above_binary,
             non_filterable_blob_bytes: 96_000,
-            per_record_raw_logical_bytes: per_record,
-            total_raw_logical_bytes: above_binary * per_record,
+            total_raw_logical_bytes: totals[above_binary],
             request: ListVectorsRequestSpec {
                 max_results: Some(1000),
                 return_data: Some(true),
@@ -409,12 +411,20 @@ pub(crate) fn build_pr10_sixty_mb_boundary_specs() -> Vec<SixtyMbBoundaryCaseSpe
 
 /// Runs the complete `ListVectors` pagination boundary suite against `target` and returns the structured report.
 pub(crate) async fn execute_list_vectors_boundary_suite(target: &CompatTarget) -> ListVectorsBoundaryReport {
+    target
+        .with_resources(async |owned| collect_boundary_report(target, owned).await)
+        .await
+}
+
+async fn collect_boundary_report(target: &CompatTarget, owned: &mut CreatedResources) -> ListVectorsBoundaryReport {
     let bucket = format!("lv-samples-{}", &Uuid::new_v4().simple().to_string()[..16]);
     let created_bucket = target
         .wire
         .call("CreateVectorBucket", json!({ "vectorBucketName": bucket }))
         .await;
     assert_eq!(created_bucket.status, http::StatusCode::OK, "{:?}", created_bucket.json);
+
+    owned.bucket_created(&bucket);
 
     let mut projection_matrix = Vec::new();
     let mut max_results_and_dynamic = Vec::new();
@@ -447,6 +457,7 @@ pub(crate) async fn execute_list_vectors_boundary_suite(target: &CompatTarget) -
             )
             .await;
         assert_eq!(created_index.status, http::StatusCode::OK, "{:?}", created_index.json);
+        owned.index_created(&bucket, &index_name);
         let index_arn = created_index.json["indexArn"].as_str().unwrap().to_owned();
 
         let records: Vec<GeneratedVectorRecord> = (0..count)
@@ -535,6 +546,7 @@ pub(crate) async fn execute_list_vectors_boundary_suite(target: &CompatTarget) -
 
         let deleted = target.wire.call("DeleteIndex", json!({ "indexArn": index_arn })).await;
         assert_eq!(deleted.status, http::StatusCode::OK);
+        owned.index_deleted(&bucket, &index_name);
     }
 
     // -------------------------------------------------------------------------
@@ -565,6 +577,7 @@ pub(crate) async fn execute_list_vectors_boundary_suite(target: &CompatTarget) -
             )
             .await;
         assert_eq!(created_index.status, http::StatusCode::OK);
+        owned.index_created(&bucket, &index_name);
         let index_arn = created_index.json["indexArn"].as_str().unwrap().to_owned();
 
         let mut records: Vec<GeneratedVectorRecord> = (0..15)
@@ -615,6 +628,7 @@ pub(crate) async fn execute_list_vectors_boundary_suite(target: &CompatTarget) -
 
         let deleted = target.wire.call("DeleteIndex", json!({ "indexArn": index_arn })).await;
         assert_eq!(deleted.status, http::StatusCode::OK);
+        owned.index_deleted(&bucket, &index_name);
     }
 
     // -------------------------------------------------------------------------
@@ -623,13 +637,14 @@ pub(crate) async fn execute_list_vectors_boundary_suite(target: &CompatTarget) -
     // -------------------------------------------------------------------------
     {
         let dataset_id = "ds_36x96k_segmented";
+        let index_name = "segmented.36x96k".to_owned();
         let created_index = target
             .wire
             .call(
                 "CreateIndex",
                 json!({
                     "vectorBucketName": bucket,
-                    "indexName": "segmented.36x96k",
+                    "indexName": index_name,
                     "dataType": "float32",
                     "dimension": 128,
                     "distanceMetric": "cosine",
@@ -640,6 +655,7 @@ pub(crate) async fn execute_list_vectors_boundary_suite(target: &CompatTarget) -
             )
             .await;
         assert_eq!(created_index.status, http::StatusCode::OK);
+        owned.index_created(&bucket, &index_name);
         let index_arn = created_index.json["indexArn"].as_str().unwrap().to_owned();
 
         let records: Vec<GeneratedVectorRecord> = (0..36)
@@ -707,9 +723,8 @@ pub(crate) async fn execute_list_vectors_boundary_suite(target: &CompatTarget) -
 
         let deleted = target.wire.call("DeleteIndex", json!({ "indexArn": index_arn })).await;
         assert_eq!(deleted.status, http::StatusCode::OK);
+        owned.index_deleted(&bucket, &index_name);
     }
-
-    target.cleanup_retired_index_bucket(&bucket).await;
 
     let findings = BehaviorClassification {
         local_verified: vec![
@@ -725,9 +740,9 @@ pub(crate) async fn execute_list_vectors_boundary_suite(target: &CompatTarget) -
             "Issue #3557 PR 10 replaces current serialized-JSON 1 MiB accumulation with bounded-memory 60 MB processed-dataset metering while preserving column projection, segment stride, dynamic maxResults, and snapshot isolation.".to_owned(),
         ],
         pending_aws_live_confirmation_for_pr10: vec![
-            "60 MB threshold unit on live AWS: decimal 60,000,000 B (612 x 98,090 B records) vs binary 60 MiB / 62,914,560 B (642 x 98,090 B records) — probed by `pr10_sixty_mb_boundary_specs` cases 2 & 3.".to_owned(),
+            "60 MB threshold unit on live AWS: decimal 60,000,000 B (612 records) vs binary 60 MiB / 62,914,560 B (642 records) — probed by `pr10_sixty_mb_boundary_specs` cases 2 & 3.".to_owned(),
             "Key-only projection (`returnData=false, returnMetadata=false, maxResults=1000`) over > 60 MB raw stored metadata on live AWS: whether unprojected metadata/vector columns count toward the 60 MB processed-dataset budget or only projected columns + response payload cap apply.".to_owned(),
-            "16-segment (`segmentCount=16`) scan over > 60 MB total index (~3.93 MiB/segment): whether live AWS charges 60 MB per segment output/take or across underlying table scan.".to_owned(),
+            "16-segment (`segmentCount=16`) scan over > 60 MB total index (~3.75 MiB/segment): whether live AWS charges 60 MB per segment output/take or across underlying table scan.".to_owned(),
         ],
     };
 
