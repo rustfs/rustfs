@@ -14,7 +14,7 @@
 
 //! Live runtime, route, DTO, pagination, IAM, and scoped-difference probes against `s3vectors-protocol`.
 
-use super::canonical::{CanonicalField, CanonicalServiceModel, FieldKind, FieldLocation};
+use super::canonical::{CanonicalField, CanonicalOperation, CanonicalServiceModel, FieldKind, FieldLocation};
 use super::{DEFERRED_OPERATIONS, IamActionSet, ModelDiff, ScopedDifference, ScopedDifferenceKind};
 use crate::dto::*;
 use crate::{ErrorCode, Operation, ProtocolError, Request, Response, Route, gateway};
@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PROBE_REGION: &str = "us-east-1";
+const NEXT_PAGE_TOKEN: &str = "tok-next";
 const PROBE_BUCKET: &str = "test-bucket";
 const PROBE_INDEX: &str = "index.one";
 const PROBE_BUCKET_ARN: &str = "arn:aws:s3vectors:us-east-1::bucket/test-bucket";
@@ -455,7 +456,7 @@ fn probe_routes_and_gateway(candidate: &CanonicalServiceModel, diffs: &mut Vec<M
                             format!("header:{loc_name}"),
                         ));
                     }
-                    FieldLocation::Body => {}
+                    FieldLocation::Body(_) => {}
                 }
             }
         }
@@ -537,6 +538,14 @@ fn probe_error_catalog(candidate: &CanonicalServiceModel, diffs: &mut Vec<ModelD
             ));
         }
         let response = ProtocolError::new(code, "probe").into_response();
+        let body = serde_json::from_slice::<Value>(response.body());
+        let header = response.headers().get("x-amzn-errortype").and_then(|v| v.to_str().ok());
+        let body_code = body.as_ref().ok().and_then(|v| v["__type"].as_str());
+        for (path, actual) in [("runtime.x-amzn-errortype", header), ("runtime.__type", body_code)] {
+            if actual != Some(model_err.code.as_str()) {
+                diffs.push(ModelDiff::new(&scope, path, &model_err.code, actual.unwrap_or("<absent>")));
+            }
+        }
         if response.status() != code.status_code() {
             diffs.push(ModelDiff::new(
                 &scope,
@@ -559,7 +568,7 @@ fn probe_paginators_against_shapes(candidate: &CanonicalServiceModel, diffs: &mu
             ));
             continue;
         };
-        if let Some(in_tok) = &pag.input_token {
+        for in_tok in &pag.input_tokens {
             let path = format!("input.{in_tok}");
             check_paginator_member(
                 op_name,
@@ -571,7 +580,7 @@ fn probe_paginators_against_shapes(candidate: &CanonicalServiceModel, diffs: &mu
                 diffs,
             );
         }
-        if let Some(out_tok) = &pag.output_token {
+        for out_tok in &pag.output_tokens {
             let path = format!("output.{out_tok}");
             check_paginator_member(
                 op_name,
@@ -595,7 +604,7 @@ fn probe_paginators_against_shapes(candidate: &CanonicalServiceModel, diffs: &mu
                 diffs,
             );
         }
-        if let Some(result) = &pag.result_key {
+        for result in &pag.result_keys {
             let path = format!("output.{result}");
             check_paginator_member(
                 op_name,
@@ -824,7 +833,7 @@ fn active_fixtures() -> Vec<OperationFixture> {
                 "prefix": "ind"
             })),
             maximal_response: Response::ListIndexes(ListIndexesOutput {
-                next_token: Some("tok-next".to_owned()),
+                next_token: Some(NEXT_PAGE_TOKEN.to_owned()),
                 indexes: vec![IndexSummary {
                     vector_bucket_name: PROBE_BUCKET.to_owned(),
                     index_name: PROBE_INDEX.to_owned(),
@@ -852,7 +861,7 @@ fn active_fixtures() -> Vec<OperationFixture> {
                 "prefix": "test"
             })),
             maximal_response: Response::ListVectorBuckets(ListVectorBucketsOutput {
-                next_token: Some("tok-next".to_owned()),
+                next_token: Some(NEXT_PAGE_TOKEN.to_owned()),
                 vector_buckets: vec![VectorBucketSummary {
                     vector_bucket_name: PROBE_BUCKET.to_owned(),
                     vector_bucket_arn: PROBE_BUCKET_ARN.to_owned(),
@@ -875,7 +884,7 @@ fn active_fixtures() -> Vec<OperationFixture> {
                 "returnMetadata": true
             })),
             maximal_response: Response::ListVectors(ListVectorsOutput {
-                next_token: Some("tok-next".to_owned()),
+                next_token: Some(NEXT_PAGE_TOKEN.to_owned()),
                 vectors: vec![ListOutputVector {
                     key: "k1".to_owned(),
                     data: Some(VectorData {
@@ -930,7 +939,7 @@ fn active_fixtures() -> Vec<OperationFixture> {
             valid_body: Some(json!({
                 "indexArn": PROBE_INDEX_ARN,
                 "topK": 5,
-                "queryVector": {"float32": [0.1, 0.2, 0.3]},
+                "queryVector": {"float32": [0.125, 0.25, 0.5]},
                 "queryTexts": [{"metadataKey": "body", "text": "hello world"}],
                 "returnScores": true,
                 "filter": {"tag": {"$eq": "news"}},
@@ -954,7 +963,7 @@ fn active_fixtures() -> Vec<OperationFixture> {
                     metadata: Some(json!({"tag": "news"})),
                 }],
                 distance_metric: DistanceMetric::Cosine,
-                next_token: Some("tok-next".to_owned()),
+                next_token: Some(NEXT_PAGE_TOKEN.to_owned()),
             }),
         },
         OperationFixture {
@@ -1002,6 +1011,113 @@ fn active_fixtures() -> Vec<OperationFixture> {
     ]
 }
 
+// Read DTO fields directly. A serializer sharing a renamed or swapped Serde
+// binding with the parser could otherwise reproduce the original wire bytes.
+fn verify_parsed_request(fixture: &OperationFixture, request: &Request, diffs: &mut Vec<ModelDiff>) {
+    let mut expected = fixture.valid_body.clone().unwrap_or_else(|| json!({}));
+    if matches!(
+        fixture.operation,
+        Operation::TagResource | Operation::ListTagsForResource | Operation::UntagResource
+    ) {
+        expected["resourceArn"] = json!(PROBE_INDEX_ARN);
+    }
+    if fixture.operation == Operation::UntagResource {
+        expected["tagKeys"] = json!(["env", "team"]);
+    }
+    let actual = match request {
+        Request::CreateIndex(v) => json!({
+            "vectorBucketName": v.vector_bucket_name, "indexName": v.index_name, "dataType": v.data_type,
+            "dimension": v.dimension, "distanceMetric": v.distance_metric, "metadataConfiguration": v.metadata_configuration,
+            "encryptionConfiguration": v.encryption_configuration, "tags": v.tags
+        }),
+        Request::CreateVectorBucket(v) => json!({
+            "vectorBucketName": v.vector_bucket_name, "encryptionConfiguration": v.encryption_configuration, "tags": v.tags
+        }),
+        Request::DeleteIndex(v) => json!({"indexArn": v.index_arn}),
+        Request::DeleteVectorBucket(v) => json!({"vectorBucketArn": v.vector_bucket_arn}),
+        Request::DeleteVectorBucketPolicy(v) => json!({"vectorBucketName": v.vector_bucket_name}),
+        Request::DeleteVectors(v) => json!({"indexArn": v.index_arn, "keys": v.keys}),
+        Request::GetIndex(v) => json!({"indexArn": v.index_arn}),
+        Request::GetVectorBucket(v) => json!({"vectorBucketName": v.vector_bucket_name}),
+        Request::GetVectorBucketPolicy(v) => json!({"vectorBucketArn": v.vector_bucket_arn}),
+        Request::GetVectors(v) => json!({
+            "indexArn": v.index_arn, "keys": v.keys, "returnData": v.return_data, "returnMetadata": v.return_metadata
+        }),
+        Request::ListIndexes(v) => json!({
+            "vectorBucketName": v.vector_bucket_name, "maxResults": v.max_results, "nextToken": v.next_token, "prefix": v.prefix
+        }),
+        Request::ListTagsForResource(v) => json!({"resourceArn": v.resource_arn}),
+        Request::ListVectorBuckets(v) => json!({"maxResults": v.max_results, "nextToken": v.next_token, "prefix": v.prefix}),
+        Request::ListVectors(v) => json!({
+            "indexArn": v.index_arn, "maxResults": v.max_results, "nextToken": v.next_token,
+            "segmentCount": v.segment_count, "segmentIndex": v.segment_index,
+            "returnData": v.return_data, "returnMetadata": v.return_metadata
+        }),
+        Request::PutVectorBucketDefaultIndexMode(v) => json!({
+            "vectorBucketName": v.vector_bucket_name, "defaultIndexMode": v.default_index_mode
+        }),
+        Request::PutVectorBucketPolicy(v) => json!({"vectorBucketName": v.vector_bucket_name, "policy": v.policy}),
+        Request::PutVectors(v) => json!({"indexArn": v.index_arn, "vectors": v.vectors}),
+        Request::QueryVectors(v) => json!({
+            "indexArn": v.index_arn, "topK": v.top_k, "queryVector": v.query_vector, "queryTexts": v.query_texts,
+            "returnScores": v.return_scores, "filter": v.filter, "queryMode": v.query_mode,
+            "returnMetadata": v.return_metadata, "returnDistance": v.return_distance, "nextToken": v.next_token
+        }),
+        Request::TagResource(v) => json!({"resourceArn": v.resource_arn, "tags": v.tags}),
+        Request::UntagResource(v) => json!({"resourceArn": v.resource_arn, "tagKeys": v.tag_keys}),
+        Request::UpdateIndexMode(v) => json!({"indexArn": v.index_arn, "indexMode": v.index_mode}),
+        Request::UpdateMetadataConfiguration(v) => json!({"indexArn": v.index_arn, "add": v.add}),
+    };
+    if let Value::Object(members) = expected {
+        for (key, expected_value) in members {
+            if actual.get(&key) != Some(&expected_value) {
+                diffs.push(ModelDiff::new(
+                    fixture.operation.name(),
+                    format!("runtime.input.{key}"),
+                    expected_value.to_string(),
+                    actual.get(&key).map_or_else(|| "<absent>".to_owned(), Value::to_string),
+                ));
+            }
+        }
+    }
+}
+
+fn terminal_page(response: &Response) -> Option<Response> {
+    Some(match response {
+        Response::ListIndexes(page) => Response::ListIndexes(ListIndexesOutput {
+            next_token: None,
+            ..page.clone()
+        }),
+        Response::ListVectorBuckets(page) => Response::ListVectorBuckets(ListVectorBucketsOutput {
+            next_token: None,
+            ..page.clone()
+        }),
+        Response::ListVectors(page) => Response::ListVectors(ListVectorsOutput {
+            next_token: None,
+            ..page.clone()
+        }),
+        Response::QueryVectors(page) => Response::QueryVectors(QueryVectorsOutput {
+            next_token: None,
+            ..page.clone()
+        }),
+        _ => return None,
+    })
+}
+
+fn verify_page_token(op: &str, output: &Value, expected: Option<&str>, diffs: &mut Vec<ModelDiff>) {
+    let actual = output.get("nextToken");
+    let expected = expected.map(Value::from);
+    if actual != expected.as_ref() {
+        let describe = |v: Option<&Value>| v.map_or_else(|| "<omitted>".to_owned(), Value::to_string);
+        let path = if expected.is_some() {
+            "wire.output.nextToken"
+        } else {
+            "wire.terminal.nextToken"
+        };
+        diffs.push(ModelDiff::new(op, path, describe(expected.as_ref()), describe(actual)));
+    }
+}
+
 fn probe_wire_io_and_validation(candidate: &CanonicalServiceModel, diffs: &mut Vec<ModelDiff>) {
     for fixture in active_fixtures() {
         let op_name = fixture.operation.name();
@@ -1016,7 +1132,7 @@ fn probe_wire_io_and_validation(candidate: &CanonicalServiceModel, diffs: &mut V
             None => Vec::new(),
         };
         match route.parse(fixture.raw_query, &body_bytes, PROBE_REGION) {
-            Ok(req) if req.operation() == fixture.operation => {}
+            Ok(req) if req.operation() == fixture.operation => verify_parsed_request(&fixture, &req, diffs),
             Ok(other) => {
                 diffs.push(ModelDiff::new(op_name, "runtime.parse_operation", op_name, other.operation().name()));
             }
@@ -1034,11 +1150,11 @@ fn probe_wire_io_and_validation(candidate: &CanonicalServiceModel, diffs: &mut V
         if let Some(Value::Object(valid_map)) = &fixture.valid_body {
             for (path, field) in &model_op.input_fields {
                 if let Some(member) = top_level_member(path, "input")
-                    && field.location == FieldLocation::Body
+                    && let FieldLocation::Body(Some(wire_name)) = &field.location
                     && field.required
                 {
                     let mut mutated = valid_map.clone();
-                    mutated.remove(member);
+                    mutated.remove(wire_name);
                     let mutated_bytes = serde_json::to_vec(&Value::Object(mutated)).unwrap_or_default();
                     match route.parse(fixture.raw_query, &mutated_bytes, PROBE_REGION) {
                         Err(err) if err.code() == ErrorCode::Validation && err.status_code() == StatusCode::BAD_REQUEST => {}
@@ -1055,51 +1171,59 @@ fn probe_wire_io_and_validation(candidate: &CanonicalServiceModel, diffs: &mut V
             }
         }
 
-        // Verify serialized response matches HTTP status, has zero unmodeled wire keys, and includes all required output keys
-        match fixture.maximal_response.into_response() {
-            Err(err) => {
-                diffs.push(ModelDiff::new(
-                    op_name,
-                    "runtime.serialize_response",
-                    "Ok(200 Response)",
-                    format!("Err({err})"),
-                ));
+        let terminal = terminal_page(&fixture.maximal_response);
+        let output = probe_response(op_name, model_op, fixture.maximal_response, diffs);
+        if let Some(page) = terminal {
+            if let Some(value) = output {
+                verify_page_token(op_name, &value, Some(NEXT_PAGE_TOKEN), diffs);
             }
-            Ok(http_resp) => {
-                if http_resp.status().as_u16() != model_op.response_code {
-                    diffs.push(ModelDiff::new(
-                        op_name,
-                        "runtime.responseCode",
-                        model_op.response_code.to_string(),
-                        http_resp.status().as_u16().to_string(),
-                    ));
-                }
-                let has_output_members = model_op.output_fields.keys().any(|k| k != "output");
-                if !has_output_members {
-                    if !http_resp.body().is_empty() {
-                        diffs.push(ModelDiff::new(
-                            op_name,
-                            "runtime.empty_output_body",
-                            "empty body",
-                            format!("{} bytes", http_resp.body().len()),
-                        ));
-                    }
-                } else {
-                    match serde_json::from_slice::<Value>(http_resp.body()) {
-                        Err(err) => {
-                            diffs.push(ModelDiff::new(
-                                op_name,
-                                "runtime.output_json",
-                                "valid JSON object",
-                                format!("Err({err})"),
-                            ));
-                        }
-                        Ok(output_val) => {
-                            verify_wire_value_against_model(op_name, "output", &output_val, &model_op.output_fields, diffs);
-                        }
-                    }
-                }
+            if let Some(value) = probe_response(op_name, model_op, page, diffs) {
+                verify_page_token(op_name, &value, None, diffs);
             }
+        }
+    }
+}
+
+fn probe_response(op_name: &str, model: &CanonicalOperation, response: Response, diffs: &mut Vec<ModelDiff>) -> Option<Value> {
+    let http = match response.into_response() {
+        Ok(http) => http,
+        Err(err) => {
+            diffs.push(ModelDiff::new(
+                op_name,
+                "runtime.serialize_response",
+                "Ok(200 Response)",
+                format!("Err({err})"),
+            ));
+            return None;
+        }
+    };
+    if http.status().as_u16() != model.response_code {
+        diffs.push(ModelDiff::new(
+            op_name,
+            "runtime.responseCode",
+            model.response_code.to_string(),
+            http.status().as_u16().to_string(),
+        ));
+    }
+    if !model.output_fields.keys().any(|k| k != "output") {
+        if !http.body().is_empty() {
+            diffs.push(ModelDiff::new(
+                op_name,
+                "runtime.empty_output_body",
+                "empty body",
+                format!("{} bytes", http.body().len()),
+            ));
+        }
+        return None;
+    }
+    match serde_json::from_slice::<Value>(http.body()) {
+        Ok(value) => {
+            verify_wire_value_against_model(op_name, "output", &value, &model.output_fields, diffs);
+            Some(value)
+        }
+        Err(err) => {
+            diffs.push(ModelDiff::new(op_name, "runtime.output_json", "valid JSON object", format!("Err({err})")));
+            None
         }
     }
 }
@@ -1124,25 +1248,34 @@ fn verify_wire_value_against_model(
     match (&field.kind, value) {
         (FieldKind::Document, _) => {}
         (FieldKind::Structure | FieldKind::Union, Value::Object(obj)) => {
-            // Check every serialized key exists in model
-            for (k, v) in obj {
-                let child_path = format!("{current_path}.{k}");
-                verify_wire_value_against_model(op_name, &child_path, v, fields, diffs);
+            if field.kind == FieldKind::Union && obj.len() != 1 {
+                diffs.push(ModelDiff::new(op_name, format!("wire.{current_path}.union"), "1", obj.len().to_string()));
             }
-            // Check every required direct child of current_path is present in obj
-            let prefix = format!("{current_path}.");
-            for (candidate_path, candidate_field) in fields {
-                if let Some(rem) = candidate_path.strip_prefix(&prefix)
-                    && !rem.contains('.')
-                    && !rem.contains('[')
-                    && candidate_field.required
-                    && !obj.contains_key(rem)
+            let mut members = BTreeMap::new();
+            for (path, child) in fields {
+                if top_level_member(path, current_path).is_some()
+                    && let FieldLocation::Body(Some(wire_name)) = &child.location
                 {
+                    members.insert(wire_name, path);
+                    // Every structure member is populated in the maximal fixtures.
+                    // Union arms are alternatives and page tokens have their own value checks.
+                    if (child.required || (field.kind == FieldKind::Structure && path != "output.nextToken"))
+                        && !obj.contains_key(wire_name)
+                    {
+                        let suffix = if child.required { ".required" } else { "" };
+                        diffs.push(ModelDiff::new(op_name, format!("wire.{path}{suffix}"), "present on wire", "<omitted>"));
+                    }
+                }
+            }
+            for (key, value) in obj {
+                if let Some(path) = members.get(key) {
+                    verify_wire_value_against_model(op_name, path, value, fields, diffs);
+                } else {
                     diffs.push(ModelDiff::new(
                         op_name,
-                        format!("wire.{candidate_path}.required"),
-                        "present on wire",
-                        "<omitted>",
+                        format!("wire.{current_path}.{key}"),
+                        "<absent in botocore output shape>",
+                        "present in RustFS serialized response",
                     ));
                 }
             }
@@ -1169,8 +1302,9 @@ fn verify_wire_value_against_model(
                 ));
             }
         }
-        (FieldKind::Integer, Value::Number(n)) if n.is_i64() => {}
-        (FieldKind::Float | FieldKind::Timestamp, Value::Number(_)) => {}
+        (FieldKind::Integer, Value::Number(n)) if n.as_i64().is_some_and(|v| i32::try_from(v).is_ok()) => {}
+        (FieldKind::Long, Value::Number(n)) if n.is_i64() => {}
+        (FieldKind::Float | FieldKind::Double | FieldKind::Timestamp, Value::Number(_)) => {}
         (FieldKind::Boolean, Value::Bool(_)) => {}
         _ => {
             diffs.push(ModelDiff::new(
@@ -1378,13 +1512,17 @@ fn probe_validation_constraints(candidate: &CanonicalServiceModel, diffs: &mut V
         else {
             continue;
         };
-        if let Some(min) = field.min {
+        if let Some(min) = field.min.as_ref().and_then(serde_json::Number::as_i64) {
             check_post_accepts(op_name, field_path, "min_accept", &build_body(min), true, diffs);
-            check_post_accepts(op_name, field_path, "below_min_reject", &build_body(min - 1), false, diffs);
+            if let Some(below) = min.checked_sub(1) {
+                check_post_accepts(op_name, field_path, "below_min_reject", &build_body(below), false, diffs);
+            }
         }
-        if let Some(max) = field.max {
+        if let Some(max) = field.max.as_ref().and_then(serde_json::Number::as_i64) {
             check_post_accepts(op_name, field_path, "max_accept", &build_body(max), true, diffs);
-            check_post_accepts(op_name, field_path, "above_max_reject", &build_body(max + 1), false, diffs);
+            if let Some(above) = max.checked_add(1) {
+                check_post_accepts(op_name, field_path, "above_max_reject", &build_body(above), false, diffs);
+            }
         }
     }
 
@@ -1458,7 +1596,7 @@ fn probe_validation_constraints(candidate: &CanonicalServiceModel, diffs: &mut V
         else {
             continue;
         };
-        if let Some(min) = field.min
+        if let Some(min) = field.min.as_ref().and_then(serde_json::Number::as_i64)
             && let Ok(min_usize) = usize::try_from(min)
         {
             check_post_accepts(op_name, field_path, "min_len_accept", &build_body(min_usize), true, diffs);
@@ -1466,7 +1604,7 @@ fn probe_validation_constraints(candidate: &CanonicalServiceModel, diffs: &mut V
                 check_post_accepts(op_name, field_path, "below_min_len_reject", &build_body(min_usize - 1), false, diffs);
             }
         }
-        if let Some(max) = field.max
+        if let Some(max) = field.max.as_ref().and_then(serde_json::Number::as_i64)
             && let Ok(max_usize) = usize::try_from(max)
         {
             check_post_accepts(op_name, field_path, "max_len_accept", &build_body(max_usize), true, diffs);
@@ -1517,7 +1655,7 @@ fn probe_validation_constraints(candidate: &CanonicalServiceModel, diffs: &mut V
         else {
             continue;
         };
-        if let Some(min) = field.min
+        if let Some(min) = field.min.as_ref().and_then(serde_json::Number::as_i64)
             && let Ok(min_usize) = usize::try_from(min)
         {
             check_post_accepts(op_name, field_path, "min_items_accept", &build_body(min_usize), true, diffs);
@@ -1525,7 +1663,7 @@ fn probe_validation_constraints(candidate: &CanonicalServiceModel, diffs: &mut V
                 check_post_accepts(op_name, field_path, "below_min_items_reject", &build_body(min_usize - 1), false, diffs);
             }
         }
-        if let Some(max) = field.max
+        if let Some(max) = field.max.as_ref().and_then(serde_json::Number::as_i64)
             && let Ok(max_usize) = usize::try_from(max)
         {
             check_post_accepts(op_name, field_path, "max_items_accept", &build_body(max_usize), true, diffs);
@@ -1649,3 +1787,7 @@ fn check_post_accepts(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "probes_tests.rs"]
+mod tests;

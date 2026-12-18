@@ -15,7 +15,7 @@
 //! Canonical AST normalization and structural diffing for `botocore` S3 Vectors models.
 
 use super::{ModelCheckError, ModelDiff};
-use serde_json::Value;
+use serde_json::{Number, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -28,7 +28,9 @@ pub enum FieldKind {
     Map,
     String,
     Integer,
+    Long,
     Float,
+    Double,
     Boolean,
     Timestamp,
     RecursiveRef(String),
@@ -44,7 +46,9 @@ impl FieldKind {
             Self::Map => "map",
             Self::String => "string",
             Self::Integer => "integer",
+            Self::Long => "long",
             Self::Float => "float",
+            Self::Double => "double",
             Self::Boolean => "boolean",
             Self::Timestamp => "timestamp",
             Self::RecursiveRef(name) => name.as_str(),
@@ -60,7 +64,8 @@ impl fmt::Display for FieldKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldLocation {
-    Body,
+    /// A JSON member's effective wire name. Roots and collection elements are unnamed.
+    Body(Option<String>),
     Uri(String),
     QueryString(String),
     Header(String),
@@ -69,7 +74,8 @@ pub enum FieldLocation {
 impl fmt::Display for FieldLocation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Body => formatter.write_str("body"),
+            Self::Body(None) => formatter.write_str("body"),
+            Self::Body(Some(name)) => write!(formatter, "body:{name}"),
             Self::Uri(name) => write!(formatter, "uri:{name}"),
             Self::QueryString(name) => write!(formatter, "querystring:{name}"),
             Self::Header(name) => write!(formatter, "header:{name}"),
@@ -84,8 +90,8 @@ pub struct CanonicalField {
     pub location: FieldLocation,
     pub required: bool,
     pub enum_values: Vec<String>,
-    pub min: Option<i64>,
-    pub max: Option<i64>,
+    pub min: Option<Number>,
+    pub max: Option<Number>,
     pub pattern: Option<String>,
     pub sensitive: bool,
 }
@@ -100,10 +106,10 @@ impl CanonicalField {
         if !self.enum_values.is_empty() {
             parts.push(format!("enum={:?}", self.enum_values));
         }
-        if let Some(min) = self.min {
+        if let Some(min) = &self.min {
             parts.push(format!("min={min}"));
         }
-        if let Some(max) = self.max {
+        if let Some(max) = &self.max {
             parts.push(format!("max={max}"));
         }
         if let Some(pattern) = &self.pattern {
@@ -136,6 +142,7 @@ impl CanonicalOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalErrorShape {
+    pub code: String,
     pub http_status_code: u16,
     pub sender_fault: bool,
     pub fields: BTreeMap<String, CanonicalField>,
@@ -143,27 +150,40 @@ pub struct CanonicalErrorShape {
 
 impl CanonicalErrorShape {
     pub fn summary(&self) -> String {
-        format!("httpStatusCode={}, senderFault={}", self.http_status_code, self.sender_fault)
+        format!(
+            "code={}, httpStatusCode={}, senderFault={}",
+            self.code, self.http_status_code, self.sender_fault
+        )
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalPaginator {
-    pub input_token: Option<String>,
-    pub output_token: Option<String>,
+    pub input_tokens: Vec<String>,
+    pub output_tokens: Vec<String>,
     pub limit_key: Option<String>,
-    pub result_key: Option<String>,
+    pub result_keys: Vec<String>,
+    pub more_results: Option<String>,
     pub non_aggregate_keys: Vec<String>,
+}
+
+fn format_keys(keys: &[String]) -> String {
+    match keys {
+        [] => "<none>".to_owned(),
+        [key] => format!("{key:?}"),
+        _ => format!("{keys:?}"),
+    }
 }
 
 impl CanonicalPaginator {
     pub fn summary(&self) -> String {
         format!(
-            "input_token={}, output_token={}, limit_key={}, result_key={}, non_aggregate_keys={:?}",
-            fmt_opt_str(self.input_token.as_deref()),
-            fmt_opt_str(self.output_token.as_deref()),
+            "input_token={}, output_token={}, limit_key={}, result_key={}, more_results={}, non_aggregate_keys={:?}",
+            format_keys(&self.input_tokens),
+            format_keys(&self.output_tokens),
             fmt_opt_str(self.limit_key.as_deref()),
-            fmt_opt_str(self.result_key.as_deref()),
+            format_keys(&self.result_keys),
+            fmt_opt_str(self.more_results.as_deref()),
             self.non_aggregate_keys
         )
     }
@@ -210,11 +230,11 @@ pub(super) enum RawShapeBody {
         max: Option<i64>,
         pattern: Option<String>,
     },
-    Integer {
-        min: Option<i64>,
-        max: Option<i64>,
+    Number {
+        kind: FieldKind,
+        min: Option<Number>,
+        max: Option<Number>,
     },
-    Float,
     Boolean,
     Timestamp,
 }
@@ -222,7 +242,7 @@ pub(super) enum RawShapeBody {
 #[derive(Debug, Clone)]
 pub(super) struct RawShape {
     pub sensitive: bool,
-    pub exception: Option<(u16, bool)>,
+    pub exception: Option<(String, u16, bool)>,
     pub body: RawShapeBody,
 }
 
@@ -292,15 +312,25 @@ impl CanonicalServiceModel {
     ) -> Result<Self, ModelCheckError> {
         let mut error_shapes = BTreeMap::new();
         for (shape_name, shape) in shapes {
-            if let Some((http_status_code, sender_fault)) = shape.exception {
+            if let Some((code, http_status_code, sender_fault)) = &shape.exception {
                 let mut fields = BTreeMap::new();
                 let mut stack = Vec::new();
-                expand_shape(shapes, shape_name, "error", FieldLocation::Body, true, false, &mut stack, &mut fields)?;
+                expand_shape(
+                    shapes,
+                    shape_name,
+                    "error",
+                    FieldLocation::Body(None),
+                    true,
+                    false,
+                    &mut stack,
+                    &mut fields,
+                )?;
                 error_shapes.insert(
                     shape_name.clone(),
                     CanonicalErrorShape {
-                        http_status_code,
-                        sender_fault,
+                        code: code.clone(),
+                        http_status_code: *http_status_code,
+                        sender_fault: *sender_fault,
                         fields,
                     },
                 );
@@ -330,7 +360,7 @@ impl CanonicalServiceModel {
                     shapes,
                     input_shape_name,
                     "input",
-                    FieldLocation::Body,
+                    FieldLocation::Body(None),
                     true,
                     false,
                     &mut stack,
@@ -345,7 +375,7 @@ impl CanonicalServiceModel {
                     shapes,
                     output_shape_name,
                     "output",
-                    FieldLocation::Body,
+                    FieldLocation::Body(None),
                     true,
                     false,
                     &mut stack,
@@ -401,24 +431,28 @@ fn expand_shape<'a>(
         .ok_or_else(|| ModelCheckError::InvalidModel(format!("unknown shape `{shape_name}` at `{path}`")))?;
     let sensitive = shape.sensitive || member_sensitive;
 
+    // Shape references form a graph independent of the JSON nesting depth.
+    if ancestors.len() >= 64 {
+        return Err(ModelCheckError::InvalidModel(format!("shape nesting exceeds 64 at `{path}`")));
+    }
+    let mut field = CanonicalField {
+        shape_name: shape_name.to_owned(),
+        kind: FieldKind::Structure,
+        location,
+        required,
+        enum_values: Vec::new(),
+        min: None,
+        max: None,
+        pattern: None,
+        sensitive,
+    };
     if ancestors.contains(&shape_name) {
-        out.insert(
-            path.to_owned(),
-            CanonicalField {
-                shape_name: shape_name.to_owned(),
-                kind: FieldKind::RecursiveRef(shape_name.to_owned()),
-                location,
-                required,
-                enum_values: Vec::new(),
-                min: None,
-                max: None,
-                pattern: None,
-                sensitive,
-            },
-        );
+        field.kind = FieldKind::RecursiveRef(shape_name.to_owned());
+        out.insert(path.to_owned(), field);
         return Ok(());
     }
 
+    ancestors.push(shape_name);
     match &shape.body {
         RawShapeBody::Structure {
             union,
@@ -426,87 +460,57 @@ fn expand_shape<'a>(
             required: req_set,
             members,
         } => {
-            let kind = if *document {
-                FieldKind::Document
-            } else if *union {
-                FieldKind::Union
+            if *document {
+                field.kind = FieldKind::Document;
             } else {
-                FieldKind::Structure
-            };
-            out.insert(
-                path.to_owned(),
-                CanonicalField {
-                    shape_name: shape_name.to_owned(),
-                    kind,
-                    location,
-                    required,
-                    enum_values: Vec::new(),
-                    min: None,
-                    max: None,
-                    pattern: None,
-                    sensitive,
-                },
-            );
-            if !*document {
-                ancestors.push(shape_name);
-                for (member_name, member_def) in members {
-                    let child_path = format!("{path}.{member_name}");
-                    let child_required = req_set.contains(member_name);
+                if *union {
+                    field.kind = FieldKind::Union;
+                }
+                for (member_name, member) in members {
                     expand_shape(
                         shapes,
-                        &member_def.shape,
-                        &child_path,
-                        member_def.location.clone(),
-                        child_required,
-                        member_def.sensitive,
+                        &member.shape,
+                        &format!("{path}.{member_name}"),
+                        member.location.clone(),
+                        req_set.contains(member_name),
+                        member.sensitive,
                         ancestors,
                         out,
                     )?;
                 }
-                ancestors.pop();
             }
         }
         RawShapeBody::List { member, min, max } => {
-            out.insert(
-                path.to_owned(),
-                CanonicalField {
-                    shape_name: shape_name.to_owned(),
-                    kind: FieldKind::List,
-                    location,
-                    required,
-                    enum_values: Vec::new(),
-                    min: *min,
-                    max: *max,
-                    pattern: None,
-                    sensitive,
-                },
-            );
-            ancestors.push(shape_name);
-            let item_path = format!("{path}[]");
-            expand_shape(shapes, member, &item_path, FieldLocation::Body, true, false, ancestors, out)?;
-            ancestors.pop();
+            field.kind = FieldKind::List;
+            field.min = min.map(Number::from);
+            field.max = max.map(Number::from);
+            expand_shape(
+                shapes,
+                member,
+                &format!("{path}[]"),
+                FieldLocation::Body(None),
+                true,
+                false,
+                ancestors,
+                out,
+            )?;
         }
         RawShapeBody::Map { key, value, min, max } => {
-            out.insert(
-                path.to_owned(),
-                CanonicalField {
-                    shape_name: shape_name.to_owned(),
-                    kind: FieldKind::Map,
-                    location,
-                    required,
-                    enum_values: Vec::new(),
-                    min: *min,
-                    max: *max,
-                    pattern: None,
-                    sensitive,
-                },
-            );
-            ancestors.push(shape_name);
-            let key_path = format!("{path}.<key>");
-            let value_path = format!("{path}.<value>");
-            expand_shape(shapes, key, &key_path, FieldLocation::Body, true, false, ancestors, out)?;
-            expand_shape(shapes, value, &value_path, FieldLocation::Body, true, false, ancestors, out)?;
-            ancestors.pop();
+            field.kind = FieldKind::Map;
+            field.min = min.map(Number::from);
+            field.max = max.map(Number::from);
+            for (element, target) in [("key", key), ("value", value)] {
+                expand_shape(
+                    shapes,
+                    target,
+                    &format!("{path}.<{element}>"),
+                    FieldLocation::Body(None),
+                    true,
+                    false,
+                    ancestors,
+                    out,
+                )?;
+            }
         }
         RawShapeBody::String {
             enum_values,
@@ -514,86 +518,22 @@ fn expand_shape<'a>(
             max,
             pattern,
         } => {
-            out.insert(
-                path.to_owned(),
-                CanonicalField {
-                    shape_name: shape_name.to_owned(),
-                    kind: FieldKind::String,
-                    location,
-                    required,
-                    enum_values: enum_values.clone(),
-                    min: *min,
-                    max: *max,
-                    pattern: pattern.clone(),
-                    sensitive,
-                },
-            );
+            field.kind = FieldKind::String;
+            field.enum_values.clone_from(enum_values);
+            field.min = min.map(Number::from);
+            field.max = max.map(Number::from);
+            field.pattern.clone_from(pattern);
         }
-        RawShapeBody::Integer { min, max } => {
-            out.insert(
-                path.to_owned(),
-                CanonicalField {
-                    shape_name: shape_name.to_owned(),
-                    kind: FieldKind::Integer,
-                    location,
-                    required,
-                    enum_values: Vec::new(),
-                    min: *min,
-                    max: *max,
-                    pattern: None,
-                    sensitive,
-                },
-            );
+        RawShapeBody::Number { kind, min, max } => {
+            field.kind = kind.clone();
+            field.min.clone_from(min);
+            field.max.clone_from(max);
         }
-        RawShapeBody::Float => {
-            out.insert(
-                path.to_owned(),
-                CanonicalField {
-                    shape_name: shape_name.to_owned(),
-                    kind: FieldKind::Float,
-                    location,
-                    required,
-                    enum_values: Vec::new(),
-                    min: None,
-                    max: None,
-                    pattern: None,
-                    sensitive,
-                },
-            );
-        }
-        RawShapeBody::Boolean => {
-            out.insert(
-                path.to_owned(),
-                CanonicalField {
-                    shape_name: shape_name.to_owned(),
-                    kind: FieldKind::Boolean,
-                    location,
-                    required,
-                    enum_values: Vec::new(),
-                    min: None,
-                    max: None,
-                    pattern: None,
-                    sensitive,
-                },
-            );
-        }
-        RawShapeBody::Timestamp => {
-            out.insert(
-                path.to_owned(),
-                CanonicalField {
-                    shape_name: shape_name.to_owned(),
-                    kind: FieldKind::Timestamp,
-                    location,
-                    required,
-                    enum_values: Vec::new(),
-                    min: None,
-                    max: None,
-                    pattern: None,
-                    sensitive,
-                },
-            );
-        }
+        RawShapeBody::Boolean => field.kind = FieldKind::Boolean,
+        RawShapeBody::Timestamp => field.kind = FieldKind::Timestamp,
     }
+    ancestors.pop();
+    out.insert(path.to_owned(), field);
     Ok(())
 }
 
@@ -624,13 +564,30 @@ fn parse_raw_shape(shape_name: &str, value: &Value) -> Result<RawShape, ModelChe
             .and_then(|err| err.get("senderFault"))
             .and_then(Value::as_bool)
             .unwrap_or(!is_server_fault);
-        Some((status, sender_fault))
+        let code = match error_obj.and_then(|err| err.get("code")) {
+            None => shape_name,
+            Some(value) => value
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ModelCheckError::InvalidModel(format!("invalid error code on `{shape_name}`")))?,
+        };
+        Some((code.to_owned(), status, sender_fault))
     } else {
         None
     };
 
-    let min = parse_opt_i64(obj.get("min"), shape_name, "min")?;
-    let max = parse_opt_i64(obj.get("max"), shape_name, "max")?;
+    let bound = |key: &str| -> Result<Option<Number>, ModelCheckError> {
+        let Some(value) = obj.get(key) else { return Ok(None) };
+        let number = value
+            .as_number()
+            .filter(|n| matches!(ty, "float" | "double") || n.is_i64())
+            .ok_or_else(|| ModelCheckError::InvalidModel(format!("invalid `{key}` on `{shape_name}`")))?;
+        Ok(Some(number.clone()))
+    };
+    let min_bound = bound("min")?;
+    let max_bound = bound("max")?;
+    let min = min_bound.as_ref().and_then(Number::as_i64);
+    let max = max_bound.as_ref().and_then(Number::as_i64);
 
     let body = match ty {
         "structure" => {
@@ -654,12 +611,14 @@ fn parse_raw_shape(shape_name: &str, value: &Value) -> Result<RawShape, ModelChe
                     let target_shape = m_obj.get("shape").and_then(Value::as_str).ok_or_else(|| {
                         ModelCheckError::InvalidModel(format!("member `{shape_name}.{member_name}` missing shape"))
                     })?;
-                    let loc_name = m_obj
-                        .get("locationName")
-                        .and_then(Value::as_str)
-                        .unwrap_or(member_name.as_str());
+                    let loc_name = match m_obj.get("locationName") {
+                        None => member_name.as_str(),
+                        Some(name) => name.as_str().ok_or_else(|| {
+                            ModelCheckError::InvalidModel(format!("invalid locationName on `{shape_name}.{member_name}`"))
+                        })?,
+                    };
                     let location = match m_obj.get("location").and_then(Value::as_str) {
-                        None => FieldLocation::Body,
+                        None => FieldLocation::Body(Some(loc_name.to_owned())),
                         Some("uri") => FieldLocation::Uri(loc_name.to_owned()),
                         Some("querystring") => FieldLocation::QueryString(loc_name.to_owned()),
                         Some("header") => FieldLocation::Header(loc_name.to_owned()),
@@ -739,8 +698,16 @@ fn parse_raw_shape(shape_name: &str, value: &Value) -> Result<RawShape, ModelChe
                 pattern,
             }
         }
-        "integer" | "long" => RawShapeBody::Integer { min, max },
-        "float" | "double" => RawShapeBody::Float,
+        "integer" | "long" | "float" | "double" => RawShapeBody::Number {
+            kind: match ty {
+                "long" => FieldKind::Long,
+                "float" => FieldKind::Float,
+                "double" => FieldKind::Double,
+                _ => FieldKind::Integer,
+            },
+            min: min_bound,
+            max: max_bound,
+        },
         "boolean" => RawShapeBody::Boolean,
         "timestamp" => RawShapeBody::Timestamp,
         other => {
@@ -755,16 +722,6 @@ fn parse_raw_shape(shape_name: &str, value: &Value) -> Result<RawShape, ModelChe
         exception,
         body,
     })
-}
-
-fn parse_opt_i64(value: Option<&Value>, shape_name: &str, attr: &str) -> Result<Option<i64>, ModelCheckError> {
-    match value {
-        None => Ok(None),
-        Some(v) => v
-            .as_i64()
-            .map(Some)
-            .ok_or_else(|| ModelCheckError::InvalidModel(format!("non-integer `{attr}` on `{shape_name}`"))),
-    }
 }
 
 fn parse_raw_operation(op_name: &str, value: &Value) -> Result<RawOperation, ModelCheckError> {
@@ -830,71 +787,59 @@ fn parse_paginators(
     paginators: &Value,
     paginators_extras: Option<&Value>,
 ) -> Result<BTreeMap<String, CanonicalPaginator>, ModelCheckError> {
-    let pagination_obj = paginators
+    let base = paginators
         .get("pagination")
         .and_then(Value::as_object)
         .ok_or_else(|| ModelCheckError::InvalidModel("paginators-1.json missing `pagination` object".into()))?;
-    let mut result = BTreeMap::new();
-    for (op_name, spec_val) in pagination_obj {
-        let spec = spec_val
-            .as_object()
-            .ok_or_else(|| ModelCheckError::InvalidModel(format!("paginator `{op_name}` is not an object")))?;
-        let input_token = parse_opt_paginator_str(spec.get("input_token"), op_name, "input_token")?;
-        let output_token = parse_opt_paginator_str(spec.get("output_token"), op_name, "output_token")?;
-        let limit_key = parse_opt_paginator_str(spec.get("limit_key"), op_name, "limit_key")?;
-        let result_key = parse_opt_paginator_str(spec.get("result_key"), op_name, "result_key")?;
-        result.insert(
-            op_name.clone(),
-            CanonicalPaginator {
-                input_token,
-                output_token,
-                limit_key,
-                result_key,
-                non_aggregate_keys: Vec::new(),
-            },
-        );
-    }
-
+    let mut merged = base.clone();
+    // Botocore merges by operation and then by property. Token expressions and lists
+    // are replaced in full, including an explicitly empty non_aggregate_keys list.
     if let Some(extras) = paginators_extras {
-        let extras_pagination = extras
-            .get("merge")
+        let overrides = extras
+            .pointer("/merge/pagination")
             .and_then(Value::as_object)
-            .and_then(|m| m.get("pagination"))
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                ModelCheckError::InvalidModel("paginators-1.sdk-extras.json missing `merge.pagination` object".into())
-            })?;
-        for (op_name, extra_val) in extras_pagination {
-            let extra_obj = extra_val
+            .ok_or_else(|| ModelCheckError::InvalidModel("paginator merge.pagination must be an object".into()))?;
+        for (name, spec) in overrides {
+            let fields = spec
                 .as_object()
-                .ok_or_else(|| ModelCheckError::InvalidModel(format!("paginator extra `{op_name}` is not an object")))?;
-            let mut non_agg = Vec::new();
-            if let Some(arr) = extra_obj.get("non_aggregate_keys").and_then(Value::as_array) {
-                for item in arr {
-                    let key = item.as_str().ok_or_else(|| {
-                        ModelCheckError::InvalidModel(format!("paginator extra `{op_name}` non-string non_aggregate_keys"))
-                    })?;
-                    non_agg.push(key.to_owned());
-                }
-            }
-            match result.get_mut(op_name) {
-                Some(entry) => entry.non_aggregate_keys = non_agg,
-                None => {
-                    result.insert(
-                        op_name.clone(),
-                        CanonicalPaginator {
-                            input_token: None,
-                            output_token: None,
-                            limit_key: None,
-                            result_key: None,
-                            non_aggregate_keys: non_agg,
-                        },
-                    );
-                }
-            }
+                .ok_or_else(|| ModelCheckError::InvalidModel(format!("paginator extra `{name}` is not an object")))?;
+            let entry = merged
+                .entry(name.clone())
+                .or_insert_with(|| Value::Object(Default::default()));
+            let target = entry
+                .as_object_mut()
+                .ok_or_else(|| ModelCheckError::InvalidModel(format!("paginator `{name}` is not an object")))?;
+            target.extend(fields.clone());
         }
     }
 
+    let mut result = BTreeMap::new();
+    for (name, spec) in merged {
+        let spec = spec
+            .as_object()
+            .ok_or_else(|| ModelCheckError::InvalidModel(format!("paginator `{name}` is not an object")))?;
+        let keys = |property: &str| -> Result<Vec<String>, ModelCheckError> {
+            let invalid = || ModelCheckError::InvalidModel(format!("invalid paginator `{name}.{property}`"));
+            match spec.get(property) {
+                None => Ok(Vec::new()),
+                Some(Value::String(key)) if property != "non_aggregate_keys" => Ok(vec![key.clone()]),
+                Some(Value::Array(items)) if !items.is_empty() || property == "non_aggregate_keys" => items
+                    .iter()
+                    .map(|key| key.as_str().map(ToOwned::to_owned).ok_or_else(invalid))
+                    .collect(),
+                _ => Err(invalid()),
+            }
+        };
+        let paginator = CanonicalPaginator {
+            input_tokens: keys("input_token")?,
+            output_tokens: keys("output_token")?,
+            limit_key: parse_opt_paginator_str(spec.get("limit_key"), &name, "limit_key")?,
+            result_keys: keys("result_key")?,
+            more_results: parse_opt_paginator_str(spec.get("more_results"), &name, "more_results")?,
+            non_aggregate_keys: keys("non_aggregate_keys")?,
+        };
+        result.insert(name, paginator);
+    }
     Ok(result)
 }
 
@@ -953,6 +898,9 @@ pub fn diff_canonical_models(old: &CanonicalServiceModel, new: &CanonicalService
                 diffs.push(ModelDiff::new(scope, "exception", removed.summary(), "<absent>"));
             }
             (Some(old_err), Some(new_err)) => {
+                if old_err.code != new_err.code {
+                    diffs.push(ModelDiff::new(&scope, "code", &old_err.code, &new_err.code));
+                }
                 if old_err.http_status_code != new_err.http_status_code {
                     diffs.push(ModelDiff::new(
                         &scope,
@@ -1062,20 +1010,20 @@ pub fn diff_canonical_models(old: &CanonicalServiceModel, new: &CanonicalService
                 diffs.push(ModelDiff::new(op_name.as_str(), "paginator", removed.summary(), "<absent>"));
             }
             (Some(old_p), Some(new_p)) => {
-                diff_opt_str(
-                    op_name,
-                    "paginator.input_token",
-                    old_p.input_token.as_deref(),
-                    new_p.input_token.as_deref(),
-                    &mut diffs,
-                );
-                diff_opt_str(
-                    op_name,
-                    "paginator.output_token",
-                    old_p.output_token.as_deref(),
-                    new_p.output_token.as_deref(),
-                    &mut diffs,
-                );
+                for (property, before, after) in [
+                    ("input_token", &old_p.input_tokens, &new_p.input_tokens),
+                    ("output_token", &old_p.output_tokens, &new_p.output_tokens),
+                    ("result_key", &old_p.result_keys, &new_p.result_keys),
+                ] {
+                    if before != after {
+                        diffs.push(ModelDiff::new(
+                            op_name,
+                            format!("paginator.{property}"),
+                            format_keys(before),
+                            format_keys(after),
+                        ));
+                    }
+                }
                 diff_opt_str(
                     op_name,
                     "paginator.limit_key",
@@ -1085,9 +1033,9 @@ pub fn diff_canonical_models(old: &CanonicalServiceModel, new: &CanonicalService
                 );
                 diff_opt_str(
                     op_name,
-                    "paginator.result_key",
-                    old_p.result_key.as_deref(),
-                    new_p.result_key.as_deref(),
+                    "paginator.more_results",
+                    old_p.more_results.as_deref(),
+                    new_p.more_results.as_deref(),
                     &mut diffs,
                 );
                 if old_p.non_aggregate_keys != new_p.non_aggregate_keys {
@@ -1133,12 +1081,14 @@ fn diff_field_maps(
                     ));
                 }
                 if old_f.location != new_f.location {
-                    diffs.push(ModelDiff::new(
-                        operation,
-                        format!("{path}.location"),
-                        old_f.location.to_string(),
-                        new_f.location.to_string(),
-                    ));
+                    match (&old_f.location, &new_f.location) {
+                        (FieldLocation::Body(Some(old)), FieldLocation::Body(Some(new))) => {
+                            diffs.push(ModelDiff::new(operation, format!("{path}.locationName"), old, new));
+                        }
+                        (old, new) => {
+                            diffs.push(ModelDiff::new(operation, format!("{path}.location"), old.to_string(), new.to_string()))
+                        }
+                    }
                 }
                 if old_f.required != new_f.required {
                     diffs.push(ModelDiff::new(
@@ -1160,16 +1110,16 @@ fn diff_field_maps(
                     diffs.push(ModelDiff::new(
                         operation,
                         format!("{path}.min"),
-                        fmt_opt_i64(old_f.min),
-                        fmt_opt_i64(new_f.min),
+                        fmt_opt_number(old_f.min.as_ref()),
+                        fmt_opt_number(new_f.min.as_ref()),
                     ));
                 }
                 if old_f.max != new_f.max {
                     diffs.push(ModelDiff::new(
                         operation,
                         format!("{path}.max"),
-                        fmt_opt_i64(old_f.max),
-                        fmt_opt_i64(new_f.max),
+                        fmt_opt_number(old_f.max.as_ref()),
+                        fmt_opt_number(new_f.max.as_ref()),
                     ));
                 }
                 if old_f.pattern != new_f.pattern {
@@ -1207,7 +1157,7 @@ fn fmt_opt_str(value: Option<&str>) -> String {
     }
 }
 
-fn fmt_opt_i64(value: Option<i64>) -> String {
+fn fmt_opt_number(value: Option<&Number>) -> String {
     match value {
         Some(v) => v.to_string(),
         None => "<none>".to_owned(),

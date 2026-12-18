@@ -366,3 +366,180 @@ fn mutations_on_enums_ranges_patterns_http_bindings_and_errors_are_caught() {
         );
     }
 }
+
+fn assert_model_changes(bundle: &ModelBundle, expected: &[ModelDiff]) -> ModelCheckReport {
+    let pinned = ModelBundle::bundled().expect("pinned service model");
+    let standalone = diff_botocore_models(&pinned, bundle).expect("model diff");
+    let checked = verify_protocol_model(bundle, &IamActionSet::from_gateway()).expect("protocol verification");
+    for change in expected {
+        assert!(standalone.contains(change), "missing {change} in {standalone:?}");
+        assert!(checked.diffs.contains(change), "missing {change} in {}", checked.format_diffs());
+    }
+    checked
+}
+
+#[test]
+fn paginator_overrides_apply_before_comparing_tokens_limits_and_result_keys() {
+    let mut bundle = ModelBundle::bundled().expect("pinned model");
+    bundle.paginators["pagination"]["ListVectors"]["non_aggregate_keys"] = json!(["nextToken"]);
+    let extras = &mut bundle.paginators_extras.as_mut().expect("SDK extras")["merge"]["pagination"];
+    extras["QueryVectors"]["output_token"] = json!("vectors[0].key");
+    extras["ListIndexes"] = json!({"input_token": "startingToken", "limit_key": "maxKeys"});
+    extras["ListVectorBuckets"] = json!({"result_key":"buckets", "more_results":"hasMore"});
+    assert_model_changes(
+        &bundle,
+        &[
+            ModelDiff::new("QueryVectors", "paginator.output_token", r#""nextToken""#, r#""vectors[0].key""#),
+            ModelDiff::new("ListIndexes", "paginator.input_token", r#""nextToken""#, r#""startingToken""#),
+            ModelDiff::new("ListIndexes", "paginator.limit_key", r#""maxResults""#, r#""maxKeys""#),
+            ModelDiff::new("ListVectorBuckets", "paginator.result_key", r#""vectorBuckets""#, r#""buckets""#),
+            ModelDiff::new("ListVectorBuckets", "paginator.more_results", "<none>", r#""hasMore""#),
+            ModelDiff::new("ListVectors", "paginator.non_aggregate_keys", "[]", r#"["nextToken"]"#),
+        ],
+    );
+}
+
+#[test]
+fn equivalent_paginator_overrides_preserve_base_fields_and_replace_arrays() {
+    let mut bundle = ModelBundle::bundled().expect("pinned model");
+    let base = &mut bundle.paginators["pagination"]["QueryVectors"];
+    base["output_token"] = json!("previous");
+    base["non_aggregate_keys"] = json!(["obsolete"]);
+    let extras = &mut bundle.paginators_extras.as_mut().expect("SDK extras")["merge"]["pagination"]["QueryVectors"];
+    extras["output_token"] = json!("nextToken");
+    let report = verify_protocol_model(&bundle, &IamActionSet::from_gateway()).expect("merged paginator");
+    assert!(report.is_clean(), "{}", report.format_diffs());
+}
+
+#[test]
+fn body_member_names_use_effective_json_keys_at_each_depth() {
+    let mut bundle = ModelBundle::bundled().expect("pinned model");
+    let shapes = &mut bundle.service["shapes"];
+    shapes["QueryVectorsInput"]["members"]["returnScores"]["locationName"] = json!("includeScores");
+    shapes["QueryScores"]["members"]["fused"]["locationName"] = json!("fusion");
+    assert_model_changes(
+        &bundle,
+        &[
+            ModelDiff::new("QueryVectors", "input.returnScores.locationName", "returnScores", "includeScores"),
+            ModelDiff::new("QueryVectors", "output.vectors[].scores.fused.locationName", "fused", "fusion"),
+        ],
+    );
+}
+
+#[test]
+fn numeric_widths_and_fractional_bounds_are_preserved() {
+    let mut bundle = ModelBundle::bundled().expect("pinned model");
+    let shapes = &mut bundle.service["shapes"];
+    shapes["TopK"]["type"] = json!("long");
+    shapes["Float"]["type"] = json!("double");
+    shapes["Float"]["min"] = json!(-0.25);
+    shapes["Float"]["max"] = json!(1.5);
+    assert_model_changes(
+        &bundle,
+        &[
+            ModelDiff::new("QueryVectors", "input.topK.type", "integer", "long"),
+            ModelDiff::new("QueryVectors", "input.queryVector.float32[].type", "float", "double"),
+            ModelDiff::new("QueryVectors", "output.vectors[].scores.fused.min", "<none>", "-0.25"),
+            ModelDiff::new("QueryVectors", "output.vectors[].scores.fused.max", "<none>", "1.5"),
+        ],
+    );
+}
+
+#[test]
+fn exception_codes_default_to_the_shape_name_and_honor_explicit_codes() {
+    let mut bundle = ModelBundle::bundled().expect("pinned model");
+    bundle.service["shapes"]["AccessDeniedException"]["error"]["code"] = json!("PermissionException");
+    let checked = assert_model_changes(
+        &bundle,
+        &[ModelDiff::new(
+            "<error:AccessDeniedException>",
+            "code",
+            "AccessDeniedException",
+            "PermissionException",
+        )],
+    );
+    for path in ["runtime.x-amzn-errortype", "runtime.__type"] {
+        assert!(
+            checked.diffs.contains(&ModelDiff::new(
+                "<error:AccessDeniedException>",
+                path,
+                "PermissionException",
+                "AccessDeniedException",
+            )),
+            "{}",
+            checked.format_diffs()
+        );
+    }
+    bundle.service["shapes"]["AccessDeniedException"]["error"]["code"] = json!("AccessDeniedException");
+    let report = verify_protocol_model(&bundle, &IamActionSet::from_gateway()).expect("explicit default code");
+    assert!(report.is_clean(), "{}", report.format_diffs());
+}
+
+#[test]
+fn paginator_key_lists_compare_each_expression_in_order() {
+    let mut bundle = ModelBundle::bundled().expect("pinned model");
+    let config = &mut bundle.paginators["pagination"]["ListIndexes"];
+    config["input_token"] = json!(["nextToken"]);
+    config["output_token"] = json!(["nextToken"]);
+    config["result_key"] = json!(["indexes"]);
+    let report = verify_protocol_model(&bundle, &IamActionSet::from_gateway()).expect("single key arrays");
+    assert!(report.is_clean(), "{}", report.format_diffs());
+    let extras = bundle.paginators_extras.as_mut().expect("SDK extras");
+    extras["merge"]["pagination"]["ListIndexes"] = json!({"result_key":["indexes","aliases"]});
+    assert_model_changes(
+        &bundle,
+        &[ModelDiff::new(
+            "ListIndexes",
+            "paginator.result_key",
+            r#""indexes""#,
+            r#"["indexes", "aliases"]"#,
+        )],
+    );
+    let extras = bundle.paginators_extras.as_mut().expect("SDK extras");
+    extras["merge"]["pagination"]["ListIndexes"]["result_key"] = json!(["indexes", 1]);
+    assert!(
+        matches!(bundle.canonicalize(), Err(ModelCheckError::InvalidModel(message)) if message.contains("ListIndexes.result_key"))
+    );
+}
+
+#[test]
+fn explicit_default_body_name_is_equivalent_and_malformed_attributes_fail() {
+    let mut bundle = ModelBundle::bundled().expect("pinned model");
+    bundle.service["shapes"]["QueryVectorsInput"]["members"]["returnScores"]["locationName"] = json!("returnScores");
+    let report = verify_protocol_model(&bundle, &IamActionSet::from_gateway()).expect("explicit default body name");
+    assert!(report.is_clean(), "{}", report.format_diffs());
+    for (pointer, value, expected) in [
+        (
+            "/shapes/QueryVectorsInput/members/returnScores/locationName",
+            json!(false),
+            "locationName",
+        ),
+        ("/shapes/TopK/min", json!(0.5), "TopK"),
+        ("/shapes/AccessDeniedException/error", json!({"code":42}), "AccessDeniedException"),
+    ] {
+        let mut invalid = bundle.clone();
+        *invalid.service.pointer_mut(pointer).expect("known model attribute") = value;
+        assert!(
+            matches!(invalid.canonicalize(), Err(ModelCheckError::InvalidModel(message)) if message.contains(expected)),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
+fn shape_references_stop_at_cycles_and_reject_excessive_nesting() {
+    let mut bundle = ModelBundle::bundled().expect("pinned model");
+    bundle.service["shapes"]["QueryVectorsInput"]["members"]["recursive"] = json!({"shape":"QueryVectorsInput"});
+    let model = bundle.canonicalize().expect("cycle represented as a reference");
+    assert_eq!(
+        model.operations["QueryVectors"].input_fields["input.recursive"].kind,
+        canonical::FieldKind::RecursiveRef("QueryVectorsInput".into())
+    );
+    let shapes = &mut bundle.service["shapes"];
+    shapes["QueryVectorsInput"]["members"]["recursive"] = json!({"shape":"Level0"});
+    for level in 0..64 {
+        shapes[format!("Level{level}")] = json!({"type":"list", "member":{"shape":format!("Level{}", level+1)}});
+    }
+    shapes["Level64"] = json!({"type":"string"});
+    assert!(matches!(bundle.canonicalize(), Err(ModelCheckError::InvalidModel(message)) if message.contains("shape nesting")));
+}

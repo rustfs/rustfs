@@ -21,7 +21,7 @@
 //! against this baseline.
 
 use super::canonical::{
-    CanonicalPaginator, CanonicalServiceModel, FieldLocation, RawMember, RawOperation, RawShape, RawShapeBody,
+    CanonicalPaginator, CanonicalServiceModel, FieldKind, FieldLocation, RawMember, RawOperation, RawShape, RawShapeBody,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,9 +33,9 @@ enum LocSpec {
 }
 
 impl LocSpec {
-    fn into_location(self) -> FieldLocation {
+    fn into_location(self, name: &str) -> FieldLocation {
         match self {
-            Self::Body => FieldLocation::Body,
+            Self::Body => FieldLocation::Body(Some(name.to_owned())),
             Self::Uri(name) => FieldLocation::Uri(name.to_owned()),
             Self::Query(name) => FieldLocation::QueryString(name.to_owned()),
         }
@@ -3094,7 +3094,7 @@ pub(super) fn rustfs_baseline_model() -> CanonicalServiceModel {
                             m.name.to_owned(),
                             RawMember {
                                 shape: m.shape.to_owned(),
-                                location: m.loc.into_location(),
+                                location: m.loc.into_location(m.name),
                                 sensitive: false,
                             },
                         )
@@ -3123,8 +3123,16 @@ pub(super) fn rustfs_baseline_model() -> CanonicalServiceModel {
                 max,
                 pattern: pattern.map(ToOwned::to_owned),
             },
-            BodySpec::Int { min, max } => RawShapeBody::Integer { min, max },
-            BodySpec::Float => RawShapeBody::Float,
+            BodySpec::Int { min, max } => RawShapeBody::Number {
+                kind: FieldKind::Integer,
+                min: min.map(Into::into),
+                max: max.map(Into::into),
+            },
+            BodySpec::Float => RawShapeBody::Number {
+                kind: FieldKind::Float,
+                min: None,
+                max: None,
+            },
             BodySpec::Bool => RawShapeBody::Boolean,
             BodySpec::Timestamp => RawShapeBody::Timestamp,
         };
@@ -3132,7 +3140,7 @@ pub(super) fn rustfs_baseline_model() -> CanonicalServiceModel {
             spec.name.to_owned(),
             RawShape {
                 sensitive: spec.sensitive,
-                exception: spec.exception,
+                exception: spec.exception.map(|(status, sender)| (spec.name.to_owned(), status, sender)),
                 body,
             },
         );
@@ -3158,10 +3166,11 @@ pub(super) fn rustfs_baseline_model() -> CanonicalServiceModel {
         paginators.insert(
             pag.operation.to_owned(),
             CanonicalPaginator {
-                input_token: pag.input_token.map(ToOwned::to_owned),
-                output_token: pag.output_token.map(ToOwned::to_owned),
+                input_tokens: pag.input_token.into_iter().map(ToOwned::to_owned).collect(),
+                output_tokens: pag.output_token.into_iter().map(ToOwned::to_owned).collect(),
                 limit_key: pag.limit_key.map(ToOwned::to_owned),
-                result_key: pag.result_key.map(ToOwned::to_owned),
+                result_keys: pag.result_key.into_iter().map(ToOwned::to_owned).collect(),
+                more_results: None,
                 non_aggregate_keys: pag.non_aggregate_keys.iter().map(|s| (*s).to_owned()).collect(),
             },
         );
