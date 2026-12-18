@@ -183,7 +183,18 @@ impl MaintenanceExecutor {
             if inspection.job().job().resource() != &resource || inspection.resource().resource() != &identity {
                 return Err(conflict("retirement inspection resource changed"));
             }
-            let bytes = serde_json::to_vec(inspection.progress())
+            let Some(progress) = inspection.published_progress().cloned() else {
+                let _memory = control.reserve_memory((2 * VECTOR_MAINTENANCE_JOB_MAX_BYTES) as u64)?;
+                control.check_admission()?;
+                self.source
+                    .authorize_actions(&self.source.identity, &resource, &[S3VectorsAction::DeleteVectorsAction])
+                    .await?;
+                catalog
+                    .resolve_vector_retirement_job_recovery(inspection, Vec::new(), None)
+                    .await?;
+                return Ok(());
+            };
+            let bytes = serde_json::to_vec(&progress)
                 .map_err(maintenance_execution_error)?
                 .len()
                 .saturating_mul(2)
@@ -194,16 +205,21 @@ impl MaintenanceExecutor {
                         .saturating_mul(std::mem::size_of::<VectorRetirementRecoveryRequest>()),
                 );
             let _memory = control.reserve_memory(u64::try_from(bytes).map_err(maintenance_execution_error)?)?;
-            self.gc_state.forget_terminal(inspection.progress());
-            let terminal =
-                inspection.requests().is_empty() && *inspection.progress().state() == VectorRetirementProgressState::Completed;
+            self.gc_state.forget_terminal(&progress);
+            let terminal = inspection.requests().is_empty() && *progress.state() == VectorRetirementProgressState::Completed;
+            if matches!(
+                inspection.job().job().kind(),
+                VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc
+            ) && !terminal
+            {
+                return Ok(());
+            }
             let original_completion = if terminal {
                 None
             } else {
                 let mut completions = {
                     let completed = self.gc_state.completed.lock();
-                    inspection
-                        .progress()
+                    progress
                         .targets()
                         .iter()
                         .filter_map(|target| target.dispatch().as_ref())
@@ -471,9 +487,36 @@ impl MaintenanceExecutor {
                         .as_ref()
                         .ok_or_else(|| conflict("GC task has no exact plan"))?;
                     let plan = CatalogMetadataRef::try_from(plan)?;
-                    let prepared = catalog.read_prepared_vector_retirement_with_guard(&guard, &plan).await?;
-                    self.publish_gc_retirement(catalog.clone(), guard.clone(), &work, &control, prepared)
-                        .await?
+                    let publish = async {
+                        let prepared = catalog.read_prepared_vector_retirement_with_guard(&guard, &plan).await?;
+                        self.publish_gc_retirement(catalog.clone(), guard.clone(), &work, &control, prepared)
+                            .await
+                    }
+                    .await;
+                    match publish {
+                        Ok(reference) => reference,
+                        Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(message)))
+                            if !matches!(
+                                message.as_str(),
+                                "task does not own retirement plan" | "retirement plan belongs to another resource"
+                            ) =>
+                        {
+                            if let Some(reference) = catalog.read_vector_retirement_authorization_with_guard(&guard).await? {
+                                reference
+                            } else {
+                                let observed = catalog
+                                    .read_vector_maintenance_authorization_with_guard(&guard)
+                                    .await?
+                                    .resource()
+                                    .clone();
+                                return Ok(VectorMaintenanceExecutionOutcome::NoWork {
+                                    observed: Box::new(observed),
+                                    reason: VectorMaintenanceNoWorkReason::Superseded,
+                                });
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             };
             loop {

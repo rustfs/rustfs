@@ -41,6 +41,35 @@ impl VectorMaintenanceJobV1 {
             _ => Ok(false),
         }
     }
+
+    pub fn is_catalog_only_recovery(&self) -> bool {
+        match self.kind {
+            VectorMaintenanceKind::CreateRecovery | VectorMaintenanceKind::CommitRecovery => true,
+            VectorMaintenanceKind::DeleteRecovery => self
+                .input
+                .source
+                .as_ref()
+                .is_some_and(|source| source.kind == VectorMaintenanceSourceKind::DeleteIntent),
+            _ => false,
+        }
+    }
+
+    fn interrupted_catalog_recovery(&self, now: OffsetDateTime) -> TableCatalogStoreResult<bool> {
+        if !self.is_catalog_only_recovery() || self.attempt >= self.policy.max_attempts {
+            return Ok(false);
+        }
+        match self.state {
+            VectorMaintenanceJobState::Running => {
+                let lease = self
+                    .lease
+                    .as_ref()
+                    .ok_or_else(|| maintenance_error("running catalog recovery lacks lease"))?;
+                Ok(vector_maintenance_timestamp(&lease.expires_at)? <= now)
+            }
+            VectorMaintenanceJobState::RecoveryRequired => Ok(true),
+            _ => Ok(false),
+        }
+    }
 }
 
 impl VectorMaintenanceJobSnapshot {
@@ -719,6 +748,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         &'a self,
         spec: &'a VectorMaintenanceSemanticSpec,
         observed: &'a VectorMaintenanceResourceSnapshot,
+        require_exact_base_head: bool,
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
         Box::pin(async move {
             if spec.resource.identity()? != observed.resource {
@@ -726,7 +756,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     "maintenance resource differs from observed identity".into(),
                 ));
             }
-            if let Some(expected) = spec.input.base_head()
+            if require_exact_base_head
+                && let Some(expected) = spec.input.base_head()
                 && observed.head.as_ref() != Some(expected)
             {
                 return Err(TableCatalogStoreError::Conflict("maintenance input head changed".into()));
@@ -843,7 +874,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 failure: None,
                 result_ref: None,
             };
-            self.maintenance_verify_inputs(&job.semantic_spec(), &observed).await?;
+            self.maintenance_verify_inputs(&job.semantic_spec(), &observed, true).await?;
             maintenance_stamp(
                 &mut job,
                 "CREATE_JOB",
@@ -1193,6 +1224,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             // head proves this text batch has not advanced the checkpoint. Retrying
             // uses a new attempt-specific commit ID and never reuses candidate files.
             let interrupted_text = job.interrupted_text_batch(now)?;
+            let interrupted_catalog = job.interrupted_catalog_recovery(now)?;
+            let interrupted_reclaimable = interrupted_text || interrupted_catalog;
             if interrupted_text && job.input.base_head.as_ref() != observed.head() {
                 if observed != condition.expected_resource
                     || job.revision != condition.expected_revision
@@ -1207,7 +1240,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .await?;
                 return Ok(VectorMaintenanceClaimOutcome::Replay(Box::new(finished)));
             }
-            if job.state == S::Running && !interrupted_text {
+            if job.state == S::Running && !interrupted_reclaimable {
                 let lease = job
                     .lease
                     .as_ref()
@@ -1226,7 +1259,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 return Ok(VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::Owned));
             }
             match job.state {
-                S::RecoveryRequired if !interrupted_text => {
+                S::RecoveryRequired if !interrupted_reclaimable => {
                     return Ok(VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::RecoveryRequired));
                 }
                 S::Succeeded | S::Failed | S::ManualReview | S::PartialRecovered => {
@@ -1236,7 +1269,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     if job
                         .next_retry_at
                         .as_ref()
-                        .is_some_and(|time| vector_maintenance_timestamp(time).is_ok_and(|time| time > now)) =>
+                        .is_some_and(|time| vector_maintenance_timestamp(time).is_ok_and(|time| time > now))
+                        || (job.state == S::RecoveryRequired && interrupted_catalog && job.text_retry_at()? > now) =>
                 {
                     return Ok(VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::NotDue));
                 }
@@ -1263,7 +1297,12 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     VectorMaintenanceNotEligible::MaintenanceEnrollmentRequired,
                 ));
             }
-            self.maintenance_verify_inputs(&job.semantic_spec(), &observed).await?;
+            let require_exact_base_head = !matches!(
+                job.kind,
+                VectorMaintenanceKind::DeleteRecovery | VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc
+            );
+            self.maintenance_verify_inputs(&job.semantic_spec(), &observed, require_exact_base_head)
+                .await?;
             if interrupted_text {
                 let id = job.stage_commit_id("text-build")?;
                 let path =
@@ -2575,11 +2614,17 @@ pub fn list_vector_maintenance_buckets<'a, B: TableCatalogObjectBackend>(
                 next: Some(VectorMaintenanceBucketCursor { start_after: after }),
             });
         }
+        let scan_limit = NonZeroUsize::new(limit.get().max(128)).ok_or_else(|| maintenance_error("invalid scan limit"))?;
         let page = backend
-            .list_catalog_objects_page(RUSTFS_META_BUCKET, &prefix, after.as_deref(), limit)
+            .list_catalog_objects_page(RUSTFS_META_BUCKET, &prefix, after.as_deref(), scan_limit)
             .await?;
-        validate_maintenance_page(&page, &prefix, after.as_deref(), limit.get())?;
+        validate_maintenance_page(&page, &prefix, after.as_deref(), scan_limit.get())?;
+        let mut stopped_early = false;
         for object in page.objects {
+            if items.len() == limit.get() {
+                stopped_early = true;
+                break;
+            }
             let relative = object
                 .key
                 .strip_prefix(&prefix)
@@ -2617,15 +2662,16 @@ pub fn list_vector_maintenance_buckets<'a, B: TableCatalogObjectBackend>(
                     next: Some(VectorMaintenanceBucketCursor { start_after: after }),
                 });
             }
-            backend.revalidate_bucket_handle(&bucket).await?;
-            items.push(bucket);
+            match backend.revalidate_bucket_handle(&bucket).await {
+                Ok(()) => items.push(bucket),
+                Err(TableCatalogStoreError::NotFound(_) | TableCatalogStoreError::Conflict(_)) => {}
+                Err(error) => return Err(error),
+            }
             after = Some(object.key);
         }
         Ok(VectorMaintenanceBucketPage {
             items,
-            next: page
-                .is_truncated
-                .then_some(VectorMaintenanceBucketCursor { start_after: after }),
+            next: (stopped_early || page.is_truncated).then_some(VectorMaintenanceBucketCursor { start_after: after }),
         })
     })
 }
@@ -2679,12 +2725,18 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     next: continuation(after),
                 });
             }
+            let scan_limit = NonZeroUsize::new(limit.get().max(128)).ok_or_else(|| maintenance_error("invalid scan limit"))?;
             let page = self
                 .backend
-                .list_catalog_objects_page(self.catalog_bucket(), &prefix, after.as_deref(), limit)
+                .list_catalog_objects_page(self.catalog_bucket(), &prefix, after.as_deref(), scan_limit)
                 .await?;
-            validate_maintenance_page(&page, &prefix, after.as_deref(), limit.get())?;
+            validate_maintenance_page(&page, &prefix, after.as_deref(), scan_limit.get())?;
+            let mut stopped_early = false;
             for object in page.objects {
+                if items.len() == limit.get() {
+                    stopped_early = true;
+                    break;
+                }
                 let suffix = match phase {
                     VectorMaintenanceResourceDiscoveryPhase::Entries => "/table-entry.json",
                     VectorMaintenanceResourceDiscoveryPhase::CreateIntents => "/create-intent.json",
@@ -2811,7 +2863,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 items.push(snapshot);
                 after = Some(object.key);
             }
-            let next = if page.is_truncated {
+            let next = if stopped_early || page.is_truncated {
                 continuation(after)
             } else {
                 match phase {
