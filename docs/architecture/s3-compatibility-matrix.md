@@ -119,7 +119,7 @@ Object keys are stored as file-system paths under each drive (`{drive}/{bucket}/
 
 ## Configuration write checksums
 
-With SigV4, send `Content-MD5` or a supported `x-amz-checksum-*` digest with PUT requests for bucket CORS, encryption, lifecycle, logging, policy, replication, request payment, versioning, website, Object Lock configuration and public access block. Naming an algorithm alone returns `400 InvalidRequest`, as does omitting the checksum. A digest mismatch returns `400 BadDigest`.
+With SigV4, send `Content-MD5` or a supported `x-amz-checksum-*` digest with PUT requests for bucket CORS, encryption, lifecycle, logging, policy, replication, request payment, tagging, versioning, website, Object Lock configuration and public access block. Naming an algorithm alone returns `400 InvalidRequest`, as does omitting the checksum. A digest mismatch returns `400 BadDigest`.
 
 Older clients can be affected. For example, `mc RELEASE.2025-04-16T18-13-26Z anonymous set download` omits the checksum on the policy write. Use a client that sends a digest for this operation.
 
