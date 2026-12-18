@@ -161,12 +161,14 @@ ARN 相同但指纹变了（例如端点被修改）时，记录保留并打告�
 
 ### Scanner 修复
 
-scanner 里的 `heal_replication` 对每个复制未完成的版本调用 `queue_replication_heal_internal`。对删除来说，修复判定是按当前状态算出来的，不是读回来的：
+scanner 里的 `heal_replication` 对每个复制未完成的版本调用 `queue_replication_heal_internal`。对删除来说，修复判定是按当前状态算出来的，不是读回来的（`heal_delete_decision`）：
 
-- 当前配置下这次删除应复制到的目标，加上
-- 所有仍记录为 `PENDING` 或 `FAILED` 的清除目标（`heal_delete_decision`）。
+- 删除标记投向当前配置下这次删除应复制到的目标。
+- 版本删除只投向仍记录为 `PENDING` 或 `FAILED` 的清除目标，不投其他目标。
 
-工作项把这份判定带在 `heal_target_arns` 上（`heal_deleted_object_replication_info`），worker 就投这些目标。一个删除标记如果记录的状态里只有已被移除的目标，靠的就是这一点才能到达替换它的目标。
+已记录的清除目标就是这次版本删除被接收时的完整目标清单。之后才配置的目标从未持有该版本。把清除发给它并非无害：自行分配版本号的目标会按内容查找未知版本，可能删掉内容相同但无关的版本；目标不可达时又会把源端的隐藏版本一直钉住。只有完全没有记录清除目标的版本删除才回退到当前配置。
+
+工作项把这份判定带在 `heal_target_arns` 上（`heal_deleted_object_replication_info`），worker 就投这些目标。一个删除标记如果记录的状态里只有已被移除的目标，靠的就是这一点才能到达替换它的目标。欠着已移除目标的版本删除同样会被点名，由 worker 结算为已放弃，与日志重放的处理一致。
 
 `admitted_target_arns` 按固定顺序解析一个删除工作项的目标，每类生产者各用一个来源：
 

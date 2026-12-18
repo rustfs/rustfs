@@ -12177,6 +12177,10 @@ async fn test_delete_marker_owed_to_a_removed_target_reaches_its_replacement() -
 /// confirm any more, so the heal pass has to name that target for the delete
 /// worker to settle it. Deciding from the new configuration alone drove only
 /// the replacement and left the bucket `BucketNotEmpty` forever.
+///
+/// The replacement never held the version, so the purge must not be sent to
+/// it either: a target that assigns its own version ids would look the
+/// version up by content and could remove an unrelated one.
 #[tokio::test]
 async fn test_version_purge_owed_to_a_removed_target_settles_beside_its_replacement() -> TestResult {
     init_logging();
@@ -12245,6 +12249,11 @@ async fn test_version_purge_owed_to_a_removed_target_settles_beside_its_replacem
         fixture.removed.stored_versions(REPLACED_TARGET_REMOVED_BUCKET, key),
         replica,
         "an abandoned purge must leave the replica on the former target"
+    );
+    assert_eq!(
+        fixture.current.count_requests(FakeTargetOperation::DeleteObject, key),
+        0,
+        "a purge must not be sent to a target it was never admitted for"
     );
 
     fixture.removed.shutdown().await;

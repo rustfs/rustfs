@@ -2864,38 +2864,45 @@ fn spawn_resync_object_workers<S: ReplicationStorage>(
     worker_txs
 }
 
-/// The targets a heal of a delete marker or a version purge names: every
-/// target the current configuration replicates the delete to, and every
-/// target the version's purge state still owes.
+/// The targets a heal of a delete marker or a version purge names.
 ///
 /// The per-target status in xl.meta is the only durable record of where a
 /// delete was admitted. The decision string is not persisted, so a heal
-/// rebuilds the decision from that record and the configuration as it is now:
+/// rebuilds the decision from that record and the configuration as it is now.
 ///
-/// - `configured` is what the bucket replicates this delete to today.
-/// - A purge whose target status is PENDING or FAILED is owed to that target
-///   whatever the configuration says now. The version stays in xl.meta,
-///   hidden from listings, until every such target is settled, so each one
-///   must be named for the delete worker to settle it: it delivers the purge
-///   while the bucket still replicates to the target and finishes it locally
-///   as abandoned once it does not. Naming an owed target only when nothing
-///   is configured would strand a purge owed to a removed target next to its
-///   replacement, and the hidden version would block `DeleteBucket`.
+/// A version purge that recorded its targets is owed to the ones still
+/// PENDING or FAILED, and to no other. The record is the complete list of
+/// targets the purge was admitted for, so:
 ///
-/// A delete marker has no purge state, so its decision is `configured` alone.
+/// - An owed target is named whatever the configuration says now. The version
+///   stays in xl.meta, hidden from listings, until every such target is
+///   settled: the delete worker delivers the purge while the bucket still
+///   replicates to the target and finishes it locally as abandoned once it
+///   does not. Deciding from the configuration alone would strand a purge
+///   owed to a removed target, and the hidden version would block
+///   `DeleteBucket`.
+/// - A target the configuration names but the record does not was never
+///   admitted for this version. It is not driven: a target that assigns its
+///   own version ids resolves an unknown version by content, and a purge sent
+///   there could remove an unrelated version with the same content; an
+///   unreachable one would pin the hidden version on the source.
+///
+/// `configured`, what the bucket replicates this delete to today, decides
+/// only when no purge target was recorded: a delete marker, which has no
+/// purge state, and a purge from before targets were recorded.
 fn heal_delete_decision(
-    mut configured: ReplicateDecision,
+    configured: ReplicateDecision,
     purge_targets: &HashMap<String, VersionPurgeStatusType>,
 ) -> ReplicateDecision {
+    if purge_targets.is_empty() {
+        return configured;
+    }
     let owed: Vec<String> = purge_targets
         .iter()
         .filter(|(_, status)| matches!(status, VersionPurgeStatusType::Pending | VersionPurgeStatusType::Failed))
         .map(|(arn, _)| arn.clone())
         .collect();
-    for target in replicate_decision_for_admitted_targets(&owed).targets_map.into_values() {
-        configured.set(target);
-    }
-    configured
+    replicate_decision_for_admitted_targets(&owed)
 }
 
 pub fn get_heal_replicate_object_info<'a>(
@@ -12351,7 +12358,7 @@ mod tests {
     /// The whole rule for healing a delete, per kind and per way the
     /// configuration can drift away from the persisted per-target status.
     #[tokio::test]
-    async fn heal_drives_a_delete_to_its_configured_and_owed_targets() {
+    async fn heal_drives_a_marker_to_configured_targets_and_a_purge_to_owed_ones() {
         use super::super::replication_queue_boundary::{ReplicationHealQueueAction, replication_heal_queue_action};
         use HealDeleteKind::{Marker, MarkerPurge, Purge};
 
@@ -12446,7 +12453,16 @@ mod tests {
                 statuses: &[(OLD, "FAILED")],
                 rules: Some(&[(NEW, true)]),
                 stale_decision: None,
-                driven: &[NEW, OLD],
+                driven: &[OLD],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "purge: a target was added beside its recorded one",
+                kind: Purge,
+                statuses: &[(OLD, "FAILED")],
+                rules: Some(&[(OLD, true), (NEW, true)]),
+                stale_decision: None,
+                driven: &[OLD],
                 queued: true,
             },
             HealDeleteCase {
@@ -12455,7 +12471,7 @@ mod tests {
                 statuses: &[(OLD, "PENDING"), (KEPT, "COMPLETE")],
                 rules: Some(&[(KEPT, true)]),
                 stale_decision: None,
-                driven: &[KEPT, OLD],
+                driven: &[OLD],
                 queued: true,
             },
             HealDeleteCase {
@@ -12500,7 +12516,7 @@ mod tests {
                 statuses: &[(OLD, "FAILED")],
                 rules: Some(&[(NEW, true)]),
                 stale_decision: None,
-                driven: &[NEW, OLD],
+                driven: &[OLD],
                 queued: true,
             },
         ];

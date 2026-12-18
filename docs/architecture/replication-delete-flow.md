@@ -161,12 +161,14 @@ After a record retires, a source version still marked `PENDING` or `FAILED` belo
 
 ### Scanner heal
 
-`heal_replication` in the scanner calls `queue_replication_heal_internal` for every version whose replication is unfinished. For a delete, the heal decision is computed from the current state, not read back:
+`heal_replication` in the scanner calls `queue_replication_heal_internal` for every version whose replication is unfinished. For a delete, the heal decision is computed from the current state, not read back (`heal_delete_decision`):
 
-- the targets the current configuration replicates this delete to, plus
-- every purge target still recorded as `PENDING` or `FAILED` (`heal_delete_decision`).
+- A delete marker goes to the targets the current configuration replicates this delete to.
+- A version delete goes to the purge targets still recorded as `PENDING` or `FAILED`, and to no other target.
 
-The work item carries that decision in `heal_target_arns` (`heal_deleted_object_replication_info`), and the worker drives exactly those targets. This is what lets a delete marker whose recorded state names only a removed target reach the target that replaced it.
+The recorded purge targets are the complete list of targets a version delete was admitted for. A target configured later never held that version. Sending the purge there is not harmless: a target that assigns its own version ids looks an unknown version up by content and could remove an unrelated version with the same content, and an unreachable target would pin the hidden version on the source. Only a version delete with no recorded purge target falls back to the current configuration.
+
+The work item carries that decision in `heal_target_arns` (`heal_deleted_object_replication_info`), and the worker drives exactly those targets. This is what lets a delete marker whose recorded state names only a removed target reach the target that replaced it. A version delete owed to a removed target is named too, and the worker settles it as abandoned, the same way the journal replay does.
 
 `admitted_target_arns` resolves the targets of a delete work item in a fixed order. Each producer owns one source:
 
