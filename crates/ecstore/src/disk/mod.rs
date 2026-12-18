@@ -3659,6 +3659,27 @@ pub(crate) fn purged_marker_generation<'a>(
     })
 }
 
+// A committed null replacement also proves that the intervening PUT
+// displaced the earlier marker. It is not a purge for rollback purposes.
+pub(crate) fn superseded_marker_generation<'a>(
+    decision: &'a DeleteRecoveryJournal,
+    creation: Uuid,
+    marker: &DeleteRecoveryVersionIdentity,
+) -> Option<&'a DeleteRecoveryVersionIdentity> {
+    purged_marker_generation(decision, creation, marker).or_else(|| {
+        if !marker.version_id.unwrap_or_default().is_nil() || decision.deleted_versions != [Uuid::nil()] {
+            return None;
+        }
+        let replacement = marker_identity(decision, decision.bucket_incarnation?)?;
+        decision.original_versions.iter().find(|v| {
+            !v.deleted
+                && v.version_id.unwrap_or_default().is_nil()
+                && matches!((marker.mod_time, v.mod_time, replacement.mod_time),
+                    (Some(old), Some(put), Some(next)) if old < put && put < next)
+        })
+    })
+}
+
 // A certified marker can be applied to its exact surviving history when
 // a subsequent decision removed its source. Never restore the deleted bytes.
 pub(crate) fn matches_purged_source(

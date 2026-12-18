@@ -1551,7 +1551,7 @@ pub(super) fn inspection_with_markers_bounded(
         }
         _ => false,
     };
-    let inspection = DeleteRecoveryInspection {
+    let mut inspection = DeleteRecoveryInspection {
         protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
         id: DeleteTransactionId {
             object: object.to_owned(),
@@ -1576,7 +1576,33 @@ pub(super) fn inspection_with_markers_bounded(
             .unwrap_or_default(),
         fingerprint: fingerprint.finalize().into(),
     };
+    inspection.commit_data_safe |= can_finish_below_markers(&inspection);
     Ok((inspection, has_physical_data_dirs_or_markers))
+}
+
+// Rolling back a later purge can put a marker above an adopted delete's
+// original metadata. Only an exact source suffix permits reapplying that
+// decision without replacing the newly restored markers with the old TARGET.
+fn can_finish_below_markers(copy: &DeleteRecoveryInspection) -> bool {
+    if copy.state != DeleteRecoveryState::QuorumCommitted {
+        return false;
+    }
+    let Some(j) = &copy.journal else { return false };
+    let [request] = j.requests.as_slice() else { return false };
+    let id = request.version_id.unwrap_or_default();
+    if request.deleted
+        || request.mark_deleted
+        || request.tier_free_version()
+        || j.deleted_versions != [id]
+        || !j.original_versions.iter().any(|v| v.version_id.unwrap_or_default() == id)
+        || copy.current_versions.len() <= j.original_versions.len()
+        || !copy.current_versions.ends_with(&j.original_versions)
+    {
+        return false;
+    }
+    copy.current_versions[..copy.current_versions.len() - j.original_versions.len()]
+        .iter()
+        .all(|v| v.deleted && v.version_id.is_some_and(|marker| !marker.is_nil() && marker != id))
 }
 
 pub(super) enum PreopenedDeleteDir {
@@ -3410,7 +3436,31 @@ impl LocalDisk {
                     return Ok(observed);
                 }
                 let mut replacement_target = None;
-                if !matches!(action, DeleteRecoveryAction::FinishCommit) {
+                if matches!(action, DeleteRecoveryAction::FinishCommit) && can_finish_below_markers(&observed) {
+                    let bytes = self.read_all(volume, &format!("{object}/{STORAGE_FORMAT_FILE}")).await?;
+                    if Some(digest(&bytes)) != observed.current_digest {
+                        return Err(DiskError::OutdatedXLMeta);
+                    }
+                    let mut merged = FileMeta::load(&bytes)?;
+                    let dirs = merged.delete_versions(&journal.requests)?;
+                    let id = journal.deleted_versions[0];
+                    let mut retained = observed
+                        .current_versions
+                        .iter()
+                        .filter(|v| v.version_id.unwrap_or_default() != id);
+                    if !dirs.into_iter().flatten().eq(journal.data_dirs.iter().copied()) {
+                        return Err(DiskError::OutdatedXLMeta);
+                    }
+                    for v in &merged.versions {
+                        if retained.next() != Some(&generation(v.into_fileinfo(volume, object, true)?)?) {
+                            return Err(DiskError::OutdatedXLMeta);
+                        }
+                    }
+                    if retained.next().is_some() {
+                        return Err(DiskError::OutdatedXLMeta);
+                    }
+                    replacement_target = Some(Some(Bytes::from(merged.marshal_msg()?)));
+                } else if !matches!(action, DeleteRecoveryAction::FinishCommit) {
                     // Never replay TARGET over a later purge even when the
                     // live metadata happens to equal the original again.
                     let incarnation = journal
@@ -3437,7 +3487,7 @@ impl LocalDisk {
                         {
                             return Err(DiskError::OutdatedXLMeta);
                         }
-                        let removed = crate::disk::purged_marker_generation(purge, transaction, &marker)
+                        let removed = crate::disk::superseded_marker_generation(purge, transaction, &marker)
                             .ok_or(DiskError::OutdatedXLMeta)?;
                         if removed != &marker {
                             // Never accept a modified remote proof against a
@@ -3446,10 +3496,9 @@ impl LocalDisk {
                                 .delete_recovery_inspect_owned(volume, object, purge.transaction, owner.clone())
                                 .await?;
                             if local.state != DeleteRecoveryState::Absent
-                                && local
-                                    .journal
-                                    .as_ref()
-                                    .is_none_or(|j| !crate::disk::purges_generation(j, removed))
+                                && local.journal.as_ref().is_none_or(|j| {
+                                    crate::disk::superseded_marker_generation(j, transaction, &marker) != Some(removed)
+                                })
                             {
                                 return Err(DiskError::OutdatedXLMeta);
                             }
