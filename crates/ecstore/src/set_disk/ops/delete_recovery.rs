@@ -922,6 +922,41 @@ pub(in crate::set_disk) enum BatchDeleteFastCommitState {
 }
 
 impl SetDisks {
+    pub(crate) async fn confirms_absence_for_pool_location_hint(&self, bucket: &str, object: &str) -> bool {
+        let Some(slot_ids) = self.format.erasure.sets.get(self.set_index) else {
+            return false;
+        };
+        let disks = self.get_disks_internal().await;
+        if disks.is_empty() || disks.len() != self.set_drive_count || disks.len() != slot_ids.len() {
+            return false;
+        }
+        let budget = crate::object_api::DeleteRecoveryWorkBudget::for_disks(disks.len());
+        let absent = all_drives_confirm_absence(disks.iter().zip(slot_ids).map(|(disk, slot_id)| {
+            let budget = &budget;
+            async move {
+                let Some(disk) = disk
+                    .as_ref()
+                    .filter(|disk| matches!(disk.as_ref(), crate::disk::Disk::Local(_)))
+                else {
+                    // Separate remote RPCs do not attest that the same drive answered both.
+                    return Ok(false);
+                };
+                let format = super::super::load_format_erasure(disk, false).await?;
+                if format.erasure.this != *slot_id || self.format.check_other(&format).is_err() {
+                    return Ok(false);
+                }
+                // Check for rollback evidence before reading raw metadata:
+                // a finished rollback may already have removed its journal.
+                if !discover_bounded(disk, bucket, object, budget).await?.is_empty() {
+                    return Ok(false);
+                }
+                Ok(matches!(disk.read_xl(bucket, object, false).await, Err(DiskError::FileNotFound)))
+            }
+        }))
+        .await;
+        matches!(absent, Ok(true)) && self.disks_unchanged(&disks).await
+    }
+
     /// With the lifecycle fence held by the caller, check the exact set without
     /// repairing payloads or settling delete transactions.
     pub(crate) async fn probe_mrf_unversioned_absence(

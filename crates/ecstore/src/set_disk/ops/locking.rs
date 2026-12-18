@@ -649,6 +649,7 @@ impl SetDisks {
                 // displaced monitor; a failed or superseded probe must retain it.
                 if unchanged {
                     new_disk.enable_health_check();
+                    self.ctx.advance_drive_inventory_generation();
                     slot.replace(new_disk)
                 } else {
                     None
@@ -710,6 +711,7 @@ impl SetDisks {
         if formatted {
             replacement.enable_health_check();
         }
+        self.ctx.advance_drive_inventory_generation();
         registered_disks.insert(replacement.endpoint().to_string(), Some(replacement.clone()));
         if let Some(registered_slot) = registered_slot {
             *registered_slot = Some(replacement.clone());

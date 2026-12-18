@@ -736,6 +736,7 @@ impl SetDisks {
                 // format probe was pending. Never replace or close its handle.
                 if let Some(slot) = slots.get_mut(index).filter(|slot| slot.is_none()) {
                     disk.enable_health_check();
+                    self.ctx.advance_drive_inventory_generation();
                     *slot = Some(disk);
                     recovered += 1;
                 }

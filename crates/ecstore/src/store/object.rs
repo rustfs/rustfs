@@ -4031,8 +4031,9 @@ impl ECStore {
             && !opts.version_suspended
             && opts.version_id.is_none()
             && !is_meta_bucketname(bucket)
+            && !crate::bucket::lockless_cache::is_lockless_cache_bucket(bucket)
             && self.pool_location_hints_enabled()
-            && self.pool_location_hint_write_domain_is_shared();
+            && self.pool_location_hint_supports_distributed_read(object);
         let result = if distributed_cache_proof || distributed_pool_hint_proof {
             ns_lock.get_read_lock_with_cache_fence(timeout).await
         } else {
@@ -16590,7 +16591,7 @@ mod tests {
         (dirs, store)
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     async fn multipool_hint_read_versions(store: &ECStore, bucket: &str, key: &str, opts: &ObjectOptions) -> [u64; 2] {
         let calls = disk_call_counters::observe(key);
         let (_, head_pool) = store
@@ -16606,7 +16607,7 @@ mod tests {
         [head_reads, calls.total(disk_call_counters::KIND_READ_VERSION) - head_reads]
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[serial_test::serial(body_cache_hook)]
     async fn distributed_multipool_location_hint_falls_back_on_missing_lost_or_advanced_proof() {
@@ -16727,7 +16728,7 @@ mod tests {
         drop(next_guard);
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[serial_test::serial(body_cache_hook)]
     async fn distributed_multipool_location_hint_rejects_distinct_write_voters() {

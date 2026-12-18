@@ -317,6 +317,8 @@ pub struct InstanceContext {
     /// Latched before staging a validated reload. The old and new stores can
     /// overlap, so neither may use positional pool hints until restart.
     topology_reload_started: AtomicBool,
+    /// Retires absence proofs before a new drive handle becomes visible.
+    drive_inventory_generation: AtomicU64,
     /// Monotonic watch channel broadcasting live topology hot-reload generations
     /// so long-lived background tasks (such as the data scanner) wake immediately
     /// and rebind onto the newly published `ECStore` generation.
@@ -597,6 +599,7 @@ impl InstanceContext {
             endpoints: ArcSwapOption::empty(),
             topology_generation: AtomicU64::new(0),
             topology_reload_started: AtomicBool::new(false),
+            drive_inventory_generation: AtomicU64::new(0),
             topology_generation_tx: tokio::sync::watch::channel(0).0,
             stores: Box::new(StoreBindings {
                 live_store: std::sync::RwLock::new(std::sync::Weak::new()),
@@ -1171,6 +1174,17 @@ impl InstanceContext {
 
     pub(crate) fn topology_reload_started(&self) -> bool {
         self.topology_reload_started.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn drive_inventory_generation(&self) -> Option<u64> {
+        let generation = self.drive_inventory_generation.load(Ordering::Acquire);
+        (generation != u64::MAX).then_some(generation)
+    }
+
+    pub(crate) fn advance_drive_inventory_generation(&self) {
+        let _ = self
+            .drive_inventory_generation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| Some(generation.saturating_add(1)));
     }
 
     /// Subscribe to monotonic topology hot-reload generation updates for this instance.

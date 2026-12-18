@@ -11836,7 +11836,7 @@ impl SetDisks {
         results.into_iter().all(|absent| absent) && self.disks_unchanged(&disks).await
     }
 
-    async fn disks_unchanged(&self, probed: &[Option<DiskStore>]) -> bool {
+    pub(in crate::set_disk) async fn disks_unchanged(&self, probed: &[Option<DiskStore>]) -> bool {
         let current = self.disks.read().await;
         current.len() == probed.len()
             && current.iter().zip(probed).all(|(current, probed)| {
