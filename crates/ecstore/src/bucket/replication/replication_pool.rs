@@ -975,6 +975,28 @@ fn reconstructed_heal_delete_info(
     }
 }
 
+fn clear_object_carried_writeback(object: &mut ReplicateObjectInfo) {
+    object.carried_target_statuses.clear();
+    object.carried_target_version_ledger.clear();
+    object.carried_resync_stamps.clear();
+    object.carried_expired_retention_rejections.clear();
+    object.carried_expected_target_statuses.clear();
+    object.carried_expected_resync_stamps.clear();
+    object.carried_expected_target_version_ledger.clear();
+    object.carried_expected_expired_retention_rejections.clear();
+}
+
+fn clear_mrf_carried_writeback(entry: &mut MrfReplicateEntry) {
+    entry.carried_target_statuses.clear();
+    entry.carried_target_version_ledger.clear();
+    entry.carried_resync_stamps.clear();
+    entry.carried_expired_retention_rejections.clear();
+    entry.carried_expected_target_statuses.clear();
+    entry.carried_expected_resync_stamps.clear();
+    entry.carried_expected_target_version_ledger.clear();
+    entry.carried_expected_expired_retention_rejections.clear();
+}
+
 /// Replays an object or metadata MRF entry against the live source object.
 pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
     entry: &'a MrfReplicateEntry,
@@ -1040,12 +1062,14 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                 retry_entries.push(pending_entry);
                 return None;
             }
-            if disposition == ReplicationAttemptDisposition::PersistedTargetNeedsRetry {
+            if matches!(
+                disposition,
+                ReplicationAttemptDisposition::PersistedTargetNeedsRetry
+                    | ReplicationAttemptDisposition::Retry
+                    | ReplicationAttemptDisposition::LockBusy
+            ) {
                 let mut retry_entry = entry.clone();
-                retry_entry.carried_target_statuses.clear();
-                retry_entry.carried_target_version_ledger.clear();
-                retry_entry.carried_resync_stamps.clear();
-                retry_entry.carried_expired_retention_rejections.clear();
+                clear_mrf_carried_writeback(&mut retry_entry);
                 retry_entries.push(retry_entry);
                 return None;
             }
@@ -1073,6 +1097,10 @@ pub(super) async fn admitted_mrf_replicate_object(
     roi.carried_target_version_ledger = entry.carried_target_version_ledger.clone();
     roi.carried_resync_stamps = entry.carried_resync_stamps.clone();
     roi.carried_expired_retention_rejections = entry.carried_expired_retention_rejections.clone();
+    roi.carried_expected_target_statuses = entry.carried_expected_target_statuses.clone();
+    roi.carried_expected_resync_stamps = entry.carried_expected_resync_stamps.clone();
+    roi.carried_expected_target_version_ledger = entry.carried_expected_target_version_ledger.clone();
+    roi.carried_expected_expired_retention_rejections = entry.carried_expected_expired_retention_rejections.clone();
     roi
 }
 
@@ -1237,7 +1265,9 @@ fn replay_mrf_journal<S: ReplicationStorage>(
             };
 
             if admission == ReplicationQueueAdmission::Missed {
-                retry_entries.push(entry.clone());
+                let mut retained_entry = entry.clone();
+                clear_mrf_carried_writeback(&mut retained_entry);
+                retry_entries.push(retained_entry);
             } else if admission == ReplicationQueueAdmission::Queued {
                 queued_count += 1;
             }
@@ -3190,6 +3220,7 @@ async fn handle_object_replication_disposition(
         if let (Some(fast_retry), Some(retry_key)) = (ctx.fast_retry, ctx.in_flight_guard.key.as_ref()) {
             fast_retry.clear_attempts(retry_key);
         }
+        clear_object_carried_writeback(&mut ctx.object);
         let mut entry = ctx.object.to_mrf_entry();
         entry.pending_replication_status_writeback = Some(pending);
         queue_mrf_save_entry(ctx.mrf_save_tx, entry, "object_status_writeback_retry").await;
@@ -3207,6 +3238,7 @@ async fn handle_object_replication_disposition(
         ) && let Some((delay, permit)) = fast_retry.try_reserve_retry(retry_key)
         {
             let retry_key = retry_key.clone();
+            clear_object_carried_writeback(&mut ctx.object);
             drop(ctx.in_flight_guard);
             drop(ctx.backlog);
             spawn_fast_object_retry(
@@ -3225,12 +3257,7 @@ async fn handle_object_replication_disposition(
     }
 
     if let Some(reason) = journal_reason {
-        if disposition == ReplicationAttemptDisposition::PersistedTargetNeedsRetry {
-            ctx.object.carried_target_statuses.clear();
-            ctx.object.carried_target_version_ledger.clear();
-            ctx.object.carried_resync_stamps.clear();
-            ctx.object.carried_expired_retention_rejections.clear();
-        }
+        clear_object_carried_writeback(&mut ctx.object);
         queue_mrf_save_entry(ctx.mrf_save_tx, ctx.object.to_mrf_entry(), reason).await;
     }
 }
@@ -4078,9 +4105,22 @@ pub(super) async fn build_async_replication_info(
     let mut ri = replicate_object_info_from_object_info(async_oi, asynchronous, op_type, notification_bucket_incarnation).await;
     ri.carried_target_statuses = carried_target_statuses;
     if let Some(pending) = pending_status_writeback {
+        ri.carried_expected_target_statuses = ri
+            .carried_target_statuses
+            .keys()
+            .filter_map(|arn| {
+                pending
+                    .expected_target_statuses
+                    .get(arn)
+                    .map(|status| (arn.clone(), status.clone()))
+            })
+            .collect();
         ri.carried_target_version_ledger = pending.target_version_ledger.clone();
         ri.carried_resync_stamps = pending.resync_stamps.clone();
         ri.carried_expired_retention_rejections = pending.expired_retention_rejections.clone();
+        ri.carried_expected_resync_stamps = pending.expected_resync_stamps.clone();
+        ri.carried_expected_target_version_ledger = pending.expected_target_version_ledger.clone();
+        ri.carried_expected_expired_retention_rejections = pending.expected_expired_retention_rejections.clone();
     }
     ri
 }
@@ -4104,6 +4144,8 @@ pub(super) async fn replicate_object_info_from_object_info(
     let asz = oi.get_actual_size_or_physical();
     let ssec = replication_object_is_ssec_encrypted(&oi.user_defined);
     let checksum = if ssec { oi.checksum.clone() } else { None };
+    let (baseline_target_version_ledger, baseline_expired_retention_rejections) =
+        super::replication_resyncer::replication_writeback_baselines(&oi.user_defined);
 
     ReplicateObjectInfo {
         notification_bucket_incarnation,
@@ -4127,6 +4169,8 @@ pub(super) async fn replicate_object_info_from_object_info(
         target_purge_statuses,
         replication_timestamp: tm,
         replication_generation,
+        baseline_target_version_ledger,
+        baseline_expired_retention_rejections,
         user_tags: (*oi.user_tags).clone(),
         checksum,
         retry_count: 0,
@@ -5740,6 +5784,8 @@ mod tests {
             replication_status_internal: Some(format!("{arn}=COMPLETED;")),
             expected_target_statuses: HashMap::from([(arn.to_string(), ReplicationStatusType::Pending)]),
             expected_resync_stamps: HashMap::new(),
+            expected_target_version_ledger: HashMap::new(),
+            expected_expired_retention_rejections: HashMap::new(),
             target_version_ledger: vec![(arn.to_string(), "target-assigned".to_string())],
             resync_stamps: Vec::new(),
             expired_retention_rejections: Vec::new(),
@@ -6852,6 +6898,8 @@ mod tests {
                 (arn_async.to_string(), ReplicationStatusType::Pending),
             ]),
             expected_resync_stamps: HashMap::new(),
+            expected_target_version_ledger: HashMap::new(),
+            expected_expired_retention_rejections: HashMap::new(),
             target_version_ledger: vec![(arn_sync.to_string(), "sync-assigned".to_string())],
             resync_stamps: vec![(arn_sync.to_string(), "2026-12-18T00:00:00Z;run-1".to_string())],
             expired_retention_rejections: vec![(arn_sync.to_string(), "2026-12-19T00:00:00Z".to_string())],
@@ -9597,6 +9645,10 @@ mod tests {
             carried_target_version_ledger: vec![("arn:sync".to_string(), "stale-version".to_string())],
             carried_resync_stamps: vec![("arn:sync".to_string(), "stale-stamp".to_string())],
             carried_expired_retention_rejections: vec![("arn:sync".to_string(), "stale-deadline".to_string())],
+            carried_expected_target_statuses: HashMap::from([("arn:sync".to_string(), ReplicationStatusType::Pending)]),
+            carried_expected_resync_stamps: HashMap::from([("arn:sync".to_string(), None)]),
+            carried_expected_target_version_ledger: HashMap::from([("arn:sync".to_string(), None)]),
+            carried_expected_expired_retention_rejections: HashMap::from([("arn:sync".to_string(), None)]),
             ..Default::default()
         };
         let retry_key = ReplicationInFlightKey::from(&obj);
@@ -9629,6 +9681,10 @@ mod tests {
         assert!(journaled.carried_target_version_ledger.is_empty());
         assert!(journaled.carried_resync_stamps.is_empty());
         assert!(journaled.carried_expired_retention_rejections.is_empty());
+        assert!(journaled.carried_expected_target_statuses.is_empty());
+        assert!(journaled.carried_expected_resync_stamps.is_empty());
+        assert!(journaled.carried_expected_target_version_ledger.is_empty());
+        assert!(journaled.carried_expected_expired_retention_rejections.is_empty());
         assert!(
             tokio::time::timeout(Duration::from_millis(50), retry_rx.recv())
                 .await
@@ -9681,9 +9737,19 @@ mod tests {
             op_type: ReplicationType::Metadata,
             retry_count: 2,
             dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
+            carried_target_statuses: HashMap::from([("arn:sync".to_string(), ReplicationStatusType::Completed)]),
+            carried_target_version_ledger: vec![("arn:sync".to_string(), "stale-version".to_string())],
+            carried_resync_stamps: vec![("arn:sync".to_string(), "stale-stamp".to_string())],
+            carried_expired_retention_rejections: vec![("arn:sync".to_string(), "stale-deadline".to_string())],
+            carried_expected_target_statuses: HashMap::from([("arn:sync".to_string(), ReplicationStatusType::Pending)]),
+            carried_expected_resync_stamps: HashMap::from([("arn:sync".to_string(), None)]),
+            carried_expected_target_version_ledger: HashMap::from([("arn:sync".to_string(), None)]),
+            carried_expected_expired_retention_rejections: HashMap::from([("arn:sync".to_string(), None)]),
             ..Default::default()
         };
-        let expected = object.to_mrf_entry();
+        let mut expected_object = object.clone();
+        clear_object_carried_writeback(&mut expected_object);
+        let expected = expected_object.to_mrf_entry();
         stats.inc_q(&object.bucket, object.size, object.delete_marker, object.op_type);
         stats.inc_target_q(&object.bucket, &expected.target_arns, object.size);
         assert!(in_flight.try_begin(&object));
@@ -9709,7 +9775,69 @@ mod tests {
             .expect("fast retry should fall back to the journal")
             .expect("journal channel should contain the original admission");
         assert_eq!(entry, expected);
+        assert!(entry.carried_target_statuses.is_empty());
+        assert!(entry.carried_target_version_ledger.is_empty());
+        assert!(entry.carried_resync_stamps.is_empty());
+        assert!(entry.carried_expired_retention_rejections.is_empty());
         assert_eq!(in_flight.len(), 0);
         assert!(fast_retry.attempts.lock().expect("fast retry attempts").is_empty());
+    }
+
+    #[tokio::test]
+    async fn object_fast_retry_clears_carried_writeback_before_requeue() {
+        let (retry_tx, mut retry_rx) = mpsc::channel(1);
+        let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(1);
+        let fast_retry = FastRetryContext::with_config(retry_tx, 1, Duration::from_millis(5));
+        let stats = Arc::new(ReplicationStats::new());
+        let in_flight = Arc::new(ReplicationInFlight::default());
+        let object = ReplicateObjectInfo {
+            bucket: "source".to_owned(),
+            name: "fast-retry-carried".to_owned(),
+            size: 4096,
+            version_id: Some(Uuid::new_v4()),
+            op_type: ReplicationType::Object,
+            dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
+            carried_target_statuses: HashMap::from([("arn:sync".to_string(), ReplicationStatusType::Completed)]),
+            carried_target_version_ledger: vec![("arn:sync".to_string(), "stale-version".to_string())],
+            carried_resync_stamps: vec![("arn:sync".to_string(), "stale-stamp".to_string())],
+            carried_expired_retention_rejections: vec![("arn:sync".to_string(), "stale-deadline".to_string())],
+            carried_expected_target_statuses: HashMap::from([("arn:sync".to_string(), ReplicationStatusType::Pending)]),
+            carried_expected_resync_stamps: HashMap::from([("arn:sync".to_string(), None)]),
+            carried_expected_target_version_ledger: HashMap::from([("arn:sync".to_string(), None)]),
+            carried_expected_expired_retention_rejections: HashMap::from([("arn:sync".to_string(), None)]),
+            ..Default::default()
+        };
+        let backlog = ReplicationBacklogGuard::for_object(stats.clone(), &object);
+        let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), &object);
+        handle_object_replication_disposition(
+            ReplicationAttemptDisposition::Retry,
+            None,
+            ObjectRetryDispositionContext {
+                object: Box::new(object),
+                stats,
+                in_flight,
+                mrf_save_tx: &mrf_save_tx,
+                fast_retry: Some(&fast_retry),
+                backlog,
+                in_flight_guard,
+            },
+        )
+        .await;
+        let operation = tokio::time::timeout(Duration::from_secs(2), retry_rx.recv())
+            .await
+            .expect("fast retry should be queued")
+            .expect("retry channel should stay open");
+        let ReplicationOperation::Object(object) = operation else {
+            panic!("object retry must enqueue an object operation");
+        };
+        assert!(object.carried_target_statuses.is_empty());
+        assert!(object.carried_target_version_ledger.is_empty());
+        assert!(object.carried_resync_stamps.is_empty());
+        assert!(object.carried_expired_retention_rejections.is_empty());
+        assert!(object.carried_expected_target_statuses.is_empty());
+        assert!(object.carried_expected_resync_stamps.is_empty());
+        assert!(object.carried_expected_target_version_ledger.is_empty());
+        assert!(object.carried_expected_expired_retention_rejections.is_empty());
+        assert!(mrf_save_rx.try_recv().is_err());
     }
 }

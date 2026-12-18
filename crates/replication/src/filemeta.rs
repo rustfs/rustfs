@@ -643,6 +643,14 @@ pub struct PendingReplicationStatusWriteback {
     pub expected_target_statuses: HashMap<String, ReplicationStatusType>,
     #[serde(rename = "expectedResyncStamps", skip_serializing_if = "HashMap::is_empty", default)]
     pub expected_resync_stamps: HashMap<String, Option<String>>,
+    #[serde(rename = "expectedTargetVersionLedger", skip_serializing_if = "HashMap::is_empty", default)]
+    pub expected_target_version_ledger: HashMap<String, Option<String>>,
+    #[serde(
+        rename = "expectedExpiredRetentionRejections",
+        skip_serializing_if = "HashMap::is_empty",
+        default
+    )]
+    pub expected_expired_retention_rejections: HashMap<String, Option<String>>,
     #[serde(rename = "targetVersionLedger", skip_serializing_if = "Vec::is_empty", default)]
     pub target_version_ledger: Vec<(String, String)>,
     #[serde(rename = "resyncStamps", skip_serializing_if = "Vec::is_empty", default)]
@@ -755,6 +763,26 @@ pub struct MrfReplicateEntry {
         default
     )]
     pub carried_expired_retention_rejections: Vec<(String, String)>,
+    #[serde(
+        rename = "carriedExpectedTargetStatuses",
+        skip_serializing_if = "HashMap::is_empty",
+        default
+    )]
+    pub carried_expected_target_statuses: HashMap<String, ReplicationStatusType>,
+    #[serde(rename = "carriedExpectedResyncStamps", skip_serializing_if = "HashMap::is_empty", default)]
+    pub carried_expected_resync_stamps: HashMap<String, Option<String>>,
+    #[serde(
+        rename = "carriedExpectedTargetVersionLedger",
+        skip_serializing_if = "HashMap::is_empty",
+        default
+    )]
+    pub carried_expected_target_version_ledger: HashMap<String, Option<String>>,
+    #[serde(
+        rename = "carriedExpectedExpiredRetentionRejections",
+        skip_serializing_if = "HashMap::is_empty",
+        default
+    )]
+    pub carried_expected_expired_retention_rejections: HashMap<String, Option<String>>,
 }
 
 fn retry_count_to_mrf(retry_count: u32) -> i32 {
@@ -1008,6 +1036,23 @@ pub struct ReplicateObjectInfo {
     pub carried_resync_stamps: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried_expired_retention_rejections: Vec<(String, String)>,
+    /// Pre-attempt target state that the carried sync verdict drew from, so a
+    /// delayed live or MRF async attempt cannot overwrite a newer same-generation
+    /// sync verdict or metadata with stale carried values.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub carried_expected_target_statuses: HashMap<String, ReplicationStatusType>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub carried_expected_resync_stamps: HashMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub carried_expected_target_version_ledger: HashMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub carried_expected_expired_retention_rejections: HashMap<String, Option<String>>,
+    /// Durable source metadata captured with the queued attempt, used to fence
+    /// writebacks for target version ledgers and expired-retention deadlines.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub baseline_target_version_ledger: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub baseline_expired_retention_rejections: HashMap<String, String>,
     pub ssec: bool,
     pub user_tags: String,
     pub checksum: Option<Bytes>,
@@ -1041,6 +1086,10 @@ impl ReplicationWorkerOperation for ReplicateObjectInfo {
             carried_target_version_ledger: self.carried_target_version_ledger.clone(),
             carried_resync_stamps: self.carried_resync_stamps.clone(),
             carried_expired_retention_rejections: self.carried_expired_retention_rejections.clone(),
+            carried_expected_target_statuses: self.carried_expected_target_statuses.clone(),
+            carried_expected_resync_stamps: self.carried_expected_resync_stamps.clone(),
+            carried_expected_target_version_ledger: self.carried_expected_target_version_ledger.clone(),
+            carried_expected_expired_retention_rejections: self.carried_expected_expired_retention_rejections.clone(),
             ..Default::default()
         }
     }
@@ -1126,6 +1175,10 @@ impl ReplicateObjectInfo {
             carried_target_version_ledger: self.carried_target_version_ledger.clone(),
             carried_resync_stamps: self.carried_resync_stamps.clone(),
             carried_expired_retention_rejections: self.carried_expired_retention_rejections.clone(),
+            carried_expected_target_statuses: self.carried_expected_target_statuses.clone(),
+            carried_expected_resync_stamps: self.carried_expected_resync_stamps.clone(),
+            carried_expected_target_version_ledger: self.carried_expected_target_version_ledger.clone(),
+            carried_expected_expired_retention_rejections: self.carried_expected_expired_retention_rejections.clone(),
             ..Default::default()
         }
     }

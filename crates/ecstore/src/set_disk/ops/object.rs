@@ -653,29 +653,52 @@ const EVENT_LIFECYCLE_TRANSITIONED_DELETE_CLEANUP_OWNER: &str = "lifecycle_trans
 const EVENT_LIFECYCLE_RESTORE_CLEANUP: &str = "lifecycle_restore_cleanup";
 const EVENT_DELETE_VERSION_QUORUM: &str = "delete_version_quorum";
 
-fn replication_resync_stamps_from_metadata(metadata: &HashMap<String, String>) -> Option<HashMap<String, String>> {
-    let prefix = rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX;
-    let mut stamps = HashMap::new();
-    for (key, value) in metadata.iter() {
+fn replication_writeback_metadata_value<'a>(
+    metadata: &'a HashMap<String, String>,
+    prefix: &str,
+    arn: &str,
+) -> Option<Option<&'a str>> {
+    let mut current: Option<&str> = None;
+    let mut found = false;
+    for (key, value) in metadata {
         let Some(rest) = rustfs_utils::http::strip_internal_prefix_preserving_case(key) else {
             continue;
         };
-        if rest.len() < prefix.len() || !rest.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) {
+        let Some(stored_arn) = rest.strip_prefix(prefix).or_else(|| {
+            (rest.len() >= prefix.len() && rest.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()))
+                .then(|| &rest[prefix.len()..])
+        }) else {
+            continue;
+        };
+        if stored_arn != arn {
             continue;
         }
-        let arn = &rest[prefix.len()..];
-        if let Some(existing) = stamps.get(arn)
-            && existing != value
-        {
+        if found && current != Some(value.as_str()) {
             return None;
         }
-        stamps.insert(arn.to_string(), value.clone());
+        found = true;
+        current = Some(value.as_str());
     }
-    Some(stamps)
+    Some(if found { current } else { None })
 }
 
-fn replication_resync_stamps(object_info: &ObjectInfo) -> Option<HashMap<String, String>> {
-    replication_resync_stamps_from_metadata(&object_info.user_defined)
+fn replication_writeback_metadata_matches(
+    object_info: &ObjectInfo,
+    next_eval_metadata: Option<&HashMap<String, String>>,
+    prefix: &str,
+    arn: &str,
+    expected: Option<&str>,
+) -> bool {
+    let Some(current) = replication_writeback_metadata_value(&object_info.user_defined, prefix, arn) else {
+        return false;
+    };
+    if current == expected {
+        return true;
+    }
+    let Some(next) = next_eval_metadata.and_then(|metadata| replication_writeback_metadata_value(metadata, prefix, arn)) else {
+        return false;
+    };
+    current.is_some() && current == next
 }
 
 #[cfg(test)]
@@ -714,20 +737,30 @@ pub(crate) fn replication_status_writeback_is_current_for(
     {
         return false;
     }
-    if expected.resync_stamps.is_empty() {
-        return true;
-    }
-    let Some(current_stamps) = replication_resync_stamps(object_info) else {
-        return false;
-    };
-    let next_stamps = next_eval_metadata.and_then(replication_resync_stamps_from_metadata);
     expected.resync_stamps.iter().all(|(arn, expected)| {
-        let current = current_stamps.get(arn).map(String::as_str);
-        current == expected.as_deref()
-            || next_stamps
-                .as_ref()
-                .and_then(|stamps| stamps.get(arn))
-                .is_some_and(|next| current == Some(next.as_str()))
+        replication_writeback_metadata_matches(
+            object_info,
+            next_eval_metadata,
+            rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX,
+            arn,
+            expected.as_deref(),
+        )
+    }) && expected.target_version_ledger.iter().all(|(arn, expected)| {
+        replication_writeback_metadata_matches(
+            object_info,
+            next_eval_metadata,
+            rustfs_utils::http::SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX,
+            arn,
+            expected.as_deref(),
+        )
+    }) && expected.expired_retention_rejections.iter().all(|(arn, expected)| {
+        replication_writeback_metadata_matches(
+            object_info,
+            next_eval_metadata,
+            rustfs_utils::http::SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX,
+            arn,
+            expected.as_deref(),
+        )
     })
 }
 
@@ -1430,6 +1463,7 @@ mod replication_status_writeback_tests {
                 (arn_b.to_string(), ReplicationStatusType::Pending),
             ]),
             resync_stamps: HashMap::from([(arn_a.to_string(), Some("old-stamp".to_string())), (arn_b.to_string(), None)]),
+            ..Default::default()
         };
         let condition = ReplicationStatusWritebackCondition {
             expected_generation: expected_generation.clone(),
@@ -1457,6 +1491,76 @@ mod replication_status_writeback_tests {
         same_state.replication_status_internal = Some(format!("{arn_a}=PENDING;{arn_b}=PENDING;"));
         same_state.user_defined = stamp_changed.user_defined;
         assert!(!replication_status_writeback_is_current(&same_state, &reopened));
+    }
+
+    #[test]
+    fn replication_status_writeback_rejects_same_status_with_newer_ledger_or_deadline() {
+        let arn = "arn:target:a";
+        let ledger_suffix = format!("{}{arn}", rustfs_utils::http::SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX);
+        let deadline_suffix = format!("{}{arn}", rustfs_utils::http::SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX);
+        let mut metadata = HashMap::new();
+        rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP, "same".to_string());
+        rustfs_utils::http::insert_str(
+            &mut metadata,
+            rustfs_utils::http::SUFFIX_REPLICATION_GENERATION,
+            Uuid::from_u128(1).to_string(),
+        );
+        rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS, format!("{arn}=PENDING;"));
+        let pending = ObjectInfo {
+            replication_status_internal: Some(format!("{arn}=PENDING;")),
+            user_defined: Arc::new(metadata),
+            ..Default::default()
+        };
+        let expected_generation = pending.replication_generation_snapshot();
+        let condition = ReplicationStatusWritebackCondition {
+            expected_generation,
+            expected_state: Some(crate::object_api::ReplicationWritebackStateExpectation {
+                target_statuses: HashMap::from([(arn.to_string(), ReplicationStatusType::Pending)]),
+                target_version_ledger: HashMap::from([(arn.to_string(), None)]),
+                expired_retention_rejections: HashMap::from([(arn.to_string(), None)]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(replication_status_writeback_is_current(&pending, &condition));
+
+        let mut next = HashMap::new();
+        rustfs_utils::http::insert_str(&mut next, rustfs_utils::http::SUFFIX_REPLICATION_STATUS, format!("{arn}=COMPLETED;"));
+        rustfs_utils::http::insert_str(&mut next, &ledger_suffix, "older-version".to_string());
+        rustfs_utils::http::insert_str(&mut next, &deadline_suffix, "older-deadline".to_string());
+
+        let mut newer_ledger = pending.clone();
+        newer_ledger.replication_status_internal = Some(format!("{arn}=COMPLETED;"));
+        let mut metadata = (*newer_ledger.user_defined).clone();
+        rustfs_utils::http::insert_str(&mut metadata, &ledger_suffix, "newer-version".to_string());
+        rustfs_utils::http::insert_str(&mut metadata, &deadline_suffix, "older-deadline".to_string());
+        newer_ledger.user_defined = Arc::new(metadata);
+        assert!(
+            !replication_status_writeback_is_current_for(&newer_ledger, &condition, Some(&next)),
+            "same target status must not overwrite a newer target version ledger"
+        );
+
+        let mut newer_deadline = pending.clone();
+        newer_deadline.replication_status_internal = Some(format!("{arn}=COMPLETED;"));
+        let mut metadata = (*newer_deadline.user_defined).clone();
+        rustfs_utils::http::insert_str(&mut metadata, &ledger_suffix, "older-version".to_string());
+        rustfs_utils::http::insert_str(&mut metadata, &deadline_suffix, "newer-deadline".to_string());
+        newer_deadline.user_defined = Arc::new(metadata);
+        assert!(
+            !replication_status_writeback_is_current_for(&newer_deadline, &condition, Some(&next)),
+            "same target status must not overwrite a newer expired-retention rejection"
+        );
+
+        let mut same_as_next = pending;
+        same_as_next.replication_status_internal = Some(format!("{arn}=COMPLETED;"));
+        let mut metadata = (*same_as_next.user_defined).clone();
+        rustfs_utils::http::insert_str(&mut metadata, &ledger_suffix, "older-version".to_string());
+        rustfs_utils::http::insert_str(&mut metadata, &deadline_suffix, "older-deadline".to_string());
+        same_as_next.user_defined = Arc::new(metadata);
+        assert!(
+            replication_status_writeback_is_current_for(&same_as_next, &condition, Some(&next)),
+            "an idempotent replay of the same ledger and deadline remains current"
+        );
     }
 }
 
@@ -21723,6 +21827,7 @@ mod metadata_mutation_generation_tests {
                 (arn_b.to_string(), ReplicationStatusType::Pending),
             ]),
             resync_stamps: HashMap::from([(arn_a.to_string(), Some("old-stamp".to_string())), (arn_b.to_string(), None)]),
+            ..Default::default()
         };
         let mut pending_metadata = HashMap::new();
         rustfs_utils::http::insert_str(
@@ -21850,6 +21955,7 @@ mod metadata_mutation_generation_tests {
         let failed_expected = || crate::object_api::ReplicationWritebackStateExpectation {
             target_statuses: HashMap::from([(arn_a.to_string(), ReplicationStatusType::Pending)]),
             resync_stamps: HashMap::new(),
+            ..Default::default()
         };
         set_disks
             .put_object_metadata(

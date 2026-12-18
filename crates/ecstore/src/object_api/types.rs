@@ -1576,6 +1576,12 @@ pub struct ReplicationWritebackStateExpectation {
     /// Pre-attempt resync stamp for each target whose stamp the writeback sets.
     /// `None` means the stamp was absent.
     pub(crate) resync_stamps: HashMap<String, Option<String>>,
+    /// Pre-attempt target version ledger value for each target whose ledger
+    /// the writeback sets. `None` means the ledger entry was absent.
+    pub(crate) target_version_ledger: HashMap<String, Option<String>>,
+    /// Pre-attempt expired-retention rejection value for each target whose
+    /// rejection the writeback sets. `None` means the entry was absent.
+    pub(crate) expired_retention_rejections: HashMap<String, Option<String>>,
 }
 
 #[derive(Clone, Debug, Default)]

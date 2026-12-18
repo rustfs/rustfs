@@ -1236,6 +1236,10 @@ pub(crate) mod bucket {
                         carried_target_version_ledger: Default::default(),
                         carried_resync_stamps: Default::default(),
                         carried_expired_retention_rejections: Default::default(),
+                        carried_expected_target_statuses: Default::default(),
+                        carried_expected_resync_stamps: Default::default(),
+                        carried_expected_target_version_ledger: Default::default(),
+                        carried_expected_expired_retention_rejections: Default::default(),
                     },
                 )
                 .await

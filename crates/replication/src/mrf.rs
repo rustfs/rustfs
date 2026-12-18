@@ -739,6 +739,8 @@ mod tests {
                 replication_status_internal: Some(format!("{arn}=COMPLETED;")),
                 expected_target_statuses: HashMap::from([(arn.clone(), ReplicationStatusType::Pending)]),
                 expected_resync_stamps: HashMap::from([(arn.clone(), Some("old-stamp".to_string()))]),
+                expected_target_version_ledger: HashMap::from([(arn.clone(), None)]),
+                expected_expired_retention_rejections: HashMap::from([(arn.clone(), None)]),
                 target_version_ledger: vec![(arn.clone(), "target-assigned".to_string())],
                 resync_stamps: vec![(arn.clone(), "2026-12-18T00:00:00Z;run-1".to_string())],
                 expired_retention_rejections: vec![(arn.clone(), "2026-12-19T00:00:00Z".to_string())],
@@ -780,6 +782,10 @@ mod tests {
                 carried_target_version_ledger: Vec::new(),
                 carried_resync_stamps: Vec::new(),
                 carried_expired_retention_rejections: Vec::new(),
+                carried_expected_target_statuses: HashMap::new(),
+                carried_expected_resync_stamps: HashMap::new(),
+                carried_expected_target_version_ledger: HashMap::new(),
+                carried_expected_expired_retention_rejections: HashMap::new(),
             },
             MrfReplicateEntry {
                 bucket: "bucket-a".to_string(),
@@ -803,6 +809,10 @@ mod tests {
                 carried_target_version_ledger: Vec::new(),
                 carried_resync_stamps: Vec::new(),
                 carried_expired_retention_rejections: Vec::new(),
+                carried_expected_target_statuses: HashMap::new(),
+                carried_expected_resync_stamps: HashMap::new(),
+                carried_expected_target_version_ledger: HashMap::new(),
+                carried_expected_expired_retention_rejections: HashMap::new(),
             },
             MrfReplicateEntry {
                 bucket: "bucket-a".to_string(),
@@ -829,6 +839,10 @@ mod tests {
                 carried_target_version_ledger: Vec::new(),
                 carried_resync_stamps: Vec::new(),
                 carried_expired_retention_rejections: Vec::new(),
+                carried_expected_target_statuses: HashMap::new(),
+                carried_expected_resync_stamps: HashMap::new(),
+                carried_expected_target_version_ledger: HashMap::new(),
+                carried_expected_expired_retention_rejections: HashMap::new(),
             },
         ];
 
