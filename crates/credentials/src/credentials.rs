@@ -23,14 +23,18 @@ use std::collections::HashMap;
 use std::env;
 use std::fmt;
 use std::io::Error;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use time::OffsetDateTime;
 
 /// Global active credentials
 static GLOBAL_ACTIVE_CRED: OnceLock<Credentials> = OnceLock::new();
 
-/// Global RPC authentication token
-static GLOBAL_RUSTFS_RPC_SECRET: OnceLock<String> = OnceLock::new();
+/// Global RPC authentication secrets.
+///
+/// The signing and accept-only secrets live in one snapshot behind one cell,
+/// so they are always set together and readers always see a matching pair.
+/// `None` records a secret that was set explicitly but is not usable.
+static GLOBAL_RUSTFS_RPC_SECRET: OnceLock<Option<Arc<RpcSecrets>>> = OnceLock::new();
 
 /// Public error returned when RPC authentication is not safely configured.
 pub const RPC_SECRET_REQUIRED_MESSAGE: &str = "RPC authentication secret is not configured";
@@ -272,29 +276,100 @@ fn resolve_rpc_secret(env_secret: Option<&str>, global_access: Option<&str>, glo
     }
 }
 
-pub fn set_global_rpc_secret(secret: String) -> Result<(), String> {
-    GLOBAL_RUSTFS_RPC_SECRET.set(secret)
+/// One immutable snapshot of the RPC authentication secrets of this process.
+///
+/// Both values are normalized when the snapshot is built. Readers take the
+/// whole snapshot, never one value at a time.
+struct RpcSecrets {
+    /// Signs outgoing RPC messages and is always accepted when verifying.
+    signing: String,
+    /// Accepted when verifying only; never used to sign.
+    accept_only: Option<String>,
 }
 
-pub fn try_get_rpc_token() -> std::io::Result<String> {
-    if let Some(secret) = GLOBAL_RUSTFS_RPC_SECRET.get() {
-        return normalize_rpc_secret(secret).ok_or_else(|| Error::other(RPC_SECRET_REQUIRED_MESSAGE));
+impl RpcSecrets {
+    /// The signing secret first, then the accept-only secret when it is set and differs.
+    fn verification(&self) -> Vec<String> {
+        let accept_only = self.accept_only.as_ref().filter(|accept_only| **accept_only != self.signing);
+        std::iter::once(&self.signing).chain(accept_only).cloned().collect()
+    }
+}
+
+// The values must never reach a log line or an error through `{:?}`.
+impl fmt::Debug for RpcSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcSecrets")
+            .field("signing", &"<redacted>")
+            .field("accept_only", &self.accept_only.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// The snapshot for a secret that is set explicitly: no accept-only secret,
+/// and `None` when the secret is not usable.
+fn explicit_rpc_secrets(secret: &str) -> Option<Arc<RpcSecrets>> {
+    normalize_rpc_secret(secret).map(|signing| {
+        Arc::new(RpcSecrets {
+            signing,
+            accept_only: None,
+        })
+    })
+}
+
+/// Set the RPC signing secret explicitly. No accept-only secret is set.
+pub fn set_global_rpc_secret(secret: String) -> Result<(), String> {
+    GLOBAL_RUSTFS_RPC_SECRET
+        .set(explicit_rpc_secrets(&secret))
+        .map_err(|_| secret)
+}
+
+/// The current snapshot of the RPC secrets, resolved on first use.
+///
+/// Callers get an owned handle, so whatever they read from it stays one
+/// matching pair for as long as they hold it.
+fn current_rpc_secrets() -> std::io::Result<Arc<RpcSecrets>> {
+    let not_configured = || Error::other(RPC_SECRET_REQUIRED_MESSAGE);
+    if let Some(stored) = GLOBAL_RUSTFS_RPC_SECRET.get() {
+        return stored.clone().ok_or_else(not_configured);
     }
 
     let env_secret = env::var(ENV_RPC_SECRET).ok();
     let active = GLOBAL_ACTIVE_CRED.get();
     let global_access = active.map(|cred| cred.access_key.as_str());
     let global_secret = active.map(|cred| cred.secret_key.as_str());
-    let secret = resolve_rpc_secret(env_secret.as_deref(), global_access, global_secret)
-        .ok_or_else(|| Error::other(RPC_SECRET_REQUIRED_MESSAGE))?;
+    let signing = resolve_rpc_secret(env_secret.as_deref(), global_access, global_secret).ok_or_else(not_configured)?;
 
-    match GLOBAL_RUSTFS_RPC_SECRET.set(secret.clone()) {
-        Ok(()) => Ok(secret),
-        Err(_) => GLOBAL_RUSTFS_RPC_SECRET
-            .get()
-            .and_then(|stored| normalize_rpc_secret(stored))
-            .ok_or_else(|| Error::other(RPC_SECRET_REQUIRED_MESSAGE)),
-    }
+    GLOBAL_RUSTFS_RPC_SECRET
+        .get_or_init(|| {
+            Some(Arc::new(RpcSecrets {
+                signing,
+                accept_only: None,
+            }))
+        })
+        .clone()
+        .ok_or_else(not_configured)
+}
+
+/// Get the RPC secret used to sign outgoing RPC messages.
+///
+/// # Errors
+/// Fails when no usable RPC authentication secret is configured.
+pub fn try_get_rpc_token() -> std::io::Result<String> {
+    Ok(current_rpc_secrets()?.signing.clone())
+}
+
+/// Get the RPC secrets to verify incoming RPC messages against.
+///
+/// The first entry is always the signing secret returned by
+/// [`try_get_rpc_token`]. It is followed by the accept-only secret when one
+/// is set and differs from the signing secret. Both come from one snapshot.
+/// A message is authentic when it verifies against any entry; never sign
+/// with an entry other than the first.
+///
+/// # Errors
+/// Fails when no usable RPC authentication secret is configured.
+pub fn try_get_rpc_verification_tokens() -> std::io::Result<Vec<String>> {
+    Ok(current_rpc_secrets()?.verification())
 }
 
 #[deprecated(note = "use try_get_rpc_token to handle missing RPC secrets explicitly")]
@@ -673,6 +748,71 @@ mod tests {
             resolve_rpc_secret(Some(padded_default_access.as_str()), Some("custom-access"), Some("custom-global-secret"))
                 .is_none()
         );
+    }
+
+    fn rpc_secrets(signing: &str, accept_only: Option<&str>) -> Arc<RpcSecrets> {
+        Arc::new(RpcSecrets {
+            signing: signing.to_string(),
+            accept_only: accept_only.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn test_rpc_secrets_verify_with_signing_secret_then_accept_only_secret() {
+        assert_eq!(rpc_secrets("signing-secret", None).verification(), ["signing-secret"]);
+        assert_eq!(
+            rpc_secrets("signing-secret", Some("accept-only-secret")).verification(),
+            ["signing-secret", "accept-only-secret"]
+        );
+    }
+
+    #[test]
+    fn test_rpc_secrets_omit_accept_only_secret_equal_to_signing_secret() {
+        assert_eq!(rpc_secrets("signing-secret", Some("signing-secret")).verification(), ["signing-secret"]);
+    }
+
+    #[test]
+    fn test_rpc_secrets_debug_redacts_both_values() {
+        let debug = format!("{:?}", rpc_secrets("signing-secret", Some("accept-only-secret")));
+        assert_eq!(debug, r#"RpcSecrets { signing: "<redacted>", accept_only: Some("<redacted>") }"#);
+        let debug = format!("{:?}", rpc_secrets("signing-secret", None));
+        assert_eq!(debug, r#"RpcSecrets { signing: "<redacted>", accept_only: None }"#);
+    }
+
+    #[test]
+    fn test_explicit_rpc_secret_is_normalized_once_and_has_no_accept_only_secret() {
+        let secrets = explicit_rpc_secrets("  explicit-rpc-secret  ").expect("usable secret");
+        assert_eq!(secrets.signing, "explicit-rpc-secret");
+        assert_eq!(secrets.verification(), ["explicit-rpc-secret"]);
+
+        let padded_default_secret = format!("  {}  ", DEFAULT_SECRET_KEY);
+        for unusable in [
+            "",
+            "   ",
+            DEFAULT_SECRET_KEY,
+            DEFAULT_ACCESS_KEY,
+            padded_default_secret.as_str(),
+        ] {
+            assert!(explicit_rpc_secrets(unusable).is_none());
+        }
+    }
+
+    // The only test of this crate that sets the process-wide RPC secret. It
+    // sets the secret before it reads it, so the assertions always run.
+    #[test]
+    fn test_explicit_rpc_secret_is_set_once_and_read_as_one_snapshot() {
+        let _ = set_global_rpc_secret("first-explicit-rpc-secret".to_string());
+        assert_eq!(
+            set_global_rpc_secret("second-explicit-rpc-secret".to_string()),
+            Err("second-explicit-rpc-secret".to_string())
+        );
+
+        let first = current_rpc_secrets().expect("RPC secrets are set");
+        let second = current_rpc_secrets().expect("RPC secrets are set");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        assert_eq!(try_get_rpc_token().expect("signing secret"), first.signing);
+        assert_eq!(try_get_rpc_verification_tokens().expect("verification secrets"), first.verification());
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::{
     scanner_publication_admission_for_epoch, scanner_publication_epoch,
 };
 use hmac::{Hmac, KeyInit, Mac};
-use rustfs_credentials::try_get_rpc_token;
+use rustfs_credentials::try_get_rpc_verification_tokens;
 use rustfs_heal_contracts::heal_channel::HealScanMode;
 use rustfs_scanner_metrics::metrics::{CloseDiskGuard, Metric, Metrics, current_path_updater};
 use rustfs_utils::path::path_join_buf;
@@ -596,7 +596,10 @@ fn cache_source_for_disk(disk: &Disk) -> Result<DataUsageCacheSource, ScannerErr
 
 struct FrameAuthenticator {
     request_id: Uuid,
+    /// Signs every frame this side writes.
     secret: String,
+    /// Also accepted, with `secret`, for frames this side reads.
+    accept_only_secrets: Vec<String>,
 }
 
 /// Feed the real remote consumer a completed physical fixture root after its
@@ -690,10 +693,21 @@ pub(crate) async fn write_budget_drain_fixture_frames<W: AsyncWrite + Unpin>(
 }
 
 impl FrameAuthenticator {
+    /// Copy the RPC secrets once, so a stream signs and verifies with the
+    /// same values for its whole lifetime.
     fn from_rpc_secret(request_id: Uuid) -> Result<Self, ScannerError> {
-        let secret = try_get_rpc_token()
-            .map_err(|err| ScannerError::Other(format!("remote namespace scanner authentication unavailable: {err}")))?;
-        Ok(Self { request_id, secret })
+        let mut secrets = try_get_rpc_verification_tokens()
+            .map_err(|err| ScannerError::Other(format!("remote namespace scanner authentication unavailable: {err}")))?
+            .into_iter();
+        // The signing secret is always the first verification secret.
+        let secret = secrets
+            .next()
+            .ok_or_else(|| ScannerError::Other("remote namespace scanner authentication unavailable".to_string()))?;
+        Ok(Self {
+            request_id,
+            secret,
+            accept_only_secrets: secrets.collect(),
+        })
     }
 
     #[cfg(test)]
@@ -701,6 +715,7 @@ impl FrameAuthenticator {
         Self {
             request_id,
             secret: "test-remote-scanner-secret".to_string(),
+            accept_only_secrets: Vec::new(),
         }
     }
 
@@ -712,11 +727,18 @@ impl FrameAuthenticator {
     }
 
     fn verify(&self, sequence: u64, payload: &[u8], signature: &[u8]) -> std::io::Result<()> {
-        let mut mac = HmacSha256::new_from_slice(self.secret.as_bytes())
-            .map_err(|_| IoError::other("invalid remote namespace scanner authentication key"))?;
-        update_frame_mac(&mut mac, self.request_id, sequence, payload);
-        mac.verify_slice(signature)
-            .map_err(|_| IoError::new(ErrorKind::PermissionDenied, "remote namespace scanner frame authentication failed"))
+        for secret in std::iter::once(&self.secret).chain(&self.accept_only_secrets) {
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+                .map_err(|_| IoError::other("invalid remote namespace scanner authentication key"))?;
+            update_frame_mac(&mut mac, self.request_id, sequence, payload);
+            if mac.verify_slice(signature).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(IoError::new(
+            ErrorKind::PermissionDenied,
+            "remote namespace scanner frame authentication failed",
+        ))
     }
 }
 

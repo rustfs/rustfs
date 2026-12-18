@@ -42,7 +42,7 @@ use http::uri::Authority;
 use http::{HeaderMap, HeaderValue, Method, Uri};
 #[cfg(test)]
 use rustfs_credentials::{DEFAULT_SECRET_KEY, RPC_SECRET_REQUIRED_MESSAGE};
-use rustfs_credentials::{RPC_SECRET_REQUIRED_OPERATOR_MESSAGE, try_get_rpc_token};
+use rustfs_credentials::{RPC_SECRET_REQUIRED_OPERATOR_MESSAGE, try_get_rpc_verification_tokens};
 use rustfs_io_metrics::internode_metrics::{
     INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION, INTERNODE_OPERATION_GRPC_COMPARE_AND_UPDATE_FILE,
     INTERNODE_OPERATION_GRPC_FORCE_UNLOCK, INTERNODE_OPERATION_GRPC_LOCK, INTERNODE_OPERATION_GRPC_LOCK_BATCH,
@@ -750,8 +750,51 @@ fn resolve_shared_secret(env_secret: Option<&str>, global_secret: Option<&str>) 
         .ok_or_else(|| std::io::Error::other(RPC_SECRET_REQUIRED_MESSAGE))
 }
 
-fn get_shared_secret() -> std::io::Result<String> {
-    try_get_rpc_token().map_err(|err| {
+/// Stands in for the process-global RPC secrets on one test thread.
+#[cfg(test)]
+struct TestRpcSecrets {
+    /// Signing secret first. An empty list models a failed secret resolution.
+    secrets: Vec<String>,
+    templates: Option<&'static RpcHmacTemplateSnapshot>,
+}
+
+#[cfg(test)]
+thread_local! {
+    // Lets one process model nodes with different secrets.
+    static TEST_RPC_SECRETS: std::cell::RefCell<Option<TestRpcSecrets>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `operation` as a node whose RPC secrets are `secrets`, signing secret first.
+#[cfg(test)]
+pub(crate) fn with_test_rpc_secrets<T>(secrets: &[&str], operation: impl FnOnce() -> T) -> T {
+    struct Restore(Option<TestRpcSecrets>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_RPC_SECRETS.set(self.0.take());
+        }
+    }
+    let node = TestRpcSecrets {
+        secrets: secrets.iter().map(ToString::to_string).collect(),
+        // Leaked so the node's templates live as long as the process cell's do.
+        templates: RpcHmacTemplateSnapshot::from_secrets(secrets)
+            .ok()
+            .map(|templates| &*Box::leak(Box::new(templates))),
+    };
+    let _restore = Restore(TEST_RPC_SECRETS.replace(Some(node)));
+    operation()
+}
+
+/// The secrets a signature, MAC or proof may verify against: the signing
+/// secret first, then the accept-only secret when one is configured.
+fn get_verification_secrets() -> std::io::Result<Vec<String>> {
+    #[cfg(test)]
+    if let Some(secrets) = TEST_RPC_SECRETS.with_borrow(|node| node.as_ref().map(|node| node.secrets.clone())) {
+        if secrets.is_empty() {
+            return Err(std::io::Error::other(RPC_SECRET_REQUIRED_MESSAGE));
+        }
+        return Ok(secrets);
+    }
+    try_get_rpc_verification_tokens().map_err(|err| {
         RPC_SECRET_RESOLUTION_LOG_ONCE.call_once(|| {
             error!("RPC auth secret resolution failed: {}; {}", err, RPC_SECRET_REQUIRED_OPERATOR_MESSAGE);
         });
@@ -759,7 +802,13 @@ fn get_shared_secret() -> std::io::Result<String> {
     })
 }
 
-/// Pre-keyed domain-separated HMAC-SHA256 states derived once from the process RPC secret.
+/// The secret every signature, MAC and proof is produced with.
+#[cfg(test)]
+fn get_shared_secret() -> std::io::Result<String> {
+    get_verification_secrets().map(|secrets| secrets[0].clone())
+}
+
+/// Pre-keyed domain-separated HMAC-SHA256 states derived once from one RPC secret.
 ///
 /// Cloning an initialized `HmacSha256` copies the pre-keyed AWS-LC `HMAC_CTX` without allocating
 /// the secret `String`, re-running key setup (`HMAC_Init_ex`), or re-hashing static domain tags.
@@ -777,6 +826,8 @@ struct SharedRpcHmacTemplates {
     response_proof: HmacSha256,
     put_file_auth: HmacSha256,
     put_file_cap: HmacSha256,
+    /// The cached legacy gRPC stamp is a signature, so it lives with the secret that made it.
+    tonic_legacy_stamps: [parking_lot::RwLock<Option<CachedTonicLegacyStamp>>; 2],
 }
 
 impl SharedRpcHmacTemplates {
@@ -806,6 +857,7 @@ impl SharedRpcHmacTemplates {
             put_file_cap: with_domain(&base, HTTP_PUT_FILE_CAPABILITY_AUTH_DOMAIN),
             base,
             bg_base,
+            tonic_legacy_stamps: Default::default(),
         })
     }
 
@@ -829,19 +881,75 @@ impl SharedRpcHmacTemplates {
     }
 }
 
-static SHARED_RPC_HMAC_TEMPLATES: OnceLock<SharedRpcHmacTemplates> = OnceLock::new();
+/// The templates of every RPC secret this process accepts, built together from one read of
+/// the secrets.
+struct RpcHmacTemplateSnapshot {
+    /// Signs every outgoing signature, MAC and proof, and is always accepted when verifying.
+    signing: SharedRpcHmacTemplates,
+    /// Accepted when verifying only; never signs.
+    accept_only: Vec<SharedRpcHmacTemplates>,
+}
 
+impl RpcHmacTemplateSnapshot {
+    /// `secrets` lists the signing secret first; every other entry is accepted only.
+    fn from_secrets<S: AsRef<str>>(secrets: &[S]) -> std::io::Result<Self> {
+        let [signing, accept_only @ ..] = secrets else {
+            return Err(std::io::Error::other("Invalid RPC HMAC key"));
+        };
+        Ok(Self {
+            signing: SharedRpcHmacTemplates::from_secret(signing.as_ref())?,
+            accept_only: accept_only
+                .iter()
+                .map(|secret| SharedRpcHmacTemplates::from_secret(secret.as_ref()))
+                .collect::<std::io::Result<_>>()?,
+        })
+    }
+
+    /// The templates a signature, MAC or proof may verify against, signing secret first.
+    fn verification(&self) -> impl Iterator<Item = &SharedRpcHmacTemplates> {
+        std::iter::once(&self.signing).chain(&self.accept_only)
+    }
+
+    /// Accept what verifies under any secret of this snapshot.
+    ///
+    /// `verify` checks one secret with a constant-time comparison and must not record replay
+    /// state. When no secret matches, the error for the signing secret is returned, so a
+    /// rejection looks exactly like a single-secret rejection.
+    fn verify<T>(&self, verify: impl Fn(&SharedRpcHmacTemplates) -> std::io::Result<T>) -> std::io::Result<T> {
+        let signing_secret_result = verify(&self.signing);
+        if signing_secret_result.is_ok() {
+            return signing_secret_result;
+        }
+        self.accept_only
+            .iter()
+            .find_map(|templates| verify(templates).ok())
+            .map_or(signing_secret_result, Ok)
+    }
+}
+
+static SHARED_RPC_HMAC_TEMPLATES: OnceLock<RpcHmacTemplateSnapshot> = OnceLock::new();
+
+/// The templates a signature, MAC or proof may verify against.
 #[inline]
-fn shared_rpc_hmac_templates() -> std::io::Result<&'static SharedRpcHmacTemplates> {
+fn accepted_rpc_hmac_templates() -> std::io::Result<&'static RpcHmacTemplateSnapshot> {
+    #[cfg(test)]
+    if let Some(templates) = TEST_RPC_SECRETS.with_borrow(|node| node.as_ref().map(|node| node.templates)) {
+        return templates.ok_or_else(|| std::io::Error::other(RPC_SECRET_REQUIRED_MESSAGE));
+    }
     if let Some(templates) = SHARED_RPC_HMAC_TEMPLATES.get() {
         return Ok(templates);
     }
-    let secret = get_shared_secret()?;
-    let built = SharedRpcHmacTemplates::from_secret(&secret)?;
+    let built = RpcHmacTemplateSnapshot::from_secrets(&get_verification_secrets()?)?;
     let _ = SHARED_RPC_HMAC_TEMPLATES.set(built);
     SHARED_RPC_HMAC_TEMPLATES
         .get()
         .ok_or_else(|| std::io::Error::other("RPC HMAC template initialization failed"))
+}
+
+/// The templates every signature, MAC and proof is produced with.
+#[inline]
+fn shared_rpc_hmac_templates() -> std::io::Result<&'static SharedRpcHmacTemplates> {
+    Ok(&accepted_rpc_hmac_templates()?.signing)
 }
 
 #[inline]
@@ -912,8 +1020,8 @@ fn boot_epoch_header_value() -> std::io::Result<HeaderValue> {
     Ok(built)
 }
 
-fn rpc_response_proof_mac(canonical_body: &[u8]) -> std::io::Result<HmacSha256> {
-    let mut mac = shared_rpc_hmac_templates()?.response_proof.clone();
+fn rpc_response_proof_mac(templates: &SharedRpcHmacTemplates, canonical_body: &[u8]) -> std::io::Result<HmacSha256> {
+    let mut mac = templates.response_proof.clone();
     mac.update(
         &u64::try_from(canonical_body.len())
             .map_err(|_| std::io::Error::other("RPC response proof length cannot be represented"))?
@@ -924,13 +1032,18 @@ fn rpc_response_proof_mac(canonical_body: &[u8]) -> std::io::Result<HmacSha256> 
 }
 
 pub fn sign_tonic_rpc_response_proof(canonical_body: &[u8]) -> std::io::Result<Vec<u8>> {
-    Ok(rpc_response_proof_mac(canonical_body)?.finalize().into_bytes().to_vec())
+    Ok(rpc_response_proof_mac(shared_rpc_hmac_templates()?, canonical_body)?
+        .finalize()
+        .into_bytes()
+        .to_vec())
 }
 
 pub fn verify_tonic_rpc_response_proof(canonical_body: &[u8], proof: &[u8]) -> std::io::Result<()> {
-    rpc_response_proof_mac(canonical_body)?
-        .verify_slice(proof)
-        .map_err(|_| std::io::Error::other("Invalid RPC response proof"))
+    accepted_rpc_hmac_templates()?.verify(|templates| {
+        rpc_response_proof_mac(templates, canonical_body)?
+            .verify_slice(proof)
+            .map_err(|_| std::io::Error::other("Invalid RPC response proof"))
+    })
 }
 
 fn update_legacy_signature_payload(mac: &mut HmacSha256, url: &str, method: &Method, timestamp_str: &str) -> std::io::Result<()> {
@@ -1037,10 +1150,12 @@ fn put_file_auth_mac(url: &str, method: &Method, nonce: Uuid, body_sha256: &str)
 }
 
 fn verify_put_file_auth_mac(url: &str, method: &Method, nonce: Uuid, body_sha256: &str, signature: &[u8]) -> std::io::Result<()> {
-    let mut mac = shared_rpc_hmac_templates()?.put_file_auth.clone();
-    update_put_file_auth_mac(&mut mac, url, method, nonce, body_sha256)?;
-    mac.verify_slice(signature)
-        .map_err(|_| std::io::Error::other("Invalid put_file auth trailer"))
+    accepted_rpc_hmac_templates()?.verify(|templates| {
+        let mut mac = templates.put_file_auth.clone();
+        update_put_file_auth_mac(&mut mac, url, method, nonce, body_sha256)?;
+        mac.verify_slice(signature)
+            .map_err(|_| std::io::Error::other("Invalid put_file auth trailer"))
+    })
 }
 
 pub fn build_put_file_auth_trailer(url: &str, method: &Method, nonce: Uuid, body_sha256: &str) -> std::io::Result<Vec<u8>> {
@@ -1106,11 +1221,17 @@ pub enum StreamAuthVersion {
 /// Cloning the prefix HMAC state avoids re-parsing the request URL, resolving the shared
 /// secret, re-keying HMAC-SHA256, and re-hashing the constant stream prefix on every
 /// frame while producing bit-for-bit identical tags to the stateless helpers.
+///
+/// The states are copied when the template is built, so a stream signs and verifies with the
+/// same secrets for its whole lifetime.
 #[derive(Clone)]
 pub struct StreamAuthMacTemplate {
     data_prefix: HmacSha256,
     eof_prefix: HmacSha256,
     eof_v2_prefix: HmacSha256,
+    /// The same states for each accept-only secret: also accepted for the frames this side
+    /// reads, never used for the frames it writes.
+    accept_only: Vec<StreamAuthMacTemplate>,
 }
 
 impl StreamAuthMacTemplate {
@@ -1119,7 +1240,22 @@ impl StreamAuthMacTemplate {
             return Err(std::io::Error::other("Invalid stream response auth nonce"));
         }
         let path_and_query = canonical_path_and_query(url)?;
-        let mut base = shared_rpc_hmac_templates()?.base.clone();
+        let templates = accepted_rpc_hmac_templates()?;
+        let for_secret = |templates: &SharedRpcHmacTemplates| Self::for_secret(templates, domain, &path_and_query, method, nonce);
+        Ok(Self {
+            accept_only: templates.accept_only.iter().map(for_secret).collect(),
+            ..for_secret(&templates.signing)
+        })
+    }
+
+    fn for_secret(
+        templates: &SharedRpcHmacTemplates,
+        domain: StreamResponseAuthDomain,
+        path_and_query: &str,
+        method: &Method,
+        nonce: Uuid,
+    ) -> Self {
+        let mut base = templates.base.clone();
         base.update(domain.domain_bytes());
 
         let mut data_prefix = base.clone();
@@ -1149,11 +1285,12 @@ impl StreamAuthMacTemplate {
         eof_v2_prefix.update(nonce.as_bytes());
         eof_v2_prefix.update(b"|");
 
-        Ok(Self {
+        Self {
             data_prefix,
             eof_prefix,
             eof_v2_prefix,
-        })
+            accept_only: Vec::new(),
+        }
     }
 
     fn data_frame_mac(&self, seq: u64, payload: &[u8]) -> std::io::Result<HmacSha256> {
@@ -1185,11 +1322,18 @@ impl StreamAuthMacTemplate {
         Ok(header)
     }
 
-    pub(crate) fn start_data_frame_mac(
+    /// Verify a data frame whose `payload_len` payload bytes `update_payload` feeds to the MAC.
+    ///
+    /// The frame is accepted when its MAC matches under the signing secret or under an
+    /// accept-only secret. `update_payload` runs once for every secret that is tried, so it
+    /// must feed the same bytes each time.
+    pub(crate) fn verify_data_frame_payload(
         &self,
         expected_seq: u64,
         header: &[u8; STREAM_RESPONSE_DATA_HEADER_LEN],
-    ) -> std::io::Result<(usize, HmacSha256)> {
+        payload_len: usize,
+        update_payload: impl Fn(&mut HmacSha256),
+    ) -> std::io::Result<()> {
         if &header[..8] != STREAM_RESPONSE_FRAME_MAGIC || header[8] != STREAM_RESPONSE_FRAME_KIND_DATA {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1218,22 +1362,26 @@ impl StreamAuthMacTemplate {
                 "authenticated internode stream frame payload size is out of bounds",
             ));
         }
-        let mut mac = self.data_prefix.clone();
-        mac.update(&expected_seq.to_be_bytes());
-        mac.update(&header[17..21]);
-        Ok((declared_len, mac))
-    }
-
-    pub(crate) fn finish_verify_data_frame_mac(
-        mac: HmacSha256,
-        header: &[u8; STREAM_RESPONSE_DATA_HEADER_LEN],
-    ) -> std::io::Result<()> {
-        mac.verify_slice(&header[21..53]).map_err(|_| {
-            std::io::Error::new(
+        if declared_len != payload_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "authenticated internode stream frame length mismatch",
+            ));
+        }
+        let accepted = std::iter::once(self).chain(&self.accept_only).any(|template| {
+            let mut mac = template.data_prefix.clone();
+            mac.update(&expected_seq.to_be_bytes());
+            mac.update(&header[17..21]);
+            update_payload(&mut mac);
+            mac.verify_slice(&header[21..53]).is_ok()
+        });
+        if !accepted {
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "invalid authenticated internode stream data frame MAC",
-            )
-        })
+            ));
+        }
+        Ok(())
     }
 
     pub fn verify_data_frame(
@@ -1242,15 +1390,7 @@ impl StreamAuthMacTemplate {
         header: &[u8; STREAM_RESPONSE_DATA_HEADER_LEN],
         payload: &[u8],
     ) -> std::io::Result<()> {
-        let (declared_len, mut mac) = self.start_data_frame_mac(expected_seq, header)?;
-        if declared_len != payload.len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "authenticated internode stream frame length mismatch",
-            ));
-        }
-        mac.update(payload);
-        Self::finish_verify_data_frame_mac(mac, header)
+        self.verify_data_frame_payload(expected_seq, header, payload.len(), |mac| mac.update(payload))
     }
 
     pub fn encode_eof_frame(&self, seq: u64, total_bytes: u64, running_sha256: &[u8; 32]) -> [u8; STREAM_RESPONSE_EOF_FRAME_LEN] {
@@ -1322,19 +1462,23 @@ impl StreamAuthMacTemplate {
                 "authenticated internode stream EOF summary mismatch",
             ));
         }
-        let mut mac = match version {
-            StreamAuthVersion::V1 => self.eof_prefix.clone(),
-            StreamAuthVersion::V2 => self.eof_v2_prefix.clone(),
-        };
-        mac.update(&expected_seq.to_be_bytes());
-        mac.update(&expected_total_bytes.to_be_bytes());
-        mac.update(expected_sha256);
-        mac.verify_slice(&frame[57..89]).map_err(|_| {
-            std::io::Error::new(
+        let accepted = std::iter::once(self).chain(&self.accept_only).any(|template| {
+            let mut mac = match version {
+                StreamAuthVersion::V1 => template.eof_prefix.clone(),
+                StreamAuthVersion::V2 => template.eof_v2_prefix.clone(),
+            };
+            mac.update(&expected_seq.to_be_bytes());
+            mac.update(&expected_total_bytes.to_be_bytes());
+            mac.update(expected_sha256);
+            mac.verify_slice(&frame[57..89]).is_ok()
+        });
+        if !accepted {
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "invalid authenticated internode stream EOF frame MAC",
-            )
-        })
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1705,6 +1849,7 @@ impl StreamResponseAuthVerifier {
 }
 
 fn stream_auth_data_frame_mac(
+    templates: &SharedRpcHmacTemplates,
     domain: StreamResponseAuthDomain,
     url: &str,
     method: &Method,
@@ -1724,7 +1869,7 @@ fn stream_auth_data_frame_mac(
     let payload_len = u32::try_from(payload.len())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream response frame length overflow"))?;
     let path_and_query = canonical_path_and_query(url)?;
-    let mut mac = shared_rpc_hmac_templates()?.base.clone();
+    let mut mac = templates.base.clone();
     mac.update(domain.domain_bytes());
     mac.update(b"data\0");
     mac.update(path_and_query.as_bytes());
@@ -1749,7 +1894,7 @@ pub fn encode_stream_auth_data_frame(
 ) -> std::io::Result<Vec<u8>> {
     let payload_len = u32::try_from(payload.len())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream response frame length overflow"))?;
-    let mac = stream_auth_data_frame_mac(domain, url, method, nonce, seq, payload)?
+    let mac = stream_auth_data_frame_mac(shared_rpc_hmac_templates()?, domain, url, method, nonce, seq, payload)?
         .finalize()
         .into_bytes();
     let mut frame = Vec::with_capacity(STREAM_RESPONSE_DATA_HEADER_LEN + payload.len());
@@ -1799,17 +1944,21 @@ pub fn verify_stream_auth_data_frame(
             "authenticated internode stream frame length mismatch",
         ));
     }
-    stream_auth_data_frame_mac(domain, url, method, nonce, expected_seq, payload)?
-        .verify_slice(&header[21..53])
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "invalid authenticated internode stream data frame MAC",
-            )
-        })
+    accepted_rpc_hmac_templates()?.verify(|templates| {
+        stream_auth_data_frame_mac(templates, domain, url, method, nonce, expected_seq, payload)?
+            .verify_slice(&header[21..53])
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "invalid authenticated internode stream data frame MAC",
+                )
+            })
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_auth_eof_frame_mac(
+    templates: &SharedRpcHmacTemplates,
     domain: StreamResponseAuthDomain,
     url: &str,
     method: &Method,
@@ -1822,7 +1971,7 @@ fn stream_auth_eof_frame_mac(
         return Err(std::io::Error::other("Invalid stream response auth nonce"));
     }
     let path_and_query = canonical_path_and_query(url)?;
-    let mut mac = shared_rpc_hmac_templates()?.base.clone();
+    let mut mac = templates.base.clone();
     mac.update(domain.domain_bytes());
     mac.update(b"eof\0");
     mac.update(path_and_query.as_bytes());
@@ -1846,9 +1995,10 @@ pub fn encode_stream_auth_eof_frame(
     total_bytes: u64,
     running_sha256: &[u8; 32],
 ) -> std::io::Result<[u8; STREAM_RESPONSE_EOF_FRAME_LEN]> {
-    let mac = stream_auth_eof_frame_mac(domain, url, method, nonce, seq, total_bytes, running_sha256)?
-        .finalize()
-        .into_bytes();
+    let mac =
+        stream_auth_eof_frame_mac(shared_rpc_hmac_templates()?, domain, url, method, nonce, seq, total_bytes, running_sha256)?
+            .finalize()
+            .into_bytes();
     let mut frame = [0u8; STREAM_RESPONSE_EOF_FRAME_LEN];
     frame[..8].copy_from_slice(STREAM_RESPONSE_FRAME_MAGIC);
     frame[8] = STREAM_RESPONSE_FRAME_KIND_EOF;
@@ -1892,14 +2042,16 @@ pub fn verify_stream_auth_eof_frame(
             "authenticated internode stream EOF summary mismatch",
         ));
     }
-    stream_auth_eof_frame_mac(domain, url, method, nonce, expected_seq, expected_total_bytes, expected_sha256)?
-        .verify_slice(&frame[57..89])
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "invalid authenticated internode stream EOF frame MAC",
-            )
-        })
+    accepted_rpc_hmac_templates()?.verify(|templates| {
+        stream_auth_eof_frame_mac(templates, domain, url, method, nonce, expected_seq, expected_total_bytes, expected_sha256)?
+            .verify_slice(&frame[57..89])
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "invalid authenticated internode stream EOF frame MAC",
+                )
+            })
+    })
 }
 
 fn update_put_file_capability_mac(mac: &mut HmacSha256, challenge: Uuid, server_epoch: Uuid, version: u16) {
@@ -1908,26 +2060,34 @@ fn update_put_file_capability_mac(mac: &mut HmacSha256, challenge: Uuid, server_
     mac.update(&version.to_be_bytes());
 }
 
-fn put_file_capability_mac(challenge: Uuid, server_epoch: Uuid, version: u16) -> std::io::Result<HmacSha256> {
+fn validate_put_file_capability_scope(challenge: Uuid, server_epoch: Uuid, version: u16) -> std::io::Result<()> {
     if challenge.is_nil() || server_epoch.is_nil() || version != PUT_FILE_CAPABILITY_VERSION {
         return Err(std::io::Error::other("Invalid put_file capability scope"));
     }
-    let mut mac = shared_rpc_hmac_templates()?.put_file_cap.clone();
+    Ok(())
+}
+
+fn put_file_capability_mac(templates: &SharedRpcHmacTemplates, challenge: Uuid, server_epoch: Uuid, version: u16) -> HmacSha256 {
+    let mut mac = templates.put_file_cap.clone();
     update_put_file_capability_mac(&mut mac, challenge, server_epoch, version);
-    Ok(mac)
+    mac
 }
 
 pub fn sign_put_file_capability(challenge: Uuid, server_epoch: Uuid, version: u16) -> std::io::Result<Vec<u8>> {
-    Ok(put_file_capability_mac(challenge, server_epoch, version)?
+    validate_put_file_capability_scope(challenge, server_epoch, version)?;
+    Ok(put_file_capability_mac(shared_rpc_hmac_templates()?, challenge, server_epoch, version)
         .finalize()
         .into_bytes()
         .to_vec())
 }
 
 pub fn verify_put_file_capability(challenge: Uuid, server_epoch: Uuid, version: u16, proof: &[u8]) -> std::io::Result<()> {
-    put_file_capability_mac(challenge, server_epoch, version)?
-        .verify_slice(proof)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid put_file capability proof"))
+    validate_put_file_capability_scope(challenge, server_epoch, version)?;
+    accepted_rpc_hmac_templates()?.verify(|templates| {
+        put_file_capability_mac(templates, challenge, server_epoch, version)
+            .verify_slice(proof)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid put_file capability proof"))
+    })
 }
 
 fn update_ns_scanner_capability_mac(
@@ -2184,43 +2344,71 @@ pub fn sign_ns_scanner_capability_with_usage_capabilities(
 const NS_SCANNER_USAGE_WATCH_CAPABILITY_DOMAIN: &[u8] = b"rustfs-ns-scanner-usage-watch-capability-v1\0";
 const NS_SCANNER_TIER_REGISTRY_PREFLIGHT_CAPABILITY_DOMAIN: &[u8] = b"rustfs-ns-scanner-tier-registry-preflight-capability-v1\0";
 
-fn ns_scanner_extension_capability_mac(domain: &[u8], challenge: Uuid, server_epoch: Uuid) -> std::io::Result<HmacSha256> {
+fn validate_ns_scanner_extension_capability_scope(challenge: Uuid, server_epoch: Uuid) -> std::io::Result<()> {
     if challenge.is_nil() || server_epoch.is_nil() {
         return Err(std::io::Error::other("Invalid namespace scanner capability scope"));
     }
-    let mut mac = shared_rpc_hmac_templates()?.base.clone();
+    Ok(())
+}
+
+fn ns_scanner_extension_capability_mac(
+    templates: &SharedRpcHmacTemplates,
+    domain: &[u8],
+    challenge: Uuid,
+    server_epoch: Uuid,
+) -> HmacSha256 {
+    let mut mac = templates.base.clone();
     mac.update(domain);
     mac.update(&NS_SCANNER_PROTOCOL_VERSION.to_be_bytes());
     mac.update(challenge.as_bytes());
     mac.update(server_epoch.as_bytes());
-    Ok(mac)
+    mac
+}
+
+fn sign_ns_scanner_extension_capability(domain: &[u8], challenge: Uuid, server_epoch: Uuid) -> std::io::Result<Vec<u8>> {
+    validate_ns_scanner_extension_capability_scope(challenge, server_epoch)?;
+    Ok(
+        ns_scanner_extension_capability_mac(shared_rpc_hmac_templates()?, domain, challenge, server_epoch)
+            .finalize()
+            .into_bytes()
+            .to_vec(),
+    )
+}
+
+fn verify_ns_scanner_extension_capability(
+    domain: &[u8],
+    challenge: Uuid,
+    server_epoch: Uuid,
+    proof: &[u8],
+    invalid_proof_message: &'static str,
+) -> std::io::Result<()> {
+    validate_ns_scanner_extension_capability_scope(challenge, server_epoch)?;
+    accepted_rpc_hmac_templates()?.verify(|templates| {
+        ns_scanner_extension_capability_mac(templates, domain, challenge, server_epoch)
+            .verify_slice(proof)
+            .map_err(|_| std::io::Error::other(invalid_proof_message))
+    })
 }
 
 /// Sign the independent worker capability to validate bucket watches before
 /// reusing or durably publishing a complete scanner cache.
 pub fn sign_ns_scanner_usage_watch_capability(challenge: Uuid, server_epoch: Uuid) -> std::io::Result<Vec<u8>> {
-    Ok(
-        ns_scanner_extension_capability_mac(NS_SCANNER_USAGE_WATCH_CAPABILITY_DOMAIN, challenge, server_epoch)?
-            .finalize()
-            .into_bytes()
-            .to_vec(),
-    )
+    sign_ns_scanner_extension_capability(NS_SCANNER_USAGE_WATCH_CAPABILITY_DOMAIN, challenge, server_epoch)
 }
 
 pub fn verify_ns_scanner_usage_watch_capability(challenge: Uuid, server_epoch: Uuid, proof: &[u8]) -> std::io::Result<()> {
-    ns_scanner_extension_capability_mac(NS_SCANNER_USAGE_WATCH_CAPABILITY_DOMAIN, challenge, server_epoch)?
-        .verify_slice(proof)
-        .map_err(|_| std::io::Error::other("Invalid namespace scanner usage watch capability proof"))
+    verify_ns_scanner_extension_capability(
+        NS_SCANNER_USAGE_WATCH_CAPABILITY_DOMAIN,
+        challenge,
+        server_epoch,
+        proof,
+        "Invalid namespace scanner usage watch capability proof",
+    )
 }
 
 /// Sign support for a generation check before a remote worker reads or persists a scanner cache.
 pub fn sign_ns_scanner_tier_registry_preflight_capability(challenge: Uuid, server_epoch: Uuid) -> std::io::Result<Vec<u8>> {
-    Ok(
-        ns_scanner_extension_capability_mac(NS_SCANNER_TIER_REGISTRY_PREFLIGHT_CAPABILITY_DOMAIN, challenge, server_epoch)?
-            .finalize()
-            .into_bytes()
-            .to_vec(),
-    )
+    sign_ns_scanner_extension_capability(NS_SCANNER_TIER_REGISTRY_PREFLIGHT_CAPABILITY_DOMAIN, challenge, server_epoch)
 }
 
 /// Verify preflight support for this challenge and this peer startup epoch.
@@ -2229,9 +2417,13 @@ pub fn verify_ns_scanner_tier_registry_preflight_capability(
     server_epoch: Uuid,
     proof: &[u8],
 ) -> std::io::Result<()> {
-    ns_scanner_extension_capability_mac(NS_SCANNER_TIER_REGISTRY_PREFLIGHT_CAPABILITY_DOMAIN, challenge, server_epoch)?
-        .verify_slice(proof)
-        .map_err(|_| std::io::Error::other("Invalid namespace scanner tier registry preflight capability proof"))
+    verify_ns_scanner_extension_capability(
+        NS_SCANNER_TIER_REGISTRY_PREFLIGHT_CAPABILITY_DOMAIN,
+        challenge,
+        server_epoch,
+        proof,
+        "Invalid namespace scanner tier registry preflight capability proof",
+    )
 }
 
 pub fn verify_ns_scanner_capability_with_usage_capabilities(
@@ -2243,17 +2435,11 @@ pub fn verify_ns_scanner_capability_with_usage_capabilities(
     progress: bool,
     observation: bool,
 ) -> std::io::Result<()> {
-    ns_scanner_capability_mac_from_base(
-        &shared_rpc_hmac_templates()?.base,
-        challenge,
-        server_epoch,
-        tier,
-        checkpoint,
-        progress,
-        observation,
-    )?
-    .verify_slice(proof)
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid namespace scanner capability proof"))
+    accepted_rpc_hmac_templates()?.verify(|templates| {
+        ns_scanner_capability_mac_from_base(&templates.base, challenge, server_epoch, tier, checkpoint, progress, observation)?
+            .verify_slice(proof)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid namespace scanner capability proof"))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2897,11 +3083,11 @@ pub fn tonic_boot_epoch_response_headers_with_local_fleet_capabilities(
 
 /// Verify the server boot-epoch response for a challenge generated by this client.
 pub fn verify_tonic_boot_epoch_response(audience: &str, challenge: Uuid, headers: &HeaderMap) -> std::io::Result<Uuid> {
-    verify_tonic_boot_epoch_response_with_templates(shared_rpc_hmac_templates()?, audience, challenge, headers)
+    verify_tonic_boot_epoch_response_with_templates(accepted_rpc_hmac_templates()?, audience, challenge, headers)
 }
 
 fn verify_tonic_boot_epoch_response_with_templates(
-    templates: &SharedRpcHmacTemplates,
+    templates: &RpcHmacTemplateSnapshot,
     audience: &str,
     challenge: Uuid,
     headers: &HeaderMap,
@@ -2915,7 +3101,7 @@ fn verify_tonic_boot_epoch_response_with_templates(
         .get(&RPC_BOOT_EPOCH_PROOF_HEADER_NAME)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC boot epoch proof"))?;
-    verify_boot_epoch_proof_with_templates(templates, audience, challenge, boot_epoch, proof)?;
+    templates.verify(|templates| verify_boot_epoch_proof_with_templates(templates, audience, challenge, boot_epoch, proof))?;
     Ok(boot_epoch)
 }
 
@@ -2936,7 +3122,7 @@ pub(crate) fn verify_tonic_peer_replay_capabilities_response(
     challenge: Uuid,
     headers: &HeaderMap,
 ) -> std::io::Result<AuthenticatedPeerReplayCapabilities> {
-    let templates = shared_rpc_hmac_templates()?;
+    let templates = accepted_rpc_hmac_templates()?;
     let boot_epoch = verify_tonic_boot_epoch_response_with_templates(templates, audience, challenge, headers)?;
     let capability = headers.get(&RPC_REPLAY_CACHE_CAPABILITY_HEADER_NAME);
     let proof = headers.get(&RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER_NAME);
@@ -2955,7 +3141,9 @@ pub(crate) fn verify_tonic_peer_replay_capabilities_response(
     let proof = proof
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC replay cache capability proof"))?;
-    verify_replay_cache_capability_proof_with_templates(templates, audience, challenge, boot_epoch, proof)?;
+    templates.verify(|templates| {
+        verify_replay_cache_capability_proof_with_templates(templates, audience, challenge, boot_epoch, proof)
+    })?;
     Ok(AuthenticatedPeerReplayCapabilities {
         boot_epoch,
         dynamic_replay_cache: true,
@@ -2968,7 +3156,7 @@ pub(crate) fn verify_tonic_peer_msgpack_capabilities_response(
     challenge: Uuid,
     headers: &HeaderMap,
 ) -> std::io::Result<AuthenticatedPeerMsgpackCapabilities> {
-    let templates = shared_rpc_hmac_templates()?;
+    let templates = accepted_rpc_hmac_templates()?;
     let boot_epoch = verify_tonic_boot_epoch_response_with_templates(templates, audience, challenge, headers)?;
     verify_tonic_peer_msgpack_capability_for_epoch_with_templates(templates, audience, challenge, boot_epoch, headers)
 }
@@ -2980,7 +3168,7 @@ pub(crate) fn verify_tonic_peer_msgpack_capability_for_authenticated_epoch(
     headers: &HeaderMap,
 ) -> std::io::Result<AuthenticatedPeerMsgpackCapabilities> {
     verify_tonic_peer_msgpack_capability_for_epoch_with_templates(
-        shared_rpc_hmac_templates()?,
+        accepted_rpc_hmac_templates()?,
         audience,
         challenge,
         boot_epoch,
@@ -2989,7 +3177,7 @@ pub(crate) fn verify_tonic_peer_msgpack_capability_for_authenticated_epoch(
 }
 
 fn verify_tonic_peer_msgpack_capability_for_epoch_with_templates(
-    templates: &SharedRpcHmacTemplates,
+    templates: &RpcHmacTemplateSnapshot,
     audience: &str,
     challenge: Uuid,
     boot_epoch: Uuid,
@@ -3012,7 +3200,9 @@ fn verify_tonic_peer_msgpack_capability_for_epoch_with_templates(
     let proof = proof
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC msgpack manifest capability proof"))?;
-    verify_msgpack_manifest_capability_proof_with_templates(templates, audience, challenge, boot_epoch, proof)?;
+    templates.verify(|templates| {
+        verify_msgpack_manifest_capability_proof_with_templates(templates, audience, challenge, boot_epoch, proof)
+    })?;
     Ok(AuthenticatedPeerMsgpackCapabilities {
         boot_epoch,
         msgpack_compat_manifest: true,
@@ -3049,7 +3239,7 @@ pub fn verify_tonic_peer_capability_bitset_response(
     expected_topology_fingerprint: &str,
     headers: &HeaderMap,
 ) -> std::io::Result<PeerCapabilityBitsetObservation> {
-    let templates = shared_rpc_hmac_templates()?;
+    let templates = accepted_rpc_hmac_templates()?;
     let boot_epoch = verify_tonic_boot_epoch_response_with_templates(templates, audience, challenge, headers)?;
     verify_tonic_peer_capability_bitset_for_epoch_with_templates(
         templates,
@@ -3075,7 +3265,7 @@ pub fn verify_tonic_peer_capability_bitset_for_authenticated_epoch(
     headers: &HeaderMap,
 ) -> std::io::Result<PeerCapabilityBitsetObservation> {
     verify_tonic_peer_capability_bitset_for_epoch_with_templates(
-        shared_rpc_hmac_templates()?,
+        accepted_rpc_hmac_templates()?,
         audience,
         challenge,
         boot_epoch,
@@ -3085,7 +3275,7 @@ pub fn verify_tonic_peer_capability_bitset_for_authenticated_epoch(
 }
 
 fn verify_tonic_peer_capability_bitset_for_epoch_with_templates(
-    templates: &SharedRpcHmacTemplates,
+    templates: &RpcHmacTemplateSnapshot,
     audience: &str,
     challenge: Uuid,
     boot_epoch: Uuid,
@@ -3105,17 +3295,19 @@ fn verify_tonic_peer_capability_bitset_for_epoch_with_templates(
         (None, Some(_)) => Err(std::io::Error::other("Missing RPC capability bitset value")),
         (Some(bitset), Some(proof)) => {
             let (bitset_version, supported_reader_bits, active_writer_bits) = parse_capability_bitset_header(bitset)?;
-            verify_capability_bitset_proof_with_templates(
-                templates,
-                audience,
-                challenge,
-                boot_epoch,
-                bitset_version,
-                supported_reader_bits,
-                active_writer_bits,
-                expected_topology_fingerprint,
-                proof,
-            )?;
+            templates.verify(|templates| {
+                verify_capability_bitset_proof_with_templates(
+                    templates,
+                    audience,
+                    challenge,
+                    boot_epoch,
+                    bitset_version,
+                    supported_reader_bits,
+                    active_writer_bits,
+                    expected_topology_fingerprint,
+                    proof,
+                )
+            })?;
             Ok(PeerCapabilityBitsetObservation::Supported(AuthenticatedPeerCapabilityBitset {
                 boot_epoch,
                 bitset_version,
@@ -3161,7 +3353,7 @@ pub fn fuzz_verify_capability_bitset_headers(
     expected_topology_fingerprint: &str,
     headers: &HeaderMap,
 ) -> std::io::Result<PeerCapabilityBitsetObservation> {
-    let templates = SharedRpcHmacTemplates::from_secret(secret)?;
+    let templates = RpcHmacTemplateSnapshot::from_secrets(&[secret])?;
     verify_tonic_peer_capability_bitset_for_epoch_with_templates(
         &templates,
         audience,
@@ -3403,15 +3595,12 @@ struct CachedTonicLegacyStamp {
     legacy_signature_header: HeaderValue,
 }
 
-static TONIC_LEGACY_STAMP_CACHE: [parking_lot::RwLock<Option<CachedTonicLegacyStamp>>; 2] =
-    [parking_lot::RwLock::new(None), parking_lot::RwLock::new(None)];
-
 fn tonic_legacy_stamp(
     templates: &SharedRpcHmacTemplates,
     timestamp: i64,
     background: bool,
 ) -> std::io::Result<(HeaderValue, HeaderValue)> {
-    let slot = &TONIC_LEGACY_STAMP_CACHE[usize::from(background)];
+    let slot = &templates.tonic_legacy_stamps[usize::from(background)];
     {
         let guard = slot.read();
         if let Some(cached) = guard.as_ref()
@@ -3801,20 +3990,22 @@ fn verify_tonic_replay_scope_signature(
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| std::io::Error::other("Missing RPC boot epoch"))
         .and_then(|value| non_nil_uuid(value, "RPC boot epoch"))?;
-    let templates = shared_rpc_hmac_templates()?;
-    if !verify_replay_scope_signature_with_templates(
-        templates,
-        ReplayScope {
-            background: rpc_background_admission(headers)?,
-            audience,
-            path,
-            timestamp,
-            nonce,
-            content_sha256,
-            boot_epoch,
-        },
-        signature,
-    ) {
+    let templates = accepted_rpc_hmac_templates()?;
+    let scope = ReplayScope {
+        background: rpc_background_admission(headers)?,
+        audience,
+        path,
+        timestamp,
+        nonce,
+        content_sha256,
+        boot_epoch,
+    };
+    // No candidate secret records the nonce; it is reserved once, below, after
+    // every signature on the request has verified.
+    if !templates
+        .verification()
+        .any(|templates| verify_replay_scope_signature_with_templates(templates, scope, signature))
+    {
         return Err(std::io::Error::other("Invalid RPC replay scope signature"));
     }
     if boot_epoch != tonic_rpc_boot_epoch() {
@@ -4077,20 +4268,22 @@ fn verified_tonic_rpc_nonce(
         Some(parsed_nonce)
     };
 
-    let templates = shared_rpc_hmac_templates()?;
-    if !verify_signature_v2_with_templates(
-        templates,
-        SignatureV2Scope {
-            background: rpc_background_admission(headers)?,
-            audience,
-            service,
-            rpc_method,
-            timestamp: timestamp_header,
-            nonce,
-            content_sha256,
-        },
-        signature,
-    ) {
+    let templates = accepted_rpc_hmac_templates()?;
+    let scope = SignatureV2Scope {
+        background: rpc_background_admission(headers)?,
+        audience,
+        service,
+        rpc_method,
+        timestamp: timestamp_header,
+        nonce,
+        content_sha256,
+    };
+    // The caller records the returned nonce, so trying candidates here never
+    // touches the replay cache.
+    if !templates
+        .verification()
+        .any(|templates| verify_signature_v2_with_templates(templates, scope, signature))
+    {
         return Err(std::io::Error::other("Invalid RPC v2 signature"));
     }
     Ok(parsed_nonce.map(|nonce| (nonce, timestamp)))
@@ -4117,9 +4310,13 @@ pub fn verify_rpc_signature(url: &str, method: &Method, headers: &HeaderMap) -> 
     check_timestamp(timestamp)?;
 
     // Verify signature with constant-time HMAC comparison.
-    let templates = shared_rpc_hmac_templates()?;
+    let templates = accepted_rpc_hmac_templates()?;
+    let background = rpc_background_admission(headers)?;
 
-    if !verify_legacy_signature_with_templates(templates, url, method, timestamp, signature, rpc_background_admission(headers)?) {
+    if !templates
+        .verification()
+        .any(|templates| verify_legacy_signature_with_templates(templates, url, method, timestamp, signature, background))
+    {
         let rpc_path = redacted_rpc_path(url);
         error!(
             rpc_path = %rpc_path,
@@ -7619,6 +7816,797 @@ mod tests {
                 "topo",
                 &raw,
             );
+        }
+    }
+
+    /// A node signs with one RPC secret and accepts two, so the secret can be
+    /// rotated without downtime. Every verifier is driven through the same
+    /// cases with the sender and the receiver modeled as nodes whose secrets
+    /// differ.
+    mod accept_only_secret {
+        use super::*;
+        use std::cell::RefCell;
+        use std::io::ErrorKind;
+
+        const SIGNING: &str = "rotation-signing-secret";
+        const ACCEPT_ONLY: &str = "rotation-accept-only-secret";
+        const UNRELATED: &str = "rotation-unrelated-secret";
+        const AUDIENCE: &str = "node-a:9000";
+        const SERVICE: &str = "node_service.NodeService";
+        const PING_PATH: &str = "/node_service.NodeService/Ping";
+        const TOPOLOGY: &str = "topology-fingerprint-sha256-a";
+        const STREAM_DOMAIN: StreamResponseAuthDomain = StreamResponseAuthDomain::ReadFileStream;
+        const STREAM_URL: &str = "http://node-a:9000/rustfs/rpc/read_file_stream?disk=disk-a&volume=bucket&path=object";
+
+        /// `sign` runs as the sending node and `verify` as the receiving node.
+        /// Every case signs afresh, so a single-use artifact is never verified
+        /// twice. `rejection` is the single-secret error for a wrong secret.
+        fn assert_accepts_signing_and_accept_only_secrets<A>(
+            sign: impl Fn() -> A,
+            verify: impl Fn(&A) -> std::io::Result<()>,
+            rejection: (ErrorKind, &str),
+        ) {
+            let rotating = [SIGNING, ACCEPT_ONLY];
+            let sign_as = |secret: &str| with_test_rpc_secrets(&[secret], &sign);
+            let verify_as = |secrets: &[&str], artifact: &A| with_test_rpc_secrets(secrets, || verify(artifact));
+            let assert_rejected = |result: std::io::Result<()>, case: &str| {
+                let err = result.expect_err(case);
+                assert_eq!((err.kind(), err.to_string().as_str()), rejection, "{case}");
+            };
+
+            verify_as(&rotating, &sign_as(SIGNING)).expect("the verifier's signing secret must be accepted");
+            verify_as(&rotating, &sign_as(ACCEPT_ONLY)).expect("the verifier's accept-only secret must be accepted");
+            assert_rejected(verify_as(&rotating, &sign_as(UNRELATED)), "a third secret must be rejected");
+
+            verify_as(&[SIGNING], &sign_as(SIGNING)).expect("a single-secret verifier must accept its own secret");
+            assert_rejected(
+                verify_as(&[SIGNING], &sign_as(ACCEPT_ONLY)),
+                "without an accept-only secret a different secret must be rejected",
+            );
+
+            verify_as(&[SIGNING], &with_test_rpc_secrets(&rotating, &sign)).expect("a node must sign with its signing secret");
+            assert_rejected(
+                verify_as(&[ACCEPT_ONLY], &with_test_rpc_secrets(&rotating, &sign)),
+                "a node must never sign with its accept-only secret",
+            );
+
+            let unresolved = verify_as(&[], &sign_as(SIGNING)).expect_err("verification must fail closed without a secret");
+            assert_eq!(unresolved.to_string(), RPC_SECRET_REQUIRED_MESSAGE);
+        }
+
+        fn legacy_only(mut headers: HeaderMap) -> HeaderMap {
+            for name in [
+                RPC_AUTH_VERSION_HEADER,
+                RPC_SIGNATURE_V2_HEADER,
+                RPC_NONCE_HEADER,
+                RPC_CONTENT_SHA256_HEADER,
+            ] {
+                headers.remove(name);
+            }
+            headers
+        }
+
+        fn replay_scoped_headers(content_sha256: Option<&str>) -> HeaderMap {
+            let mut headers =
+                gen_tonic_signature_headers(AUDIENCE, SERVICE, "Ping", content_sha256).expect("v2 headers should build");
+            let timestamp = headers[TIMESTAMP_HEADER].to_str().expect("timestamp").to_string();
+            let content_sha256 = headers[RPC_CONTENT_SHA256_HEADER]
+                .to_str()
+                .expect("content digest")
+                .to_string();
+            headers.extend(
+                gen_tonic_replay_scope_headers(AUDIENCE, PING_PATH, &timestamp, &content_sha256, tonic_rpc_boot_epoch())
+                    .expect("replay-scope headers should build"),
+            );
+            headers
+        }
+
+        fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+            headers[name].to_str().expect("header should be text")
+        }
+
+        fn stream_template(nonce: Uuid) -> std::io::Result<StreamAuthMacTemplate> {
+            StreamAuthMacTemplate::new(STREAM_DOMAIN, STREAM_URL, &Method::GET, nonce)
+        }
+
+        fn capability_bitset() -> CapabilityBitsetAdvertisement<'static> {
+            CapabilityBitsetAdvertisement {
+                bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                supported_reader_bits: FleetCapabilityRuntime::local_supported_reader_bits(),
+                active_writer_bits: CapabilityBits::SHARD_INTEGRITY_WRITE_V1,
+                topology_fingerprint: TOPOLOGY,
+            }
+        }
+
+        #[test]
+        fn snapshot_tries_the_signing_secret_first_and_reports_its_error() {
+            let snapshot = RpcHmacTemplateSnapshot::from_secrets(&[SIGNING, ACCEPT_ONLY, UNRELATED]).expect("snapshot");
+            let tried = RefCell::new(Vec::new());
+            let try_secrets = |accepted: Option<usize>| {
+                tried.borrow_mut().clear();
+                snapshot.verify(|templates| {
+                    let secret = snapshot
+                        .verification()
+                        .position(|candidate| std::ptr::eq(candidate, templates))
+                        .expect("templates of the snapshot");
+                    tried.borrow_mut().push(secret);
+                    if Some(secret) == accepted {
+                        return Ok(secret);
+                    }
+                    Err(std::io::Error::other(format!("rejected by secret {secret}")))
+                })
+            };
+
+            assert_eq!(try_secrets(Some(0)).expect("signing secret should match"), 0);
+            assert_eq!(*tried.borrow(), [0]);
+            assert_eq!(try_secrets(Some(1)).expect("accept-only secret should match"), 1);
+            assert_eq!(*tried.borrow(), [0, 1]);
+            let err = try_secrets(None).expect_err("no secret matches");
+            assert_eq!(err.to_string(), "rejected by secret 0");
+            assert_eq!(*tried.borrow(), [0, 1, 2]);
+
+            let no_secret: [&str; 0] = [];
+            assert!(
+                RpcHmacTemplateSnapshot::from_secrets(&no_secret).is_err(),
+                "an empty secret list must fail closed"
+            );
+        }
+
+        #[test]
+        fn test_secrets_list_the_signing_secret_first() {
+            with_test_rpc_secrets(&[SIGNING, ACCEPT_ONLY], || {
+                assert_eq!(get_shared_secret().expect("signing secret"), SIGNING);
+                assert_eq!(get_verification_secrets().expect("verification secrets"), [SIGNING, ACCEPT_ONLY]);
+                assert_eq!(accepted_rpc_hmac_templates().expect("templates").accept_only.len(), 1);
+            });
+            with_test_rpc_secrets(&[SIGNING], || {
+                assert!(accepted_rpc_hmac_templates().expect("templates").accept_only.is_empty());
+            });
+            with_test_rpc_secrets(&[], || {
+                assert!(get_shared_secret().is_err());
+                assert!(get_verification_secrets().is_err());
+                assert!(accepted_rpc_hmac_templates().is_err());
+                assert!(shared_rpc_hmac_templates().is_err());
+            });
+        }
+
+        #[test]
+        fn process_templates_are_one_snapshot_that_test_secrets_do_not_replace() {
+            ensure_test_rpc_secret();
+            let process = accepted_rpc_hmac_templates().expect("process templates");
+            assert!(std::ptr::eq(process, accepted_rpc_hmac_templates().expect("process templates")));
+            assert!(std::ptr::eq(&process.signing, shared_rpc_hmac_templates().expect("signing templates")));
+            assert!(process.accept_only.is_empty(), "an explicitly set secret has no accept-only secret");
+
+            with_test_rpc_secrets(&[SIGNING, ACCEPT_ONLY], || {
+                let node = accepted_rpc_hmac_templates().expect("test node templates");
+                assert!(!std::ptr::eq(process, node));
+                assert!(std::ptr::eq(&node.signing, shared_rpc_hmac_templates().expect("signing templates")));
+            });
+            assert!(std::ptr::eq(process, accepted_rpc_hmac_templates().expect("process templates")));
+        }
+
+        #[test]
+        fn cached_legacy_grpc_stamp_belongs_to_the_secret_that_signed_it() {
+            let timestamp = 1_700_000_000;
+            let signing = SharedRpcHmacTemplates::from_secret(SIGNING).expect("templates");
+            let (_, signature) = tonic_legacy_stamp(&signing, timestamp, false).expect("stamp");
+            assert_eq!(
+                signature,
+                generate_signature(SIGNING, TONIC_RPC_PREFIX, &Method::GET, timestamp, false).as_str()
+            );
+            assert!(signing.tonic_legacy_stamps[0].read().is_some(), "the stamp is cached with its secret");
+            assert_eq!(tonic_legacy_stamp(&signing, timestamp, false).expect("cached stamp").1, signature);
+
+            // Another secret in the same second never serves that signature.
+            let other = SharedRpcHmacTemplates::from_secret(ACCEPT_ONLY).expect("templates");
+            let (_, other_signature) = tonic_legacy_stamp(&other, timestamp, false).expect("stamp");
+            assert_eq!(
+                other_signature,
+                generate_signature(ACCEPT_ONLY, TONIC_RPC_PREFIX, &Method::GET, timestamp, false).as_str()
+            );
+        }
+
+        #[test]
+        fn http_request_signature_accepts_signing_and_accept_only_secrets() {
+            let url = "http://node-a:9000/rustfs/rpc/read_file_stream?disk=disk-a&volume=bucket&path=object";
+            assert_accepts_signing_and_accept_only_secrets(
+                || gen_signature_headers(url, &Method::GET).expect("signature headers should build"),
+                |headers| verify_rpc_signature(url, &Method::GET, headers),
+                (ErrorKind::Other, "Invalid signature"),
+            );
+        }
+
+        #[test]
+        #[serial_test::serial(rpc_v1_fallback_counter)]
+        fn tonic_legacy_signature_accepts_signing_and_accept_only_secrets() {
+            let verify =
+                |headers: &HeaderMap| verify_tonic_rpc_signature_with_policy(AUDIENCE, PING_PATH, headers, false, false, false);
+            assert_accepts_signing_and_accept_only_secrets(
+                || legacy_only(gen_tonic_signature_headers(AUDIENCE, SERVICE, "Ping", None).expect("headers should build")),
+                verify,
+                (ErrorKind::Other, "Invalid signature"),
+            );
+
+            let fallbacks = || global_internode_metrics().snapshot().signature_v1_fallback_total;
+            let sign_as = |secret: &str| {
+                with_test_rpc_secrets(&[secret], || {
+                    legacy_only(gen_tonic_signature_headers(AUDIENCE, SERVICE, "Ping", None).expect("headers should build"))
+                })
+            };
+            let before = fallbacks();
+            with_test_rpc_secrets(&[SIGNING, ACCEPT_ONLY], || verify(&sign_as(ACCEPT_ONLY)))
+                .expect("accept-only legacy signature should verify");
+            assert_eq!(
+                fallbacks(),
+                before + 1,
+                "an accepted legacy request counts once, whichever secret matched"
+            );
+            with_test_rpc_secrets(&[SIGNING, ACCEPT_ONLY], || verify(&sign_as(UNRELATED)))
+                .expect_err("unrelated legacy signature must be rejected");
+            assert_eq!(fallbacks(), before + 1, "a rejected legacy request must not count as a fallback");
+        }
+
+        #[test]
+        fn tonic_v2_signature_accepts_signing_and_accept_only_secrets() {
+            for content_sha256 in [None, Some("a".repeat(64))] {
+                assert_accepts_signing_and_accept_only_secrets(
+                    || {
+                        gen_tonic_signature_headers(AUDIENCE, SERVICE, "Ping", content_sha256.as_deref())
+                            .expect("v2 headers should build")
+                    },
+                    |headers| verify_tonic_rpc_signature_with_policy(AUDIENCE, PING_PATH, headers, true, false, false),
+                    (ErrorKind::Other, "Invalid RPC v2 signature"),
+                );
+            }
+        }
+
+        #[test]
+        fn tonic_replay_scope_signature_accepts_signing_and_accept_only_secrets() {
+            for content_sha256 in [None, Some("b".repeat(64))] {
+                assert_accepts_signing_and_accept_only_secrets(
+                    || replay_scoped_headers(content_sha256.as_deref()),
+                    |headers| verify_tonic_rpc_signature_with_policy(AUDIENCE, PING_PATH, headers, true, true, false),
+                    (ErrorKind::Other, "Invalid RPC replay scope signature"),
+                );
+            }
+        }
+
+        #[test]
+        fn accept_only_v2_signature_is_single_use_and_a_rejected_secret_reserves_no_nonce() {
+            let digest = "c".repeat(64);
+            let verify = |headers: &HeaderMap| {
+                with_test_rpc_secrets(&[SIGNING, ACCEPT_ONLY], || {
+                    verify_tonic_rpc_signature_with_policy(AUDIENCE, PING_PATH, headers, true, false, false)
+                })
+            };
+            let headers = with_test_rpc_secrets(&[ACCEPT_ONLY], || {
+                gen_tonic_signature_headers(AUDIENCE, SERVICE, "Ping", Some(&digest)).expect("v2 headers should build")
+            });
+
+            // The same nonce under a secret that no candidate matches.
+            let mut forged = headers.clone();
+            let forged_signature = generate_signature_v2(
+                UNRELATED,
+                SignatureV2Scope {
+                    background: false,
+                    audience: AUDIENCE,
+                    service: SERVICE,
+                    rpc_method: "Ping",
+                    timestamp: header(&headers, TIMESTAMP_HEADER),
+                    nonce: header(&headers, RPC_NONCE_HEADER),
+                    content_sha256: &digest,
+                },
+            )
+            .expect("forged signature should build");
+            forged.insert(RPC_SIGNATURE_V2_HEADER, HeaderValue::from_str(&forged_signature).expect("header value"));
+            let rejected = verify(&forged).expect_err("a third secret must be rejected");
+            assert_eq!(rejected.to_string(), "Invalid RPC v2 signature");
+
+            verify(&headers).expect("the rejected attempt must not have reserved the nonce");
+            let replay = verify(&headers).expect_err("an accept-only signature must be single-use");
+            assert_eq!(replay.to_string(), "RPC request replay detected");
+        }
+
+        #[test]
+        fn accept_only_replay_scope_signature_is_single_use_and_a_rejected_secret_reserves_no_nonce() {
+            let digest = "d".repeat(64);
+            let verify = |headers: &HeaderMap| {
+                with_test_rpc_secrets(&[SIGNING, ACCEPT_ONLY], || {
+                    verify_tonic_rpc_signature_with_policy(AUDIENCE, PING_PATH, headers, true, true, false)
+                })
+            };
+            let headers = with_test_rpc_secrets(&[ACCEPT_ONLY], || replay_scoped_headers(Some(&digest)));
+
+            // The same replay-scope and compatibility nonces under a secret that no candidate matches.
+            let mut forged = headers.clone();
+            let forged_signature = generate_replay_scope_signature(
+                UNRELATED,
+                ReplayScope {
+                    background: false,
+                    audience: AUDIENCE,
+                    path: PING_PATH,
+                    timestamp: header(&headers, TIMESTAMP_HEADER),
+                    nonce: Uuid::parse_str(header(&headers, RPC_REPLAY_SCOPE_NONCE_HEADER)).expect("replay-scope nonce"),
+                    content_sha256: &digest,
+                    boot_epoch: tonic_rpc_boot_epoch(),
+                },
+            )
+            .expect("forged signature should build");
+            forged.insert(
+                RPC_REPLAY_SCOPE_SIGNATURE_HEADER,
+                HeaderValue::from_str(&forged_signature).expect("header value"),
+            );
+            let rejected = verify(&forged).expect_err("a third secret must be rejected");
+            assert_eq!(rejected.to_string(), "Invalid RPC replay scope signature");
+
+            verify(&headers).expect("the rejected attempt must not have reserved either nonce");
+            let replay = verify(&headers).expect_err("an accept-only signature must be single-use");
+            assert_eq!(replay.to_string(), "RPC request replay detected");
+
+            // The body-bound v2 nonce was consumed with the replay-scope nonce.
+            let mut downgraded = headers;
+            for name in [
+                RPC_REPLAY_SCOPE_VERSION_HEADER,
+                RPC_REPLAY_SCOPE_SIGNATURE_HEADER,
+                RPC_REPLAY_SCOPE_NONCE_HEADER,
+                RPC_BOOT_EPOCH_HEADER,
+            ] {
+                downgraded.remove(name);
+            }
+            let downgraded_replay = with_test_rpc_secrets(&[SIGNING, ACCEPT_ONLY], || {
+                verify_tonic_rpc_signature_with_policy(AUDIENCE, PING_PATH, &downgraded, true, false, false)
+            })
+            .expect_err("the compatibility nonce must be single-use too");
+            assert_eq!(downgraded_replay.to_string(), "RPC request replay detected");
+        }
+
+        #[test]
+        fn rejected_signature_is_logged_at_most_once_without_any_secret() {
+            let url = "http://node-a:9000/rustfs/rpc/read_file_stream?disk=disk-a";
+            let headers = with_test_rpc_secrets(&[UNRELATED], || {
+                gen_signature_headers(url, &Method::GET).expect("signature headers should build")
+            });
+            let logs = CapturedLogs::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::ERROR)
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .without_time()
+                .finish();
+
+            tracing::subscriber::with_default(subscriber, || {
+                with_test_rpc_secrets(&[SIGNING, ACCEPT_ONLY], || verify_rpc_signature(url, &Method::GET, &headers))
+                    .expect_err("a third secret must be rejected");
+            });
+
+            // `test_invalid_signature_log_contract_excludes_secrets` asserts that
+            // the rejection is logged; here it must not be logged per candidate.
+            let captured = logs.contents();
+            assert!(captured.matches("verify_rpc_signature: Invalid signature").count() <= 1);
+            for secret in [SIGNING, ACCEPT_ONLY, UNRELATED] {
+                assert!(!captured.contains(secret));
+            }
+        }
+
+        #[test]
+        fn response_proof_accepts_signing_and_accept_only_secrets() {
+            let body = b"canonical-response-body";
+            assert_accepts_signing_and_accept_only_secrets(
+                || sign_tonic_rpc_response_proof(body).expect("response proof should sign"),
+                |proof| verify_tonic_rpc_response_proof(body, proof),
+                (ErrorKind::Other, "Invalid RPC response proof"),
+            );
+        }
+
+        #[test]
+        fn boot_epoch_response_accepts_signing_and_accept_only_secrets() {
+            let challenge = Uuid::new_v4();
+            let sign = || tonic_boot_epoch_response_headers(AUDIENCE, challenge).expect("boot epoch response should sign");
+            let rejection = (ErrorKind::PermissionDenied, "Invalid RPC boot epoch proof");
+            assert_accepts_signing_and_accept_only_secrets(
+                sign,
+                |headers| {
+                    let boot_epoch = verify_tonic_boot_epoch_response(AUDIENCE, challenge, headers)?;
+                    assert_eq!(boot_epoch, tonic_rpc_boot_epoch());
+                    Ok(())
+                },
+                rejection,
+            );
+            assert_accepts_signing_and_accept_only_secrets(
+                sign,
+                |headers| {
+                    let peer = verify_tonic_peer_replay_capabilities_response(AUDIENCE, challenge, headers)?;
+                    assert_eq!(
+                        peer,
+                        AuthenticatedPeerReplayCapabilities {
+                            boot_epoch: tonic_rpc_boot_epoch(),
+                            dynamic_replay_cache: true,
+                        }
+                    );
+                    Ok(())
+                },
+                rejection,
+            );
+        }
+
+        #[test]
+        fn replay_cache_capability_proof_accepts_signing_and_accept_only_secrets() {
+            let challenge = Uuid::new_v4();
+            let boot_epoch = Uuid::new_v4();
+            // The boot-epoch proof and the capability proof are checked one
+            // after the other; sign them apart to reach the second check.
+            let response = |boot_epoch_secret: &str, capability_secret: &str| {
+                let boot_epoch_templates = SharedRpcHmacTemplates::from_secret(boot_epoch_secret).expect("templates");
+                let capability_templates = SharedRpcHmacTemplates::from_secret(capability_secret).expect("templates");
+                let mut headers = HeaderMap::new();
+                headers.insert(RPC_BOOT_EPOCH_HEADER, uuid_header_value(boot_epoch).expect("header value"));
+                headers.insert(
+                    RPC_BOOT_EPOCH_PROOF_HEADER,
+                    generate_boot_epoch_proof_header(&boot_epoch_templates, AUDIENCE, challenge, boot_epoch)
+                        .expect("boot epoch proof"),
+                );
+                headers.insert(
+                    RPC_REPLAY_CACHE_CAPABILITY_HEADER,
+                    HeaderValue::from_static(RPC_REPLAY_CACHE_CAPABILITY_V1),
+                );
+                headers.insert(
+                    RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER,
+                    generate_replay_cache_capability_proof_header(&capability_templates, AUDIENCE, challenge, boot_epoch)
+                        .expect("capability proof"),
+                );
+                headers
+            };
+            let verify = |secrets: &[&str], headers: &HeaderMap| {
+                with_test_rpc_secrets(secrets, || verify_tonic_peer_replay_capabilities_response(AUDIENCE, challenge, headers))
+            };
+            let authenticated = AuthenticatedPeerReplayCapabilities {
+                boot_epoch,
+                dynamic_replay_cache: true,
+            };
+            let rotating = [SIGNING, ACCEPT_ONLY];
+
+            assert_eq!(verify(&rotating, &response(SIGNING, SIGNING)).expect("signing secret"), authenticated);
+            assert_eq!(
+                verify(&rotating, &response(SIGNING, ACCEPT_ONLY)).expect("accept-only secret"),
+                authenticated
+            );
+            assert_eq!(
+                verify(&rotating, &response(ACCEPT_ONLY, ACCEPT_ONLY)).expect("accept-only secret for both proofs"),
+                authenticated
+            );
+            for (secrets, headers) in [
+                (&rotating[..], response(SIGNING, UNRELATED)),
+                (&[SIGNING][..], response(SIGNING, ACCEPT_ONLY)),
+            ] {
+                let err = verify(secrets, &headers).expect_err("capability proof under an unaccepted secret must be rejected");
+                assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+                assert_eq!(err.to_string(), "Invalid RPC replay cache capability proof");
+            }
+        }
+
+        #[test]
+        fn msgpack_manifest_capability_proof_accepts_signing_and_accept_only_secrets() {
+            let challenge = Uuid::new_v4();
+            let sign = || {
+                tonic_boot_epoch_response_headers_with_msgpack_capability(AUDIENCE, challenge, true)
+                    .expect("msgpack capability response should sign")
+            };
+            let authenticated = AuthenticatedPeerMsgpackCapabilities {
+                boot_epoch: tonic_rpc_boot_epoch(),
+                msgpack_compat_manifest: true,
+            };
+            assert_accepts_signing_and_accept_only_secrets(
+                sign,
+                |headers| {
+                    let peer = verify_tonic_peer_msgpack_capability_for_authenticated_epoch(
+                        AUDIENCE,
+                        challenge,
+                        tonic_rpc_boot_epoch(),
+                        headers,
+                    )?;
+                    assert_eq!(peer, authenticated);
+                    Ok(())
+                },
+                (ErrorKind::PermissionDenied, "Invalid RPC msgpack manifest capability proof"),
+            );
+            assert_accepts_signing_and_accept_only_secrets(
+                sign,
+                |headers| {
+                    assert_eq!(
+                        verify_tonic_peer_msgpack_capabilities_response(AUDIENCE, challenge, headers)?,
+                        authenticated
+                    );
+                    Ok(())
+                },
+                (ErrorKind::PermissionDenied, "Invalid RPC boot epoch proof"),
+            );
+        }
+
+        #[test]
+        fn capability_bitset_proof_accepts_signing_and_accept_only_secrets() {
+            let challenge = Uuid::new_v4();
+            let sign = || {
+                tonic_boot_epoch_response_headers_with_capabilities(AUDIENCE, challenge, false, Some(capability_bitset()))
+                    .expect("capability bitset response should sign")
+            };
+            let advertised = capability_bitset();
+            let authenticated = PeerCapabilityBitsetObservation::Supported(AuthenticatedPeerCapabilityBitset {
+                boot_epoch: tonic_rpc_boot_epoch(),
+                bitset_version: advertised.bitset_version,
+                supported_reader_bits: advertised.supported_reader_bits,
+                active_writer_bits: advertised.active_writer_bits,
+            });
+            assert_accepts_signing_and_accept_only_secrets(
+                sign,
+                |headers| {
+                    let peer = verify_tonic_peer_capability_bitset_for_authenticated_epoch(
+                        AUDIENCE,
+                        challenge,
+                        tonic_rpc_boot_epoch(),
+                        TOPOLOGY,
+                        headers,
+                    )?;
+                    assert_eq!(peer, authenticated);
+                    Ok(())
+                },
+                (ErrorKind::PermissionDenied, "Invalid RPC capability bitset proof"),
+            );
+            assert_accepts_signing_and_accept_only_secrets(
+                sign,
+                |headers| {
+                    let peer = verify_tonic_peer_capability_bitset_response(AUDIENCE, challenge, TOPOLOGY, headers)?;
+                    assert_eq!(peer, authenticated);
+                    Ok(())
+                },
+                (ErrorKind::PermissionDenied, "Invalid RPC boot epoch proof"),
+            );
+        }
+
+        #[test]
+        fn put_file_auth_trailer_accepts_signing_and_accept_only_secrets() {
+            let nonce = Uuid::new_v4();
+            let url = format!("/rustfs/rpc/put_file_stream?disk=disk-a&volume=bucket&path=object&put_file_nonce={nonce}");
+            let body_sha256 = hex_simd::encode_to_string(Sha256::digest(b"hello world"), hex_simd::AsciiCase::Lower);
+            assert_accepts_signing_and_accept_only_secrets(
+                || build_put_file_auth_trailer(&url, &Method::PUT, nonce, &body_sha256).expect("trailer should build"),
+                |trailer| {
+                    assert_eq!(verify_put_file_auth_trailer(&url, &Method::PUT, nonce, trailer)?, body_sha256);
+                    Ok(())
+                },
+                (ErrorKind::Other, "Invalid put_file auth trailer"),
+            );
+        }
+
+        #[test]
+        fn put_file_capability_accepts_signing_and_accept_only_secrets() {
+            let challenge = Uuid::new_v4();
+            let server_epoch = Uuid::new_v4();
+            assert_accepts_signing_and_accept_only_secrets(
+                || sign_put_file_capability(challenge, server_epoch, PUT_FILE_CAPABILITY_VERSION).expect("proof should sign"),
+                |proof| verify_put_file_capability(challenge, server_epoch, PUT_FILE_CAPABILITY_VERSION, proof),
+                (ErrorKind::PermissionDenied, "Invalid put_file capability proof"),
+            );
+        }
+
+        #[test]
+        fn namespace_scanner_capability_accepts_signing_and_accept_only_secrets() {
+            let challenge = Uuid::new_v4();
+            let server_epoch = Uuid::new_v4();
+            let rejection = (ErrorKind::PermissionDenied, "Invalid namespace scanner capability proof");
+            assert_accepts_signing_and_accept_only_secrets(
+                || sign_ns_scanner_capability(challenge, server_epoch).expect("proof should sign"),
+                |proof| verify_ns_scanner_capability(challenge, server_epoch, proof),
+                rejection,
+            );
+            assert_accepts_signing_and_accept_only_secrets(
+                || sign_ns_scanner_capability_with_tier_registry_generation(challenge, server_epoch, true).expect("proof"),
+                |proof| verify_ns_scanner_capability_with_tier_registry_generation(challenge, server_epoch, proof, true),
+                rejection,
+            );
+            assert_accepts_signing_and_accept_only_secrets(
+                || sign_ns_scanner_capability_with_checkpoint_coverage(challenge, server_epoch, true, true).expect("proof"),
+                |proof| verify_ns_scanner_capability_with_checkpoint_coverage(challenge, server_epoch, proof, true, true),
+                rejection,
+            );
+            assert_accepts_signing_and_accept_only_secrets(
+                || sign_ns_scanner_capability_with_durable_progress(challenge, server_epoch, true, true, true).expect("proof"),
+                |proof| verify_ns_scanner_capability_with_durable_progress(challenge, server_epoch, proof, true, true, true),
+                rejection,
+            );
+            assert_accepts_signing_and_accept_only_secrets(
+                || {
+                    sign_ns_scanner_capability_with_usage_capabilities(challenge, server_epoch, true, true, true, true)
+                        .expect("proof should sign")
+                },
+                |proof| {
+                    verify_ns_scanner_capability_with_usage_capabilities(challenge, server_epoch, proof, true, true, true, true)
+                },
+                rejection,
+            );
+        }
+
+        #[test]
+        fn namespace_scanner_extension_capabilities_accept_signing_and_accept_only_secrets() {
+            let challenge = Uuid::new_v4();
+            let server_epoch = Uuid::new_v4();
+            assert_accepts_signing_and_accept_only_secrets(
+                || sign_ns_scanner_usage_watch_capability(challenge, server_epoch).expect("proof should sign"),
+                |proof| verify_ns_scanner_usage_watch_capability(challenge, server_epoch, proof),
+                (ErrorKind::Other, "Invalid namespace scanner usage watch capability proof"),
+            );
+            assert_accepts_signing_and_accept_only_secrets(
+                || sign_ns_scanner_tier_registry_preflight_capability(challenge, server_epoch).expect("proof should sign"),
+                |proof| verify_ns_scanner_tier_registry_preflight_capability(challenge, server_epoch, proof),
+                (ErrorKind::Other, "Invalid namespace scanner tier registry preflight capability proof"),
+            );
+        }
+
+        #[test]
+        fn stream_template_frames_accept_signing_and_accept_only_secrets() {
+            let nonce = Uuid::new_v4();
+            let payload = b"erasure-shard-bytes";
+            let digest = [7u8; 32];
+            let data_header = || {
+                stream_template(nonce)
+                    .and_then(|template| template.encode_data_header(3, payload))
+                    .expect("data header should sign")
+            };
+            let data_rejection = (ErrorKind::PermissionDenied, "invalid authenticated internode stream data frame MAC");
+            let eof_rejection = (ErrorKind::PermissionDenied, "invalid authenticated internode stream EOF frame MAC");
+
+            assert_accepts_signing_and_accept_only_secrets(
+                data_header,
+                |header| stream_template(nonce)?.verify_data_frame(3, header, payload),
+                data_rejection,
+            );
+            // A chunked transport feeds the payload piece by piece, once per secret that is tried.
+            assert_accepts_signing_and_accept_only_secrets(
+                data_header,
+                |header| {
+                    stream_template(nonce)?.verify_data_frame_payload(3, header, payload.len(), |mac| {
+                        for piece in payload.chunks(5) {
+                            mac.update(piece);
+                        }
+                    })
+                },
+                data_rejection,
+            );
+            assert_accepts_signing_and_accept_only_secrets(
+                || {
+                    stream_template(nonce)
+                        .expect("template should build")
+                        .encode_eof_frame(4, 19, &digest)
+                },
+                |frame| stream_template(nonce)?.verify_eof_frame(4, 19, &digest, frame),
+                eof_rejection,
+            );
+            for version in [StreamAuthVersion::V1, StreamAuthVersion::V2] {
+                assert_accepts_signing_and_accept_only_secrets(
+                    || {
+                        stream_template(nonce)
+                            .expect("template should build")
+                            .encode_eof_frame_for_version(version, 4, 19, &digest)
+                    },
+                    |frame| stream_template(nonce)?.verify_eof_frame_for_version(version, 4, 19, &digest, frame),
+                    eof_rejection,
+                );
+            }
+        }
+
+        #[test]
+        fn stream_template_keeps_the_secrets_it_was_built_with() {
+            let nonce = Uuid::new_v4();
+            let payload = b"erasure-shard-bytes";
+            let template_of = |secrets: &[&str]| with_test_rpc_secrets(secrets, || stream_template(nonce)).expect("template");
+            let open_stream = template_of(&[SIGNING, ACCEPT_ONLY]);
+            let received = template_of(&[ACCEPT_ONLY]).encode_data_header(0, payload).expect("header");
+
+            // The secrets of the node no longer matter to a template that is already built.
+            with_test_rpc_secrets(&[UNRELATED], || {
+                open_stream
+                    .verify_data_frame(0, &received, payload)
+                    .expect("frames verify with the secrets copied when the template was built");
+                let sent = open_stream.encode_data_header(1, payload).expect("header");
+                template_of(&[SIGNING])
+                    .verify_data_frame(1, &sent, payload)
+                    .expect("frames are signed with the signing secret copied when the template was built");
+            });
+        }
+
+        #[test]
+        fn stateless_stream_frames_accept_signing_and_accept_only_secrets() {
+            let nonce = Uuid::new_v4();
+            let payload = b"erasure-shard-bytes";
+            let digest = [9u8; 32];
+            assert_accepts_signing_and_accept_only_secrets(
+                || encode_stream_auth_data_frame(STREAM_DOMAIN, STREAM_URL, &Method::GET, nonce, 5, payload).expect("frame"),
+                |frame| {
+                    let (header, body) = frame.split_at(STREAM_RESPONSE_DATA_HEADER_LEN);
+                    let header = header.try_into().expect("data frame header");
+                    verify_stream_auth_data_frame(STREAM_DOMAIN, STREAM_URL, &Method::GET, nonce, 5, header, body)
+                },
+                (ErrorKind::PermissionDenied, "invalid authenticated internode stream data frame MAC"),
+            );
+            assert_accepts_signing_and_accept_only_secrets(
+                || {
+                    encode_stream_auth_eof_frame(STREAM_DOMAIN, STREAM_URL, &Method::GET, nonce, 6, 19, &digest)
+                        .expect("EOF frame")
+                },
+                |frame| verify_stream_auth_eof_frame(STREAM_DOMAIN, STREAM_URL, &Method::GET, nonce, 6, 19, &digest, frame),
+                (ErrorKind::PermissionDenied, "invalid authenticated internode stream EOF frame MAC"),
+            );
+        }
+
+        #[test]
+        fn sealed_hmac_stream_accepts_signing_and_accept_only_secrets() {
+            let nonce = Uuid::new_v4();
+            let payload = b"erasure-shard-bytes";
+            for version in [StreamAuthVersion::V1, StreamAuthVersion::V2] {
+                let version = StreamResponseAuthVersion::Hmac(version);
+                assert_accepts_signing_and_accept_only_secrets(
+                    || {
+                        let mut sealer = StreamResponseAuthSealer::new(version, STREAM_DOMAIN, STREAM_URL, &Method::GET, nonce)
+                            .expect("sealer should build");
+                        let (header, _) = sealer.encode_data_header(0, payload).expect("data header");
+                        let eof = sealer.encode_eof_frame(1, payload.len() as u64).expect("EOF frame");
+                        (header, eof)
+                    },
+                    |(header, eof)| {
+                        let mut verifier =
+                            StreamResponseAuthVerifier::new(version, STREAM_DOMAIN, STREAM_URL, &Method::GET, nonce)?;
+                        verifier.verify_data_frame(0, header, payload)?;
+                        verifier.verify_eof_frame(1, payload.len() as u64, eof)
+                    },
+                    (ErrorKind::PermissionDenied, "invalid authenticated internode stream data frame MAC"),
+                );
+            }
+        }
+
+        // There is no production verifier for the GMAC stream: the sealer serves peers of an
+        // earlier release, which hold one secret. Its key must come from the signing secret.
+        #[test]
+        fn derived_stream_keys_use_the_signing_secret_only() {
+            let nonce = Uuid::new_v4();
+            let gmac_key = |secrets: &[&str]| {
+                with_test_rpc_secrets(secrets, || derive_stream_v2_key(STREAM_DOMAIN, STREAM_URL, &Method::GET, nonce))
+                    .expect("stream key")
+            };
+            assert_eq!(gmac_key(&[SIGNING, ACCEPT_ONLY]), gmac_key(&[SIGNING]));
+            assert_ne!(gmac_key(&[SIGNING, ACCEPT_ONLY]), gmac_key(&[ACCEPT_ONLY]));
+
+            #[cfg(feature = "internode-transport")]
+            {
+                let auth = ExternalStreamAuth { peers: Arc::default() };
+                let transfer_key =
+                    |secrets: &[&str]| with_test_rpc_secrets(secrets, || auth.transfer_key(&[1; 32])).expect("transfer key");
+                assert_eq!(transfer_key(&[SIGNING, ACCEPT_ONLY]), transfer_key(&[SIGNING]));
+                assert_ne!(transfer_key(&[SIGNING, ACCEPT_ONLY]), transfer_key(&[ACCEPT_ONLY]));
+            }
+        }
+
+        #[test]
+        fn scope_is_rejected_before_any_secret_is_resolved() {
+            let epoch = Uuid::new_v4();
+            with_test_rpc_secrets(&[], || {
+                for err in [
+                    verify_put_file_capability(Uuid::nil(), epoch, PUT_FILE_CAPABILITY_VERSION, &[0; 32]).expect_err("scope"),
+                    sign_put_file_capability(Uuid::nil(), epoch, PUT_FILE_CAPABILITY_VERSION).expect_err("scope"),
+                ] {
+                    assert_eq!(err.to_string(), "Invalid put_file capability scope");
+                }
+                for err in [
+                    verify_ns_scanner_usage_watch_capability(Uuid::nil(), epoch, &[0; 32]).expect_err("scope"),
+                    sign_ns_scanner_usage_watch_capability(Uuid::nil(), epoch).expect_err("scope"),
+                    verify_ns_scanner_tier_registry_preflight_capability(epoch, Uuid::nil(), &[0; 32]).expect_err("scope"),
+                    sign_ns_scanner_tier_registry_preflight_capability(epoch, Uuid::nil()).expect_err("scope"),
+                ] {
+                    assert_eq!(err.to_string(), "Invalid namespace scanner capability scope");
+                }
+
+                let err = stream_template(Uuid::nil()).map(drop).expect_err("scope");
+                assert_eq!(err.to_string(), "Invalid stream response auth nonce");
+            });
         }
     }
 }
