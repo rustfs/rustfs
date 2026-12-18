@@ -13,7 +13,11 @@ The server persists an inactive catalog entry before clearing the bucket marker.
 
 ## Enable A Table Catalog
 
-A signed `PUT /iceberg/v1/buckets/{warehouse}`, or creating a table bucket, turns a bucket into a table bucket. Writes into ordinary buckets do not take the table-bucket publication fence; each server instead waits for the ordinary writes it admitted before it saw the table marker. Enablement therefore needs every server to acknowledge a bucket metadata reload: while any server is unreachable, or an ordinary write into the bucket runs past the object lock acquire timeout, it fails with `503 ServiceUnavailable` and can be retried once the cluster is whole. Do not enable table buckets during a rolling upgrade from a release that fences every write: an older server enabling a bucket does not wait for writes admitted by upgraded servers.
+A signed `PUT /iceberg/v1/buckets/{warehouse}`, or creating a table bucket, turns a bucket into a table bucket. The server first records the catalog entry as enabling and publishes the table marker, so from then on every write into the bucket is a table-bucket write. Writes into ordinary buckets do not take the table-bucket publication fence, so each server then waits for the ordinary writes it admitted before it saw the marker, and the catalog entry becomes active only after every server has confirmed this through a bucket metadata reload.
+
+If an ordinary write runs past the object lock acquire timeout, or a server is unreachable, the request returns `202 Accepted` with `enablement-pending: true`. The bucket is already protected, and new writes are not delayed. Namespace and table operations return `503 ServiceUnavailable` until enablement finishes. Any later enable request or catalog operation on the bucket finishes it once the earlier writes have completed and every server responds. To cancel a pending enablement, disable the bucket; deleting a table bucket requires a finished enablement.
+
+Do not enable table buckets during a rolling upgrade from a release that fences every write: an older server enabling a bucket does not wait for writes admitted by upgraded servers. Older servers reject an enabling catalog entry, so their catalog requests for that bucket fail until enablement finishes.
 
 ## Clean Up Deleted Empty Tables
 

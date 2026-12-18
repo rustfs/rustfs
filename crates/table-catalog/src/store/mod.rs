@@ -187,6 +187,23 @@ pub trait TableCatalogStore: Send + Sync {
         ))
     }
 
+    /// Turns an `Enabling` table-bucket entry `Active`. Returns whether the entry is now active:
+    /// `false` when it is missing or was retired in the meantime.
+    async fn activate_enabling_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<bool> {
+        let Some(mut entry) = self.get_table_bucket(table_bucket).await? else {
+            return Ok(false);
+        };
+        match entry.state {
+            TableCatalogEntryState::Active => Ok(true),
+            TableCatalogEntryState::Enabling => {
+                entry.state = TableCatalogEntryState::Active;
+                self.put_table_bucket(entry).await?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Persists an inactive entry only when no namespace or retained resource exists,
     /// without acquiring any `rest-idempotency` lock while catalog or publication fences
     /// remain held by the caller.
@@ -1875,6 +1892,12 @@ where
     async fn ensure_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
         match self {
             Self::ObjectBacked(store) => store.ensure_table_bucket(entry).await,
+        }
+    }
+
+    async fn activate_enabling_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<bool> {
+        match self {
+            Self::ObjectBacked(store) => store.activate_enabling_table_bucket(table_bucket).await,
         }
     }
 

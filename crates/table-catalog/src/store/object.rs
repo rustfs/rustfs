@@ -3131,7 +3131,9 @@ where
                             }
                             &mut deleted
                         }
-                        TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting => {
+                        TableCatalogEntryState::Renaming
+                        | TableCatalogEntryState::Deleting
+                        | TableCatalogEntryState::Enabling => {
                             unreachable!("transient indexes are rejected above")
                         }
                     };
@@ -5547,6 +5549,34 @@ where
             _guard.write_commit_guards(),
         )
         .await
+    }
+
+    async fn activate_enabling_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<bool> {
+        let _registry_guard = self.acquire_table_bucket_registry_write_permit().await?;
+        let _migration_guard = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
+        let object = self.paths.table_bucket_entry_path(table_bucket);
+        // Disablement retires the entry under this same lock, so a cancelled enablement stays
+        // retired.
+        let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?;
+        let Some((mut entry, etag)) = self.read_table_bucket_with_etag_unlocked(table_bucket).await? else {
+            return Ok(false);
+        };
+        match entry.state {
+            TableCatalogEntryState::Active => return Ok(true),
+            TableCatalogEntryState::Enabling => {}
+            _ => return Ok(false),
+        }
+        entry.state = TableCatalogEntryState::Active;
+        entry.updated_at = Some(next_table_catalog_update_time(entry.updated_at.as_deref()));
+        self.write_entry_unlocked(
+            self.catalog_bucket(),
+            &object,
+            &entry,
+            TableCatalogPutPrecondition::IfMatch(etag),
+            _guard.write_commit_guards(),
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn retire_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {

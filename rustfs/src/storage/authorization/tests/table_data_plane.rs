@@ -366,13 +366,13 @@ async fn anonymous_writable_bucket(store: &Arc<crate::storage::storage_api::ECSt
     let policy_json = format!(
         r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:GetObject","s3:PutObject"],"Resource":["arn:aws:s3:::{bucket}/*"]}}]}}"#
     );
-    let mut metadata = (*crate::storage::get_bucket_metadata(&bucket)
-        .await
-        .expect("new bucket metadata should be cached"))
-    .clone();
-    metadata.policy_config = Some(serde_json::from_str(&policy_json).expect("test bucket policy should parse"));
-    metadata.policy_config_json = policy_json.into_bytes();
-    crate::storage::storage_api::set_bucket_metadata(bucket.clone(), metadata)
+    // Persist the policy: table-bucket enablement rewrites the bucket metadata from disk.
+    store
+        .update_bucket_metadata_config(
+            &bucket,
+            crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG,
+            policy_json.into_bytes(),
+        )
         .await
         .expect("test bucket policy should be published");
     bucket
@@ -522,7 +522,7 @@ async fn table_bucket_enablement_waits_for_ordinary_writes_admitted_before_the_m
             &enable_bucket,
         )
         .await
-        .map(|response| response.enabled)
+        .map(|response| (response.enabled, response.enablement_pending))
     });
 
     // Enablement writes the marker, then waits for the admitted write to publish.
@@ -536,8 +536,22 @@ async fn table_bucket_enablement_waits_for_ordinary_writes_admitted_before_the_m
     wait_for_queued_drain(&bucket).await;
     assert!(
         !enable.is_finished(),
-        "enablement must not release its fence while an ordinary-bucket write is in flight"
+        "enablement must not finish while an ordinary-bucket write is in flight"
     );
+
+    // A new write does not queue behind the drain: it sees the marker and takes the
+    // table-bucket path, which enablement no longer holds while it drains.
+    let mut during = request(Method::POST).req_info().server_context(&server_ctx).build();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        authorize_complete_multipart_upload(&mut during, &server_ctx, &bucket, "object", false),
+    )
+    .await
+    .expect("a write admitted after the marker must not wait for the drain")
+    .expect_err("the table bucket should deny anonymous writes");
+    assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+    assert_eq!(retained_bucket_fences(during.table_publication_guards(), &bucket), (false, true));
+    drop(during);
 
     // The in-flight request keeps its ordinary admission instead of queueing behind the
     // enablement that is waiting for it.
@@ -551,22 +565,159 @@ async fn table_bucket_enablement_waits_for_ordinary_writes_admitted_before_the_m
     assert_eq!(retained_bucket_fences(inflight.table_publication_guards(), &bucket), (true, false));
 
     drop(inflight);
-    let enabled = tokio::time::timeout(std::time::Duration::from_secs(5), enable)
+    let (enabled, pending) = tokio::time::timeout(std::time::Duration::from_secs(5), enable)
         .await
         .expect("enablement should finish once the ordinary write publishes")
         .expect("enablement task should join")
         .expect("enablement should succeed");
     assert!(enabled);
+    assert!(!pending, "enablement should complete once the ordinary write publishes");
 
-    // Nothing is admitted as an ordinary-bucket write once enablement has finished.
+    // Nothing is admitted as an ordinary-bucket write once enablement has finished. The key
+    // belongs to no table, so the bucket policy may still allow the write, under the fence.
     let mut after = request(Method::POST).req_info().server_context(&server_ctx).build();
-    let err = authorize_complete_multipart_upload(&mut after, &server_ctx, &bucket, "object", false)
+    let _ = authorize_complete_multipart_upload(&mut after, &server_ctx, &bucket, "object", false).await;
+    assert_eq!(
+        retained_bucket_fences(after.table_publication_guards(), &bucket),
+        (false, true),
+        "a write after enablement must take the table-bucket fence, not the ordinary-bucket gate"
+    );
+}
+
+fn table_catalog_for(
+    store: &Arc<crate::storage::storage_api::ECStore>,
+) -> (
+    crate::table_catalog::ObjectTableCatalogStore<
+        crate::table_catalog::EcStoreTableCatalogObjectBackend<crate::storage::storage_api::ECStore>,
+    >,
+    crate::app::table_usecase::publication::TableCommitObjectBackend<
+        crate::table_catalog::EcStoreTableCatalogObjectBackend<crate::storage::storage_api::ECStore>,
+    >,
+) {
+    let backend = crate::table_catalog::EcStoreTableCatalogObjectBackend::new(Arc::clone(store));
+    (
+        crate::table_catalog::ObjectTableCatalogStore::new(backend.clone()),
+        crate::app::table_usecase::publication::TableCommitObjectBackend::preauthorized(backend),
+    )
+}
+
+async fn table_bucket_entry_state(
+    catalog: &impl crate::table_catalog::TableCatalogStore,
+    bucket: &str,
+) -> Option<crate::table_catalog::TableCatalogEntryState> {
+    catalog
+        .get_table_bucket(bucket)
         .await
-        .expect_err("the table bucket should deny anonymous writes");
-    assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
-    assert!(
-        !retained_bucket_fences(after.table_publication_guards(), &bucket).0,
-        "a write after enablement must not be admitted as an ordinary-bucket write"
+        .expect("read table bucket entry")
+        .map(|entry| entry.state)
+}
+
+#[tokio::test]
+#[serial]
+async fn table_bucket_enablement_stays_pending_until_ordinary_writes_finish() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let server_ctx = server_context(Arc::clone(&store));
+    let bucket = anonymous_writable_bucket(&store, "enable-pending").await;
+    let (catalog, publication) = table_catalog_for(&store);
+    let mut inflight = request(Method::POST).req_info().server_context(&server_ctx).build();
+    authorize_complete_multipart_upload(&mut inflight, &server_ctx, &bucket, "object", false)
+        .await
+        .expect("the in-flight write should be admitted into the ordinary bucket");
+
+    // The write outlives the drain: enablement reports a pending enablement instead of failing.
+    let response =
+        crate::app::table_usecase::bucket_config::enable_table_bucket_response(&catalog, &publication, store.as_ref(), &bucket)
+            .await
+            .expect("an unfinished drain leaves enablement pending, not failed");
+    assert!(response.enabled && response.enablement_pending);
+    assert!(store.table_bucket_enabled(&bucket).await.expect("read table marker"));
+    assert_eq!(
+        table_bucket_entry_state(&catalog, &bucket).await,
+        Some(crate::table_catalog::TableCatalogEntryState::Enabling)
+    );
+
+    // The catalog cannot be used while a write admitted as ordinary may still publish.
+    let err = crate::app::table_usecase::bucket_config::ensure_table_bucket_entry(&catalog, &bucket, true)
+        .await
+        .expect_err("a pending table bucket must not activate its catalog");
+    assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+    assert_eq!(
+        table_bucket_entry_state(&catalog, &bucket).await,
+        Some(crate::table_catalog::TableCatalogEntryState::Enabling)
+    );
+
+    // Once the write publishes, the next catalog operation finishes enablement.
+    drop(inflight);
+    crate::app::table_usecase::bucket_config::ensure_table_bucket_entry(&catalog, &bucket, true)
+        .await
+        .expect("the catalog operation should finish enablement");
+    assert_eq!(
+        table_bucket_entry_state(&catalog, &bucket).await,
+        Some(crate::table_catalog::TableCatalogEntryState::Active)
+    );
+    let response = crate::app::table_usecase::bucket_config::table_bucket_response(&catalog, &bucket, true)
+        .await
+        .expect("read table bucket");
+    assert!(response.enabled && !response.enablement_pending);
+}
+
+#[tokio::test]
+#[serial]
+async fn disabling_a_pending_table_bucket_cancels_its_enablement() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let server_ctx = server_context(Arc::clone(&store));
+    let bucket = anonymous_writable_bucket(&store, "enable-cancel").await;
+    let (catalog, publication) = table_catalog_for(&store);
+    let mut inflight = request(Method::POST).req_info().server_context(&server_ctx).build();
+    authorize_complete_multipart_upload(&mut inflight, &server_ctx, &bucket, "object", false)
+        .await
+        .expect("the in-flight write should be admitted into the ordinary bucket");
+    let response =
+        crate::app::table_usecase::bucket_config::enable_table_bucket_response(&catalog, &publication, store.as_ref(), &bucket)
+            .await
+            .expect("an unfinished drain leaves enablement pending");
+    assert!(response.enablement_pending);
+
+    // A failed delete reactivates its entry without a drain, so delete refuses a pending bucket.
+    // A publication fence serves one request.
+    let (_, delete_publication) = table_catalog_for(&store);
+    let err = crate::app::table_usecase::bucket_config::retire_table_bucket_entry_for_delete(
+        &catalog,
+        &delete_publication,
+        store.as_ref(),
+        &bucket,
+    )
+    .await
+    .expect_err("delete must refuse a pending table bucket");
+    assert!(err.to_string().contains("still being enabled"), "{err}");
+
+    let (_, disable_publication) = table_catalog_for(&store);
+    let response = crate::app::table_usecase::bucket_config::disable_table_bucket_response(
+        &catalog,
+        &disable_publication,
+        store.as_ref(),
+        &bucket,
+    )
+    .await
+    .expect("disabling a pending table bucket cancels its enablement");
+    assert!(!response.enabled);
+    assert!(!store.table_bucket_enabled(&bucket).await.expect("read table marker"));
+    assert_eq!(
+        table_bucket_entry_state(&catalog, &bucket).await,
+        Some(crate::table_catalog::TableCatalogEntryState::Deleted)
+    );
+
+    // Finishing the drain later does not bring the cancelled enablement back.
+    drop(inflight);
+    assert!(matches!(
+        crate::app::table_usecase::bucket_config::complete_table_bucket_enablement(&catalog, &bucket)
+            .await
+            .expect("completion reads the entry"),
+        crate::app::table_usecase::bucket_config::TableBucketEnablement::Inactive
+    ));
+    assert_eq!(
+        table_bucket_entry_state(&catalog, &bucket).await,
+        Some(crate::table_catalog::TableCatalogEntryState::Deleted)
     );
 }
 

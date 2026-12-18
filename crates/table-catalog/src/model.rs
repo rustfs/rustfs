@@ -46,6 +46,10 @@ pub enum TableCatalogEntryState {
     Renaming,
     Deleting,
     Deleted,
+    /// A table bucket whose marker may be published while writes admitted as ordinary-bucket
+    /// writes are still in flight. Only table-bucket entries use it, and older readers reject
+    /// the unknown state, so the catalog stays unusable until enablement completes.
+    Enabling,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

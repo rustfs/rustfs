@@ -1252,37 +1252,48 @@ fn table_catalog_admin_operation_result_labels_are_stable() {
 }
 
 #[test]
-fn enable_table_bucket_response_fences_before_marker_and_catalog_entry() {
+fn enable_table_bucket_response_publishes_the_marker_behind_an_enabling_entry() {
     let src = table_usecase_source();
-    assert!(
-        function_block(&src, "fn enable_table_bucket_response")
-            .contains("enable_table_bucket_entry(store, publication, object_store, bucket, true)"),
-        "enable should drain ordinary-bucket writes"
-    );
-    let block = function_block(&src, "fn enable_table_bucket_entry");
+    let enable = function_block(&src, "fn enable_table_bucket_response");
+    let begin = enable
+        .find("begin_table_bucket_enablement(store, publication, object_store, bucket).await?;")
+        .expect("enable should publish the marker first");
+    let complete = enable
+        .find("complete_table_bucket_enablement(store, bucket).await?;")
+        .expect("enable should try to finish enablement");
+    assert!(begin < complete, "enable should finish only after it published the marker");
+
+    let block = function_block(&src, "fn begin_table_bucket_enablement");
     let publication_fence = block
         .find("TableCommitPublication::begin_table_bucket(publication, bucket)")
         .expect("enable should acquire the table-bucket publication fence");
+    let enabling_entry = block
+        .find("entry.state = crate::table_catalog::TableCatalogEntryState::Enabling;")
+        .expect("enable should mark an existing entry as enabling");
+    let new_enabling_entry = block
+        .find(".ensure_table_bucket(enabling_table_bucket_entry(bucket))")
+        .expect("enable should store a new entry as enabling");
     let marker_write = block
-        .find("enable_table_bucket_marker(object_store, bucket).await?;")
+        .find("enable_table_bucket_marker(object_store, bucket).await")
         .expect("enable should write the metadata marker");
-    let catalog_entry_write = block
-        .find("ensure_table_bucket_entry(store, bucket, true).await?;")
-        .expect("enable should write the catalog entry");
+    assert!(
+        publication_fence < enabling_entry && enabling_entry < marker_write && new_enabling_entry < marker_write,
+        "the marker must be published under the fence and behind an entry that keeps the catalog unusable"
+    );
+
+    let block = function_block(&src, "fn complete_table_bucket_enablement");
     let local_drain = block
         .find("drain_ordinary_bucket_writers(bucket).await?;")
-        .expect("enable should drain this node's ordinary-bucket writes");
+        .expect("completion should drain this node's ordinary-bucket writes");
     let peer_drain = block
-        .find("reload_enabled_table_bucket_on_peers(bucket).await?;")
-        .expect("enable should drain every peer's ordinary-bucket writes");
-
+        .find("reload_enabled_table_bucket_on_peers(bucket).await")
+        .expect("completion should drain every peer's ordinary-bucket writes");
+    let activation = block
+        .find("activate_enabling_table_bucket(bucket)")
+        .expect("completion should activate the entry");
     assert!(
-        publication_fence < marker_write && marker_write < catalog_entry_write,
-        "enable should fence object mutations before writing the metadata marker and catalog entry"
-    );
-    assert!(
-        marker_write < local_drain && local_drain < peer_drain && peer_drain < catalog_entry_write,
-        "enable should drain ordinary-bucket writes on every node after the marker and under the fence"
+        local_drain < peer_drain && peer_drain < activation,
+        "the catalog entry should become active only after every node drained its ordinary-bucket writes"
     );
 }
 
@@ -16157,6 +16168,7 @@ async fn ensure_table_bucket_entry_seeds_enabled_bucket_before_namespace_create(
     assert_eq!(table_bucket.table_bucket, "warehouse");
     assert_eq!(table_bucket.catalog_type, crate::table_catalog::TABLE_BUCKET_CATALOG_TYPE);
     assert_eq!(table_bucket.warehouse_root, "s3://warehouse/");
+    assert_eq!(table_bucket.state, crate::table_catalog::TableCatalogEntryState::Active);
 }
 
 #[tokio::test]
