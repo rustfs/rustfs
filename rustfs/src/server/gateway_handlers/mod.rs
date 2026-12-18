@@ -55,7 +55,7 @@ mod post_object;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub(super) use self::access::verified_signature;
+pub(super) use self::access::{require_sigv2_content_md5, verified_signature};
 pub(crate) use self::error::handler_error;
 use crate::app::{Answered, RequestEnvelope};
 use crate::runtime_sources::{AppContext, ServerContextSlot};
