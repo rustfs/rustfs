@@ -342,7 +342,7 @@ impl SetDisks {
     ///
     /// # Errors
     ///
-    /// Returns an error when a target is not a drive of this set, and the
+    /// Returns [`DiskError::DiskNotFound`] when a target is not a drive of this set, and the
     /// listing error (such as [`DiskError::Timeout`]) when too few source
     /// drives complete the walk.
     #[allow(clippy::too_many_arguments)]
@@ -364,9 +364,8 @@ impl SetDisks {
                 .iter()
                 .position(|endpoint| endpoint.display_name() == target.as_str())
             else {
-                return Err(DiskError::other(format!(
-                    "heal disk-walk: replacement target {target} is not a drive of this erasure set"
-                )));
+                debug!(target = %target, "heal disk-walk replacement target is not a drive of this erasure set");
+                return Err(DiskError::DiskNotFound);
             };
             if let Some(slot) = disks.get_mut(index) {
                 *slot = None;
@@ -1045,7 +1044,7 @@ mod tests {
     async fn source_walk_rejects_a_target_outside_the_set() {
         let (_temp_dirs, _disks, set_disks) = hermetic_set_disks_isolated(3).await;
 
-        set_disks
+        let error = set_disks
             .heal_walk_source_versions_page(
                 crate::disk::RUSTFS_META_BUCKET,
                 "config/",
@@ -1057,5 +1056,6 @@ mod tests {
             )
             .await
             .expect_err("a target that is not a drive of the set must be refused");
+        assert_eq!(error, DiskError::DiskNotFound);
     }
 }
