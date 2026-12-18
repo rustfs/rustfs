@@ -7697,11 +7697,22 @@ fn run_node_admission_task_retry(source: HealRequestSource) {
 #[test]
 #[serial_test::serial]
 fn node_admission_scanner_task_stays_retryable_and_finishes_after_recovery() {
+    // The test store replaces the local disk inventory used by the replacement scanner.
+    if crate::tests::run_isolated(module_path!(), "node_admission_scanner_task_stays_retryable_and_finishes_after_recovery") {
+        return;
+    }
     run_node_admission_task_retry(HealRequestSource::Scanner);
 }
 
 #[test]
 #[serial_test::serial]
 fn node_admission_read_repair_task_stays_retryable_and_finishes_after_recovery() {
+    // The test store replaces the local disk inventory used by the replacement scanner.
+    if crate::tests::run_isolated(
+        module_path!(),
+        "node_admission_read_repair_task_stays_retryable_and_finishes_after_recovery",
+    ) {
+        return;
+    }
     run_node_admission_task_retry(HealRequestSource::ReadRepair);
 }

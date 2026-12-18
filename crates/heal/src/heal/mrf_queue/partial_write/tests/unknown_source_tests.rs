@@ -1096,6 +1096,13 @@ fn dispatch_lifecycle_change_is_persisted_by_the_next_flush() {
 
 #[tokio::test(start_paused = true)]
 async fn unknown_source_deleted_bucket_writer_without_fleet_proof_keeps_v1_visible_and_backed_off() {
+    // This case needs a process without a fleet proof.
+    if crate::tests::run_isolated(
+        module_path!(),
+        "unknown_source_deleted_bucket_writer_without_fleet_proof_keeps_v1_visible_and_backed_off",
+    ) {
+        return;
+    }
     let storage = Arc::new(ProbeStorage {
         lookup: Mutex::new(Lookup::Identity(None)),
         calls: AtomicUsize::new(0),
@@ -1286,12 +1293,23 @@ fn unknown_source_deleted_bucket_writer_failed_companion_keeps_owner_until_bound
 #[test]
 #[serial]
 fn unknown_source_deleted_bucket_writer_lost_result_is_resolved_by_exact_commit_readback() {
+    // Readback deliberately installs a conflicting fleet topology.
+    if crate::tests::run_isolated(
+        module_path!(),
+        "unknown_source_deleted_bucket_writer_lost_result_is_resolved_by_exact_commit_readback",
+    ) {
+        return;
+    }
     check_lifecycle_readback(false);
 }
 
 #[test]
 #[serial]
 fn lifecycle_retry_requires_the_frozen_history_before_publishing_evidence() {
+    // Readback deliberately installs a conflicting fleet topology.
+    if crate::tests::run_isolated(module_path!(), "lifecycle_retry_requires_the_frozen_history_before_publishing_evidence") {
+        return;
+    }
     check_lifecycle_readback(true);
 }
 
