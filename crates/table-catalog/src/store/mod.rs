@@ -34,6 +34,8 @@ pub use object_backup::{
 };
 mod publication_deadline;
 mod reader;
+pub mod vector_bucket_directory;
+pub use vector_bucket_directory::*;
 mod vector_maintenance;
 pub use vector_maintenance::*;
 mod registration_cache;

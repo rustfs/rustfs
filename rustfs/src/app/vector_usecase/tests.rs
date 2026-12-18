@@ -1,6 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
+mod bucket_directory;
 mod catalog_worker_replay;
 mod delete_bucket;
 mod http_socket;
