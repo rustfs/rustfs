@@ -11445,6 +11445,7 @@ dependencies = [
  "http",
  "jiff 1.1.1",
  "metrics 0.25.1",
+ "proptest",
  "rustfs-common",
  "rustfs-concurrency",
  "rustfs-config",

@@ -203,6 +203,10 @@ pub const DEFAULT_HEAL_MRF_ENABLE: bool = true;
 pub const ENV_MRF_LIFECYCLE_V2_ENABLE: &str = "RUSTFS_MRF_LIFECYCLE_V2_ENABLE";
 pub const DEFAULT_MRF_LIFECYCLE_V2_ENABLE: bool = false;
 
+/// Opt in to append-only admission segments after qualifying every MRF reader and rollback binary.
+pub const ENV_MRF_ADMISSION_LOG_ENABLE: &str = "RUSTFS_MRF_ADMISSION_LOG_ENABLE";
+pub const DEFAULT_MRF_ADMISSION_LOG_ENABLE: bool = false;
+
 /// Default MRF queue capacity (matches MinIO's 100k MRF list ceiling).
 pub const DEFAULT_HEAL_MRF_QUEUE_SIZE: usize = 100_000;
 

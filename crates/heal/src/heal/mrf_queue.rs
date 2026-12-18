@@ -51,6 +51,7 @@ use uuid::Uuid;
 use crate::heal::task::{HealOptions, HealPriority, HealRequest, HealType};
 use crate::sys::{HealClock as _, HealInstant, HealRuntime};
 
+mod admission_log;
 pub mod management;
 mod partial_write;
 use management::{HISTORY_MAX_BYTES, HISTORY_PATHS, HistoryRecords, MrfManagementAction, MrfManagementActionRequest};
@@ -370,6 +371,8 @@ pub(crate) struct MrfConsumerConfig {
     pub admission_backoff: Duration,
     /// Permit new V2 states only after an authenticated reader-fleet observation.
     pub lifecycle_v2_writer_enabled: bool,
+    /// Opt in to append-only admission segments after qualifying every MRF reader.
+    pub admission_log_enabled: bool,
 }
 
 impl Default for MrfConsumerConfig {
@@ -397,6 +400,10 @@ impl Default for MrfConsumerConfig {
             lifecycle_v2_writer_enabled: rustfs_utils::get_env_bool(
                 rustfs_config::ENV_MRF_LIFECYCLE_V2_ENABLE,
                 rustfs_config::DEFAULT_MRF_LIFECYCLE_V2_ENABLE,
+            ),
+            admission_log_enabled: rustfs_utils::get_env_bool(
+                rustfs_config::ENV_MRF_ADMISSION_LOG_ENABLE,
+                rustfs_config::DEFAULT_MRF_ADMISSION_LOG_ENABLE,
             ),
         }
     }
@@ -861,6 +868,8 @@ enum MrfReplayError {
     InvalidLifecycle,
     #[error("MRF lifecycle checkpoint could not be decoded")]
     Lifecycle(#[source] serde_json::Error),
+    #[error("MRF admission log is invalid: {0}")]
+    InvalidAdmissionLog(#[from] admission_log::AdmissionLogError),
 }
 
 fn lifecycle_checkpoint_is_valid(payload: &MrfLifecyclePayload) -> bool {
@@ -1739,6 +1748,77 @@ impl MrfRuntime {
         Ok(())
     }
 
+    fn admit_partial_write_for_log(
+        &mut self,
+        intent: MrfIntent,
+        source_bucket_incarnation_id: Option<Uuid>,
+    ) -> Result<Option<admission_log::AdmissionRecord>, MrfDurableAdmissionError> {
+        let record_intent = self.config.admission_log_enabled.then(|| {
+            let mut intent = intent.clone();
+            let _ = rustfs_common::mrf_channel::try_rearm_mrf_replay_intent(&mut intent);
+            intent
+        });
+        self.admit_partial_write(intent, source_bucket_incarnation_id)?;
+        Ok(record_intent.and_then(|intent| self.partial_writes.active_admission(&intent, source_bucket_incarnation_id)))
+    }
+
+    async fn append_admission_log(&mut self, records: &[admission_log::AdmissionRecord]) -> bool {
+        if !self.config.admission_log_enabled
+            || !self.replay_readable
+            || records.is_empty()
+            || self.partial_writes.pending_checkpoint.is_some()
+            || self.partial_writes.pending_lifecycle_transition.is_some()
+            || self.partial_writes.management_history.pending_replay.is_some()
+            || self.partial_writes.management_history.has_staged_records()
+        {
+            return false;
+        }
+        let Some((owner, base_sequence)) = self.runtime_checkpoint else {
+            return false;
+        };
+        let segment_limit = (self.config.journal_max_bytes / 8).clamp(1024, 1024 * 1024);
+        let now_ms = self.clock().now_unix_millis();
+        let appended = admission_log::append_batch(
+            &mut self.partial_writes.admission_log,
+            owner,
+            base_sequence,
+            segment_limit,
+            self.config.journal_max_bytes,
+            records,
+            now_ms,
+        )
+        .await;
+        if appended {
+            self.partial_writes.mark_admissions_persisted(records);
+        }
+        appended
+    }
+
+    fn admission_log_defers_checkpoint(&self) -> bool {
+        let quiet_ms = u64::try_from(self.config.flush_interval.as_millis()).unwrap_or(u64::MAX);
+        self.config.admission_log_enabled
+            && self.partial_writes.pending_checkpoint.is_none()
+            && self.partial_writes.pending_lifecycle_transition.is_none()
+            && !self.partial_writes.management_history.has_staged_records()
+            && self
+                .partial_writes
+                .admission_log
+                .recently_appended(self.clock().now_unix_millis(), quiet_ms)
+    }
+
+    async fn cleanup_admission_log_after_checkpoint(&mut self) {
+        if !self.partial_writes.admission_log.gc_pending {
+            return;
+        }
+        let Some((_, committed_sequence)) = self.runtime_checkpoint else {
+            return;
+        };
+        if admission_log::delete_covered_segments(committed_sequence).await {
+            self.partial_writes.admission_log.gc_pending = false;
+            self.partial_writes.admission_log.has_segments = false;
+        }
+    }
+
     fn list_unverified_legacy(
         &self,
         after: Option<Uuid>,
@@ -2234,6 +2314,7 @@ impl MrfRuntime {
         if !self.finish_management_replay().await {
             return false;
         }
+        let mut checkpoint_committed = false;
         if let Some(pending) = self.partial_writes.pending_checkpoint.take() {
             if self
                 .publish_checkpoint(
@@ -2247,6 +2328,8 @@ impl MrfRuntime {
                 self.partial_writes.pending_checkpoint = Some(pending);
                 return false;
             }
+            checkpoint_committed = true;
+            self.partial_writes.admission_log.reset_for_new_baseline();
             if let Some((_, records)) = pending.history {
                 self.partial_writes.management_history.committed(records);
             }
@@ -2257,9 +2340,13 @@ impl MrfRuntime {
                 && self.partial_writes.depth() == 0
                 && !self.partial_writes.management_history.has_staged_records()
             {
-                return self
+                let persisted = self
                     .finish_flush(&pending.authoritative, &pending.authoritative, true, true)
                     .await;
+                if persisted && checkpoint_committed {
+                    self.cleanup_admission_log_after_checkpoint().await;
+                }
+                return persisted;
             }
         }
         if self.partial_writes.pending_lifecycle_transition.is_some() {
@@ -2341,7 +2428,11 @@ impl MrfRuntime {
                 .publish_checkpoint(&authoritative, lifecycle_checkpoint.as_ref(), history_bytes.as_ref())
                 .await
             {
-                Ok(()) => (true, true),
+                Ok(()) => {
+                    checkpoint_committed = true;
+                    self.partial_writes.admission_log.reset_for_new_baseline();
+                    (true, true)
+                }
                 Err(error @ snapshot::SnapshotError::ManifestOutcomeUnknown) if guarded => {
                     self.replay_readable = false;
                     tracing::error!(
@@ -2413,6 +2504,9 @@ impl MrfRuntime {
         let persisted = self
             .finish_flush(&authoritative, &legacy, committed_persisted, committed_on_disk)
             .await;
+        if persisted && checkpoint_committed {
+            self.cleanup_admission_log_after_checkpoint().await;
+        }
         histogram!("rustfs_heal_mrf_flush_phase_seconds", "phase" => "journal").record(journal_started.elapsed().as_secs_f64());
         let result = if persisted { "persisted" } else { "failed" };
         histogram!(
@@ -2658,9 +2752,14 @@ impl MrfRuntime {
         self.lifecycle_format_version = MRF_LIFECYCLE_FORMAT_VERSION_V2;
         self.runtime_checkpoint = Some((self.checkpoint_owner, self.next_checkpoint_sequence));
         self.next_checkpoint_sequence = self.next_checkpoint_sequence.saturating_add(1);
+        self.partial_writes.admission_log.reset_for_new_baseline();
         self.journal_on_disk = true;
         self.dirty = true;
-        self.finish_flush(&authoritative, &legacy, true, true).await
+        let persisted = self.finish_flush(&authoritative, &legacy, true, true).await;
+        if persisted {
+            self.cleanup_admission_log_after_checkpoint().await;
+        }
+        persisted
     }
 
     async fn finish_flush(
@@ -2841,6 +2940,17 @@ impl MrfRuntime {
         {
             return false;
         }
+        self.cleanup_admission_log_after_checkpoint().await;
+        if self.partial_writes.admission_log.has_segments || self.partial_writes.admission_log.gc_pending {
+            return false;
+        }
+        let replay_deleted = match self.replay_cleanup_to_delete() {
+            Some(cleanup) => delete_replay_source(cleanup, self.config.journal_max_bytes).await,
+            None => true,
+        };
+        if !replay_deleted {
+            return false;
+        }
         let runtime_deleted = match self.runtime_checkpoint {
             Some((owner, sequence)) => {
                 match snapshot::delete_committed_snapshots_through(owner, sequence, self.config.journal_max_bytes).await {
@@ -2858,11 +2968,7 @@ impl MrfRuntime {
             }
             None => true,
         };
-        let replay_deleted = match self.replay_cleanup_to_delete() {
-            Some(cleanup) => delete_replay_source(cleanup, self.config.journal_max_bytes).await,
-            None => true,
-        };
-        if runtime_deleted && replay_deleted {
+        if replay_deleted && runtime_deleted {
             self.runtime_checkpoint = None;
             self.replay_cleanup = None;
             true
@@ -3150,16 +3256,83 @@ async fn read_management_history(
     }
 }
 
+fn dedupe_replayed_durable_intents(
+    intents: Vec<MrfIntent>,
+    mut lifecycle: VecDeque<ResponsibilityCheckpoint>,
+) -> (Vec<MrfIntent>, VecDeque<ResponsibilityCheckpoint>) {
+    let mut pairs = Vec::with_capacity(intents.len());
+    for intent in intents {
+        let record = if intent.kind.is_durable() {
+            lifecycle.pop_front()
+        } else {
+            None
+        };
+        pairs.push((intent, record));
+    }
+    let mut last = HashMap::new();
+    for (index, (intent, record)) in pairs.iter().enumerate() {
+        if intent.kind.is_durable() {
+            last.insert(
+                (queue_key(intent), record.as_ref().and_then(|record| record.source_bucket_incarnation_id)),
+                index,
+            );
+        }
+    }
+    let mut out_intents = Vec::with_capacity(pairs.len());
+    let mut out_lifecycle = VecDeque::new();
+    for (index, (intent, record)) in pairs.into_iter().enumerate() {
+        if intent.kind.is_durable() {
+            let key = (queue_key(&intent), record.as_ref().and_then(|record| record.source_bucket_incarnation_id));
+            if last.get(&key) != Some(&index) {
+                rustfs_common::mrf_channel::release_mrf_intent(&intent);
+                continue;
+            }
+        }
+        if let Some(record) = record {
+            out_lifecycle.push_back(record);
+        }
+        out_intents.push(intent);
+    }
+    (out_intents, out_lifecycle)
+}
+
 async fn read_replay_source(max_bytes: usize, lifecycle_max_bytes: usize) -> Result<Option<ReplaySource>, MrfReplayError> {
     if let Some(committed) = snapshot::inspect_local_committed_snapshot(max_bytes).await? {
         let owner = committed.owner();
         let sequence = committed.sequence();
-        let (intents, truncated_bytes) = decode_journal(committed.payload());
+        let (mut intents, truncated_bytes) = decode_journal(committed.payload());
         let checkpoint = read_mrf_lifecycle_checkpoint(owner, sequence, max_bytes, lifecycle_max_bytes).await?;
-        let (lifecycle_format_version, lifecycle) = match checkpoint {
+        let (lifecycle_format_version, mut lifecycle) = match checkpoint {
             Some(checkpoint) => (checkpoint.format_version, bind_replay_lifecycle(&intents, checkpoint.records)?),
             None => (MRF_LIFECYCLE_FORMAT_VERSION, VecDeque::new()),
         };
+        let admission = admission_log::read_segments(owner, sequence, max_bytes).await?;
+        if !admission.records.is_empty() {
+            if lifecycle.is_empty() && intents.iter().any(|intent| intent.kind.is_durable()) {
+                return Err(MrfReplayError::InvalidLifecycle);
+            }
+            for record in admission.records {
+                let digest = intent_digest(&record.intent).ok_or(snapshot::SnapshotError::Corrupt)?;
+                lifecycle.push_back(ResponsibilityCheckpoint {
+                    intent_digest: digest,
+                    responsibility_id: record.responsibility_id,
+                    source_bucket_incarnation_id: record.source_bucket_incarnation_id,
+                    last_operator_acceptance: None,
+                    state: partial_write::ResponsibilityState::Active {},
+                });
+                intents.push(record.intent);
+            }
+        }
+        let (intents, lifecycle) = dedupe_replayed_durable_intents(intents, lifecycle);
+        let mut responsibility_ids = HashSet::new();
+        let mut intent_ids = HashSet::new();
+        if lifecycle.iter().any(|record| {
+            !record.is_valid()
+                || !responsibility_ids.insert(record.responsibility_id)
+                || !intent_ids.insert((record.intent_digest, record.source_bucket_incarnation_id))
+        }) {
+            return Err(MrfReplayError::InvalidLifecycle);
+        }
         let history = read_management_history(owner, sequence, max_bytes).await;
         return Ok(Some(ReplaySource {
             history,
@@ -3169,6 +3342,9 @@ async fn read_replay_source(max_bytes: usize, lifecycle_max_bytes: usize) -> Res
             lifecycle,
             lifecycle_format_version,
         }));
+    }
+    if admission_log::has_segments().await? {
+        return Err(MrfReplayError::InvalidAdmissionLog(admission_log::AdmissionLogError::NewerCheckpoint));
     }
     // The scoped file is a complete authoritative legacy snapshot. Fall back
     // to the v1 mirror only when the authoritative path is unavailable;
@@ -3192,6 +3368,9 @@ async fn read_replay_source(max_bytes: usize, lifecycle_max_bytes: usize) -> Res
 }
 
 async fn delete_replay_source(cleanup: ReplayCleanup, max_bytes: usize) -> bool {
+    if !admission_log::delete_all_segments().await {
+        return false;
+    }
     let committed_deleted = match cleanup {
         ReplayCleanup::Legacy => true,
         ReplayCleanup::Committed { owner, sequence } => {
@@ -3570,21 +3749,42 @@ async fn run_mrf_consumer_with_stop(
                 }
                 histogram!("rustfs_heal_mrf_durable_batch_size").record(metric_f64(received));
                 let mut responses = Vec::with_capacity(received);
+                let mut admission_records = Vec::new();
                 for submission in durable_batch.drain(..) {
-                    match runtime.admit_partial_write(submission.intent, submission.source_bucket_incarnation_id) {
-                        Ok(()) => responses.push(submission.response),
+                    match runtime.admit_partial_write_for_log(
+                        submission.intent,
+                        submission.source_bucket_incarnation_id,
+                    ) {
+                        Ok(record) => {
+                            if let Some(record) = record {
+                                admission_records.push(record);
+                            }
+                            responses.push(submission.response);
+                        }
                         Err(err) => { let _ = submission.response.send(Err(err)); }
                     }
                 }
+                let mut appended = false;
                 if !responses.is_empty() {
                     let flush_started = Instant::now();
-                    let persisted = runtime.flush().await;
+                    appended = runtime.config.admission_log_enabled
+                        && admission_records.len() == responses.len()
+                        && !admission_records.is_empty()
+                        && runtime.append_admission_log(&admission_records).await;
+                    let persisted = if appended { true } else { runtime.flush().await };
                     let result = if persisted { "persisted" } else { "failed" };
                     histogram!("rustfs_heal_mrf_durable_flush_seconds", "result" => result)
                         .record(flush_started.elapsed().as_secs_f64());
                     for response in responses {
                         let _ = response.send(if persisted { Ok(()) } else { Err(MrfDurableAdmissionError::Persistence) });
                     }
+                }
+                if appended {
+                    // Keep the next durable admission ahead of dispatch and
+                    // the checkpoint tick; the periodic tick drains work and
+                    // checkpoints once admissions quiet down or the segment
+                    // budget forces compaction.
+                    continue;
                 }
                 runtime.dispatch(manager.as_ref()).await;
             }
@@ -3603,19 +3803,24 @@ async fn run_mrf_consumer_with_stop(
                 let in_flight = manager.try_in_flight_durable_mrf_anchors();
                 runtime.partial_writes.wake_all_active_scopes(in_flight.as_ref());
                 runtime.dispatch(manager.as_ref()).await;
-                if runtime.dirty {
+                if runtime.dirty && !runtime.admission_log_defers_checkpoint() {
                     runtime.flush().await;
                 }
                 runtime.publish_metrics();
             }
             _ = durable_discharge_notify.notified() => {
                 runtime.discharge_durable_replay_anchors();
+                let defer_checkpoint = runtime.admission_log_defers_checkpoint();
                 match tick_action(
                     runtime.dirty,
                     runtime.queue.depth() + runtime.partial_writes.depth(),
                     runtime.journal_on_disk,
                     runtime.retained_replay_journal(),
                 ) {
+                    TickAction::Flush if defer_checkpoint => {
+                        counter!("rustfs_heal_mrf_admission_log_checkpoint_deferred_total").increment(1);
+                        runtime.dispatch(manager.as_ref()).await;
+                    }
                     TickAction::Flush => {
                         runtime.flush().await;
                         runtime.dispatch(manager.as_ref()).await;
@@ -3655,11 +3860,11 @@ async fn run_mrf_consumer_with_stop(
                 for intent in batch.drain(..) {
                     runtime.admit_best_effort(intent);
                 }
-                if runtime.dirty && runtime.partial_writes.depth() > 0 {
+                if runtime.dirty && runtime.partial_writes.depth() > 0 && !runtime.admission_log_defers_checkpoint() {
                     runtime.flush().await;
                 }
                 runtime.dispatch(manager.as_ref()).await;
-                if runtime.new_since_flush >= runtime.config.flush_threshold {
+                if runtime.new_since_flush >= runtime.config.flush_threshold && !runtime.admission_log_defers_checkpoint() {
                     runtime.flush().await;
                 }
             }
@@ -3763,12 +3968,17 @@ async fn run_mrf_consumer_with_stop(
                     });
                 }
                 runtime.discharge_durable_replay_anchors();
+                let defer_checkpoint = runtime.admission_log_defers_checkpoint();
                 match tick_action(
                     runtime.dirty,
                     runtime.queue.depth() + runtime.partial_writes.depth(),
                     runtime.journal_on_disk,
                     runtime.retained_replay_journal(),
                 ) {
+                    TickAction::Flush if defer_checkpoint => {
+                        counter!("rustfs_heal_mrf_admission_log_checkpoint_deferred_total").increment(1);
+                        runtime.dispatch(manager.as_ref()).await;
+                    }
                     TickAction::Flush => {
                         runtime.flush().await;
                         runtime.dispatch(manager.as_ref()).await;
@@ -3927,6 +4137,7 @@ pub async fn run_dst_mrf_consumer(
         flush_threshold: usize::MAX,
         admission_backoff: config.admission_backoff,
         lifecycle_v2_writer_enabled: false,
+        admission_log_enabled: false,
     };
     let mut runtime = MrfRuntime {
         partial_writes: PartialWrites::with_runtime(heal_runtime.clone()),
@@ -5616,6 +5827,253 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
+    async fn admission_log_appends_durable_batches_and_replay_merges_segments() {
+        let _env = rustfs_test_utils::TestECStoreEnv::builder()
+            .prefix("rustfs_mrf_admission_log_replay")
+            .build()
+            .await;
+        let disks = journal_disks().await;
+        assert!(!disks.is_empty(), "test environment must register local disks");
+        let owner = Uuid::new_v4();
+        let config = MrfConsumerConfig {
+            admission_log_enabled: true,
+            ..Default::default()
+        };
+        let mut runtime = MrfRuntime {
+            partial_writes: PartialWrites::default(),
+            queue: MrfQueue::new(16, 64 * 1024),
+            config: config.clone(),
+            checkpoint_owner: owner,
+            next_checkpoint_sequence: 1,
+            lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
+            new_since_flush: 0,
+            dirty: false,
+            journal_on_disk: false,
+            retain_replay_journal: false,
+            replay_readable: true,
+            durable_replay_anchors: Vec::new(),
+            replay_cleanup: None,
+            runtime_checkpoint: None,
+            backoff_until: None,
+        };
+        let source = Uuid::new_v4();
+        let durable_intent = |object: &str| {
+            let mut item = intent("durable-bucket", object, 0);
+            item.kind = MrfKind::PartialWrite;
+            item.scope = Some(rustfs_common::mrf_channel::MrfScope {
+                pool_index: 0,
+                set_index: 1,
+            });
+            item
+        };
+        runtime
+            .admit_partial_write(durable_intent("baseline-object"), Some(source))
+            .expect("admit baseline durable partial write");
+        assert!(runtime.flush().await, "baseline checkpoint must persist");
+        assert_eq!(runtime.runtime_checkpoint, Some((owner, 1)));
+        let mut records = Vec::new();
+        let mut overwrite = durable_intent("baseline-object");
+        overwrite.attempts = 3;
+        records.push(
+            runtime
+                .admit_partial_write_for_log(overwrite, Some(source))
+                .expect("admit overwriting durable partial write")
+                .expect("admission log record"),
+        );
+        for object in ["first-object", "second-object"] {
+            records.push(
+                runtime
+                    .admit_partial_write_for_log(durable_intent(object), Some(source))
+                    .expect("admit durable partial write")
+                    .expect("admission log record"),
+            );
+        }
+        assert!(runtime.append_admission_log(&records).await);
+        let replayed = admission_log::read_segments(owner, 1, config.journal_max_bytes)
+            .await
+            .expect("read admission segments");
+        assert!(admission_log::has_segments().await.expect("inspect segments"));
+        assert_eq!(replayed.records.len(), 3);
+        assert_eq!(replayed.records[0].intent.object.as_ref(), "baseline-object");
+        assert_eq!(replayed.records[0].intent.attempts, 3);
+        assert_eq!(replayed.records[1].intent.object.as_ref(), "first-object");
+        assert_eq!(replayed.records[2].intent.object.as_ref(), "second-object");
+        assert_eq!(replayed.records[0].source_bucket_incarnation_id, Some(source));
+        assert_eq!(replayed.records[0].responsibility_id, records[0].responsibility_id);
+
+        let source_replay = read_replay_source(config.journal_max_bytes, config.journal_max_bytes.saturating_mul(4))
+            .await
+            .expect("read committed checkpoint plus admission segments")
+            .expect("committed checkpoint");
+        assert_eq!(
+            source_replay.intents.len(),
+            3,
+            "replay keeps only the latest admission per responsibility key"
+        );
+        assert_eq!(source_replay.lifecycle.len(), 3);
+        let retained_baseline = source_replay
+            .intents
+            .iter()
+            .find(|intent| intent.object.as_ref() == "baseline-object")
+            .expect("overwritten key remains present");
+        assert_eq!(retained_baseline.attempts, 3);
+        assert_eq!(source_replay.lifecycle[0].responsibility_id, records[0].responsibility_id);
+        assert!(
+            source_replay
+                .lifecycle
+                .iter()
+                .all(|record| matches!(record.state, partial_write::ResponsibilityState::Active {})
+                    && record.responsibility_id != Uuid::nil())
+        );
+
+        assert!(runtime.flush().await);
+        let replayed = admission_log::read_segments(owner, 2, config.journal_max_bytes)
+            .await
+            .expect("read post-checkpoint segments");
+        assert!(
+            !admission_log::has_segments().await.expect("inspect cleaned segments"),
+            "a persisted checkpoint must clean covered admissions"
+        );
+        assert!(replayed.records.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn admission_log_rotates_segments_and_fails_closed_on_a_missing_middle() {
+        let _env = rustfs_test_utils::TestECStoreEnv::builder()
+            .prefix("rustfs_mrf_admission_log_rotation")
+            .build()
+            .await;
+        let owner = Uuid::new_v4();
+        let base_sequence = 5;
+        let source = Uuid::new_v4();
+        let record = |object: &str| {
+            let mut item = intent("rotation-bucket", object, 0);
+            item.kind = MrfKind::PartialWrite;
+            item.scope = Some(rustfs_common::mrf_channel::MrfScope {
+                pool_index: 0,
+                set_index: 0,
+            });
+            admission_log::AdmissionRecord {
+                intent: item,
+                responsibility_id: Uuid::new_v4(),
+                source_bucket_incarnation_id: Some(source),
+            }
+        };
+        let mut state = admission_log::AdmissionLogState::default();
+        let limit = 1024 * 1024;
+        for (index, object) in ["first", "second", "third"].into_iter().enumerate() {
+            assert!(
+                admission_log::append_batch(&mut state, owner, base_sequence, 1, limit, &[record(object)], 100 + index as u64,)
+                    .await
+            );
+        }
+        let replayed = admission_log::read_segments(owner, base_sequence, limit)
+            .await
+            .expect("replay rotated segments");
+        assert!(admission_log::has_segments().await.expect("inspect rotated segments"));
+        let objects: Vec<_> = replayed.records.iter().map(|record| record.intent.object.as_ref()).collect();
+        assert_eq!(objects, ["first", "second", "third"]);
+
+        let missing = format!("{}/admission-{owner}-{base_sequence}-2.bin", admission_log::ADMISSION_LOG_DIR);
+        assert!(delete_journal(&missing).await, "remove the middle segment from every replica");
+        assert!(matches!(
+            admission_log::read_segments(owner, base_sequence, limit).await,
+            Err(admission_log::AdmissionLogError::Conflict)
+        ));
+        assert!(admission_log::delete_all_segments().await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn admission_log_consumer_ack_path_appends_before_the_checkpoint_tick() {
+        temp_env::async_with_vars([(rustfs_config::ENV_MRF_ADMISSION_LOG_ENABLE, Some("true"))], async {
+            let env = rustfs_test_utils::TestECStoreEnv::builder()
+                .prefix("rustfs_mrf_admission_log_consumer")
+                .build()
+                .await;
+            let storage: Arc<dyn HealStorageAPI> = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+            let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage, None));
+            let (_best_effort, hints) = mpsc::channel(1);
+            let (durable, submissions) = mpsc::channel(4);
+            let (_lifecycle, commands) = mpsc::channel(1);
+            let stop = tokio_util::sync::CancellationToken::new();
+            let worker = tokio::spawn(run_mrf_consumer_with_stop(
+                manager.clone(),
+                hints,
+                submissions,
+                commands,
+                Some(stop.clone()),
+            ));
+            let source = Uuid::new_v4();
+            let submit = |object: &str| {
+                let mut item = intent("consumer-durable-bucket", object, 0);
+                item.kind = MrfKind::PartialWrite;
+                item.scope = Some(rustfs_common::mrf_channel::MrfScope {
+                    pool_index: 0,
+                    set_index: 0,
+                });
+                let (response, receipt) = tokio::sync::oneshot::channel();
+                (
+                    MrfDurableSubmission {
+                        intent: item,
+                        source_bucket_incarnation_id: Some(source),
+                        response,
+                    },
+                    receipt,
+                )
+            };
+            let (first, first_receipt) = submit("first-object");
+            durable.send(first).await.expect("enqueue first admission");
+            tokio::time::timeout(Duration::from_secs(5), first_receipt)
+                .await
+                .expect("first admission deadline")
+                .expect("first admission response")
+                .expect("first admission must establish the baseline checkpoint");
+            let baseline = snapshot::inspect_local_committed_snapshot(MrfConsumerConfig::default().journal_max_bytes)
+                .await
+                .expect("inspect baseline checkpoint")
+                .expect("baseline checkpoint");
+            assert_eq!(baseline.sequence(), 1);
+
+            let (second, second_receipt) = submit("second-object");
+            durable.send(second).await.expect("enqueue second admission");
+            tokio::time::timeout(Duration::from_secs(5), second_receipt)
+                .await
+                .expect("second admission deadline")
+                .expect("second admission response")
+                .expect("second admission must persist through the append log");
+            let committed = snapshot::inspect_local_committed_snapshot(MrfConsumerConfig::default().journal_max_bytes)
+                .await
+                .expect("inspect checkpoint after append")
+                .expect("still only the baseline checkpoint");
+            assert_eq!(
+                committed.sequence(),
+                1,
+                "the acknowledged append batch must not rewrite the full checkpoint"
+            );
+            let replayed = admission_log::read_segments(
+                committed.owner(),
+                committed.sequence(),
+                MrfConsumerConfig::default().journal_max_bytes,
+            )
+            .await
+            .expect("read appended segment");
+            assert!(admission_log::has_segments().await.expect("inspect appended segments"));
+            assert_eq!(replayed.records.len(), 1);
+            assert_eq!(replayed.records[0].intent.object.as_ref(), "second-object");
+
+            stop.cancel();
+            tokio::time::timeout(Duration::from_secs(5), worker)
+                .await
+                .expect("consumer stop deadline")
+                .expect("consumer task");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
     async fn runtime_idle_cleanup_deletes_runtime_and_replay_recovery_anchors() {
         let _env = rustfs_test_utils::TestECStoreEnv::builder()
             .prefix("rustfs_mrf_runtime_idle_cleanup")
@@ -5639,6 +6097,30 @@ mod tests {
         let runtime_payload = bytes::Bytes::from(runtime_payload);
         assert!(write_journal(MRF_SCOPED_JOURNAL_PATH, &runtime_payload).await);
         assert!(write_journal(MRF_JOURNAL_PATH, &runtime_payload).await);
+        let mut leftover_intent = intent("cleanup-bucket", "leftover-segment", 0);
+        leftover_intent.kind = MrfKind::PartialWrite;
+        leftover_intent.scope = Some(rustfs_common::mrf_channel::MrfScope {
+            pool_index: 0,
+            set_index: 0,
+        });
+        let mut admission_state = admission_log::AdmissionLogState::default();
+        assert!(
+            admission_log::append_batch(
+                &mut admission_state,
+                replay_owner,
+                6,
+                1024 * 1024,
+                journal_max_bytes,
+                &[admission_log::AdmissionRecord {
+                    intent: leftover_intent,
+                    responsibility_id: Uuid::new_v4(),
+                    source_bucket_incarnation_id: None,
+                }],
+                1,
+            )
+            .await
+        );
+        assert!(admission_log::has_segments().await.expect("inspect leftover segments"));
 
         let mut runtime = MrfRuntime {
             partial_writes: PartialWrites::default(),
@@ -5676,6 +6158,10 @@ mod tests {
         );
         assert_eq!(read_journal(MRF_SCOPED_JOURNAL_PATH).await, None);
         assert_eq!(read_journal(MRF_JOURNAL_PATH).await, None);
+        assert!(
+            !admission_log::has_segments().await.expect("inspect cleaned segments"),
+            "idle cleanup must retry removal of leftover segments"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

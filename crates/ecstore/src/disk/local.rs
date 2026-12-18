@@ -135,8 +135,22 @@ use tokio::time::{Instant, Sleep, interval_at, timeout};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+/// Validate the namespace guards shared by local and simulated file appends.
+pub(crate) fn validate_append_scope(root: &Path, io_root: &Path, volume: &str, path: &str) -> Result<()> {
+    multipart_staging::reject_native_control_write(root, io_root, volume, path)?;
+    multipart_staging::reject_reserved_anchor(path)?;
+    multipart_staging::reject_noncanonical_scope(root, io_root, volume, path)?;
+    pool_meta_native::reject_raw_path(root, volume, path)?;
+    if volume == RUSTFS_META_MULTIPART_BUCKET {
+        return Err(DiskError::ConditionalDeleteConflict);
+    }
+    Ok(())
+}
+
 // Bound outstanding filesystem jobs and metadata buffers per disk request.
 const PART_METADATA_READ_CONCURRENCY: usize = 8;
+// Bound the per-disk memory of paths whose append directory chain is known durable.
+const APPEND_DIRECTORY_SYNC_CACHE_LIMIT: usize = 4096;
 
 // Keep independent forward transactions bounded without reordering aliases,
 // parent/child keys, rollback, or legacy operations.
@@ -9367,6 +9381,7 @@ pub struct LocalDisk {
     blocking_queue: Arc<os::DiskBlockingQueue>,
     snapshot_leases: Arc<ParkingLotMutex<SnapshotLeaseRegistry>>,
     volume_mutation_fences: Arc<VolumeMutationFenceRegistry>,
+    append_directory_synced: Arc<ParkingLotMutex<HashSet<PathBuf>>>,
     #[cfg(unix)]
     pool_meta_durable_head: ParkingLotMutex<Option<pool_meta_native::DurableHeadReceipt>>,
 }
@@ -10288,6 +10303,7 @@ impl LocalDisk {
             blocking_queue,
             snapshot_leases: Arc::new(ParkingLotMutex::new(SnapshotLeaseRegistry::default())),
             volume_mutation_fences: volume_mutation_fence_registry(&root),
+            append_directory_synced: Arc::new(ParkingLotMutex::new(HashSet::new())),
             #[cfg(unix)]
             pool_meta_durable_head: ParkingLotMutex::new(None),
         };
@@ -17543,6 +17559,61 @@ impl DiskAPI for LocalDisk {
     async fn write_all(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
         crate::hp_guard!("LocalDisk::write_all");
         self.write_all_public(volume, path, data).await
+    }
+
+    async fn append_file_synced(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
+        validate_append_scope(&self.root, self.io_root(), volume, path)?;
+        let (volume_dir, file_path) = self.io_get_bucket_and_object_path(volume, path)?;
+        if !skip_access_checks(volume) {
+            cached_access(&volume_dir)
+                .await
+                .map_err(|e| to_access_error(e, DiskError::VolumeAccessDenied))?;
+        }
+        check_path_length(file_path.to_string_lossy().as_ref())?;
+        let parent = file_path.parent().map(Path::to_path_buf).ok_or(DiskError::InvalidPath)?;
+        let root = self.publication_root.clone();
+        let publication_volume_dir = volume_dir.clone();
+        let crash_key = path.to_owned();
+        let append_directory_synced = Arc::clone(&self.append_directory_synced);
+        self.io_backend.invalidate_cached_fd(volume, path).await;
+        let result = self
+            .blocking_queue
+            .run_fsync_cancellable(move |is_cancelled| {
+                if is_cancelled() {
+                    return Err(std::io::Error::other("blocking namespace operation cancelled"));
+                }
+                os::record_native_publication(&file_path);
+                let directories = os::mkdir_all_below_existing_base_std(&parent, &publication_volume_dir, &root)?;
+                dir_listing_cache::with_namespace_change([file_path.as_path()], || {
+                    let directories_synced = append_directory_synced.lock().contains(&file_path);
+                    let mut file = root.open_append(&file_path)?;
+                    std::io::Write::write_all(&mut file, data.as_ref())?;
+                    if crash_inject::should_crash_at(CrashPoint::AppendAfterWriteBeforeFsync, &crash_key) {
+                        return Err(std::io::Error::other("injected append crash after write before fsync"));
+                    }
+                    file.sync_data()?;
+                    drop(file);
+                    if !directories_synced {
+                        #[cfg(unix)]
+                        os::fsync_directory_guard_std(&directories, &parent, &publication_volume_dir)?;
+                        #[cfg(not(unix))]
+                        {
+                            let _ = &directories;
+                            os::fsync_dir_std(&parent)?;
+                        }
+                        let mut synced = append_directory_synced.lock();
+                        if synced.len() >= APPEND_DIRECTORY_SYNC_CACHE_LIMIT {
+                            synced.clear();
+                        }
+                        synced.insert(file_path.clone());
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+        self.io_backend.invalidate_cached_fd(volume, path).await;
+        result.map_err(to_file_error)?;
+        Ok(())
     }
 
     async fn write_format_control(&self, path: &str, data: Bytes) -> Result<()> {

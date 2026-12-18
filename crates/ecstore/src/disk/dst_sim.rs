@@ -29,7 +29,7 @@ use std::io::{Cursor, Error as IoError, ErrorKind};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
     atomic::{AtomicU32, Ordering},
 };
 use std::task::{Context, Poll};
@@ -79,6 +79,7 @@ use crate::store::init_format::save_format_file;
 
 const DST_DELETE_TX_DIR: &str = ".rustfs.sys/dst-del-tx";
 const DEFAULT_SIM_CAPACITY_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const DST_APPEND_DIRECTORY_SYNC_CACHE_LIMIT: usize = 4096;
 
 fn sim_to_io_err(err: SimErr) -> IoError {
     match err {
@@ -228,6 +229,7 @@ pub struct DstSimDisk {
     cas_lock: Arc<tokio::sync::Mutex<()>>,
     configured_capacity: Arc<RwLock<Option<u64>>>,
     multipart_proof_authority: Arc<RwLock<Option<crate::disk::multipart_source::ProofVerificationContext>>>,
+    append_directory_synced: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Debug for DstSimDisk {
@@ -303,6 +305,7 @@ impl DstSimDisk {
             cas_lock: Arc::new(tokio::sync::Mutex::new(())),
             configured_capacity: Arc::new(RwLock::new(None)),
             multipart_proof_authority: Arc::new(RwLock::new(None)),
+            append_directory_synced: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -2078,6 +2081,34 @@ impl DiskAPI for DstSimDisk {
         self.write_durable_file(&rel, data).await
     }
 
+    async fn append_file_synced(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
+        super::local::validate_append_scope(&self.virtual_root, &self.virtual_root, volume, path)?;
+        self.ensure_online()?;
+        self.ensure_volume_exists(volume).await?;
+        let rel = join_vol_path(volume, path)?;
+        let directories_synced = self
+            .append_directory_synced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&rel);
+        self.sim.append_file(&rel, data).await.map_err(map_sim_err)?;
+        self.check_crash_point(CrashPoint::AppendAfterWriteBeforeFsync, volume, path)?;
+        self.sim.fsync_file(&rel).await.map_err(map_sim_err)?;
+        if !directories_synced {
+            let parent = rel.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
+            self.fsync_parent_chain(parent).await?;
+            let mut synced = self
+                .append_directory_synced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if synced.len() >= DST_APPEND_DIRECTORY_SYNC_CACHE_LIMIT {
+                synced.clear();
+            }
+            synced.insert(rel);
+        }
+        Ok(())
+    }
+
     async fn write_format_control(&self, path: &str, data: Bytes) -> Result<()> {
         validate_format_control_path(path)?;
         let parsed = FormatV3::try_from(data.as_ref()).map_err(|_| DiskError::CorruptedFormat)?;
@@ -2387,5 +2418,65 @@ mod tests {
         assert!(matches!(disk.make_volume("..").await, Err(DiskError::InvalidPath)));
         assert!(matches!(disk.make_volume("a/../b").await, Err(DiskError::InvalidPath)));
         assert!(matches!(DstSimDisk::delete_tx_path("../escape", tx), Err(DiskError::InvalidPath)));
+    }
+
+    #[tokio::test]
+    async fn append_file_synced_models_append_paths_torn_tails_and_crash_points() {
+        let disk = DstSimDisk::new("node0", 0, 0, 0, 0x2468);
+        disk.make_volume("bkt").await.expect("make_volume");
+        disk.append_file_synced("bkt", "segment.bin", Bytes::from_static(b"head"))
+            .await
+            .expect("first append");
+        disk.append_file_synced("bkt", "segment.bin", Bytes::from_static(b"-tail"))
+            .await
+            .expect("second append");
+        assert_eq!(
+            disk.read_all("bkt", "segment.bin").await.expect("read appended segment"),
+            Bytes::from_static(b"head-tail")
+        );
+        assert!(matches!(
+            disk.append_file_synced(RUSTFS_META_MULTIPART_BUCKET, "part.1", Bytes::from_static(b"x"))
+                .await,
+            Err(DiskError::ConditionalDeleteConflict)
+        ));
+
+        disk.crash_registry()
+            .arm_on_drive(CrashPoint::AppendAfterWriteBeforeFsync, "crashed.bin", "node0", 0);
+        assert!(matches!(
+            disk.append_file_synced("bkt", "crashed.bin", Bytes::from_static(b"unsynced"))
+                .await,
+            Err(DiskError::FaultyDisk)
+        ));
+        assert!(matches!(disk.read_all("bkt", "crashed.bin").await, Err(DiskError::FileNotFound)));
+
+        disk.set_faults(DiskFaultConfig {
+            torn_write_prob: 1.0,
+            ..Default::default()
+        });
+        assert!(
+            disk.append_file_synced("bkt", "segment.bin", Bytes::from_static(b"-torn"))
+                .await
+                .is_err()
+        );
+        let torn = disk.read_all("bkt", "segment.bin").await.expect("read torn append");
+        assert!(torn.starts_with(b"head-tail"));
+        assert!(torn.len() > b"head-tail".len());
+        assert!(torn.len() < b"head-tail-torn".len());
+
+        assert!(
+            disk.append_file_synced("bkt", "retry.bin", Bytes::from_static(b"first"))
+                .await
+                .is_err()
+        );
+        disk.set_faults(DiskFaultConfig::default());
+        disk.append_file_synced("bkt", "retry.bin", Bytes::from_static(b"-second"))
+            .await
+            .expect("retry after failed creation should succeed");
+        disk.crash_and_reboot();
+        let retried = disk
+            .read_all("bkt", "retry.bin")
+            .await
+            .expect("acknowledged retry must survive reboot");
+        assert!(retried.ends_with(b"-second"));
     }
 }
