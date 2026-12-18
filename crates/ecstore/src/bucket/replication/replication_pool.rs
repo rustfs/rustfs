@@ -995,6 +995,11 @@ fn clear_mrf_carried_writeback(entry: &mut MrfReplicateEntry) {
     entry.carried_expected_resync_stamps.clear();
     entry.carried_expected_target_version_ledger.clear();
     entry.carried_expected_expired_retention_rejections.clear();
+    entry.carried_replication_generation = None;
+}
+
+fn mrf_carried_generation_matches(entry: &MrfReplicateEntry, oi: &ObjectInfo) -> bool {
+    entry.carried_generation_matches(&oi.replication_generation_snapshot())
 }
 
 /// Replays an object or metadata MRF entry against the live source object.
@@ -1053,6 +1058,7 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                 _ => queue_replication_heal(&entry.bucket, oi, retry_count).await,
             })
         } else {
+            let carried_generation_matches = mrf_carried_generation_matches(entry, &oi);
             let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type()).await;
             let (_, disposition, pending_status_writeback) =
                 replicate_object_with_outcome(&roi, storage.clone(), ReplicationAttemptOrigin::MrfReplay).await;
@@ -1071,7 +1077,11 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                     return None;
                 }
                 ReplicationAttemptDisposition::Retry | ReplicationAttemptDisposition::LockBusy => {
-                    retry_entries.push(entry.clone());
+                    let mut retry_entry = entry.clone();
+                    if !carried_generation_matches {
+                        clear_mrf_carried_writeback(&mut retry_entry);
+                    }
+                    retry_entries.push(retry_entry);
                     return None;
                 }
                 ReplicationAttemptDisposition::Persisted | ReplicationAttemptDisposition::Superseded => {}
@@ -1094,16 +1104,19 @@ pub(super) async fn admitted_mrf_replicate_object(
     let dsc = replicate_decision_for_admitted_targets(&entry.target_arns);
     // The journal does not bind this task to a bucket instance. Keep external
     // notifications unbound instead of attaching an old task to a reused name.
+    let carried_generation_matches = mrf_carried_generation_matches(entry, &oi);
     let mut roi = replicate_object_info_from_object_info(oi, dsc, op_type, None).await;
     roi.retry_count = entry.retry_count.max(0) as u32;
-    roi.carried_target_statuses = entry.carried_target_statuses.clone();
-    roi.carried_target_version_ledger = entry.carried_target_version_ledger.clone();
-    roi.carried_resync_stamps = entry.carried_resync_stamps.clone();
-    roi.carried_expired_retention_rejections = entry.carried_expired_retention_rejections.clone();
-    roi.carried_expected_target_statuses = entry.carried_expected_target_statuses.clone();
-    roi.carried_expected_resync_stamps = entry.carried_expected_resync_stamps.clone();
-    roi.carried_expected_target_version_ledger = entry.carried_expected_target_version_ledger.clone();
-    roi.carried_expected_expired_retention_rejections = entry.carried_expected_expired_retention_rejections.clone();
+    if carried_generation_matches {
+        roi.carried_target_statuses = entry.carried_target_statuses.clone();
+        roi.carried_target_version_ledger = entry.carried_target_version_ledger.clone();
+        roi.carried_resync_stamps = entry.carried_resync_stamps.clone();
+        roi.carried_expired_retention_rejections = entry.carried_expired_retention_rejections.clone();
+        roi.carried_expected_target_statuses = entry.carried_expected_target_statuses.clone();
+        roi.carried_expected_resync_stamps = entry.carried_expected_resync_stamps.clone();
+        roi.carried_expected_target_version_ledger = entry.carried_expected_target_version_ledger.clone();
+        roi.carried_expected_expired_retention_rejections = entry.carried_expected_expired_retention_rejections.clone();
+    }
     roi
 }
 
@@ -1268,7 +1281,11 @@ fn replay_mrf_journal<S: ReplicationStorage>(
             };
 
             if admission == ReplicationQueueAdmission::Missed {
-                retry_entries.push(entry.clone());
+                let mut retained_entry = entry.clone();
+                if retained_entry.pending_replication_status_writeback.is_some() {
+                    clear_mrf_carried_writeback(&mut retained_entry);
+                }
+                retry_entries.push(retained_entry);
             } else if admission == ReplicationQueueAdmission::Queued {
                 queued_count += 1;
             }

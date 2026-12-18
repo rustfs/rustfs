@@ -786,6 +786,7 @@ mod tests {
                 carried_expected_resync_stamps: HashMap::new(),
                 carried_expected_target_version_ledger: HashMap::new(),
                 carried_expected_expired_retention_rejections: HashMap::new(),
+                carried_replication_generation: None,
             },
             MrfReplicateEntry {
                 bucket: "bucket-a".to_string(),
@@ -813,6 +814,7 @@ mod tests {
                 carried_expected_resync_stamps: HashMap::new(),
                 carried_expected_target_version_ledger: HashMap::new(),
                 carried_expected_expired_retention_rejections: HashMap::new(),
+                carried_replication_generation: None,
             },
             MrfReplicateEntry {
                 bucket: "bucket-a".to_string(),
@@ -843,6 +845,7 @@ mod tests {
                 carried_expected_resync_stamps: HashMap::new(),
                 carried_expected_target_version_ledger: HashMap::new(),
                 carried_expected_expired_retention_rejections: HashMap::new(),
+                carried_replication_generation: None,
             },
         ];
 

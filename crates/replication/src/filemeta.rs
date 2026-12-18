@@ -783,6 +783,18 @@ pub struct MrfReplicateEntry {
         default
     )]
     pub carried_expected_expired_retention_rejections: HashMap<String, Option<String>>,
+    /// Source generation that the carried writeback fields belong to. Replay
+    /// drops carried state when the live object now belongs to another generation.
+    #[serde(rename = "carriedReplicationGeneration", skip_serializing_if = "Option::is_none", default)]
+    pub carried_replication_generation: Option<ReplicationGenerationSnapshot>,
+}
+
+impl MrfReplicateEntry {
+    pub fn carried_generation_matches(&self, generation: &ReplicationGenerationSnapshot) -> bool {
+        self.carried_replication_generation
+            .as_ref()
+            .is_some_and(|carried| !carried.invalid && !generation.invalid && carried == generation)
+    }
 }
 
 fn retry_count_to_mrf(retry_count: u32) -> i32 {
@@ -1095,6 +1107,7 @@ impl ReplicationWorkerOperation for ReplicateObjectInfo {
             carried_expected_resync_stamps: self.carried_expected_resync_stamps.clone(),
             carried_expected_target_version_ledger: self.carried_expected_target_version_ledger.clone(),
             carried_expected_expired_retention_rejections: self.carried_expected_expired_retention_rejections.clone(),
+            carried_replication_generation: self.has_carried_writeback().then(|| self.replication_generation.clone()),
             ..Default::default()
         }
     }
@@ -1126,6 +1139,17 @@ static REPL_STATUS_REGEX: LazyLock<Regex> = LazyLock::new(|| match Regex::new(r"
 });
 
 impl ReplicateObjectInfo {
+    fn has_carried_writeback(&self) -> bool {
+        !self.carried_target_statuses.is_empty()
+            || !self.carried_target_version_ledger.is_empty()
+            || !self.carried_resync_stamps.is_empty()
+            || !self.carried_expired_retention_rejections.is_empty()
+            || !self.carried_expected_target_statuses.is_empty()
+            || !self.carried_expected_resync_stamps.is_empty()
+            || !self.carried_expected_target_version_ledger.is_empty()
+            || !self.carried_expected_expired_retention_rejections.is_empty()
+    }
+
     /// Returns the target set captured when this queued operation was admitted.
     /// Resync decisions are more specific than the general heal decision and must
     /// win for ExistingObject work.
@@ -1184,6 +1208,7 @@ impl ReplicateObjectInfo {
             carried_expected_resync_stamps: self.carried_expected_resync_stamps.clone(),
             carried_expected_target_version_ledger: self.carried_expected_target_version_ledger.clone(),
             carried_expected_expired_retention_rejections: self.carried_expected_expired_retention_rejections.clone(),
+            carried_replication_generation: self.has_carried_writeback().then(|| self.replication_generation.clone()),
             ..Default::default()
         }
     }

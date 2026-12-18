@@ -11759,6 +11759,10 @@ mod tests {
         let fixture = mixed_sync_async_fixture().await;
         let entry = fixture.ri_async.to_mrf_entry();
         assert_eq!(
+            entry.carried_replication_generation,
+            Some(fixture.source.replication_generation_snapshot())
+        );
+        assert_eq!(
             entry.carried_target_statuses.get(&fixture.sync_arn),
             Some(&ReplicationStatusType::Completed)
         );
@@ -11773,6 +11777,7 @@ mod tests {
         let decoded =
             super::super::replication_resync_boundary::decode_mrf_file(&encoded).expect("mixed async MRF entry must decode");
         assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].carried_replication_generation, entry.carried_replication_generation);
         assert_eq!(decoded[0].carried_target_statuses, entry.carried_target_statuses);
         assert_eq!(decoded[0].carried_target_version_ledger, entry.carried_target_version_ledger);
         assert_eq!(decoded[0].carried_resync_stamps, entry.carried_resync_stamps);
@@ -12085,6 +12090,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mrf_replay_drops_carried_writeback_for_a_newer_generation() {
+        use super::super::replication_filemeta_boundary::replication_statuses_map;
+
+        let fixture = mixed_sync_async_fixture().await;
+        let entry = fixture.ri_async.to_mrf_entry();
+        assert_eq!(
+            entry.carried_replication_generation,
+            Some(fixture.source.replication_generation_snapshot())
+        );
+        assert!(!entry.carried_target_statuses.is_empty());
+
+        let mut metadata = (*fixture.source.user_defined).clone();
+        insert_str(
+            &mut metadata,
+            rustfs_utils::http::SUFFIX_REPLICATION_GENERATION,
+            Uuid::new_v4().to_string(),
+        );
+        let newer_source = ObjectInfo {
+            user_defined: Arc::new(metadata),
+            ..fixture.source.clone()
+        };
+        assert_ne!(
+            newer_source.replication_generation_snapshot(),
+            fixture.source.replication_generation_snapshot()
+        );
+        let target_async = ReplicationTargetStore::remote_target_client("source", &fixture.async_arn)
+            .await
+            .expect("async test target should be registered");
+        ReplicationTargetStore::mark_target_offline_for_test(&target_async).await;
+
+        let storage = stateful_replay_storage(newer_source.clone());
+        *storage.put_metadata_result.lock().expect("result lock") = Some(Error::ErasureReadQuorum);
+        let mut retained = Vec::new();
+        assert_eq!(
+            super::super::replication_pool::replay_mrf_object_entry(&entry, &storage, &mut retained).await,
+            None
+        );
+        assert_eq!(retained.len(), 1, "a retry must retain the entry");
+        assert!(retained[0].carried_target_statuses.is_empty());
+        assert!(retained[0].carried_target_version_ledger.is_empty());
+        assert!(retained[0].carried_resync_stamps.is_empty());
+        assert!(retained[0].carried_expired_retention_rejections.is_empty());
+        assert_eq!(retained[0].carried_replication_generation, None);
+
+        *storage.put_metadata_result.lock().expect("result lock") = None;
+        let mut retained_after = Vec::new();
+        assert_eq!(
+            super::super::replication_pool::replay_mrf_object_entry(&entry, &storage, &mut retained_after).await,
+            None
+        );
+        let current = storage.current_info.lock().expect("info lock").clone();
+        assert_eq!(
+            current.replication_state().targets.get(&fixture.sync_arn),
+            Some(&ReplicationStatusType::Pending),
+            "the older generation's carried sync verdict must not mark the newer generation as completed"
+        );
+        assert_eq!(
+            current.replication_state().targets.get(&fixture.async_arn),
+            Some(&ReplicationStatusType::Failed)
+        );
+        let eval = storage
+            .last_put_eval
+            .lock()
+            .expect("eval lock")
+            .clone()
+            .expect("newer generation writeback");
+        let statuses = replication_statuses_map(
+            &rustfs_utils::http::metadata_compat::get_str(&eval, rustfs_utils::http::SUFFIX_REPLICATION_STATUS)
+                .expect("writeback status"),
+        );
+        assert_eq!(statuses.get(&fixture.sync_arn), Some(&ReplicationStatusType::Pending));
+        assert_eq!(statuses.get(&fixture.async_arn), Some(&ReplicationStatusType::Failed));
+        fixture.stop();
+    }
+
+    #[tokio::test]
     async fn mrf_object_target_retry_clears_persisted_carried_writeback() {
         use super::super::replication_filemeta_boundary::{MrfOpKind, MrfReplicateEntry, replication_statuses_map};
 
@@ -12111,6 +12192,7 @@ mod tests {
             carried_target_version_ledger: vec![(sync_arn.clone(), "stale-version".to_string())],
             carried_resync_stamps: vec![(sync_arn.clone(), "stale-stamp".to_string())],
             carried_expired_retention_rejections: vec![(sync_arn.clone(), "stale-deadline".to_string())],
+            carried_replication_generation: Some(source.replication_generation_snapshot()),
             ..Default::default()
         };
 
@@ -12192,6 +12274,7 @@ mod tests {
             carried_expected_resync_stamps: HashMap::from([(sync_arn.clone(), None)]),
             carried_expected_target_version_ledger: HashMap::from([(sync_arn.clone(), None)]),
             carried_expected_expired_retention_rejections: HashMap::from([(sync_arn.clone(), None)]),
+            carried_replication_generation: Some(source.replication_generation_snapshot()),
             ..Default::default()
         };
 
@@ -12386,6 +12469,7 @@ mod tests {
             carried_expected_resync_stamps: HashMap::from([(sync_arn.clone(), None)]),
             carried_expected_target_version_ledger: HashMap::from([(sync_arn.clone(), None)]),
             carried_expected_expired_retention_rejections: HashMap::from([(sync_arn.clone(), None)]),
+            carried_replication_generation: Some(source.replication_generation_snapshot()),
             ..Default::default()
         };
         let storage = stateful_replay_storage(source.clone());
