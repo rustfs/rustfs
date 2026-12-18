@@ -12938,6 +12938,85 @@ async fn decommission_durable_ilm_terminal_receipt_recovers_failed_source_cleanu
 #[cfg(feature = "test-util")]
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
+async fn decommission_final_sweep_uses_disk_when_bucket_cache_predates_legacy_admission() {
+    use crate::bucket::metadata::{BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE};
+    use crate::bucket::metadata_sys::{bucket_metadata_sys_of, init_bucket_metadata_sys};
+
+    let directory = tempfile::tempdir().expect("create final sweep fixture directory");
+    let (_, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(directory.path(), "legacy-final-sweep", &[4, 4])).await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let bucket = "legacy-final-sweep-bucket";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create the bucket that is now durable after admission");
+    // Model a completed transfer before invoking the final sweep.
+    for file in [BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE] {
+        let path = format!("{BUCKET_META_PREFIX}/{bucket}/{file}");
+        match com::read_config(store.pools[0].clone(), &path).await {
+            Ok(data) => {
+                com::save_config(store.pools[1].clone(), &path, data)
+                    .await
+                    .expect("transfer bucket metadata to the retained pool");
+                com::delete_config(store.pools[0].clone(), &path)
+                    .await
+                    .expect("remove transferred bucket metadata from the source pool");
+            }
+            Err(Error::ConfigNotFound) => {}
+            Err(err) => panic!("read source bucket metadata: {err}"),
+        }
+    }
+    let incarnation = store
+        .bucket_incarnation_id_from_disk(bucket)
+        .await
+        .expect("durable incarnation");
+    let sys = bucket_metadata_sys_of(&store.ctx).expect("fixture bucket metadata system");
+    let sys = sys.read().await.clone();
+    let mut cached_before_admission = (*sys.get(bucket).await.expect("cached metadata")).clone();
+    cached_before_admission.bucket_incarnation_id = uuid::Uuid::nil();
+    cached_before_admission.bucket_incarnation_sidecar = false;
+    // The verifying node may still have the startup cache after admission on a peer.
+    sys.set(bucket.to_owned(), Arc::new(cached_before_admission)).await;
+    let stale_error = crate::bucket::lifecycle::get_expiry_configs(&store, bucket)
+        .await
+        .expect_err("the previous completion lookup combines the disk identity with the stale cached configuration");
+    assert!(
+        stale_error
+            .to_string()
+            .contains("bucket lifecycle metadata is not authoritative")
+    );
+
+    let active_pool_meta = {
+        let mut pool_meta = store.pool_meta.write().await;
+        pool_meta.pools[0].decommission = Some(PoolDecommissionInfo {
+            start_time: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        });
+        pool_meta.clone()
+    };
+    active_pool_meta
+        .save(store.pools.clone())
+        .await
+        .expect("persist the active decommission generation");
+
+    store
+        .check_after_decommission_for_test(0)
+        .await
+        .expect("the final sweep must read the durable bucket state instead of the stale cache");
+    assert_eq!(
+        store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("same durable incarnation"),
+        incarnation
+    );
+    shutdown.cancel();
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
 async fn decommission_final_sweep_blocks_cancel_until_source_cleanup_finishes() {
     let temp_dir = tempfile::tempdir().expect("create final sweep gate store dir");
     let (_ctx, store, _shutdown) =

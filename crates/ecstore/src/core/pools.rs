@@ -3812,16 +3812,6 @@ fn resolve_decommission_preflight_heal_result<T>(bucket: &str, result: Result<T>
     })
 }
 
-fn resolve_decommission_optional_bucket_config_result<T>(bucket: &str, stage: &str, result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(config) => Ok(Some(config)),
-        Err(Error::ConfigNotFound) => Ok(None),
-        Err(err) => Err(Error::other(format!(
-            "decommission {stage} config load failed for bucket {bucket}: {err}"
-        ))),
-    }
-}
-
 fn decommission_source_cleanup_error_source(mut err: &Error) -> &Error {
     while let Some(source) = data_movement::data_movement_stage_source(err) {
         err = source;
@@ -24142,20 +24132,15 @@ impl ECStore {
         for (set_index, set) in pool.disk_set.iter().enumerate() {
             let require_all_disks = unresolved_entries.iter().any(|entry| entry.set_index == set_index);
             for bucket_info in &buckets {
-                let mut lifecycle_config = None;
-                let mut object_lock_config = None;
-                let mut replication_configured = false;
-                if bucket_info.name != RUSTFS_META_BUCKET {
-                    let expiry_configs = get_expiry_configs(self, &bucket_info.name).await?;
-                    lifecycle_config = expiry_configs.lifecycle.map(|config| (*config).clone());
-                    object_lock_config = expiry_configs.object_lock.map(|config| (*config).clone());
-                    replication_configured = resolve_decommission_optional_bucket_config_result(
-                        &bucket_info.name,
-                        "replication",
-                        metadata_sys::get_replication_config_in(&self.ctx, &bucket_info.name).await,
-                    )?
-                    .is_some();
-                }
+                // Admission may have persisted a legacy bucket identity on another
+                // node. Verify with one disk snapshot, without pairing it with cached rules.
+                let metadata_sys::DataMovementBucketConfigs {
+                    lifecycle_config,
+                    object_lock_config,
+                    replication_config,
+                    ..
+                } = metadata_sys::verify_data_movement_bucket_configs(self, &bucket_info.name).await?;
+                let replication_configured = replication_config.is_some();
 
                 let versions_found = Arc::new(AtomicUsize::new(0));
                 let entry_error = Arc::new(tokio::sync::Mutex::new(None::<Error>));
@@ -34358,15 +34343,14 @@ mod pools_tests {
         reserve_decommission_start_target_capacity, resolve_decommission_bucket_state,
         resolve_decommission_check_after_list_result, resolve_decommission_entry_cleanup_delete_result,
         resolve_decommission_entry_exact_versions, resolve_decommission_entry_reload_result,
-        resolve_decommission_listing_worker_result, resolve_decommission_optional_bucket_config_result,
-        resolve_decommission_pool_meta_reload_result, resolve_decommission_preflight_heal_result,
-        resolve_decommission_progress_save_result, resolve_decommission_terminal_mark_after_error_result,
-        resolve_decommission_terminal_mark_result, resolve_decommission_update_after_result,
-        resolve_start_decommission_pool_meta_reload_result, resumable_decommission_queue_indices,
-        rollback_start_decommission_pool_meta, run_decommission_buckets_bounded, run_decommission_listing_with_retry,
-        run_decommission_listing_with_retry_and_drain, run_decommission_phases, run_decommission_side_effect,
-        save_pool_meta_object_cas, select_decommission_capacity_model, should_cleanup_decommission_source_entry,
-        should_continue_decommission_queue, should_count_decommission_version_complete,
+        resolve_decommission_listing_worker_result, resolve_decommission_pool_meta_reload_result,
+        resolve_decommission_preflight_heal_result, resolve_decommission_progress_save_result,
+        resolve_decommission_terminal_mark_after_error_result, resolve_decommission_terminal_mark_result,
+        resolve_decommission_update_after_result, resolve_start_decommission_pool_meta_reload_result,
+        resumable_decommission_queue_indices, rollback_start_decommission_pool_meta, run_decommission_buckets_bounded,
+        run_decommission_listing_with_retry, run_decommission_listing_with_retry_and_drain, run_decommission_phases,
+        run_decommission_side_effect, save_pool_meta_object_cas, select_decommission_capacity_model,
+        should_cleanup_decommission_source_entry, should_continue_decommission_queue, should_count_decommission_version_complete,
         should_fail_decommission_pool_after_exhausted_source_changed, should_preserve_decommission_canceled_state,
         should_reject_decommission_cancel_as_terminal, should_retry_decommission_cancel_reload,
         should_retry_decommission_listing, should_skip_canceled_decommission_routine, spawn_decommission_index_cancelers,
@@ -39751,31 +39735,6 @@ mod pools_tests {
                 .expect_err("a refused heal must fail the start");
             assert_eq!(err, Error::SlowDown);
         }
-    }
-
-    #[test]
-    fn test_resolve_decommission_optional_bucket_config_result_passthrough() {
-        let result = resolve_decommission_optional_bucket_config_result("bucket-a", "replication", Ok(42_u8))
-            .expect("bucket config should pass through");
-        assert_eq!(result, Some(42));
-    }
-
-    #[test]
-    fn test_resolve_decommission_optional_bucket_config_result_returns_none_for_missing_config() {
-        let result =
-            resolve_decommission_optional_bucket_config_result::<()>("bucket-a", "versioning", Err(Error::ConfigNotFound))
-                .expect("missing bucket config should map to None");
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_resolve_decommission_optional_bucket_config_result_wraps_other_errors() {
-        let err = resolve_decommission_optional_bucket_config_result::<()>("bucket-a", "replication", Err(Error::SlowDown))
-            .expect_err("unexpected bucket config errors should be wrapped with context");
-        assert!(
-            err.to_string()
-                .contains("decommission replication config load failed for bucket bucket-a")
-        );
     }
 
     #[test]
