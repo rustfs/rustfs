@@ -3053,17 +3053,19 @@ impl Erasure {
                     // contender writes to the downstream until authenticated
                     // direct bytes or a complete verified quorum has won.
                     let mut fallback_data = Vec::with_capacity(length);
-                    let mut fallback = Box::pin(self.decode_quantized_range_quorum(
-                        &mut fallback_data,
-                        readers,
-                        output_offset,
-                        length,
-                        read_shard_size,
-                        read_costs,
-                        deferred_handles,
-                        deferred_reopeners,
-                        Some(target_shard),
-                        Arc::clone(&repair),
+                    let mut fallback = Box::pin(crate::erasure::codec::shard_emit::without_shard_emitter(
+                        self.decode_quantized_range_quorum(
+                            &mut fallback_data,
+                            readers,
+                            output_offset,
+                            length,
+                            read_shard_size,
+                            read_costs,
+                            deferred_handles,
+                            deferred_reopeners,
+                            Some(target_shard),
+                            Arc::clone(&repair),
+                        ),
                     ));
                     if initial_result.is_some() {
                         outcome = (&mut fallback).await;
@@ -3764,7 +3766,9 @@ mod tests {
     }
     use crate::{
         disk::error::DiskError,
+        erasure::codec::shard_emit::with_shard_emitter,
         erasure::coding::{BitrotReader, BitrotWriter},
+        object_api::{GetObjectChunkReceiver, new_get_object_chunk_sink},
     };
     use rustfs_utils::HashAlgorithm;
     use std::future::Future;
@@ -3969,6 +3973,14 @@ mod tests {
         (readers, counters)
     }
 
+    async fn collect_chunk_sink(mut receiver: GetObjectChunkReceiver) -> Vec<u8> {
+        let mut received = Vec::new();
+        while let Some(chunk) = std::future::poll_fn(|cx| receiver.poll_next_chunk(cx, usize::MAX)).await {
+            received.extend_from_slice(&chunk);
+        }
+        received
+    }
+
     #[tokio::test]
     async fn quantized_direct_reads_only_the_requested_authenticated_data_shard() {
         let data = b"abcdefghijklmnop";
@@ -4040,15 +4052,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quantized_direct_verifies_every_frame_before_emitting_and_recovers_corruption() {
+    async fn quantized_direct_chunk_sink_verifies_every_frame_and_recovers_corruption() {
         let data = b"abcdefghijklmnop";
         let erasure = Erasure::new(2, 2, data.len());
         for corrupt in [false, true] {
             let (readers, counters) = quantized_counting_readers(&erasure, data, 4, 0, 8, corrupt.then_some(0)).await;
-            let mut output = Vec::new();
-            let outcome = erasure
-                .decode_quantized_range_with_stripe_handles_and_reopeners(
-                    &mut output,
+            let (sink, receiver) = new_get_object_chunk_sink(32);
+            let (mut writer, emitter) = sink.take().expect("take the chunk sink").into_parts();
+            let outcome = with_shard_emitter(
+                emitter.expect("chunk sink must offer a shard emitter"),
+                erasure.decode_quantized_range_with_stripe_handles_and_reopeners(
+                    &mut writer,
                     readers,
                     2,
                     6,
@@ -4057,14 +4071,21 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                     true,
-                )
-                .await;
+                ),
+            )
+            .await;
 
+            assert!(outcome.error.is_none(), "corrupt={corrupt}: decode failed: {:?}", outcome.error);
             assert_eq!(
                 outcome.written, 6,
                 "corrupt={corrupt}: authenticated or reconstructed range must complete"
             );
-            assert_eq!(output, &data[2..8], "corrupt={corrupt}: no corrupt prefix may reach the writer");
+            drop(writer);
+            assert_eq!(
+                collect_chunk_sink(receiver).await,
+                &data[2..8],
+                "corrupt={corrupt}: deliver the exact range once"
+            );
             assert_eq!(
                 outcome.repair.needed(false),
                 corrupt,
@@ -4169,7 +4190,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     #[serial_test::serial]
-    async fn quantized_direct_stalled_target_recovers_without_waiting_for_disk_timeout() {
+    async fn quantized_direct_chunk_sink_recovers_a_stalled_target_without_waiting_for_disk_timeout() {
         let data = b"abcdefghijklmnop";
         let erasure = Erasure::new(2, 2, data.len());
         let (readers, _) = quantized_counting_readers(&erasure, data, 4, 4, 4, None).await;
@@ -4197,12 +4218,14 @@ mod tests {
                 ))
             })
             .collect();
-        let mut output = Vec::new();
+        let (sink, receiver) = new_get_object_chunk_sink(32);
+        let (mut writer, emitter) = sink.take().expect("take the chunk sink").into_parts();
         let started = TokioInstant::now();
         let outcome = temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_DISK_READ_TIMEOUT, Some("30"))], async {
-            erasure
-                .decode_quantized_range_with_stripe_handles_and_reopeners(
-                    &mut output,
+            with_shard_emitter(
+                emitter.expect("chunk sink must offer a shard emitter"),
+                erasure.decode_quantized_range_with_stripe_handles_and_reopeners(
+                    &mut writer,
                     readers,
                     5,
                     2,
@@ -4211,13 +4234,16 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                     true,
-                )
-                .await
+                ),
+            )
+            .await
         })
         .await;
 
+        assert!(outcome.error.is_none(), "hedged reconstruction failed: {:?}", outcome.error);
         assert_eq!(outcome.written, 2, "fast parity must recover the stalled q slice");
-        assert_eq!(output, &data[13..15], "timeout recovery must retain the original q offset");
+        drop(writer);
+        assert_eq!(collect_chunk_sink(receiver).await, &data[13..15], "deliver the exact hedged range once");
         assert!(!outcome.repair.needed(true), "a hedged healthy target is not a missing storage shard");
         assert!(
             started.elapsed() <= Duration::from_millis(150),
@@ -8096,7 +8122,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_data_blocks_observed_notifies_only_when_heap_emitter_accepts() {
-        use crate::erasure::codec::shard_emit::{ShardEmitter, with_shard_emitter};
+        use crate::erasure::codec::shard_emit::ShardEmitter;
         use std::task::{Context, Poll};
 
         struct DecliningHeapEmitter;
@@ -8153,7 +8179,7 @@ mod tests {
         assert_eq!(writer.stream_bytes, b"bcdefg");
 
         // 2. Accepting chunk-pipe emitter fires `on_zero_copy_emit` once per accepted slice and skips `AsyncWrite`.
-        let (sink, mut rx) = crate::object_api::new_get_object_chunk_sink(64 * 1024);
+        let (sink, rx) = new_get_object_chunk_sink(64 * 1024);
         let (_, emitter) = sink.take().expect("sink writer").into_parts();
         let emitter = emitter.expect("chunk pipe must attach a shard emitter");
         let mut accepting_blocks = vec![Some(ShardBuf::from(b"abcd".to_vec())), Some(ShardBuf::from(b"efgh".to_vec()))];
@@ -8175,10 +8201,6 @@ mod tests {
         assert_eq!(writer.zero_copy_bytes, b"bcdefg");
         assert!(writer.stream_bytes.is_empty(), "accepted shards must bypass AsyncWrite copy");
 
-        let mut received = Vec::new();
-        while let Some(chunk) = std::future::poll_fn(|cx| rx.poll_next_chunk(cx, 1024)).await {
-            received.extend_from_slice(&chunk);
-        }
-        assert_eq!(received, b"bcdefg");
+        assert_eq!(collect_chunk_sink(rx).await, b"bcdefg");
     }
 }
