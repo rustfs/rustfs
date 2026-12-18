@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::peer::get_disk_infos_with_fresh_capacity;
 use super::*;
 use crate::config::storageclass;
 use crate::core::pools::merge_pool_status_refresh;
@@ -584,8 +585,9 @@ impl ECStore {
         // `DiskInfo` call on each drive of that set in every pool. A reading
         // up to `POOL_SPACE_CACHE_TTL` old is enough: pools are excluded at
         // `DISK_RESERVE_FRACTION` headroom, well before a drive is full. A
-        // single PUT or copy that fails for lack of space also drops its set's
-        // reading at once (see `put_object_in_pool`); other writes rely on the TTL.
+        // write that fails for lack of space drops its set's reading (see
+        // `forget_pool_space_after_write_error`), and the next placement reads
+        // that set's capacity fresh, past the drives' own capacity cache.
         let topology_generation = self.ctx.topology_generation();
 
         let mut n_sets = vec![0; self.pools.len()];
@@ -600,9 +602,13 @@ impl ECStore {
             let disk_infos = if let Some(cached) = self.ctx.pool_space_cache.get(topology_generation, idx, set_idx) {
                 cached
             } else {
-                let read_epoch = self.ctx.pool_space_cache.epoch();
+                let read = self.ctx.pool_space_cache.begin_read(idx, set_idx);
                 let disks = set.disk_inventory().await;
-                let fetched = get_disk_infos(&disks).await;
+                let fetched = if read.fresh_capacity {
+                    get_disk_infos_with_fresh_capacity(&disks).await
+                } else {
+                    get_disk_infos(&disks).await
+                };
                 let all_present_healthy = disks
                     .iter()
                     .zip(fetched.iter())
@@ -610,7 +616,7 @@ impl ECStore {
                 if !fetched.is_empty() && all_present_healthy {
                     self.ctx
                         .pool_space_cache
-                        .insert(topology_generation, idx, set_idx, fetched.clone(), read_epoch);
+                        .insert(topology_generation, idx, set_idx, fetched.clone(), read);
                 }
                 fetched
             };
@@ -627,6 +633,17 @@ impl ECStore {
         }
 
         build_server_pools_available_space(bucket, size, &n_sets, &infos).await
+    }
+
+    /// Placement may have chosen `pool_idx` from a cached free-space reading
+    /// of `object`'s set. If a write there failed for lack of space or write
+    /// quorum, drop that reading so the next placement reads the set again.
+    pub(super) fn forget_pool_space_after_write_error(&self, pool_idx: usize, object: &str, err: &Error) {
+        if let Some(pool) = self.pools.get(pool_idx) {
+            self.ctx
+                .pool_space_cache
+                .forget_after_write_error(pool_idx, pool.get_disks_by_key(object).set_index, err);
+        }
     }
 
     pub(super) async fn is_suspended(&self, idx: usize) -> bool {
@@ -3796,6 +3813,10 @@ mod tests {
 
 #[cfg(test)]
 mod pool_space_cache_tests {
+    use super::*;
+    use crate::set_disk::rename_fault_injection;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+    use crate::storage_api_contracts::object::ObjectIO as _;
     use std::time::Duration;
 
     // Long enough that a slow test runner cannot expire an entry between steps.
@@ -3826,6 +3847,58 @@ mod pool_space_cache_tests {
         assert!(
             cache.get_with_ttl(generation, 0, set_idx, NO_EXPIRY).is_some(),
             "the next placement must read a forgotten set again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_put_that_loses_write_quorum_drops_only_its_sets_cached_space() {
+        let (_temp_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+        let bucket = "pool-space-quorum-loss";
+        let object = "placement/quorum-loss";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let generation = store.ctx.topology_generation();
+        let cache = &store.ctx.pool_space_cache;
+        let set_idx = |pool_idx: usize| store.pools[pool_idx].get_disks_by_key(object).set_index;
+        let cached = |pool_idx: usize| cache.get_with_ttl(generation, pool_idx, set_idx(pool_idx), NO_EXPIRY);
+
+        assert!(store.get_available_pool_idx(bucket, object, 4).await.is_some());
+        assert!(cached(0).is_some() && cached(1).is_some(), "placement must cache both pools");
+
+        // One failed rename of the set's two drives leaves the write below quorum.
+        let fault = rename_fault_injection::fail_rename_on(object, &[0]);
+        let mut reader = PutObjReader::from_vec(b"data".to_vec());
+        let err = store
+            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+            .await
+            .expect_err("a PUT that commits on one of two drives must lose write quorum");
+        drop(fault);
+        assert!(
+            matches!(err, Error::ErasureWriteQuorum | Error::InsufficientWriteQuorum(_, _)),
+            "write-quorum error expected: {err:?}"
+        );
+
+        let dropped: Vec<usize> = (0..2).filter(|&pool_idx| cached(pool_idx).is_none()).collect();
+        assert_eq!(dropped.len(), 1, "only the written set's reading must be dropped");
+        let dropped = dropped[0];
+        assert!(cache.begin_read(dropped, set_idx(dropped)).fresh_capacity);
+
+        assert!(store.get_available_pool_idx(bucket, object, 4).await.is_some());
+        let reread = cached(dropped).expect("the next placement must read the dropped set again");
+        assert!(
+            reread.iter().flatten().all(|info| info.fresh_capacity),
+            "the dropped set's capacity must be read past the drives' own cache"
+        );
+        let other = 1 - dropped;
+        assert!(
+            cached(other)
+                .expect("the other pool keeps its reading")
+                .iter()
+                .flatten()
+                .all(|info| !info.fresh_capacity),
+            "a healthy set keeps the ordinary reading"
         );
     }
 }

@@ -9020,7 +9020,7 @@ pub(in crate::set_disk) mod cleanup_fault_injection {
 /// spawned fan-out tasks; each test uses a unique object and clears the
 /// registry through the returned guard.
 #[cfg(test)]
-pub(in crate::set_disk) mod rename_fault_injection {
+pub(crate) mod rename_fault_injection {
     use super::DiskError;
     use std::sync::{Mutex, OnceLock};
 

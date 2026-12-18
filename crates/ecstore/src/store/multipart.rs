@@ -869,6 +869,7 @@ impl ECStore {
         self.pools[pool_idx]
             .put_object_part(bucket, object, upload_id, part_id, data, opts)
             .await
+            .inspect_err(|err| self.forget_pool_space_after_write_error(pool_idx, object, err))
     }
 
     pub(crate) async fn put_object_part_for_data_movement(
@@ -1424,17 +1425,22 @@ impl ECStore {
         }
 
         let complete = |pool_idx: usize, parts| {
-            self.pools[pool_idx]
-                .get_disks_by_key(object)
-                .complete_multipart_upload_with_store(
-                    bucket,
-                    object,
-                    upload_id,
-                    parts,
-                    opts,
-                    Some((self.as_ref(), uses_multipool_commit)),
-                )
-                .boxed()
+            let store = self.as_ref();
+            async move {
+                store.pools[pool_idx]
+                    .get_disks_by_key(object)
+                    .complete_multipart_upload_with_store(
+                        bucket,
+                        object,
+                        upload_id,
+                        parts,
+                        opts,
+                        Some((store, uses_multipool_commit)),
+                    )
+                    .await
+                    .inspect_err(|err| store.forget_pool_space_after_write_error(pool_idx, object, err))
+            }
+            .boxed()
         };
         let result = match self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await {
             Ok(pool_idx) => complete(pool_idx, uploaded_parts).await,

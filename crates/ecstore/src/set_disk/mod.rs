@@ -1242,6 +1242,8 @@ mod core;
 #[cfg(test)]
 pub(crate) use core::io_primitives::disk_call_counters;
 #[cfg(test)]
+pub(crate) use core::io_primitives::rename_fault_injection;
+#[cfg(test)]
 pub(crate) use core::io_primitives::{ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, rename_fanout_barrier};
 pub(crate) use core::read_budget;
 mod ctx;
