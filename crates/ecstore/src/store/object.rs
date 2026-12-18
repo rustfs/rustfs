@@ -5572,16 +5572,11 @@ impl ECStore {
                     .await?
             }
         };
-        let set = self.pools[idx].get_disks_by_key(object);
-        let result = set
+        self.pools[idx]
+            .get_disks_by_key(object)
             .put_object_in_store(bucket, object, data, opts, self, multipool_commit)
-            .await;
-        if let Err(err) = &result {
-            // Placement may have chosen this pool from a cached free-space
-            // reading of this set. Read it again before the next placement.
-            self.ctx.pool_space_cache.forget_after_write_error(idx, set.set_index, err);
-        }
-        result
+            .await
+            .inspect_err(|err| self.forget_pool_space_after_write_error(idx, object, err))
     }
 
     #[instrument(level = "debug", skip(self, data))]

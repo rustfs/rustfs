@@ -601,7 +601,7 @@ impl ECStore {
             let disk_infos = if let Some(cached) = self.ctx.pool_space_cache.get(topology_generation, idx, set_idx) {
                 cached
             } else {
-                let read = self.ctx.pool_space_cache.begin_read(idx, set_idx);
+                let read_started = std::time::Instant::now();
                 let disks = set.disk_inventory().await;
                 let fetched = get_disk_infos(&disks).await;
                 let all_present_healthy = disks
@@ -611,7 +611,7 @@ impl ECStore {
                 if !fetched.is_empty() && all_present_healthy {
                     self.ctx
                         .pool_space_cache
-                        .insert(topology_generation, idx, set_idx, fetched.clone(), read);
+                        .insert(topology_generation, idx, set_idx, fetched.clone(), read_started);
                 }
                 fetched
             };

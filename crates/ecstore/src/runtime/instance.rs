@@ -102,23 +102,8 @@ pub(crate) struct PoolSpaceDiskInfoCache {
 #[derive(Debug, Default)]
 struct PoolSpaceCacheState {
     entries: HashMap<PoolSpaceCacheKey, PoolSpaceCacheEntry>,
-    /// Sets whose reading a failed write dropped, keyed by (pool, set).
-    invalidated: HashMap<(usize, usize), PoolSpaceSetInvalidation>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct PoolSpaceSetInvalidation {
-    /// How many times a failed write dropped this set's reading.
-    count: u64,
-    /// When the latest failure was recorded.
-    failed_at: Option<std::time::Instant>,
-}
-
-/// Taken by [`PoolSpaceDiskInfoCache::begin_read`] before a placement reads a
-/// set's drives, and passed back to [`PoolSpaceDiskInfoCache::insert`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PoolSpaceRead {
-    invalidations: u64,
+    /// When a failed write last dropped each set's reading, keyed by (pool, set).
+    failed_at: HashMap<(usize, usize), std::time::Instant>,
 }
 
 impl PoolSpaceDiskInfoCache {
@@ -138,29 +123,18 @@ impl PoolSpaceDiskInfoCache {
         (cached_at.elapsed() < ttl).then(|| infos.clone())
     }
 
-    /// Start reading the drives of set `set_idx` of pool `pool_idx`.
-    pub(crate) fn begin_read(&self, pool_idx: usize, set_idx: usize) -> PoolSpaceRead {
-        let invalidations = self
-            .state
-            .read()
-            .invalidated
-            .get(&(pool_idx, set_idx))
-            .map_or(0, |invalidation| invalidation.count);
-        PoolSpaceRead { invalidations }
-    }
-
-    /// Cache a reading started with `read`, unless a failed write dropped
-    /// this set's reading while it was being taken or within
-    /// `POOL_SPACE_RECACHE_HOLD_OFF` before now.
+    /// Cache a reading of the set's drives that started at `read_started`,
+    /// unless a failed write dropped this set's reading after the reading
+    /// started or within `POOL_SPACE_RECACHE_HOLD_OFF` before now.
     pub(crate) fn insert(
         &self,
         generation: u64,
         pool_idx: usize,
         set_idx: usize,
         infos: Vec<Option<crate::disk::DiskInfo>>,
-        read: PoolSpaceRead,
+        read_started: std::time::Instant,
     ) {
-        self.insert_at(generation, pool_idx, set_idx, infos, read, std::time::Instant::now());
+        self.insert_at(generation, pool_idx, set_idx, infos, read_started, std::time::Instant::now());
     }
 
     fn insert_at(
@@ -169,15 +143,12 @@ impl PoolSpaceDiskInfoCache {
         pool_idx: usize,
         set_idx: usize,
         infos: Vec<Option<crate::disk::DiskInfo>>,
-        read: PoolSpaceRead,
+        read_started: std::time::Instant,
         now: std::time::Instant,
     ) {
         let mut state = self.state.write();
-        let invalidation = state.invalidated.get(&(pool_idx, set_idx)).copied().unwrap_or_default();
-        if invalidation.count != read.invalidations
-            || invalidation
-                .failed_at
-                .is_some_and(|failed_at| now.saturating_duration_since(failed_at) < POOL_SPACE_RECACHE_HOLD_OFF)
+        if let Some(&failed_at) = state.failed_at.get(&(pool_idx, set_idx))
+            && (failed_at >= read_started || now.saturating_duration_since(failed_at) < POOL_SPACE_RECACHE_HOLD_OFF)
         {
             return;
         }
@@ -200,9 +171,7 @@ impl PoolSpaceDiskInfoCache {
         state
             .entries
             .retain(|&(_, entry_pool, entry_set), _| (entry_pool, entry_set) != (pool_idx, set_idx));
-        let invalidation = state.invalidated.entry((pool_idx, set_idx)).or_default();
-        invalidation.count += 1;
-        invalidation.failed_at = Some(std::time::Instant::now());
+        state.failed_at.insert((pool_idx, set_idx), std::time::Instant::now());
         true
     }
 }
@@ -3011,7 +2980,7 @@ mod multipart_instance_authority_tests {
         })];
 
         assert!(cache.get(1, 0, 3).is_none());
-        cache.insert(1, 0, 3, sample, cache.begin_read(0, 3));
+        cache.insert(1, 0, 3, sample, std::time::Instant::now());
 
         let hit = cache.get(1, 0, 3).expect("same generation must hit");
         assert_eq!(hit.len(), 1);
@@ -3032,9 +3001,9 @@ mod multipart_instance_authority_tests {
         use crate::error::Error;
         let cache = PoolSpaceDiskInfoCache::default();
         let sample = vec![Some(crate::disk::DiskInfo::default())];
-        cache.insert(1, 0, 0, sample.clone(), cache.begin_read(0, 0));
-        cache.insert(1, 0, 1, sample.clone(), cache.begin_read(0, 1));
-        cache.insert(1, 1, 0, sample, cache.begin_read(1, 0));
+        cache.insert(1, 0, 0, sample.clone(), std::time::Instant::now());
+        cache.insert(1, 0, 1, sample.clone(), std::time::Instant::now());
+        cache.insert(1, 1, 0, sample, std::time::Instant::now());
 
         for err in [
             Error::PreconditionFailed,
@@ -3064,17 +3033,16 @@ mod multipart_instance_authority_tests {
     fn pool_space_disk_info_cache_ignores_a_reading_taken_before_a_failed_write() {
         let sample = || vec![Some(crate::disk::DiskInfo::default())];
         let cache = PoolSpaceDiskInfoCache::default();
-        let stale_read = cache.begin_read(0, 0);
-        let other_set_read = cache.begin_read(0, 1);
+        let read_started = std::time::Instant::now();
         assert!(cache.forget_after_write_error(0, 0, &crate::error::Error::StorageFull));
         let after_hold_off = std::time::Instant::now() + POOL_SPACE_RECACHE_HOLD_OFF;
 
-        cache.insert_at(1, 0, 0, sample(), stale_read, after_hold_off);
+        cache.insert_at(1, 0, 0, sample(), read_started, after_hold_off);
         assert!(
             cache.get(1, 0, 0).is_none(),
             "a reading that started before the failure must not be cached"
         );
-        cache.insert(1, 0, 1, sample(), other_set_read);
+        cache.insert(1, 0, 1, sample(), read_started);
         assert!(cache.get(1, 0, 1).is_some(), "a failure in one set must not reject another set's reading");
     }
 
@@ -3084,14 +3052,14 @@ mod multipart_instance_authority_tests {
         let cache = PoolSpaceDiskInfoCache::default();
         assert!(cache.forget_after_write_error(0, 0, &crate::error::Error::StorageFull));
 
-        cache.insert(1, 0, 0, sample(), cache.begin_read(0, 0));
+        cache.insert(1, 0, 0, sample(), std::time::Instant::now());
         assert!(
             cache.get(1, 0, 0).is_none(),
             "drives may still serve a capacity reading from before the failure"
         );
 
         let after_hold_off = std::time::Instant::now() + POOL_SPACE_RECACHE_HOLD_OFF;
-        cache.insert_at(1, 0, 0, sample(), cache.begin_read(0, 0), after_hold_off);
+        cache.insert_at(1, 0, 0, sample(), after_hold_off, after_hold_off);
         assert!(cache.get_with_ttl(1, 0, 0, POOL_SPACE_RECACHE_HOLD_OFF * 2).is_some());
     }
 }
