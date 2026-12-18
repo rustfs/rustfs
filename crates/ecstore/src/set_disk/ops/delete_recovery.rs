@@ -500,6 +500,10 @@ fn receipt(state: DeleteRecoveryState) -> bool {
     matches!(state, DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::CommitFinished)
 }
 
+fn journal_is_witness(journal: &DeleteRecoveryJournal) -> bool {
+    journal.original_digest.is_none() && journal.target_digest.is_none() && journal.requests.is_empty()
+}
+
 fn receipt_journals(copies: &[DeleteRecoveryInspection]) -> Vec<&DeleteRecoveryJournal> {
     copies
         .iter()
@@ -1778,6 +1782,7 @@ impl SetDisks {
             {
                 let mut committed = 0usize;
                 let mut all_committed = true;
+                let mut rejected = false;
                 for transaction in &transactions {
                     let inspections = inspect(&disks, bucket, object, *transaction, work_budget.as_deref()).await;
                     if inspections
@@ -1790,11 +1795,32 @@ impl SetDisks {
                     let mut uncertain = false;
                     for state in inspections {
                         match state {
-                            Ok(state) if receipt(state.state) => receipts += 1,
-                            Ok(_) => uncertain = true,
+                            Ok(state) => {
+                                if let Some(journal) = &state.journal
+                                    && incarnation.is_some_and(|expected| {
+                                        journal.bucket_incarnation != Some(expected) && !journal_is_witness(journal)
+                                    })
+                                {
+                                    rejected = true;
+                                    break;
+                                }
+                                if receipt(state.state) {
+                                    if state.commit_data_safe {
+                                        receipts += 1;
+                                    } else {
+                                        rejected = true;
+                                        break;
+                                    }
+                                } else {
+                                    uncertain = true;
+                                }
+                            }
                             Err(error) if unavailable(&error) => {}
                             Err(error) => return Err(error),
                         }
+                    }
+                    if rejected {
+                        break;
                     }
                     if receipts >= write_quorum && !uncertain {
                         committed += 1;
@@ -1802,6 +1828,14 @@ impl SetDisks {
                         all_committed = false;
                         break;
                     }
+                }
+                if rejected {
+                    return Ok(DeleteRecoverySummary {
+                        discovered: transactions.len(),
+                        pending: 1,
+                        blocked: 1,
+                        ..Default::default()
+                    });
                 }
                 if all_committed {
                     return Ok(DeleteRecoverySummary {
@@ -1849,10 +1883,9 @@ impl SetDisks {
                 match state {
                     Ok(state) => {
                         if let Some(journal) = &state.journal {
-                            let witness = journal.original_digest.is_none()
-                                && journal.target_digest.is_none()
-                                && journal.requests.is_empty();
-                            if incarnation.is_some_and(|expected| journal.bucket_incarnation != Some(expected) && !witness) {
+                            if incarnation.is_some_and(|expected| {
+                                journal.bucket_incarnation != Some(expected) && !journal_is_witness(journal)
+                            }) {
                                 summary.blocked += 1;
                                 return Ok(summary);
                             }
