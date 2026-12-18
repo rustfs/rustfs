@@ -74,8 +74,11 @@ impl ValidationUtils {
             } else {
                 None
             }
+        } else if ip_str.matches(':').count() > 1 {
+            // IPv6 without brackets (as X-Forwarded-For carries it) has no port.
+            Some(ip_str)
         } else {
-            // For IPv4 or IPv6 without brackets, take the part before the first colon.
+            // IPv4, possibly with a port: take the part before the colon.
             Some(ip_str.split(':').next().unwrap_or(ip_str))
         }
     }
