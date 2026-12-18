@@ -170,7 +170,7 @@ NO_PROXY='*' no_proxy='*' cargo nextest run -p rustfs --lib --no-tests fail \
 | `RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE` | `false` | Multipart objects on the streaming reader | Same, multipart cells | Wider format coverage |
 | `RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_ENABLE` (+ `_MAX_SIZE`, `_FIRST_READER_SETUP`) | `false` / 512KiB | Prefer data-shard readers before parity | `stripe_read_first_shard`/`stripe_read_quorum` | Shard-selection order change |
 | `RUSTFS_OBJECT_GET_SKIP_BITROT_VERIFY` | `false` | Skip per-shard HighwayHash verify | `bitrot_verify` | **Never default on** — measures the theoretical ceiling only |
-| `RUSTFS_OBJECT_DUPLEX_BUFFER_SIZE` | 4MiB | Legacy GET in-process pipe capacity | `output_lock_wait`/`output_poll` | Memory per in-flight GET |
+| `RUSTFS_OBJECT_DUPLEX_BUFFER_SIZE` | 4MiB | Caps the adaptive GET duplex buffer and HTTP chunk queue | `output_lock_wait`/`output_poll` | Memory per in-flight GET |
 | `RUSTFS_GET_ZERO_COPY_CHUNK_SINK_ENABLE` | `true` | Passes owned shard buffers that fit the chunk queue to eligible HTTP GET bodies; larger slices keep the bounded stream fallback | GET throughput and CPU per operation | Changes buffer ownership and backpressure |
 | `RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE` | `true` | Probes a previously resolved pool first for eligible unversioned reads when the namespace lock fence still matches | GET and HEAD throughput on multiple pools | Adds a bounded in-memory cache; uncertain lookups fall back to pool fanout |
 | `RUSTFS_GET_SEEK_BUFFER_ENABLE` [^latched] | `false` | Serves small GETs through an in-memory seek buffer (seek support without re-reading the object); gates `should_buffer_get_object_in_memory_with_threshold` | `first_byte` | Experimental; read by `scripts/run_get_1mib_abba_stage_metrics.sh` |
@@ -180,7 +180,9 @@ NO_PROXY='*' no_proxy='*' cargo nextest run -p rustfs --lib --no-tests fail \
 
 Set either `RUSTFS_GET_ZERO_COPY_CHUNK_SINK_ENABLE` or `RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE` to `false` and restart to disable that optimization independently. Use the same binary with both switches disabled as the control for a knob-level comparison.
 
-Multi-pool hints are also unavailable for version-specific reads, suspended pools, or stores with decommission or rebalance history. These reads keep full pool resolution. The in-memory hint stores only a pool index; it never replaces object metadata or its validity checks.
+The HTTP chunk queue holds at most 2 MiB of payload and uses the same adaptive limit as the legacy duplex buffer when that limit is smaller. This includes the configured cap and the 256 KiB clamp for overlapping eligible local reads. Shard slices that do not fit use bounded stream writes.
+
+Multi-pool hints are also unavailable for version-specific reads, suspended pools, or stores with decommission or rebalance history. These reads keep full pool resolution. A GET that resumes after a read failure rechecks pool placement and metadata without either cache. The in-memory hint stores only a pool index; it never replaces object metadata or its validity checks.
 
 For eligible streaming GETs with a producer status, RustFS withholds the final body byte until that status succeeds. This keeps an HTTP/1 `Content-Length` from ending the response before a late producer error can reach the client.
 

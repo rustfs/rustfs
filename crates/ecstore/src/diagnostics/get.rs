@@ -177,6 +177,7 @@ pub(crate) const GET_METADATA_CACHE_DECISION_HIT: &str = "hit";
 pub(crate) const GET_METADATA_CACHE_DECISION_MISS: &str = "miss";
 pub(crate) const GET_METADATA_CACHE_DECISION_REJECT: &str = "reject";
 pub(crate) const GET_METADATA_CACHE_DECISION_SKIP: &str = "skip";
+pub(crate) const GET_METADATA_CACHE_REASON_BYPASS_REQUESTED: &str = "bypass_requested";
 pub(crate) const GET_METADATA_CACHE_REASON_DATA_MOVEMENT: &str = "data_movement";
 pub(crate) const GET_METADATA_CACHE_REASON_DELETE_MARKER: &str = "delete_marker";
 pub(crate) const GET_METADATA_CACHE_REASON_DIST_ERASURE: &str = "dist_erasure";

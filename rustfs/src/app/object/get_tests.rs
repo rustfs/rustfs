@@ -7233,3 +7233,163 @@ async fn get_object_chunk_sink_holds_final_byte_until_terminal_status_reaches_ht
     assert!(body.is_end_stream());
     assert!(matches!(Pin::new(&mut body).poll_frame(&mut cx), Poll::Ready(None)));
 }
+
+#[tokio::test(start_paused = true)]
+async fn get_object_chunk_sink_watchdog_closes_queue_before_draining_producer() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let capacity = 64 * 1024;
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = Arc::clone(&semaphore).acquire_owned().await.expect("initial admission");
+    let (sink, rx) = crate::app::storage_api::object_usecase::new_get_object_chunk_sink(capacity);
+    let (mut writer, _) = sink.take().expect("take chunk writer").into_parts();
+    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+    let tail: DynReader = wrap_reader(tokio_util::io::StreamReader::new(Box::pin(futures::stream::once(async {
+        finished_rx.await.expect("producer sends terminal status");
+        Ok::<_, std::io::Error>(Bytes::new())
+    }))));
+
+    PENDING_GET_CHUNK_BRIDGE
+        .scope(std::cell::RefCell::new(None), async {
+            let reader = finalize_http_chunk_sink_reader(
+                GetObjectReader {
+                    stream: tail,
+                    object_info: ObjectInfo::default(),
+                    buffered_body: None,
+                    body_source: Default::default(),
+                },
+                Some((sink, rx)),
+            );
+            let reader = DiskReadPermitReader::with_idle_timeout_and_chunk_abort(
+                wrap_reader(reader.stream),
+                permit.into(),
+                GET_DISK_READ_IDLE_TIMEOUT,
+                pending_get_chunk_abort_handle(),
+            );
+            attach_lease_to_pending_get_chunk_bridge(reader.lease_control());
+            let (chunks, lease) = take_unconsumed_get_chunk_bridge().expect("detach chunk receiver from the tail");
+            let mut body = GetObjectStreamingReader::new(
+                reader,
+                "bucket",
+                "parked-producer",
+                "watchdog",
+                None,
+                2 * capacity,
+                Duration::ZERO,
+                GetObjectBodyLifecycle::disabled(),
+                None,
+            )
+            .with_chunk_receiver(chunks, lease);
+            let mut waiting = std::future::poll_fn(|cx| body.poll_read_chunk(cx, capacity));
+            assert!(futures::poll!(&mut waiting).is_pending(), "the empty queue registers a chunk wait");
+            assert!(pending_get_chunk_abort_handle().is_none(), "the receiver was detached");
+
+            let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+            let (complete_tx, complete_rx) = tokio::sync::oneshot::channel();
+            let producer = tokio::spawn(async move {
+                writer.write_all(&vec![0; capacity]).await.expect("fill the chunk queue");
+                {
+                    let mut write = std::pin::pin!(writer.write(b"x"));
+                    assert!(futures::poll!(&mut write).is_pending(), "producer must wait for queue space");
+                    parked_tx.send(()).expect("signal producer backpressure");
+                    assert_eq!(write.await.expect_err("watchdog closes the queue").kind(), std::io::ErrorKind::BrokenPipe);
+                }
+                closed_tx.send(()).expect("signal queue closure");
+                complete_rx.await.expect("allow outstanding work to finish");
+                drop(writer);
+                finished_tx.send(()).expect("the drain still owns the producer tail");
+            });
+            parked_rx.await.expect("producer is parked on the full queue");
+
+            tokio::time::advance(GET_DISK_READ_IDLE_TIMEOUT).await;
+            tokio::time::timeout(Duration::from_secs(1), closed_rx)
+                .await
+                .expect("the watchdog must close the queue without repolling the body")
+                .expect("the producer observes the close");
+            assert_eq!(semaphore.available_permits(), 0, "the terminal drain still holds admission");
+            complete_tx.send(()).expect("let the producer send its terminal status");
+            let _replacement = tokio::time::timeout(Duration::from_secs(1), Arc::clone(&semaphore).acquire_owned())
+                .await
+                .expect("the watchdog drain releases admission without a body poll")
+                .expect("semaphore remains open");
+            producer.await.expect("producer task completes");
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn get_object_chunk_sink_checks_resumed_reader_terminal_status() {
+    use http_body::Body as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    for (payload, late_error, expected_error) in [
+        (b"cd".as_slice(), true, Some("replacement checksum failed")),
+        (b"cd!".as_slice(), false, Some("past committed length")),
+        (b"cd".as_slice(), false, None),
+    ] {
+        let (sink, rx) = crate::app::storage_api::object_usecase::new_get_object_chunk_sink(64 * 1024);
+        sink.take()
+            .expect("take chunk sink")
+            .write_all(b"ab")
+            .await
+            .expect("write initial prefix");
+
+        let reopen_count = Arc::new(AtomicUsize::new(0));
+        let resume = counting_resume_control(Arc::clone(&reopen_count), move |offset| {
+            assert_eq!(offset, 2, "the replacement must resume after the initial prefix");
+            let error = late_error.then(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "replacement checksum failed"));
+            Ok(FailAtEndReader::new(payload, error))
+        });
+        let mut reader = GetObjectStreamingReader::new(
+            FailAtEndReader::new(b"", Some(relocation_read_error())),
+            "bucket",
+            "resumed-object",
+            "terminal-after-resume",
+            None,
+            4,
+            Duration::from_secs(5),
+            GetObjectBodyLifecycle::disabled(),
+            Some(resume),
+        )
+        .with_chunk_receiver(rx, None);
+        let primed_chunk = std::future::poll_fn(|cx| reader.poll_read_chunk(cx, 4))
+            .await
+            .expect("prime original stream");
+        let stream = GetObjectChunkReaderStream {
+            reader: Some(reader),
+            primed_chunk,
+            held_last: None,
+            strategy: "standard",
+            buffer_source: "default",
+            remaining: 4,
+            emitted: 0,
+            expected: 4,
+            diagnostics: GetObjectReaderStreamDiagnostics::default(),
+        };
+        let mut body = rustfs_gateway_stream::ByteStream::new(Box::pin(stream))
+            .expect("known-length response")
+            .into_body();
+        for expected in [b"ab".as_slice(), b"c".as_slice()] {
+            let data = body
+                .frame()
+                .await
+                .expect("body frame")
+                .expect("data before terminal check")
+                .into_data()
+                .expect("data frame");
+            assert_eq!(data.as_ref(), expected);
+        }
+        assert_eq!(body.size_hint().exact(), Some(1));
+        assert_eq!(reopen_count.load(Ordering::Relaxed), 1);
+
+        let terminal = body.frame().await.expect("terminal result or last byte");
+        if let Some(expected) = expected_error {
+            let error = terminal.expect_err("never send the final byte after a replacement failure");
+            assert!(error.to_string().contains(expected), "unexpected terminal error: {error}");
+        } else {
+            assert_eq!(terminal.expect("clean terminal status").into_data().expect("final byte"), &b"d"[..]);
+        }
+        assert!(body.frame().await.is_none());
+    }
+}

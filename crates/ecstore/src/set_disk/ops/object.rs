@@ -3751,7 +3751,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                 }
                 None => LegacyProducerDownstream::Writer(GetObjectSinkWriter::new(Box::new(wd))),
             },
-            (Some(sink), None) => match sink.take() {
+            (Some(sink), None) => match sink.take_with_chunk_capacity(duplex_buffer_size) {
                 Some(writer) => {
                     drop(wd);
                     LegacyProducerDownstream::Writer(writer)

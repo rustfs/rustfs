@@ -84,7 +84,8 @@ fn pool_location_hint_shard_idx(store_id: Uuid, bucket: &str, object: &str) -> u
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     store_id.hash(&mut hasher);
     bucket.hash(&mut hasher);
-    object.hash(&mut hasher);
+    // Share invalidation with disk aliases without sharing their raw-key pool routes.
+    rustfs_utils::path::object_name_disk_identity(object).hash(&mut hasher);
     let mask = (POOL_LOCATION_HINT_SHARDS as u64) - 1;
     usize::try_from(hasher.finish() & mask).unwrap_or(0)
 }
@@ -1461,20 +1462,18 @@ impl ECStore {
         opts: &ObjectOptions,
     ) -> Option<PoolLocationHintAuthority> {
         if self.pools.len() <= 1
+            || opts.bypass_read_metadata_caches
             || opts.versioned
             || opts.version_suspended
             || opts.version_id.is_some()
             || is_meta_bucketname(bucket)
             || self.ctx.lock_manager().is_disabled()
-            || opts
-                .namespace_lock_fence
-                .as_ref()
-                .is_some_and(crate::object_api::NamespaceLockFence::is_lock_lost)
             || !is_multipool_read_location_hint_enabled()
         {
             return None;
         }
         let authority = if self.ctx.is_dist_erasure().await {
+            opts.namespace_lock_fence.as_ref()?;
             PoolLocationHintAuthority::Distributed(Arc::clone(opts.pool_location_fence_proof.as_ref()?))
         } else {
             if !opts.metadata_cache_safe {
@@ -1490,7 +1489,12 @@ impl ECStore {
             return None;
         }
         let rebalance_meta = self.rebalance_meta.read().await;
-        (super::durable_scanner_data_movement_generation(&pool_meta, rebalance_meta.as_ref()) == 0).then_some(authority)
+        (super::durable_scanner_data_movement_generation(&pool_meta, rebalance_meta.as_ref()) == 0
+            && !opts
+                .namespace_lock_fence
+                .as_ref()
+                .is_some_and(crate::object_api::NamespaceLockFence::is_lock_lost))
+        .then_some(authority)
     }
 
     fn lookup_pool_location_hint(&self, bucket: &str, object: &str, authority: &PoolLocationHintAuthority) -> Option<usize> {
@@ -4164,6 +4168,31 @@ mod tests {
         temp_env::with_var(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, Some("true"), || {
             assert!(is_multipool_read_location_hint_enabled());
         });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn multipool_location_hint_disk_aliases_share_invalidation_not_routing() {
+        let store_id = Uuid::new_v4();
+        let bucket = "alias-hint-bucket";
+        let spelling = r"dir\object";
+        let alias = "dir/object";
+        let authority = PoolLocationHintAuthority::Local {
+            generation: current_local_pool_location_generation(store_id, bucket, spelling),
+        };
+        insert_pool_location_hint_entry(store_id, bucket, spelling, 0, authority.clone());
+        assert_eq!(lookup_pool_location_hint_entry(store_id, bucket, spelling, &authority), Some(0));
+        assert_eq!(lookup_pool_location_hint_entry(store_id, bucket, alias, &authority), None);
+
+        remove_pool_location_hint_entry(store_id, bucket, alias);
+        if cfg!(windows) {
+            assert_eq!(
+                lookup_pool_location_hint_entry(store_id, bucket, spelling, &authority),
+                None,
+                "a write through a disk alias must invalidate the old hint",
+            );
+        }
+        remove_pool_location_hint_entry(store_id, bucket, spelling);
     }
 
     #[test]

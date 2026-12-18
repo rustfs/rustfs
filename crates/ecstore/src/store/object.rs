@@ -16587,6 +16587,122 @@ mod tests {
         (dirs, store)
     }
 
+    async fn multipool_hint_read_versions(store: &ECStore, bucket: &str, key: &str, opts: &ObjectOptions) -> u64 {
+        let calls = disk_call_counters::observe(key);
+        let (_, head_pool) = store
+            .get_latest_object_info_with_idx(bucket, key, opts)
+            .await
+            .expect("resolve HEAD");
+        let (_, get_pool) = store
+            .prepare_latest_object_metadata_with_idx(bucket, key, opts)
+            .await
+            .expect("resolve GET");
+        assert_eq!((head_pool, get_pool), (0, 0));
+        calls.total(disk_call_counters::KIND_READ_VERSION)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn distributed_multipool_location_hint_falls_back_on_missing_lost_or_advanced_proof() {
+        let (_dirs, reader) = store_with_lock_domains("identical").await;
+        let bucket = "distributed-location-hint";
+        let key = "fenced-location-hint-object";
+        reader
+            .handle_make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket in both pools");
+        let base_time = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+        reader.pools[0]
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(b"first pool".to_vec()),
+                &ObjectOptions {
+                    mod_time: Some(base_time),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed object in pool zero");
+        reader.ctx.update_erasure_type(SetupType::DistErasure).await;
+
+        let peer = new_prepared_reader_test_store_from_pools(
+            reader.pools.clone(),
+            reader.pools.iter().map(|pool| pool.endpoints.clone()).collect(),
+            Arc::clone(&reader.ctx),
+        );
+        assert_ne!(reader.id, peer.id, "the writer must not invalidate the reader's in-process hint");
+        let mut fenced = ObjectOptions::default();
+        let read_guard = reader
+            .acquire_object_read_lock_if_needed("test_hint_read", bucket, key, &mut fenced)
+            .await
+            .expect("acquire distributed read quorum")
+            .expect("read guard");
+        let original = fenced
+            .pool_location_fence_proof
+            .clone()
+            .expect("read quorum gave a location proof");
+        fenced.metadata_cache_fence_proof = None;
+        let fanout = multipool_hint_read_versions(&reader, bucket, key, &fenced).await;
+        let hit = multipool_hint_read_versions(&reader, bucket, key, &fenced).await;
+        assert!(hit > 0 && hit < fanout, "the same live proof must skip the other pool: {hit} vs {fanout}");
+
+        let missing = ObjectOptions {
+            pool_location_fence_proof: None,
+            ..fenced.clone()
+        };
+        assert!(multipool_hint_read_versions(&reader, bucket, key, &missing).await > hit);
+        let lost = ObjectOptions {
+            namespace_lock_fence: Some(NamespaceLockFence::lost_for_test()),
+            ..fenced
+        };
+        assert!(multipool_hint_read_versions(&reader, bucket, key, &lost).await > hit);
+        drop(read_guard);
+
+        let target = peer.pools[1].get_disks_by_key(key);
+        let write_guard = peer
+            .acquire_external_commit_namespace(bucket, key, &target)
+            .await
+            .expect("peer write quorum");
+        let mut write_opts = ObjectOptions {
+            no_lock: true,
+            mod_time: Some(base_time + time::Duration::seconds(1)),
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        write_guard.add_namespace_lock_fence(&mut write_opts);
+        let updated = target
+            .put_object(bucket, key, &mut PutObjReader::from_vec(b"newer peer pool".to_vec()), &write_opts)
+            .await
+            .expect("peer publishes newer data on the other pool");
+        drop(write_opts);
+        drop(write_guard);
+
+        let mut after = ObjectOptions::default();
+        let next_guard = reader
+            .acquire_object_read_lock_if_needed("test_hint_read", bucket, key, &mut after)
+            .await
+            .expect("acquire post-write distributed read quorum")
+            .expect("read guard");
+        assert_ne!(after.pool_location_fence_proof.as_ref().expect("new read proof"), &original);
+        let head = reader
+            .get_object_info(bucket, key, &after)
+            .await
+            .expect("HEAD must see peer publication");
+        assert_eq!(head.etag, updated.etag);
+        let mut get = reader
+            .prepare_get_object_reader(bucket, key, None, HeaderMap::new(), &after)
+            .await
+            .expect("prepare GET of peer publication")
+            .into_reader()
+            .await
+            .expect("open GET of peer publication");
+        let mut body = Vec::new();
+        get.stream.read_to_end(&mut body).await.expect("read peer publication");
+        assert_eq!(body, b"newer peer pool");
+        drop(next_guard);
+    }
+
     #[tokio::test]
     async fn tier_predecessor_replay_extends_the_fixed_guard_over_shared_pool_voters() {
         let (_dirs, store) = store_with_lock_domains("overlapping").await;

@@ -1220,6 +1220,7 @@ struct GetObjectSinkInner {
 #[derive(Clone, Default)]
 pub struct GetObjectSink {
     inner: Arc<std::sync::Mutex<GetObjectSinkInner>>,
+    chunk_pipe: Option<Arc<parking_lot::Mutex<ChunkPipeState>>>,
 }
 
 impl GetObjectSink {
@@ -1227,10 +1228,9 @@ impl GetObjectSink {
         Self {
             inner: Arc::new(std::sync::Mutex::new(GetObjectSinkInner {
                 writer: Some(writer),
-                segments: None,
-                max_bytes: None,
-                taken: false,
+                ..Default::default()
             })),
+            chunk_pipe: None,
         }
     }
 
@@ -1240,9 +1240,9 @@ impl GetObjectSink {
             inner: Arc::new(std::sync::Mutex::new(GetObjectSinkInner {
                 writer: Some(writer),
                 segments: Some(segments),
-                max_bytes: None,
-                taken: false,
+                ..Default::default()
             })),
+            chunk_pipe: None,
         }
     }
 
@@ -1265,11 +1265,30 @@ impl GetObjectSink {
     /// Takes the sequential writer; `None` once the sink has been taken in
     /// either form (or was never set).
     pub fn take(&self) -> Option<GetObjectSinkWriter> {
+        self.take_writer(None)
+    }
+
+    pub(crate) fn is_chunk_pipe(&self) -> bool {
+        self.chunk_pipe.is_some()
+    }
+
+    pub(crate) fn take_with_chunk_capacity(&self, capacity: usize) -> Option<GetObjectSinkWriter> {
+        self.take_writer(Some(capacity))
+    }
+
+    fn take_writer(&self, chunk_capacity: Option<usize>) -> Option<GetObjectSinkWriter> {
         let mut inner = self.lock();
         if inner.taken {
             return None;
         }
         let writer = inner.writer.take()?;
+        if let Some(pipe) = &self.chunk_pipe
+            && let Some(capacity) = chunk_capacity
+        {
+            // Lock order: sink offer before the pipe, before the writer starts.
+            let mut state = pipe.lock();
+            state.capacity = state.capacity.min(capacity.max(1));
+        }
         inner.taken = true;
         inner.segments = None;
         Some(writer)
@@ -1484,16 +1503,23 @@ pub struct GetObjectChunkAbortHandle {
 
 impl Drop for GetObjectChunkAbortHandle {
     fn drop(&mut self) {
-        let waker = {
-            let mut state = self.state.lock();
-            state.consumer_closed = true;
-            state.chunks.clear();
-            state.queued_bytes = 0;
-            state.producer_waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        close_get_object_chunk_pipe(&self.state);
+    }
+}
+
+fn close_get_object_chunk_pipe(pipe: &parking_lot::Mutex<ChunkPipeState>) {
+    let (producer_waker, consumer_waker) = {
+        let mut state = pipe.lock();
+        state.consumer_closed = true;
+        state.chunks.clear();
+        state.queued_bytes = 0;
+        (state.producer_waker.take(), state.consumer_waker.take())
+    };
+    if let Some(waker) = producer_waker {
+        waker.wake();
+    }
+    if let Some(waker) = consumer_waker {
+        waker.wake();
     }
 }
 
@@ -1527,7 +1553,7 @@ impl GetObjectChunkReceiver {
                     head
                 };
                 (Some(chunk), state.producer_waker.take())
-            } else if state.producer_closed {
+            } else if state.producer_closed || state.consumer_closed {
                 return std::task::Poll::Ready(None);
             } else {
                 state.consumer_waker = Some(cx.waker().clone());
@@ -1543,27 +1569,19 @@ impl GetObjectChunkReceiver {
 
 impl Drop for GetObjectChunkReceiver {
     fn drop(&mut self) {
-        let waker = {
-            let mut state = self.state.lock();
-            state.consumer_closed = true;
-            state.chunks.clear();
-            state.queued_bytes = 0;
-            state.producer_waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        close_get_object_chunk_pipe(&self.state);
     }
 }
 
 /// Creates a bounded zero-copy [`GetObjectSink`] and [`GetObjectChunkReceiver`]
 /// that transfers verified `ShardBuf` slices as `Bytes` without `tokio::io::duplex`
-/// buffer copies.
+/// buffer copies. The storage pipeline can lower `capacity` to its adaptive
+/// GET buffer limit before handing the writer to the producer.
 pub fn new_get_object_chunk_sink(capacity: usize) -> (GetObjectSink, GetObjectChunkReceiver) {
     let state = Arc::new(parking_lot::Mutex::new(ChunkPipeState {
         chunks: std::collections::VecDeque::with_capacity(16),
         queued_bytes: 0,
-        capacity: capacity.max(64 * 1024),
+        capacity: capacity.max(1),
         producer_closed: false,
         consumer_closed: false,
         producer_waker: None,
@@ -1578,7 +1596,11 @@ pub fn new_get_object_chunk_sink(capacity: usize) -> (GetObjectSink, GetObjectCh
         }),
         Box::new(ChunkPipeShardEmitter { producer }),
     );
-    (GetObjectSink::new(writer), GetObjectChunkReceiver { state })
+    let sink = GetObjectSink {
+        chunk_pipe: Some(Arc::clone(&state)),
+        ..GetObjectSink::new(writer)
+    };
+    (sink, GetObjectChunkReceiver { state })
 }
 
 /// In-process identity check for a tagged replica version. Never persisted or sent over RPC.
@@ -1676,6 +1698,10 @@ pub struct ObjectOptions {
     /// True when an upper layer already holds the object read lock before
     /// forwarding a no_lock read to the set layer.
     pub metadata_cache_safe: bool,
+    /// Resolve GET metadata and pool placement without consulting or filling read caches.
+    /// This internal retry control does not change lock ownership or quorum checks.
+    #[doc(hidden)]
+    pub bypass_read_metadata_caches: bool,
     /// Read-quorum proof captured from the live distributed namespace guard.
     /// This transient value is never serialized or persisted.
     #[doc(hidden)]
@@ -1936,6 +1962,7 @@ impl std::fmt::Debug for ObjectOptions {
             .field("expected_bucket_incarnation_id", &self.expected_bucket_incarnation_id)
             .field("no_lock", &self.no_lock)
             .field("metadata_cache_safe", &self.metadata_cache_safe)
+            .field("bypass_read_metadata_caches", &self.bypass_read_metadata_caches)
             .field("metadata_cache_fence_proof", &self.metadata_cache_fence_proof.is_some())
             .field("versioned", &self.versioned)
             .field("version_suspended", &self.version_suspended)
@@ -3328,9 +3355,9 @@ mod tests {
 
     #[test]
     fn chunk_pipe_writer_never_queues_more_than_capacity() {
-        let capacity = 64 * 1024;
-        let (sink, mut receiver) = new_get_object_chunk_sink(capacity);
-        let (mut writer, _emitter) = sink.take().expect("take chunk sink").into_parts();
+        let capacity = 16 * 1024;
+        let (sink, mut receiver) = new_get_object_chunk_sink(2 * 1024 * 1024);
+        let (mut writer, _emitter) = sink.take_with_chunk_capacity(capacity).expect("take chunk sink").into_parts();
         let payload = vec![0x5a; capacity + 1];
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);

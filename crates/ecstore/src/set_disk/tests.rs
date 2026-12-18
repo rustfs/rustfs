@@ -10104,6 +10104,32 @@ async fn overlapping_local_gets_bound_only_the_plain_mid_size_pipe() {
     assert_eq!(plain(2 * MIB), MIB);
     assert_eq!(plain(2 * MIB + 1), MIB / 4);
     assert_eq!(plain(4 * MIB), MIB / 4);
+    let (sink, _receiver) = crate::object_api::new_get_object_chunk_sink(2 * MIB);
+    let chunk_opts = ObjectOptions {
+        get_object_sink: Some(sink.clone()),
+        ..Default::default()
+    };
+    let chunk_capacity = size(4 * MIB, PlainSinglePart, &chunk_opts, &disks);
+    assert_eq!(chunk_capacity, MIB / 4);
+    let (mut writer, _) = sink
+        .take_with_chunk_capacity(chunk_capacity)
+        .expect("take bounded chunk sink")
+        .into_parts();
+    let payload = vec![0; MIB / 2];
+    assert_eq!(
+        tokio::io::AsyncWriteExt::write(&mut writer, &payload)
+            .await
+            .expect("write first chunk"),
+        MIB / 4,
+    );
+
+    let external_sink = ObjectOptions {
+        get_object_sink: Some(crate::object_api::GetObjectSink::new(crate::object_api::GetObjectSinkWriter::new(
+            Box::new(tokio::io::sink()),
+        ))),
+        ..Default::default()
+    };
+    assert_eq!(size(4 * MIB, PlainSinglePart, &external_sink, &disks), MIB);
     assert_eq!(plain(8 * MIB), MIB / 4);
     assert_eq!(plain(8 * MIB + 1), MIB);
     for class in [Range, Encrypted, Compressed, Remote, Multipart] {

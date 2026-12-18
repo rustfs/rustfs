@@ -722,6 +722,7 @@ const GET_DISK_READ_MIN_WINDOW_BYTES: usize = 64 * 1024;
 struct DiskReadLease<R> {
     reader: Option<Pin<Box<R>>>,
     permit: Option<GetObjectDiskPermit>,
+    chunk_abort: Option<crate::app::storage_api::object_usecase::StorageGetObjectChunkAbortHandle>,
     pending: Option<PendingDiskRead>,
     closed: bool,
     expired: bool,
@@ -768,11 +769,9 @@ impl<R> DiskReadLease<R> {
 fn spawn_pending_disk_read_drain<R: AsyncRead + Send + 'static>(
     mut reader: Pin<Box<R>>,
     permit: Option<GetObjectDiskPermit>,
-    pending: PendingDiskRead,
+    capacity: usize,
     abandoned: tokio_util::sync::CancellationToken,
 ) {
-    pending.waker.wake();
-    let capacity = pending.capacity;
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         drop(reader);
         drop(permit);
@@ -780,8 +779,8 @@ fn spawn_pending_disk_read_drain<R: AsyncRead + Send + 'static>(
     };
     handle.spawn(async move {
         // A cancelled or expired response must not release disk admission while a
-        // submitted read is still running. Complete just that pending read,
-        // discard its result, and never start another read.
+        // submitted read is still running. Complete that pending read, or
+        // observe the stopped chunk producer's terminal result, then discard it.
         let mut scratch = vec![0_u8; capacity.min(64 * 1024)];
         let mut buffer = ReadBuf::new(&mut scratch);
         tokio::select! {
@@ -797,6 +796,7 @@ fn spawn_pending_disk_read_drain<R: AsyncRead + Send + 'static>(
 struct RetiredLeaseParts<R> {
     reader: Option<Pin<Box<R>>>,
     permit: Option<GetObjectDiskPermit>,
+    chunk_abort: Option<crate::app::storage_api::object_usecase::StorageGetObjectChunkAbortHandle>,
     pending: Option<PendingDiskRead>,
     abandoned: Option<tokio_util::sync::CancellationToken>,
 }
@@ -805,8 +805,9 @@ fn take_retired_lease_parts<R>(state: &mut DiskReadLease<R>) -> RetiredLeasePart
     state.closed = true;
     let reader = state.reader.take();
     let permit = state.permit.take();
+    let chunk_abort = state.chunk_abort.take();
     let pending = state.pending.take();
-    let abandoned = if reader.is_some() && pending.is_some() {
+    let abandoned = if reader.is_some() && (pending.is_some() || chunk_abort.is_some()) {
         Some(
             state
                 .abandoned
@@ -819,6 +820,7 @@ fn take_retired_lease_parts<R>(state: &mut DiskReadLease<R>) -> RetiredLeasePart
     RetiredLeaseParts {
         reader,
         permit,
+        chunk_abort,
         pending,
         abandoned,
     }
@@ -828,17 +830,20 @@ fn finish_retired_lease_parts<R: AsyncRead + Send + 'static>(parts: RetiredLease
     let RetiredLeaseParts {
         reader,
         permit,
+        chunk_abort,
         pending,
         abandoned,
     } = parts;
-    match (reader, pending, abandoned) {
-        (Some(reader), Some(pending), Some(abandoned)) => {
-            spawn_pending_disk_read_drain(reader, permit, pending, abandoned);
-        }
-        (reader, pending, _) => {
-            if let Some(pending) = pending {
-                pending.waker.wake();
-            }
+    // A chunk producer can be waiting on queue space even though the tail
+    // reader only waits for its terminal result. Close the queue first.
+    drop(chunk_abort);
+    let capacity = pending.map_or(1, |read| {
+        read.waker.wake();
+        read.capacity
+    });
+    match (reader, abandoned) {
+        (Some(reader), Some(abandoned)) => spawn_pending_disk_read_drain(reader, permit, capacity, abandoned),
+        (reader, _) => {
             drop(reader);
             drop(permit);
         }
@@ -1182,6 +1187,13 @@ fn clear_pending_get_chunk_bridge() {
     });
 }
 
+fn pending_get_chunk_abort_handle() -> Option<crate::app::storage_api::object_usecase::StorageGetObjectChunkAbortHandle> {
+    PENDING_GET_CHUNK_BRIDGE
+        .try_with(|cell| cell.borrow().as_ref()?.lock().rx.as_ref().map(|rx| rx.abort_handle()))
+        .ok()
+        .flatten()
+}
+
 fn attach_lease_to_pending_get_chunk_bridge(lease_control: DiskReadLeaseControl<DynReader>) {
     let _ = PENDING_GET_CHUNK_BRIDGE.try_with(|cell| {
         if let Some(bridge) = cell.borrow().as_ref() {
@@ -1292,12 +1304,20 @@ fn finalize_http_chunk_sink_reader(
 
 impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
     fn new(inner: R, disk_permit: GetObjectDiskPermit) -> Self {
+        Self::new_with_chunk_abort(inner, disk_permit, None)
+    }
+
+    fn new_with_chunk_abort(
+        inner: R,
+        disk_permit: GetObjectDiskPermit,
+        chunk_abort: Option<crate::app::storage_api::object_usecase::StorageGetObjectChunkAbortHandle>,
+    ) -> Self {
         // Leave the configured upstream stall/reopen window ahead of this
         // downstream lease, including the high-latency drive profile.
         let idle_timeout = cached_get_object_disk_read_timeout()
             .saturating_mul(2)
             .max(configured_get_disk_read_idle_timeout());
-        Self::with_idle_timeout(inner, disk_permit, idle_timeout)
+        Self::with_idle_timeout_and_chunk_abort(inner, disk_permit, idle_timeout, chunk_abort)
     }
 
     fn lease_control(&self) -> DiskReadLeaseControl<R> {
@@ -1306,13 +1326,24 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
         }
     }
 
+    #[cfg(test)]
     fn with_idle_timeout(inner: R, disk_permit: GetObjectDiskPermit, idle_timeout: Duration) -> Self {
+        Self::with_idle_timeout_and_chunk_abort(inner, disk_permit, idle_timeout, None)
+    }
+
+    fn with_idle_timeout_and_chunk_abort(
+        inner: R,
+        disk_permit: GetObjectDiskPermit,
+        idle_timeout: Duration,
+        chunk_abort: Option<crate::app::storage_api::object_usecase::StorageGetObjectChunkAbortHandle>,
+    ) -> Self {
         let now = tokio::time::Instant::now();
         let progress_window = idle_timeout.saturating_mul(2);
         let initial_delay = idle_timeout.min(progress_window).min(GET_DISK_READ_IDLE_TIMEOUT);
         let lease = Arc::new(Mutex::new(DiskReadLease {
             reader: Some(Box::pin(inner)),
             permit: Some(disk_permit),
+            chunk_abort,
             pending: None,
             closed: false,
             expired: false,
@@ -1385,8 +1416,10 @@ impl<R: AsyncRead + Send + 'static> AsyncRead for DiskReadPermitReader<R> {
                 // The read completed, so normal EOF/error can release inline.
                 let reader = state.reader.take();
                 let permit = state.permit.take();
+                let chunk_abort = state.chunk_abort.take();
                 drop(state);
                 this.watch_slot.take();
+                drop(chunk_abort);
                 drop(reader);
                 drop(permit);
             } else {
@@ -2212,6 +2245,7 @@ struct GetObjectStreamingReader<R> {
     started: std::time::Instant,
     first_byte_reported: bool,
     completed: bool,
+    require_terminal_eof: bool,
     lifecycle: GetObjectBodyLifecycle,
     resume: Option<GetObjectResumeControl<R>>,
     _foreground_read_guard: rustfs_scanner::ForegroundReadGuard,
@@ -2245,6 +2279,7 @@ impl<R> GetObjectStreamingReader<R> {
             started: std::time::Instant::now(),
             first_byte_reported: false,
             completed: expected == 0,
+            require_terminal_eof: false,
             lifecycle,
             resume,
             _foreground_read_guard: rustfs_scanner::ForegroundReadGuard::new(),
@@ -2258,6 +2293,8 @@ impl<R> GetObjectStreamingReader<R> {
     ) -> Self {
         self.chunk_rx = Some(chunk_rx);
         self.lease_control = lease_control;
+        // A replacement AsyncRead must still verify EOF before we send the held byte.
+        self.require_terminal_eof = true;
         self
     }
 
@@ -2532,7 +2569,14 @@ impl<R: AsyncRead + Unpin> GetObjectStreamingReader<R> {
                 let mut probe = [0u8; 1];
                 let mut rb = ReadBuf::new(&mut probe);
                 return match Pin::new(&mut *self).poll_read(cx, &mut rb) {
-                    Poll::Ready(Ok(())) => Poll::Ready(Ok(None)),
+                    Poll::Ready(Ok(())) if rb.filled().is_empty() => Poll::Ready(Ok(None)),
+                    Poll::Ready(Ok(())) => {
+                        self.finish_err();
+                        Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "GetObject reader produced bytes past committed length",
+                        )))
+                    }
                     Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
                     Poll::Pending => Poll::Pending,
                 };
@@ -2867,8 +2911,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for GetObjectStreamingReader<R> {
                                 );
                             }
                         }
-                        if self.emitted >= self.expected {
-                            self.completed = true;
+                        if self.emitted >= self.expected && !self.require_terminal_eof {
                             self.finish_ok();
                         }
                         return Poll::Ready(Ok(()));
@@ -2915,7 +2958,6 @@ impl<R: AsyncRead + Unpin> AsyncRead for GetObjectStreamingReader<R> {
                         return Poll::Ready(Err(error));
                     }
 
-                    self.completed = true;
                     self.finish_ok();
                     return Poll::Ready(Ok(()));
                 }
@@ -2966,7 +3008,7 @@ impl<R> Drop for GetObjectStreamingReader<R> {
             return;
         }
 
-        if self.expected == 0 || self.completed || self.emitted >= self.expected {
+        if self.completed || (!self.require_terminal_eof && self.emitted >= self.expected) {
             self.finish_ok();
             return;
         }
@@ -3132,6 +3174,8 @@ impl GetObjectResumeContext {
         {
             opts.version_id = Some(version_id.to_string());
         }
+        // The failed stream can outlive the placement cached by the original GET.
+        opts.bypass_read_metadata_caches = true;
         // Store spans record their header argument at debug level. Retain only
         // the SSE-C inputs needed to reopen the reader and keep them redacted.
         let ssec_headers = project_ssec_transport_headers(request_headers);
@@ -6287,7 +6331,8 @@ impl DefaultObjectUsecase {
             resume_range_end,
         } = read_setup;
         let final_stream = if let Some(disk_permit) = disk_permit {
-            let permit_reader = DiskReadPermitReader::new(final_stream, disk_permit);
+            let permit_reader =
+                DiskReadPermitReader::new_with_chunk_abort(final_stream, disk_permit, pending_get_chunk_abort_handle());
             attach_lease_to_pending_get_chunk_bridge(permit_reader.lease_control());
             wrap_reader(permit_reader)
         } else {

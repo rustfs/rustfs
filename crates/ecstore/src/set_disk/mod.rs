@@ -1025,7 +1025,10 @@ fn adaptive_get_duplex_capacity(
     if (2_097_153..=8_388_608).contains(&object_size)
         && class == GetCodecStreamingObjectClass::PlainSinglePart
         && opts.part_number.is_none()
-        && opts.get_object_sink.is_none()
+        && opts
+            .get_object_sink
+            .as_ref()
+            .is_none_or(crate::object_api::GetObjectSink::is_chunk_pipe)
         && disks.len() >= 4
         && budget.in_flight_bytes() >= 2 * 1024 * 1024
         && disks.iter().all(|disk| disk.as_ref().is_some_and(|disk| disk.is_local()))
