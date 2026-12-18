@@ -177,20 +177,35 @@ fn insert_pool_location_hint_entry(
     shard.active_count += 1;
 }
 
+fn remove_pool_location_hint_from_generation(
+    stores: &mut PoolLocationStoreMap,
+    store_id: Uuid,
+    bucket: &str,
+    object: &str,
+) -> bool {
+    let Some(buckets) = stores.get_mut(&store_id) else {
+        return false;
+    };
+    let Some(objects) = buckets.get_mut(bucket) else {
+        return false;
+    };
+    let removed = objects.remove(object).is_some();
+    if objects.is_empty() {
+        buckets.remove(bucket);
+    }
+    if buckets.is_empty() {
+        stores.remove(&store_id);
+    }
+    removed
+}
+
 fn remove_pool_location_hint_entry(store_id: Uuid, bucket: &str, object: &str) {
     let mut shard = POOL_LOCATION_HINT_CACHE[pool_location_hint_shard_idx(store_id, bucket, object)].lock();
     shard.local_generation = shard.local_generation.saturating_add(1);
-    if let Some(buckets) = shard.active.get_mut(&store_id)
-        && let Some(objects) = buckets.get_mut(bucket)
-        && objects.remove(object).is_some()
-    {
+    if remove_pool_location_hint_from_generation(&mut shard.active, store_id, bucket, object) {
         shard.active_count = shard.active_count.saturating_sub(1);
     }
-    if let Some(buckets) = shard.previous.get_mut(&store_id)
-        && let Some(objects) = buckets.get_mut(bucket)
-    {
-        objects.remove(object);
-    }
+    remove_pool_location_hint_from_generation(&mut shard.previous, store_id, bucket, object);
 }
 
 pub(super) fn clear_pool_location_hints_for_store(store_id: Uuid) {
@@ -1469,6 +1484,7 @@ impl ECStore {
                 generation: current_local_pool_location_generation(self.id, bucket, object),
             }
         };
+        // Match the scanner's pool metadata -> rebalance metadata lock order.
         let pool_meta = self.pool_meta.read().await;
         if (0..self.pools.len()).any(|idx| pool_meta.is_suspended(idx)) {
             return None;
@@ -4134,6 +4150,34 @@ mod tests {
             .expect_err("future identity version must latch the runtime side-effect gate");
 
         shutdown.cancel();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn multipool_location_hint_invalidation_releases_empty_buckets_in_both_generations() {
+        let store_id = Uuid::new_v4();
+        let bucket = "retired-hint-bucket";
+        let key = "retired-key";
+        let slot = &POOL_LOCATION_HINT_CACHE[pool_location_hint_shard_idx(store_id, bucket, key)];
+        {
+            let mut shard = slot.lock();
+            let entry = PoolLocationHintEntry {
+                pool_idx: 1,
+                authority: PoolLocationHintAuthority::Local {
+                    generation: shard.local_generation,
+                },
+            };
+            let buckets = HashMap::from([(bucket.to_owned(), HashMap::from([(key.to_owned(), entry)]))]);
+            shard.active.insert(store_id, buckets.clone());
+            shard.active_count += 1;
+            shard.previous.insert(store_id, buckets);
+        }
+
+        remove_pool_location_hint_entry(store_id, bucket, key);
+
+        let shard = slot.lock();
+        assert!(!shard.active.contains_key(&store_id));
+        assert!(!shard.previous.contains_key(&store_id));
     }
 
     #[tokio::test]
