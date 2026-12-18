@@ -776,6 +776,10 @@ mod tests {
                 target_delete_marker_version_ids_corrupt: false,
                 target_arns: vec!["arn:target-a".to_string()],
                 pending_replication_status_writeback: None,
+                carried_target_statuses: HashMap::new(),
+                carried_target_version_ledger: Vec::new(),
+                carried_resync_stamps: Vec::new(),
+                carried_expired_retention_rejections: Vec::new(),
             },
             MrfReplicateEntry {
                 bucket: "bucket-a".to_string(),
@@ -795,6 +799,10 @@ mod tests {
                 target_delete_marker_version_ids_corrupt: false,
                 target_arns: vec!["arn:target-a".to_string(), "arn:target-b".to_string()],
                 pending_replication_status_writeback: None,
+                carried_target_statuses: HashMap::new(),
+                carried_target_version_ledger: Vec::new(),
+                carried_resync_stamps: Vec::new(),
+                carried_expired_retention_rejections: Vec::new(),
             },
             MrfReplicateEntry {
                 bucket: "bucket-a".to_string(),
@@ -817,6 +825,10 @@ mod tests {
                 target_delete_marker_version_ids_corrupt: false,
                 target_arns: vec!["arn:target-a".to_string()],
                 pending_replication_status_writeback: None,
+                carried_target_statuses: HashMap::new(),
+                carried_target_version_ledger: Vec::new(),
+                carried_resync_stamps: Vec::new(),
+                carried_expired_retention_rejections: Vec::new(),
             },
         ];
 

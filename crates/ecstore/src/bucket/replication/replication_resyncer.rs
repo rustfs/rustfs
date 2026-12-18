@@ -5891,6 +5891,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
 
             let mut merged_state = get_replication_state(&rinfos, &previous_state, version_id.clone());
             drop_deleted_target_statuses(&mut merged_state, &gone_targets);
+            merged_state.merge_target_statuses(&roi.carried_target_statuses);
             let replication_status = merged_state.composite_replication_status();
             let new_replication_internal = merged_state.replication_status_internal.clone();
             let mut object_info = roi.to_object_info();
@@ -10871,255 +10872,596 @@ mod tests {
         assert_eq!(server.join().unwrap().len(), 2);
     }
 
+    use super::super::replication_storage_boundary::{
+        DeletedObject, FileInfo, ListOperations, ObjectIO, ObjectOperations, PutObjReader, StorageListObjectVersionsInfo,
+        StorageListObjectsV2Info, StorageNamespaceLocking as NamespaceLocking,
+    };
+
+    #[derive(Debug)]
+    struct ReplayTestStorage {
+        lock_manager: Arc<rustfs_lock::GlobalLockManager>,
+        current_info: StdMutex<ObjectInfo>,
+        info_queue: StdMutex<std::collections::VecDeque<ObjectInfo>>,
+        siblings: StdMutex<Vec<ObjectInfo>>,
+        put_metadata_result: StdMutex<Option<Error>>,
+        put_metadata_queue: StdMutex<std::collections::VecDeque<Option<Error>>>,
+        last_put_eval: StdMutex<Option<HashMap<String, String>>>,
+        last_put_generation: StdMutex<Option<ReplicationGenerationSnapshot>>,
+        stateful_writeback: bool,
+    }
+
+    impl ReplayTestStorage {
+        fn apply_writeback(&self, eval: Option<&HashMap<String, String>>) -> ObjectInfo {
+            let mut current = self.current_info.lock().expect("info lock").clone();
+            if let Some(eval) = eval {
+                let mut metadata = (*current.user_defined).clone();
+                for (key, value) in eval {
+                    metadata.insert(key.clone(), value.clone());
+                }
+                if let Some(status) =
+                    rustfs_utils::http::metadata_compat::get_str(eval, rustfs_utils::http::SUFFIX_REPLICATION_STATUS)
+                {
+                    current.replication_status_internal = Some(status);
+                }
+                current.user_defined = Arc::new(metadata);
+            }
+            *self.current_info.lock().expect("info lock") = current.clone();
+            current
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectIO for ReplayTestStorage {
+        type Error = Error;
+        type RangeSpec = HTTPRangeSpec;
+        type HeaderMap = HeaderMap;
+        type ObjectOptions = ObjectOptions;
+        type ObjectInfo = ObjectInfo;
+        type GetObjectReader = GetObjectReader;
+        type PutObjectReader = PutObjReader;
+
+        async fn get_object_reader(
+            &self,
+            _bucket: &str,
+            _object: &str,
+            _range: Option<Self::RangeSpec>,
+            _h: Self::HeaderMap,
+            _opts: &Self::ObjectOptions,
+        ) -> Result<Self::GetObjectReader> {
+            let info = self.current_info.lock().expect("info lock").clone();
+            Ok(GetObjectReader {
+                stream: Box::new(std::io::Cursor::new(b"body".to_vec())),
+                object_info: info,
+                buffered_body: None,
+                body_source: Default::default(),
+            })
+        }
+
+        async fn put_object(
+            &self,
+            _bucket: &str,
+            _object: &str,
+            _data: &mut Self::PutObjectReader,
+            _opts: &Self::ObjectOptions,
+        ) -> Result<Self::ObjectInfo> {
+            Err(Error::NotImplemented)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectOperations for ReplayTestStorage {
+        type Error = Error;
+        type ObjectInfo = ObjectInfo;
+        type ObjectOptions = ObjectOptions;
+        type FileInfo = FileInfo;
+        type ObjectToDelete = ObjectToDelete;
+        type DeletedObject = DeletedObject;
+
+        async fn get_object_info(&self, _bucket: &str, _object: &str, _opts: &Self::ObjectOptions) -> Result<Self::ObjectInfo> {
+            if let Some(next) = self.info_queue.lock().expect("info queue lock").pop_front() {
+                return Ok(next);
+            }
+            Ok(self.current_info.lock().expect("info lock").clone())
+        }
+
+        async fn verify_object_integrity(&self, _bucket: &str, _object: &str, _opts: &Self::ObjectOptions) -> Result<()> {
+            Err(Error::NotImplemented)
+        }
+
+        async fn copy_object(
+            &self,
+            _src_bucket: &str,
+            _src_object: &str,
+            _dst_bucket: &str,
+            _dst_object: &str,
+            _src_info: &mut Self::ObjectInfo,
+            _src_opts: &Self::ObjectOptions,
+            _dst_opts: &Self::ObjectOptions,
+        ) -> Result<Self::ObjectInfo> {
+            Err(Error::NotImplemented)
+        }
+
+        async fn delete_object_version(
+            &self,
+            _bucket: &str,
+            _object: &str,
+            _fi: &Self::FileInfo,
+            _force_del_marker: bool,
+        ) -> Result<()> {
+            Err(Error::NotImplemented)
+        }
+
+        async fn delete_object(&self, _bucket: &str, _object: &str, _opts: Self::ObjectOptions) -> Result<Self::ObjectInfo> {
+            Err(Error::NotImplemented)
+        }
+
+        async fn delete_objects(
+            &self,
+            _bucket: &str,
+            _objects: Vec<Self::ObjectToDelete>,
+            _opts: Self::ObjectOptions,
+        ) -> (Vec<Self::DeletedObject>, Vec<Option<Self::Error>>) {
+            (Vec::new(), Vec::new())
+        }
+
+        async fn put_object_metadata(
+            &self,
+            _bucket: &str,
+            _object: &str,
+            opts: &Self::ObjectOptions,
+        ) -> Result<Self::ObjectInfo> {
+            *self.last_put_eval.lock().expect("eval lock") = opts.eval_metadata.clone();
+            *self.last_put_generation.lock().expect("generation lock") = opts
+                .replication_status_writeback
+                .as_ref()
+                .map(|condition| condition.expected_generation.clone());
+            if self.stateful_writeback
+                && let Some(condition) = opts.replication_status_writeback.as_deref()
+            {
+                let current = self.current_info.lock().expect("info lock").clone();
+                if !crate::set_disk::replication_status_writeback_is_current_for(&current, condition, opts.eval_metadata.as_ref())
+                {
+                    return Err(Error::PreconditionFailed);
+                }
+            }
+            if let Some(result) = self.put_metadata_queue.lock().expect("queue lock").pop_front() {
+                return match result {
+                    Some(err) => Err(err),
+                    None => {
+                        if self.stateful_writeback {
+                            return Ok(self.apply_writeback(opts.eval_metadata.as_ref()));
+                        }
+                        Ok(self.current_info.lock().expect("info lock").clone())
+                    }
+                };
+            }
+            if let Some(err) = self.put_metadata_result.lock().expect("result lock").clone() {
+                return Err(err);
+            }
+            if self.stateful_writeback {
+                return Ok(self.apply_writeback(opts.eval_metadata.as_ref()));
+            }
+            Ok(self.current_info.lock().expect("info lock").clone())
+        }
+
+        async fn get_object_tags(&self, _bucket: &str, _object: &str, _opts: &Self::ObjectOptions) -> Result<String> {
+            Err(Error::NotImplemented)
+        }
+
+        async fn put_object_tags(
+            &self,
+            _bucket: &str,
+            _object: &str,
+            _tags: &str,
+            _opts: &Self::ObjectOptions,
+        ) -> Result<Self::ObjectInfo> {
+            Err(Error::NotImplemented)
+        }
+
+        async fn delete_object_tags(
+            &self,
+            _bucket: &str,
+            _object: &str,
+            _opts: &Self::ObjectOptions,
+        ) -> Result<Self::ObjectInfo> {
+            Err(Error::NotImplemented)
+        }
+
+        async fn add_partial(&self, _bucket: &str, _object: &str, _version_id: &str) -> Result<()> {
+            Err(Error::NotImplemented)
+        }
+
+        async fn transition_object(&self, _bucket: &str, _object: &str, _opts: &Self::ObjectOptions) -> Result<()> {
+            Err(Error::NotImplemented)
+        }
+
+        async fn restore_transitioned_object(
+            self: Arc<Self>,
+            _bucket: &str,
+            _object: &str,
+            _opts: &Self::ObjectOptions,
+        ) -> Result<()> {
+            Err(Error::NotImplemented)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ListOperations for ReplayTestStorage {
+        type Error = Error;
+        type ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>;
+        type ListObjectVersionsInfo = StorageListObjectVersionsInfo<ObjectInfo>;
+        type ObjectInfoOrErr = StorageObjectInfoOrErr<ObjectInfo, Error>;
+        type WalkOptions = WalkOptions;
+        type WalkCancellation = CancellationToken;
+        type WalkResultSender = tokio::sync::mpsc::Sender<StorageObjectInfoOrErr<ObjectInfo, Error>>;
+
+        async fn list_objects_v2(
+            self: Arc<Self>,
+            _bucket: &str,
+            _prefix: &str,
+            _continuation_token: Option<String>,
+            _delimiter: Option<String>,
+            _max_keys: i32,
+            _fetch_owner: bool,
+            _start_after: Option<String>,
+            _incl_deleted: bool,
+        ) -> Result<Self::ListObjectsV2Info> {
+            Err(Error::NotImplemented)
+        }
+
+        async fn list_object_versions(
+            self: Arc<Self>,
+            _bucket: &str,
+            _prefix: &str,
+            _marker: Option<String>,
+            _version_marker: Option<String>,
+            _delimiter: Option<String>,
+            _max_keys: i32,
+        ) -> Result<Self::ListObjectVersionsInfo> {
+            Ok(StorageListObjectVersionsInfo {
+                objects: self.siblings.lock().expect("siblings lock").clone(),
+                ..Default::default()
+            })
+        }
+
+        async fn walk(
+            self: Arc<Self>,
+            _rx: Self::WalkCancellation,
+            _bucket: &str,
+            _prefix: &str,
+            _result: Self::WalkResultSender,
+            _opts: Self::WalkOptions,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl NamespaceLocking for ReplayTestStorage {
+        type Error = Error;
+        type NamespaceLock = rustfs_lock::NamespaceLockWrapper;
+
+        async fn new_ns_lock(&self, bucket: &str, object: &str) -> Result<Self::NamespaceLock> {
+            let lock = rustfs_lock::NamespaceLock::with_local_manager("replay-test".to_string(), self.lock_manager.clone());
+            Ok(rustfs_lock::NamespaceLockWrapper::new(
+                lock,
+                rustfs_lock::ObjectKey::new(bucket.to_string(), object.to_string()),
+                "replay-test".to_string(),
+            ))
+        }
+    }
+
+    fn spawn_mixed_target(reset_id: &str) -> (String, Arc<TargetClient>, std::thread::JoinHandle<Vec<String>>) {
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |line| {
+            if line.starts_with("HEAD ") {
+                empty_response("404 Not Found")
+            } else if line.starts_with("GET ") && line.contains("versions") {
+                list_versions_response(&[])
+            } else if line.starts_with("GET ") && line.contains("versioning") {
+                xml_response(
+                    "200 OK",
+                    "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_string(),
+                )
+            } else if line.starts_with("PUT ") {
+                "HTTP/1.1 200 OK\r\nETag: \"9a0364b9e99bb480dd25e1f0284c8555\"\r\nx-amz-version-id: target-assigned\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+            } else {
+                panic!("unexpected mixed target request: {line}")
+            }
+        });
+        let mut target = test_target_client(endpoint.clone());
+        Arc::get_mut(&mut target).expect("fresh test target").reset_id = reset_id.to_owned();
+        target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        (endpoint, target, server)
+    }
+
+    fn mixed_source(version: Uuid, sync_arn: &str, async_arn: &str) -> ObjectInfo {
+        let mut metadata = HashMap::new();
+        insert_str(
+            &mut metadata,
+            rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP,
+            "2026-12-18T00:00:00Z".to_string(),
+        );
+        insert_str(
+            &mut metadata,
+            rustfs_utils::http::SUFFIX_REPLICATION_GENERATION,
+            Uuid::new_v4().to_string(),
+        );
+        ObjectInfo {
+            bucket: "source".to_string(),
+            name: "object".to_string(),
+            version_id: Some(version),
+            replication_status_internal: Some(format!("{sync_arn}=PENDING;{async_arn}=PENDING;")),
+            etag: Some(DRIFTED_ETAG.to_string()),
+            size: 4,
+            actual_size: 4,
+            user_defined: Arc::new(metadata),
+            ..Default::default()
+        }
+    }
+
+    fn stateful_attempt_storage(source: ObjectInfo) -> Arc<ReplayTestStorage> {
+        Arc::new(ReplayTestStorage {
+            lock_manager: Arc::new(rustfs_lock::GlobalLockManager::new()),
+            current_info: StdMutex::new(source),
+            info_queue: StdMutex::new(std::collections::VecDeque::new()),
+            siblings: StdMutex::new(Vec::new()),
+            put_metadata_result: StdMutex::new(None),
+            put_metadata_queue: StdMutex::new(std::collections::VecDeque::from([None, Some(Error::ErasureReadQuorum)])),
+            last_put_eval: StdMutex::new(None),
+            last_put_generation: StdMutex::new(None),
+            stateful_writeback: true,
+        })
+    }
+
+    fn stateful_replay_storage(source: ObjectInfo) -> Arc<ReplayTestStorage> {
+        Arc::new(ReplayTestStorage {
+            lock_manager: Arc::new(rustfs_lock::GlobalLockManager::new()),
+            current_info: StdMutex::new(source),
+            info_queue: StdMutex::new(std::collections::VecDeque::new()),
+            siblings: StdMutex::new(Vec::new()),
+            put_metadata_result: StdMutex::new(None),
+            put_metadata_queue: StdMutex::new(std::collections::VecDeque::new()),
+            last_put_eval: StdMutex::new(None),
+            last_put_generation: StdMutex::new(None),
+            stateful_writeback: true,
+        })
+    }
+
+    struct MixedSyncAsyncFixture {
+        version: Uuid,
+        op_type: ReplicationType,
+        source: ObjectInfo,
+        sync_arn: String,
+        async_arn: String,
+        pending_sync: PendingReplicationStatusWriteback,
+        pending_async: PendingReplicationStatusWriteback,
+        ri_async: ReplicateObjectInfo,
+        endpoint_sync: String,
+        endpoint_async: String,
+        server_sync: std::thread::JoinHandle<Vec<String>>,
+        server_async: std::thread::JoinHandle<Vec<String>>,
+    }
+
+    impl MixedSyncAsyncFixture {
+        fn stop(self) {
+            stop_scripted_target_server(&self.endpoint_sync);
+            stop_scripted_target_server(&self.endpoint_async);
+            let _ = self.server_sync.join().expect("sync target server must finish");
+            let _ = self.server_async.join().expect("async target server must finish");
+        }
+    }
+
+    async fn replay_pending_writeback(
+        storage: &Arc<ReplayTestStorage>,
+        version: Uuid,
+        op_type: ReplicationType,
+        pending: &PendingReplicationStatusWriteback,
+    ) -> ReplicationAttemptDisposition {
+        let oi = storage.current_info.lock().expect("info lock").clone();
+        persist_pending_replication_status_writeback("source", "object", Some(version), op_type, pending, storage.clone(), &oi)
+            .await
+    }
+
+    fn assert_mixed_final(info: &ObjectInfo, sync_arn: &str, async_arn: &str, pending: &[&PendingReplicationStatusWriteback]) {
+        let targets = info.replication_state().targets;
+        assert_eq!(
+            targets.get(sync_arn),
+            Some(&ReplicationStatusType::Completed),
+            "sync verdict must be preserved: {targets:?}"
+        );
+        assert_eq!(
+            targets.get(async_arn),
+            Some(&ReplicationStatusType::Completed),
+            "async verdict must be preserved: {targets:?}"
+        );
+        for pending in pending {
+            for (arn, version_id) in &pending.target_version_ledger {
+                let key = format!("{}{arn}", rustfs_utils::http::SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX);
+                assert_eq!(
+                    rustfs_utils::http::metadata_compat::get_str(info.user_defined.as_ref(), &key).as_deref(),
+                    Some(version_id.as_str()),
+                    "target version ledger was lost for {arn}"
+                );
+            }
+            for (arn, stamp) in &pending.resync_stamps {
+                let key = format!("{}{arn}", rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX);
+                assert_eq!(
+                    rustfs_utils::http::metadata_compat::get_str(info.user_defined.as_ref(), &key).as_deref(),
+                    Some(stamp.as_str()),
+                    "resync stamp was lost for {arn}"
+                );
+            }
+            for (arn, deadline) in &pending.expired_retention_rejections {
+                let key = format!("{}{arn}", rustfs_utils::http::SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX);
+                assert_eq!(
+                    rustfs_utils::http::metadata_compat::get_str(info.user_defined.as_ref(), &key).as_deref(),
+                    Some(deadline.as_str()),
+                    "expired-retention deadline was lost for {arn}"
+                );
+            }
+        }
+    }
+
+    async fn mixed_sync_async_fixture() -> MixedSyncAsyncFixture {
+        let (endpoint_sync, target_sync, server_sync) = spawn_mixed_target("sync-reset");
+        register_test_target(&target_sync).await;
+        let (endpoint_async, target_async, server_async) = spawn_mixed_target("async-reset");
+        register_test_target(&target_async).await;
+        let version = Uuid::new_v4();
+        let op_type = ReplicationType::ExistingObject;
+        let source = mixed_source(version, &target_sync.arn, &target_async.arn);
+        let mut dsc = ReplicateDecision::default();
+        dsc.set(ReplicateTargetDecision::new(target_sync.arn.clone(), true, true));
+        dsc.set(ReplicateTargetDecision::new(target_async.arn.clone(), true, false));
+        let (synchronous, asynchronous) = dsc.partition_by_sync();
+
+        let sync_ri =
+            super::super::replication_pool::replicate_object_info_from_object_info(source.clone(), synchronous, op_type, None)
+                .await;
+        let sync_storage = stateful_attempt_storage(source.clone());
+        let (sync_state, _, pending_sync) =
+            replicate_object_with_outcome(&sync_ri, sync_storage, ReplicationAttemptOrigin::Live).await;
+        let pending_sync = pending_sync.expect("sync status write failure must retain its verdict");
+        let carried_target_statuses: HashMap<String, ReplicationStatusType> = sync_state
+            .targets
+            .iter()
+            .filter(|(arn, _)| arn.as_str() == target_sync.arn.as_str())
+            .map(|(arn, status)| (arn.clone(), status.clone()))
+            .collect();
+        let ri_async = super::super::replication_pool::build_async_replication_info(
+            source.clone(),
+            asynchronous,
+            op_type,
+            None,
+            Some(&pending_sync),
+            carried_target_statuses,
+        )
+        .await;
+        let async_storage = stateful_attempt_storage(source.clone());
+        let (_, _, pending_async) = replicate_object_with_outcome(&ri_async, async_storage, ReplicationAttemptOrigin::Live).await;
+        let pending_async = pending_async.expect("async status write failure must retain its verdict");
+
+        MixedSyncAsyncFixture {
+            version,
+            op_type,
+            source,
+            sync_arn: target_sync.arn.clone(),
+            async_arn: target_async.arn.clone(),
+            pending_sync,
+            pending_async,
+            ri_async,
+            endpoint_sync,
+            endpoint_async,
+            server_sync,
+            server_async,
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_sync_async_failed_status_writes_replay_out_of_order_without_loss() {
+        let fixture = mixed_sync_async_fixture().await;
+        assert_eq!(
+            fixture.pending_async.expected_target_statuses,
+            HashMap::from([
+                (fixture.sync_arn.clone(), ReplicationStatusType::Pending),
+                (fixture.async_arn.clone(), ReplicationStatusType::Pending),
+            ]),
+            "async pending state must expect the durable pre-attempt statuses"
+        );
+        assert_eq!(
+            fixture.pending_async.target_statuses.get(&fixture.sync_arn),
+            Some(&ReplicationStatusType::Completed),
+            "async completion must carry the sync target verdict"
+        );
+        assert!(
+            !fixture.pending_sync.resync_stamps.is_empty(),
+            "existing-object sync completion must carry a resync stamp"
+        );
+
+        let sync_first = stateful_replay_storage(fixture.source.clone());
+        assert_eq!(
+            replay_pending_writeback(&sync_first, fixture.version, fixture.op_type, &fixture.pending_sync).await,
+            ReplicationAttemptDisposition::Persisted
+        );
+        assert_eq!(
+            replay_pending_writeback(&sync_first, fixture.version, fixture.op_type, &fixture.pending_async).await,
+            ReplicationAttemptDisposition::Persisted
+        );
+        let final_info = sync_first.current_info.lock().expect("info lock").clone();
+        assert_mixed_final(
+            &final_info,
+            &fixture.sync_arn,
+            &fixture.async_arn,
+            &[&fixture.pending_sync, &fixture.pending_async],
+        );
+
+        let async_first = stateful_replay_storage(fixture.source.clone());
+        assert_eq!(
+            replay_pending_writeback(&async_first, fixture.version, fixture.op_type, &fixture.pending_async).await,
+            ReplicationAttemptDisposition::Persisted
+        );
+        assert_eq!(
+            replay_pending_writeback(&async_first, fixture.version, fixture.op_type, &fixture.pending_sync).await,
+            ReplicationAttemptDisposition::Superseded,
+            "sync replay after the combined async write must be superseded without reverting it"
+        );
+        let final_info = async_first.current_info.lock().expect("info lock").clone();
+        assert_mixed_final(
+            &final_info,
+            &fixture.sync_arn,
+            &fixture.async_arn,
+            &[&fixture.pending_sync, &fixture.pending_async],
+        );
+        fixture.stop();
+    }
+
+    #[tokio::test]
+    async fn mixed_sync_async_async_mrf_fallback_preserves_sync_verdict_and_metadata() {
+        let fixture = mixed_sync_async_fixture().await;
+        let entry = fixture.ri_async.to_mrf_entry();
+        assert_eq!(
+            entry.carried_target_statuses.get(&fixture.sync_arn),
+            Some(&ReplicationStatusType::Completed)
+        );
+        assert_eq!(entry.carried_target_version_ledger, fixture.pending_sync.target_version_ledger);
+        assert_eq!(entry.carried_resync_stamps, fixture.pending_sync.resync_stamps);
+        assert_eq!(
+            entry.carried_expired_retention_rejections,
+            fixture.pending_sync.expired_retention_rejections
+        );
+        let encoded = super::super::replication_resync_boundary::encode_mrf_file(std::slice::from_ref(&entry))
+            .expect("mixed async MRF entry must encode");
+        let decoded =
+            super::super::replication_resync_boundary::decode_mrf_file(&encoded).expect("mixed async MRF entry must decode");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].carried_target_statuses, entry.carried_target_statuses);
+        assert_eq!(decoded[0].carried_target_version_ledger, entry.carried_target_version_ledger);
+        assert_eq!(decoded[0].carried_resync_stamps, entry.carried_resync_stamps);
+        assert_eq!(
+            decoded[0].carried_expired_retention_rejections,
+            entry.carried_expired_retention_rejections
+        );
+
+        let mrf_storage = stateful_replay_storage(fixture.source.clone());
+        let mut retained = Vec::new();
+        let admission = super::super::replication_pool::replay_mrf_object_entry(&decoded[0], &mrf_storage, &mut retained).await;
+        assert_eq!(admission, Some(ReplicationQueueAdmission::Queued));
+        assert!(retained.is_empty());
+        let after_async = mrf_storage.current_info.lock().expect("info lock").clone();
+        assert_mixed_final(&after_async, &fixture.sync_arn, &fixture.async_arn, &[&fixture.pending_sync]);
+        assert_eq!(
+            replay_pending_writeback(&mrf_storage, fixture.version, fixture.op_type, &fixture.pending_sync).await,
+            ReplicationAttemptDisposition::Superseded,
+            "sync verdict and metadata are already preserved by the replayed async entry"
+        );
+        let after_sync = mrf_storage.current_info.lock().expect("info lock").clone();
+        assert_mixed_final(&after_sync, &fixture.sync_arn, &fixture.async_arn, &[&fixture.pending_sync]);
+        fixture.stop();
+    }
+
     #[tokio::test]
     async fn replicate_object_with_outcome_maps_prepare_precondition_failed_to_superseded_and_passes_sibling_ledger_on_pending_live_replay()
      {
-        use super::super::replication_storage_boundary::{
-            DeletedObject, FileInfo, ListOperations, ObjectIO, ObjectOperations, PutObjReader, StorageListObjectVersionsInfo,
-            StorageListObjectsV2Info, StorageNamespaceLocking as NamespaceLocking,
-        };
-
-        #[derive(Debug)]
-        struct ReplayTestStorage {
-            lock_manager: Arc<rustfs_lock::GlobalLockManager>,
-            current_info: StdMutex<ObjectInfo>,
-            info_queue: StdMutex<std::collections::VecDeque<ObjectInfo>>,
-            siblings: StdMutex<Vec<ObjectInfo>>,
-            put_metadata_result: StdMutex<Option<Error>>,
-            put_metadata_queue: StdMutex<std::collections::VecDeque<Option<Error>>>,
-            last_put_eval: StdMutex<Option<HashMap<String, String>>>,
-            last_put_generation: StdMutex<Option<ReplicationGenerationSnapshot>>,
-        }
-
-        #[async_trait::async_trait]
-        impl ObjectIO for ReplayTestStorage {
-            type Error = Error;
-            type RangeSpec = HTTPRangeSpec;
-            type HeaderMap = HeaderMap;
-            type ObjectOptions = ObjectOptions;
-            type ObjectInfo = ObjectInfo;
-            type GetObjectReader = GetObjectReader;
-            type PutObjectReader = PutObjReader;
-
-            async fn get_object_reader(
-                &self,
-                _bucket: &str,
-                _object: &str,
-                _range: Option<Self::RangeSpec>,
-                _h: Self::HeaderMap,
-                _opts: &Self::ObjectOptions,
-            ) -> Result<Self::GetObjectReader> {
-                let info = self.current_info.lock().expect("info lock").clone();
-                Ok(GetObjectReader {
-                    stream: Box::new(std::io::Cursor::new(b"body".to_vec())),
-                    object_info: info,
-                    buffered_body: None,
-                    body_source: Default::default(),
-                })
-            }
-
-            async fn put_object(
-                &self,
-                _bucket: &str,
-                _object: &str,
-                _data: &mut Self::PutObjectReader,
-                _opts: &Self::ObjectOptions,
-            ) -> Result<Self::ObjectInfo> {
-                Err(Error::NotImplemented)
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl ObjectOperations for ReplayTestStorage {
-            type Error = Error;
-            type ObjectInfo = ObjectInfo;
-            type ObjectOptions = ObjectOptions;
-            type FileInfo = FileInfo;
-            type ObjectToDelete = ObjectToDelete;
-            type DeletedObject = DeletedObject;
-
-            async fn get_object_info(
-                &self,
-                _bucket: &str,
-                _object: &str,
-                _opts: &Self::ObjectOptions,
-            ) -> Result<Self::ObjectInfo> {
-                if let Some(next) = self.info_queue.lock().expect("info queue lock").pop_front() {
-                    return Ok(next);
-                }
-                Ok(self.current_info.lock().expect("info lock").clone())
-            }
-
-            async fn verify_object_integrity(&self, _bucket: &str, _object: &str, _opts: &Self::ObjectOptions) -> Result<()> {
-                Err(Error::NotImplemented)
-            }
-
-            async fn copy_object(
-                &self,
-                _src_bucket: &str,
-                _src_object: &str,
-                _dst_bucket: &str,
-                _dst_object: &str,
-                _src_info: &mut Self::ObjectInfo,
-                _src_opts: &Self::ObjectOptions,
-                _dst_opts: &Self::ObjectOptions,
-            ) -> Result<Self::ObjectInfo> {
-                Err(Error::NotImplemented)
-            }
-
-            async fn delete_object_version(
-                &self,
-                _bucket: &str,
-                _object: &str,
-                _fi: &Self::FileInfo,
-                _force_del_marker: bool,
-            ) -> Result<()> {
-                Err(Error::NotImplemented)
-            }
-
-            async fn delete_object(&self, _bucket: &str, _object: &str, _opts: Self::ObjectOptions) -> Result<Self::ObjectInfo> {
-                Err(Error::NotImplemented)
-            }
-
-            async fn delete_objects(
-                &self,
-                _bucket: &str,
-                _objects: Vec<Self::ObjectToDelete>,
-                _opts: Self::ObjectOptions,
-            ) -> (Vec<Self::DeletedObject>, Vec<Option<Self::Error>>) {
-                (Vec::new(), Vec::new())
-            }
-
-            async fn put_object_metadata(
-                &self,
-                _bucket: &str,
-                _object: &str,
-                opts: &Self::ObjectOptions,
-            ) -> Result<Self::ObjectInfo> {
-                *self.last_put_eval.lock().expect("eval lock") = opts.eval_metadata.clone();
-                *self.last_put_generation.lock().expect("generation lock") = opts
-                    .replication_status_writeback
-                    .as_ref()
-                    .map(|condition| condition.expected_generation.clone());
-                if let Some(result) = self.put_metadata_queue.lock().expect("queue lock").pop_front() {
-                    return match result {
-                        Some(err) => Err(err),
-                        None => Ok(self.current_info.lock().expect("info lock").clone()),
-                    };
-                }
-                if let Some(err) = self.put_metadata_result.lock().expect("result lock").clone() {
-                    return Err(err);
-                }
-                Ok(self.current_info.lock().expect("info lock").clone())
-            }
-
-            async fn get_object_tags(&self, _bucket: &str, _object: &str, _opts: &Self::ObjectOptions) -> Result<String> {
-                Err(Error::NotImplemented)
-            }
-
-            async fn put_object_tags(
-                &self,
-                _bucket: &str,
-                _object: &str,
-                _tags: &str,
-                _opts: &Self::ObjectOptions,
-            ) -> Result<Self::ObjectInfo> {
-                Err(Error::NotImplemented)
-            }
-
-            async fn delete_object_tags(
-                &self,
-                _bucket: &str,
-                _object: &str,
-                _opts: &Self::ObjectOptions,
-            ) -> Result<Self::ObjectInfo> {
-                Err(Error::NotImplemented)
-            }
-
-            async fn add_partial(&self, _bucket: &str, _object: &str, _version_id: &str) -> Result<()> {
-                Err(Error::NotImplemented)
-            }
-
-            async fn transition_object(&self, _bucket: &str, _object: &str, _opts: &Self::ObjectOptions) -> Result<()> {
-                Err(Error::NotImplemented)
-            }
-
-            async fn restore_transitioned_object(
-                self: Arc<Self>,
-                _bucket: &str,
-                _object: &str,
-                _opts: &Self::ObjectOptions,
-            ) -> Result<()> {
-                Err(Error::NotImplemented)
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl ListOperations for ReplayTestStorage {
-            type Error = Error;
-            type ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>;
-            type ListObjectVersionsInfo = StorageListObjectVersionsInfo<ObjectInfo>;
-            type ObjectInfoOrErr = StorageObjectInfoOrErr<ObjectInfo, Error>;
-            type WalkOptions = WalkOptions;
-            type WalkCancellation = CancellationToken;
-            type WalkResultSender = tokio::sync::mpsc::Sender<StorageObjectInfoOrErr<ObjectInfo, Error>>;
-
-            async fn list_objects_v2(
-                self: Arc<Self>,
-                _bucket: &str,
-                _prefix: &str,
-                _continuation_token: Option<String>,
-                _delimiter: Option<String>,
-                _max_keys: i32,
-                _fetch_owner: bool,
-                _start_after: Option<String>,
-                _incl_deleted: bool,
-            ) -> Result<Self::ListObjectsV2Info> {
-                Err(Error::NotImplemented)
-            }
-
-            async fn list_object_versions(
-                self: Arc<Self>,
-                _bucket: &str,
-                _prefix: &str,
-                _marker: Option<String>,
-                _version_marker: Option<String>,
-                _delimiter: Option<String>,
-                _max_keys: i32,
-            ) -> Result<Self::ListObjectVersionsInfo> {
-                Ok(StorageListObjectVersionsInfo {
-                    objects: self.siblings.lock().expect("siblings lock").clone(),
-                    ..Default::default()
-                })
-            }
-
-            async fn walk(
-                self: Arc<Self>,
-                _rx: Self::WalkCancellation,
-                _bucket: &str,
-                _prefix: &str,
-                _result: Self::WalkResultSender,
-                _opts: Self::WalkOptions,
-            ) -> Result<()> {
-                Ok(())
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl NamespaceLocking for ReplayTestStorage {
-            type Error = Error;
-            type NamespaceLock = rustfs_lock::NamespaceLockWrapper;
-
-            async fn new_ns_lock(&self, bucket: &str, object: &str) -> Result<Self::NamespaceLock> {
-                let lock = rustfs_lock::NamespaceLock::with_local_manager("replay-test".to_string(), self.lock_manager.clone());
-                Ok(rustfs_lock::NamespaceLockWrapper::new(
-                    lock,
-                    rustfs_lock::ObjectKey::new(bucket.to_string(), object.to_string()),
-                    "replay-test".to_string(),
-                ))
-            }
-        }
-
         // Part 1: prepare_replica_origins PreconditionFailed maps to Superseded (while other errors map to Retry).
         let (endpoint1, server1) = spawn_scripted_target_server(0, |_| empty_response("500 Unexpected"));
         let target1 = test_target_client(endpoint1);
@@ -11165,6 +11507,7 @@ mod tests {
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::new()),
             last_put_eval: StdMutex::new(None),
             last_put_generation: StdMutex::new(None),
+            stateful_writeback: false,
         });
 
         let (state, disposition, _) = replicate_object_with_outcome(&roi, storage1.clone(), ReplicationAttemptOrigin::Live).await;
@@ -11239,6 +11582,7 @@ mod tests {
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::new()),
             last_put_eval: StdMutex::new(None),
             last_put_generation: StdMutex::new(None),
+            stateful_writeback: false,
         });
 
         let (state2, disposition2, _) = replicate_object_with_outcome(&roi, storage2, ReplicationAttemptOrigin::Live).await;
@@ -11319,6 +11663,7 @@ mod tests {
             put_metadata_queue: StdMutex::new(std::collections::VecDeque::from([None, Some(Error::ErasureReadQuorum)])),
             last_put_eval: StdMutex::new(None),
             last_put_generation: StdMutex::new(None),
+            stateful_writeback: false,
         });
 
         let (state3, disposition3, pending_writeback) =
@@ -13616,7 +13961,6 @@ mod tests {
     }
     mod multipart_transport_tests {
         use super::super::super::replication_filemeta_boundary::ObjectPartInfo;
-        use super::super::super::replication_storage_boundary::ObjectIO as _;
         use super::*;
         use bytes::Bytes;
         use http_body_util::{BodyExt, Full};

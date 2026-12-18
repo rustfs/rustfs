@@ -279,6 +279,18 @@ impl ReplicationState {
         }
     }
 
+    /// Folds statuses carried from a sibling synchronous attempt into this
+    /// state and rebuilds the internal status string from the merged targets.
+    pub fn merge_target_statuses(&mut self, updates: &HashMap<String, ReplicationStatusType>) {
+        if updates.is_empty() {
+            return;
+        }
+        for (arn, status) in updates {
+            self.targets.insert(arn.clone(), status.clone());
+        }
+        self.replication_status_internal = replication_statuses_string(&self.targets);
+    }
+
     /// Returns true if replication state is identical for version purge statuses and replication statuses
     pub fn equal(&self, other: &ReplicationState) -> bool {
         self.replica_status == other.replica_status
@@ -730,6 +742,19 @@ pub struct MrfReplicateEntry {
         default
     )]
     pub pending_replication_status_writeback: Option<PendingReplicationStatusWriteback>,
+
+    #[serde(rename = "carriedTargetStatuses", skip_serializing_if = "HashMap::is_empty", default)]
+    pub carried_target_statuses: HashMap<String, ReplicationStatusType>,
+    #[serde(rename = "carriedTargetVersionLedger", skip_serializing_if = "Vec::is_empty", default)]
+    pub carried_target_version_ledger: Vec<(String, String)>,
+    #[serde(rename = "carriedResyncStamps", skip_serializing_if = "Vec::is_empty", default)]
+    pub carried_resync_stamps: Vec<(String, String)>,
+    #[serde(
+        rename = "carriedExpiredRetentionRejections",
+        skip_serializing_if = "Vec::is_empty",
+        default
+    )]
+    pub carried_expired_retention_rejections: Vec<(String, String)>,
 }
 
 fn retry_count_to_mrf(retry_count: u32) -> i32 {
@@ -969,6 +994,11 @@ pub struct ReplicateObjectInfo {
     /// write-back after remote I/O.
     #[serde(default)]
     pub replication_generation: ReplicationGenerationSnapshot,
+    /// Target statuses from synchronous targets carried into an asynchronous
+    /// continuation whose status write failed before the sync state was
+    /// persisted on the source.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub carried_target_statuses: HashMap<String, ReplicationStatusType>,
     /// Metadata from synchronous targets carried into an asynchronous
     /// continuation so its status write keeps the completed sync verdict's
     /// target version ledger, stamps and retention deadlines.
@@ -1007,6 +1037,10 @@ impl ReplicationWorkerOperation for ReplicateObjectInfo {
             delete_marker: false,
             delete_marker_mtime: None,
             target_arns: self.admitted_target_arns(),
+            carried_target_statuses: self.carried_target_statuses.clone(),
+            carried_target_version_ledger: self.carried_target_version_ledger.clone(),
+            carried_resync_stamps: self.carried_resync_stamps.clone(),
+            carried_expired_retention_rejections: self.carried_expired_retention_rejections.clone(),
             ..Default::default()
         }
     }
@@ -1088,6 +1122,10 @@ impl ReplicateObjectInfo {
             delete_marker: false,
             delete_marker_mtime: None,
             target_arns: self.admitted_target_arns(),
+            carried_target_statuses: self.carried_target_statuses.clone(),
+            carried_target_version_ledger: self.carried_target_version_ledger.clone(),
+            carried_resync_stamps: self.carried_resync_stamps.clone(),
+            carried_expired_retention_rejections: self.carried_expired_retention_rejections.clone(),
             ..Default::default()
         }
     }

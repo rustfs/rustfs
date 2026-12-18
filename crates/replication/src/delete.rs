@@ -99,6 +99,7 @@ impl ReplicationWorkerOperation for DeletedObjectReplicationInfo {
             force_delete_generation: self.delete_object.force_delete_generation,
             force_delete_local_commit: self.delete_object.force_delete,
             pending_replication_status_writeback: None,
+            ..Default::default()
         }
     }
 

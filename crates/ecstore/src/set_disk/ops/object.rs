@@ -653,10 +653,10 @@ const EVENT_LIFECYCLE_TRANSITIONED_DELETE_CLEANUP_OWNER: &str = "lifecycle_trans
 const EVENT_LIFECYCLE_RESTORE_CLEANUP: &str = "lifecycle_restore_cleanup";
 const EVENT_DELETE_VERSION_QUORUM: &str = "delete_version_quorum";
 
-fn replication_resync_stamps(object_info: &ObjectInfo) -> Option<HashMap<String, String>> {
+fn replication_resync_stamps_from_metadata(metadata: &HashMap<String, String>) -> Option<HashMap<String, String>> {
     let prefix = rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX;
     let mut stamps = HashMap::new();
-    for (key, value) in object_info.user_defined.iter() {
+    for (key, value) in metadata.iter() {
         let Some(rest) = rustfs_utils::http::strip_internal_prefix_preserving_case(key) else {
             continue;
         };
@@ -674,7 +674,20 @@ fn replication_resync_stamps(object_info: &ObjectInfo) -> Option<HashMap<String,
     Some(stamps)
 }
 
+fn replication_resync_stamps(object_info: &ObjectInfo) -> Option<HashMap<String, String>> {
+    replication_resync_stamps_from_metadata(&object_info.user_defined)
+}
+
+#[cfg(test)]
 fn replication_status_writeback_is_current(object_info: &ObjectInfo, condition: &ReplicationStatusWritebackCondition) -> bool {
+    replication_status_writeback_is_current_for(object_info, condition, None)
+}
+
+pub(crate) fn replication_status_writeback_is_current_for(
+    object_info: &ObjectInfo,
+    condition: &ReplicationStatusWritebackCondition,
+    next_eval_metadata: Option<&HashMap<String, String>>,
+) -> bool {
     let current = object_info.replication_generation_snapshot();
     if condition.expected_generation.invalid || current.invalid || current != condition.expected_generation {
         return false;
@@ -682,7 +695,23 @@ fn replication_status_writeback_is_current(object_info: &ObjectInfo, condition: 
     let Some(expected) = condition.expected_state.as_ref() else {
         return true;
     };
-    if object_info.replication_state().targets != expected.target_statuses {
+    let next_targets = next_eval_metadata
+        .and_then(|metadata| {
+            rustfs_utils::http::metadata_compat::get_str(metadata, rustfs_utils::http::SUFFIX_REPLICATION_STATUS)
+        })
+        .map(|status| crate::bucket::replication::replication_statuses_map(&status));
+    let current_targets = object_info.replication_state().targets;
+    if current_targets.len() != expected.target_statuses.len()
+        || !expected.target_statuses.iter().all(|(arn, expected)| {
+            current_targets.get(arn).is_some_and(|current| {
+                current == expected
+                    || next_targets
+                        .as_ref()
+                        .and_then(|targets| targets.get(arn))
+                        .is_some_and(|next| next == current)
+            })
+        })
+    {
         return false;
     }
     if expected.resync_stamps.is_empty() {
@@ -691,10 +720,15 @@ fn replication_status_writeback_is_current(object_info: &ObjectInfo, condition: 
     let Some(current_stamps) = replication_resync_stamps(object_info) else {
         return false;
     };
-    expected
-        .resync_stamps
-        .iter()
-        .all(|(arn, expected)| current_stamps.get(arn) == expected.as_ref())
+    let next_stamps = next_eval_metadata.and_then(replication_resync_stamps_from_metadata);
+    expected.resync_stamps.iter().all(|(arn, expected)| {
+        let current = current_stamps.get(arn).map(String::as_str);
+        current == expected.as_deref()
+            || next_stamps
+                .as_ref()
+                .and_then(|stamps| stamps.get(arn))
+                .is_some_and(|next| current == Some(next.as_str()))
+    })
 }
 
 /// Merge storage-authored evaluated metadata without leaving compatibility
@@ -15130,11 +15164,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
         let obj_info = ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended);
 
-        if opts
-            .replication_status_writeback
-            .as_ref()
-            .is_some_and(|condition| !replication_status_writeback_is_current(&obj_info, condition))
-        {
+        if opts.replication_status_writeback.as_ref().is_some_and(|condition| {
+            !replication_status_writeback_is_current_for(&obj_info, condition, opts.eval_metadata.as_ref())
+        }) {
             return Err(Error::PreconditionFailed);
         }
 
