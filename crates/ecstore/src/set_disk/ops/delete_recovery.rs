@@ -130,6 +130,10 @@ pub(crate) mod test_hooks {
 pub(crate) struct DeleteRecoverySummary {
     pub discovered: usize,
     pub committed: usize,
+    /// Committed transactions accepted for a foreground delete while a
+    /// participant was offline. Their receipts remain for later cleanup and
+    /// must not trigger recursive deferred replay in the batch path.
+    pub committed_while_offline: usize,
     pub rolled_back: usize,
     pub blocked: usize,
     /// Groups blocked by a `LegacyAmbiguous` residue. Unlike other blocks this
@@ -162,6 +166,10 @@ pub(crate) struct DeleteRecoveryContext<'a> {
     pub dry_run: bool,
     pub scan_cancel: Option<&'a tokio_util::sync::CancellationToken>,
     pub explicit_delete: bool,
+    /// A foreground delete may accept a transaction whose commit receipt already
+    /// has write quorum even while another participant is offline; the offline
+    /// drive is completed by later recovery. Background recovery keeps it pending.
+    pub accept_offline_committed_delete: bool,
     /// A heal can report a blocked group. Foreground deletes retain the settlement error.
     pub classify_generation_conflicts: bool,
     /// Only the locked heal path may repair a live marker-creation source.
@@ -186,6 +194,7 @@ impl<'a> DeleteRecoveryContext<'a> {
             dry_run: false,
             scan_cancel: None,
             explicit_delete: false,
+            accept_offline_committed_delete: false,
             classify_generation_conflicts: false,
             repair_marker_source: false,
             discard_superseded_write_backups: false,
@@ -204,6 +213,7 @@ impl DeleteRecoverySummary {
     pub(crate) fn add(&mut self, other: Self) {
         self.discovered += other.discovered;
         self.committed += other.committed;
+        self.committed_while_offline += other.committed_while_offline;
         self.rolled_back += other.rolled_back;
         self.blocked += other.blocked;
         self.legacy_ambiguous += other.legacy_ambiguous;
@@ -1720,6 +1730,7 @@ impl SetDisks {
             dry_run,
             scan_cancel: _,
             explicit_delete,
+            accept_offline_committed_delete,
             classify_generation_conflicts,
             repair_marker_source,
             discard_superseded_write_backups,
@@ -1759,6 +1770,48 @@ impl SetDisks {
         }
         let no_transactions_at_quorum = transactions.is_empty() && !unsupported && inspected > self.set_drive_count / 2;
         if offline {
+            let write_quorum = self.set_drive_count / 2 + 1;
+            if accept_offline_committed_delete
+                && !unsupported
+                && inspected >= write_quorum
+                && !transactions.is_empty()
+            {
+                let mut committed = 0usize;
+                let mut all_committed = true;
+                for transaction in &transactions {
+                    let inspections = inspect(&disks, bucket, object, *transaction, work_budget.as_deref()).await;
+                    if inspections
+                        .iter()
+                        .any(|result| matches!(result, Err(DiskError::DeleteRecoveryWorkLimit)))
+                    {
+                        return Err(DiskError::DeleteRecoveryWorkLimit);
+                    }
+                    let mut receipts = 0usize;
+                    let mut uncertain = false;
+                    for state in inspections {
+                        match state {
+                            Ok(state) if receipt(state.state) => receipts += 1,
+                            Ok(_) => uncertain = true,
+                            Err(error) if unavailable(&error) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if receipts >= write_quorum && !uncertain {
+                        committed += 1;
+                    } else {
+                        all_committed = false;
+                        break;
+                    }
+                }
+                if all_committed {
+                    return Ok(DeleteRecoverySummary {
+                        discovered: transactions.len(),
+                        committed,
+                        committed_while_offline: committed,
+                        ..Default::default()
+                    });
+                }
+            }
             return Ok(DeleteRecoverySummary {
                 discovered: transactions.len(),
                 pending: 1,

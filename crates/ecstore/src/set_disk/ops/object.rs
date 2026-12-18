@@ -4701,6 +4701,7 @@ impl SetDisks {
                 DeleteRecoveryContext {
                     work_budget: opts.delete_recovery_work_budget.clone(),
                     explicit_delete: true,
+                    accept_offline_committed_delete: true,
                     transaction_guard: transaction_guard.cloned(),
                     namespace_owner: Some(Arc::new((
                         self.ctx.begin_namespace_commit_for_bucket(bucket),
@@ -13094,6 +13095,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         DeleteRecoveryContext {
                             work_budget: opts.delete_recovery_work_budget.clone(),
                             dry_run: !opts.no_lock,
+                            accept_offline_committed_delete: true,
                             transaction_guard: transaction_guards.get(lock_names[i].as_ref()).cloned(),
                             namespace_owner: opts.delete_mutation_owner.clone(),
                             ..DeleteRecoveryContext::new(opts.expected_bucket_incarnation_id, &|| {
@@ -13103,7 +13105,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     )
                     .await;
                 match recovery {
-                    Ok(recovery) if !opts.no_lock && recovery.discovered > 0 && recovery.pending == 0 => {
+                    Ok(recovery)
+                        if !opts.no_lock
+                            && recovery.discovered > 0
+                            && recovery.pending == 0
+                            && recovery.committed_while_offline == 0 =>
+                    {
                         deferred_recovery_indices.push(i);
                         continue;
                     }
@@ -14153,6 +14160,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     DeleteRecoveryContext {
                         work_budget: opts.delete_recovery_work_budget.clone(),
                         explicit_delete,
+                        accept_offline_committed_delete: true,
                         namespace_owner: Some(Arc::new((
                             self.ctx.begin_namespace_commit_for_bucket(bucket),
                             opts.delete_mutation_owner.clone(),
@@ -14541,6 +14549,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     object,
                     DeleteRecoveryContext {
                         work_budget: opts.delete_recovery_work_budget.clone(),
+                        accept_offline_committed_delete: true,
                         transaction_guard: transaction_guard.clone(),
                         namespace_owner: Some(Arc::new((
                             self.ctx.begin_namespace_commit_for_bucket(bucket),
@@ -35611,6 +35620,109 @@ mod degraded_missing_delete_tests {
             object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn degraded_existing_unversioned_delete_with_one_drive_offline_succeeds_and_retries() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+        let bucket = "degraded-existing-unversioned-delete";
+        let object = "object.bin";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let mut reader = PutObjReader::from_vec(vec![9_u8; 4 * 1024 * 1024]);
+        set.put_object(
+            bucket,
+            object,
+            &mut reader,
+            &ObjectOptions {
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("write source object before the outage");
+        disks[0].force_offline_for_test();
+
+        set.delete_object(bucket, object, delete_options())
+            .await
+            .expect("unversioned delete committed at write quorum must succeed");
+        let retry = set.delete_object(bucket, object, delete_options()).await;
+        assert!(
+            retry.is_ok() || retry.as_ref().is_err_and(is_err_object_not_found),
+            "retrying a committed unversioned delete must report idempotent absence, not pending quorum: {retry:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn degraded_existing_unversioned_delete_with_missing_drive_slot_succeeds_and_retries() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+        let bucket = "degraded-existing-unversioned-missing-slot";
+        let object = "object.bin";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let mut reader = PutObjReader::from_vec(vec![9_u8; 4096]);
+        set.put_object(
+            bucket,
+            object,
+            &mut reader,
+            &ObjectOptions {
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("write source object before the outage");
+        set.disks.write().await[0] = None;
+
+        set.delete_object(bucket, object, delete_options())
+            .await
+            .expect("unversioned delete committed at write quorum must succeed");
+        let retry = set.delete_object(bucket, object, delete_options()).await;
+        assert!(
+            retry.is_ok() || retry.as_ref().is_err_and(is_err_object_not_found),
+            "retrying a committed unversioned delete must report idempotent absence, not pending quorum: {retry:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn degraded_existing_unversioned_batch_delete_succeeds_and_retries() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+        let bucket = "degraded-existing-unversioned-batch";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        for object in ["a", "b"] {
+            let mut reader = PutObjReader::from_vec(vec![9_u8; 4096]);
+            set.put_object(
+                bucket,
+                object,
+                &mut reader,
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write source object before the outage");
+        }
+        disks[0].force_offline_for_test();
+        let objects = ["a", "b"]
+            .into_iter()
+            .map(|name| ObjectToDelete {
+                object_name: name.to_owned(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+
+        let (_, errors) = set.delete_objects(bucket, objects.clone(), delete_options()).await;
+        assert!(errors.iter().all(Option::is_none), "batch delete at quorum must succeed: {errors:?}");
+        let (_, errors) = set.delete_objects(bucket, objects, delete_options()).await;
+        assert!(
+            errors.iter().all(Option::is_none),
+            "retrying a committed batch delete must succeed: {errors:?}"
+        );
     }
 
     #[tokio::test]
