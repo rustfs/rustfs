@@ -28353,8 +28353,12 @@ fn tier_mutation_peer_handler_applies_prepare_commit_and_abort_idempotently() {
 #[cfg(feature = "test-util")]
 async fn tier_mutation_peer_handler_case() {
     let temp_dir = tempfile::tempdir().expect("create temp store dir");
-    let (_ctx, store, _shutdown) =
+    let (_ctx, store, shutdown) =
         without_storage_class_env(build_isolated_test_store(temp_dir.path(), "tier-mutation-peer-handler", &[4])).await;
+    // Stop startup workers, including the tier refresh loop, so this scenario
+    // controls when committed mutation notifications are consumed.
+    shutdown.cancel();
+    tokio::task::yield_now().await;
     register_mock_tier(&store.tier_config_mgr(), "COLD-A").await;
     let (candidate_digest, config_etag) = {
         let tier_config_mgr = store.tier_config_mgr();
