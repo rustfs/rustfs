@@ -362,10 +362,29 @@ impl DstSimDisk {
 
     pub fn crash_and_reboot(&self) {
         self.sim.crash_and_reboot();
+        self.append_directory_synced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     pub fn crash_and_reboot_alice(&self) {
         self.sim.crash_and_reboot_alice();
+        self.append_directory_synced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    fn invalidate_append_directory_synced(&self, rel_path: &str) {
+        let prefix = format!("{rel_path}/");
+        let mut synced = self
+            .append_directory_synced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !synced.is_empty() {
+            synced.retain(|cached| cached != rel_path && !cached.starts_with(&prefix));
+        }
     }
 
     pub fn inject_bitrot(&self, rel_path: &str) -> bool {
@@ -394,7 +413,7 @@ impl DstSimDisk {
                 .crash_registry
                 .take_if_armed_on_drive(point, &full_key, &self.node_id, self.disk_idx);
         if fired {
-            self.sim.crash_and_reboot();
+            self.crash_and_reboot();
             return Err(DiskError::FaultyDisk);
         }
         Ok(())
@@ -668,6 +687,7 @@ impl DstSimDisk {
             if self.sim.remove_dir_all(&cur).await.is_err() {
                 break;
             }
+            self.invalidate_append_directory_synced(&cur);
             let parent = cur.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             if !parent.is_empty() {
                 let _ = self.sim.fsync_dir(parent).await;
@@ -935,6 +955,7 @@ impl DiskAPI for DstSimDisk {
                 return Err(DiskError::VolumeNotEmpty);
             }
         }
+        self.invalidate_append_directory_synced(vol);
         self.sim.remove_dir_all(vol).await.map_err(map_sim_err)?;
         self.sim.fsync_dir("").await.map_err(map_sim_err)?;
         Ok(())
@@ -1880,6 +1901,7 @@ impl DiskAPI for DstSimDisk {
         self.ensure_online()?;
         self.ensure_volume_exists(volume).await?;
         let rel = join_vol_path(volume, path)?;
+        self.invalidate_append_directory_synced(&rel);
         let st = match self.sim.stat(&rel).await {
             Ok(st) => st,
             Err(SimErr::NotFound(_)) => return Err(DiskError::FileNotFound),
@@ -2418,6 +2440,76 @@ mod tests {
         assert!(matches!(disk.make_volume("..").await, Err(DiskError::InvalidPath)));
         assert!(matches!(disk.make_volume("a/../b").await, Err(DiskError::InvalidPath)));
         assert!(matches!(DstSimDisk::delete_tx_path("../escape", tx), Err(DiskError::InvalidPath)));
+    }
+
+    #[tokio::test]
+    async fn append_file_synced_resyncs_recreated_chain_and_clears_cache_on_crash() {
+        let disk = DstSimDisk::new("node0", 0, 0, 0, 0x1357);
+        disk.make_volume("bkt").await.expect("make_volume");
+        let path = "a/b/segment.bin";
+        let rel = "bkt/a/b/segment.bin";
+        disk.append_file_synced("bkt", path, Bytes::from_static(b"first"))
+            .await
+            .expect("first append");
+        assert!(
+            disk.append_directory_synced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(rel)
+        );
+        disk.delete("bkt", path, DeleteOptions::default())
+            .await
+            .expect("delete segment and prune empty ancestors");
+        assert!(
+            !disk
+                .append_directory_synced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(rel),
+            "deleting and pruning the path must invalidate its synced directory cache"
+        );
+        disk.append_file_synced("bkt", path, Bytes::from_static(b"second"))
+            .await
+            .expect("recreate segment after delete");
+        disk.crash_and_reboot();
+        assert_eq!(
+            disk.read_all("bkt", path).await.expect("recreated segment survives reboot"),
+            Bytes::from_static(b"second")
+        );
+        assert!(
+            disk.append_directory_synced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "crash_and_reboot must invalidate the synced directory cache"
+        );
+        disk.append_file_synced("bkt", path, Bytes::from_static(b"third"))
+            .await
+            .expect("append after crash");
+        disk.crash_and_reboot_alice();
+        assert!(
+            disk.append_directory_synced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "crash_and_reboot_alice must invalidate the synced directory cache"
+        );
+        disk.append_file_synced("bkt", path, Bytes::from_static(b"fourth"))
+            .await
+            .expect("append before injected crash point");
+        disk.crash_registry()
+            .arm_on_drive(CrashPoint::AppendAfterWriteBeforeFsync, path, "node0", 0);
+        assert!(matches!(
+            disk.append_file_synced("bkt", path, Bytes::from_static(b"crashed")).await,
+            Err(DiskError::FaultyDisk)
+        ));
+        assert!(
+            disk.append_directory_synced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "crash point reboot must invalidate the synced directory cache"
+        );
     }
 
     #[tokio::test]

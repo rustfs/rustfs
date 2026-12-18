@@ -112,6 +112,36 @@ async fn append_file_synced_fsyncs_every_created_directory_in_the_chain() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn append_file_synced_resyncs_recreated_directories_after_delete() {
+    let dir = tempfile::tempdir().expect("native disk directory");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("disk endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("native local disk");
+    ensure_test_volume(&disk, RUSTFS_META_BUCKET).await;
+    let path = ".heal/mrf/admissions/admission-recreated.bin";
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"first"))
+        .await
+        .expect("first append should create and sync the segment directory chain");
+    let admissions = dir.path().join(RUSTFS_META_BUCKET).join(".heal/mrf/admissions");
+    let syncs_before_delete = os::fsync_dir_recorder::count_at(&admissions);
+    disk.delete(RUSTFS_META_BUCKET, path, DeleteOptions::default())
+        .await
+        .expect("delete the segment and prune its empty parent directories");
+    assert!(!admissions.exists(), "empty parent directories must be pruned");
+    disk.append_file_synced(RUSTFS_META_BUCKET, path, Bytes::from_static(b"second"))
+        .await
+        .expect("append after delete should recreate the segment");
+    assert!(
+        os::fsync_dir_recorder::count_at(&admissions) > syncs_before_delete,
+        "recreating the same path after its parent directories were removed must sync the directory chain again"
+    );
+    assert_eq!(
+        disk.read_all(RUSTFS_META_BUCKET, path).await.expect("read recreated segment"),
+        Bytes::from_static(b"second")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn append_file_synced_retries_directory_sync_after_failed_creation() {
     let dir = tempfile::tempdir().expect("native disk directory");
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("disk endpoint");

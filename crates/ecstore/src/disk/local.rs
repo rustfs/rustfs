@@ -12900,6 +12900,7 @@ impl LocalDisk {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // debug!("delete_file {:?}\n base_path:{:?}", &delete_path, &base_path);
+            invalidate_append_directory_synced(&self.append_directory_synced, delete_path);
 
             if is_root_path(base_path) || is_root_path(delete_path) {
                 // debug!("delete_file skip {:?}", &delete_path);
@@ -13114,6 +13115,7 @@ impl LocalDisk {
                 .await?;
             }
 
+            invalidate_append_directory_synced(&self.append_directory_synced, delete_path);
             // debug!("delete_file done {:?}", &delete_path);
             Ok(())
         })
@@ -17280,6 +17282,13 @@ fn control_file_matches(mut file: impl std::io::Read, mut expected: Option<&[u8]
     }
 }
 
+fn invalidate_append_directory_synced(cache: &ParkingLotMutex<HashSet<PathBuf>>, path: &Path) {
+    let mut synced = cache.lock();
+    if !synced.is_empty() {
+        synced.retain(|cached| !cached.starts_with(path));
+    }
+}
+
 #[async_trait::async_trait]
 impl DiskAPI for LocalDisk {
     async fn list_multipart_index_roots(
@@ -20497,6 +20506,7 @@ impl DiskAPI for LocalDisk {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
         let p = self.io_get_bucket_path(volume)?;
+        invalidate_append_directory_synced(&self.append_directory_synced, &p);
         let volume_mutation_guard = Arc::new(os::disk_volume_mutation_lock(&self.root, volume).write_owned().await);
 
         // Fence any in-flight native `make_volume` worker for this volume: wait for

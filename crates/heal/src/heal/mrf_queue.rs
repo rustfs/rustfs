@@ -1258,6 +1258,25 @@ where
     completed.into_iter().map(|(_, output)| output).collect()
 }
 
+/// Await every local disk operation to completion, keeping bounded fan-out and
+/// input order. Side-effecting operations such as admission-segment appends must
+/// not drop slow futures after a majority or cool down replicas: a dropped
+/// waiter leaves the blocking disk worker running and can race subsequent
+/// cleanup, so every replica finishes before this returns. Each drive operation
+/// keeps its own `DiskStore` health timeout, which bounds the wait for a stalled
+/// replica; callers must treat a timed-out side effect as uncertain rather than
+/// assuming its worker has stopped.
+pub(super) async fn journal_disk_io_all<T, F, Fut>(disks: &[DiskStore], make_op: F) -> Vec<T>
+where
+    F: Fn(DiskStore) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    futures::stream::iter(disks.iter().cloned().map(make_op))
+        .buffered(MRF_JOURNAL_DISK_CONCURRENCY)
+        .collect()
+        .await
+}
+
 /// Execute local MRF recovery/inspection operations across every distinct disk
 /// without straggler-cooldown skipping or post-quorum early-drop.
 ///
@@ -1814,8 +1833,7 @@ impl MrfRuntime {
             return;
         };
         if admission_log::delete_covered_segments(committed_sequence).await {
-            self.partial_writes.admission_log.gc_pending = false;
-            self.partial_writes.admission_log.has_segments = false;
+            self.partial_writes.admission_log.covered_segments_deleted();
         }
     }
 
@@ -2421,7 +2439,8 @@ impl MrfRuntime {
         histogram!("rustfs_heal_mrf_flush_component_bytes", "component" => "lifecycle")
             .record(metric_f64(lifecycle_checkpoint.as_ref().map_or(0, |bytes| bytes.len())));
         let checkpoint_started = Instant::now();
-        let (committed_persisted, committed_on_disk) = if authoritative.is_empty() && history.is_none() {
+        let checkpoint_needed = !authoritative.is_empty() || history.is_some() || self.partial_writes.admission_log.has_segments;
+        let (committed_persisted, committed_on_disk) = if !checkpoint_needed {
             (true, false)
         } else {
             match self
@@ -2941,11 +2960,21 @@ impl MrfRuntime {
             return false;
         }
         self.cleanup_admission_log_after_checkpoint().await;
-        if self.partial_writes.admission_log.has_segments || self.partial_writes.admission_log.gc_pending {
+        if self.partial_writes.admission_log.gc_pending {
             return false;
         }
-        let replay_deleted = match self.replay_cleanup_to_delete() {
-            Some(cleanup) => delete_replay_source(cleanup, self.config.journal_max_bytes).await,
+        let replay_cleanup = self.replay_cleanup_to_delete();
+        if replay_cleanup.is_none() && self.partial_writes.admission_log.has_segments {
+            return false;
+        }
+        let replay_deleted = match replay_cleanup {
+            Some(cleanup) => {
+                let deleted = delete_replay_source(cleanup, self.config.journal_max_bytes).await;
+                if deleted {
+                    self.partial_writes.admission_log.has_segments = false;
+                }
+                deleted
+            }
             None => true,
         };
         if !replay_deleted {
@@ -3140,8 +3169,10 @@ pub async fn replay_journal_once(manager: &Arc<HealManager>) -> usize {
         runtime_checkpoint: None,
         backoff_until,
     };
+    let admission_segments = replay.admission_segments;
     runtime.adopt_replayed_partial_writes(replay.partial_writes);
     runtime.restore_management_history(replay.history, replay.cleanup);
+    runtime.partial_writes.admission_log.has_segments = admission_segments && !runtime.retain_replay_journal;
     runtime.flush().await;
     runtime.dispatch(manager).await;
     replay.replayed
@@ -3151,6 +3182,7 @@ struct ReplayOutcome {
     history: Result<Option<HistoryRecords>, snapshot::SnapshotError>,
     replayed: usize,
     journal_on_disk: bool,
+    admission_segments: bool,
     retain_journal_for_replay: bool,
     source_readable: bool,
     durable_replay_anchors: Vec<MrfDurableRepairAnchor>,
@@ -3180,6 +3212,7 @@ struct ReplaySource {
     intents: Vec<MrfIntent>,
     truncated_bytes: usize,
     cleanup: ReplayCleanup,
+    admission_segments: bool,
     lifecycle: VecDeque<ResponsibilityCheckpoint>,
     lifecycle_format_version: u8,
 }
@@ -3296,7 +3329,11 @@ fn dedupe_replayed_durable_intents(
     (out_intents, out_lifecycle)
 }
 
-async fn read_replay_source(max_bytes: usize, lifecycle_max_bytes: usize) -> Result<Option<ReplaySource>, MrfReplayError> {
+async fn read_replay_source(
+    max_bytes: usize,
+    lifecycle_max_bytes: usize,
+    admission_log_enabled: bool,
+) -> Result<Option<ReplaySource>, MrfReplayError> {
     if let Some(committed) = snapshot::inspect_local_committed_snapshot(max_bytes).await? {
         let owner = committed.owner();
         let sequence = committed.sequence();
@@ -3306,7 +3343,14 @@ async fn read_replay_source(max_bytes: usize, lifecycle_max_bytes: usize) -> Res
             Some(checkpoint) => (checkpoint.format_version, bind_replay_lifecycle(&intents, checkpoint.records)?),
             None => (MRF_LIFECYCLE_FORMAT_VERSION, VecDeque::new()),
         };
-        let admission = admission_log::read_segments(owner, sequence, max_bytes).await?;
+        // The admission log is opt-in: a default-off deployment must replay its
+        // existing checkpoint without depending on admission-log disk reads.
+        let admission = if admission_log_enabled {
+            admission_log::read_segments(owner, sequence, max_bytes).await?
+        } else {
+            admission_log::ReplayedSegments::default()
+        };
+        let admission_segments = admission.present;
         if !admission.records.is_empty() {
             if lifecycle.is_empty() && intents.iter().any(|intent| intent.kind.is_durable()) {
                 return Err(MrfReplayError::InvalidLifecycle);
@@ -3339,11 +3383,12 @@ async fn read_replay_source(max_bytes: usize, lifecycle_max_bytes: usize) -> Res
             intents,
             truncated_bytes,
             cleanup: ReplayCleanup::Committed { owner, sequence },
+            admission_segments,
             lifecycle,
             lifecycle_format_version,
         }));
     }
-    if admission_log::has_segments().await? {
+    if admission_log_enabled && admission_log::has_segments().await? {
         return Err(MrfReplayError::InvalidAdmissionLog(admission_log::AdmissionLogError::NewerCheckpoint));
     }
     // The scoped file is a complete authoritative legacy snapshot. Fall back
@@ -3362,6 +3407,7 @@ async fn read_replay_source(max_bytes: usize, lifecycle_max_bytes: usize) -> Res
         intents,
         truncated_bytes,
         cleanup: ReplayCleanup::Legacy,
+        admission_segments: false,
         lifecycle: VecDeque::new(),
         lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
     }))
@@ -3400,13 +3446,31 @@ async fn replay_into(
     backoff_until: &mut Option<HealInstant>,
     journal_max_bytes: usize,
 ) -> ReplayOutcome {
-    let source = match read_replay_source(journal_max_bytes, journal_max_bytes.saturating_mul(4)).await {
+    replay_into_with_admission_log(
+        manager,
+        queue,
+        backoff_until,
+        journal_max_bytes,
+        MrfConsumerConfig::default().admission_log_enabled,
+    )
+    .await
+}
+
+async fn replay_into_with_admission_log(
+    manager: &Arc<HealManager>,
+    queue: &mut MrfQueue,
+    backoff_until: &mut Option<HealInstant>,
+    journal_max_bytes: usize,
+    admission_log_enabled: bool,
+) -> ReplayOutcome {
+    let source = match read_replay_source(journal_max_bytes, journal_max_bytes.saturating_mul(4), admission_log_enabled).await {
         Ok(Some(source)) => source,
         Ok(None) => {
             return ReplayOutcome {
                 history: Ok(None),
                 replayed: 0,
                 journal_on_disk: false,
+                admission_segments: false,
                 retain_journal_for_replay: false,
                 source_readable: true,
                 durable_replay_anchors: Vec::new(),
@@ -3426,6 +3490,7 @@ async fn replay_into(
                 history: Ok(None),
                 replayed: 0,
                 journal_on_disk: true,
+                admission_segments: false,
                 retain_journal_for_replay: true,
                 source_readable: false,
                 durable_replay_anchors: Vec::new(),
@@ -3436,6 +3501,7 @@ async fn replay_into(
             };
         }
     };
+    let source_admission_segments = source.admission_segments;
     let cleanup = source.cleanup;
     let next_checkpoint_sequence = match cleanup {
         ReplayCleanup::Legacy => 1,
@@ -3581,10 +3647,12 @@ async fn replay_into(
     } else {
         !delete_replay_source(cleanup, journal_max_bytes).await
     };
+    let admission_segments = source_admission_segments && journal_on_disk;
     ReplayOutcome {
         history: source.history,
         replayed,
         journal_on_disk,
+        admission_segments,
         retain_journal_for_replay,
         source_readable: true,
         durable_replay_anchors,
@@ -3635,7 +3703,14 @@ async fn run_mrf_consumer_with_stop(
 
     // Replay reads the journal and re-arms intents. The startup journal stays
     // on disk whenever any replayed intent still needs a successor snapshot.
-    let replay = replay_into(&manager, &mut runtime.queue, &mut runtime.backoff_until, runtime.config.journal_max_bytes).await;
+    let replay = replay_into_with_admission_log(
+        &manager,
+        &mut runtime.queue,
+        &mut runtime.backoff_until,
+        runtime.config.journal_max_bytes,
+        runtime.config.admission_log_enabled,
+    )
+    .await;
     runtime.journal_on_disk = replay.journal_on_disk;
     runtime.retain_replay_journal = replay.retain_journal_for_replay;
     runtime.replay_readable = replay.source_readable;
@@ -3644,6 +3719,7 @@ async fn run_mrf_consumer_with_stop(
     runtime.next_checkpoint_sequence = replay.next_checkpoint_sequence;
     runtime.lifecycle_format_version = replay.lifecycle_format_version;
     runtime.adopt_replayed_partial_writes(replay.partial_writes);
+    runtime.partial_writes.admission_log.has_segments = replay.admission_segments && !runtime.retain_replay_journal;
     runtime.restore_management_history(replay.history, replay.cleanup);
     // Anything still pending (e.g. the manager was full and backoff armed)
     // must be re-persisted by the next flush before replay can delete the
@@ -4422,6 +4498,66 @@ mod tests {
                 .expect("healthy replica must persist journal");
             assert_eq!(stored.as_ref(), payload.as_ref());
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn journal_disk_io_all_waits_for_slow_and_cooled_replicas() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::TempDir::new().expect("create temp root");
+        let disks = test_local_mrf_disks(&root, 4).await;
+        let slow_path = crate::heal::storage_api::owner::EcstoreDiskAPI::path(disks[0].as_ref());
+
+        // Put disk 0 into the bounded path's straggler cooldown first.
+        let bounded = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        tokio::time::sleep(StdDuration::from_secs(10)).await;
+                    }
+                    Ok::<(), crate::heal::DiskError>(())
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert_eq!(bounded.len(), 3, "bounded call should cool disk 0 down");
+
+        let slow_calls = AtomicUsize::new(0);
+        let slow_completed = AtomicUsize::new(0);
+        let started = Instant::now();
+        let results = journal_disk_io_all(&disks, |disk| {
+            let slow_path = slow_path.clone();
+            let slow_calls = &slow_calls;
+            let slow_completed = &slow_completed;
+            async move {
+                if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                    slow_calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(StdDuration::from_millis(400)).await;
+                    slow_completed.fetch_add(1, Ordering::SeqCst);
+                    "slow"
+                } else {
+                    "fast"
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(results.len(), 4, "every replica must complete, including a cooled-down disk");
+        assert_eq!(
+            results.iter().filter(|result| **result == "slow").count(),
+            1,
+            "the cooled-down slow replica must run and complete"
+        );
+        assert_eq!(slow_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(slow_completed.load(Ordering::SeqCst), 1);
+        assert!(
+            started.elapsed() >= StdDuration::from_millis(400),
+            "all-disk I/O must await slow replicas past the bounded post-quorum grace"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -5901,10 +6037,14 @@ mod tests {
         assert_eq!(replayed.records[0].source_bucket_incarnation_id, Some(source));
         assert_eq!(replayed.records[0].responsibility_id, records[0].responsibility_id);
 
-        let source_replay = read_replay_source(config.journal_max_bytes, config.journal_max_bytes.saturating_mul(4))
-            .await
-            .expect("read committed checkpoint plus admission segments")
-            .expect("committed checkpoint");
+        let source_replay = read_replay_source(
+            config.journal_max_bytes,
+            config.journal_max_bytes.saturating_mul(4),
+            config.admission_log_enabled,
+        )
+        .await
+        .expect("read committed checkpoint plus admission segments")
+        .expect("committed checkpoint");
         assert_eq!(
             source_replay.intents.len(),
             3,
@@ -6068,6 +6208,354 @@ mod tests {
                 .await
                 .expect("consumer stop deadline")
                 .expect("consumer task");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn admission_log_disabled_startup_ignores_segments() {
+        let _env = rustfs_test_utils::TestECStoreEnv::builder()
+            .prefix("rustfs_mrf_admission_log_disabled_replay")
+            .build()
+            .await;
+        let disks = journal_disks().await;
+        let config = MrfConsumerConfig::default();
+        let owner = Uuid::new_v4();
+        let base_sequence = 1;
+        let mut state = admission_log::AdmissionLogState::default();
+        let mut segment_intent = intent("disabled-bucket", "segment-object", 0);
+        segment_intent.kind = MrfKind::PartialWrite;
+        segment_intent.scope = Some(rustfs_common::mrf_channel::MrfScope {
+            pool_index: 0,
+            set_index: 0,
+        });
+        segment_intent.version_id = None;
+        assert!(
+            admission_log::append_batch(
+                &mut state,
+                owner,
+                base_sequence,
+                1024 * 1024,
+                config.journal_max_bytes,
+                &[admission_log::AdmissionRecord {
+                    intent: segment_intent,
+                    responsibility_id: Uuid::new_v4(),
+                    source_bucket_incarnation_id: Some(Uuid::new_v4()),
+                }],
+                1,
+            )
+            .await
+        );
+
+        let enabled_no_checkpoint =
+            read_replay_source(config.journal_max_bytes, config.journal_max_bytes.saturating_mul(4), true).await;
+        assert!(
+            matches!(
+                enabled_no_checkpoint,
+                Err(MrfReplayError::InvalidAdmissionLog(admission_log::AdmissionLogError::NewerCheckpoint))
+            ),
+            "an enabled reader must fail closed on segments without a checkpoint"
+        );
+        assert!(
+            read_replay_source(config.journal_max_bytes, config.journal_max_bytes.saturating_mul(4), false)
+                .await
+                .expect("disabled startup must not inspect admission segments")
+                .is_none(),
+            "a default-off deployment must ignore admission segments without a checkpoint"
+        );
+
+        snapshot::publish_committed_snapshot(&disks, owner, base_sequence, &[], config.journal_max_bytes)
+            .await
+            .expect("publish empty baseline checkpoint");
+        let enabled = read_replay_source(config.journal_max_bytes, config.journal_max_bytes.saturating_mul(4), true)
+            .await
+            .expect("enabled replay reads the checkpoint and segments")
+            .expect("committed checkpoint");
+        assert!(enabled.admission_segments);
+        assert_eq!(enabled.intents.len(), 1);
+        assert_eq!(enabled.intents[0].object.as_ref(), "segment-object");
+        let disabled = read_replay_source(config.journal_max_bytes, config.journal_max_bytes.saturating_mul(4), false)
+            .await
+            .expect("disabled replay reads only the checkpoint")
+            .expect("committed checkpoint");
+        assert!(!disabled.admission_segments);
+        assert!(disabled.intents.is_empty(), "disabled replay must skip segment records");
+        assert_eq!(
+            disabled.cleanup,
+            ReplayCleanup::Committed {
+                owner,
+                sequence: base_sequence,
+            }
+        );
+        assert!(admission_log::delete_all_segments().await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn repaired_flush_and_idle_cleanup_remove_empty_checkpoint_and_segments() {
+        let _env = rustfs_test_utils::TestECStoreEnv::builder()
+            .prefix("rustfs_mrf_repaired_flush_segments")
+            .build()
+            .await;
+        let disks = journal_disks().await;
+        let config = MrfConsumerConfig {
+            admission_log_enabled: true,
+            ..Default::default()
+        };
+        let replay_owner = Uuid::new_v4();
+        let checkpoint_owner = Uuid::new_v4();
+        let baseline_payload = encoded_payload(&intent("cleanup-bucket", "baseline-object", 0));
+        snapshot::publish_committed_snapshot(&disks, replay_owner, 1, &baseline_payload, config.journal_max_bytes)
+            .await
+            .expect("publish baseline checkpoint");
+        let mut state = admission_log::AdmissionLogState::default();
+        assert!(
+            admission_log::append_batch(
+                &mut state,
+                replay_owner,
+                1,
+                1024 * 1024,
+                config.journal_max_bytes,
+                &[admission_log::AdmissionRecord {
+                    intent: intent("cleanup-bucket", "admitted-object", 0),
+                    responsibility_id: Uuid::new_v4(),
+                    source_bucket_incarnation_id: None,
+                }],
+                1,
+            )
+            .await
+        );
+        let mut runtime = MrfRuntime {
+            partial_writes: PartialWrites::default(),
+            queue: MrfQueue::new(2, usize::MAX),
+            config: config.clone(),
+            checkpoint_owner,
+            next_checkpoint_sequence: 2,
+            lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
+            new_since_flush: 0,
+            dirty: true,
+            journal_on_disk: true,
+            retain_replay_journal: false,
+            replay_readable: true,
+            durable_replay_anchors: Vec::new(),
+            replay_cleanup: Some(ReplayCleanup::Committed {
+                owner: replay_owner,
+                sequence: 1,
+            }),
+            runtime_checkpoint: Some((replay_owner, 1)),
+            backoff_until: None,
+        };
+        runtime.partial_writes.admission_log.has_segments = true;
+        assert_eq!(runtime.partial_writes.depth(), 0, "all admitted items are repaired");
+
+        assert!(
+            runtime.flush().await,
+            "an empty all-repaired flush with an existing baseline must publish the empty successor"
+        );
+        assert_eq!(runtime.runtime_checkpoint, Some((checkpoint_owner, 2)));
+        assert!(!runtime.partial_writes.admission_log.gc_pending);
+        assert!(!runtime.partial_writes.admission_log.has_segments);
+        let successor = snapshot::inspect_local_committed_snapshot(config.journal_max_bytes)
+            .await
+            .expect("inspect empty successor")
+            .expect("empty successor checkpoint");
+        assert_eq!((successor.owner(), successor.sequence()), (checkpoint_owner, 2));
+        assert!(successor.payload().is_empty());
+        assert!(
+            !admission_log::has_segments().await.expect("inspect cleaned segments"),
+            "covered admission segments must be deleted after publishing the empty successor"
+        );
+
+        assert!(
+            runtime.delete_idle_recovery_anchors().await,
+            "idle cleanup must remove the old replay checkpoint and empty runtime checkpoint"
+        );
+        assert_eq!(runtime.replay_cleanup, None);
+        assert_eq!(runtime.runtime_checkpoint, None);
+        assert!(
+            snapshot::inspect_local_committed_snapshot(config.journal_max_bytes)
+                .await
+                .expect("inspect checkpoints after cleanup")
+                .is_none(),
+            "no checkpoint may remain to resurrect repaired admissions on restart"
+        );
+        assert!(
+            read_replay_source(config.journal_max_bytes, config.journal_max_bytes.saturating_mul(4), true)
+                .await
+                .expect("replay after cleanup")
+                .is_none(),
+            "repaired admissions must not be replayed after cleanup"
+        );
+    }
+
+    async fn seed_replayable_admission_segment(bucket: &str, source: Uuid, config: &MrfConsumerConfig) -> Uuid {
+        let owner = Uuid::new_v4();
+        let durable_intent = |object: &str| {
+            let mut item = intent(bucket, object, 0);
+            item.kind = MrfKind::PartialWrite;
+            item.scope = Some(rustfs_common::mrf_channel::MrfScope {
+                pool_index: 0,
+                set_index: 0,
+            });
+            item.version_id = None;
+            item
+        };
+        let mut producer = MrfRuntime {
+            partial_writes: PartialWrites::default(),
+            queue: MrfQueue::new(16, 64 * 1024),
+            config: config.clone(),
+            checkpoint_owner: owner,
+            next_checkpoint_sequence: 1,
+            lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
+            new_since_flush: 0,
+            dirty: false,
+            journal_on_disk: false,
+            retain_replay_journal: false,
+            replay_readable: true,
+            durable_replay_anchors: Vec::new(),
+            replay_cleanup: None,
+            runtime_checkpoint: None,
+            backoff_until: None,
+        };
+        producer
+            .admit_partial_write(durable_intent("baseline-object"), Some(source))
+            .expect("admit baseline durable partial write");
+        assert!(producer.flush().await, "baseline checkpoint must persist");
+        let record = producer
+            .admit_partial_write_for_log(durable_intent("segment-object"), Some(source))
+            .expect("admit segment durable partial write")
+            .expect("admission log record");
+        assert!(producer.append_admission_log(&[record]).await);
+        assert!(admission_log::has_segments().await.expect("inspect appended segment"));
+        owner
+    }
+
+    fn successor_replayed_objects(successor: &snapshot::CommittedSnapshot) -> HashSet<String> {
+        let (intents, _) = decode_journal(successor.payload());
+        intents.iter().map(|item| item.object.to_string()).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn restarted_consumer_gcs_replayed_admission_segments_on_successor_checkpoint() {
+        temp_env::async_with_vars([(rustfs_config::ENV_MRF_ADMISSION_LOG_ENABLE, Some("true"))], async {
+            let env = rustfs_test_utils::TestECStoreEnv::builder()
+                .prefix("rustfs_mrf_replayed_segments_gc")
+                .build()
+                .await;
+            let bucket = "replayed-segment-gc-bucket";
+            env.make_bucket(bucket, false).await;
+            let storage: Arc<dyn HealStorageAPI> = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+            let manager = Arc::new(HealManager::new(
+                storage.clone(),
+                Some(HealConfig {
+                    queue_size: 2,
+                    heal_interval: Duration::from_secs(3600),
+                    enable_auto_heal: false,
+                    ..Default::default()
+                }),
+            ));
+            let source = storage
+                .mrf_bucket_incarnation_id(bucket)
+                .await
+                .expect("read bucket incarnation")
+                .expect("fixture bucket must have a persisted incarnation");
+            let config = MrfConsumerConfig {
+                admission_log_enabled: true,
+                ..Default::default()
+            };
+            let owner = seed_replayable_admission_segment(bucket, source, &config).await;
+
+            let (_best_effort, hints) = mpsc::channel(1);
+            let (_durable, submissions) = mpsc::channel(1);
+            let (_lifecycle, commands) = mpsc::channel(1);
+            let stop = tokio_util::sync::CancellationToken::new();
+            let worker = tokio::spawn(run_mrf_consumer_with_stop(
+                manager.clone(),
+                hints,
+                submissions,
+                commands,
+                Some(stop.clone()),
+            ));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while admission_log::has_segments().await.expect("inspect replayed segments") {
+                assert!(
+                    Instant::now() < deadline,
+                    "restarted consumer must collect replayed segments after its successor checkpoint"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let successor = snapshot::inspect_local_committed_snapshot(config.journal_max_bytes)
+                .await
+                .expect("inspect restarted successor")
+                .expect("restarted consumer must publish a successor checkpoint");
+            assert_eq!(successor.sequence(), 2);
+            assert_ne!(successor.owner(), owner, "the restarted consumer owns the successor");
+            assert_eq!(
+                successor_replayed_objects(&successor),
+                HashSet::from(["baseline-object".to_string(), "segment-object".to_string()])
+            );
+
+            stop.cancel();
+            tokio::time::timeout(Duration::from_secs(5), worker)
+                .await
+                .expect("restarted consumer stop deadline")
+                .expect("restarted consumer task");
+            manager.stop().await.expect("stop restarted manager");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn replay_journal_once_gcs_replayed_admission_segments_on_successor_checkpoint() {
+        temp_env::async_with_vars([(rustfs_config::ENV_MRF_ADMISSION_LOG_ENABLE, Some("true"))], async {
+            let env = rustfs_test_utils::TestECStoreEnv::builder()
+                .prefix("rustfs_mrf_replay_once_segments_gc")
+                .build()
+                .await;
+            let bucket = "replay-once-segment-gc-bucket";
+            env.make_bucket(bucket, false).await;
+            let storage: Arc<dyn HealStorageAPI> = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+            let manager = Arc::new(HealManager::new(
+                storage.clone(),
+                Some(HealConfig {
+                    queue_size: 2,
+                    heal_interval: Duration::from_secs(3600),
+                    enable_auto_heal: false,
+                    ..Default::default()
+                }),
+            ));
+            let source = storage
+                .mrf_bucket_incarnation_id(bucket)
+                .await
+                .expect("read bucket incarnation")
+                .expect("fixture bucket must have a persisted incarnation");
+            let config = MrfConsumerConfig {
+                admission_log_enabled: true,
+                ..Default::default()
+            };
+            let owner = seed_replayable_admission_segment(bucket, source, &config).await;
+
+            assert_eq!(replay_journal_once(&manager).await, 2);
+            assert!(
+                !admission_log::has_segments()
+                    .await
+                    .expect("inspect cleaned replayed segments"),
+                "replay_journal_once must collect replayed segments after its successor checkpoint"
+            );
+            let successor = snapshot::inspect_local_committed_snapshot(config.journal_max_bytes)
+                .await
+                .expect("inspect replay-once successor")
+                .expect("replay_journal_once must publish a successor checkpoint");
+            assert_eq!(successor.sequence(), 2);
+            assert_ne!(successor.owner(), owner, "the replayed runtime owns the successor");
+            assert_eq!(
+                successor_replayed_objects(&successor),
+                HashSet::from(["baseline-object".to_string(), "segment-object".to_string()])
+            );
+            manager.stop().await.expect("stop replay-once manager");
         })
         .await;
     }

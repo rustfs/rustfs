@@ -80,6 +80,11 @@ impl AdmissionLogState {
     pub(super) fn recently_appended(&self, now_ms: u64, quiet_ms: u64) -> bool {
         self.last_append_ms.is_some_and(|last| now_ms.saturating_sub(last) < quiet_ms)
     }
+
+    pub(super) fn covered_segments_deleted(&mut self) {
+        self.gc_pending = false;
+        self.has_segments = self.current_segment.is_some();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,8 +106,10 @@ impl std::fmt::Display for AdmissionLogError {
 
 impl std::error::Error for AdmissionLogError {}
 
+#[derive(Default)]
 pub(super) struct ReplayedSegments {
     pub records: Vec<AdmissionRecord>,
+    pub present: bool,
 }
 
 struct SegmentCandidate {
@@ -399,29 +406,62 @@ async fn list_segment_names() -> Result<BTreeSet<String>, AdmissionLogError> {
         EcstoreDiskAPI::list_dir(disk.as_ref(), "", RUSTFS_META_BUCKET, ADMISSION_LOG_DIR, -1).await
     })
     .await;
-    merge_segment_names(results.into_iter().map(|(_, result)| result))
+    merge_segment_names(results.into_iter().map(|(_, result)| match result {
+        Ok(result) => result,
+        Err(_) => Err(crate::heal::DiskError::Timeout),
+    }))
 }
 
-fn merge_segment_names<I, T>(results: I) -> Result<BTreeSet<String>, AdmissionLogError>
+fn is_unavailable_segment_replica_error(error: &crate::heal::DiskError) -> bool {
+    matches!(
+        error,
+        crate::heal::DiskError::FileNotFound
+            | crate::heal::DiskError::VolumeNotFound
+            | crate::heal::DiskError::PathNotFound
+            | crate::heal::DiskError::DiskNotFound
+            | crate::heal::DiskError::FaultyDisk
+            | crate::heal::DiskError::FaultyRemoteDisk
+            | crate::heal::DiskError::Timeout
+            | crate::heal::DiskError::DiskOngoingReq
+            | crate::heal::DiskError::SourceStalled
+            | crate::heal::DiskError::TooManyOpenFiles
+            | crate::heal::DiskError::ErasureReadQuorum
+            | crate::heal::DiskError::ErasureWriteQuorum
+            | crate::heal::DiskError::RemoteClientUnavailable(_)
+    )
+}
+
+fn merge_segment_names<I>(results: I) -> Result<BTreeSet<String>, AdmissionLogError>
 where
-    I: IntoIterator<Item = Result<Result<Vec<String>, crate::heal::DiskError>, T>>,
+    I: IntoIterator<Item = Result<Vec<String>, crate::heal::DiskError>>,
 {
     let mut names = BTreeSet::new();
+    let mut saw_listing = false;
+    let mut unavailable = false;
     for result in results {
-        let Ok(result) = result else {
-            return Err(AdmissionLogError::Invalid);
-        };
         match result {
             Ok(entries) => {
+                saw_listing = true;
                 for entry in entries {
                     if !entry.ends_with('/') && entry.starts_with(ADMISSION_LOG_PREFIX) {
                         names.insert(entry);
                     }
                 }
             }
-            Err(crate::heal::DiskError::FileNotFound | crate::heal::DiskError::VolumeNotFound) => {}
+            Err(crate::heal::DiskError::FileNotFound | crate::heal::DiskError::VolumeNotFound) => {
+                // Absence of the segment directory is a complete response: the
+                // last cleanup removes the directory along with the last segment.
+                saw_listing = true;
+            }
+            Err(error) if is_unavailable_segment_replica_error(&error) => unavailable = true,
             Err(_) => return Err(AdmissionLogError::Invalid),
         }
+    }
+    // An unavailable replica is tolerated only when another replica produced a
+    // complete listing (including proof that the segment directory is absent);
+    // with no complete response, absence is unproven and replay must fail closed.
+    if unavailable && !saw_listing {
+        return Err(AdmissionLogError::Invalid);
     }
     Ok(names)
 }
@@ -447,26 +487,33 @@ struct SegmentBase {
     base_sequence: u64,
 }
 
-async fn append_segment(disks: &[super::DiskStore], path: &str, bytes: bytes::Bytes) -> (usize, bool) {
+async fn append_segment(disks: &[super::DiskStore], path: &str, bytes: bytes::Bytes) -> (usize, bool, bool) {
     let expected = disks.len();
-    let results = super::journal_disk_io_bounded(
-        disks,
-        |disk| {
-            let bytes = bytes.clone();
-            async move { EcstoreDiskAPI::append_file_synced(disk.as_ref(), RUSTFS_META_BUCKET, path, bytes).await }
-        },
-        Result::is_ok,
-    )
+    // Every replica must finish before a failed append can delete the segment;
+    // majority short-circuiting leaves a blocking append worker writing.
+    let results = super::journal_disk_io_all(disks, |disk| {
+        let bytes = bytes.clone();
+        async move { EcstoreDiskAPI::append_file_synced(disk.as_ref(), RUSTFS_META_BUCKET, path, bytes).await }
+    })
     .await;
     let mut persisted = 0usize;
     let mut all_clean = results.len() == expected;
+    let mut uncertain_worker = false;
     for result in results {
         match result {
             Ok(()) => persisted += 1,
+            Err(
+                crate::heal::DiskError::Timeout | crate::heal::DiskError::DiskOngoingReq | crate::heal::DiskError::SourceStalled,
+            ) => {
+                all_clean = false;
+                // A drive timeout can drop the waiter while its blocking append
+                // worker is still running; do not delete the segment beneath it.
+                uncertain_worker = true;
+            }
             Err(_) => all_clean = false,
         }
     }
-    (persisted, all_clean && persisted == expected)
+    (persisted, all_clean && persisted == expected, uncertain_worker)
 }
 
 pub(super) async fn append_batch(
@@ -535,14 +582,16 @@ async fn append_batch_for_disks(
         payload.extend_from_slice(&header);
         payload.extend_from_slice(&batch);
         let payload_len = payload.len();
-        let (persisted, all_clean) = append_segment(disks, &path, bytes::Bytes::from(payload)).await;
+        let (persisted, all_clean, uncertain_worker) = append_segment(disks, &path, bytes::Bytes::from(payload)).await;
         if !all_clean {
             state.poisoned = true;
             state.current_segment = None;
             state.last_append_ms = None;
             counter!("rustfs_heal_mrf_admission_log_append_failures_total").increment(1);
             let _ = persisted;
-            let _ = super::delete_journal(&path).await;
+            if !uncertain_worker {
+                let _ = super::delete_journal(&path).await;
+            }
             return false;
         }
         state.next_segment_sequence = sequence.saturating_add(1);
@@ -567,7 +616,7 @@ async fn append_batch_for_disks(
     };
     let path = segment.path.clone();
     let batch_len = batch.len();
-    let (_persisted, all_clean) = append_segment(disks, &path, bytes::Bytes::from(batch)).await;
+    let (_persisted, all_clean, _uncertain_worker) = append_segment(disks, &path, bytes::Bytes::from(batch)).await;
     if !all_clean {
         state.poisoned = true;
         state.current_segment = None;
@@ -633,6 +682,7 @@ pub(super) async fn read_segments(
     max_bytes: usize,
 ) -> Result<ReplayedSegments, AdmissionLogError> {
     let names = list_segment_names().await?;
+    let present = !names.is_empty();
     let mut segments = BTreeMap::<u64, String>::new();
     for name in names {
         let Some((segment_owner, segment_base_sequence, segment_sequence)) = parse_segment_name(&name) else {
@@ -652,7 +702,10 @@ pub(super) async fn read_segments(
         }
     }
     if segments.is_empty() {
-        return Ok(ReplayedSegments { records: Vec::new() });
+        return Ok(ReplayedSegments {
+            records: Vec::new(),
+            present,
+        });
     }
     let max_sequence = *segments.keys().next_back().ok_or(AdmissionLogError::Invalid)?;
     let disks = super::journal_disks().await;
@@ -671,11 +724,11 @@ pub(super) async fn read_segments(
         let mut candidates = Vec::new();
         for (_, outcome) in reads {
             let Ok(result) = outcome else {
-                return Err(AdmissionLogError::Invalid);
+                continue;
             };
             let bytes = match result {
                 Ok(bytes) => bytes,
-                Err(crate::heal::DiskError::FileNotFound | crate::heal::DiskError::VolumeNotFound) => continue,
+                Err(error) if is_unavailable_segment_replica_error(&error) => continue,
                 Err(_) => return Err(AdmissionLogError::Invalid),
             };
             if bytes.len() > max_bytes.saturating_add(ADMISSION_LOG_HEADER_LEN) {
@@ -696,7 +749,27 @@ pub(super) async fn read_segments(
         counter!("rustfs_heal_mrf_admission_log_replayed_records_total")
             .increment(u64::try_from(records.len()).unwrap_or(u64::MAX));
     }
-    Ok(ReplayedSegments { records })
+    Ok(ReplayedSegments { records, present })
+}
+
+fn obsolete_segment_names(names: BTreeSet<String>, committed_sequence: Option<u64>) -> (Vec<String>, bool) {
+    let mut segments = Vec::new();
+    let mut all_valid = true;
+    for name in names {
+        let Some((_, base_sequence, segment_sequence)) = parse_segment_name(&name) else {
+            all_valid = false;
+            continue;
+        };
+        if committed_sequence.is_some_and(|committed| base_sequence >= committed) {
+            continue;
+        }
+        segments.push((base_sequence, segment_sequence, name));
+    }
+    // Delete each baseline from its highest segment sequence downward. A
+    // partial failure then leaves a contiguous lower prefix, never a fabricated
+    // middle gap that replay would reject as conflicting.
+    segments.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)));
+    (segments.into_iter().map(|(_, _, name)| name).collect(), all_valid)
 }
 
 async fn delete_segments_older_than(committed_sequence: Option<u64>) -> bool {
@@ -707,17 +780,13 @@ async fn delete_segments_older_than(committed_sequence: Option<u64>) -> bool {
             return false;
         }
     };
-    let mut all_deleted = true;
-    for name in names {
-        let Some((_, base_sequence, _)) = parse_segment_name(&name) else {
-            all_deleted = false;
-            continue;
-        };
-        if committed_sequence.is_some_and(|committed| base_sequence >= committed) {
-            continue;
-        }
+    let (segments, mut all_deleted) = obsolete_segment_names(names, committed_sequence);
+    for name in segments {
         let path = format!("{ADMISSION_LOG_DIR}/{name}");
-        all_deleted &= super::delete_journal(&path).await;
+        if !super::delete_journal(&path).await {
+            all_deleted = false;
+            break;
+        }
     }
     if !all_deleted {
         counter!("rustfs_heal_mrf_admission_log_gc_failures_total").increment(1);
@@ -843,29 +912,95 @@ mod tests {
     }
 
     #[test]
-    fn admission_segment_listing_fails_closed_on_any_incomplete_replica() {
+    fn admission_segment_listing_tolerates_unavailable_replicas_only_with_a_complete_listing() {
         let names = merge_segment_names([
-            Ok::<_, ()>(Ok(vec!["admission-a-1-1.bin".to_string(), "ignored".to_string()])),
-            Ok(Err(crate::heal::DiskError::FileNotFound)),
+            Ok(vec!["admission-a-1-1.bin".to_string(), "ignored".to_string()]),
+            Err(crate::heal::DiskError::FileNotFound),
+            Err(crate::heal::DiskError::DiskNotFound),
+            Err(crate::heal::DiskError::FaultyDisk),
         ])
-        .expect("complete replica listing");
+        .expect("complete replica listing with unavailable peers");
         assert_eq!(names.len(), 1);
-        assert!(matches!(
+        assert!(
             merge_segment_names([
-                Ok::<_, ()>(Err(crate::heal::DiskError::DiskNotFound)),
-                Ok(Err(crate::heal::DiskError::FileNotFound)),
-            ]),
+                Ok(Vec::new()),
+                Err(crate::heal::DiskError::DiskNotFound),
+                Err(crate::heal::DiskError::Timeout),
+            ])
+            .expect("a complete empty listing proves the directory is absent")
+            .is_empty()
+        );
+        assert!(
+            merge_segment_names([
+                Err(crate::heal::DiskError::FileNotFound),
+                Err(crate::heal::DiskError::DiskNotFound),
+            ])
+            .expect("a healthy missing directory is a complete absent listing beside an offline disk")
+            .is_empty()
+        );
+        assert!(matches!(
+            merge_segment_names([Err(crate::heal::DiskError::Timeout)]),
+            Err(AdmissionLogError::Invalid)
+        ));
+        assert!(matches!(
+            merge_segment_names([Err(crate::heal::DiskError::DiskNotFound)]),
             Err(AdmissionLogError::Invalid)
         ));
         assert!(
-            merge_segment_names([Ok::<_, ()>(Err(crate::heal::DiskError::FileNotFound))])
+            merge_segment_names([Err(crate::heal::DiskError::FileNotFound)])
                 .expect("all replicas may prove the segment directory is absent")
                 .is_empty()
         );
         assert!(matches!(
-            merge_segment_names([Ok::<_, ()>(Ok(Vec::<String>::new())), Err(())]),
+            merge_segment_names([Ok(Vec::new()), Err(crate::heal::DiskError::Unexpected)]),
             Err(AdmissionLogError::Invalid)
         ));
+    }
+
+    #[test]
+    fn admission_segment_deletion_is_descending_per_baseline() {
+        let owner = Uuid::from_u128(7);
+        let names: BTreeSet<String> = [
+            segment_file_name(owner, 1, 1),
+            segment_file_name(owner, 1, 2),
+            segment_file_name(owner, 1, 3),
+            segment_file_name(owner, 2, 1),
+            segment_file_name(owner, 2, 2),
+            segment_file_name(owner, 3, 1),
+            "admission-not-a-segment".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let (ordered, all_valid) = obsolete_segment_names(names, Some(3));
+        assert!(!all_valid, "an unrecognized segment name must still be reported");
+        assert_eq!(
+            ordered,
+            vec![
+                segment_file_name(owner, 1, 3),
+                segment_file_name(owner, 1, 2),
+                segment_file_name(owner, 1, 1),
+                segment_file_name(owner, 2, 2),
+                segment_file_name(owner, 2, 1),
+            ],
+            "each covered baseline is removed from its highest segment downward"
+        );
+        let all: BTreeSet<String> = [
+            segment_file_name(owner, 4, 1),
+            segment_file_name(owner, 4, 2),
+            segment_file_name(owner, 5, 1),
+        ]
+        .into_iter()
+        .collect();
+        let (ordered, all_valid) = obsolete_segment_names(all, None);
+        assert!(all_valid);
+        assert_eq!(
+            ordered,
+            vec![
+                segment_file_name(owner, 4, 2),
+                segment_file_name(owner, 4, 1),
+                segment_file_name(owner, 5, 1),
+            ]
+        );
     }
 
     #[test]
