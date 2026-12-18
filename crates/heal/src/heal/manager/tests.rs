@@ -1163,7 +1163,10 @@ impl HealStorageAPI for MockStorage {
         if bucket == "heal-quorum-cooldown-regression" {
             return Ok((HealResultItem::default(), Some(Error::Storage(EcstoreError::ErasureReadQuorum))));
         }
-        if matches!(bucket, "retry-transition" | "completed-retention-retry-cancel") {
+        if matches!(
+            bucket,
+            "retry-transition" | owned_workers::RETRY_BUCKET | "completed-retention-retry-cancel"
+        ) {
             return Ok((
                 HealResultItem::default(),
                 Some(Error::Storage(EcstoreError::InsufficientReadQuorum(
