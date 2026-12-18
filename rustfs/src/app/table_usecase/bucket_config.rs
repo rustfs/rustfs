@@ -256,13 +256,127 @@ where
     })
 }
 
+const TABLE_BUCKET_ENABLEMENT_RETRY_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+const TABLE_BUCKET_ENABLEMENT_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Buckets with a running enablement completer on this node.
+static TABLE_BUCKET_ENABLEMENT_COMPLETERS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+struct TableBucketEnablementCompleterRegistration(String);
+
+impl Drop for TableBucketEnablementCompleterRegistration {
+    fn drop(&mut self) {
+        TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn table_bucket_enablement_completer_running(bucket: &str) -> bool {
+    TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().contains(bucket)
+}
+
+async fn table_bucket_still_enabling<S>(store: &S, bucket: &str) -> bool
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    // Keep trying through a catalog read failure; completion re-reads the entry anyway.
+    store.get_table_bucket(bucket).await.map_or(true, |entry| {
+        entry.is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Enabling)
+    })
+}
+
+/// Finishes a pending enablement of `bucket` in the background, so it does not wait for another
+/// request. Returns `false` when a completer for `bucket` already runs on this node.
+///
+/// It first waits until the writes this node admitted as ordinary-bucket writes before the
+/// marker have finished or failed: each wait returns as soon as they do, and a wait that times
+/// out lets queued admissions through before the next one. It then asks every peer to drain,
+/// retrying with backoff while a peer is busy or unreachable, and stops once the entry is active
+/// or no longer enabling, for example after a disablement cancelled it. Call it only where this
+/// node's cached metadata shows the marker.
+pub(crate) fn spawn_table_bucket_enablement_completer<S>(store: std::sync::Arc<S>, bucket: String) -> bool
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized + 'static,
+{
+    if !TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().insert(bucket.clone()) {
+        return false;
+    }
+    let registration = TableBucketEnablementCompleterRegistration(bucket.clone());
+    tokio::spawn(async move {
+        let _registration = registration;
+        let mut delay = TABLE_BUCKET_ENABLEMENT_RETRY_INITIAL_DELAY;
+        loop {
+            while crate::storage::authorization::drain_ordinary_bucket_writers(&bucket)
+                .await
+                .is_err()
+            {
+                if !table_bucket_still_enabling(store.as_ref(), &bucket).await {
+                    return;
+                }
+            }
+            match complete_table_bucket_enablement(store.as_ref(), &bucket).await {
+                Ok(TableBucketEnablement::Active) => {
+                    tracing::info!(bucket = %bucket, result = "completed", "table bucket enablement completed in the background");
+                    return;
+                }
+                Ok(TableBucketEnablement::Inactive) => return,
+                Ok(TableBucketEnablement::Pending(reason)) => {
+                    tracing::debug!(bucket = %bucket, result = "pending", reason = %reason, "table bucket enablement still pending");
+                }
+                Err(err) => {
+                    tracing::debug!(bucket = %bucket, result = "error", error = %err, "table bucket enablement attempt failed");
+                }
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(TABLE_BUCKET_ENABLEMENT_RETRY_MAX_DELAY);
+        }
+    });
+    true
+}
+
+/// Restarts a completer for every table bucket whose enablement was still pending when this
+/// node last stopped.
+pub(crate) fn spawn_pending_table_bucket_enablement_resume(object_store: std::sync::Arc<ECStore>) {
+    use crate::app::storage_api::table_usecase::contract::bucket::BucketOperations as _;
+    tokio::spawn(async move {
+        let buckets = match object_store
+            .list_bucket(&crate::app::storage_api::table_usecase::contract::bucket::BucketOptions::default())
+            .await
+        {
+            Ok(buckets) => buckets,
+            Err(err) => {
+                tracing::warn!(result = "failed", error = %err, "could not list buckets to resume pending table bucket enablements");
+                return;
+            }
+        };
+        let store = match table_catalog_store_from_backend(crate::table_catalog::EcStoreTableCatalogObjectBackend::new(
+            std::sync::Arc::clone(&object_store),
+        )) {
+            Ok(store) => std::sync::Arc::new(store),
+            Err(err) => {
+                tracing::warn!(result = "failed", error = %err, "could not open the table catalog to resume pending table bucket enablements");
+                return;
+            }
+        };
+        for bucket in buckets {
+            if object_store.table_bucket_enabled(&bucket.name).await.unwrap_or(false)
+                && table_bucket_still_enabling(store.as_ref(), &bucket.name).await
+            {
+                spawn_table_bucket_enablement_completer(std::sync::Arc::clone(&store), bucket.name);
+            }
+        }
+    });
+}
+
 /// Enables `bucket` as a table bucket.
 ///
 /// Under the publication fence it stores an `Enabling` entry and then publishes the marker, so
 /// every write admitted after the marker is a table-bucket write. It then tries once to finish
 /// enablement (see [`complete_table_bucket_enablement`]). When writes admitted before the
 /// marker are still in flight, the response reports the enablement as pending: the bucket is
-/// already protected, and the next enable request or catalog operation finishes it.
+/// already protected, and [`spawn_table_bucket_enablement_completer`], a later enable request
+/// or a catalog operation finishes it.
 pub(crate) fn enable_table_bucket_response<'a, S>(
     store: &'a S,
     publication: &'a impl crate::table_catalog::TableCatalogObjectBackend,

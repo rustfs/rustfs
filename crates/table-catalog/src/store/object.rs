@@ -1966,7 +1966,9 @@ where
                     "object-backed catalog has no entry for table-enabled bucket {table_bucket}"
                 )));
             };
-            if entry.state != TableCatalogEntryState::Active {
+            // An enabling bucket cannot hold tables yet, so it resolves like an active bucket
+            // without tables: ordinary keys stay usable and reserved metadata stays protected.
+            if !matches!(entry.state, TableCatalogEntryState::Active | TableCatalogEntryState::Enabling) {
                 return Err(TableCatalogStoreError::Internal(format!(
                     "table-enabled bucket {table_bucket} has an inactive object-backed catalog entry"
                 )));

@@ -43,9 +43,12 @@ impl Operation for EnableTableBucketHandler {
         let response = enable_table_bucket_response(&store, &publication, object_store.as_ref(), &warehouse).await?;
         crate::app::bucket_usecase::notify_table_bucket_metadata_reload(warehouse.clone(), "enable table bucket", app_context)
             .await;
-        // A pending enablement already protects the bucket; the next enable request or catalog
-        // operation finishes it.
+        // A pending enablement already protects the bucket; a background completer finishes it.
         let status = if response.enablement_pending {
+            crate::app::table_usecase::bucket_config::spawn_table_bucket_enablement_completer(
+                std::sync::Arc::new(store),
+                warehouse.clone(),
+            );
             StatusCode::ACCEPTED
         } else {
             StatusCode::OK
