@@ -41,6 +41,61 @@ class CloudCompute(unittest.TestCase):
     def cloud(self, *args, provider="aliyun", status=0):
         return self.call(sys.executable, TOOLS / "cloud.py", provider, *args, status=status)
 
+    def plan(self, *args, status=0):
+        self.env["PATH"] = str(self.root)
+        result = self.call(sys.executable, TOOLS / "plan.py", *args, status=status)
+        self.assertFalse(self.trace.exists())
+        return json.loads(result)
+
+    def test_plan_prefers_equivalent_local_work_without_credentials(self):
+        self.stub("aliyun", "exit 1")
+        self.assertEqual(self.plan("--local-seconds", "45", "--remaining-seconds", "45")["route"], "local")
+        self.assertEqual(self.plan("--local-seconds", "46", "--remaining-seconds", "45", status=1)["route"], "quote-only")
+
+    def test_plan_counts_parallel_commitments_and_cleanup_before_cloud_preflight(self):
+        batch = ("--cloud-seconds", "45", "--remaining-seconds", "45", "--budget", "1.00",
+                 "--spent", "0.1", "--committed", "0.2", "--stage-ceiling", "0.30", "--stage-ceiling", "0.35")
+        self.assertEqual(self.plan(*batch, status=1)["route"], "quote-only")
+        exact = (*batch, "--cleanup-reserve", "0.05")
+        self.assertEqual(self.plan(*exact), {"route": "cloud-preflight", "headroom": "0.00"})
+        self.assertEqual(self.plan(*exact, "--local-seconds", "40")["route"], "local")
+        self.assertEqual(self.plan(*exact, "--local-seconds", "46")["route"], "cloud-preflight")
+        self.assertEqual(self.plan(*batch, "--cleanup-reserve", "0.051", status=1)["route"], "quote-only")
+        self.assertEqual(self.plan("--cloud-seconds", "46", *exact[2:], status=1)["route"], "quote-only")
+        self.call(sys.executable, TOOLS / "plan.py", "--remaining-seconds", "10", "--local-seconds", "0", status=2)
+        for invalid in ("-1", "NaN", "inf"):
+            self.call(sys.executable, TOOLS / "plan.py", *batch, "--cleanup-reserve", invalid, status=2)
+
+    def test_intermediate_impact_uses_the_entire_verified_range(self):
+        from test_ci_plan import Repository
+
+        repo = Repository(self.root)
+        repo.policy["rollout"] = "enforced"
+        repo.write(".config/ci-plan.json", json.dumps(repo.policy))
+        base = repo.commit()
+
+        def impact(head):
+            result = subprocess.run([sys.executable, "-IB", TOOLS / "impact.py", base, head],
+                                    cwd=self.root, env=self.env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        repo.write("docs/test.md", "example")
+        docs = repo.commit()
+        self.assertEqual(impact(docs)["scope"], "docs")
+        repo.write("crates/e2e_test/src/lib.rs", "// change a scenario")
+        self.assertEqual(impact(repo.commit())["scope"], "e2e")
+        repo.write("leaf/src/lib.rs", "// implementation")
+        repo.commit()
+        repo.write("docs/test.md", "later edit")
+        changed = impact(repo.commit())
+        self.assertEqual(changed["scope"], "packages")
+        self.assertEqual(changed["packages"], ["consumer", "core", "leaf", "rustfs"])
+        self.assertEqual(changed["paths"], ["crates/e2e_test/src/lib.rs", "docs/test.md", "leaf/src/lib.rs"])
+        self.assertTrue(changed["e2e_changed"])
+        repo.write("Cargo.lock", "# shared input")
+        self.assertEqual(impact(repo.commit())["scope"], "review")
+
     def test_local_check_is_offline_and_reports_every_missing_tool(self):
         self.env["PATH"] = str(self.root)
         result = self.cloud("--runner", status=1)
@@ -185,6 +240,10 @@ echo built > "$CARGO_TARGET_DIR/release/rustfs" """)
             self.assertIn(hashlib.sha256(b"built\n").hexdigest(), (out / "good/rustfs.sha256").read_text())
 
     def test_hook_requires_all_nodes_and_empty_bucket(self):
+        if not shutil.which("timeout"):
+            # Bound the fake SSH/SCP commands on hosts without GNU coreutils.
+            self.stub("timeout", """exec python3 -c 'import subprocess, sys
+sys.exit(subprocess.call(sys.argv[2:], timeout=int(sys.argv[1])))' "$@" """)
         self.stub("ssh", """if [[ $* == *'bash -s'* ]]; then bash -n; else cat >/dev/null; fi
 if [[ ${FAIL_NODE:-} && $* == *node2*verify* ]]; then exit 6; fi""")
         self.stub("scp", "exit 0")
@@ -201,7 +260,25 @@ if [[ $* == *list-objects-v2* ]]; then echo "${OBJECTS:-0}"; fi""")
                         HOTPATH_ABBA_BINARY_SHA256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                         HOTPATH_ABBA_DEPLOY_EVIDENCE_FILE=str(evidence))
         hook = ("bash", TOOLS / "abba-deploy.sh")
+        self.env["HOTPATH_ABBA_BINARY_SHA256"] = "0" * 64
+        self.call(*hook, status=1)
+        self.assertFalse(self.trace.exists(), "invalid local inputs contacted a node")
+        self.env["HOTPATH_ABBA_BINARY_SHA256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+        self.call(*hook, "--stage", binary, self.root / "missing", status=1)
+        self.assertFalse(self.trace.exists())
         self.call(*hook, "--stage", binary, binary)
+        copies = [line for line in self.trace.read_text().splitlines() if line.startswith(f"{self.root}/scp ")]
+        self.assertEqual(len(copies), 2, "one copy per host for an identical-binary control")
+        baseline = self.root / "baseline"
+        baseline.write_bytes(b"baseline")
+        baseline.chmod(0o700)
+        self.call(*hook, "--stage", baseline, binary)
+        copies = [line for line in self.trace.read_text().splitlines() if line.startswith(f"{self.root}/scp ")]
+        self.assertEqual(len(copies), 6)
+        for node in ("node1", "node2"):
+            for source in (baseline, binary):
+                digest = hashlib.sha256(source.read_bytes()).hexdigest()
+                self.assertTrue(any(line.endswith(f"{source} {node}:cc-123456abcdef/{digest}") for line in copies[2:]))
         self.env["FAIL_NODE"] = "yes"
         self.call(*hook, status=6)
         self.assertFalse(evidence.exists())
@@ -213,7 +290,9 @@ if [[ $* == *list-objects-v2* ]]; then echo "${OBJECTS:-0}"; fi""")
         self.env["OBJECTS"] = "0"
         self.call(*hook)
         self.assertIn("dataset_reset=true", evidence.read_text())
+        before = self.trace.read_text()
         self.call(*hook, status=1)
+        self.assertEqual(self.trace.read_text(), before)
 
 
 if __name__ == "__main__":
