@@ -1377,6 +1377,125 @@ async fn test_object_creation_operation_in_sts_session_policy() -> Result<(), Bo
     Ok(())
 }
 
+/// Regression for #10519: SSE-S3 is authenticated at multipart initiation;
+/// later parts and completion have no SSE request header to repeat.
+#[tokio::test]
+async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Box<dyn Error + Send + Sync>> {
+    use crate::common::{AdminTransport, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user_via};
+    use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+
+    init_logging();
+    let mut env = RustFSTestEnvironment::new().await?;
+    let master_key = local_sse_master_key_value();
+    env.start_rustfs_server_with_env(vec![], &[(LOCAL_SSE_MASTER_KEY_ENV, master_key.as_str())])
+        .await?;
+    let admin = env.create_s3_client();
+    let bucket = "sse-header-multipart-policy";
+    admin.create_bucket().bucket(bucket).send().await?;
+    let encryption = ServerSideEncryptionConfiguration::builder()
+        .rules(
+            ServerSideEncryptionRule::builder()
+                .apply_server_side_encryption_by_default(
+                    ServerSideEncryptionByDefault::builder()
+                        .sse_algorithm(ServerSideEncryption::Aes256)
+                        .build()?,
+                )
+                .build(),
+        )
+        .build()?;
+    admin
+        .put_bucket_encryption()
+        .bucket(bucket)
+        .server_side_encryption_configuration(encryption)
+        .send()
+        .await?;
+
+    let (user, secret, policy_name) = ("sse-multipart-writer", "sse-multipart-writer-secret", "sse-multipart-writer-policy");
+    let (url, access_key, secret_key) = (env.url.as_str(), env.access_key.as_str(), env.secret_key.as_str());
+    admin_create_user_via(AdminTransport::Signed, url, access_key, secret_key, user, secret).await?;
+    let objects = format!("arn:aws:s3:::{bucket}/*");
+    let policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Action": "s3:PutObject", "Resource": objects,
+             "Condition": {"StringEquals": {"s3:x-amz-server-side-encryption": "AES256"}}},
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
+             "Resource": objects}
+        ]
+    })
+    .to_string();
+    admin_add_canned_policy_via(AdminTransport::Signed, url, access_key, secret_key, policy_name, &policy).await?;
+    admin_attach_user_policy_via(AdminTransport::Signed, url, access_key, secret_key, policy_name, user).await?;
+    let writer = restricted_user_client(&env, user, secret);
+
+    let plain_put = writer
+        .put_object()
+        .bucket(bucket)
+        .key("plain")
+        .body(ByteStream::from_static(b"plain"))
+        .send()
+        .await
+        .expect_err("plain PUT must be denied");
+    assert_eq!(plain_put.as_service_error().and_then(|error| error.code()), Some("AccessDenied"));
+    let plain_start = writer
+        .create_multipart_upload()
+        .bucket(bucket)
+        .key("plain-multipart")
+        .send()
+        .await
+        .expect_err("plain multipart initiation must be denied");
+    assert_eq!(plain_start.as_service_error().and_then(|error| error.code()), Some("AccessDenied"));
+
+    let upload = writer
+        .create_multipart_upload()
+        .bucket(bucket)
+        .key("encrypted")
+        .server_side_encryption(ServerSideEncryption::Aes256)
+        .send()
+        .await?;
+    let upload_id = upload.upload_id().expect("encrypted multipart upload ID");
+    let content = vec![0x42; 6 * 1024 * 1024];
+    let part = writer
+        .upload_part()
+        .bucket(bucket)
+        .key("encrypted")
+        .upload_id(upload_id)
+        .part_number(1)
+        .body(ByteStream::from(content.clone()))
+        .send()
+        .await?;
+    let completed = CompletedMultipartUpload::builder()
+        .parts(
+            CompletedPart::builder()
+                .part_number(1)
+                .e_tag(part.e_tag().expect("part ETag"))
+                .build(),
+        )
+        .build();
+    writer
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key("encrypted")
+        .upload_id(upload_id)
+        .multipart_upload(completed)
+        .send()
+        .await?;
+    let head = writer.head_object().bucket(bucket).key("encrypted").send().await?;
+    assert_eq!(head.server_side_encryption().map(|value| value.as_str()), Some("AES256"));
+    let body = writer
+        .get_object()
+        .bucket(bucket)
+        .key("encrypted")
+        .send()
+        .await?
+        .body
+        .collect()
+        .await?
+        .into_bytes();
+    assert_eq!(body.as_ref(), content.as_slice());
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_anonymous_multipart_control_apis_require_auth() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
