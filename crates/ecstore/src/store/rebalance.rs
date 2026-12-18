@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::peer::get_disk_infos_with_fresh_capacity;
 use super::*;
 use crate::config::storageclass;
 use crate::core::pools::merge_pool_status_refresh;
@@ -586,8 +585,8 @@ impl ECStore {
         // up to `POOL_SPACE_CACHE_TTL` old is enough: pools are excluded at
         // `DISK_RESERVE_FRACTION` headroom, well before a drive is full. A
         // write that fails for lack of space drops its set's reading (see
-        // `forget_pool_space_after_write_error`), and the next placement reads
-        // that set's capacity fresh, past the drives' own capacity cache.
+        // `forget_pool_space_after_write_error`), and that set is read from its
+        // drives, not cached, until their own capacity cache has refreshed.
         let topology_generation = self.ctx.topology_generation();
 
         let mut n_sets = vec![0; self.pools.len()];
@@ -604,11 +603,7 @@ impl ECStore {
             } else {
                 let read = self.ctx.pool_space_cache.begin_read(idx, set_idx);
                 let disks = set.disk_inventory().await;
-                let fetched = if read.fresh_capacity {
-                    get_disk_infos_with_fresh_capacity(&disks).await
-                } else {
-                    get_disk_infos(&disks).await
-                };
+                let fetched = get_disk_infos(&disks).await;
                 let all_present_healthy = disks
                     .iter()
                     .zip(fetched.iter())
@@ -3839,15 +3834,6 @@ mod pool_space_cache_tests {
                 "placement must cache the space it read from pool {pool_idx}"
             );
         }
-
-        let set_idx = store.pools[0].get_disks_by_key(object).set_index;
-        assert!(cache.forget_after_write_error(0, set_idx, &crate::error::Error::StorageFull));
-        assert!(cache.get_with_ttl(generation, 0, set_idx, NO_EXPIRY).is_none());
-        assert!(store.get_available_pool_idx("bucket", object, 1024).await.is_some());
-        assert!(
-            cache.get_with_ttl(generation, 0, set_idx, NO_EXPIRY).is_some(),
-            "the next placement must read a forgotten set again"
-        );
     }
 
     #[tokio::test]
@@ -3883,22 +3869,12 @@ mod pool_space_cache_tests {
         let dropped: Vec<usize> = (0..2).filter(|&pool_idx| cached(pool_idx).is_none()).collect();
         assert_eq!(dropped.len(), 1, "only the written set's reading must be dropped");
         let dropped = dropped[0];
-        assert!(cache.begin_read(dropped, set_idx(dropped)).fresh_capacity);
 
         assert!(store.get_available_pool_idx(bucket, object, 4).await.is_some());
-        let reread = cached(dropped).expect("the next placement must read the dropped set again");
         assert!(
-            reread.iter().flatten().all(|info| info.fresh_capacity),
-            "the dropped set's capacity must be read past the drives' own cache"
+            cached(dropped).is_none(),
+            "right after the failure, placement reads the set's drives without caching them"
         );
-        let other = 1 - dropped;
-        assert!(
-            cached(other)
-                .expect("the other pool keeps its reading")
-                .iter()
-                .flatten()
-                .all(|info| !info.fresh_capacity),
-            "a healthy set keeps the ordinary reading"
-        );
+        assert!(cached(1 - dropped).is_some(), "the other pool keeps its reading");
     }
 }

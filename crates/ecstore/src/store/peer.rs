@@ -1022,36 +1022,6 @@ pub fn get_disk_infos(disks: &[Option<DiskStore>]) -> futures::future::BoxFuture
     })
 }
 
-/// Like [`get_disk_infos`], but each drive's capacity comes from a fresh
-/// filesystem reading instead of the drive's own short-lived cache. A fresh
-/// reading has no inode or identity fields, so those come from the ordinary one.
-pub(crate) fn get_disk_infos_with_fresh_capacity(
-    disks: &[Option<DiskStore>],
-) -> futures::future::BoxFuture<'_, Vec<Option<DiskInfo>>> {
-    Box::pin(async move {
-        get_disk_infos_with(disks, |disk| async move {
-            let opts = DiskInfoOptions::default();
-            let fresh_opts = DiskInfoOptions {
-                fresh_capacity: true,
-                ..Default::default()
-            };
-            let (info, fresh) = tokio::try_join!(disk.disk_info(&opts), disk.disk_info(&fresh_opts))?;
-            Ok(with_fresh_capacity(info, fresh))
-        })
-        .await
-    })
-}
-
-fn with_fresh_capacity(info: DiskInfo, fresh: DiskInfo) -> DiskInfo {
-    DiskInfo {
-        total: fresh.total,
-        free: fresh.free,
-        used: fresh.used,
-        fresh_capacity: fresh.fresh_capacity,
-        ..info
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2719,32 +2689,6 @@ mod tests {
         assert!(Arc::ptr_eq(&active, &replacement));
         assert!(record_local_disk_id_if_active(&instance_ctx, &replacement, disk_id).await);
         assert_eq!(instance_ctx.local_disk_id_map().read().await.get(&disk_id), Some(&endpoint));
-    }
-
-    #[test]
-    fn fresh_capacity_replaces_only_capacity_fields() {
-        let info = DiskInfo {
-            total: 100,
-            free: 60,
-            used: 40,
-            free_inodes: 7,
-            used_inodes: 3,
-            id: Some(uuid::Uuid::from_u128(1)),
-            ..Default::default()
-        };
-        let fresh = DiskInfo {
-            total: 100,
-            free: 1,
-            used: 99,
-            fresh_capacity: true,
-            ..Default::default()
-        };
-
-        let merged = with_fresh_capacity(info, fresh);
-        assert_eq!((merged.total, merged.free, merged.used), (100, 1, 99));
-        assert!(merged.fresh_capacity);
-        assert_eq!((merged.free_inodes, merged.used_inodes), (7, 3), "placement checks inode headroom");
-        assert_eq!(merged.id, Some(uuid::Uuid::from_u128(1)));
     }
 
     #[tokio::test]

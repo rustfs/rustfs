@@ -82,6 +82,12 @@ pub(crate) const SCANNER_PUBLICATION_LEASE_TTL: std::time::Duration = std::time:
 
 const POOL_SPACE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 const POOL_SPACE_CACHE_MAX_ENTRIES: usize = 1024;
+/// How long after a failed write a set's reading is not cached again. Drives
+/// keep their own 2 s capacity cache and refresh it on the first read after it
+/// expires, so readings taken in this window can still predate the failure.
+/// Placements in the window read the set's drives themselves, which also
+/// triggers that refresh.
+const POOL_SPACE_RECACHE_HOLD_OFF: std::time::Duration = std::time::Duration::from_secs(4);
 
 type PoolSpaceCacheKey = (u64, usize, usize);
 type PoolSpaceCacheEntry = (std::time::Instant, Vec<Option<crate::disk::DiskInfo>>);
@@ -104,8 +110,8 @@ struct PoolSpaceCacheState {
 struct PoolSpaceSetInvalidation {
     /// How many times a failed write dropped this set's reading.
     count: u64,
-    /// The next reading must bypass the drives' own capacity cache.
-    needs_fresh_capacity: bool,
+    /// When the latest failure was recorded.
+    failed_at: Option<std::time::Instant>,
 }
 
 /// Taken by [`PoolSpaceDiskInfoCache::begin_read`] before a placement reads a
@@ -113,9 +119,6 @@ struct PoolSpaceSetInvalidation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PoolSpaceRead {
     invalidations: u64,
-    /// A failed write dropped this set's reading, so read capacity from the
-    /// drives rather than from their own short-lived capacity cache.
-    pub(crate) fresh_capacity: bool,
 }
 
 impl PoolSpaceDiskInfoCache {
@@ -137,21 +140,18 @@ impl PoolSpaceDiskInfoCache {
 
     /// Start reading the drives of set `set_idx` of pool `pool_idx`.
     pub(crate) fn begin_read(&self, pool_idx: usize, set_idx: usize) -> PoolSpaceRead {
-        let invalidation = self
+        let invalidations = self
             .state
             .read()
             .invalidated
             .get(&(pool_idx, set_idx))
-            .copied()
-            .unwrap_or_default();
-        PoolSpaceRead {
-            invalidations: invalidation.count,
-            fresh_capacity: invalidation.needs_fresh_capacity,
-        }
+            .map_or(0, |invalidation| invalidation.count);
+        PoolSpaceRead { invalidations }
     }
 
     /// Cache a reading started with `read`, unless a failed write dropped
-    /// this set's reading while it was being taken.
+    /// this set's reading while it was being taken or within
+    /// `POOL_SPACE_RECACHE_HOLD_OFF` before now.
     pub(crate) fn insert(
         &self,
         generation: u64,
@@ -160,16 +160,25 @@ impl PoolSpaceDiskInfoCache {
         infos: Vec<Option<crate::disk::DiskInfo>>,
         read: PoolSpaceRead,
     ) {
-        let now = std::time::Instant::now();
+        self.insert_at(generation, pool_idx, set_idx, infos, read, std::time::Instant::now());
+    }
+
+    fn insert_at(
+        &self,
+        generation: u64,
+        pool_idx: usize,
+        set_idx: usize,
+        infos: Vec<Option<crate::disk::DiskInfo>>,
+        read: PoolSpaceRead,
+        now: std::time::Instant,
+    ) {
         let mut state = self.state.write();
-        if let Some(invalidation) = state.invalidated.get_mut(&(pool_idx, set_idx)) {
-            if invalidation.count != read.invalidations {
-                return;
-            }
-            if read.fresh_capacity {
-                invalidation.needs_fresh_capacity = false;
-            }
-        } else if read.invalidations != 0 {
+        let invalidation = state.invalidated.get(&(pool_idx, set_idx)).copied().unwrap_or_default();
+        if invalidation.count != read.invalidations
+            || invalidation
+                .failed_at
+                .is_some_and(|failed_at| now.saturating_duration_since(failed_at) < POOL_SPACE_RECACHE_HOLD_OFF)
+        {
             return;
         }
         if state.entries.len() >= POOL_SPACE_CACHE_MAX_ENTRIES {
@@ -181,8 +190,8 @@ impl PoolSpaceDiskInfoCache {
     }
 
     /// After a write to set `set_idx` of pool `pool_idx` fails with an error a
-    /// full drive can cause, drop that set's reading so the next placement
-    /// reads its drives' capacity again. Returns whether the reading was dropped.
+    /// full drive can cause, drop that set's reading so placements read its
+    /// drives again. Returns whether the reading was dropped.
     pub(crate) fn forget_after_write_error(&self, pool_idx: usize, set_idx: usize, err: &crate::error::Error) -> bool {
         if !is_write_capacity_or_quorum_error(err) {
             return false;
@@ -193,7 +202,7 @@ impl PoolSpaceDiskInfoCache {
             .retain(|&(_, entry_pool, entry_set), _| (entry_pool, entry_set) != (pool_idx, set_idx));
         let invalidation = state.invalidated.entry((pool_idx, set_idx)).or_default();
         invalidation.count += 1;
-        invalidation.needs_fresh_capacity = true;
+        invalidation.failed_at = Some(std::time::Instant::now());
         true
     }
 }
@@ -3036,7 +3045,6 @@ mod multipart_instance_authority_tests {
             assert!(!cache.forget_after_write_error(0, 0, &err), "{err:?} says nothing about free space");
         }
         assert!(cache.get(1, 0, 0).is_some());
-        assert!(!cache.begin_read(0, 0).fresh_capacity);
 
         for err in [
             Error::DiskFull,
@@ -3048,10 +3056,8 @@ mod multipart_instance_authority_tests {
             assert!(cache.forget_after_write_error(0, 0, &err), "{err:?}");
         }
         assert!(cache.get(1, 0, 0).is_none(), "the failed set must be read again");
-        assert!(cache.begin_read(0, 0).fresh_capacity, "the failed set's capacity must be read fresh");
         assert!(cache.get(1, 0, 1).is_some(), "other sets of the pool keep their readings");
         assert!(cache.get(1, 1, 0).is_some(), "other pools keep their readings");
-        assert!(!cache.begin_read(0, 1).fresh_capacity);
     }
 
     #[test]
@@ -3061,19 +3067,31 @@ mod multipart_instance_authority_tests {
         let stale_read = cache.begin_read(0, 0);
         let other_set_read = cache.begin_read(0, 1);
         assert!(cache.forget_after_write_error(0, 0, &crate::error::Error::StorageFull));
+        let after_hold_off = std::time::Instant::now() + POOL_SPACE_RECACHE_HOLD_OFF;
 
-        cache.insert(1, 0, 0, sample(), stale_read);
+        cache.insert_at(1, 0, 0, sample(), stale_read, after_hold_off);
         assert!(
             cache.get(1, 0, 0).is_none(),
             "a reading that started before the failure must not be cached"
         );
         cache.insert(1, 0, 1, sample(), other_set_read);
         assert!(cache.get(1, 0, 1).is_some(), "a failure in one set must not reject another set's reading");
+    }
 
-        let fresh_read = cache.begin_read(0, 0);
-        assert!(fresh_read.fresh_capacity);
-        cache.insert(1, 0, 0, sample(), fresh_read);
-        assert!(cache.get(1, 0, 0).is_some());
-        assert!(!cache.begin_read(0, 0).fresh_capacity, "a stored fresh reading ends the fresh reads");
+    #[test]
+    fn pool_space_disk_info_cache_holds_off_recaching_a_failed_set() {
+        let sample = || vec![Some(crate::disk::DiskInfo::default())];
+        let cache = PoolSpaceDiskInfoCache::default();
+        assert!(cache.forget_after_write_error(0, 0, &crate::error::Error::StorageFull));
+
+        cache.insert(1, 0, 0, sample(), cache.begin_read(0, 0));
+        assert!(
+            cache.get(1, 0, 0).is_none(),
+            "drives may still serve a capacity reading from before the failure"
+        );
+
+        let after_hold_off = std::time::Instant::now() + POOL_SPACE_RECACHE_HOLD_OFF;
+        cache.insert_at(1, 0, 0, sample(), cache.begin_read(0, 0), after_hold_off);
+        assert!(cache.get_with_ttl(1, 0, 0, POOL_SPACE_RECACHE_HOLD_OFF * 2).is_some());
     }
 }
