@@ -16,9 +16,9 @@ use super::replication_config_store::ReplicationConfigStore;
 use super::replication_delete_retry;
 use super::replication_error_boundary::{Error as EcstoreError, is_err_object_not_found, is_err_version_not_found};
 use super::replication_filemeta_boundary::{
-    MrfOpKind, MrfReplicateEntry, REPLICATE_HEAL_DELETE, ReplicateDecision, ReplicateObjectInfo, ReplicatedTargetInfo,
-    ReplicationGenerationSnapshot, ReplicationStatusType, ReplicationType, ReplicationWorkerOperation, ResyncDecision,
-    replicate_decision_for_admitted_targets,
+    MrfOpKind, MrfReplicateEntry, PendingReplicationStatusWriteback, REPLICATE_HEAL_DELETE, ReplicateDecision,
+    ReplicateObjectInfo, ReplicatedTargetInfo, ReplicationGenerationSnapshot, ReplicationStatusType, ReplicationType,
+    ReplicationWorkerOperation, ResyncDecision, replicate_decision_for_admitted_targets,
 };
 use super::replication_lock_boundary::ReplicationLockTiming;
 use super::replication_logging::{EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION};
@@ -40,8 +40,8 @@ use super::replication_resync_boundary::{
 };
 use super::replication_resyncer::{
     DeleteReplicationAttempt, ReplicationAttemptDisposition, ReplicationAttemptOrigin, ReplicationResyncer,
-    get_heal_replicate_object_info, replicate_delete_attempt, replicate_delete_with_outcome, replicate_object,
-    replicate_object_with_outcome, update_resync_status_cas,
+    get_heal_replicate_object_info, persist_pending_replication_status_writeback, replicate_delete_attempt,
+    replicate_delete_with_outcome, replicate_object_with_outcome, update_resync_status_cas,
 };
 use super::replication_state::ReplicationStats;
 use super::replication_storage_boundary::{
@@ -1005,6 +1005,23 @@ fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                 return None;
             }
         };
+        if let Some(pending) = entry.pending_replication_status_writeback.as_ref() {
+            let disposition = persist_pending_replication_status_writeback(
+                &entry.bucket,
+                &entry.object,
+                entry.version_id,
+                entry.op.replication_type(),
+                pending,
+                storage.clone(),
+                &oi,
+            )
+            .await;
+            return Some(if disposition.consumes_mrf_entry() {
+                ReplicationQueueAdmission::Queued
+            } else {
+                ReplicationQueueAdmission::Missed
+            });
+        }
         if entry.target_arns.is_empty() {
             // Legacy entries predate target admission persistence. They cannot
             // be safely attributed, so retain the old live-config fallback.
@@ -1015,11 +1032,15 @@ fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
             })
         } else {
             let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type()).await;
-            if replicate_object_with_outcome(&roi, storage.clone(), ReplicationAttemptOrigin::MrfReplay)
-                .await
-                .1
-                .consumes_mrf_entry()
-            {
+            let (_, disposition, pending_status_writeback) =
+                replicate_object_with_outcome(&roi, storage.clone(), ReplicationAttemptOrigin::MrfReplay).await;
+            if let Some(pending) = pending_status_writeback {
+                let mut pending_entry = entry.clone();
+                pending_entry.pending_replication_status_writeback = Some(pending);
+                retry_entries.push(pending_entry);
+                return None;
+            }
+            if disposition.consumes_mrf_entry() {
                 Some(ReplicationQueueAdmission::Queued)
             } else {
                 Some(ReplicationQueueAdmission::Missed)
@@ -3149,8 +3170,18 @@ struct ObjectRetryDispositionContext<'a> {
 
 async fn handle_object_replication_disposition(
     disposition: ReplicationAttemptDisposition,
+    pending_status_writeback: Option<PendingReplicationStatusWriteback>,
     ctx: ObjectRetryDispositionContext<'_>,
 ) {
+    if let Some(pending) = pending_status_writeback {
+        if let (Some(fast_retry), Some(retry_key)) = (ctx.fast_retry, ctx.in_flight_guard.key.as_ref()) {
+            fast_retry.clear_attempts(retry_key);
+        }
+        let mut entry = ctx.object.to_mrf_entry();
+        entry.pending_replication_status_writeback = Some(pending);
+        queue_mrf_save_entry(ctx.mrf_save_tx, entry, "object_status_writeback_retry").await;
+        return;
+    }
     let journal_reason = match disposition {
         ReplicationAttemptDisposition::Retry | ReplicationAttemptDisposition::LockBusy => Some("object_source_deferred"),
         ReplicationAttemptDisposition::PersistedTargetNeedsRetry => Some("object_target_retry"),
@@ -3198,10 +3229,11 @@ fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
             ReplicationOperation::Object(obj_info) => {
                 let backlog = ReplicationBacklogGuard::for_object(stats.clone(), obj_info.as_ref());
                 let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), obj_info.as_ref());
-                let (_, disposition) =
+                let (_, disposition, pending_status_writeback) =
                     replicate_object_with_outcome(obj_info.as_ref(), storage, ReplicationAttemptOrigin::Live).await;
                 handle_object_replication_disposition(
                     disposition,
+                    pending_status_writeback,
                     ObjectRetryDispositionContext {
                         object: obj_info,
                         stats,
@@ -3907,6 +3939,24 @@ pub fn get_global_replication_stats() -> Option<Arc<ReplicationStats>> {
     runtime_sources::replication_stats()
 }
 
+pub(crate) fn journal_pending_status_writeback(
+    object: &ReplicateObjectInfo,
+    pending: &PendingReplicationStatusWriteback,
+) -> BoxFuture<'static, ReplicationQueueAdmission> {
+    let mut entry = object.to_mrf_entry();
+    entry.pending_replication_status_writeback = Some(pending.clone());
+    Box::pin(async move {
+        let Some(pool) = runtime_sources::replication_pool() else {
+            return ReplicationQueueAdmission::Missed;
+        };
+        let admission = pool.persist_mrf_entry(entry).await;
+        if admission == ReplicationQueueAdmission::Queued {
+            pool.notify_mrf_replay();
+        }
+        admission
+    })
+}
+
 pub(crate) fn schedule_replication<S: ReplicationStorage>(
     oi: ObjectInfo,
     o: Arc<S>,
@@ -3922,7 +3972,22 @@ pub(crate) fn schedule_replication<S: ReplicationStorage>(
             let ri =
                 replicate_object_info_from_object_info(async_oi.clone(), synchronous, op_type, notification_bucket_incarnation)
                     .await;
-            let state = replicate_object(ri, o.clone()).await;
+            let (state, _, pending_status_writeback) =
+                replicate_object_with_outcome(&ri, o.clone(), ReplicationAttemptOrigin::Live).await;
+            if let Some(pending) = pending_status_writeback
+                && journal_pending_status_writeback(&ri, &pending).await != ReplicationQueueAdmission::Queued
+            {
+                let _ = persist_pending_replication_status_writeback(
+                    &ri.bucket,
+                    &ri.name,
+                    ri.version_id,
+                    ri.op_type,
+                    &pending,
+                    o.clone(),
+                    &async_oi,
+                )
+                .await;
+            }
             async_oi.replication_status_internal = state.replication_status_internal;
             async_oi.version_purge_status_internal = state.version_purge_status_internal;
         }
@@ -4297,6 +4362,10 @@ mod tests {
         delete_storage_calls: AtomicUsize,
         replication_lock_failures: AtomicUsize,
         delete_error: StdMutex<EcstoreError>,
+        current_object_info: StdMutex<Option<ObjectInfo>>,
+        put_metadata_result: StdMutex<Option<EcstoreError>>,
+        last_put_eval: StdMutex<Option<HashMap<String, String>>>,
+        last_put_generation: StdMutex<Option<ReplicationGenerationSnapshot>>,
         replay_stamp: StdMutex<Option<Vec<u8>>>,
         reported_size: StdMutex<Option<i64>>,
         stream_read_bytes: Arc<AtomicUsize>,
@@ -4535,6 +4604,9 @@ mod tests {
             _opts: &Self::ObjectOptions,
         ) -> Result<Self::ObjectInfo, Self::Error> {
             self.shared.delete_storage_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(info) = self.shared.current_object_info.lock().expect("object info lock").clone() {
+                return Ok(info);
+            }
             Err(EcstoreError::NotImplemented)
         }
 
@@ -4598,8 +4670,25 @@ mod tests {
             &self,
             _bucket: &str,
             _object: &str,
-            _opts: &Self::ObjectOptions,
+            opts: &Self::ObjectOptions,
         ) -> Result<Self::ObjectInfo, Self::Error> {
+            *self.shared.last_put_eval.lock().expect("eval lock") = opts.eval_metadata.clone();
+            *self.shared.last_put_generation.lock().expect("generation lock") = opts
+                .replication_status_writeback
+                .as_ref()
+                .map(|condition| condition.expected_generation.clone());
+            if let Some(error) = self
+                .shared
+                .put_metadata_result
+                .lock()
+                .expect("put metadata result lock")
+                .clone()
+            {
+                return Err(error);
+            }
+            if let Some(info) = self.shared.current_object_info.lock().expect("object info lock").clone() {
+                return Ok(info);
+            }
             Err(EcstoreError::NotImplemented)
         }
 
@@ -5223,6 +5312,10 @@ mod tests {
             delete_storage_calls: AtomicUsize::new(0),
             replication_lock_failures: AtomicUsize::new(0),
             delete_error: StdMutex::new(EcstoreError::NotImplemented),
+            current_object_info: StdMutex::new(None),
+            put_metadata_result: StdMutex::new(None),
+            last_put_eval: StdMutex::new(None),
+            last_put_generation: StdMutex::new(None),
             replay_stamp: StdMutex::new(None),
             reported_size: StdMutex::new(None),
             stream_read_bytes: Arc::new(AtomicUsize::new(0)),
@@ -5536,6 +5629,139 @@ mod tests {
         assert_eq!(entry.version_id, Some(version_id));
         assert_eq!(entry.target_arns, [arn]);
         assert!(mrf_save_rx.try_recv().is_err());
+    }
+
+    fn pending_status_writeback_fixture(
+        arn: &str,
+        version_id: Uuid,
+    ) -> (PendingReplicationStatusWriteback, ReplicationGenerationSnapshot, ObjectInfo) {
+        let generation = ReplicationGenerationSnapshot {
+            timestamp: Some("2026-12-18T00:00:00Z".to_string()),
+            mutation_id: Some(Uuid::new_v4().to_string()),
+            payload_fingerprint: Some([7_u8; 32]),
+            invalid: false,
+        };
+        let source = ObjectInfo {
+            bucket: "source".to_string(),
+            name: "object".to_string(),
+            version_id: Some(version_id),
+            replication_status_internal: Some(format!("{arn}=PENDING;")),
+            etag: Some("9a0364b9e99bb480dd25e1f0284c8555".to_string()),
+            size: 4,
+            actual_size: 4,
+            ..Default::default()
+        };
+        let pending = PendingReplicationStatusWriteback {
+            replication_generation: generation.clone(),
+            replication_status_internal: Some(format!("{arn}=COMPLETED;")),
+            target_version_ledger: vec![(arn.to_string(), "target-assigned".to_string())],
+            resync_stamps: Vec::new(),
+            expired_retention_rejections: Vec::new(),
+            target_statuses: HashMap::from([(arn.to_string(), ReplicationStatusType::Completed)]),
+            replication_status: ReplicationStatusType::Completed,
+        };
+        (pending, generation, source)
+    }
+
+    #[tokio::test]
+    async fn object_worker_journals_pending_status_writeback_without_fast_retry() {
+        let arn = "arn:rustfs:replication:us-east-1:target:pending-writeback";
+        let version_id = Uuid::new_v4();
+        let (pending, _, _) = pending_status_writeback_fixture(arn, version_id);
+        let stats = Arc::new(ReplicationStats::new());
+        let in_flight = Arc::new(ReplicationInFlight::default());
+        let (retry_tx, mut retry_rx) = mpsc::channel(16);
+        let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(16);
+        let fast_retry = FastRetryContext::with_config(retry_tx, 16, Duration::from_millis(5));
+        let obj = ReplicateObjectInfo {
+            bucket: "source".to_string(),
+            name: "object".to_string(),
+            version_id: Some(version_id),
+            op_type: ReplicationType::Object,
+            dsc: test_replicate_decision(&[arn]),
+            ..Default::default()
+        };
+        let retry_key = ReplicationInFlightKey::from(&obj);
+        let (_, permit) = fast_retry.try_reserve_retry(&retry_key).expect("seed an in-process retry");
+        drop(permit);
+        let backlog = ReplicationBacklogGuard::for_object(stats.clone(), &obj);
+        let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), &obj);
+
+        handle_object_replication_disposition(
+            ReplicationAttemptDisposition::Retry,
+            Some(pending.clone()),
+            ObjectRetryDispositionContext {
+                object: Box::new(obj),
+                stats,
+                in_flight,
+                mrf_save_tx: &mrf_save_tx,
+                fast_retry: Some(&fast_retry),
+                backlog,
+                in_flight_guard,
+            },
+        )
+        .await;
+
+        let journaled = mrf_save_rx
+            .try_recv()
+            .expect("the failed status write must journal its kept target verdict");
+        assert_eq!((journaled.bucket.as_str(), journaled.object.as_str()), ("source", "object"));
+        assert_eq!(journaled.version_id, Some(version_id));
+        assert_eq!(journaled.target_arns, [arn]);
+        assert_eq!(journaled.pending_replication_status_writeback, Some(pending));
+        assert!(fast_retry.attempts.lock().expect("fast retry attempts").is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), retry_rx.recv())
+                .await
+                .is_err(),
+            "a pending status writeback must not hot-loop via fast_retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn mrf_replay_persists_pending_status_writeback_without_target_io() {
+        use rustfs_utils::http::metadata_compat::get_str;
+        use rustfs_utils::http::{SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX};
+
+        let arn = "arn:rustfs:replication:us-east-1:target:replayed-writeback";
+        let version_id = Uuid::new_v4();
+        let (pending, generation, source) = pending_status_writeback_fixture(arn, version_id);
+        let shared = empty_resync_shared_state();
+        *shared.current_object_info.lock().expect("object info lock") = Some(source);
+        let storage = Arc::new(LoadResyncNodeStore::new("pending-writeback-replay", shared.clone()));
+        let entry = MrfReplicateEntry {
+            bucket: "source".to_string(),
+            object: "object".to_string(),
+            version_id: Some(version_id),
+            op: MrfOpKind::Object,
+            target_arns: vec![arn.to_string()],
+            retry_count: 2,
+            pending_replication_status_writeback: Some(pending.clone()),
+            ..Default::default()
+        };
+        let mut retained = Vec::new();
+
+        let admission = replay_mrf_entry(&entry, &storage, &mut retained).await;
+        assert_eq!(admission, Some(ReplicationQueueAdmission::Queued));
+        assert!(retained.is_empty(), "a persisted verdict consumes the MRF entry");
+        let eval = shared
+            .last_put_eval
+            .lock()
+            .expect("eval lock")
+            .clone()
+            .expect("metadata write");
+        assert_eq!(get_str(&eval, SUFFIX_REPLICATION_STATUS), pending.replication_status_internal.clone());
+        let ledger_key = format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{arn}");
+        assert_eq!(get_str(&eval, &ledger_key).as_deref(), Some("target-assigned"));
+        assert_eq!(*shared.last_put_generation.lock().expect("generation lock"), Some(generation));
+
+        *shared.put_metadata_result.lock().expect("put metadata result lock") = Some(EcstoreError::ErasureReadQuorum);
+        let admission = replay_mrf_entry(&entry, &storage, &mut retained).await;
+        assert_eq!(
+            admission,
+            Some(ReplicationQueueAdmission::Missed),
+            "a failed replay must keep the pending entry for another attempt"
+        );
     }
 
     fn purged_on_target_delete(
@@ -6878,6 +7104,10 @@ mod tests {
                 delete_storage_calls: AtomicUsize::new(0),
                 replication_lock_failures: AtomicUsize::new(0),
                 delete_error: StdMutex::new(EcstoreError::NotImplemented),
+                current_object_info: StdMutex::new(None),
+                put_metadata_result: StdMutex::new(None),
+                last_put_eval: StdMutex::new(None),
+                last_put_generation: StdMutex::new(None),
                 replay_stamp: StdMutex::new(None),
                 reported_size: StdMutex::new(None),
                 stream_read_bytes: Arc::new(AtomicUsize::new(0)),
@@ -9150,6 +9380,7 @@ mod tests {
         assert!(!ReplicationAttemptDisposition::PersistedTargetNeedsRetry.consumes_mrf_entry());
         handle_object_replication_disposition(
             ReplicationAttemptDisposition::PersistedTargetNeedsRetry,
+            None,
             ObjectRetryDispositionContext {
                 object: Box::new(obj.clone()),
                 stats: stats.clone(),
@@ -9186,6 +9417,7 @@ mod tests {
             let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), &obj);
             handle_object_replication_disposition(
                 disposition,
+                None,
                 ObjectRetryDispositionContext {
                     object: Box::new(obj.clone()),
                     stats: stats.clone(),
@@ -9230,6 +9462,7 @@ mod tests {
 
         handle_object_replication_disposition(
             ReplicationAttemptDisposition::Retry,
+            None,
             ObjectRetryDispositionContext {
                 object: Box::new(object),
                 stats,

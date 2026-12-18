@@ -618,6 +618,27 @@ impl MrfOpKind {
     }
 }
 
+/// A completed replication attempt whose source status metadata could not be
+/// persisted yet. MRF replay writes this result back without contacting the
+/// targets again.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingReplicationStatusWriteback {
+    #[serde(rename = "replicationGeneration", default)]
+    pub replication_generation: ReplicationGenerationSnapshot,
+    #[serde(rename = "replicationStatusInternal", skip_serializing_if = "Option::is_none", default)]
+    pub replication_status_internal: Option<String>,
+    #[serde(rename = "targetVersionLedger", skip_serializing_if = "Vec::is_empty", default)]
+    pub target_version_ledger: Vec<(String, String)>,
+    #[serde(rename = "resyncStamps", skip_serializing_if = "Vec::is_empty", default)]
+    pub resync_stamps: Vec<(String, String)>,
+    #[serde(rename = "expiredRetentionRejections", skip_serializing_if = "Vec::is_empty", default)]
+    pub expired_retention_rejections: Vec<(String, String)>,
+    #[serde(rename = "targetStatuses", default)]
+    pub target_statuses: HashMap<String, ReplicationStatusType>,
+    #[serde(rename = "replicationStatus", default)]
+    pub replication_status: ReplicationStatusType,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct MrfReplicateEntry {
     #[serde(rename = "bucket")]
@@ -696,6 +717,15 @@ pub struct MrfReplicateEntry {
     // Replay is allowed only after the source-side recursive delete has committed.
     #[serde(rename = "forceDeleteLocalCommit", default)]
     pub force_delete_local_commit: bool,
+
+    // A replication result whose source metadata write failed in a previous
+    // attempt. Replay persists these fields without contacting targets again.
+    #[serde(
+        rename = "pendingReplicationStatusWriteback",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub pending_replication_status_writeback: Option<PendingReplicationStatusWriteback>,
 }
 
 fn retry_count_to_mrf(retry_count: u32) -> i32 {
