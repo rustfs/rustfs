@@ -118,10 +118,16 @@ pub enum EventName {
     IamIdentityAuthChallenge,
 
     // Audit-only S3 API operations that have no bucket notification event, such as
-    // `UploadPart` and the bucket configuration writes. One coarse variant covers
-    // all of them for the same mask-budget reason as the IAM block above: the
-    // specific operation lives in `AuditEntry::api.name`. It must stay last.
+    // the bucket configuration writes. One coarse variant covers all of them: the
+    // specific operation lives in `AuditEntry::api.name`.
     AuditS3Operation,
+
+    // Multipart upload notifications added by AWS S3 in November 2026. They
+    // follow the audit-only block so earlier discriminants stay unchanged.
+    MultipartUploadAll,
+    MultipartUploadPartUploaded,
+    MultipartUploadPartCopied,
+    MultipartUploadAborted,
 }
 
 // Single event type sequential array for Everything.expand()
@@ -160,12 +166,15 @@ const SINGLE_EVENT_NAMES_IN_ORDER: [EventName; 32] = [
     EventName::LifecycleDelMarkerExpirationDelete,
 ];
 
-const SINGLE_AWS_AND_EXTENSION_EVENTS_AFTER_COMPAT: [EventName; 5] = [
+const SINGLE_AWS_AND_EXTENSION_EVENTS_AFTER_COMPAT: [EventName; 8] = [
     EventName::ObjectAclPut,
     EventName::LifecycleExpirationDelete,
     EventName::LifecycleExpirationDeleteMarkerCreated,
     EventName::LifecycleTransition,
     EventName::IntelligentTiering,
+    EventName::MultipartUploadPartUploaded,
+    EventName::MultipartUploadPartCopied,
+    EventName::MultipartUploadAborted,
 ];
 
 const LAST_SINGLE_TYPE_VALUE: u32 = EventName::IntelligentTiering as u32;
@@ -176,21 +185,21 @@ const LAST_SINGLE_TYPE_VALUE: u32 = EventName::IntelligentTiering as u32;
 /// meaningful: `mask()` turns a leaf variant's discriminant `v` into the bit
 /// `1 << (v - 1)`, so the highest discriminant is also the highest bit index in
 /// use. Keep this pointing at whatever variant is declared last.
-const LAST_EVENT_NAME_VALUE: u32 = EventName::AuditS3Operation as u32;
+const LAST_EVENT_NAME_VALUE: u32 = EventName::MultipartUploadAborted as u32;
 
-/// `mask()` returns a `u64`, so discriminants may run from 1 to 64 inclusive.
+/// `mask()` returns a `u128`, so discriminants may run from 1 to 128 inclusive.
 ///
-/// Past that, `1u64 << (v - 1)` shifts by 64 or more: a debug build panics with
+/// Past that, `1u128 << (v - 1)` shifts by 128 or more: a debug build panics with
 /// "attempt to shift left with overflow", and a release build silently masks the
 /// shift amount down and hands back a bit that already belongs to another event.
 /// Either way the failure is far away from the line that added the variant, so
 /// fail the build right here instead.
 ///
-/// To widen the budget, change `mask()`'s return type to a wider integer or a
-/// bitset and update every caller that stores or compares an event mask.
+/// To widen the budget further, change `mask()`'s return type to a bitset and
+/// update every caller that stores or compares an event mask.
 const _: () = assert!(
-    LAST_EVENT_NAME_VALUE <= u64::BITS,
-    "EventName has outgrown the 64-bit mask budget: the last variant's discriminant exceeds 64, \
+    LAST_EVENT_NAME_VALUE <= u128::BITS,
+    "EventName has outgrown the 128-bit mask budget: the last variant's discriminant exceeds 128, \
      so EventName::mask() can no longer give every event its own bit. Widen the mask type \
      (see the note on EventName::mask) instead of adding more variants."
 );
@@ -247,6 +256,10 @@ impl EventName {
             "s3:Scanner:LargeVersions" => Ok(EventName::ScannerLargeVersions),
             "s3:Scanner:BigPrefix" => Ok(EventName::ScannerBigPrefix),
             "s3:Scanner:*" => Ok(EventName::ObjectScannerAll),
+            "s3:MultipartUpload:*" => Ok(EventName::MultipartUploadAll),
+            "s3:MultipartUpload:PartUploaded" => Ok(EventName::MultipartUploadPartUploaded),
+            "s3:MultipartUpload:PartCopied" => Ok(EventName::MultipartUploadPartCopied),
+            "s3:MultipartUpload:Aborted" => Ok(EventName::MultipartUploadAborted),
             // KMS events use their own namespace so a `s3:` wildcard in a bucket
             // notification config can never select them. They still round-trip
             // because audit entries are persisted and replayed by the store targets.
@@ -342,7 +355,11 @@ impl EventName {
             EventName::ScannerLargeVersions => "s3:Scanner:LargeVersions",
             EventName::ScannerBigPrefix => "s3:Scanner:BigPrefix",
             EventName::ObjectScannerAll => "s3:Scanner:*", // round-trips via `parse`
-            EventName::Everything => "",                   // no string form; cannot be parsed back
+            EventName::MultipartUploadAll => "s3:MultipartUpload:*",
+            EventName::MultipartUploadPartUploaded => "s3:MultipartUpload:PartUploaded",
+            EventName::MultipartUploadPartCopied => "s3:MultipartUpload:PartCopied",
+            EventName::MultipartUploadAborted => "s3:MultipartUpload:Aborted",
+            EventName::Everything => "", // no string form; cannot be parsed back
             EventName::ObjectRemovedAbortMultipartUpload => "s3:ObjectRemoved:AbortMultipartUpload",
             EventName::ObjectCreatedCreateMultipartUpload => "s3:ObjectCreated:CreateMultipartUpload",
             EventName::ObjectRemovedDeleteObjects => "s3:ObjectRemoved:DeleteObjects",
@@ -408,6 +425,11 @@ impl EventName {
                 EventName::ScannerLargeVersions,
                 EventName::ScannerBigPrefix,
             ],
+            EventName::MultipartUploadAll => vec![
+                EventName::MultipartUploadPartUploaded,
+                EventName::MultipartUploadPartCopied,
+                EventName::MultipartUploadAborted,
+            ],
             EventName::Everything => {
                 // New
                 let mut all = SINGLE_EVENT_NAMES_IN_ORDER.to_vec();
@@ -425,26 +447,26 @@ impl EventName {
     /// # Bit budget
     ///
     /// A leaf event's mask is `1 << (discriminant - 1)`, so the enum can hold at
-    /// most **64 variants** in total — compound "All" variants included, because
+    /// most **128 variants** in total — compound "All" variants included, because
     /// they consume discriminants even though they own no bit of their own and
     /// so push every later leaf further up the range.
     ///
-    /// The last variant is currently `KmsServiceStopped` at discriminant
-    /// `LAST_EVENT_NAME_VALUE`, leaving `64 - LAST_EVENT_NAME_VALUE` free slots.
+    /// The last variant is currently `MultipartUploadAborted` at discriminant
+    /// `LAST_EVENT_NAME_VALUE`, leaving `128 - LAST_EVENT_NAME_VALUE` free slots.
     /// Before adding an event, check that number; if the budget is gone, widen
-    /// the mask beyond `u64` rather than reusing a bit.
+    /// the mask further rather than reusing a bit.
     ///
     /// Three guards back this up: the `const` assertion next to
-    /// `LAST_EVENT_NAME_VALUE` fails the build once that discriminant passes 64;
+    /// `LAST_EVENT_NAME_VALUE` fails the build once that discriminant passes 128;
     /// `test_event_name_discriminants_are_dense_and_fully_listed` fails if the
     /// anchor is left stale or a variant goes unlisted; and
     /// `test_every_event_mask_is_nonzero_and_leaf_bits_are_unique` fails on the
     /// bit collision a wrapped shift produces in release builds.
-    pub fn mask(&self) -> u64 {
+    pub fn mask(&self) -> u128 {
         let value = *self as u32;
         if value > 0 && value <= LAST_SINGLE_TYPE_VALUE {
             // It's a single type in the sequential range: one dedicated bit.
-            return 1u64 << (value - 1);
+            return 1u128 << (value - 1);
         }
 
         // Everything past the sequential range is either a compound "All" type
@@ -457,11 +479,11 @@ impl EventName {
         // bits, so they never collide with each other or with any "All" mask.
         let expanded = self.expand();
         if matches!(expanded.as_slice(), [only] if *only == *self) {
-            return 1u64 << (value - 1);
+            return 1u128 << (value - 1);
         }
 
         // It's a compound type: OR together its component masks.
-        let mut mask = 0u64;
+        let mut mask = 0u128;
         for n in expanded {
             mask |= n.mask();
         }
@@ -526,6 +548,9 @@ pub fn event_schema_version(event_name: EventName) -> &'static str {
         | EventName::ObjectReplicationMissedThreshold
         | EventName::ObjectReplicationReplicatedAfterThreshold
         | EventName::ObjectReplicationNotTracked => "2.2",
+        EventName::MultipartUploadPartUploaded | EventName::MultipartUploadPartCopied | EventName::MultipartUploadAborted => {
+            "2.4"
+        }
         EventName::ObjectRestoreCompleted
         | EventName::ObjectAclPut
         | EventName::ObjectTaggingPut
@@ -680,6 +705,7 @@ mod tests {
         assert_eq!(event_schema_version(EventName::ObjectCreatedPut), "2.1");
         assert_eq!(event_schema_version(EventName::ObjectReplicationFailed), "2.2");
         assert_eq!(event_schema_version(EventName::LifecycleTransition), "2.3");
+        assert_eq!(event_schema_version(EventName::MultipartUploadPartUploaded), "2.4");
     }
 
     #[test]
@@ -767,7 +793,11 @@ mod tests {
             | EventName::KmsServiceStopped
             | EventName::IamIdentityCredentialChanged
             | EventName::IamIdentityAuthChallenge
-            | EventName::AuditS3Operation => {}
+            | EventName::AuditS3Operation
+            | EventName::MultipartUploadAll
+            | EventName::MultipartUploadPartUploaded
+            | EventName::MultipartUploadPartCopied
+            | EventName::MultipartUploadAborted => {}
         }
     }
 
@@ -838,6 +868,10 @@ mod tests {
         EventName::IamIdentityCredentialChanged,
         EventName::IamIdentityAuthChallenge,
         EventName::AuditS3Operation,
+        EventName::MultipartUploadAll,
+        EventName::MultipartUploadPartUploaded,
+        EventName::MultipartUploadPartCopied,
+        EventName::MultipartUploadAborted,
     ];
 
     /// Every KMS management-plane event.
@@ -898,7 +932,7 @@ mod tests {
     /// panic.
     #[test]
     fn test_every_event_mask_is_nonzero_and_leaf_bits_are_unique() {
-        let mut leaf_bits = 0u64;
+        let mut leaf_bits = 0u128;
         for ev in ALL_EVENT_NAMES {
             let mask = ev.mask();
             assert_ne!(mask, 0, "{ev:?} has an empty mask — the mask bit budget is exhausted");
@@ -918,7 +952,7 @@ mod tests {
         }
     }
 
-    /// The highest bit in use must still land inside the `u64`.
+    /// The highest bit in use must still land inside the `u128`.
     ///
     /// `test_mask_bit_budget_is_not_exhausted` below bounds every listed
     /// discriminant; this one pins the top of the range specifically, so the
@@ -926,11 +960,11 @@ mod tests {
     /// only as one element of an array someone may forget to extend.
     #[test]
     fn test_last_variant_still_gets_its_own_bit() {
-        let last = EventName::AuditS3Operation;
+        let last = EventName::MultipartUploadAborted;
         assert_ne!(last.mask(), 0, "the last variant's mask overflowed to zero");
         assert_eq!(
             last.mask(),
-            1u64 << (LAST_EVENT_NAME_VALUE - 1),
+            1u128 << (LAST_EVENT_NAME_VALUE - 1),
             "the last variant must own the top bit of the range"
         );
         assert_eq!(last.mask().count_ones(), 1, "the last variant is a leaf and must own exactly one bit");
@@ -945,7 +979,7 @@ mod tests {
         // than failing an assertion — but the masks are collected and checked so
         // the loop cannot be optimised into nothing and so a variant that starts
         // returning an empty mask is caught too (rustfs/backlog#1836).
-        let masks: Vec<u64> = ALL_EVENT_NAMES.iter().map(|ev| ev.mask()).collect();
+        let masks: Vec<u128> = ALL_EVENT_NAMES.iter().map(|ev| ev.mask()).collect();
 
         assert_eq!(masks.len(), ALL_EVENT_NAMES.len());
         for (ev, mask) in ALL_EVENT_NAMES.iter().zip(&masks) {
@@ -965,7 +999,7 @@ mod tests {
         ];
         let everything = EventName::Everything.mask();
 
-        let mut seen = 0u64;
+        let mut seen = 0u128;
         for ev in internal {
             let m = ev.mask();
             assert_ne!(m, 0, "internal event {ev} must have a non-zero mask");
@@ -1096,7 +1130,7 @@ mod tests {
     fn test_kms_event_masks_are_disjoint_from_every_s3_selector() {
         let s3_selectors: Vec<EventName> = ALL_EVENT_NAMES.iter().copied().filter(|ev| !ev.is_kms()).collect();
 
-        let mut seen = 0u64;
+        let mut seen = 0u128;
         for kms in KMS_EVENT_NAMES {
             let mask = kms.mask();
             assert_ne!(mask, 0, "KMS event {kms} must have a non-zero mask");
@@ -1150,7 +1184,7 @@ mod tests {
     /// Each IAM event must own a distinct mask bit that no S3 selector shares.
     #[test]
     fn test_iam_event_masks_do_not_collide() {
-        let mut seen = 0u64;
+        let mut seen = 0u128;
         for ev in IAM_EVENT_NAMES {
             let mask = ev.mask();
             assert_ne!(mask, 0, "IAM event {ev} must have a non-zero mask");
@@ -1179,14 +1213,14 @@ mod tests {
         }
     }
 
-    /// `mask()` shifts by `discriminant - 1`, so the enum may hold at most 64
+    /// `mask()` shifts by `discriminant - 1`, so the enum may hold at most 128
     /// mask-bearing variants. Appending past that overflows the shift instead
     /// of failing loudly, so keep the budget check next to the variants.
     #[test]
     fn test_mask_bit_budget_is_not_exhausted() {
         for ev in ALL_EVENT_NAMES {
             let value = *ev as u32;
-            assert!(value <= 64, "{ev} has discriminant {value}; mask() only has 64 bits to hand out");
+            assert!(value <= 128, "{ev} has discriminant {value}; mask() only has 128 bits to hand out");
         }
     }
 

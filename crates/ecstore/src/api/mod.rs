@@ -675,8 +675,8 @@ pub mod object {
         unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
     };
     pub use crate::store::{
-        PrepareSelectObjectSnapshotError, PreparedGetObjectReader, SelectObjectSnapshot, SelectObjectSnapshotReadError,
-        SnapshotConsistencyError,
+        ActiveMultipartPart, CompletedMultipartObject, PrepareSelectObjectSnapshotError, PreparedGetObjectReader,
+        SelectObjectSnapshot, SelectObjectSnapshotReadError, SnapshotConsistencyError,
     };
 
     #[cfg(feature = "test-util")]

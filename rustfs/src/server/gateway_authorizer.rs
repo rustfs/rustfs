@@ -38,6 +38,7 @@ use crate::server::gateway_handlers::{
 use crate::server::gateway_stack::{AuthorizedReadProof, EarlyAuthHandoff, EarlyEnvelopeParts, OwnedKeystoneIdentity};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::access::access_owned::bucket_core::authorize_delete_bucket;
+use crate::storage_api::server::http::access::access_owned::listing_multipart::authorize_get_part_request;
 use crate::storage_api::server::http::access::access_owned::object_commit::{has_non_empty_request_tags, write_tagging_action};
 use crate::storage_api::server::http::access::access_owned::object_misc::{
     authorize_select_object_content, decide_delete_object,
@@ -512,6 +513,10 @@ fn evaluate<'a>(
             arm(route, action);
             authorize_object_request(route, bucket, key, None, action).await
         }),
+        Eval::GetPart => Box::pin(async move {
+            route.evaluate_table = true;
+            authorize_get_part_request(route, bucket, key).await
+        }),
     }
 }
 
@@ -876,6 +881,7 @@ enum Eval {
     AbortMultipartUpload,
     UploadPart,
     ListParts,
+    GetPart,
 }
 
 impl Eval {
@@ -896,6 +902,7 @@ impl Eval {
                 | Self::AbortMultipartUpload
                 | Self::UploadPart
                 | Self::ListParts
+                | Self::GetPart
         )
     }
 
@@ -1000,6 +1007,7 @@ fn authorization_row(operation: &str) -> Option<Row> {
         dto::AbortMultipartUpload::NAME => Row::Full(Eval::AbortMultipartUpload),
         dto::UploadPart::NAME => Row::Full(Eval::UploadPart),
         dto::ListParts::NAME => Row::Full(Eval::ListParts),
+        dto::GetPart::NAME => Row::Full(Eval::GetPart),
         _ => return None,
     })
 }

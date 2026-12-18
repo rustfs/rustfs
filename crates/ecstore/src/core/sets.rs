@@ -44,7 +44,7 @@ use crate::{
     runtime::sources as runtime_sources,
     set_disk::{PreparedGetObjectMetadata, SetDisks},
     store::{
-        RemoteTuplePublicationFence,
+        ActiveMultipartPart, RemoteTuplePublicationFence,
         init_format::{check_format_erasure_values, load_format_erasure_all, save_format_file, select_format_erasure_in_quorum},
     },
 };
@@ -766,6 +766,35 @@ impl Sets {
     ) -> Result<PreparedGetObjectMetadata> {
         self.get_disks_by_key(object)
             .prepare_get_object_metadata(bucket, object, opts)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn get_active_multipart_part(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        part_number: usize,
+        range: Option<HTTPRangeSpec>,
+        headers: &HeaderMap,
+        opts: &ObjectOptions,
+    ) -> Result<Option<ActiveMultipartPart>> {
+        self.get_disks_by_key(object)
+            .get_active_multipart_part(bucket, object, upload_id, part_number, range, headers, opts)
+            .await
+    }
+
+    pub(crate) async fn find_completed_multipart_fileinfo(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        opts: &ObjectOptions,
+        require_write_quorum: bool,
+    ) -> Result<Option<FileInfo>> {
+        self.get_disks_by_key(object)
+            .find_completed_multipart_fileinfo(bucket, object, upload_id, opts, require_write_quorum)
             .await
     }
 
