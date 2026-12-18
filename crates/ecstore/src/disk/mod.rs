@@ -3341,6 +3341,19 @@ impl DeleteRecoveryJournal {
             )
     }
 
+    pub(crate) fn purges_null_marker(&self) -> bool {
+        self.bucket_incarnation.is_some_and(|id| !id.is_nil())
+            && (self.requests.len() > 1 || self.data_dirs.is_empty())
+            && self
+                .requests
+                .iter()
+                .all(|r| !r.deleted && !r.mark_deleted && !r.tier_free_version())
+            && self
+                .original_versions
+                .iter()
+                .any(|v| v.deleted && v.version_id.unwrap_or_default().is_nil() && purges_generation(self, v))
+    }
+
     /// Checks source generations only; the coordinator must supply a certified
     /// decision and the receiver must retain its namespace/incarnation fences.
     pub(crate) fn matches_adoption_source(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
@@ -3373,7 +3386,21 @@ impl DeleteRecoveryJournal {
                 Some(local) => {
                     local == original || (id.is_nil() && !request.deleted && Self::is_superseded_null_generation(local, original))
                 }
-                None => !id.is_nil(),
+                // A returning disk may have missed the marker but still
+                // hold other batch targets. Match every surviving version
+                // and let the other requests validate each present target.
+                None => {
+                    !id.is_nil()
+                        || (self.requests.len() > 1 && self.purges_null_marker() && {
+                            let retained = |v: &&DeleteRecoveryVersionIdentity| {
+                                !self.deleted_versions.contains(&v.version_id.unwrap_or_default())
+                            };
+                            current
+                                .iter()
+                                .filter(retained)
+                                .eq(self.original_versions.iter().filter(retained))
+                        })
+                }
             }
         })
     }
