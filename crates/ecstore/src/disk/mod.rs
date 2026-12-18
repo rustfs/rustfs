@@ -3367,6 +3367,19 @@ impl DeleteRecoveryJournal {
             )
     }
 
+    pub(crate) fn purges_null_marker(&self) -> bool {
+        self.bucket_incarnation.is_some_and(|id| !id.is_nil())
+            && (self.requests.len() > 1 || self.data_dirs.is_empty())
+            && self
+                .requests
+                .iter()
+                .all(|r| !r.deleted && !r.mark_deleted && !r.tier_free_version())
+            && self
+                .original_versions
+                .iter()
+                .any(|v| v.deleted && v.version_id.unwrap_or_default().is_nil() && purges_generation(self, v))
+    }
+
     /// Checks source generations only; the coordinator must supply a certified
     /// decision and the receiver must retain its namespace/incarnation fences.
     pub(crate) fn matches_adoption_source(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
@@ -3383,7 +3396,13 @@ impl DeleteRecoveryJournal {
         }
         self.requests.iter().all(|request| {
             if request.deleted && request.mark_deleted {
-                return current.first() == self.original_versions.first();
+                // A matching head does not prove ownership of a buried null slot.
+                return current.first() == self.original_versions.first()
+                    && (request.version_id.is_some_and(|id| !id.is_nil())
+                        || current.iter().filter(|v| v.version_id.unwrap_or_default().is_nil()).eq(self
+                            .original_versions
+                            .iter()
+                            .filter(|v| v.version_id.unwrap_or_default().is_nil())));
             }
             let id = request.version_id.unwrap_or_default();
             let Some(original) = originals.get(&id) else {
@@ -3393,7 +3412,21 @@ impl DeleteRecoveryJournal {
                 Some(local) => {
                     local == original || (id.is_nil() && !request.deleted && Self::is_superseded_null_generation(local, original))
                 }
-                None => !id.is_nil(),
+                // A returning disk may have missed the marker but still
+                // hold other batch targets. Match every surviving version
+                // and let the other requests validate each present target.
+                None => {
+                    !id.is_nil()
+                        || (self.requests.len() > 1 && self.purges_null_marker() && {
+                            let retained = |v: &&DeleteRecoveryVersionIdentity| {
+                                !self.deleted_versions.contains(&v.version_id.unwrap_or_default())
+                            };
+                            current
+                                .iter()
+                                .filter(retained)
+                                .eq(self.original_versions.iter().filter(retained))
+                        })
+                }
             }
         })
     }
@@ -3608,6 +3641,144 @@ pub struct DeleteRecoveryInspection {
     pub fingerprint: DeleteRecoveryDigest,
 }
 
+// A null replacement can own data cleanup. Recognizing the marker
+// must never skip the local journal's directory settlement.
+pub(crate) fn marker_identity(authority: &DeleteRecoveryJournal, incarnation: Uuid) -> Option<DeleteRecoveryVersionIdentity> {
+    let [request] = authority.requests.as_slice() else {
+        return None;
+    };
+    let marker_id = request.version_id.unwrap_or_default();
+    if authority.bucket_incarnation != Some(incarnation)
+        || !request.deleted
+        || !request.mark_deleted
+        || request.tier_free_version()
+        || request.mod_time.is_none()
+        || authority
+            .original_versions
+            .iter()
+            .any(|version| !marker_id.is_nil() && version.version_id == Some(marker_id))
+    {
+        return None;
+    }
+    if !authority.data_dirs.is_empty() || !authority.deleted_versions.is_empty() {
+        let mut sources = authority
+            .original_versions
+            .iter()
+            .filter(|v| v.version_id.unwrap_or_default().is_nil());
+        let source = sources.next()?;
+        if !marker_id.is_nil()
+            || source.deleted
+            || sources.next().is_some()
+            || authority.deleted_versions != [Uuid::nil()]
+            || authority.data_dirs.iter().any(|dir| Some(*dir) != source.data_dir)
+        {
+            return None;
+        }
+    }
+    let mut marker_meta = rustfs_filemeta::FileMeta::new();
+    if !matches!(marker_meta.delete_version(request), Ok(None)) {
+        return None;
+    }
+    let [marker] = marker_meta.versions.as_slice() else {
+        return None;
+    };
+    let Ok(expected) = marker
+        .into_fileinfo(&authority.volume, &authority.object, true)
+        .map_err(DiskError::from)
+        .and_then(crate::disk::DeleteRecoveryVersionIdentity::from_file_info)
+    else {
+        return None;
+    };
+    Some(expected)
+}
+
+// A metadata update may change the digest without changing a versioned
+// marker's ID. The reused null slot also needs a timestamp or a causal edge.
+pub(crate) fn purged_marker_generation<'a>(
+    purge: &'a DeleteRecoveryJournal,
+    creation: Uuid,
+    marker: &DeleteRecoveryVersionIdentity,
+) -> Option<&'a DeleteRecoveryVersionIdentity> {
+    let id = marker.version_id.unwrap_or_default();
+    purge.original_versions.iter().find(|v| {
+        v.version_id.unwrap_or_default() == id
+            && if id.is_nil() {
+                (v.deleted && (v.mod_time == marker.mod_time || purge.predecessors.contains(&creation)))
+                    || matches!((v.mod_time, marker.mod_time), (Some(next), Some(previous)) if next > previous)
+            } else {
+                v.deleted
+            }
+            && purges_generation(purge, v)
+    })
+}
+
+// A committed null replacement also proves that the intervening PUT
+// displaced the earlier marker. It is not a purge for rollback purposes.
+pub(crate) fn superseded_marker_generation<'a>(
+    decision: &'a DeleteRecoveryJournal,
+    creation: Uuid,
+    marker: &DeleteRecoveryVersionIdentity,
+) -> Option<&'a DeleteRecoveryVersionIdentity> {
+    purged_marker_generation(decision, creation, marker).or_else(|| {
+        if !marker.version_id.unwrap_or_default().is_nil() || decision.deleted_versions != [Uuid::nil()] {
+            return None;
+        }
+        let replacement = marker_identity(decision, decision.bucket_incarnation?)?;
+        decision.original_versions.iter().find(|v| {
+            !v.deleted
+                && v.version_id.unwrap_or_default().is_nil()
+                && matches!((marker.mod_time, v.mod_time, replacement.mod_time),
+                    (Some(old), Some(put), Some(next)) if old < put && put < next)
+        })
+    })
+}
+
+// A certified marker can be applied to its exact surviving history when
+// a subsequent decision removed its source. Never restore the deleted bytes.
+pub(crate) fn matches_purged_source(
+    creation: &DeleteRecoveryJournal,
+    purge: &DeleteRecoveryJournal,
+    live: &[DeleteRecoveryVersionIdentity],
+) -> bool {
+    let Some(incarnation) = creation.bucket_incarnation.filter(|id| !id.is_nil()) else { return false };
+    let Some((source, survivors)) = creation.original_versions.split_first() else { return false };
+    source.version_id.is_some_and(|id| !id.is_nil())
+        && !source.deleted
+        && !live.is_empty()
+        && live == survivors
+        && creation.protocol_version == purge.protocol_version
+        && creation.volume == purge.volume
+        && creation.object == purge.object
+        && creation.bucket_incarnation == purge.bucket_incarnation
+        && creation.transaction != purge.transaction
+        && !purge.transaction.is_nil()
+        && !creation.predecessors.contains(&purge.transaction)
+        && purges_generation(purge, source)
+        && marker_identity(creation, incarnation).is_some_and(|marker| {
+            marker
+                .version_id
+                .is_some_and(|m| !m.is_nil() && !purge.deleted_versions.contains(&m))
+                && purge.original_versions.contains(&marker)
+        })
+}
+
+// Require an explicit purge of a unique generation, including in a batch.
+pub(crate) fn purges_generation(journal: &DeleteRecoveryJournal, marker: &DeleteRecoveryVersionIdentity) -> bool {
+    let id = marker.version_id.unwrap_or_default();
+    journal.deleted_versions.contains(&id)
+        && journal
+            .requests
+            .iter()
+            .any(|r| !r.deleted && !r.mark_deleted && !r.tier_free_version() && r.version_id.unwrap_or_default() == id)
+        && journal.original_versions.contains(marker)
+        && journal
+            .original_versions
+            .iter()
+            .filter(|v| v.version_id.unwrap_or_default() == id)
+            .count()
+            == 1
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DeleteRecoveryAction {
     PublishCommit,
@@ -3618,9 +3789,21 @@ pub enum DeleteRecoveryAction {
     AdoptCommit {
         authority: Box<DeleteRecoveryJournal>,
     },
+    AdoptMarkerAfterPurge {
+        authority: Box<DeleteRecoveryJournal>,
+        purge: Box<DeleteRecoveryJournal>,
+    },
     AdoptHistoricalMarker {
         authority: Box<DeleteRecoveryJournal>,
         marker: DeleteRecoveryVersionIdentity,
+    },
+    /// Record completion without writing TARGET after a certified purge.
+    FinishSupersededMarker {
+        purge: Box<DeleteRecoveryJournal>,
+    },
+    /// A later quorum PUT superseded a null marker before local publication.
+    FinishReplacedMarker {
+        successor: DeleteRecoveryVersionIdentity,
     },
 }
 
@@ -3792,7 +3975,11 @@ impl DeleteRecoveryRpcOperation {
     pub fn max_wire_payload_bytes(&self) -> usize {
         match self {
             Self::SettleBounded(BoundedDeleteRecoverySettlement {
-                action: DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. },
+                action:
+                    DeleteRecoveryAction::AdoptCommit { .. }
+                    | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
+                    | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+                    | DeleteRecoveryAction::FinishSupersededMarker { .. },
                 ..
             })
             | Self::ApplyVersion { .. }
@@ -3801,7 +3988,11 @@ impl DeleteRecoveryRpcOperation {
             | Self::TryPublishPreparedBatch { .. }
             | Self::TryFinishAndFinalizePreparedBatch { .. }
             | Self::Settle {
-                action: DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. },
+                action:
+                    DeleteRecoveryAction::AdoptCommit { .. }
+                    | DeleteRecoveryAction::AdoptMarkerAfterPurge { .. }
+                    | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+                    | DeleteRecoveryAction::FinishSupersededMarker { .. },
                 ..
             } => rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES,
             _ => rustfs_protos::DELETE_RECOVERY_MAX_CONTROL_PAYLOAD_BYTES,
