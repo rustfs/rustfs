@@ -2659,20 +2659,20 @@ impl<R: AsyncRead + Unpin> futures::Stream for GetObjectChunkReaderStream<R> {
         let attribution_enabled = is_get_output_handoff_attribution_enabled();
         let poll_start = attribution_enabled.then(std::time::Instant::now);
 
-        if let Some(chunk) = this.primed_chunk.take() {
-            if let Some(chunk) = this.forward_chunk(chunk) {
-                if attribution_enabled {
-                    rustfs_io_metrics::record_get_object_reader_stream_poll(
-                        this.strategy,
-                        this.buffer_source,
-                        GET_READER_STREAM_POLL_READY_DATA,
-                        remaining_before,
-                        chunk.len(),
-                        poll_start.map_or(0.0, |start| start.elapsed().as_secs_f64()),
-                    );
-                }
-                return Poll::Ready(Some(Ok(chunk)));
+        if let Some(chunk) = this.primed_chunk.take()
+            && let Some(chunk) = this.forward_chunk(chunk)
+        {
+            if attribution_enabled {
+                rustfs_io_metrics::record_get_object_reader_stream_poll(
+                    this.strategy,
+                    this.buffer_source,
+                    GET_READER_STREAM_POLL_READY_DATA,
+                    remaining_before,
+                    chunk.len(),
+                    poll_start.map_or(0.0, |start| start.elapsed().as_secs_f64()),
+                );
             }
+            return Poll::Ready(Some(Ok(chunk)));
         }
 
         if this.reader.is_some() && (this.remaining == 0 || (this.remaining == 1 && this.held_last.is_some())) {
