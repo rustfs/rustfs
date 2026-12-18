@@ -10799,6 +10799,25 @@ mod crash_consistency {
         }
     }
 
+    // Completion detaches staging files into trash. Drain it before taking the
+    // first snapshot so the lookup must still preserve every file and directory.
+    async fn wait_for_completion_trash_cleanup(dirs: &[TempDir]) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for dir in dirs {
+                let trash = dir.path().join(crate::disk::RUSTFS_META_TMP_DELETED_BUCKET);
+                loop {
+                    let mut entries = std::fs::read_dir(&trash).expect("fixture trash directory");
+                    if entries.next().transpose().expect("fixture trash entry").is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await
+        .expect("multipart fixture trash cleanup");
+    }
+
     fn binding_inventory(dirs: &[TempDir]) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
         let mut result = std::collections::BTreeMap::new();
         for dir in dirs {
@@ -11098,6 +11117,7 @@ mod crash_consistency {
                 .await
                 .expect("versioned successor");
             }
+            wait_for_completion_trash_cleanup(&dirs).await;
             let before = binding_inventory(&dirs);
             let binding = store
                 .lookup_multipart_completion_binding(bucket, object, &upload, &opts)
@@ -11127,22 +11147,7 @@ mod crash_consistency {
         make_bucket_on_all(&disks, bucket).await;
         let (upload, parts) = stage_upload(&set, bucket, object, &payload(0x67)).await;
         complete(&set, bucket, object, &upload, parts).await.expect("real completion");
-        // Completion detaches staging files into trash. Let the disk workers remove them
-        // before injecting corruption so the lookup still has to preserve every path.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            for dir in &dirs {
-                let trash = dir.path().join(crate::disk::RUSTFS_META_TMP_DELETED_BUCKET);
-                loop {
-                    let mut entries = std::fs::read_dir(&trash).expect("fixture trash directory");
-                    if entries.next().transpose().expect("fixture trash entry").is_none() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-        })
-        .await
-        .expect("multipart fixture trash cleanup");
+        wait_for_completion_trash_cleanup(&dirs).await;
         let raw = disks[0]
             .read_all(bucket, &format!("{object}/xl.meta"))
             .await
@@ -11418,6 +11423,7 @@ mod crash_consistency {
         )
         .await
         .expect("unrelated latest successor");
+        wait_for_completion_trash_cleanup(&dirs).await;
         let before = binding_inventory(&dirs);
         assert!(
             set.lookup_recorded_multipart_completion(bucket, object, &upload, &opts)
