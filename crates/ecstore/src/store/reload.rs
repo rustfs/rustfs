@@ -1874,6 +1874,10 @@ impl ECStore {
             }
             let target_storage_class_arc = Arc::new(target_storage_class.clone());
 
+            // Old writers can retain their store across cutover. Do not trust
+            // positional read hints once a validated topology change starts.
+            self.ctx.mark_topology_reload_started();
+
             // Capture existing buckets BEFORE topology swap (propagating errors!) so every
             // existing bucket directory exists on newly added pools before traffic cutover.
             let existing_buckets = if mode == TopologyReloadMode::Expand {
@@ -2797,6 +2801,7 @@ mod tests {
                 let retry_attempts_hook = Arc::clone(&retry_attempts);
                 let first_retry_hook = Arc::clone(&first_retry_observed);
                 let _retry_hook = ScopedPoolMetaLockRetryHook::install(move |attempt| {
+                    assert!(store_hook.ctx.topology_reload_started(), "hints must be disabled before cutover");
                     retry_attempts_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if store_hook.pool_meta_save_gate.try_read().is_ok() {
                         free_flag_hook.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2840,6 +2845,7 @@ mod tests {
                 releaser.await.expect("shared holder task must finish");
 
                 assert_eq!(outcome.new_pool_count, 2);
+                assert!(outcome.store.ctx.topology_reload_started(), "the successor must inherit the reload latch");
                 assert_eq!(
                     retry_attempts.load(std::sync::atomic::Ordering::SeqCst),
                     1,

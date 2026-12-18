@@ -438,12 +438,13 @@ impl ShardBuf {
         }
     }
 
-    /// Extracts `range` as a zero-copy [`Bytes`] slice while keeping `self`
-    /// recyclable for subsequent stripes.
+    /// Extracts `range` as owned [`Bytes`] while keeping `self` recyclable for
+    /// subsequent stripes. Copy a small slice instead of retaining a frame or
+    /// transferring a scratch allocation that is more than twice its size.
     ///
-    /// - When backed by an attached `Bytes` frame (`InMemory` shard), returns
-    ///   `frame.slice(range)` in O(1) without touching `heap.buffer`.
-    /// - When backed by `heap.buffer` (`RemoteDisk` / local file shard), swaps
+    /// - An attached `Bytes` frame can be sliced without touching `heap.buffer`.
+    ///   Local disk frames already carry a permit for their backing read buffer.
+    /// - When sharing `heap.buffer` (`RemoteDisk` / local file shard), swaps
     ///   `heap.buffer` with a pooled `Vec<u8>` of matching capacity and wraps
     ///   the original `Vec<u8>` in a [`Bytes::from_owner`] handle that checks
     ///   it back into `ec_vec_pool()` once the HTTP socket finishes sending it.
@@ -457,10 +458,20 @@ impl ShardBuf {
             }
             return Bytes::new();
         }
+        let share_limit = range.len().saturating_mul(2);
         match &mut self.storage {
             Storage::Heap(heap) => {
                 if let Some(frame) = heap.frame.take() {
-                    return frame.slice(range);
+                    return if frame.len() > share_limit {
+                        Bytes::copy_from_slice(&frame[range])
+                    } else {
+                        frame.slice(range)
+                    };
+                }
+                if heap.buffer.capacity() > share_limit {
+                    let bytes = Bytes::copy_from_slice(&heap.buffer[range]);
+                    heap.buffer.clear();
+                    return bytes;
                 }
                 let pool = crate::erasure::codec::buffer_pool::ec_vec_pool();
                 let next_cap = heap.buffer.capacity().max(range.len());
@@ -954,10 +965,10 @@ mod tests {
         assert!(frame_buf.capacity() >= 32, "scratch Vec capacity must remain intact");
 
         let mut vec_buf = ShardBuf::with_heap_capacity(64 * 1024);
-        vec_buf.extend_from_slice(&[0x5Au8; 16 * 1024]);
+        vec_buf.resize(64 * 1024, 0x5A);
         let original_ptr = vec_buf[128..].as_ptr();
-        let owned = vec_buf.take_slice_as_bytes(128..1024);
-        assert_eq!(owned.len(), 896);
+        let owned = vec_buf.take_slice_as_bytes(128..64 * 1024);
+        assert_eq!(owned.len(), 64 * 1024 - 128);
         assert!(owned.iter().all(|&b| b == 0x5A));
         assert_eq!(owned.as_ptr(), original_ptr, "heap Vec slice must wrap original allocation without copy");
         assert!(vec_buf.is_empty(), "replacement heap buffer must start empty");
@@ -969,5 +980,27 @@ mod tests {
             vec_buf.take_slice_as_bytes(0..1).is_empty(),
             "out-of-bounds range must return empty Bytes"
         );
+    }
+
+    #[test]
+    fn take_slice_as_bytes_copies_small_ranges_without_replacing_scratch() {
+        let payload = vec![0x5a; 64 * 1024];
+        let mut heap = ShardBuf::from_vec(payload.clone());
+        let frame = Bytes::from(payload);
+        let mut framed = ShardBuf::with_heap_capacity(frame.len());
+        framed.append_verified(frame.clone());
+
+        let range = 128..144;
+        let heap_ptr = heap.as_ptr();
+        let heap_slice_ptr = heap[range.clone()].as_ptr();
+        let heap_bytes = heap.take_slice_as_bytes(range.clone());
+        let frame_bytes = framed.take_slice_as_bytes(range.clone());
+        assert_eq!(heap_bytes.as_ref(), &[0x5a; 16]);
+        assert_eq!(frame_bytes, heap_bytes);
+        assert_ne!(heap_bytes.as_ptr(), heap_slice_ptr, "small range must not pin the scratch allocation");
+        assert_ne!(frame_bytes.as_ptr(), frame[range].as_ptr(), "small range must not pin the frame");
+        assert!(heap.is_empty() && framed.is_empty());
+        heap.extend_from_slice(b"next stripe");
+        assert_eq!(heap.as_ptr(), heap_ptr, "the decoder must reuse the same scratch allocation");
     }
 }

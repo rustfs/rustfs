@@ -33,7 +33,11 @@ const DEFAULT_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE: bool = true;
 const POOL_LOCATION_HINT_SHARDS: usize = 16;
 const POOL_LOCATION_HINT_GENERATION_CAP: usize = 2048;
 
-pub(super) fn is_multipool_read_location_hint_enabled() -> bool {
+fn is_multipool_read_location_hint_enabled() -> bool {
+    // Case-insensitive Windows and macOS volumes can alias raw routes and fences.
+    if cfg!(any(windows, target_os = "macos")) {
+        return false;
+    }
     #[cfg(test)]
     {
         rustfs_utils::get_env_bool(
@@ -65,14 +69,65 @@ struct PoolLocationHintEntry {
     authority: PoolLocationHintAuthority,
 }
 
-type PoolLocationStoreMap = HashMap<Uuid, HashMap<String, HashMap<String, PoolLocationHintEntry>>>;
+type PoolLocationStoreMap<V> = HashMap<Uuid, HashMap<String, HashMap<String, V>>>;
 
 #[derive(Default)]
 struct PoolLocationHintShard {
-    active: PoolLocationStoreMap,
+    active: PoolLocationStoreMap<PoolLocationHintEntry>,
     active_count: usize,
-    previous: PoolLocationStoreMap,
-    local_generation: u64,
+    previous: PoolLocationStoreMap<PoolLocationHintEntry>,
+    unpublished_local_generations: PoolLocationStoreMap<u64>,
+    unpublished_local_count: usize,
+    next_local_generation: u64,
+}
+
+fn pool_location_map_get<'a, V>(
+    entries: &'a PoolLocationStoreMap<V>,
+    store_id: Uuid,
+    bucket: &str,
+    object: &str,
+) -> Option<&'a V> {
+    entries.get(&store_id)?.get(bucket)?.get(object)
+}
+
+impl PoolLocationHintShard {
+    fn local_generation(&self, store_id: Uuid, bucket: &str, object: &str) -> Option<u64> {
+        if let Some(entry) = pool_location_map_get(&self.active, store_id, bucket, object)
+            .or_else(|| pool_location_map_get(&self.previous, store_id, bucket, object))
+            && let PoolLocationHintAuthority::Local { generation } = entry.authority
+        {
+            return Some(generation);
+        }
+        pool_location_map_get(&self.unpublished_local_generations, store_id, bucket, object).copied()
+    }
+
+    fn reserve_local_generation(&mut self, store_id: Uuid, bucket: &str, object: &str) -> Option<u64> {
+        if let Some(generation) = self.local_generation(store_id, bucket, object) {
+            return Some(generation);
+        }
+        let generation = self.next_local_generation.checked_add(1)?;
+        self.next_local_generation = generation;
+        // Cold misses cannot evict published hints. Retired tokens are never
+        // reused, so a fill that outlives this rollover cannot publish.
+        if self.unpublished_local_count >= POOL_LOCATION_HINT_GENERATION_CAP {
+            self.unpublished_local_generations.clear();
+            self.unpublished_local_count = 0;
+        }
+        self.unpublished_local_generations
+            .entry(store_id)
+            .or_default()
+            .entry(bucket.to_owned())
+            .or_default()
+            .insert(object.to_owned(), generation);
+        self.unpublished_local_count += 1;
+        Some(generation)
+    }
+
+    fn remove_local_reservation(&mut self, store_id: Uuid, bucket: &str, object: &str) {
+        if remove_pool_location_hint_from_generation(&mut self.unpublished_local_generations, store_id, bucket, object) {
+            self.unpublished_local_count -= 1;
+        }
+    }
 }
 
 static POOL_LOCATION_HINT_CACHE: std::sync::LazyLock<[parking_lot::Mutex<PoolLocationHintShard>; POOL_LOCATION_HINT_SHARDS]> =
@@ -84,16 +139,15 @@ fn pool_location_hint_shard_idx(store_id: Uuid, bucket: &str, object: &str) -> u
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     store_id.hash(&mut hasher);
     bucket.hash(&mut hasher);
-    // Share invalidation with disk aliases without sharing their raw-key pool routes.
-    rustfs_utils::path::object_name_disk_identity(object).hash(&mut hasher);
+    object.hash(&mut hasher);
     let mask = (POOL_LOCATION_HINT_SHARDS as u64) - 1;
     usize::try_from(hasher.finish() & mask).unwrap_or(0)
 }
 
-fn current_local_pool_location_generation(store_id: Uuid, bucket: &str, object: &str) -> u64 {
+fn reserve_local_pool_location_generation(store_id: Uuid, bucket: &str, object: &str) -> Option<u64> {
     POOL_LOCATION_HINT_CACHE[pool_location_hint_shard_idx(store_id, bucket, object)]
         .lock()
-        .local_generation
+        .reserve_local_generation(store_id, bucket, object)
 }
 
 fn lookup_pool_location_hint_entry(
@@ -103,25 +157,10 @@ fn lookup_pool_location_hint_entry(
     authority: &PoolLocationHintAuthority,
 ) -> Option<usize> {
     let mut shard = POOL_LOCATION_HINT_CACHE[pool_location_hint_shard_idx(store_id, bucket, object)].lock();
-    if let PoolLocationHintAuthority::Local { generation } = authority
-        && shard.local_generation != *generation
-    {
-        return None;
-    }
-    if let Some(entry) = shard
-        .active
-        .get(&store_id)
-        .and_then(|b| b.get(bucket))
-        .and_then(|o| o.get(object))
-    {
+    if let Some(entry) = pool_location_map_get(&shard.active, store_id, bucket, object) {
         return (&entry.authority == authority).then_some(entry.pool_idx);
     }
-    let promoted = shard
-        .previous
-        .get(&store_id)
-        .and_then(|b| b.get(bucket))
-        .and_then(|o| o.get(object))
-        .cloned()?;
+    let promoted = pool_location_map_get(&shard.previous, store_id, bucket, object).cloned()?;
     if &promoted.authority != authority {
         return None;
     }
@@ -150,10 +189,11 @@ fn insert_pool_location_hint_entry(
 ) {
     let mut shard = POOL_LOCATION_HINT_CACHE[pool_location_hint_shard_idx(store_id, bucket, object)].lock();
     if let PoolLocationHintAuthority::Local { generation } = &authority
-        && shard.local_generation != *generation
+        && shard.local_generation(store_id, bucket, object) != Some(*generation)
     {
         return;
     }
+    shard.remove_local_reservation(store_id, bucket, object);
     let entry = PoolLocationHintEntry { pool_idx, authority };
     if let Some(existing) = shard
         .active
@@ -178,8 +218,8 @@ fn insert_pool_location_hint_entry(
     shard.active_count += 1;
 }
 
-fn remove_pool_location_hint_from_generation(
-    stores: &mut PoolLocationStoreMap,
+fn remove_pool_location_hint_from_generation<V>(
+    stores: &mut PoolLocationStoreMap<V>,
     store_id: Uuid,
     bucket: &str,
     object: &str,
@@ -202,7 +242,7 @@ fn remove_pool_location_hint_from_generation(
 
 fn remove_pool_location_hint_entry(store_id: Uuid, bucket: &str, object: &str) {
     let mut shard = POOL_LOCATION_HINT_CACHE[pool_location_hint_shard_idx(store_id, bucket, object)].lock();
-    shard.local_generation = shard.local_generation.saturating_add(1);
+    shard.remove_local_reservation(store_id, bucket, object);
     if remove_pool_location_hint_from_generation(&mut shard.active, store_id, bucket, object) {
         shard.active_count = shard.active_count.saturating_sub(1);
     }
@@ -212,12 +252,14 @@ fn remove_pool_location_hint_entry(store_id: Uuid, bucket: &str, object: &str) {
 pub(super) fn clear_pool_location_hints_for_store(store_id: Uuid) {
     for shard_lock in POOL_LOCATION_HINT_CACHE.iter() {
         let mut shard = shard_lock.lock();
-        shard.local_generation = shard.local_generation.saturating_add(1);
         if let Some(buckets) = shard.active.remove(&store_id) {
             let removed: usize = buckets.values().map(HashMap::len).sum();
             shard.active_count = shard.active_count.saturating_sub(removed);
         }
         shard.previous.remove(&store_id);
+        if let Some(buckets) = shard.unpublished_local_generations.remove(&store_id) {
+            shard.unpublished_local_count -= buckets.values().map(HashMap::len).sum::<usize>();
+        }
     }
 }
 
@@ -1455,46 +1497,79 @@ impl ECStore {
         Ok((metadata, winner_idx))
     }
 
+    pub(super) fn pool_location_hint_write_domain_is_shared(&self) -> bool {
+        let Some(fixed) = self.pools.first().and_then(|pool| pool.disk_set.first()) else {
+            return false;
+        };
+        // Each pool's sets use the same voter list. A proof from the fixed
+        // domain cannot authorize skipping a pool with different write voters.
+        self.pools.iter().all(|pool| {
+            pool.disk_set
+                .first()
+                .is_some_and(|set| rustfs_lock::distributed_lock::same_write_voters(&fixed.lockers, &set.lockers))
+        })
+    }
+
+    pub(super) fn pool_location_hints_enabled(&self) -> bool {
+        self.pools.len() > 1
+            && is_multipool_read_location_hint_enabled()
+            && !self.ctx.topology_reload_started()
+            && !self.ctx.lock_manager().is_disabled()
+    }
+
     async fn pool_location_hint_authority(
         &self,
         bucket: &str,
         object: &str,
         opts: &ObjectOptions,
     ) -> Option<PoolLocationHintAuthority> {
-        if self.pools.len() <= 1
-            || opts.bypass_read_metadata_caches
+        if opts.bypass_read_metadata_caches
             || opts.versioned
             || opts.version_suspended
             || opts.version_id.is_some()
             || is_meta_bucketname(bucket)
-            || self.ctx.lock_manager().is_disabled()
-            || !is_multipool_read_location_hint_enabled()
+            || !self.pool_location_hints_enabled()
         {
             return None;
         }
-        let authority = if self.ctx.is_dist_erasure().await {
+        let distributed_proof = if self.ctx.is_dist_erasure().await {
             opts.namespace_lock_fence.as_ref()?;
-            PoolLocationHintAuthority::Distributed(Arc::clone(opts.pool_location_fence_proof.as_ref()?))
+            let proof = opts.pool_location_fence_proof.as_ref()?;
+            if !self.pool_location_hint_write_domain_is_shared() {
+                return None;
+            }
+            Some(proof)
         } else {
             if !opts.metadata_cache_safe {
                 return None;
             }
-            PoolLocationHintAuthority::Local {
-                generation: current_local_pool_location_generation(self.id, bucket, object),
-            }
+            None
         };
         // Match the scanner's pool metadata -> rebalance metadata lock order.
-        let pool_meta = self.pool_meta.read().await;
-        if (0..self.pools.len()).any(|idx| pool_meta.is_suspended(idx)) {
-            return None;
+        {
+            let pool_meta = self.pool_meta.read().await;
+            if (0..self.pools.len()).any(|idx| pool_meta.is_suspended(idx)) {
+                return None;
+            }
+            let rebalance_meta = self.rebalance_meta.read().await;
+            if super::durable_scanner_data_movement_generation(&pool_meta, rebalance_meta.as_ref()) != 0 {
+                return None;
+            }
         }
-        let rebalance_meta = self.rebalance_meta.read().await;
-        (super::durable_scanner_data_movement_generation(&pool_meta, rebalance_meta.as_ref()) == 0
-            && !opts
+        if self.ctx.topology_reload_started()
+            || opts
                 .namespace_lock_fence
                 .as_ref()
-                .is_some_and(crate::object_api::NamespaceLockFence::is_lock_lost))
-        .then_some(authority)
+                .is_some_and(crate::object_api::NamespaceLockFence::is_lock_lost)
+        {
+            return None;
+        }
+        Some(match distributed_proof {
+            Some(proof) => PoolLocationHintAuthority::Distributed(Arc::clone(proof)),
+            None => PoolLocationHintAuthority::Local {
+                generation: reserve_local_pool_location_generation(self.id, bucket, object)?,
+            },
+        })
     }
 
     fn lookup_pool_location_hint(&self, bucket: &str, object: &str, authority: &PoolLocationHintAuthority) -> Option<usize> {
@@ -1505,18 +1580,14 @@ impl ECStore {
     }
 
     fn record_pool_location_hint(&self, bucket: &str, object: &str, pool_idx: usize, authority: PoolLocationHintAuthority) {
-        if self.pools.len() <= 1
-            || pool_idx >= self.pools.len()
-            || is_meta_bucketname(bucket)
-            || !is_multipool_read_location_hint_enabled()
-        {
+        if pool_idx >= self.pools.len() || is_meta_bucketname(bucket) || !self.pool_location_hints_enabled() {
             return;
         }
         insert_pool_location_hint_entry(self.id, bucket, object, pool_idx, authority);
     }
 
     pub(super) fn invalidate_pool_location_hint(&self, bucket: &str, object: &str) {
-        if self.pools.len() <= 1 || is_meta_bucketname(bucket) {
+        if is_meta_bucketname(bucket) || !self.pool_location_hints_enabled() {
             return;
         }
         remove_pool_location_hint_entry(self.id, bucket, object);
@@ -4157,6 +4228,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[serial_test::serial]
     fn multipool_location_hint_switch_defaults_on_and_honors_override() {
         temp_env::with_var(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, None::<&str>, || {
@@ -4170,29 +4242,67 @@ mod tests {
         });
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     #[serial_test::serial]
-    fn multipool_location_hint_disk_aliases_share_invalidation_not_routing() {
-        let store_id = Uuid::new_v4();
-        let bucket = "alias-hint-bucket";
-        let spelling = r"dir\object";
-        let alias = "dir/object";
-        let authority = PoolLocationHintAuthority::Local {
-            generation: current_local_pool_location_generation(store_id, bucket, spelling),
-        };
-        insert_pool_location_hint_entry(store_id, bucket, spelling, 0, authority.clone());
-        assert_eq!(lookup_pool_location_hint_entry(store_id, bucket, spelling, &authority), Some(0));
-        assert_eq!(lookup_pool_location_hint_entry(store_id, bucket, alias, &authority), None);
+    fn windows_and_macos_multipool_location_hint_stays_off_with_explicit_enable() {
+        temp_env::with_var(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, Some("true"), || {
+            assert!(!is_multipool_read_location_hint_enabled());
+        });
+    }
 
-        remove_pool_location_hint_entry(store_id, bucket, alias);
-        if cfg!(windows) {
-            assert_eq!(
-                lookup_pool_location_hint_entry(store_id, bucket, spelling, &authority),
-                None,
-                "a write through a disk alias must invalidate the old hint",
+    #[test]
+    #[serial_test::serial]
+    fn multipool_location_hint_invalidates_only_the_mutated_local_key() {
+        let store_id = Uuid::new_v4();
+        let bucket = "local-hint-bucket";
+        let changed = "changed-key";
+        let shard = pool_location_hint_shard_idx(store_id, bucket, changed);
+        let unchanged = (0..1024)
+            .map(|i| format!("unchanged-{i}"))
+            .find(|key| pool_location_hint_shard_idx(store_id, bucket, key) == shard)
+            .expect("two keys should land in the same shard");
+        let authority = |key| PoolLocationHintAuthority::Local {
+            generation: reserve_local_pool_location_generation(store_id, bucket, key).expect("reserve local hint generation"),
+        };
+        let old = authority(changed);
+        let other = authority(&unchanged);
+        insert_pool_location_hint_entry(store_id, bucket, changed, 0, old.clone());
+        insert_pool_location_hint_entry(store_id, bucket, &unchanged, 0, other.clone());
+
+        remove_pool_location_hint_entry(store_id, bucket, changed);
+        let fresh = authority(changed);
+        assert!(fresh != old, "a retired token must not be reused");
+        insert_pool_location_hint_entry(store_id, bucket, changed, 0, old.clone());
+        assert_eq!(lookup_pool_location_hint_entry(store_id, bucket, changed, &old), None);
+        assert_eq!(lookup_pool_location_hint_entry(store_id, bucket, &unchanged, &other), Some(0));
+        insert_pool_location_hint_entry(store_id, bucket, changed, 1, fresh.clone());
+        assert_eq!(lookup_pool_location_hint_entry(store_id, bucket, changed, &fresh), Some(1));
+
+        clear_pool_location_hints_for_store(store_id);
+    }
+
+    #[test]
+    fn multipool_location_hint_miss_reservations_are_bounded_and_not_reused() {
+        let store_id = Uuid::new_v4();
+        let bucket = "bounded-hint-bucket";
+        let mut shard = PoolLocationHintShard::default();
+        let old = shard
+            .reserve_local_generation(store_id, bucket, "first")
+            .expect("reserve first token");
+        for i in 0..POOL_LOCATION_HINT_GENERATION_CAP {
+            assert!(
+                shard
+                    .reserve_local_generation(store_id, bucket, &format!("miss-{i}"))
+                    .is_some()
             );
         }
-        remove_pool_location_hint_entry(store_id, bucket, spelling);
+        assert_eq!(shard.local_generation(store_id, bucket, "first"), None);
+        let fresh = shard
+            .reserve_local_generation(store_id, bucket, "first")
+            .expect("reserve replacement token");
+        assert_ne!(fresh, old, "eviction must not revive a retired token");
+        assert!(shard.unpublished_local_count <= POOL_LOCATION_HINT_GENERATION_CAP);
     }
 
     #[test]
@@ -4201,14 +4311,13 @@ mod tests {
         let store_id = Uuid::new_v4();
         let bucket = "retired-hint-bucket";
         let key = "retired-key";
+        let generation = reserve_local_pool_location_generation(store_id, bucket, key).expect("reserve hint generation");
         let slot = &POOL_LOCATION_HINT_CACHE[pool_location_hint_shard_idx(store_id, bucket, key)];
         {
             let mut shard = slot.lock();
             let entry = PoolLocationHintEntry {
                 pool_idx: 1,
-                authority: PoolLocationHintAuthority::Local {
-                    generation: shard.local_generation,
-                },
+                authority: PoolLocationHintAuthority::Local { generation },
             };
             let buckets = HashMap::from([(bucket.to_owned(), HashMap::from([(key.to_owned(), entry)]))]);
             shard.active.insert(store_id, buckets.clone());
@@ -4221,8 +4330,10 @@ mod tests {
         let shard = slot.lock();
         assert!(!shard.active.contains_key(&store_id));
         assert!(!shard.previous.contains_key(&store_id));
+        assert!(!shard.unpublished_local_generations.contains_key(&store_id));
     }
 
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[tokio::test]
     #[serial_test::serial]
     async fn multipool_location_hint_tracks_cross_pool_writes_deletes_and_pool_suspension() {
@@ -4338,11 +4449,47 @@ mod tests {
         );
         store.pool_meta.write().await.pools[1].decommission = None;
 
-        // DeleteObject across pools invalidates the hint and returns ObjectNotFound on subsequent GET/HEAD.
-        store
-            .delete_object(bucket, key, ObjectOptions::default())
+        // A delete that has not acquired the object write lock can race with a
+        // read that fills the hint. Invalidate that hint when the delete locks the key.
+        let barrier = crate::store::DeleteAfterObjectLockSnapshotBarrier::install(bucket);
+        let worker = Arc::clone(&store);
+        let deletion = tokio::spawn(async move {
+            worker
+                .delete_objects(
+                    bucket,
+                    vec![ObjectToDelete {
+                        object_name: key.to_owned(),
+                        ..Default::default()
+                    }],
+                    ObjectOptions::default(),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), barrier.wait_until_paused())
             .await
-            .expect("delete multipool object");
+            .expect("bulk delete must pause before acquiring the write lock");
+        store
+            .get_object_info(bucket, key, &ObjectOptions::default())
+            .await
+            .expect("HEAD can observe the old placement before the write lock");
+        let read_opts = ObjectOptions {
+            metadata_cache_safe: true,
+            ..Default::default()
+        };
+        let before_delete = store
+            .pool_location_hint_authority(bucket, key, &read_opts)
+            .await
+            .expect("local hint authority before bulk delete");
+        assert_eq!(store.lookup_pool_location_hint(bucket, key, &before_delete), Some(1));
+        barrier.release();
+        let (_, errors) = tokio::time::timeout(Duration::from_secs(15), deletion)
+            .await
+            .expect("bulk delete must finish")
+            .expect("bulk delete task must not panic");
+        assert!(errors.iter().all(Option::is_none), "bulk delete must succeed: {errors:?}");
+        assert_eq!(store.lookup_pool_location_hint(bucket, key, &before_delete), None);
+
+        // Subsequent GET/HEAD must resolve not found across the pools.
         let err = store
             .get_object_info(bucket, key, &ObjectOptions::default())
             .await
@@ -4400,6 +4547,125 @@ mod tests {
             "missing pool candidate must block caching a location hint"
         );
 
+        shutdown.cancel();
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn multipool_location_hint_retires_on_borrowed_self_copy() {
+        let (_dirs, store, shutdown) = setup_multi_pool_test_store("hint-self-copy", &[2, 2]).await;
+        let bucket = "hint-self-copy";
+        let key = "object.bin";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let mut source = store
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(b"copy source".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("seed an unversioned object");
+        source.metadata_only = true;
+        let guarded_read = ObjectOptions {
+            metadata_cache_safe: true,
+            ..Default::default()
+        };
+        store
+            .get_object_info(bucket, key, &ObjectOptions::default())
+            .await
+            .expect("fill the hint");
+        let before = store
+            .pool_location_hint_authority(bucket, key, &guarded_read)
+            .await
+            .expect("local hint authority");
+        assert!(store.lookup_pool_location_hint(bucket, key, &before).is_some());
+
+        let lock = store.new_ns_lock(bucket, key).await.expect("fixed namespace");
+        let guard = crate::object_api::WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .expect("borrow the same-key write lock as the S3 handler does");
+        let mut dst = ObjectOptions::default();
+        dst.add_write_commit_guard(&guard);
+        store
+            .handle_copy_object(bucket, key, bucket, key, &mut source, &ObjectOptions::default(), &dst)
+            .await
+            .expect("commit metadata-only self-copy under the borrowed lock");
+        assert_eq!(store.lookup_pool_location_hint(bucket, key, &before), None);
+        shutdown.cancel();
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn multipool_location_hint_bypasses_warm_entry_after_reload_starts() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (_dirs, store, shutdown) = setup_multi_pool_test_store("hint-reload", &[2, 2]).await;
+        let bucket = "hint-reload";
+        let key = "object.bin";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let initial = OffsetDateTime::UNIX_EPOCH + TimeDuration::days(1);
+        store.pools[0]
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(b"old pool".to_vec()),
+                &ObjectOptions {
+                    mod_time: Some(initial),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed the first pool");
+        let mut fenced = ObjectOptions::default();
+        let _guard = store
+            .acquire_object_read_lock_if_needed("reload_hint_test", bucket, key, &mut fenced)
+            .await
+            .expect("hold the fixed read lock");
+        store.get_object_info(bucket, key, &fenced).await.expect("fill the hint");
+        let authority = store
+            .pool_location_hint_authority(bucket, key, &fenced)
+            .await
+            .expect("warm authority");
+        assert_eq!(store.lookup_pool_location_hint(bucket, key, &authority), Some(0));
+
+        store.ctx.mark_topology_reload_started();
+        let updated = store.pools[1]
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(b"late publication".to_vec()),
+                &ObjectOptions {
+                    no_lock: true,
+                    mod_time: Some(initial + TimeDuration::seconds(1)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("publish without retiring the warmed location");
+        let head = store
+            .get_object_info(bucket, key, &fenced)
+            .await
+            .expect("HEAD resolves all pools");
+        assert_eq!(head.etag, updated.etag);
+        let mut get = store
+            .prepare_get_object_reader(bucket, key, None, http::HeaderMap::new(), &fenced)
+            .await
+            .expect("prepare the newest object")
+            .into_reader()
+            .await
+            .expect("open the other pool");
+        let mut body = Vec::new();
+        get.stream.read_to_end(&mut body).await.expect("read the newest data");
+        assert_eq!(body, b"late publication");
         shutdown.cancel();
     }
 }

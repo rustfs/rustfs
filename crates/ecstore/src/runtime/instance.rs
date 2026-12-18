@@ -314,6 +314,9 @@ pub struct InstanceContext {
     endpoints: ArcSwapOption<EndpointServerPools>,
     /// Monotonic topology generation counter incremented on each live hot-reload.
     topology_generation: AtomicU64,
+    /// Latched before staging a validated reload. The old and new stores can
+    /// overlap, so neither may use positional pool hints until restart.
+    topology_reload_started: AtomicBool,
     /// Monotonic watch channel broadcasting live topology hot-reload generations
     /// so long-lived background tasks (such as the data scanner) wake immediately
     /// and rebind onto the newly published `ECStore` generation.
@@ -593,6 +596,7 @@ impl InstanceContext {
             deployment_id: OnceLock::new(),
             endpoints: ArcSwapOption::empty(),
             topology_generation: AtomicU64::new(0),
+            topology_reload_started: AtomicBool::new(false),
             topology_generation_tx: tokio::sync::watch::channel(0).0,
             stores: Box::new(StoreBindings {
                 live_store: std::sync::RwLock::new(std::sync::Weak::new()),
@@ -1159,6 +1163,14 @@ impl InstanceContext {
     /// Current topology reload generation (0 at initial boot, incremented per hot-reload).
     pub fn topology_generation(&self) -> u64 {
         self.topology_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_topology_reload_started(&self) {
+        self.topology_reload_started.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn topology_reload_started(&self) -> bool {
+        self.topology_reload_started.load(Ordering::Acquire)
     }
 
     /// Subscribe to monotonic topology hot-reload generation updates for this instance.

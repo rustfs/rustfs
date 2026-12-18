@@ -4026,13 +4026,13 @@ impl ECStore {
         let distributed_cache_proof =
             crate::set_disk::is_get_object_metadata_cache_distributed_proof_enabled() && is_dist_erasure;
         let distributed_pool_hint_proof = is_dist_erasure
-            && !self.single_pool()
-            && super::rebalance::is_multipool_read_location_hint_enabled()
-            && !self.ctx.lock_manager().is_disabled()
+            && !opts.bypass_read_metadata_caches
             && !opts.versioned
             && !opts.version_suspended
             && opts.version_id.is_none()
-            && !is_meta_bucketname(bucket);
+            && !is_meta_bucketname(bucket)
+            && self.pool_location_hints_enabled()
+            && self.pool_location_hint_write_domain_is_shared();
         let result = if distributed_cache_proof || distributed_pool_hint_proof {
             ns_lock.get_read_lock_with_cache_fence(timeout).await
         } else {
@@ -4282,7 +4282,9 @@ impl ECStore {
                     .await?,
             ),
         };
+        self.invalidate_pool_location_hint(bucket, target_object);
         let result = operation(opts).await;
+        self.invalidate_pool_location_hint(bucket, target_object);
         drop(capacity_guard);
         drop(guard);
         result
@@ -7216,10 +7218,6 @@ impl ECStore {
                 v
             })
             .collect();
-        for obj in &objects {
-            self.invalidate_pool_location_hint(bucket, &obj.object_name);
-        }
-
         let mut opts = opts;
         opts.conditional_delete_generations = None;
         opts.tier_delete_journal_api = tier_journal_api;
@@ -7398,6 +7396,11 @@ impl ECStore {
         }
         let _object_lock_guards = Arc::new(object_lock_guards);
         opts.delete_mutation_owner = Some(Arc::new((opts.delete_mutation_owner.take(), _object_lock_guards.clone())));
+        for (object, error) in objects.iter().zip(&del_errs) {
+            if error.is_none() {
+                self.invalidate_pool_location_hint(bucket, &object.object_name);
+            }
+        }
         #[cfg(any(test, feature = "test-util"))]
         if !_object_lock_guards.is_empty() {
             notify_delete_namespace_acquired(bucket);
@@ -16587,20 +16590,23 @@ mod tests {
         (dirs, store)
     }
 
-    async fn multipool_hint_read_versions(store: &ECStore, bucket: &str, key: &str, opts: &ObjectOptions) -> u64 {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    async fn multipool_hint_read_versions(store: &ECStore, bucket: &str, key: &str, opts: &ObjectOptions) -> [u64; 2] {
         let calls = disk_call_counters::observe(key);
         let (_, head_pool) = store
             .get_latest_object_info_with_idx(bucket, key, opts)
             .await
             .expect("resolve HEAD");
+        let head_reads = calls.total(disk_call_counters::KIND_READ_VERSION);
         let (_, get_pool) = store
             .prepare_latest_object_metadata_with_idx(bucket, key, opts)
             .await
             .expect("resolve GET");
         assert_eq!((head_pool, get_pool), (0, 0));
-        calls.total(disk_call_counters::KIND_READ_VERSION)
+        [head_reads, calls.total(disk_call_counters::KIND_READ_VERSION) - head_reads]
     }
 
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[tokio::test]
     #[serial_test::serial(body_cache_hook)]
     async fn distributed_multipool_location_hint_falls_back_on_missing_lost_or_advanced_proof() {
@@ -16643,20 +16649,38 @@ mod tests {
             .clone()
             .expect("read quorum gave a location proof");
         fenced.metadata_cache_fence_proof = None;
-        let fanout = multipool_hint_read_versions(&reader, bucket, key, &fenced).await;
-        let hit = multipool_hint_read_versions(&reader, bucket, key, &fenced).await;
-        assert!(hit > 0 && hit < fanout, "the same live proof must skip the other pool: {hit} vs {fanout}");
-
         let missing = ObjectOptions {
             pool_location_fence_proof: None,
             ..fenced.clone()
         };
-        assert!(multipool_hint_read_versions(&reader, bucket, key, &missing).await > hit);
+        let fanout = multipool_hint_read_versions(&reader, bucket, key, &missing).await;
+        reader
+            .get_latest_object_info_with_idx(bucket, key, &fenced)
+            .await
+            .expect("warm the hint with a live proof");
+        let hit = multipool_hint_read_versions(&reader, bucket, key, &fenced).await;
+        for (hit, fanout) in hit.into_iter().zip(fanout) {
+            assert!(hit > 0 && hit < fanout, "the same live proof must skip the other pool: {hit} vs {fanout}");
+        }
+
+        for (reads, hit) in multipool_hint_read_versions(&reader, bucket, key, &missing)
+            .await
+            .into_iter()
+            .zip(hit)
+        {
+            assert!(reads > hit, "missing proof must force full resolution");
+        }
         let lost = ObjectOptions {
             namespace_lock_fence: Some(NamespaceLockFence::lost_for_test()),
             ..fenced
         };
-        assert!(multipool_hint_read_versions(&reader, bucket, key, &lost).await > hit);
+        for (reads, hit) in multipool_hint_read_versions(&reader, bucket, key, &lost)
+            .await
+            .into_iter()
+            .zip(hit)
+        {
+            assert!(reads > hit, "lost fence must force full resolution");
+        }
         drop(read_guard);
 
         let target = peer.pools[1].get_disks_by_key(key);
@@ -16701,6 +16725,67 @@ mod tests {
         get.stream.read_to_end(&mut body).await.expect("read peer publication");
         assert_eq!(body, b"newer peer pool");
         drop(next_guard);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn distributed_multipool_location_hint_rejects_distinct_write_voters() {
+        let (_dirs, store) = store_with_lock_domains("disjoint").await;
+        let bucket = "disjoint-location-hint";
+        let key = "peer-publication.bin";
+        store
+            .handle_make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create the bucket in both pools");
+        let base_time = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+        let write_opts = |seconds| ObjectOptions {
+            mod_time: Some(base_time + time::Duration::seconds(seconds)),
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        store.pools[0]
+            .put_object(bucket, key, &mut PutObjReader::from_vec(b"old pool".to_vec()), &write_opts(0))
+            .await
+            .expect("seed the previously selected pool");
+        store.ctx.update_erasure_type(SetupType::DistErasure).await;
+
+        let mut fenced = ObjectOptions {
+            no_lock: true,
+            ..Default::default()
+        };
+        let fixed = store.new_ns_lock(bucket, key).await.expect("fixed namespace");
+        let read_guard = fixed
+            .get_read_lock_with_cache_fence(get_lock_acquire_timeout())
+            .await
+            .expect("capture a proof from the fixed domain");
+        fenced.add_pool_location_read_guard(&read_guard);
+        assert!(fenced.pool_location_fence_proof.is_some(), "the fixed voters alone can produce a proof");
+        store
+            .get_object_info(bucket, key, &fenced)
+            .await
+            .expect("read the initial location");
+
+        let latest = store.pools[1]
+            .put_object(bucket, key, &mut PutObjReader::from_vec(b"new pool".to_vec()), &write_opts(1))
+            .await
+            .expect("publish under the disjoint write voters without changing the fixed proof");
+        let head = store
+            .get_object_info(bucket, key, &fenced)
+            .await
+            .expect("HEAD resolves all pools");
+        assert_eq!(head.etag, latest.etag);
+        let mut reader = store
+            .prepare_get_object_reader(bucket, key, None, HeaderMap::new(), &fenced)
+            .await
+            .expect("GET resolves all pools")
+            .into_reader()
+            .await
+            .expect("open the new pool's object");
+        let mut body = Vec::new();
+        reader.stream.read_to_end(&mut body).await.expect("read latest data");
+        assert_eq!(body, b"new pool");
+        drop(read_guard);
     }
 
     #[tokio::test]
