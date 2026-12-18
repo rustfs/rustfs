@@ -1199,23 +1199,6 @@ pub(super) fn build_ann_with_kinds<'a>(
         let target_ann_kind = plan.vector_index_kind();
         let old_indices = dataset.load_indices().await?;
         let refresh_threshold = ANN_MIN_ROWS.max(rows.div_ceil(5));
-        let build_keys = if plan.build_key_btree {
-            if index_needs_refresh(&dataset, &old_indices, KEY_BTREE_INDEX_NAME, refresh_threshold).await? {
-                crate::table_catalog::record_vector_index_build_eligibility(
-                    VectorIndexKind::KeyBtree,
-                    VectorIndexBuildEligibility::Eligible,
-                );
-                true
-            } else {
-                crate::table_catalog::record_vector_index_build_eligibility(
-                    VectorIndexKind::KeyBtree,
-                    VectorIndexBuildEligibility::AlreadyCovered,
-                );
-                false
-            }
-        } else {
-            false
-        };
         let build_vectors =
             if !index_needs_refresh(&dataset, &old_indices, super::files::ANN_INDEX_NAME, refresh_threshold).await? {
                 control.record_index_build_eligibility(target_ann_kind, VectorIndexBuildEligibility::AlreadyCovered);
@@ -1227,9 +1210,27 @@ pub(super) fn build_ann_with_kinds<'a>(
                 control.record_index_build_eligibility(target_ann_kind, VectorIndexBuildEligibility::Eligible);
                 true
             };
-        if !build_vectors && build_keys {
-            control.record_index_build_eligibility(VectorIndexKind::KeyBtree, VectorIndexBuildEligibility::Eligible);
-        }
+        let build_keys = if plan.build_key_btree {
+            if index_needs_refresh(&dataset, &old_indices, KEY_BTREE_INDEX_NAME, refresh_threshold).await? {
+                if !build_vectors {
+                    control.record_index_build_eligibility(VectorIndexKind::KeyBtree, VectorIndexBuildEligibility::Eligible);
+                } else {
+                    crate::table_catalog::record_vector_index_build_eligibility(
+                        VectorIndexKind::KeyBtree,
+                        VectorIndexBuildEligibility::Eligible,
+                    );
+                }
+                true
+            } else {
+                crate::table_catalog::record_vector_index_build_eligibility(
+                    VectorIndexKind::KeyBtree,
+                    VectorIndexBuildEligibility::AlreadyCovered,
+                );
+                false
+            }
+        } else {
+            false
+        };
         if !build_vectors && !build_keys {
             return Ok(None);
         }
@@ -1917,5 +1918,111 @@ mod unit_tests {
         .unwrap();
         assert_eq!(invalid_part_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
         assert_eq!(invalid_part_obs.fallback_reason, VectorQueryFallbackReason::InvalidIndexPartitions);
+    }
+
+    #[tokio::test]
+    async fn build_ann_with_kinds_emits_key_btree_eligibility_once_when_vectors_skipped() {
+        use crate::table_catalog::{
+            METRIC_VECTOR_INDEX_BUILD_ELIGIBILITY_TOTAL, VectorIndexBuildEligibility, VectorIndexKind, VectorMaintenanceBudgets,
+            VectorMaintenanceControl, VectorMaintenanceRuntimeConfig,
+        };
+        use lance::deps::arrow_array::RecordBatchIterator;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let mut spec = test_spec(&[]);
+        spec.distance_metric = VectorDistanceMetric::Cosine;
+
+        // 10,000 rows (>= KEY_BTREE_MIN_ROWS) where row 0 is subnormal (norm^2 < 1e-30),
+        // making cosine ANN numeric-ineligible (`!build_vectors`) while `build_keys` is true.
+        let rows: Vec<_> = (0..KEY_BTREE_MIN_ROWS)
+            .map(|i| VectorRecord {
+                key: format!("key-{i:05}"),
+                data: if i == 0 {
+                    vec![1e-20, 0.0, 0.0]
+                } else {
+                    vec![1.0, (i % 17) as f32 * 0.01, 0.25]
+                },
+                metadata: None,
+            })
+            .collect();
+        let batch = record_batch(&rows, &spec).unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let dir = tempfile::tempdir().unwrap();
+        let dataset = Dataset::write(reader, dir.path().join("btree_only.lance").to_str().unwrap(), None)
+            .await
+            .unwrap();
+        let handler = dataset.commit_handler().clone();
+
+        let budgets = VectorMaintenanceBudgets::new(&VectorMaintenanceRuntimeConfig::default(), None).unwrap();
+        let control = VectorMaintenanceControl::new(
+            CancellationToken::new(),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            budgets.clone(),
+        );
+
+        let (committed, built_kinds) = build_ann_with_kinds(Arc::new(dataset), &spec, handler.clone(), &control)
+            .await
+            .unwrap()
+            .expect("key_btree build must execute when >= 10,000 rows even if cosine ANN is skipped");
+        assert_eq!(built_kinds, vec![VectorIndexKind::KeyBtree]);
+        assert_eq!(
+            control.telemetry().snapshot().index_eligibility,
+            Some((VectorIndexKind::KeyBtree, VectorIndexBuildEligibility::Eligible)),
+            "control diagnostic telemetry must record KeyBtree Eligible when !build_vectors && build_keys"
+        );
+
+        let counter_delta =
+            |entries: &[(metrics_util::CompositeKey, Option<_>, Option<_>, DebugValue)], index_kind: &str, status: &str| -> u64 {
+                entries
+                    .iter()
+                    .find_map(|(ck, _, _, val)| {
+                        if ck.key().name() != METRIC_VECTOR_INDEX_BUILD_ELIGIBILITY_TOTAL {
+                            return None;
+                        }
+                        let labels: Vec<(&str, &str)> = ck.key().labels().map(|l| (l.key(), l.value())).collect();
+                        if labels.contains(&("index_kind", index_kind))
+                            && labels.contains(&("status", status))
+                            && let DebugValue::Counter(v) = val
+                        {
+                            return Some(*v);
+                        }
+                        None
+                    })
+                    .unwrap_or(0)
+            };
+
+        let first_pass_metrics = snapshotter.snapshot().into_vec();
+        assert_eq!(
+            counter_delta(&first_pass_metrics, "key_btree", "eligible"),
+            1,
+            "key_btree eligible counter must increment exactly once (no double-count)"
+        );
+        assert_eq!(counter_delta(&first_pass_metrics, "ivf_flat", "numeric_ineligible"), 1);
+
+        // Second pass: key_btree is now covered (`!build_vectors && !build_keys`).
+        let control_2 = VectorMaintenanceControl::new(
+            CancellationToken::new(),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            budgets,
+        );
+        let second_outcome = build_ann_with_kinds(Arc::new(committed), &spec, handler, &control_2)
+            .await
+            .unwrap();
+        assert!(second_outcome.is_none());
+        assert_eq!(
+            control_2.telemetry().snapshot().index_eligibility,
+            Some((VectorIndexKind::IvfFlat, VectorIndexBuildEligibility::NumericIneligible))
+        );
+        let second_pass_metrics = snapshotter.snapshot().into_vec();
+        assert_eq!(counter_delta(&second_pass_metrics, "key_btree", "eligible"), 0);
+        assert_eq!(counter_delta(&second_pass_metrics, "key_btree", "already_covered"), 1);
+        assert_eq!(counter_delta(&second_pass_metrics, "ivf_flat", "numeric_ineligible"), 1);
     }
 }
