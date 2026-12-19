@@ -2906,6 +2906,22 @@ impl LocalDisk {
             {
                 return Err(DiskError::OutdatedXLMeta);
             }
+            // A marker has no data directory of its own. Only a certified
+            // split peer can identify the residual shard beside that marker.
+            if let [origin] = authority.original_versions.as_slice()
+                && !origin.deleted
+                && authority.matches_split_peer(&journal.original_versions)
+            {
+                let dir = origin.data_dir.ok_or(DiskError::OutdatedXLMeta)?;
+                if dir.is_nil() || dir == transaction || authority.data_dirs != [dir] || !journal.data_dirs.is_empty() {
+                    return Err(DiskError::OutdatedXLMeta);
+                }
+                let entries = self.list_dir("", volume, &format!("{object}/{dir}"), 2).await?;
+                if entries != ["part.1"] {
+                    return Err(DiskError::OutdatedXLMeta);
+                }
+                journal.data_dirs.push(dir);
+            }
             journal.original_versions.clone_from(&authority.original_versions);
             journal.deleted_versions.clone_from(&authority.deleted_versions);
         }

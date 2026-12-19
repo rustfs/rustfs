@@ -14765,12 +14765,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             self.get_object_info_fileinfo_and_quorum(bucket, object, &opts).await;
         // A failed read cannot authorize mutation. Only a complete, locked
         // inventory can supply a source for the normal delete transaction.
-        let historical_delete = if matches!(
+        let (historical_delete, split_proof) = if matches!(
             gerr,
             Some(StorageError::MetadataGenerationSplit | StorageError::InsufficientReadQuorum(_, _))
         ) && Self::unqualified_residue_delete(bucket, &opts)
             && transaction_guard.is_some()
-            && let Some(source) = self
+            && let Some((source, proof)) = self
                 .historical_delete_source(bucket, object, &opts, matches!(gerr, Some(StorageError::MetadataGenerationSplit)))
                 .boxed()
                 .await
@@ -14779,9 +14779,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             goi = ObjectInfo::from_file_info(&source, bucket, object, false);
             authoritative_file_info = source;
             gerr = None;
-            true
+            (true, proof)
         } else {
-            false
+            (false, None)
         };
         // A quorum-resolved marker returns not-found with a populated name.
         // Only missing metadata needs recovery; unrelated legacy residue or
@@ -15087,6 +15087,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         };
 
         dfi.set_tier_free_version_id(&find_vid.to_string());
+        if let Some(proof) = split_proof {
+            insert_str(&mut dfi.metadata, crate::disk::SPLIT_DELETE_PROOF, proof);
+        }
 
         if let Some(incarnation) = opts.expected_bucket_incarnation_id {
             dfi.set_delete_marker_incarnation(incarnation);

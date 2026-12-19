@@ -3369,7 +3369,49 @@ pub struct DeleteRecoveryJournal {
     pub predecessors: Vec<Uuid>,
 }
 
+pub(crate) const SPLIT_DELETE_PROOF: &str = "split-delete-proof";
+
+/// Bind the two exact generations admitted under the same namespace lock.
+/// The journal already persists the delete request on every prepared drive.
+pub(crate) fn split_delete_proof(live: &DeleteRecoveryVersionIdentity, marker: &DeleteRecoveryVersionIdentity) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(live.metadata_digest)
+        .chain_update(marker.metadata_digest)
+        .finalize();
+    hex_simd::encode_to_string(digest, hex_simd::AsciiCase::Lower)
+}
+
 impl DeleteRecoveryJournal {
+    pub(crate) fn matches_split_peer(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
+        let ([request], [original], [other]) = (self.requests.as_slice(), self.original_versions.as_slice(), current) else {
+            return false;
+        };
+        if request.version_id.is_some()
+            || request.deleted
+            || request.mark_deleted
+            || request.tier_free_version()
+            || self.target_digest.is_some()
+            || self.deleted_versions != [Uuid::nil()]
+            || self.bucket_incarnation.is_none_or(|id| id.is_nil())
+            || original.deleted == other.deleted
+            || original.version_id.is_some()
+            || other.version_id.is_some()
+        {
+            return false;
+        }
+        let (live, marker) = if original.deleted {
+            (other, original)
+        } else {
+            (original, other)
+        };
+        live.data_dir.is_some()
+            && marker.data_dir.is_none()
+            && live.mod_time.zip(marker.mod_time).is_some_and(|(a, b)| a < b)
+            && rustfs_utils::http::metadata_compat::get_consistent_str(&request.metadata, SPLIT_DELETE_PROOF)
+                .is_some_and(|proof| proof == split_delete_proof(live, marker))
+    }
+
     fn is_superseded_null_generation(local: &DeleteRecoveryVersionIdentity, original: &DeleteRecoveryVersionIdentity) -> bool {
         local.version_id.is_none_or(|id| id.is_nil())
             && original.version_id.is_none_or(|id| id.is_nil())
@@ -3399,6 +3441,11 @@ impl DeleteRecoveryJournal {
     pub(crate) fn matches_adoption_source(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
         if self.requests.is_empty() {
             return false;
+        }
+        if self.requests.len() == 1
+            && rustfs_utils::http::metadata_compat::contains_key_str(&self.requests[0].metadata, SPLIT_DELETE_PROOF)
+        {
+            return current == self.original_versions || self.matches_split_peer(current);
         }
         let mut originals = std::collections::HashMap::with_capacity(self.original_versions.len());
         for version in &self.original_versions {
@@ -3556,6 +3603,9 @@ impl DeleteRecoveryJournal {
                 != authority.deleted_versions.iter().collect::<std::collections::HashSet<_>>()
         {
             return false;
+        }
+        if authority.matches_split_peer(&self.original_versions) {
+            return true;
         }
         let sources: std::collections::HashMap<_, _> = self
             .original_versions
