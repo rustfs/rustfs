@@ -1909,8 +1909,6 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                     let slot_live = crate::runtime_sources::ServerContextSlot::new();
                     assert!(slot_live.install(fixture.app.clone()));
                     fixture.service.server = slot_live.clone();
-                    let shutdown_live = CancellationToken::new();
-                    let runtime_live = spawn(slot_live.clone(), None, &shutdown_live);
 
                     let direct_id = populate_and_age_index(&fixture, "reclaim.direct").await;
                     let usage_direct = observed_bucket_accounted_usage(&fixture.app, &bucket).await;
@@ -1921,7 +1919,8 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                         "immediate quota overlay must reflect exact populated index usage"
                     );
 
-                    // Commit DeleteIndex; schedule_deleted_index notifies the live background worker immediately.
+                    // Bind the queue after fixture writes so discovery cannot race a changing catalog head.
+                    let mut live = build_scheduler(fixture.app.clone(), 16, Some(slot_live.text_build_requests.clone())).await;
                     fixture
                         .execute(Request::DeleteIndex(
                             serde_json::from_value(json!({
@@ -1932,6 +1931,14 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                         ))
                         .await
                         .unwrap();
+
+                    // Prove the notification starts work before either scheduler can discover the deletion.
+                    let shutdown_live = CancellationToken::new();
+                    assert_eq!(live.start_ready(&shutdown_live).await.unwrap(), 1);
+                    let defaults = VectorMaintenanceRuntimeConfig::default();
+                    let runtime_live = CatalogBackgroundTask::start_fallible(&shutdown_live, move |cancellation| {
+                        run_vector(live, slot_live, defaults.discovery_interval, defaults.pass_admission_budget, cancellation)
+                    });
 
                     // Race a duplicate scheduler concurrently against the live background worker.
                     let mut duplicate_scheduler = build_scheduler(fixture.app.clone(), 16, None).await;

@@ -523,11 +523,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         std::fs::write(&config_file, format!("RUSTFS_VOLUMES=\"{pool1_spec}\"\n"))
             .expect("update env config file for decommission removal");
 
-        let (status, dec_preflight) =
-            signed_json_post(&client, &endpoint, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
-        assert_eq!(status, StatusCode::OK, "decommission preflight failed: {dec_preflight}");
-        assert_eq!(dec_preflight["ready"], true, "decommission preflight should pass: {dec_preflight}");
-        assert_eq!(dec_preflight["readyForHotReload"], true);
+        assert_decommission_preflight(&client, &endpoint, deadline).await;
 
         let (status, retired) = signed_json_post(
             &client,
@@ -1098,10 +1094,7 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
 
         std::fs::write(&config_file, format!("RUSTFS_VOLUMES=\"{pool1_spec} {pool2_spec}\"\n"))
             .expect("write 3->2 decommission config");
-        let (status, pf_3_to_2) =
-            signed_json_post(&client, &endpoint, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(pf_3_to_2["ready"], true, "3->2 preflight failed: {pf_3_to_2}");
+        assert_decommission_preflight(&client, &endpoint, deadline).await;
 
         let (status, ex_3_to_2) = signed_json_post(
             &client,
@@ -1158,4 +1151,25 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
 
         server.shutdown().await;
     });
+}
+
+async fn assert_decommission_preflight(client: &Client, endpoint: &str, deadline: Instant) {
+    loop {
+        let (status, report) =
+            signed_json_post(client, endpoint, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "decommission preflight failed: {report}");
+        // Completion is persisted before the worker releases its canceler. Only that drain may still block reload.
+        if let Some([error]) = report["errors"].as_array().map(Vec::as_slice)
+            && error
+                .as_str()
+                .is_some_and(|message| message.starts_with("a pool decommission drain is actively running"))
+        {
+            assert!(Instant::now() < deadline, "decommission worker did not stop: {report}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        assert_eq!(report["ready"], true, "decommission preflight should pass: {report}");
+        assert_eq!(report["readyForHotReload"], true, "hot reload should be ready: {report}");
+        return;
+    }
 }
