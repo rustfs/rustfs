@@ -716,6 +716,7 @@ fn cross_node_pagination_survives_continuous_overwrites_and_deletes_then_reclaim
                 // Restart background worker (with performance optimization still disabled) so startup sweep reclaims expired history, orphans, and sessions.
                 let shutdown = CancellationToken::new();
                 let runtime = spawn(slot_b.clone(), None, &shutdown);
+                let mut last_unavailable = None;
                 let reclaim_wait = timeout(TokioDuration::from_secs(60), async {
                     loop {
                         let mut all_gone = true;
@@ -736,17 +737,25 @@ fn cross_node_pagination_survives_continuous_overwrites_and_deletes_then_reclaim
                                 Instant::now() + TokioDuration::from_secs(10),
                                 NonZeroUsize::new(128).unwrap(),
                             );
-                            let (poll_jobs, _) = catalog
+                            match catalog
                                 .list_vector_maintenance_jobs(&identity, None, NonZeroU16::new(64).unwrap(), &poll_budget)
                                 .await
-                                .unwrap()
-                                .into_parts();
-                            if !poll_jobs.is_empty()
-                                && poll_jobs
-                                    .iter()
-                                    .all(|j| *j.job().state() == VectorMaintenanceJobState::Succeeded)
                             {
-                                break;
+                                Ok(page) => {
+                                    last_unavailable = None;
+                                    let (jobs, next) = page.into_parts();
+                                    if next.is_none()
+                                        && !jobs.is_empty()
+                                        && jobs
+                                            .iter()
+                                            .all(|job| *job.job().state() == VectorMaintenanceJobState::Succeeded)
+                                    {
+                                        return Ok(());
+                                    }
+                                }
+                                // The worker can publish job metadata during the authoritative listing.
+                                Err(error) if error.is_unavailable() => last_unavailable = Some(error),
+                                Err(error) => return Err(error),
                             }
                         }
                         tokio::time::sleep(TokioDuration::from_millis(200)).await;
@@ -757,7 +766,10 @@ fn cross_node_pagination_survives_continuous_overwrites_and_deletes_then_reclaim
                     .await
                     .unwrap();
                 reclaim_wait
-                    .expect("necessary maintenance reclaims expired manifests, unreferenced data files, and expired sessions");
+                    .unwrap_or_else(|_| {
+                        panic!("necessary maintenance did not reclaim expired objects and finish its jobs: {last_unavailable:?}")
+                    })
+                    .expect("read maintenance jobs while awaiting reclamation");
 
                 // Fresh active session and all live referenced objects must remain intact and continue cross-node on Node B.
                 native
