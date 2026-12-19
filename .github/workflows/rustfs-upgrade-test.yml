@@ -172,16 +172,21 @@ jobs:
         # Collect reports and backlog evidence before the final suite verdict.
         continue-on-error: true
         env:
+          INPUTS_FROM_URL: ${{ inputs.from_url }}
+          INPUTS_FROM_VERSION: ${{ inputs.from_version }}
+          INPUTS_TO_URL: ${{ inputs.to_url }}
+          INPUTS_TO_VERSION: ${{ inputs.to_version }}
+          INPUTS_BACKENDS: ${{ inputs.backends }}
           GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
         run: |
           set -euo pipefail
           chmod +x auto-testing/rustfs-upgrade-test.sh
-          FROM_URL='${{ inputs.from_url }}'
-          FROM_VERSION='${{ inputs.from_version }}'
-          TO_URL='${{ inputs.to_url }}'
-          TO_VERSION='${{ inputs.to_version }}'
+          FROM_URL="${INPUTS_FROM_URL}"
+          FROM_VERSION="${INPUTS_FROM_VERSION}"
+          TO_URL="${INPUTS_TO_URL}"
+          TO_VERSION="${INPUTS_TO_VERSION}"
           TOPOLOGY='${{ inputs.topology }}'
-          BACKENDS='${{ inputs.backends }}'
+          BACKENDS="${INPUTS_BACKENDS}"
           ARGS=(-y --log-file "${LOG_FILE}")
           if [ "${TOPOLOGY}" = "all" ] || [ -z "${TOPOLOGY}" ] || [ "${TOPOLOGY}" = "null" ]; then
             ARGS+=(--all-topologies)

@@ -145,13 +145,14 @@ jobs:
         # sweep exists to surface, and the red run is the signal until matrix
         # runs get backlog integration like the scenario suite has.
         env:
+          INPUTS_MATRIX_TOPO: ${{ inputs.matrix_topo }}
           MATRIX_EC: ${{ inputs.matrix_ec }}
         run: |
           set -euo pipefail
           ARGS=(--matrix -y --package-url "${{ inputs.package_url || env.RUSTFS_NIGHTLY_PACKAGE_URL }}" --log-file "${LOG_FILE}" --results-file "${RESULTS_FILE}")
-          if [ -n "${{ inputs.matrix_topo }}" ]; then
+          if [ -n "${INPUTS_MATRIX_TOPO}" ]; then
             # Trailing value form: consumed as `--matrix-topo <topo> [ec]`.
-            ARGS+=(--matrix-topo "${{ inputs.matrix_topo }}")
+            ARGS+=(--matrix-topo "${INPUTS_MATRIX_TOPO}")
             if [ -n "${MATRIX_EC}" ]; then
               ARGS+=("${MATRIX_EC}")
             fi

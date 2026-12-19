@@ -104,6 +104,10 @@ runs:
         # failure or a completed run observed by the external watchdog. The
         # run lives in the repository running the workflow, so authenticate
         # with the source token, not the target-repository token.
+        # SC2016 is a false positive here: the jq filter uses \(.name) string
+        # interpolation, which must stay in single quotes so the shell does not
+        # expand it. Double quotes would break the jq expression.
+        # shellcheck disable=SC2016
         failed_jobs="$(GH_TOKEN="${SOURCE_TOKEN}" gh api \
           "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN_ID}/attempts/${SOURCE_RUN_ATTEMPT}/jobs" \
           --paginate \
