@@ -748,7 +748,7 @@ fn deferred_history_cas_cannot_install_an_abandoned_receipt() {
             assert!(matches!(worker.complete().await, EcstoreConditionalFileUpdate::Mismatch));
         }
         let limit = runtime.config.journal_max_bytes;
-        let replay = read_replay_source(limit, limit.saturating_mul(4))
+        let replay = read_replay_source(limit, limit.saturating_mul(4), runtime.config.admission_log_enabled)
             .await
             .expect("read rollback")
             .expect("checkpoint");
@@ -842,10 +842,11 @@ fn nonempty_late_commit_preserves_remaining_and_new_admissions() {
         assert_eq!(runtime.runtime_checkpoint, Some((runtime.checkpoint_owner, sequence + 1)));
         assert!(runtime.partial_writes.pending_checkpoint.is_none());
         let limit = runtime.config.journal_max_bytes;
-        let replay = crate::heal::mrf_queue::read_replay_source(limit, limit.saturating_mul(4))
-            .await
-            .expect("read successor")
-            .expect("committed successor");
+        let replay =
+            crate::heal::mrf_queue::read_replay_source(limit, limit.saturating_mul(4), runtime.config.admission_log_enabled)
+                .await
+                .expect("read successor")
+                .expect("committed successor");
         assert_eq!(replay.intents.len(), 2);
         let ids: HashSet<_> = replay.lifecycle.iter().map(|item| item.responsibility_id).collect();
         assert_eq!(ids, HashSet::from([remaining, incoming]));
@@ -908,10 +909,11 @@ fn terminal_only_late_commit_allows_the_next_durable_admission() {
         assert_eq!(runtime.runtime_checkpoint, Some((runtime.checkpoint_owner, sequence + 1)));
         assert!(!runtime.dirty);
         let limit = runtime.config.journal_max_bytes;
-        let replay = crate::heal::mrf_queue::read_replay_source(limit, limit.saturating_mul(4))
-            .await
-            .expect("read checkpoint")
-            .expect("successor");
+        let replay =
+            crate::heal::mrf_queue::read_replay_source(limit, limit.saturating_mul(4), runtime.config.admission_log_enabled)
+                .await
+                .expect("read checkpoint")
+                .expect("successor");
         assert_eq!(replay.intents.len(), 1);
         assert_eq!(replay.intents[0].object.as_ref(), "after-late-proof");
         let mut restored = ManagementHistory::default();
