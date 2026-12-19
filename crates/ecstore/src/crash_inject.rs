@@ -81,6 +81,9 @@ pub(crate) enum CrashPoint {
     /// readable as the new version; the un-reclaimed staging parts are swept by
     /// a retried completion or upload GC (rustfs/backlog#946).
     MultipartAfterCommitBeforePartsCleanup,
+    /// Durable append: after bytes are written to the segment file, before the
+    /// file sync. Pre-sync — a crash may lose or tear the un-fsynced tail.
+    AppendAfterWriteBeforeFsync,
 }
 
 #[cfg(test)]

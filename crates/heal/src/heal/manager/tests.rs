@@ -1163,7 +1163,10 @@ impl HealStorageAPI for MockStorage {
         if bucket == "heal-quorum-cooldown-regression" {
             return Ok((HealResultItem::default(), Some(Error::Storage(EcstoreError::ErasureReadQuorum))));
         }
-        if matches!(bucket, "retry-transition" | "completed-retention-retry-cancel") {
+        if matches!(
+            bucket,
+            "retry-transition" | owned_workers::RETRY_BUCKET | "completed-retention-retry-cancel"
+        ) {
             return Ok((
                 HealResultItem::default(),
                 Some(Error::Storage(EcstoreError::InsufficientReadQuorum(
@@ -7697,11 +7700,22 @@ fn run_node_admission_task_retry(source: HealRequestSource) {
 #[test]
 #[serial_test::serial]
 fn node_admission_scanner_task_stays_retryable_and_finishes_after_recovery() {
+    // The test store replaces the local disk inventory used by the replacement scanner.
+    if crate::tests::run_isolated(module_path!(), "node_admission_scanner_task_stays_retryable_and_finishes_after_recovery") {
+        return;
+    }
     run_node_admission_task_retry(HealRequestSource::Scanner);
 }
 
 #[test]
 #[serial_test::serial]
 fn node_admission_read_repair_task_stays_retryable_and_finishes_after_recovery() {
+    // The test store replaces the local disk inventory used by the replacement scanner.
+    if crate::tests::run_isolated(
+        module_path!(),
+        "node_admission_read_repair_task_stays_retryable_and_finishes_after_recovery",
+    ) {
+        return;
+    }
     run_node_admission_task_retry(HealRequestSource::ReadRepair);
 }
