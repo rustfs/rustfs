@@ -11,12 +11,12 @@
 //! without enumerating physical S3 or system buckets.
 
 use super::*;
+use crate::storage_api::BucketMetadata;
+use crate::storage_api::table::BUCKET_VECTOR_STORAGE_PREFIX;
 use crate::storage_api::table::managed::{
-    AccountNamespaceId, BucketHandle, BucketIncarnation, BucketKind, BucketPublicName, StorageBucketId,
+    AccountNamespaceId, BucketHandle, BucketIdentityError, BucketIncarnation, BucketKind, BucketPublicName, StorageBucketId,
 };
 use futures::future::BoxFuture;
-use rustfs_ecstore::api::bucket::metadata::{BUCKET_VECTOR_STORAGE_PREFIX, BucketMetadata as EcstoreBucketMetadata};
-use rustfs_storage_api::bucket::BucketIdentityError;
 use std::sync::RwLock;
 
 pub const VECTOR_BUCKET_DIRECTORY_VERSION: u16 = 1;
@@ -54,7 +54,7 @@ pub fn validate_vector_bucket_handle_syntax(handle: &BucketHandle) -> Result<(),
     if !is_valid_vector_bucket_public_name(handle.public_name().as_str()) {
         return Err(BucketIdentityError::InvalidPublicName);
     }
-    if !EcstoreBucketMetadata::is_canonical_vector_storage_bucket_id(handle.storage_bucket_id().as_str()) {
+    if !BucketMetadata::is_canonical_vector_storage_bucket_id(handle.storage_bucket_id().as_str()) {
         return Err(BucketIdentityError::InvalidStorageBucketId);
     }
     if handle.incarnation().as_uuid().is_nil() {
