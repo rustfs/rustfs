@@ -2586,6 +2586,56 @@ fn frame_authenticator_copies_the_rpc_verification_secrets() {
     assert_eq!(authenticator.accept_only_secrets, secrets[1..]);
 }
 
+#[test]
+fn frame_authenticator_signs_with_the_first_secret_and_accepts_the_rest() {
+    let request_id = Uuid::new_v4();
+    let authenticator = FrameAuthenticator::from_verification_secrets(
+        request_id,
+        vec!["frame-signing-secret".to_string(), "frame-accept-only-secret".to_string()],
+    )
+    .expect("frame authenticator");
+    assert_eq!(authenticator.secret, "frame-signing-secret");
+    assert_eq!(authenticator.accept_only_secrets, ["frame-accept-only-secret"]);
+
+    // A frame from a peer that signs with this side's accept-only secret verifies.
+    let peer = FrameAuthenticator::from_verification_secrets(request_id, vec!["frame-accept-only-secret".to_string()])
+        .expect("peer frame authenticator");
+    let signature = peer.sign(0, b"payload").expect("signature");
+    authenticator
+        .verify(0, b"payload", &signature)
+        .expect("a frame signed with the accept-only secret must verify");
+
+    assert!(FrameAuthenticator::from_verification_secrets(request_id, Vec::new()).is_err());
+}
+
+/// The same copy, through the process-wide secrets loaded from an RPC secret file.
+#[test]
+#[serial_test::serial]
+fn frame_authenticator_copies_the_accept_only_secret_of_the_rpc_secret_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("rpc-secret.json");
+    std::fs::write(
+        &path,
+        r#"{"version":1,"signing":"file-signing-secret","accept_only":"file-accept-only-secret"}"#,
+    )
+    .expect("write the RPC secret file");
+
+    temp_env::with_var(rustfs_credentials::ENV_RPC_SECRET_FILE, Some(&path), || {
+        // The RPC secrets are set once per process. Every test has its own process under
+        // nextest; in a shared process an earlier test may have set a secret, which keeps
+        // precedence, and the file is then not loaded.
+        if rustfs_credentials::init_rpc_secrets()
+            .expect("valid RPC secret file")
+            .is_none()
+        {
+            return;
+        }
+        let authenticator = FrameAuthenticator::from_rpc_secret(Uuid::new_v4()).expect("frame authenticator");
+        assert_eq!(authenticator.secret, "file-signing-secret");
+        assert_eq!(authenticator.accept_only_secrets, ["file-accept-only-secret"]);
+    });
+}
+
 #[tokio::test]
 async fn wrong_frame_version_and_sequence_are_rejected() {
     assert_eq!(NS_SCANNER_PROTOCOL_VERSION, 3);
