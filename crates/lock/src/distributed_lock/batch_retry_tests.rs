@@ -898,29 +898,25 @@ async fn total_deadline_never_dispatches_after_a_delayed_peer_lookup() {
     assert!(peer.backend.list_lock_leases().await.is_empty());
 }
 
-#[tokio::test(start_paused = true)]
-async fn wide_cluster_fast_retryable_no_grant_waits_for_in_flight_quorum_before_round_deadline() {
-    // 8 peers, quorum 5: first 4 peers grant immediately, peer 4 returns an immediate
-    // RetryableNoGrant at t=0, while peers 5..8 are healthy in-flight peers replying at t=20ms
-    // (well before round_deadline). The batch acquire must NOT abort peers 5..8 at t=0 just
-    // because 5 eligible peers have completed; it must accept peer 5's grant on round 1.
+async fn assert_pending_wide_quorum_completes_without_retry(peer_count: usize) {
+    // The first quorum replies include one no-grant. Pending healthy peers
+    // respond before the round deadline and must complete the original wave.
     let gate = Arc::new(Semaphore::new(0));
-    let mut peers = vec![
-        TypedClient::new(Vec::new(), true, None),
-        TypedClient::new(Vec::new(), true, None),
-        TypedClient::new(Vec::new(), true, None),
-        TypedClient::new(Vec::new(), true, None),
-        TypedClient::new(vec![Plan::Retryable], true, None),
-    ];
-    for _ in 0..3 {
+    let required_quorum = peer_count / 2 + 1;
+    let mut peers: Vec<_> = (0..required_quorum - 1)
+        .map(|_| TypedClient::new(Vec::new(), true, None))
+        .collect();
+    peers.push(TypedClient::new(vec![Plan::Retryable], true, None));
+    let pending_peers = peer_count - required_quorum;
+    for _ in 0..pending_peers {
         peers.push(TypedClient::new(vec![Plan::ReplyGate(gate.clone())], false, None));
     }
     let start = Instant::now();
     let release_in_flight = tokio::spawn(async move {
         tokio::time::sleep_until(start + Duration::from_millis(20)).await;
-        gate.add_permits(3);
+        gate.add_permits(pending_peers);
     });
-    let results = lock_for(&peers, 5)
+    let results = lock_for(&peers, required_quorum)
         .acquire_guard_batch(
             &[ObjectKey::new("wide-in-flight", "k1"), ObjectKey::new("wide-in-flight", "k2")],
             "owner",
@@ -946,4 +942,24 @@ async fn wide_cluster_fast_retryable_no_grant_waits_for_in_flight_quorum_before_
         );
     }
     drop(results);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wide_cluster_fast_retryable_no_grant_waits_for_in_flight_quorum_before_round_deadline() {
+    assert_pending_wide_quorum_completes_without_retry(8).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wide_cluster_fast_retryable_no_grant_waits_for_in_flight_quorum_before_round_deadline_32_peers() {
+    assert_pending_wide_quorum_completes_without_retry(32).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wide_cluster_fast_retryable_no_grant_waits_for_in_flight_quorum_before_round_deadline_128_peers() {
+    assert_pending_wide_quorum_completes_without_retry(128).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wide_cluster_fast_retryable_no_grant_waits_for_in_flight_quorum_before_round_deadline_256_peers() {
+    assert_pending_wide_quorum_completes_without_retry(256).await;
 }
