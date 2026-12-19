@@ -936,6 +936,7 @@ pub struct TableCatalogCleanupObject {
     pub version_id: Option<String>,
     pub etag: Option<String>,
     pub delete_marker: bool,
+    pub mod_time: Option<OffsetDateTime>,
 }
 
 pub struct TableCatalogCleanupPage {
@@ -2838,6 +2839,7 @@ where
                     version_id: object.version_id.filter(|id| !id.is_nil()).map(|id| id.to_string()),
                     etag: object.etag,
                     delete_marker: object.delete_marker,
+                    mod_time: object.mod_time,
                 })
                 .collect(),
             is_truncated: page.is_truncated,
@@ -2876,6 +2878,7 @@ where
                     version_id: object.version_id.filter(|id| !id.is_nil()).map(|id| id.to_string()),
                     etag: object.etag,
                     delete_marker: object.delete_marker,
+                    mod_time: object.mod_time,
                 });
             }
             Ok(objects)

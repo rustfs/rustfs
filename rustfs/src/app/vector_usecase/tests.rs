@@ -3,6 +3,7 @@
 
 mod bucket_directory;
 mod catalog_worker_replay;
+mod compat_harness;
 mod delete_bucket;
 mod http_socket;
 mod index_metadata;

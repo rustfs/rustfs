@@ -21,7 +21,7 @@ pub mod local_snapshot;
 mod scan_progress;
 mod snapshot_view;
 pub use scan_progress::load_bucket_scan_progress_for_admin;
-pub use snapshot_view::{AdminUsageSnapshot, load_admin_usage_snapshot};
+pub use snapshot_view::{AdminUsageSnapshot, ObservedBucketUsage, load_admin_usage_snapshot};
 
 use crate::storage_api_contracts::{
     bucket::{BucketOperations as _, BucketOptions},

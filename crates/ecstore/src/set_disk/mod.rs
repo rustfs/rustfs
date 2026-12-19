@@ -1265,6 +1265,8 @@ pub(crate) use ops::hermetic_set_disks_isolated;
 pub(crate) use ops::multipart::NewMultipartUploadCommitObservation;
 #[cfg(feature = "fuzzing")]
 pub use ops::multipart::multipart_object_checksum_record;
+#[cfg(test)]
+pub(crate) use ops::object::replication_status_writeback_is_current_for;
 
 /// Resolve a synthetic metadata fanout with the production set quorum reducer.
 ///

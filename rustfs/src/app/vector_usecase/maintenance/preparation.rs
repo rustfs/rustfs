@@ -97,6 +97,54 @@ impl MaintenanceExecutor {
                     } else {
                         catalog.copy_vector_maintenance_source(&identity, &expected).await?
                     };
+                    if (kind == VectorMaintenanceKind::CreateRecovery
+                        && *expected_source.kind() == VectorMaintenanceSourceKind::CreateIntent)
+                        || (kind == VectorMaintenanceKind::DeleteRecovery
+                            && *expected_source.kind() == VectorMaintenanceSourceKind::DeleteIntent
+                            && snapshot.state() == VectorMaintenanceResourceState::Deleted)
+                    {
+                        let check_budget = VectorMaintenanceDiscoveryBudget::new(
+                            control.stop_new_work.clone(),
+                            control
+                                .admission_deadline
+                                .min(tokio::time::Instant::now() + std::time::Duration::from_secs(30)),
+                            NonZeroUsize::new(64)
+                                .ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery budget".into()))?,
+                        );
+                        let page_size = NonZeroU16::new(32)
+                            .ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery limit".into()))?;
+                        let mut cursor = None;
+                        loop {
+                            let (jobs, next) = catalog
+                                .list_vector_maintenance_jobs(&identity, cursor.as_ref(), page_size, &check_budget)
+                                .await?
+                                .into_parts();
+                            if jobs.iter().any(|existing| {
+                                existing.job().execution_identity() == &self.source.identity
+                                    && *existing.job().kind() == kind
+                                    && existing
+                                        .job()
+                                        .input()
+                                        .source()
+                                        .as_ref()
+                                        .is_some_and(|s| s.kind() == expected_source.kind())
+                                    && matches!(
+                                        existing.job().state(),
+                                        VectorMaintenanceJobState::Succeeded
+                                            | VectorMaintenanceJobState::Queued
+                                            | VectorMaintenanceJobState::Running
+                                            | VectorMaintenanceJobState::RetryScheduled
+                                            | VectorMaintenanceJobState::RecoveryRequired
+                                    )
+                            }) {
+                                return Ok(());
+                            }
+                            if next.is_none() || check_budget.stopped() {
+                                break;
+                            }
+                            cursor = next;
+                        }
+                    }
                     let input = VectorMaintenanceInputV1::try_new(
                         snapshot.head().cloned(),
                         Some(VectorMaintenanceSourceV1::try_new(*expected_source.kind(), (&source).into())?),
@@ -153,13 +201,11 @@ impl MaintenanceExecutor {
             if !matches!(kind, VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc) {
                 return Err(TableCatalogStoreError::Invalid("invalid retirement preparation kind".into()).into());
             }
-            let continuation = self.source.gc_scan.lock().clone();
-            if continuation
+            let current_scan = self.source.gc_scan.lock().clone();
+            let continuation = current_scan
                 .as_ref()
-                .is_some_and(|scan| scan.resource != resource || scan.kind != kind)
-            {
-                return Ok(());
-            }
+                .filter(|scan| scan.resource == resource && scan.kind == kind)
+                .cloned();
             self.source
                 .authorize_actions(
                     &self.source.identity,
@@ -222,7 +268,15 @@ impl MaintenanceExecutor {
                 .read_vector_gc_history_with_guard(&guard, &mut objects, &retention)
                 .await?;
             if objects.is_empty() {
-                self.save_gc_continuation(continuation.as_ref(), resource, kind, expected_head, next_key, &control)?;
+                self.save_gc_continuation(
+                    current_scan.as_ref(),
+                    continuation.as_ref(),
+                    resource,
+                    kind,
+                    expected_head,
+                    next_key,
+                    &control,
+                )?;
                 return Ok(());
             }
             let mut history_refs = BTreeMap::new();
@@ -314,7 +368,15 @@ impl MaintenanceExecutor {
                 }
             }
             if targets.is_empty() {
-                self.save_gc_continuation(continuation.as_ref(), resource, kind, expected_head, next_key, &control)?;
+                self.save_gc_continuation(
+                    current_scan.as_ref(),
+                    continuation.as_ref(),
+                    resource,
+                    kind,
+                    expected_head,
+                    next_key,
+                    &control,
+                )?;
                 return Ok(());
             }
             let source = match snapshot.source_intent() {
@@ -348,14 +410,24 @@ impl MaintenanceExecutor {
                 VectorMaintenanceInputV1::try_new(Some(expected_head.clone()), None, Some((&plan).into()))?,
             )
             .await?;
-            self.save_gc_continuation(continuation.as_ref(), resource, kind, expected_head, next_key, &control)
+            self.save_gc_continuation(
+                current_scan.as_ref(),
+                continuation.as_ref(),
+                resource,
+                kind,
+                expected_head,
+                next_key,
+                &control,
+            )
         }
         .boxed()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn save_gc_continuation(
         &self,
-        previous: Option<&Arc<source::GcContinuation>>,
+        observed_scan: Option<&Arc<source::GcContinuation>>,
+        matching_previous: Option<&Arc<source::GcContinuation>>,
         resource: VectorMaintenanceResourceV1,
         kind: VectorMaintenanceKind,
         head: VectorMaintenanceHeadV1,
@@ -382,7 +454,11 @@ impl MaintenanceExecutor {
             }
             None => None,
         };
-        self.source.replace_gc_continuation(previous, next);
+        if matching_previous.is_some() {
+            self.source.replace_gc_continuation(matching_previous, next);
+        } else if next.is_some() {
+            self.source.replace_gc_continuation(observed_scan, next);
+        }
         Ok(())
     }
 }

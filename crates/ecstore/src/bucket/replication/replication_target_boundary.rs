@@ -268,6 +268,11 @@ impl ReplicationTargetStore {
     pub(crate) async fn register_test_target(target_client: &Arc<TargetClient>) {
         BucketTargetSys::get().register_test_client(target_client).await;
     }
+
+    #[cfg(test)]
+    pub(crate) async fn mark_target_offline_for_test(target_client: &Arc<TargetClient>) {
+        BucketTargetSys::get().mark_target_offline(target_client).await;
+    }
 }
 
 /// Name the source object's KMS key on a replica write to a site-replication

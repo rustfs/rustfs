@@ -446,7 +446,7 @@ rustfs-connect = { workspace = true, features = ["test-util"] }
 h2.workspace = true
 aws-sdk-s3vectors = { workspace = true, features = ["rt-tokio"] }
 aws-sdk-s3tables = { workspace = true, features = ["rt-tokio"] }
-aws-smithy-http-client = { workspace = true, features = ["default-client", "rt-tokio"] }
+aws-smithy-http-client = { workspace = true, features = ["default-client", "rt-tokio", "rustls-aws-lc"] }
 aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
 rustfs-targets = { workspace = true, features = ["test-support"] }
 rustfs-table-catalog = { workspace = true, features = ["test-support"] }

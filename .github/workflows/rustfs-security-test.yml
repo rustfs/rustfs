@@ -156,14 +156,16 @@ jobs:
         # Collect reports and backlog evidence before the final suite verdict.
         continue-on-error: true
         env:
+          INPUTS_PACKAGE_URL: ${{ inputs.package_url }}
+          INPUTS_RUSTFS_VERSION: ${{ inputs.rustfs_version }}
           REPORT_FILE: ${{ env.SECURITY_ARTIFACTS_DIR }}/suite-report.md
           TMPDIR: ${{ env.SECURITY_ARTIFACTS_DIR }}-scratch
           RUSTFS_SECURITY_OIDC_LIVE_SCRIPT: ${{ github.workspace }}/rustfs-repo/scripts/test/oidc_keycloak_live.sh
         run: |
           set -euo pipefail
           chmod +x auto-testing/rustfs-security-test.sh
-          PACKAGE_URL='${{ inputs.package_url }}'
-          RUSTFS_VERSION='${{ inputs.rustfs_version }}'
+          PACKAGE_URL="${INPUTS_PACKAGE_URL}"
+          RUSTFS_VERSION="${INPUTS_RUSTFS_VERSION}"
           TOPOLOGY='${{ inputs.topology }}'
           ARGS=(-y)
           if [ "${TOPOLOGY}" = "all" ] || [ -z "${TOPOLOGY}" ] || [ "${TOPOLOGY}" = "null" ]; then
