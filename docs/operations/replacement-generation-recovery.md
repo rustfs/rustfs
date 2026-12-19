@@ -52,7 +52,11 @@ handoff lineage bound (32 links) limits repeated interruptions.
 
 ### Retry an exhausted rebuild
 
-After correcting the cause, use a signed `GET /rustfs/admin/v4/heal/replacement-recovery`. Check that `cluster.definitive` is true and identify the `unrecoverable` record for the replaced drive in `cluster.records`. Confirm the reason is retry exhaustion. Use its exact `setDiskId` and `generation` in a signed `POST /rustfs/admin/v4/heal/replacement-recovery/{setDiskId}/{generation}/retry` on the upgraded node mounting all of the listed `targetSlots`. Both calls require `admin:Heal`. Send no body or query string.
+After correcting the cause, use a signed `GET /rustfs/admin/v4/heal/replacement-recovery`. Check that `cluster.definitive` is true and identify the `unrecoverable` record for the replaced drive in `cluster.records`. Confirm the reason is retry exhaustion. Send a signed `POST /rustfs/admin/v3/heal/?retryReplacement=true` to the upgraded node mounting all of the listed `targetSlots`. Both calls require `admin:Heal`. Copy only the record's exact `setDiskId` and `generation` into the JSON body, as in the following example. Do not combine this selector with ordinary heal options.
+
+```json
+{"setDiskId":"pool_0_set_0","generation":"00000000-0000-4000-8000-000000000001"}
+```
 
 All drives in the set must be available and formatted. A retry requires a single surviving intent with no duplicate, unmigrated copy or completion proof. Leave recovery records in place if the check fails.
 
