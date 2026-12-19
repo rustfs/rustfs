@@ -14,11 +14,11 @@
 # limitations under the License.
 
 # Server-only Linux validation image. The build context supplies a Git bundle.
-FROM rust:1.100.0-trixie AS build-tools
+FROM rust:1.100.1-trixie AS build-tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates clang lld libssl-dev pkg-config protobuf-compiler python3 python3-boto3 \
     && rm -rf /var/lib/apt/lists/*
-ENV RUSTUP_TOOLCHAIN=1.100.0 \
+ENV RUSTUP_TOOLCHAIN=1.100.1 \
     CARGO_BUILD_JOBS=4 \
     CARGO_NET_GIT_FETCH_WITH_CLI=true \
     CARGO_TARGET_DIR=/work/rustfs/target \

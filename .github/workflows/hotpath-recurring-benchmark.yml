@@ -60,7 +60,7 @@ jobs:
       HOTPATH_BENCHMARK: ${{ matrix.benchmark }}
       HOTPATH_OUTPUT_FORMAT: json
       HOTPATH_CRITERION_ITERATIONS: ${{ matrix.iterations }}
-      RUSTUP_TOOLCHAIN: "1.99.0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -72,12 +72,12 @@ jobs:
         run: |
           set -euo pipefail
           cpu=$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -n1 | tr -d ',')
-          echo "HOTPATH_USER_METADATA=runner=Linux-X64,cpu=${cpu},image=${ImageOS}-${ImageVersion},toolchain=1.99.0,profile=hotpath,valgrind=3.22.0" >> "$GITHUB_ENV"
+          echo "HOTPATH_USER_METADATA=runner=Linux-X64,cpu=${cpu},image=${ImageOS}-${ImageVersion},toolchain=${RUSTUP_TOOLCHAIN},profile=hotpath,valgrind=3.22.0" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # master
         with:
-          toolchain: "1.99.0"
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
 
       - name: Install pinned Valgrind
         run: |
