@@ -387,32 +387,41 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .delete_intent_ref
                 .as_ref()
                 .ok_or_else(|| maintenance_error("deleted retirement evidence lacks its intent"))?;
-            if !copy_ref
-                .object_key
-                .starts_with(&format!("{}sources/", self.paths.vector_maintenance_prefix(&current.resource)?))
-            {
-                return Err(maintenance_error("retirement evidence requires an immutable deletion source"));
-            }
-            let copy = self.maintenance_read_ref(&CatalogMetadataRef::try_from(copy_ref)?).await?;
-            let previous: VectorIndexDeleteIntent =
-                serde_json::from_slice(&copy.data).map_err(|error| maintenance_error(&error.to_string()))?;
-            let object = self.maintenance_read_ref(&current.observed_object).await?;
-            let present: VectorIndexDeleteIntent =
-                serde_json::from_slice(&object.data).map_err(|error| maintenance_error(&error.to_string()))?;
-            previous.validate()?;
-            present.validate()?;
-            // Maintenance publication updates only the outer binding and timestamp of this deletion.
-            let mut original_deletion = (*previous).clone();
-            original_deletion.updated_at = present.updated_at.clone();
-            if original_deletion != *present || previous.phase != VectorIndexDeletePhase::LogicallyDeleted {
-                return Err(TableCatalogStoreError::Conflict(
-                    "retirement evidence belongs to another deletion transaction".into(),
-                ));
-            }
+            self.verify_retirement_deletion_source(current, copy_ref).await?;
             self.verify_retirement_history_evidence(current, &evidence).await?;
             fence.ensure_held()?;
             Ok(Some(evidence))
         })
+    }
+
+    pub(super) async fn verify_retirement_deletion_source(
+        &self,
+        current: &VectorMaintenanceResourceSnapshot,
+        copy_ref: &CatalogMetadataRefRecordV1,
+    ) -> TableCatalogStoreResult<()> {
+        if !copy_ref
+            .object_key
+            .starts_with(&format!("{}sources/", self.paths.vector_maintenance_prefix(&current.resource)?))
+        {
+            return Err(maintenance_error("retirement evidence requires an immutable deletion source"));
+        }
+        let copy = self.maintenance_read_ref(&CatalogMetadataRef::try_from(copy_ref)?).await?;
+        let previous: VectorIndexDeleteIntent =
+            serde_json::from_slice(&copy.data).map_err(|error| maintenance_error(&error.to_string()))?;
+        let object = self.maintenance_read_ref(&current.observed_object).await?;
+        let present: VectorIndexDeleteIntent =
+            serde_json::from_slice(&object.data).map_err(|error| maintenance_error(&error.to_string()))?;
+        previous.validate()?;
+        present.validate()?;
+        // Maintenance publication updates only the outer binding and timestamp of this deletion.
+        let mut original_deletion = (*previous).clone();
+        original_deletion.updated_at = present.updated_at.clone();
+        if original_deletion != *present || previous.phase != VectorIndexDeletePhase::LogicallyDeleted {
+            return Err(TableCatalogStoreError::Conflict(
+                "retirement evidence belongs to another deletion transaction".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn verify_retirement_plan<'a>(

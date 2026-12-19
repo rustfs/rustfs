@@ -2087,21 +2087,24 @@ fn object_maintenance_deleted_batches_reuse_published_complete_evidence() {
                 .prepare_vector_retirement(&operation, evidence, vec![target])
                 .await
                 .unwrap();
-            let spec = VectorMaintenanceJobSpec::from_semantic(
-                VectorMaintenanceSemanticSpec::try_new(
-                    resource_record.clone(),
-                    VectorMaintenanceKind::HistoryGc,
-                    VectorMaintenanceOrigin::Periodic,
-                    VectorMaintenanceInputV1::try_new(snapshot.head.clone(), None, Some(prepared.plan_ref().into())).unwrap(),
-                    VectorMaintenanceExecutionIdentityV1::try_new("maintenance-test".into(), [8; 16]).unwrap(),
-                    None,
-                    VectorMaintenancePolicyV1::default(),
+            let gc_spec = |kind| {
+                VectorMaintenanceJobSpec::from_semantic(
+                    VectorMaintenanceSemanticSpec::try_new(
+                        resource_record.clone(),
+                        kind,
+                        VectorMaintenanceOrigin::Periodic,
+                        VectorMaintenanceInputV1::try_new(snapshot.head.clone(), None, Some(prepared.plan_ref().into())).unwrap(),
+                        VectorMaintenanceExecutionIdentityV1::try_new("maintenance-test".into(), [8; 16]).unwrap(),
+                        None,
+                        VectorMaintenancePolicyV1::default(),
+                    )
+                    .unwrap(),
                 )
-                .unwrap(),
-            )
-            .unwrap();
+                .unwrap()
+            };
             drop(operation);
-            let work = claim_native_job(&store, spec).await;
+            let superseded = claim_native_job(&store, gc_spec(VectorMaintenanceKind::OrphanGc)).await;
+            let work = claim_native_job(&store, gc_spec(VectorMaintenanceKind::HistoryGc)).await;
             let dispatch = store.begin_vector_maintenance_dispatch(work.lease()).await.unwrap();
             let auth = store
                 .publish_vector_retirement(
@@ -2120,7 +2123,37 @@ fn object_maintenance_deleted_batches_reuse_published_complete_evidence() {
                     .unwrap()
                     .is_some()
             );
+            let no_work = |reason| VectorMaintenanceExecutionOutcome::NoWork {
+                observed: Box::new(snapshot.clone()),
+                reason,
+            };
+            // The publisher still owes its retirement work. A second GC that
+            // observed the old tip can only finish as superseded.
+            assert!(matches!(
+                store
+                    .finish_vector_maintenance_job(
+                        &dispatch,
+                        *work.snapshot().job.revision(),
+                        no_work(VectorMaintenanceNoWorkReason::Superseded),
+                    )
+                    .await,
+                Err(TableCatalogStoreError::Conflict(_))
+            ));
             drop(dispatch);
+            let other = store.begin_vector_maintenance_dispatch(superseded.lease()).await.unwrap();
+            let revision = *superseded.snapshot().job.revision();
+            assert!(matches!(
+                store
+                    .finish_vector_maintenance_job(&other, revision, no_work(VectorMaintenanceNoWorkReason::NoCandidates),)
+                    .await,
+                Err(TableCatalogStoreError::Conflict(_))
+            ));
+            let finish =
+                || store.finish_vector_maintenance_job(&other, revision, no_work(VectorMaintenanceNoWorkReason::Superseded));
+            let terminal = finish().await.expect("another GC extended the same deletion");
+            assert_eq!(terminal.job.state, VectorMaintenanceJobState::Succeeded);
+            assert_eq!(finish().await.expect("replay the same observed revision"), terminal);
+            drop(other);
             // The native backend removes the exact fixture body after its retirement became authoritative.
             store
                 .backend

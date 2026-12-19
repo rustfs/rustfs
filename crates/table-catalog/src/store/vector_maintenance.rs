@@ -2204,6 +2204,60 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Ok(())
     }
 
+    // The caller holds the GC read lock. A competing GC can append between
+    // observing a superseded plan and finishing it, but cannot change the
+    // deletion transaction or publish authority on this job's behalf.
+    async fn verify_superseded_gc(
+        &self,
+        job: &VectorMaintenanceJobV1,
+        observed: &VectorMaintenanceResourceSnapshot,
+        current: &VectorMaintenanceResourceSnapshot,
+    ) -> TableCatalogStoreResult<()> {
+        let changed = || TableCatalogStoreError::Conflict("NoWork observation changed".into());
+        if !matches!(job.kind, VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc)
+            || observed.state != VectorMaintenanceResourceState::Deleted
+            || current.state != VectorMaintenanceResourceState::Deleted
+            || observed.resource != current.resource
+            || observed.head != current.head
+            || job.input.base_head != observed.head
+        {
+            return Err(changed());
+        }
+        let prior = observed.maintenance.as_ref().ok_or_else(changed)?;
+        let latest = current.maintenance.as_ref().ok_or_else(changed)?;
+        if latest.retirement_count <= prior.retirement_count {
+            return Err(changed());
+        }
+        // Walk the validated chain newest first. The oldest append must
+        // extend our exact tip and retain the bytes of our observed intent.
+        let mut remaining = latest.retirement_count;
+        let mut source = None;
+        self.visit_vector_retirements(&current.resource, latest, |auth| {
+            if auth.created_by_job_id == job.job_id {
+                return Err(changed());
+            }
+            remaining -= 1;
+            if remaining >= prior.retirement_count && !auth.has_deleted_evidence_for(observed) {
+                return Err(changed());
+            }
+            if remaining == prior.retirement_count {
+                if auth.previous_ref != prior.retirement_tip {
+                    return Err(changed());
+                }
+                source = auth.delete_intent_ref.clone();
+            }
+            Ok(())
+        })
+        .await?;
+        let source = source.ok_or_else(changed)?;
+        if source.content_length != observed.observed_object.content_length()
+            || source.content_sha256 != observed.observed_object.content_sha256().to_hex()
+        {
+            return Err(changed());
+        }
+        self.verify_retirement_deletion_source(current, &source).await
+    }
+
     pub fn finish_vector_maintenance_job<'a>(
         &'a self,
         guard: &'a VectorMaintenanceDispatchGuard,
@@ -2243,12 +2297,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let mut result = None;
             match outcome {
                 VectorMaintenanceExecutionOutcome::NoWork { observed, reason } => {
-                    if self
+                    let live = self
                         .maintenance_resource_under_protection(&lease.resource, &observed.namespace, &observed.name)
-                        .await?
-                        != *observed
-                    {
-                        return Err(TableCatalogStoreError::Conflict("NoWork observation changed".into()));
+                        .await?;
+                    if live != *observed {
+                        if reason != VectorMaintenanceNoWorkReason::Superseded {
+                            return Err(TableCatalogStoreError::Conflict("NoWork observation changed".into()));
+                        }
+                        self.verify_superseded_gc(&next, &observed, &live).await?;
                     }
                     result = Some(VectorMaintenanceResultV1 {
                         version: 1,
