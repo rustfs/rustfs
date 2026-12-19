@@ -319,6 +319,8 @@ pub struct InstanceContext {
     topology_reload_started: AtomicBool,
     /// Retires absence proofs before a new drive handle becomes visible.
     drive_inventory_generation: AtomicU64,
+    #[cfg(test)]
+    pool_location_hints_enabled_for_test: AtomicBool,
     /// Monotonic watch channel broadcasting live topology hot-reload generations
     /// so long-lived background tasks (such as the data scanner) wake immediately
     /// and rebind onto the newly published `ECStore` generation.
@@ -600,6 +602,8 @@ impl InstanceContext {
             topology_generation: AtomicU64::new(0),
             topology_reload_started: AtomicBool::new(false),
             drive_inventory_generation: AtomicU64::new(0),
+            #[cfg(test)]
+            pool_location_hints_enabled_for_test: AtomicBool::new(false),
             topology_generation_tx: tokio::sync::watch::channel(0).0,
             stores: Box::new(StoreBindings {
                 live_store: std::sync::RwLock::new(std::sync::Weak::new()),
@@ -1185,6 +1189,16 @@ impl InstanceContext {
         let _ = self
             .drive_inventory_generation
             .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| Some(generation.saturating_add(1)));
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn enable_pool_location_hints_for_test(&self) {
+        self.pool_location_hints_enabled_for_test.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pool_location_hints_enabled_for_test(&self) -> bool {
+        self.pool_location_hints_enabled_for_test.load(Ordering::Relaxed)
     }
 
     /// Subscribe to monotonic topology hot-reload generation updates for this instance.

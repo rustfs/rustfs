@@ -29,22 +29,23 @@ const EVENT_POOL_META_RELOAD: &str = "pool_meta_reload";
 type PoolAndSetLocation = (Option<usize>, Option<usize>, Option<usize>);
 
 const ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE: &str = "RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE";
-const DEFAULT_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE: bool = true;
+const DEFAULT_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE: bool = false;
 const POOL_LOCATION_HINT_SHARDS: usize = 16;
 const POOL_LOCATION_HINT_GENERATION_CAP: usize = 2048;
 const POOL_LOCATION_HINT_FILL_BUDGET: Duration = Duration::from_millis(50);
 
-fn is_multipool_read_location_hint_enabled() -> bool {
+fn is_multipool_read_location_hint_enabled(#[cfg(test)] enabled_for_test: bool) -> bool {
     // An absence proof requires a handle pinned to the mount it observed.
     if !cfg!(target_os = "linux") {
         return false;
     }
     #[cfg(test)]
     {
-        rustfs_utils::get_env_bool(
-            ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE,
-            DEFAULT_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE,
-        )
+        enabled_for_test
+            || rustfs_utils::get_env_bool(
+                ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE,
+                DEFAULT_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE,
+            )
     }
     #[cfg(not(test))]
     {
@@ -1515,7 +1516,10 @@ impl ECStore {
 
     pub(super) fn pool_location_hints_enabled(&self) -> bool {
         self.pools.len() > 1
-            && is_multipool_read_location_hint_enabled()
+            && is_multipool_read_location_hint_enabled(
+                #[cfg(test)]
+                self.ctx.pool_location_hints_enabled_for_test(),
+            )
             && !self.ctx.topology_reload_started()
             && !self.ctx.lock_manager().is_disabled()
     }
@@ -4269,16 +4273,79 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     #[serial_test::serial]
-    fn multipool_location_hint_switch_defaults_on_and_honors_override() {
-        temp_env::with_var(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, None::<&str>, || {
-            assert!(is_multipool_read_location_hint_enabled());
-        });
-        temp_env::with_var(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, Some("false"), || {
-            assert!(!is_multipool_read_location_hint_enabled());
-        });
+    fn multipool_location_hint_switch_requires_explicit_enable() {
+        for value in [None, Some(""), Some("invalid"), Some("false")] {
+            temp_env::with_var(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, value, || {
+                assert!(!is_multipool_read_location_hint_enabled(false), "unexpected opt-in for {value:?}");
+            });
+        }
         temp_env::with_var(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, Some("true"), || {
-            assert!(is_multipool_read_location_hint_enabled());
+            assert!(is_multipool_read_location_hint_enabled(false));
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn multipool_location_hint_unset_uses_full_resolution_for_head_and_get() {
+        use crate::set_disk::disk_call_counters::{KIND_READ_VERSION, observe};
+
+        let (_dirs, store, shutdown) = setup_multi_pool_test_store("hint-opt-in", &[2, 2]).await;
+        let bucket = "hint-opt-in";
+        let key = "hint-opt-in-probe";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let object = store.pools[0]
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(b"only in pool zero".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("write the only copy");
+        let opts = ObjectOptions {
+            metadata_cache_safe: true,
+            include_part_checksums: true,
+            ..Default::default()
+        };
+        let read_counts = || async {
+            let calls = observe(key);
+            let (head, _) = store
+                .get_latest_object_info_with_idx(bucket, key, &opts)
+                .await
+                .expect("resolve HEAD");
+            assert_eq!(head.etag, object.etag);
+            let head_reads = calls.total(KIND_READ_VERSION);
+            let (get, _) = store
+                .prepare_latest_object_metadata_with_idx(bucket, key, &opts)
+                .await
+                .expect("resolve GET");
+            assert_eq!(get.object_info().etag, object.etag);
+            [head_reads, calls.total(KIND_READ_VERSION) - head_reads]
+        };
+
+        let fanout = temp_env::async_with_vars([(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, Some("false"))], async {
+            read_counts().await;
+            read_counts().await
+        })
+        .await;
+        let default = temp_env::async_with_vars([(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, None::<&str>)], async {
+            read_counts().await;
+            read_counts().await
+        })
+        .await;
+        assert_eq!(default, fanout, "an unset flag must not fill or use a hint");
+
+        store.ctx.enable_pool_location_hints_for_test();
+        read_counts().await;
+        let hit = read_counts().await;
+        for (hit, fanout) in hit.into_iter().zip(fanout) {
+            assert!(hit > 0 && hit < fanout, "explicit opt-in must allow a proven hit: {hit} vs {fanout}");
+        }
+        shutdown.cancel();
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -4286,8 +4353,18 @@ mod tests {
     #[serial_test::serial]
     fn non_linux_multipool_location_hint_stays_off_with_explicit_enable() {
         temp_env::with_var(ENV_RUSTFS_MULTIPOOL_READ_LOCATION_HINT_ENABLE, Some("true"), || {
-            assert!(!is_multipool_read_location_hint_enabled());
+            assert!(!is_multipool_read_location_hint_enabled(false));
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn setup_pool_location_hint_test_store(
+        name: &str,
+        drives_per_pool: &[usize],
+    ) -> (tempfile::TempDir, Arc<ECStore>, CancellationToken) {
+        let fixture = setup_multi_pool_test_store(name, drives_per_pool).await;
+        fixture.1.ctx.enable_pool_location_hints_for_test();
+        fixture
     }
 
     #[test]
@@ -4382,7 +4459,7 @@ mod tests {
     async fn multipool_location_hint_tracks_cross_pool_writes_deletes_and_pool_suspension() {
         use tokio::io::AsyncReadExt as _;
 
-        let (_temp_dir, store, shutdown) = setup_multi_pool_test_store("multipool-location-hint", &[2, 2]).await;
+        let (_temp_dir, store, shutdown) = setup_pool_location_hint_test_store("multipool-location-hint", &[2, 2]).await;
         let bucket = "hint-bucket";
         let key = "hint-object";
         store
@@ -4554,7 +4631,7 @@ mod tests {
     async fn multipool_location_hint_does_not_hide_a_newer_copy_on_returning_drives() {
         use tokio::io::AsyncReadExt as _;
 
-        let (dirs, store, shutdown) = setup_multi_pool_test_store("hint-recovery", &[4, 4]).await;
+        let (dirs, store, shutdown) = setup_pool_location_hint_test_store("hint-recovery", &[4, 4]).await;
         let bucket = "hint-recovery";
         store
             .make_bucket(bucket, &MakeBucketOptions::default())
@@ -4644,7 +4721,7 @@ mod tests {
     async fn multipool_location_hint_does_not_trust_unformatted_stand_ins() {
         use crate::disk::DiskOption;
 
-        let (dirs, store, shutdown) = setup_multi_pool_test_store("hint-stand-in", &[4, 4]).await;
+        let (dirs, store, shutdown) = setup_pool_location_hint_test_store("hint-stand-in", &[4, 4]).await;
         let bucket = "hint-stand-in";
         let key = "object.bin";
         store
@@ -4714,7 +4791,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn multipool_location_hint_is_retired_when_a_drive_handle_is_replaced() {
-        let (_dirs, store, shutdown) = setup_multi_pool_test_store("hint-reconnect", &[4, 4]).await;
+        let (_dirs, store, shutdown) = setup_pool_location_hint_test_store("hint-reconnect", &[4, 4]).await;
         let bucket = "hint-reconnect";
         let key = "object.bin";
         store
@@ -4763,7 +4840,7 @@ mod tests {
     async fn multipool_location_hint_does_not_hide_an_undecided_delete_rollback() {
         use crate::disk::{DeleteOptions, DiskAPI as _};
 
-        let (_dirs, store, shutdown) = setup_multi_pool_test_store("hint-rollback", &[4, 4]).await;
+        let (_dirs, store, shutdown) = setup_pool_location_hint_test_store("hint-rollback", &[4, 4]).await;
         let bucket = "hint-rollback";
         let key = "object.bin";
         store
@@ -4833,7 +4910,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn multipool_location_hint_keeps_head_error_order_after_a_failed_hit() {
-        let (dirs, store, shutdown) = setup_multi_pool_test_store("hint-error-order", &[4, 4]).await;
+        let (dirs, store, shutdown) = setup_pool_location_hint_test_store("hint-error-order", &[4, 4]).await;
         let bucket = "hint-error-order";
         let key = "object.bin";
         store
@@ -4906,7 +4983,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn multipool_location_hint_retires_on_borrowed_self_copy() {
-        let (_dirs, store, shutdown) = setup_multi_pool_test_store("hint-self-copy", &[2, 2]).await;
+        let (_dirs, store, shutdown) = setup_pool_location_hint_test_store("hint-self-copy", &[2, 2]).await;
         let bucket = "hint-self-copy";
         let key = "object.bin";
         store
@@ -4957,7 +5034,7 @@ mod tests {
     async fn multipool_location_hint_bypasses_warm_entry_after_reload_starts() {
         use tokio::io::AsyncReadExt as _;
 
-        let (_dirs, store, shutdown) = setup_multi_pool_test_store("hint-reload", &[2, 2]).await;
+        let (_dirs, store, shutdown) = setup_pool_location_hint_test_store("hint-reload", &[2, 2]).await;
         let bucket = "hint-reload";
         let key = "object.bin";
         store

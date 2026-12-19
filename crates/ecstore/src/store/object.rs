@@ -16612,6 +16612,7 @@ mod tests {
     #[serial_test::serial(body_cache_hook)]
     async fn distributed_multipool_location_hint_falls_back_on_missing_lost_or_advanced_proof() {
         let (_dirs, reader) = store_with_lock_domains("identical").await;
+        reader.ctx.enable_pool_location_hints_for_test();
         let bucket = "distributed-location-hint";
         let key = "fenced-location-hint-object";
         reader
@@ -16733,6 +16734,7 @@ mod tests {
     #[serial_test::serial(body_cache_hook)]
     async fn distributed_multipool_location_hint_rejects_distinct_write_voters() {
         let (_dirs, store) = store_with_lock_domains("disjoint").await;
+        store.ctx.enable_pool_location_hints_for_test();
         let bucket = "disjoint-location-hint";
         let key = "peer-publication.bin";
         store
