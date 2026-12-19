@@ -69,12 +69,19 @@ pub fn validate_table_maintenance_config(config: &TableMaintenanceConfig) -> Tab
 
 use rustfs_concurrency::adaptive::{NodeAdmission, NodePermit};
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+use crate::vector_observability::{
+    VectorDiagnostics, VectorIndexBuildEligibility, VectorIndexKind, VectorIoDirection, VectorMaintenanceMemoryRejection,
+    VectorMaintenanceTaskType, publish_vector_maintenance_io_in_flight, publish_vector_maintenance_memory_gauges,
+    record_vector_maintenance_completed_batch, record_vector_maintenance_io_transfer, record_vector_maintenance_io_wait,
+    record_vector_maintenance_memory_rejection,
+};
 
 pub const VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES: u64 = 65_536;
 pub const VECTOR_MAINTENANCE_MAX_BATCH_BYTES: u64 = 16 * 1024 * 1024;
@@ -87,6 +94,8 @@ pub struct VectorMaintenanceRuntimeConfig {
     pub enabled: bool,
     /// Server-local access to the bounded queue for committed search builds.
     pub text_build_requests: Option<Arc<super::periodic::VectorTextBuildRequests>>,
+    /// Optional instance-bound diagnostic ring buffers; defaults to the global bounded ring.
+    pub diagnostics: Option<Arc<VectorDiagnostics>>,
     pub execution_account: String,
     pub discovery_interval: Duration,
     pub pass_admission_budget: Duration,
@@ -111,6 +120,7 @@ impl Default for VectorMaintenanceRuntimeConfig {
     fn default() -> Self {
         Self {
             text_build_requests: None,
+            diagnostics: None,
             enabled: rustfs_config::DEFAULT_S3VECTORS_MAINTENANCE_ENABLE.is_enabled(),
             execution_account: String::new(),
             discovery_interval: Duration::from_secs(300),
@@ -336,6 +346,87 @@ pub enum VectorMaintenanceLane {
     Control,
 }
 
+#[derive(Debug, Default)]
+struct VectorMaintenanceBudgetAccounting {
+    reserved_memory_bytes: AtomicU64,
+    peak_memory_bytes: AtomicU64,
+    in_flight_io: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+pub struct VectorMaintenanceTaskTelemetry {
+    live_memory_bytes: AtomicU64,
+    peak_memory_bytes: AtomicU64,
+    io_read_ops: AtomicU64,
+    io_read_bytes: AtomicU64,
+    io_write_ops: AtomicU64,
+    io_write_bytes: AtomicU64,
+    completed_batches: AtomicU64,
+    is_retry: AtomicBool,
+    job_id: parking_lot::Mutex<Option<Uuid>>,
+    attempt: AtomicUsize,
+    base_generation: AtomicU64,
+    published_generation: AtomicU64,
+    manifest_version: AtomicU64,
+    index_eligibility: parking_lot::Mutex<Option<(VectorIndexKind, VectorIndexBuildEligibility)>>,
+    completed_indices: parking_lot::Mutex<Vec<VectorIndexKind>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VectorMaintenanceTaskTelemetrySnapshot {
+    pub peak_memory_bytes: u64,
+    pub io_read_ops: u64,
+    pub io_read_bytes: u64,
+    pub io_write_ops: u64,
+    pub io_write_bytes: u64,
+    pub completed_batches: u64,
+    pub is_retry: bool,
+    pub job_id: Option<Uuid>,
+    pub attempt: Option<u16>,
+    pub base_generation: Option<u64>,
+    pub published_generation: Option<u64>,
+    pub manifest_version: Option<u64>,
+    pub index_eligibility: Option<(VectorIndexKind, VectorIndexBuildEligibility)>,
+    pub completed_indices: Vec<VectorIndexKind>,
+}
+
+impl VectorMaintenanceTaskTelemetry {
+    fn on_memory_reserved(&self, granted_bytes: u64) {
+        let live = self
+            .live_memory_bytes
+            .fetch_add(granted_bytes, Ordering::AcqRel)
+            .saturating_add(granted_bytes);
+        self.peak_memory_bytes.fetch_max(live, Ordering::AcqRel);
+    }
+
+    fn on_memory_released(&self, granted_bytes: u64) {
+        self.live_memory_bytes.fetch_sub(granted_bytes, Ordering::AcqRel);
+    }
+
+    pub fn snapshot(&self) -> VectorMaintenanceTaskTelemetrySnapshot {
+        let attempt = self.attempt.load(Ordering::Acquire);
+        let base_gen = self.base_generation.load(Ordering::Acquire);
+        let pub_gen = self.published_generation.load(Ordering::Acquire);
+        let manifest_ver = self.manifest_version.load(Ordering::Acquire);
+        VectorMaintenanceTaskTelemetrySnapshot {
+            peak_memory_bytes: self.peak_memory_bytes.load(Ordering::Acquire),
+            io_read_ops: self.io_read_ops.load(Ordering::Acquire),
+            io_read_bytes: self.io_read_bytes.load(Ordering::Acquire),
+            io_write_ops: self.io_write_ops.load(Ordering::Acquire),
+            io_write_bytes: self.io_write_bytes.load(Ordering::Acquire),
+            completed_batches: self.completed_batches.load(Ordering::Acquire),
+            is_retry: self.is_retry.load(Ordering::Acquire),
+            job_id: *self.job_id.lock(),
+            attempt: (attempt > 0).then(|| u16::try_from(attempt).unwrap_or(u16::MAX)),
+            base_generation: (base_gen > 0).then_some(base_gen),
+            published_generation: (pub_gen > 0).then_some(pub_gen),
+            manifest_version: (manifest_ver > 0).then_some(manifest_ver),
+            index_eligibility: *self.index_eligibility.lock(),
+            completed_indices: self.completed_indices.lock().clone(),
+        }
+    }
+}
+
 pub struct VectorMaintenanceBudgets {
     memory: Arc<Semaphore>,
     memory_bytes: u64,
@@ -345,11 +436,43 @@ pub struct VectorMaintenanceBudgets {
     control: Arc<Semaphore>,
     active_resources: Mutex<Vec<CatalogResourceIdentity>>,
     node: Option<Arc<NodeAdmission>>,
+    accounting: Arc<VectorMaintenanceBudgetAccounting>,
 }
 
 #[derive(Debug)]
 pub struct VectorMaintenanceMemoryReservation {
     _permit: OwnedSemaphorePermit,
+    accounting: Arc<VectorMaintenanceBudgetAccounting>,
+    task: Option<Arc<VectorMaintenanceTaskTelemetry>>,
+    granted_bytes: u64,
+}
+
+impl Drop for VectorMaintenanceMemoryReservation {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.on_memory_released(self.granted_bytes);
+        }
+        let current = self
+            .accounting
+            .reserved_memory_bytes
+            .fetch_sub(self.granted_bytes, Ordering::AcqRel)
+            .saturating_sub(self.granted_bytes);
+        let peak = self.accounting.peak_memory_bytes.load(Ordering::Acquire);
+        publish_vector_maintenance_memory_gauges(current, peak);
+    }
+}
+
+#[derive(Debug)]
+pub struct VectorMaintenanceIoPermit {
+    _permit: OwnedSemaphorePermit,
+    accounting: Arc<VectorMaintenanceBudgetAccounting>,
+}
+
+impl Drop for VectorMaintenanceIoPermit {
+    fn drop(&mut self) {
+        let current = self.accounting.in_flight_io.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+        publish_vector_maintenance_io_in_flight(current);
+    }
 }
 
 #[derive(Debug)]
@@ -379,6 +502,59 @@ impl VectorMaintenanceBudgets {
             control: Arc::new(Semaphore::new(config.control_concurrency.get())),
             active_resources: Mutex::new(Vec::with_capacity(config.compute_concurrency.get() + config.control_concurrency.get())),
             node,
+            accounting: Arc::default(),
+        }))
+    }
+
+    pub fn reserved_memory_bytes(&self) -> u64 {
+        self.accounting.reserved_memory_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn peak_memory_bytes(&self) -> u64 {
+        self.accounting.peak_memory_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn in_flight_io(&self) -> u64 {
+        self.accounting.in_flight_io.load(Ordering::Acquire)
+    }
+
+    fn try_reserve_memory_for_task(
+        &self,
+        bytes: u64,
+        task: Option<Arc<VectorMaintenanceTaskTelemetry>>,
+    ) -> Result<Arc<VectorMaintenanceMemoryReservation>, VectorMaintenanceBudgetError> {
+        let units = bytes
+            .checked_add(VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES - 1)
+            .map(|bytes| bytes / VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES)
+            .and_then(|units| u32::try_from(units).ok())
+            .filter(|_| bytes <= self.memory_bytes)
+            .ok_or_else(|| {
+                record_vector_maintenance_memory_rejection(VectorMaintenanceMemoryRejection::Exceeded);
+                VectorMaintenanceBudgetError::Exceeded {
+                    requested_bytes: bytes,
+                    limit_bytes: self.memory_bytes,
+                }
+            })?;
+        let permit = self.memory.clone().try_acquire_many_owned(units).map_err(|_| {
+            record_vector_maintenance_memory_rejection(VectorMaintenanceMemoryRejection::Unavailable);
+            VectorMaintenanceBudgetError::Unavailable
+        })?;
+        let granted_bytes = u64::from(units).saturating_mul(VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES);
+        let current = self
+            .accounting
+            .reserved_memory_bytes
+            .fetch_add(granted_bytes, Ordering::AcqRel)
+            .saturating_add(granted_bytes);
+        let prev_peak = self.accounting.peak_memory_bytes.fetch_max(current, Ordering::AcqRel);
+        publish_vector_maintenance_memory_gauges(current, prev_peak.max(current));
+        if let Some(task) = &task {
+            task.on_memory_reserved(granted_bytes);
+        }
+        Ok(Arc::new(VectorMaintenanceMemoryReservation {
+            _permit: permit,
+            accounting: self.accounting.clone(),
+            task,
+            granted_bytes,
         }))
     }
 
@@ -387,48 +563,49 @@ impl VectorMaintenanceBudgets {
         &self,
         bytes: u64,
     ) -> Result<Arc<VectorMaintenanceMemoryReservation>, VectorMaintenanceBudgetError> {
-        let units = bytes
-            .checked_add(VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES - 1)
-            .map(|bytes| bytes / VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES)
-            .and_then(|units| u32::try_from(units).ok())
-            .filter(|_| bytes <= self.memory_bytes)
-            .ok_or(VectorMaintenanceBudgetError::Exceeded {
-                requested_bytes: bytes,
-                limit_bytes: self.memory_bytes,
-            })?;
-        let permit = self
-            .memory
-            .clone()
-            .try_acquire_many_owned(units)
-            .map_err(|_| VectorMaintenanceBudgetError::Unavailable)?;
-        Ok(Arc::new(VectorMaintenanceMemoryReservation { _permit: permit }))
+        self.try_reserve_memory_for_task(bytes, None)
     }
 
-    pub fn try_reserve_batch(&self, bytes: u64) -> Result<Arc<VectorMaintenanceBatchReservation>, VectorMaintenanceBudgetError> {
+    fn try_reserve_batch_for_task(
+        &self,
+        bytes: u64,
+        task: Option<Arc<VectorMaintenanceTaskTelemetry>>,
+    ) -> Result<Arc<VectorMaintenanceBatchReservation>, VectorMaintenanceBudgetError> {
         if bytes > VECTOR_MAINTENANCE_MAX_BATCH_BYTES {
+            record_vector_maintenance_memory_rejection(VectorMaintenanceMemoryRejection::Exceeded);
             return Err(VectorMaintenanceBudgetError::Exceeded {
                 requested_bytes: bytes,
                 limit_bytes: VECTOR_MAINTENANCE_MAX_BATCH_BYTES,
             });
         }
-        let slot = self
-            .batches
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| VectorMaintenanceBudgetError::Unavailable)?;
-        let memory = self.try_reserve_memory(bytes)?;
+        let slot = self.batches.clone().try_acquire_owned().map_err(|_| {
+            record_vector_maintenance_memory_rejection(VectorMaintenanceMemoryRejection::Unavailable);
+            VectorMaintenanceBudgetError::Unavailable
+        })?;
+        let memory = self.try_reserve_memory_for_task(bytes, task)?;
         Ok(Arc::new(VectorMaintenanceBatchReservation {
             _memory: memory,
             _slot: slot,
         }))
     }
 
+    pub fn try_reserve_batch(&self, bytes: u64) -> Result<Arc<VectorMaintenanceBatchReservation>, VectorMaintenanceBudgetError> {
+        self.try_reserve_batch_for_task(bytes, None)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
-    pub fn try_acquire_io(&self) -> Result<OwnedSemaphorePermit, VectorMaintenanceBudgetError> {
-        self.io
+    pub fn try_acquire_io(&self) -> Result<VectorMaintenanceIoPermit, VectorMaintenanceBudgetError> {
+        let permit = self
+            .io
             .clone()
             .try_acquire_owned()
-            .map_err(|_| VectorMaintenanceBudgetError::Unavailable)
+            .map_err(|_| VectorMaintenanceBudgetError::Unavailable)?;
+        let current = self.accounting.in_flight_io.fetch_add(1, Ordering::AcqRel) + 1;
+        publish_vector_maintenance_io_in_flight(current);
+        Ok(VectorMaintenanceIoPermit {
+            _permit: permit,
+            accounting: self.accounting.clone(),
+        })
     }
 
     /// Acquire all scheduling units before any Catalog or object protection.
@@ -496,6 +673,9 @@ pub struct VectorMaintenanceControl {
     dispatch: Option<Arc<VectorMaintenanceDispatchGuard>>,
     pub(super) text_batch_fence: Option<TableCatalogObjectMutationFence>,
     pub(super) text_progress: Option<Arc<std::sync::OnceLock<(Uuid, u64)>>>,
+    telemetry: Arc<VectorMaintenanceTaskTelemetry>,
+    diagnostics: Arc<VectorDiagnostics>,
+    queue_wait_ns: u64,
 }
 
 impl VectorMaintenanceControl {
@@ -507,6 +687,84 @@ impl VectorMaintenanceControl {
             dispatch: None,
             text_batch_fence: None,
             text_progress: None,
+            telemetry: Arc::default(),
+            diagnostics: crate::vector_observability::global_vector_diagnostics(),
+            queue_wait_ns: 0,
+        }
+    }
+
+    pub fn with_diagnostics(mut self, diagnostics: Arc<VectorDiagnostics>) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
+    pub fn diagnostics(&self) -> &Arc<VectorDiagnostics> {
+        &self.diagnostics
+    }
+
+    pub(super) fn with_queue_wait(mut self, wait: Duration) -> Self {
+        self.queue_wait_ns = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+        self
+    }
+
+    pub fn queue_wait_ns(&self) -> u64 {
+        self.queue_wait_ns
+    }
+
+    pub fn telemetry(&self) -> &Arc<VectorMaintenanceTaskTelemetry> {
+        &self.telemetry
+    }
+
+    pub fn record_io_read(&self, bytes: u64) {
+        self.telemetry.io_read_ops.fetch_add(1, Ordering::Relaxed);
+        if bytes > 0 {
+            self.telemetry.io_read_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        record_vector_maintenance_io_transfer(VectorIoDirection::Read, bytes);
+    }
+
+    pub fn record_io_write(&self, bytes: u64) {
+        self.telemetry.io_write_ops.fetch_add(1, Ordering::Relaxed);
+        if bytes > 0 {
+            self.telemetry.io_write_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        record_vector_maintenance_io_transfer(VectorIoDirection::Write, bytes);
+    }
+
+    pub fn record_completed_batch(&self, task_kind: VectorMaintenanceTaskType) {
+        self.telemetry.completed_batches.fetch_add(1, Ordering::Relaxed);
+        record_vector_maintenance_completed_batch(task_kind);
+    }
+
+    pub fn record_index_build_eligibility(&self, kind: VectorIndexKind, status: VectorIndexBuildEligibility) {
+        *self.telemetry.index_eligibility.lock() = Some((kind, status));
+        crate::vector_observability::record_vector_index_build_eligibility(kind, status);
+    }
+
+    pub fn record_index_build_completed(&self, kind: VectorIndexKind) {
+        {
+            let mut completed = self.telemetry.completed_indices.lock();
+            if !completed.contains(&kind) {
+                completed.push(kind);
+            }
+        }
+        crate::vector_observability::record_vector_index_build_completed(kind);
+    }
+
+    pub fn record_manifest_version(&self, version: u64) {
+        self.telemetry.manifest_version.store(version, Ordering::Release);
+    }
+
+    pub fn record_published_generation(&self, generation: u64) {
+        self.telemetry.published_generation.store(generation, Ordering::Release);
+    }
+
+    pub(super) fn bind_claimed_job(&self, job_id: Uuid, attempt: u16, is_retry: bool, base_generation: Option<u64>) {
+        *self.telemetry.job_id.lock() = Some(job_id);
+        self.telemetry.attempt.store(usize::from(attempt), Ordering::Release);
+        self.telemetry.is_retry.store(is_retry, Ordering::Release);
+        if let Some(generation) = base_generation {
+            self.telemetry.base_generation.store(generation, Ordering::Release);
         }
     }
 
@@ -548,28 +806,43 @@ impl VectorMaintenanceControl {
     }
 
     pub fn reserve_memory(&self, bytes: u64) -> Result<Arc<VectorMaintenanceMemoryReservation>, VectorMaintenanceBudgetError> {
-        self.check_admission()?;
-        self.budgets.try_reserve_memory(bytes)
+        if let Err(err) = self.check_admission() {
+            record_vector_maintenance_memory_rejection(VectorMaintenanceMemoryRejection::Stopped);
+            return Err(err);
+        }
+        self.budgets.try_reserve_memory_for_task(bytes, Some(self.telemetry.clone()))
     }
 
     pub fn reserve_batch(
         &self,
         measured_bytes: u64,
     ) -> Result<Arc<VectorMaintenanceBatchReservation>, VectorMaintenanceBudgetError> {
-        self.check_admission()?;
-        self.budgets.try_reserve_batch(measured_bytes)
+        if let Err(err) = self.check_admission() {
+            record_vector_maintenance_memory_rejection(VectorMaintenanceMemoryRejection::Stopped);
+            return Err(err);
+        }
+        self.budgets
+            .try_reserve_batch_for_task(measured_bytes, Some(self.telemetry.clone()))
     }
 
     /// Only waiting for admission is cancellable. The returned permit follows real I/O.
-    pub fn acquire_io(&self) -> BoxFuture<'_, Result<OwnedSemaphorePermit, VectorMaintenanceBudgetError>> {
+    pub fn acquire_io(&self) -> BoxFuture<'_, Result<VectorMaintenanceIoPermit, VectorMaintenanceBudgetError>> {
         Box::pin(async move {
             self.check_admission()?;
+            let wait_started = std::time::Instant::now();
             let permit = tokio::select! {
                 biased;
                 _ = self.stop_new_work.cancelled() => return Err(VectorMaintenanceBudgetError::Stopped),
                 _ = tokio::time::sleep_until(self.admission_deadline) => return Err(VectorMaintenanceBudgetError::Stopped),
                 permit = self.budgets.io.clone().acquire_owned() => permit.map_err(|_| VectorMaintenanceBudgetError::Unavailable)?,
             };
+            record_vector_maintenance_io_wait(wait_started.elapsed().as_secs_f64());
+            let current = self.budgets.accounting.in_flight_io.fetch_add(1, Ordering::AcqRel) + 1;
+            let permit = VectorMaintenanceIoPermit {
+                _permit: permit,
+                accounting: self.budgets.accounting.clone(),
+            };
+            publish_vector_maintenance_io_in_flight(current);
             self.check_admission()?;
             Ok(permit)
         })

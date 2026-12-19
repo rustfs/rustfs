@@ -82,6 +82,7 @@ fn admitted_runtime<'a>(
         let mut config = VectorMaintenanceRuntimeConfig::from_server_config(&snapshot)?.with_env_overrides()?;
         if super::super::s3vectors_enabled_from_env() || config.enabled {
             config.text_build_requests = Some(server.text_build_requests.clone());
+            config.diagnostics = Some(app.vector_diagnostics());
         } else {
             return Ok(None);
         }
@@ -91,7 +92,7 @@ fn admitted_runtime<'a>(
     .boxed()
 }
 
-async fn execution_context(
+pub(crate) async fn execution_context(
     app: Arc<AppContext>,
     config: &VectorMaintenanceRuntimeConfig,
 ) -> Result<
@@ -140,7 +141,9 @@ pub(crate) async fn run_text_build_batch(
     entry: &crate::table_catalog::VectorCatalogEntry,
 ) -> Result<crate::table_catalog::VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> {
     use crate::table_catalog::*;
-    let config = VectorMaintenanceRuntimeConfig::default();
+    let mut config = VectorMaintenanceRuntimeConfig::default();
+    let diagnostics = app.vector_diagnostics();
+    config.diagnostics = Some(diagnostics.clone());
     let (_, context) = execution_context(app, &config).await?;
     let Some(checkpoint) = context
         .source
@@ -156,7 +159,8 @@ pub(crate) async fn run_text_build_batch(
         CancellationToken::new(),
         tokio::time::Instant::now() + config.execution_admission_budget,
         VectorMaintenanceBudgets::new(&config, None)?,
-    );
+    )
+    .with_diagnostics(diagnostics);
     execute_vector_text_build((*catalog).clone(), resource, checkpoint, policy, worker, context, control).await
 }
 

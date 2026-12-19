@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use super::{
     DatasetError, SearchConfiguration, VectorRecord,
-    dataset::{column_array, required_array},
+    dataset::{column_array, execute_scanner_with_plan, plan_dataset_rows_read, required_array},
     filter::filter_expr,
     schema::{KEY_COLUMN, TEXT_TERMS_COLUMN},
 };
@@ -143,6 +143,18 @@ pub(super) async fn search(
     top_k: NonZeroUsize,
     filter: Option<ValidatedFilter>,
 ) -> Result<Vec<TextMatch>, DatasetError> {
+    search_with_rows_read(dataset, config, fields, top_k, filter)
+        .await
+        .map(|(matches, _)| matches)
+}
+
+pub(super) async fn search_with_rows_read(
+    dataset: &Dataset,
+    config: &SearchConfiguration,
+    fields: &[(&str, &str)],
+    top_k: NonZeroUsize,
+    filter: Option<ValidatedFilter>,
+) -> Result<(Vec<TextMatch>, u64), DatasetError> {
     if top_k.get() > 10_000 {
         return Err(DatasetError::InvalidQueryLimit);
     }
@@ -162,8 +174,10 @@ pub(super) async fn search(
         }
     }
     if stats.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
+
+    let mut rows_read: u64 = 0;
 
     // BM25 document frequencies describe the whole committed field. Filtering applies only to candidate selection.
     let mut scan = dataset.scan();
@@ -172,8 +186,10 @@ pub(super) async fn search(
         .batch_size_bytes(2 * 1024 * 1024)
         .batch_readahead(1)
         .fragment_readahead(1);
-    let mut stream = scan.try_into_stream().await?;
+    let (stats_plan, mut stream) = execute_scanner_with_plan(&scan, Some(128)).await?;
+    let mut stats_yielded: u64 = 0;
     while let Some(batch) = stream.try_next().await? {
+        stats_yielded = stats_yielded.saturating_add(batch.num_rows() as u64);
         let terms = column_array::<StringArray>(&batch, TEXT_TERMS_COLUMN)?;
         for json in terms.iter().flatten() {
             let document: DocumentTerms = serde_json::from_str(json)?;
@@ -189,6 +205,8 @@ pub(super) async fn search(
         }
         tokio::task::yield_now().await;
     }
+    drop(stream);
+    rows_read = rows_read.saturating_add(plan_dataset_rows_read(stats_plan.as_ref()).max(stats_yielded));
 
     let mut scan = dataset.scan();
     scan.project(&[KEY_COLUMN, TEXT_TERMS_COLUMN])?
@@ -200,9 +218,11 @@ pub(super) async fn search(
     if let Some(filter) = filter {
         scan.filter_expr(filter_expr(filter));
     }
-    let mut stream = scan.try_into_stream().await?;
+    let (score_plan, mut stream) = execute_scanner_with_plan(&scan, Some(128)).await?;
     let mut best = BinaryHeap::with_capacity(top_k.get());
+    let mut score_yielded: u64 = 0;
     while let Some(batch) = stream.try_next().await? {
+        score_yielded = score_yielded.saturating_add(batch.num_rows() as u64);
         let terms = column_array::<StringArray>(&batch, TEXT_TERMS_COLUMN)?;
         let keys = required_array::<StringArray>(&batch, KEY_COLUMN)?;
         let ids = required_array::<UInt64Array>(&batch, "_rowid")?;
@@ -247,7 +267,9 @@ pub(super) async fn search(
         }
         tokio::task::yield_now().await;
     }
-    Ok(best.into_sorted_vec())
+    drop(stream);
+    rows_read = rows_read.saturating_add(plan_dataset_rows_read(score_plan.as_ref()).max(score_yielded));
+    Ok((best.into_sorted_vec(), rows_read))
 }
 
 #[cfg(test)]

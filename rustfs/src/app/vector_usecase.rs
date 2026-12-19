@@ -56,6 +56,7 @@ pub(crate) struct DefaultVectorUsecase {
     limits: ManifestIoLimits,
     max_write_attempts: NonZeroUsize,
     numeric_proof_cache: Arc<crate::vector::lance::LanceNumericProofCache>,
+    diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
 }
 
 pub(crate) struct AuthorizedVectorRequest {
@@ -88,7 +89,13 @@ impl DefaultVectorUsecase {
             limits,
             max_write_attempts,
             numeric_proof_cache: app.vector_numeric_proof_cache(),
+            diagnostics: app.vector_diagnostics(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diagnostics(&self) -> &Arc<crate::table_catalog::VectorDiagnostics> {
+        &self.diagnostics
     }
 
     fn buckets(&self) -> DefaultBucketUsecase {
@@ -483,6 +490,7 @@ impl DefaultVectorUsecase {
                         };
                         let execution = VectorService::new(catalog, self.limits, self.max_write_attempts)
                             .with_numeric_proof_cache(self.numeric_proof_cache.clone())
+                            .with_diagnostics(self.diagnostics.clone())
                             .execute(&context)
                             .await;
                         #[cfg(test)]

@@ -96,6 +96,7 @@ async fn recover_interrupted_text_build(publication: Option<CommitLogStatus>, ex
     let VectorMaintenanceClaimOutcome::Acquired(first) = claim(&queued).await.expect("first claim") else {
         panic!("expected first claim");
     };
+    assert!(!first.snapshot().job().is_retry_attempt());
     assert!(matches!(
         claim(first.snapshot()).await.expect("live competitor"),
         VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::Owned)
@@ -246,6 +247,7 @@ async fn recover_interrupted_text_build(publication: Option<CommitLogStatus>, ex
         };
         assert_eq!(next.lease().job_id(), spec.job_id);
         assert_eq!(next.lease().attempt(), job.attempt % 2 + 1);
+        assert!(next.snapshot().job().is_retry_attempt());
         assert_eq!(
             next.snapshot().job.text_retry_generation,
             job.text_retry_generation + u64::from(job.attempt == 2)

@@ -356,6 +356,7 @@ hostname = "0.4.2"
 ipnetwork = { version = "0.21.1" }
 lance = { version = "=15.0.0", default-features = false }
 lance-core = { version = "=15.0.0", default-features = false }
+lance-datafusion = { version = "=15.0.0", default-features = false }
 lance-file = { version = "=15.0.0", default-features = false }
 lance-index = { version = "=15.0.0", default-features = false }
 lance-io = { version = "=15.0.0", default-features = false }

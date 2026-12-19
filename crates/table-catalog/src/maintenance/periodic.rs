@@ -27,6 +27,10 @@ use super::config::{
     VectorMaintenanceBudgetError, VectorMaintenanceBudgets, VectorMaintenanceDiscoveryBudget, VectorMaintenanceLane,
     VectorMaintenanceMemoryReservation, VectorMaintenanceRuntimeConfig,
 };
+use crate::vector_observability::{
+    VectorDiagnostics, VectorMaintenanceQueueEvent, VectorMaintenanceTaskType, global_vector_diagnostics,
+    publish_vector_maintenance_queue_backlog, record_vector_maintenance_queue_event, record_vector_maintenance_queue_wait,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorMaintenancePreparationKind {
@@ -330,6 +334,7 @@ impl VectorMaintenanceQueuedTarget {
 struct VectorMaintenanceQueueSlot {
     target: VectorMaintenanceQueuedTarget,
     bytes: usize,
+    enqueued_at: Instant,
     _memory: Arc<VectorMaintenanceMemoryReservation>,
 }
 
@@ -460,11 +465,23 @@ struct VectorMaintenanceQueue {
     control: Vec<VectorMaintenanceQueueSlot>,
     compute_bytes: usize,
     control_bytes: usize,
+    base_bytes: usize,
     lane_capacity: usize,
     lane_bytes: usize,
     next_compute: VectorMaintenanceKind,
     budgets: Arc<VectorMaintenanceBudgets>,
     _allocation: Arc<VectorMaintenanceMemoryReservation>,
+}
+
+impl Drop for VectorMaintenanceQueue {
+    fn drop(&mut self) {
+        if !self.compute.is_empty() {
+            publish_vector_maintenance_queue_backlog(VectorMaintenanceLane::Compute, 0, 0);
+        }
+        if !self.control.is_empty() {
+            publish_vector_maintenance_queue_backlog(VectorMaintenanceLane::Control, 0, 0);
+        }
+    }
 }
 
 impl VectorMaintenanceQueue {
@@ -487,6 +504,7 @@ impl VectorMaintenanceQueue {
             control: Vec::with_capacity(lane_capacity),
             compute_bytes: base_bytes,
             control_bytes: base_bytes,
+            base_bytes,
             lane_capacity,
             lane_bytes,
             next_compute: VectorMaintenanceKind::AnnBuild,
@@ -495,17 +513,27 @@ impl VectorMaintenanceQueue {
         })
     }
 
+    fn publish_lane_backlog(&self, lane: VectorMaintenanceLane) {
+        let (depth, used) = match lane {
+            VectorMaintenanceLane::Compute => (self.compute.len(), self.compute_bytes),
+            VectorMaintenanceLane::Control => (self.control.len(), self.control_bytes),
+        };
+        publish_vector_maintenance_queue_backlog(lane, depth, used.saturating_sub(self.base_bytes));
+    }
+
     fn len(&self) -> usize {
         self.compute.len() + self.control.len()
     }
 
     fn push(&mut self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        let target_lane = target.lane();
         if let Some(slot) = self
             .compute
             .iter_mut()
             .chain(&mut self.control)
             .find(|slot| slot.target.same_work(&target))
         {
+            record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::Deduplicated);
             // A retry delays only its own checkpoint. Newer progress replaces it.
             if let (
                 VectorMaintenanceQueuedAction::TextBuild((_, queued)) | VectorMaintenanceQueuedAction::TextRetry((_, queued), _),
@@ -533,11 +561,14 @@ impl VectorMaintenanceQueue {
             };
             return Ok(false);
         }
-        let bytes = target.heap_bytes().ok_or(VectorMaintenanceBudgetError::Exceeded {
-            requested_bytes: u64::MAX,
-            limit_bytes: self.lane_bytes as u64,
+        let bytes = target.heap_bytes().ok_or_else(|| {
+            record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::RejectedMemory);
+            VectorMaintenanceBudgetError::Exceeded {
+                requested_bytes: u64::MAX,
+                limit_bytes: self.lane_bytes as u64,
+            }
         })?;
-        let (lane, used) = match target.lane() {
+        let (lane, used) = match target_lane {
             VectorMaintenanceLane::Compute => (&mut self.compute, &mut self.compute_bytes),
             VectorMaintenanceLane::Control => (&mut self.control, &mut self.control_bytes),
         };
@@ -560,31 +591,45 @@ impl VectorMaintenanceQueue {
             {
                 let units = |bytes: usize| (bytes as u64).div_ceil(VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES);
                 if units(bytes) > units(slot.bytes) {
-                    slot._memory = self.budgets.try_reserve_memory(bytes as u64)?;
+                    slot._memory = self.budgets.try_reserve_memory(bytes as u64).inspect_err(|_| {
+                        record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::RejectedMemory);
+                    })?;
                 }
                 *used = *used - slot.bytes + bytes;
                 slot.target = target;
                 slot.bytes = bytes;
+                slot.enqueued_at = Instant::now();
+                record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::Enqueued);
+                self.publish_lane_backlog(target_lane);
                 return Ok(true);
             }
             if lane.len() == self.lane_capacity {
+                record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::RejectedFull);
                 return Err(VectorMaintenanceBudgetError::Unavailable);
             }
         }
-        let next =
-            used.checked_add(bytes)
-                .filter(|total| *total <= self.lane_bytes)
-                .ok_or(VectorMaintenanceBudgetError::Exceeded {
+        let next = used
+            .checked_add(bytes)
+            .filter(|total| *total <= self.lane_bytes)
+            .ok_or_else(|| {
+                record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::RejectedMemory);
+                VectorMaintenanceBudgetError::Exceeded {
                     requested_bytes: bytes as u64,
                     limit_bytes: self.lane_bytes as u64,
-                })?;
-        let memory = self.budgets.try_reserve_memory(bytes as u64)?;
+                }
+            })?;
+        let memory = self.budgets.try_reserve_memory(bytes as u64).inspect_err(|_| {
+            record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::RejectedMemory);
+        })?;
         lane.push(VectorMaintenanceQueueSlot {
             target,
             bytes,
+            enqueued_at: Instant::now(),
             _memory: memory,
         });
         *used = next;
+        record_vector_maintenance_queue_event(target_lane, VectorMaintenanceQueueEvent::Enqueued);
+        self.publish_lane_backlog(target_lane);
         Ok(true)
     }
 
@@ -621,16 +666,19 @@ impl VectorMaintenanceQueue {
                 _ => VectorMaintenanceKind::AnnBuild,
             };
         }
+        self.publish_lane_backlog(lane);
         Some(slot)
     }
 
     fn restore(&mut self, slot: VectorMaintenanceQueueSlot) {
-        let (lane, used) = match slot.target.lane() {
+        let target_lane = slot.target.lane();
+        let (lane, used) = match target_lane {
             VectorMaintenanceLane::Compute => (&mut self.compute, &mut self.compute_bytes),
             VectorMaintenanceLane::Control => (&mut self.control, &mut self.control_bytes),
         };
         *used += slot.bytes;
         lane.push(slot);
+        self.publish_lane_backlog(target_lane);
     }
 
     fn earliest_due(&self, include_overdue: bool) -> Option<OffsetDateTime> {
@@ -818,6 +866,7 @@ pub struct VectorMaintenanceScheduler<B: TableCatalogObjectBackend> {
     worker: VectorMaintenanceWorker,
     policy: VectorMaintenancePolicyV1,
     budgets: Arc<VectorMaintenanceBudgets>,
+    diagnostics: Arc<VectorDiagnostics>,
     queue: Arc<SharedVectorMaintenanceQueue>,
     admission_retry_at: Option<Instant>,
     cursor: Option<VectorMaintenanceDiscoveryCursor>,
@@ -853,6 +902,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             ));
         }
         let budgets = VectorMaintenanceBudgets::new(&config, node_admission)?;
+        let diagnostics = config.diagnostics.clone().unwrap_or_else(global_vector_diagnostics);
         let queue = Arc::new(SharedVectorMaintenanceQueue {
             slots: parking_lot::Mutex::new(VectorMaintenanceQueue::new(&config, budgets.clone())?),
         });
@@ -875,6 +925,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             worker,
             policy,
             budgets,
+            diagnostics,
             queue,
             admission_retry_at: None,
             cursor: None,
@@ -888,6 +939,14 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             fatal_failure: None,
             next_lane: VectorMaintenanceLane::Control,
         })
+    }
+
+    pub fn diagnostics(&self) -> &Arc<VectorDiagnostics> {
+        &self.diagnostics
+    }
+
+    pub fn budgets(&self) -> &Arc<VectorMaintenanceBudgets> {
+        &self.budgets
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1106,6 +1165,9 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 let Some((slot, permit)) = self.queue.try_admit(lane, &mut unavailable)? else {
                     continue;
                 };
+                let queue_wait = slot.enqueued_at.elapsed();
+                let task_type = VectorMaintenanceTaskType::from_kind(slot.target.kind());
+                record_vector_maintenance_queue_wait(lane, task_type, queue_wait.as_secs_f64());
                 let backend = self.backend.clone();
                 let context = VectorMaintenanceExecutionContext {
                     identity: self.identity.clone(),
@@ -1127,6 +1189,8 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     Instant::now() + self.config.execution_admission_budget,
                     self.budgets.clone(),
                 )
+                .with_diagnostics(self.diagnostics.clone())
+                .with_queue_wait(queue_wait)
                 .with_text_progress(text_notify.is_some());
                 let continuation = text_notify
                     .zip(control.text_progress.clone())
@@ -3392,6 +3456,7 @@ mod vector_queue_tests {
             let identity = head.resource_identity();
             let resource = VectorMaintenanceResourceV1::try_new(identity, head.namespace(), head.name()).unwrap();
             let config = VectorMaintenanceRuntimeConfig {
+                diagnostics: Some(Arc::new(VectorDiagnostics::default())),
                 max_attempts: std::num::NonZeroU16::new(1).unwrap(),
                 retry_initial_backoff: StdDuration::from_secs(300),
                 ..enabled_config()
@@ -3431,6 +3496,11 @@ mod vector_queue_tests {
             assert_eq!(initial.start_ready(&token).await.unwrap(), 1);
             let report = initial.join_next().await.unwrap();
             assert_eq!((report.failed, report.retry_pending), (1, 1));
+            let snapshot = initial.diagnostics().snapshot();
+            assert_eq!(snapshot.maintenance.len(), 1);
+            let attempt = &snapshot.maintenance[0];
+            assert_eq!(attempt.outcome, VectorMaintenanceTaskOutcome::RetryScheduled);
+            assert_eq!(attempt.failure_code, Some(VectorMaintenanceFailureCode::StorageUnavailable));
             assert!(initial.next_retry_delay().is_some());
             assert!(!initial.push_test_target(target()).unwrap());
             assert_eq!(initial.start_ready(&token).await.unwrap(), 0);
@@ -3447,14 +3517,20 @@ mod vector_queue_tests {
             assert_eq!(reopened.start_ready(&token).await.unwrap(), 1);
             let report = reopened.join_next().await.unwrap();
             assert_eq!((report.failed, report.retry_pending), (0, 1));
+            let snapshot = reopened.diagnostics().snapshot();
+            assert_eq!(snapshot.maintenance.len(), 2);
+            let deferred = &snapshot.maintenance[1];
+            assert_eq!(deferred.outcome, VectorMaintenanceTaskOutcome::RetryScheduled);
+            assert_eq!(deferred.failure_code, None);
+            assert!(!deferred.is_retry);
             assert!(reopened.next_retry_delay().is_some());
             assert_eq!(reopened.start_ready(&token).await.unwrap(), 0);
             assert_eq!(store.read_vector_maintenance_job(identity, job_id).await.unwrap().unwrap(), before);
         });
     }
 
-    #[test]
-    fn vector_text_retry_yields_the_only_compute_slot_to_ready_work() {
+    #[tokio::test(start_paused = true)]
+    async fn vector_text_retry_yields_the_only_compute_slot_to_ready_work() {
         let config = VectorMaintenanceRuntimeConfig {
             queue_capacity: NonZeroUsize::new(2).unwrap(),
             ..Default::default()
@@ -3476,11 +3552,14 @@ mod vector_queue_tests {
         assert!(!queue.push(rediscovered()).unwrap());
         assert_eq!(queue.earliest_due(false), Some(due));
         assert!(queue.pop_ready(VectorMaintenanceLane::Compute, now).is_none());
+        tokio::time::advance(StdDuration::from_secs(1)).await;
+        let submitted_at = Instant::now();
         assert!(queue.push(second).unwrap());
         assert!(queue.push(rediscovered()).is_err());
         assert!(queue.push(retry()).is_err());
         assert_eq!(queue.len(), 1);
         let ready = queue.pop_ready(VectorMaintenanceLane::Compute, now).unwrap();
+        assert_eq!(ready.enqueued_at, submitted_at);
         assert_eq!(ready.target.resource, resource(Uuid::from_u128(2)));
         assert_eq!(queue.compute_bytes, base);
         assert!(queue.push(retry()).unwrap());
