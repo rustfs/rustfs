@@ -650,7 +650,7 @@ fn vector_list_indexes_handles_concurrent_delete_recreate_lookahead_parent_delet
             with_list_indexes_scan_budget_for_test(
                 &handle,
                 2,
-                2,
+                4,
                 fixture.execute(Request::ListIndexes(
                     serde_json::from_value(json!({
                         "vectorBucketName": bucket,
@@ -662,20 +662,21 @@ fn vector_list_indexes_handles_concurrent_delete_recreate_lookahead_parent_delet
             ),
         )
         .await;
-        let Response::ListIndexes(nomatch_out) = nomatch_res.expect("sparse zero-match prefix succeeds within 2-page budget")
+        let Response::ListIndexes(nomatch_out) = nomatch_res.expect("sparse zero-match prefix succeeds within 4-object budget")
         else {
             panic!("expected ListIndexes output");
         };
         assert!(nomatch_out.indexes.is_empty());
         assert!(nomatch_out.next_token.is_none());
         assert_eq!(nomatch_obs.catalog_pages_fetched, 1);
+        assert_eq!(nomatch_obs.backend_raw_objects_scanned, 0);
 
         let (tail_res, tail_obs) = observe_list_indexes_scan_for_test(
             &handle,
             with_list_indexes_scan_budget_for_test(
                 &handle,
                 2,
-                2,
+                4,
                 fixture.execute(Request::ListIndexes(
                     serde_json::from_value(json!({
                         "vectorBucketName": bucket,
@@ -687,13 +688,15 @@ fn vector_list_indexes_handles_concurrent_delete_recreate_lookahead_parent_delet
             ),
         )
         .await;
-        let Response::ListIndexes(within_budget) = tail_res.expect("sparse tail prefix succeeds within 2-page budget") else {
+        let Response::ListIndexes(within_budget) = tail_res.expect("sparse tail prefix succeeds within 4-object budget") else {
             panic!("expected ListIndexes output");
         };
         assert_eq!(within_budget.indexes.len(), 1);
         assert_eq!(within_budget.indexes[0].index_name, "zzz-target");
         assert!(within_budget.next_token.is_none());
         assert_eq!(tail_obs.catalog_pages_fetched, 1);
+        // `CreateIndex("zzz-target")` writes both `create-intent.json` and `table-entry.json`.
+        assert_eq!(tail_obs.backend_raw_objects_scanned, 2);
 
         for i in 0..5 {
             let tomb = format!("tomb-{i}");
@@ -708,22 +711,26 @@ fn vector_list_indexes_handles_concurrent_delete_recreate_lookahead_parent_delet
                 .await
                 .expect("delete index leaving in-prefix non-active catalog state");
         }
-        let budget_err = with_list_indexes_scan_budget_for_test(
+        let (budget_res, budget_obs) = observe_list_indexes_scan_for_test(
             &handle,
-            2,
-            2,
-            fixture.execute(Request::ListIndexes(
-                serde_json::from_value(json!({
-                    "vectorBucketName": bucket,
-                    "prefix": "tomb-",
-                    "maxResults": 2
-                }))
-                .unwrap(),
-            )),
+            with_list_indexes_scan_budget_for_test(
+                &handle,
+                2,
+                4,
+                fixture.execute(Request::ListIndexes(
+                    serde_json::from_value(json!({
+                        "vectorBucketName": bucket,
+                        "prefix": "tomb-",
+                        "maxResults": 2
+                    }))
+                    .unwrap(),
+                )),
+            ),
         )
-        .await
-        .expect_err("excessive in-prefix tombstones exceeding page budget must still fail boundedly");
+        .await;
+        let budget_err = budget_res.expect_err("excessive in-prefix tombstones exceeding raw-object budget must fail boundedly");
         assert_eq!(budget_err.code(), ErrorCode::ServiceUnavailable);
+        assert_eq!(budget_obs.backend_raw_objects_scanned, 4);
 
         // 3. Non-index-race Catalog conflict (corrupted TableBucketEntry binding while
         //    the physical ECStore bucket still exists) must fail closed with a modeled 500

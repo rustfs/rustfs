@@ -4,11 +4,12 @@
 use super::*;
 use crate::app::storage_api::test::RUSTFS_META_BUCKET;
 use crate::app::vector_usecase::bucket::{
-    ListIndexesScanObservation, observe_list_indexes_scan_for_test, with_list_indexes_scan_budget_for_test,
+    LIST_INDEXES_MAX_SCANNED_OBJECTS, ListIndexesScanObservation, observe_list_indexes_scan_for_test,
+    with_list_indexes_max_scanned_objects_for_test, with_list_indexes_scan_budget_for_test,
 };
 use crate::table_catalog::{
     CatalogHead, EcStoreTableCatalogObjectBackend, TableCatalogEntryState, TableCatalogObjectBackend as _,
-    TableCatalogPutPrecondition, TableEntry, VectorCatalogEntry,
+    TableCatalogPutPrecondition, TableEntry, VectorCatalogEntry, observe_ecstore_catalog_list_objects_page_for_test,
 };
 use futures::StreamExt as _;
 use std::collections::BTreeSet;
@@ -230,14 +231,14 @@ fn vector_list_indexes_10k_bucket_prefix_seek_read_pages_latency_and_completenes
             seed_started.elapsed()
         );
 
-        // (a) Zero matches in a 10,000-index bucket — even under a strict 2-page scan budget!
+        // (a) Zero matches in a 10,000-index bucket — even under a strict 32-object scan budget!
         let zero_started = Instant::now();
         let (zero_res, zero_obs) = observe_list_indexes_scan_for_test(
             &handle,
             with_list_indexes_scan_budget_for_test(
                 &handle,
                 16,
-                2,
+                32,
                 fixture.execute(Request::ListIndexes(
                     serde_json::from_value(json!({
                         "vectorBucketName": bucket,
@@ -256,14 +257,17 @@ fn vector_list_indexes_10k_bucket_prefix_seek_read_pages_latency_and_completenes
         assert!(zero_out.indexes.is_empty());
         assert!(zero_out.next_token.is_none());
         assert_eq!(zero_obs.catalog_pages_fetched, 1, "zero-match prefix must seek in 1 catalog page");
+        assert_eq!(zero_obs.backend_list_calls, 1);
+        assert_eq!(zero_obs.backend_raw_objects_scanned, 0);
         assert_eq!(zero_obs.catalog_entries_listed, 0);
         assert_eq!(zero_obs.indexes_opened, 0);
         eprintln!(
-            "[PR11 10k benchmark] (a) zero-match (`nomatch-`): catalog_pages={}, entries_listed={}, first_page_latency={:.2?}",
-            zero_obs.catalog_pages_fetched, zero_obs.catalog_entries_listed, zero_latency
+            "[PR11 10k benchmark] (a) zero-match (`nomatch-`): catalog_pages={}, raw_objects={}, entries_listed={}, first_page_latency={:.2?}",
+            zero_obs.catalog_pages_fetched, zero_obs.backend_raw_objects_scanned, zero_obs.catalog_entries_listed, zero_latency
         );
 
-        // Protocol-valid prefixes that cannot match any valid index name return empty in 1 catalog page.
+        // Protocol-valid prefixes that cannot match any valid index name return empty in 1 catalog page
+        // without issuing any backend object-list call.
         for non_index_prefix in [
             ".",
             "..",
@@ -278,7 +282,34 @@ fn vector_list_indexes_10k_bucket_prefix_seek_read_pages_latency_and_completenes
             assert!(out.indexes.is_empty(), "non-index prefix {non_index_prefix:?} must return empty");
             assert!(out.next_token.is_none());
             assert_eq!(obs.catalog_pages_fetched, 1);
+            assert_eq!(obs.backend_list_calls, 0);
+            assert_eq!(obs.backend_raw_objects_scanned, 0);
             assert_eq!(obs.catalog_entries_listed, 0);
+        }
+
+        // Dense small-page queries (`maxResults = 1`, both unfiltered and prefixed) keep backend
+        // listings bounded to `<= 64` raw keys (1 backend call, 64 raw objects).
+        let entries_prefix = paths.table_entries_prefix(&storage_bucket, &namespace);
+        for (dense_prefix, expected_first) in [(None, "bg-0000"), (Some("large-"), "large-0000")] {
+            let ((dense_out, dense_obs, _), backend_obs) = observe_ecstore_catalog_list_objects_page_for_test(
+                RUSTFS_META_BUCKET,
+                &entries_prefix,
+                execute_observed_list_indexes(&fixture, &handle, &bucket, dense_prefix, Some(1), None),
+            )
+            .await;
+            assert_eq!(dense_out.indexes.len(), 1);
+            assert_eq!(dense_out.indexes[0].index_name, expected_first);
+            assert!(dense_out.next_token.is_some());
+            assert_eq!(backend_obs.list_calls, 1);
+            assert!(
+                backend_obs.raw_objects_listed <= 64,
+                "dense maxResults=1 query must stay <= 64 raw backend keys, got {}",
+                backend_obs.raw_objects_listed
+            );
+            assert_eq!(backend_obs.raw_objects_listed, 64);
+            assert_eq!(backend_obs.requested_limits, vec![64]);
+            assert_eq!(dense_obs.backend_list_calls, backend_obs.list_calls);
+            assert_eq!(dense_obs.backend_raw_objects_scanned, backend_obs.raw_objects_listed);
         }
 
         // (b) Match only at the very end of the 10,000-entry directory (`zzz-tail-*`) —
@@ -290,7 +321,7 @@ fn vector_list_indexes_10k_bucket_prefix_seek_read_pages_latency_and_completenes
             with_list_indexes_scan_budget_for_test(
                 &handle,
                 16,
-                2,
+                32,
                 fixture.execute(Request::ListIndexes(
                     serde_json::from_value(json!({
                         "vectorBucketName": bucket,
@@ -316,6 +347,8 @@ fn vector_list_indexes_10k_bucket_prefix_seek_read_pages_latency_and_completenes
         );
         assert!(tail_out.next_token.is_none());
         assert_eq!(tail_obs.catalog_pages_fetched, 1, "tail-only prefix must seek directly in 1 catalog page");
+        assert_eq!(tail_obs.backend_list_calls, 1);
+        assert_eq!(tail_obs.backend_raw_objects_scanned, 4);
         assert_eq!(tail_obs.catalog_entries_listed, 1);
         assert_eq!(tail_obs.indexes_opened, 1);
         eprintln!(
@@ -839,6 +872,214 @@ fn vector_list_indexes_prefix_token_security_isolation_and_lifecycle_transitions
                     .code(),
                 ErrorCode::Validation
             );
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_list_indexes_sparse_catalog_preserves_production_scan_budget_for_small_pages() {
+    run_large_stack_test("vector-pr11-list-indexes-sparse-catalog-small-page-budget", || async {
+        assert_eq!(
+            LIST_INDEXES_MAX_SCANNED_OBJECTS, 80_000,
+            "production ListIndexes scan budget must preserve the 80 * 1,000 raw-object capacity"
+        );
+
+        let fixture = Fixture::new().await;
+        let bucket = format!("vectors-pr11-sparse-{}", Uuid::new_v4().simple());
+        create_vector_bucket(&fixture, &bucket).await;
+
+        // Create the single live index through the full `CreateIndex` pipeline so its dataset
+        // manifest and catalog parent state are authentic.
+        let active_name = "sparse-zzz-active";
+        fixture
+            .execute(create_index_request(&bucket, active_name))
+            .await
+            .expect("create single active index");
+
+        let handle = resolve_bucket_handle(&fixture, &bucket).await;
+        let storage_bucket = handle.storage_bucket_id().as_str().to_owned();
+        let namespace = index_namespace().expect("indexes namespace");
+        let paths = crate::table_catalog::test_support::vector_catalog_paths();
+        let entries_prefix = paths.table_entries_prefix(&storage_bucket, &namespace);
+        let backend = EcStoreTableCatalogObjectBackend::new(fixture.app.object_store());
+
+        let active_path = paths.table_entry_path(&storage_bucket, &namespace, &CatalogName::parse(active_name).unwrap());
+        let active_obj = backend
+            .read_object(RUSTFS_META_BUCKET, &active_path)
+            .await
+            .expect("read active TableEntry")
+            .expect("active TableEntry exists");
+        let active_entry: TableEntry = serde_json::from_slice(&active_obj.data).expect("parse active TableEntry");
+        let template_table_id = active_entry.table_id.clone();
+        let template_json = String::from_utf8(active_obj.data).expect("UTF-8 TableEntry JSON");
+
+        // Populate 5,400 leading skipped catalog objects inside `sparse-` (well past the 5,120 = 80 * 64
+        // raw-object limit that previously triggered 503 on `maxResults = 1`), followed by the 1 active
+        // index `sparse-zzz-active`, plus 60 trailing skipped objects inside `sparse-` and 60 trailing
+        // skipped objects outside `sparse-`:
+        // - `sparse-skip-0000` .. `sparse-skip-1799`: 1,800 `Deleting` `table-entry.json`
+        // - `sparse-skip-1800` .. `sparse-skip-3599`: 1,800 `Deleted` `table-entry.json`
+        // - `sparse-skip-3600` .. `sparse-skip-5399`: 1,800 uncommitted `create-intent.json`
+        // - `sparse-zzz-active`:                          2 objects from `CreateIndex` (`create-intent.json` + `Active` `table-entry.json`)
+        // - `sparse-zzzz-trail-00` .. `59`:              60 trailing skipped objects inside `sparse-`
+        // - `zzz-outside-trail-00` .. `59`:              60 trailing skipped objects outside `sparse-`
+        // Total raw catalog objects under `sparse-` = 5,462; total raw catalog objects overall = 5,522.
+        let mut skipped_objects_to_seed: Vec<(String, Vec<u8>)> = Vec::with_capacity(5_520);
+        for i in 0..5_400usize {
+            let name = format!("sparse-skip-{i:04}");
+            match i / 1_800 {
+                0 => {
+                    let path = paths.table_entry_path(&storage_bucket, &namespace, &CatalogName::parse(&name).unwrap());
+                    let bytes =
+                        clone_seeded_vector_entry(&template_json, &template_table_id, &name, TableCatalogEntryState::Deleting);
+                    skipped_objects_to_seed.push((path, bytes));
+                }
+                1 => {
+                    let path = paths.table_entry_path(&storage_bucket, &namespace, &CatalogName::parse(&name).unwrap());
+                    let bytes =
+                        clone_seeded_vector_entry(&template_json, &template_table_id, &name, TableCatalogEntryState::Deleted);
+                    skipped_objects_to_seed.push((path, bytes));
+                }
+                _ => {
+                    let path = format!("{entries_prefix}{name}/create-intent.json");
+                    skipped_objects_to_seed.push((path, b"{\"uncommitted\":true}".to_vec()));
+                }
+            }
+        }
+        for (stem, count) in [("sparse-zzzz-trail", 60usize), ("zzz-outside-trail", 60usize)] {
+            for i in 0..count {
+                let name = format!("{stem}-{i:02}");
+                match i % 3 {
+                    0 => {
+                        let path = paths.table_entry_path(&storage_bucket, &namespace, &CatalogName::parse(&name).unwrap());
+                        let bytes = clone_seeded_vector_entry(
+                            &template_json,
+                            &template_table_id,
+                            &name,
+                            TableCatalogEntryState::Deleting,
+                        );
+                        skipped_objects_to_seed.push((path, bytes));
+                    }
+                    1 => {
+                        let path = paths.table_entry_path(&storage_bucket, &namespace, &CatalogName::parse(&name).unwrap());
+                        let bytes =
+                            clone_seeded_vector_entry(&template_json, &template_table_id, &name, TableCatalogEntryState::Deleted);
+                        skipped_objects_to_seed.push((path, bytes));
+                    }
+                    _ => {
+                        let path = format!("{entries_prefix}{name}/create-intent.json");
+                        skipped_objects_to_seed.push((path, b"{\"uncommitted\":true}".to_vec()));
+                    }
+                }
+            }
+        }
+        assert_eq!(skipped_objects_to_seed.len(), 5_520);
+
+        futures::stream::iter(skipped_objects_to_seed.into_iter().map(|(path, bytes)| {
+            let backend = backend.clone();
+            async move {
+                backend
+                    .put_object(RUSTFS_META_BUCKET, &path, bytes, TableCatalogPutPrecondition::IfAbsent)
+                    .await
+                    .expect("seed sparse non-active catalog object");
+            }
+        }))
+        .buffer_unordered(64)
+        .collect::<Vec<_>>()
+        .await;
+
+        // 1. Production-limit unfiltered request (`prefix = None`, `maxResults = 1`):
+        //    starts with a 64-object scan, ramps to 1,000-object pages upon skipping tombstones,
+        //    returns `sparse-zzz-active`, and finishes in one response with `nextToken = None`!
+        let ((unfiltered_out, unfiltered_obs, _), unfiltered_backend_obs) = observe_ecstore_catalog_list_objects_page_for_test(
+            RUSTFS_META_BUCKET,
+            &entries_prefix,
+            execute_observed_list_indexes(&fixture, &handle, &bucket, None, Some(1), None),
+        )
+        .await;
+        assert_eq!(
+            unfiltered_out
+                .indexes
+                .iter()
+                .map(|item| item.index_name.as_str())
+                .collect::<Vec<_>>(),
+            vec![active_name]
+        );
+        assert!(
+            unfiltered_out.next_token.is_none(),
+            "unfiltered maxResults=1 over 5,521 skipped objects + 1 active index must finish with no continuation token"
+        );
+        assert_eq!(unfiltered_backend_obs.raw_objects_listed, 5_522);
+        assert_eq!(unfiltered_backend_obs.list_calls, 7);
+        assert_eq!(
+            unfiltered_backend_obs.requested_limits,
+            vec![64, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000]
+        );
+        assert_eq!(unfiltered_obs.backend_raw_objects_scanned, unfiltered_backend_obs.raw_objects_listed);
+        assert_eq!(unfiltered_obs.backend_list_calls, unfiltered_backend_obs.list_calls);
+        assert_eq!(unfiltered_obs.catalog_entries_listed, 1);
+        assert_eq!(unfiltered_obs.indexes_opened, 1);
+
+        // 2. Production-limit prefixed request (`prefix = Some("sparse-")`, `maxResults = 1`):
+        //    returns `sparse-zzz-active`, finishes with `nextToken = None`, and stops at the `sparse-`
+        //    upper bound without listing the 60 `zzz-outside-trail-*` objects!
+        let ((prefixed_out, prefixed_obs, _), prefixed_backend_obs) = observe_ecstore_catalog_list_objects_page_for_test(
+            RUSTFS_META_BUCKET,
+            &entries_prefix,
+            execute_observed_list_indexes(&fixture, &handle, &bucket, Some("sparse-"), Some(1), None),
+        )
+        .await;
+        assert_eq!(
+            prefixed_out
+                .indexes
+                .iter()
+                .map(|item| item.index_name.as_str())
+                .collect::<Vec<_>>(),
+            vec![active_name]
+        );
+        assert!(
+            prefixed_out.next_token.is_none(),
+            "prefixed maxResults=1 over 5,461 matching skipped objects + 1 active index must finish with no continuation token"
+        );
+        assert_eq!(prefixed_backend_obs.raw_objects_listed, 5_462);
+        assert_eq!(prefixed_backend_obs.list_calls, 7);
+        assert_eq!(prefixed_backend_obs.requested_limits, vec![64, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000]);
+        assert_eq!(prefixed_obs.backend_raw_objects_scanned, prefixed_backend_obs.raw_objects_listed);
+        assert_eq!(prefixed_obs.backend_list_calls, prefixed_backend_obs.list_calls);
+        assert_eq!(prefixed_obs.catalog_entries_listed, 1);
+        assert_eq!(prefixed_obs.indexes_opened, 1);
+
+        // 3. Exceeding the raw-object scan budget (with production initial=64 and ramped=1,000 page
+        //    sizes) clamps the final backend page to the remaining budget and fails boundedly with 503!
+        for maybe_prefix in [None, Some("sparse-")] {
+            let mut payload = json!({
+                "vectorBucketName": bucket,
+                "maxResults": 1
+            });
+            if let Some(prefix) = maybe_prefix {
+                payload["prefix"] = json!(prefix);
+            }
+            let ((capped_res, capped_obs), capped_backend_obs) = observe_ecstore_catalog_list_objects_page_for_test(
+                RUSTFS_META_BUCKET,
+                &entries_prefix,
+                observe_list_indexes_scan_for_test(
+                    &handle,
+                    with_list_indexes_max_scanned_objects_for_test(
+                        &handle,
+                        5_300,
+                        fixture.execute(Request::ListIndexes(serde_json::from_value(payload).unwrap())),
+                    ),
+                ),
+            )
+            .await;
+            let err = capped_res.expect_err("exceeding raw-object scan budget must fail boundedly with 503");
+            assert_eq!(err.code(), ErrorCode::ServiceUnavailable);
+            assert_eq!(capped_backend_obs.raw_objects_listed, 5_300);
+            assert_eq!(capped_backend_obs.list_calls, 7);
+            assert_eq!(capped_backend_obs.requested_limits, vec![64, 1_000, 1_000, 1_000, 1_000, 1_000, 236]);
+            assert_eq!(capped_obs.backend_raw_objects_scanned, 5_300);
+            assert_eq!(capped_obs.backend_list_calls, 7);
         }
     });
 }

@@ -2790,11 +2790,16 @@ where
             .await
             .map_err(|err| storage_error_to_catalog("list catalog object page", err))?;
         let is_truncated = result.is_truncated;
-        let objects = result.objects.into_iter().map(|object| object.name).collect::<BTreeSet<_>>();
-        Ok(TableCatalogObjectListPage {
-            objects: objects.into_iter().collect(),
-            is_truncated,
-        })
+        let objects: Vec<_> = result
+            .objects
+            .into_iter()
+            .map(|object| object.name)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        #[cfg(any(test, feature = "test-support"))]
+        record_ecstore_catalog_list_objects_page_for_test(bucket, prefix, limit.get(), objects.len());
+        Ok(TableCatalogObjectListPage { objects, is_truncated })
     }
 
     async fn list_table_entry_objects_page(
@@ -3337,4 +3342,79 @@ impl<S: TableCatalogStorage> EcStoreTableCatalogObjectBackend<S> {
             })
         })
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EcStoreCatalogBackendListObservation {
+    pub list_calls: usize,
+    pub raw_objects_listed: usize,
+    pub requested_limits: Vec<usize>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static ECSTORE_CATALOG_LIST_OBJECTS_PAGE_OBSERVATION: std::sync::Mutex<
+    Option<(String, String, EcStoreCatalogBackendListObservation)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-support"))]
+struct EcStoreCatalogListObjectsPageObservationGuard;
+
+#[cfg(any(test, feature = "test-support"))]
+impl EcStoreCatalogListObjectsPageObservationGuard {
+    fn install(bucket: String, prefix_root: String) -> Self {
+        let mut slot = ECSTORE_CATALOG_LIST_OBJECTS_PAGE_OBSERVATION
+            .lock()
+            .expect("ecstore catalog list_objects_page observation");
+        assert!(slot.is_none(), "ecstore catalog list_objects_page observation already installed");
+        *slot = Some((bucket, prefix_root, EcStoreCatalogBackendListObservation::default()));
+        Self
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for EcStoreCatalogListObjectsPageObservationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = ECSTORE_CATALOG_LIST_OBJECTS_PAGE_OBSERVATION.lock() {
+            *slot = None;
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_ecstore_catalog_list_objects_page_for_test(
+    bucket: &str,
+    prefix: &str,
+    requested_limit: usize,
+    raw_objects_listed: usize,
+) {
+    if let Ok(mut slot) = ECSTORE_CATALOG_LIST_OBJECTS_PAGE_OBSERVATION.lock()
+        && let Some((target_bucket, target_prefix_root, stats)) = slot.as_mut()
+        && target_bucket == bucket
+        && prefix.starts_with(target_prefix_root.as_str())
+    {
+        stats.list_calls += 1;
+        stats.raw_objects_listed += raw_objects_listed;
+        stats.requested_limits.push(requested_limit);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn observe_ecstore_catalog_list_objects_page_for_test<F, T>(
+    bucket: &str,
+    prefix_root: &str,
+    future: F,
+) -> (T, EcStoreCatalogBackendListObservation)
+where
+    F: std::future::Future<Output = T>,
+{
+    let _guard = EcStoreCatalogListObjectsPageObservationGuard::install(bucket.to_string(), prefix_root.to_string());
+    let output = future.await;
+    let observation = ECSTORE_CATALOG_LIST_OBJECTS_PAGE_OBSERVATION
+        .lock()
+        .expect("ecstore catalog list_objects_page observation")
+        .as_ref()
+        .map(|(_, _, stats)| stats.clone())
+        .unwrap_or_default();
+    (output, observation)
 }

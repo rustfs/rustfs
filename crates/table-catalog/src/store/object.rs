@@ -700,7 +700,7 @@ where
         prefix: Option<&'a VectorIndexListPrefix>,
         cursor: Option<&'a str>,
         limit: NonZeroUsize,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogListPage<TableEntry>>> {
+    ) -> BoxFuture<'a, TableCatalogStoreResult<VectorIndexCatalogListPage>> {
         self.list_vector_indexes_page_with_scan_limit(
             bucket,
             namespace,
@@ -719,7 +719,7 @@ where
         cursor: Option<&'a str>,
         limit: NonZeroUsize,
         object_scan_limit: NonZeroUsize,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogListPage<TableEntry>>> {
+    ) -> BoxFuture<'a, TableCatalogStoreResult<VectorIndexCatalogListPage>> {
         Box::pin(async move {
             if self.paths.scope != CatalogScope::Vector
                 || self.vector_bucket_for(bucket.storage_bucket_id().as_str())? != bucket
@@ -741,9 +741,12 @@ where
                                 "page cursor does not match this vector index list operation".to_string(),
                             ));
                         }
-                        TableCatalogListPage {
+                        VectorIndexCatalogListPage {
                             entries: Vec::new(),
                             next_cursor: None,
+                            raw_objects_listed: 0,
+                            skipped_objects: 0,
+                            backend_list_calls: 0,
                         }
                     }
                     None => {
@@ -784,7 +787,7 @@ where
         cursor: Option<&'a str>,
         limit: NonZeroUsize,
         object_scan_limit: NonZeroUsize,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogListPage<TableEntry>>> {
+    ) -> BoxFuture<'a, TableCatalogStoreResult<VectorIndexCatalogListPage>> {
         Box::pin(async move {
             let table_entries_prefix = self.paths.table_entries_prefix(table_bucket, namespace);
             let scan_prefix = self.paths.vector_index_entries_prefix(table_bucket, namespace, index_prefix);
@@ -805,6 +808,7 @@ where
                 .backend
                 .list_objects_page(self.catalog_bucket(), &scan_prefix, cursor, object_scan_limit)
                 .await?;
+            let raw_objects_listed = page.objects.len();
             let last_scanned_path = page.objects.last().cloned();
             if page.is_truncated && last_scanned_path.is_none() {
                 return Err(TableCatalogStoreError::Internal("catalog object pagination made no progress".to_string()));
@@ -819,6 +823,7 @@ where
             let entry_suffix = format!("/{TABLE_ENTRY_FILE}");
             let mut left_prefix_range = false;
             let mut last_in_range_path = None;
+            let mut skipped_objects = 0usize;
 
             for object in page.objects {
                 if upper_bound.as_deref().is_some_and(|upper| object.as_str() >= upper) || !object.starts_with(&scan_prefix) {
@@ -826,6 +831,7 @@ where
                         left_prefix_range = true;
                         break;
                     }
+                    skipped_objects += 1;
                     continue;
                 }
                 last_in_range_path = Some(object.clone());
@@ -835,9 +841,11 @@ where
                     ));
                 };
                 let Some(candidate_name) = relative.strip_suffix(&entry_suffix) else {
+                    skipped_objects += 1;
                     continue;
                 };
                 if candidate_name.contains('/') {
+                    skipped_objects += 1;
                     continue;
                 }
                 if let Some(index_prefix) = index_prefix
@@ -850,12 +858,16 @@ where
                     let last_entry_path = last_entry_path.ok_or_else(|| {
                         TableCatalogStoreError::Internal("catalog page cursor is missing its last entry".to_string())
                     })?;
-                    return Ok(TableCatalogListPage {
+                    return Ok(VectorIndexCatalogListPage {
                         entries,
                         next_cursor: Some(format!("{OBJECT_CATALOG_LIST_CURSOR_PREFIX}{last_entry_path}")),
+                        raw_objects_listed,
+                        skipped_objects,
+                        backend_list_calls: 1,
                     });
                 }
                 let Some((entry, _)) = self.read_entry::<TableEntry>(self.catalog_bucket(), &object).await? else {
+                    skipped_objects += 1;
                     continue;
                 };
                 validate_table_entry_object(&self.paths, &object, &entry)?;
@@ -867,6 +879,7 @@ where
                     ));
                 }
                 if entry.state != TableCatalogEntryState::Active {
+                    skipped_objects += 1;
                     continue;
                 }
                 last_entry_path = Some(object);
@@ -885,7 +898,13 @@ where
             } else {
                 None
             };
-            Ok(TableCatalogListPage { entries, next_cursor })
+            Ok(VectorIndexCatalogListPage {
+                entries,
+                next_cursor,
+                raw_objects_listed,
+                skipped_objects,
+                backend_list_calls: 1,
+            })
         })
     }
 

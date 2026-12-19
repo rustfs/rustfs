@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIST_INDEXES_MAX_SCANNED_PAGES: usize = 80;
+pub(super) const LIST_INDEXES_MAX_SCANNED_OBJECTS: usize = 80 * crate::table_catalog::TABLE_CATALOG_LIST_MAX_KEYS;
 const LIST_INDEXES_SCAN_DEADLINE: Duration = Duration::from_secs(15);
 
 #[cfg(test)]
@@ -66,20 +66,28 @@ async fn maybe_pause_vector_bucket(bucket: &BucketHandle, stage: VectorBucketPau
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ListIndexesScanLimits {
+    initial_object_scan_limit: NonZeroUsize,
+    max_object_scan_limit: NonZeroUsize,
+    max_scanned_objects: usize,
+}
+
 #[cfg(test)]
-static LIST_INDEXES_SCAN_BUDGET_OVERRIDE: std::sync::Mutex<Option<(BucketHandle, usize, usize)>> = std::sync::Mutex::new(None);
+static LIST_INDEXES_SCAN_BUDGET_OVERRIDE: std::sync::Mutex<Option<(BucketHandle, Option<usize>, usize)>> =
+    std::sync::Mutex::new(None);
 
 #[cfg(test)]
 struct ListIndexesScanBudgetGuard;
 
 #[cfg(test)]
 impl ListIndexesScanBudgetGuard {
-    fn install(bucket: BucketHandle, object_scan_limit: usize, max_scanned_pages: usize) -> Self {
+    fn install(bucket: BucketHandle, object_scan_limit: Option<usize>, max_scanned_objects: usize) -> Self {
         let mut slot = LIST_INDEXES_SCAN_BUDGET_OVERRIDE
             .lock()
             .expect("list indexes scan budget override");
         assert!(slot.is_none(), "list indexes scan budget override already installed");
-        *slot = Some((bucket, object_scan_limit, max_scanned_pages));
+        *slot = Some((bucket, object_scan_limit, max_scanned_objects));
         Self
     }
 }
@@ -97,13 +105,26 @@ impl Drop for ListIndexesScanBudgetGuard {
 pub(super) async fn with_list_indexes_scan_budget_for_test<F, T>(
     bucket: &BucketHandle,
     object_scan_limit: usize,
-    max_scanned_pages: usize,
+    max_scanned_objects: usize,
     future: F,
 ) -> T
 where
     F: std::future::Future<Output = T>,
 {
-    let _guard = ListIndexesScanBudgetGuard::install(bucket.clone(), object_scan_limit, max_scanned_pages);
+    let _guard = ListIndexesScanBudgetGuard::install(bucket.clone(), Some(object_scan_limit), max_scanned_objects);
+    future.await
+}
+
+#[cfg(test)]
+pub(super) async fn with_list_indexes_max_scanned_objects_for_test<F, T>(
+    bucket: &BucketHandle,
+    max_scanned_objects: usize,
+    future: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let _guard = ListIndexesScanBudgetGuard::install(bucket.clone(), None, max_scanned_objects);
     future.await
 }
 
@@ -111,6 +132,8 @@ where
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ListIndexesScanObservation {
     pub(super) catalog_pages_fetched: usize,
+    pub(super) backend_list_calls: usize,
+    pub(super) backend_raw_objects_scanned: usize,
     pub(super) catalog_entries_listed: usize,
     pub(super) indexes_opened: usize,
 }
@@ -142,12 +165,19 @@ impl Drop for ListIndexesScanObservationGuard {
 }
 
 #[cfg(test)]
-fn record_list_indexes_catalog_page(bucket: &BucketHandle, entries_listed: usize) {
+fn record_list_indexes_catalog_page(
+    bucket: &BucketHandle,
+    backend_list_calls: usize,
+    raw_objects_listed: usize,
+    entries_listed: usize,
+) {
     if let Ok(mut slot) = LIST_INDEXES_SCAN_OBSERVATION.lock()
         && let Some((target, stats)) = slot.as_mut()
         && target == bucket
     {
         stats.catalog_pages_fetched += 1;
+        stats.backend_list_calls += backend_list_calls;
+        stats.backend_raw_objects_scanned += raw_objects_listed;
         stats.catalog_entries_listed += entries_listed;
     }
 }
@@ -179,23 +209,36 @@ where
 }
 
 #[cfg_attr(not(test), allow(unused_variables))]
-fn list_indexes_scan_limits(bucket: &BucketHandle, page_size: NonZeroUsize) -> (NonZeroUsize, usize) {
+fn list_indexes_scan_limits(bucket: &BucketHandle, page_size: NonZeroUsize) -> ListIndexesScanLimits {
+    let default_initial = Catalog::default_vector_index_list_object_scan_limit(page_size);
+    let default_max = NonZeroUsize::new(crate::table_catalog::TABLE_CATALOG_LIST_MAX_KEYS).unwrap_or(default_initial);
     #[cfg(test)]
     {
         let guard = LIST_INDEXES_SCAN_BUDGET_OVERRIDE
             .lock()
             .expect("list indexes scan budget override");
-        if let Some((target, object_scan_limit, max_scanned_pages)) = guard.as_ref()
+        if let Some((target, object_scan_limit, max_scanned_objects)) = guard.as_ref()
             && target == bucket
         {
-            let scan_limit = NonZeroUsize::new(*object_scan_limit).unwrap_or(NonZeroUsize::MIN);
-            return (scan_limit, *max_scanned_pages);
+            let (initial_object_scan_limit, max_object_scan_limit) = match object_scan_limit {
+                Some(limit) => {
+                    let scan_limit = NonZeroUsize::new(*limit).unwrap_or(NonZeroUsize::MIN);
+                    (scan_limit, scan_limit)
+                }
+                None => (default_initial, default_max),
+            };
+            return ListIndexesScanLimits {
+                initial_object_scan_limit,
+                max_object_scan_limit,
+                max_scanned_objects: *max_scanned_objects,
+            };
         }
     }
-    (
-        Catalog::default_vector_index_list_object_scan_limit(page_size),
-        LIST_INDEXES_MAX_SCANNED_PAGES,
-    )
+    ListIndexesScanLimits {
+        initial_object_scan_limit: default_initial,
+        max_object_scan_limit: default_max,
+        max_scanned_objects: LIST_INDEXES_MAX_SCANNED_OBJECTS,
+    }
 }
 
 pub(super) fn authorization_facts(
@@ -860,7 +903,7 @@ impl DefaultVectorUsecase {
             let max = usize::try_from(input.max_results.unwrap_or(500)).map_err(|_| denied())?;
             let raw_page_size = max.checked_add(1).ok_or_else(unavailable)?;
             let page_size = NonZeroUsize::new(raw_page_size).ok_or_else(unavailable)?;
-            let (object_scan_limit, max_scanned_pages) = list_indexes_scan_limits(bucket, page_size);
+            let scan_limits = list_indexes_scan_limits(bucket, page_size);
             let catalog = match self.catalog(bucket, authorization.reader.clone()).await {
                 Ok(catalog) => catalog,
                 Err(error) => {
@@ -927,17 +970,23 @@ impl DefaultVectorUsecase {
             let mut indexes = Vec::with_capacity(max.min(64));
             let mut last_returned: Option<(String, String)> = None;
             let mut next_token = None;
-            let mut scanned_pages = 0usize;
+            let mut scanned_raw_objects = 0usize;
+            let mut current_object_scan_limit = scan_limits.initial_object_scan_limit;
             let scan_started = Instant::now();
 
             'pages: loop {
-                if scanned_pages >= max_scanned_pages || scan_started.elapsed() >= LIST_INDEXES_SCAN_DEADLINE {
+                if scanned_raw_objects >= scan_limits.max_scanned_objects || scan_started.elapsed() >= LIST_INDEXES_SCAN_DEADLINE
+                {
                     return Err(ProtocolError::new(
                         ErrorCode::ServiceUnavailable,
                         "Vector Index prefix scan budget exceeded",
                     ));
                 }
-                scanned_pages += 1;
+                let remaining_object_budget = scan_limits.max_scanned_objects - scanned_raw_objects;
+                let request_object_scan_limit = NonZeroUsize::new(current_object_scan_limit.get().min(remaining_object_budget))
+                    .ok_or_else(|| {
+                    ProtocolError::new(ErrorCode::ServiceUnavailable, "Vector Index prefix scan budget exceeded")
+                })?;
 
                 let page = match catalog
                     .list_vector_indexes_page_with_scan_limit(
@@ -946,7 +995,7 @@ impl DefaultVectorUsecase {
                         list_prefix.as_ref(),
                         cursor.as_deref(),
                         page_size,
-                        object_scan_limit,
+                        request_object_scan_limit,
                     )
                     .await
                 {
@@ -962,8 +1011,10 @@ impl DefaultVectorUsecase {
                         return Err(normalize_resource_list_error(catalog_error(error)));
                     }
                 };
+                scanned_raw_objects = scanned_raw_objects.saturating_add(page.raw_objects_listed);
+                let skipped_non_active_objects = page.skipped_objects > 0;
                 #[cfg(test)]
-                record_list_indexes_catalog_page(bucket, page.entries.len());
+                record_list_indexes_catalog_page(bucket, page.backend_list_calls, page.raw_objects_listed, page.entries.len());
                 #[cfg(test)]
                 maybe_pause_vector_bucket(bucket, VectorBucketPausePoint::AfterListIndexesPageFetched).await;
 
@@ -996,7 +1047,12 @@ impl DefaultVectorUsecase {
                     });
                 }
                 match page.next_cursor {
-                    Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
+                    Some(next) if cursor.as_ref() != Some(&next) => {
+                        if skipped_non_active_objects {
+                            current_object_scan_limit = scan_limits.max_object_scan_limit;
+                        }
+                        cursor = Some(next);
+                    }
                     Some(_) => return Err(unavailable()),
                     None => break,
                 }

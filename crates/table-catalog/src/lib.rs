@@ -285,6 +285,15 @@ pub struct TableCatalogListPage<T> {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorIndexCatalogListPage {
+    pub entries: Vec<TableEntry>,
+    pub next_cursor: Option<String>,
+    pub raw_objects_listed: usize,
+    pub skipped_objects: usize,
+    pub backend_list_calls: usize,
+}
+
 fn finish_catalog_list_page<T, F>(
     mut entries: Vec<T>,
     limit: NonZeroUsize,

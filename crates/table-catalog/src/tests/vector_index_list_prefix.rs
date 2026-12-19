@@ -172,6 +172,8 @@ async fn list_vector_indexes_page_seeks_to_prefix_filters_non_active_and_stops_a
     {
         let mut state = backend.state.lock().await;
         state.list_calls = 0;
+        state.list_page_raw_objects = 0;
+        state.list_page_limits.clear();
         state.read_attempts.clear();
     }
 
@@ -190,10 +192,20 @@ async fn list_vector_indexes_page_seeks_to_prefix_filters_non_active_and_stops_a
         vec!["mid-001", "mid-002"]
     );
     assert!(first_page.next_cursor.is_some());
+    // `mid-` contains 7 raw objects: `mid-001`, `mid-002`, `mid-003` (Deleting), `mid-004` (Deleted),
+    // `mid-005/create-intent.json`, `mid-006/maintenance/.../latest.json`, `mid-006/table-entry.json`.
+    assert_eq!(first_page.backend_list_calls, 1);
+    assert_eq!(first_page.raw_objects_listed, 7);
+    assert_eq!(
+        first_page.skipped_objects, 0,
+        "dense leading active entries stop at limit=2 with 0 skipped objects"
+    );
 
     {
         let state = backend.state.lock().await;
         assert_eq!(state.list_calls, 1, "first prefixed page must take 1 list_objects_page call");
+        assert_eq!(state.list_page_raw_objects, 7);
+        assert_eq!(state.list_page_limits, vec![64]);
         let table_reads: Vec<_> = state
             .read_attempts
             .keys()
@@ -220,6 +232,12 @@ async fn list_vector_indexes_page_seeks_to_prefix_filters_non_active_and_stops_a
         vec!["mid-006"]
     );
     assert!(second_page.next_cursor.is_none());
+    assert_eq!(second_page.backend_list_calls, 1);
+    assert_eq!(second_page.raw_objects_listed, 5);
+    assert_eq!(
+        second_page.skipped_objects, 4,
+        "Deleting, Deleted, create-intent.json, and maintenance sibling must be counted as skipped objects"
+    );
 
     // Even if a backend returns out-of-range trailing objects with `is_truncated = true`,
     // `list_vector_indexes_page` terminates immediately at the prefix upper bound (`mid.`).
@@ -282,6 +300,9 @@ async fn list_vector_indexes_page_seeks_to_prefix_filters_non_active_and_stops_a
             .unwrap();
         assert!(empty.entries.is_empty());
         assert!(empty.next_cursor.is_none());
+        assert_eq!(empty.raw_objects_listed, 0);
+        assert_eq!(empty.skipped_objects, 0);
+        assert_eq!(empty.backend_list_calls, 0);
         assert_matches!(
             store
                 .list_vector_indexes_page(&bucket, &namespace, Some(&unmatchable), first_page.next_cursor.as_deref(), limit,)
