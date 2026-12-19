@@ -1,0 +1,46 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jdx/arbitre/main/schema/arbitre-config.json
+# Candidate arbitre config for rustfs — VALIDATION COPY ONLY.
+# This file lives under .arbitre-test/ and is NOT the repository config.
+# It is applied with `arbitre -c <this file>` during validation; the real
+# .github/actionlint.yaml is left untouched.
+#
+# Adoption strategy: start at `correctness` (actionlint-equivalent) so the
+# gate stays green, then turn on high-signal security rules as `warn` so
+# findings are visible without blocking. Promote a rule to `error` only
+# after its backlog is fixed.
+
+profile: correctness
+
+# Declare the custom self-hosted labels used in runs-on: across workflows.
+# Keep in sync with .github/actionlint.yaml (read-only source for now).
+# ubicloud-* is injected via build.yml matrix and macos-latest-xlarge is a
+# GitHub-hosted larger runner, so neither needs declaring here (see
+# .github/workflows/README.md).
+self-hosted-runner:
+  labels:
+    - sm-standard-2
+    - sm-standard-4
+    - dind-sm-standard-2
+    - smoke-testing
+    - pf-testing
+    - rdma
+
+rules:
+  # Security rules worth surfacing early; keep non-blocking during adoption.
+  template-injection: warn
+  secrets-inherit: warn
+  overprovisioned-secrets: warn
+  unpinned-images: warn
+  dangerous-triggers: warn
+  cache-poisoning: warn
+  excessive-permissions: warn
+  concurrency-limits: warn
+  pipeline-without-pipefail: warn
+  obfuscation: warn
+
+  # Correctness finding caused by a newer action metadata than local actionlint.
+  # Tracked as warn until cla.yml is updated in a dedicated change.
+  deprecated-action-input: warn
+
+  # Intentionally not enabled yet (need owner decisions / large backlog):
+  #   unpinned-uses (all actions are tag-pinned, not SHA-pinned by policy)
