@@ -513,6 +513,19 @@ fn receipt_journals(copies: &[DeleteRecoveryInspection]) -> Vec<&DeleteRecoveryJ
         .collect()
 }
 
+// A witness can attest to a decision but cannot supply a missing shard.
+// Prefer a physical null object over its paired marker regardless of slot order.
+fn receipt_rank(journal: &DeleteRecoveryJournal) -> (bool, bool, bool) {
+    (
+        !journal.requests.is_empty(),
+        journal.original_digest.is_some(),
+        journal
+            .original_versions
+            .iter()
+            .any(|v| !v.deleted && v.version_id.unwrap_or_default().is_nil()),
+    )
+}
+
 fn select_adoption_authority<'a>(
     receipts: &[&'a DeleteRecoveryJournal],
     copy: &DeleteRecoveryInspection,
@@ -530,6 +543,13 @@ fn select_adoption_authority<'a>(
         return fallback;
     }
     if copy.state == DeleteRecoveryState::Absent && copy.current_digest.is_some() {
+        if let Some(local) = receipts.iter().copied().find(|journal| {
+            journal.original_digest.is_some()
+                && journal.original_versions == copy.current_versions
+                && journal.matches_adoption_source(&copy.current_versions)
+        }) {
+            return local;
+        }
         if let Some(exact) = receipts.iter().copied().find(|journal| {
             journal.matches_adoption_source(&copy.current_versions)
                 && !journal.uses_superseded_null_adoption(&copy.current_versions)
@@ -2538,7 +2558,7 @@ impl SetDisks {
                 && (newer_put.is_some() || marker.as_ref().is_some_and(|expected| copy.current_versions.contains(expected))
                     || survivors.as_ref().is_some_and(|versions| copy.current_digest.is_none() || versions == &copy.current_versions));
             let receipts = receipt_journals(copies);
-            let authority = receipts.iter().copied().max_by_key(|journal| !journal.requests.is_empty());
+            let authority = receipts.iter().copied().max_by_key(|journal| receipt_rank(journal));
             let finished =
                 |copy: &DeleteRecoveryInspection| already_applied(copy) || (copy.state == DeleteRecoveryState::CommitFinished && copy.commit_data_safe);
             if authority.is_some() && copies.iter().all(finished) {
@@ -2717,7 +2737,7 @@ impl SetDisks {
                 if rollback_first != Some(transaction) && copies.iter().any(|state| {
                     state.state == DeleteRecoveryState::Absent
                         && state.current_versions.iter().any(|version| !originals.contains(version))
-                        && !copies.iter().filter_map(|copy| copy.journal.as_ref()).any(|journal| journal.matches_split_peer(&state.current_versions))
+                        && !copies.iter().filter_map(|copy| copy.journal.as_ref()).any(|journal| journal.original_digest.is_some() && journal.matches_split_peer(&state.current_versions))
                 }) {
                     summary.blocked += 1;
                     deferred.defer(transaction, copies);
@@ -3047,14 +3067,10 @@ fn finished_null_delete(
 ) -> bool {
     let Some(source) = copies
         .iter()
+        .filter(|c| receipt(c.state))
         .filter_map(|c| c.journal.as_ref())
-        .filter(|j| {
-            !j.requests.is_empty()
-                && j.original_versions
-                    .iter()
-                    .any(|v| !v.deleted && v.version_id.unwrap_or_default().is_nil())
-        })
-        .max_by_key(|j| j.original_digest.is_some())
+        .filter(|j| j.bucket_incarnation == Some(incarnation) && !j.requests.is_empty())
+        .max_by_key(|j| receipt_rank(j))
     else {
         return false;
     };
@@ -3062,10 +3078,13 @@ fn finished_null_delete(
     let Some(old) = source
         .original_versions
         .iter()
-        .find(|v| !v.deleted && v.version_id.unwrap_or_default().is_nil())
+        .find(|v| v.version_id.unwrap_or_default().is_nil())
     else {
         return false;
     };
+    if old.deleted && source.split_marker_dir().is_none() {
+        return false;
+    }
     if request.deleted
         || request.mark_deleted
         || request.tier_free_version()
@@ -3114,7 +3133,12 @@ fn finished_null_delete(
                 || (receipt(c.state)
                     && c.commit_data_safe
                     && c.journal.as_ref().is_some_and(|j| {
-                        j.bucket_incarnation == Some(incarnation) && (empty_witness(j) || j.matches_prepared_authority(source))
+                        (empty_witness(j)
+                            && j.bucket_incarnation.is_none_or(|id| id == incarnation)
+                            && j.original_versions.is_empty()
+                            && j.deleted_versions.is_empty()
+                            && j.data_dirs.is_empty())
+                            || (j.bucket_incarnation == Some(incarnation) && j.matches_prepared_authority(source))
                     })))
     })
 }
@@ -4771,7 +4795,7 @@ mod tests {
             let participants = if replacement { 12 } else { 9 };
             for (slots, committed) in [(0..3, false), (11..12, false), (0..participants, true)] {
                 let transaction = Uuid::new_v4();
-                for slot in slots.clone() {
+                for slot in slots.clone().filter(|slot| !replacement || *slot != 10) {
                     disks[slot]
                         .delete_version_recoverable(
                             bucket,
@@ -4796,7 +4820,7 @@ mod tests {
                     );
                 }
                 if committed {
-                    for slot in slots {
+                    for slot in slots.filter(|slot| !replacement || *slot != 10) {
                         publish(&disks[slot], bucket, transaction).await;
                     }
                     let state = disks[0]
@@ -4830,7 +4854,32 @@ mod tests {
                         .expect("unprepared marker");
                     let first = witness.journal.as_ref().expect("witness receipt");
                     if replacement {
-                        assert_eq!(marker_copy.journal.expect("prepared marker").data_dirs, journal.data_dirs);
+                        let marker_receipt = marker_copy.journal.as_ref().expect("prepared marker");
+                        assert_eq!(marker_receipt.data_dirs, journal.data_dirs);
+                        let returning = disks[10]
+                            .inspect_delete_transaction(bucket, object, transaction)
+                            .await
+                            .expect("missed live drive");
+                        assert_eq!(select_adoption_authority(&[marker_receipt, journal], &returning, marker_receipt), journal);
+                        assert!(receipt_rank(journal) > receipt_rank(marker_receipt));
+                        // Even with only the marker authority available, the
+                        // adopted journal must describe this drive's live backup.
+                        let adopted = disks[10]
+                            .settle_delete_transaction(
+                                bucket,
+                                object,
+                                transaction,
+                                returning.fingerprint,
+                                DeleteRecoveryAction::AdoptCommit {
+                                    authority: Box::new(marker_receipt.clone()),
+                                },
+                            )
+                            .await
+                            .expect("adopt from marker");
+                        let local = adopted.journal.expect("local receipt");
+                        assert_eq!(local.original_versions, returning.current_versions);
+                        assert_eq!(local.original_digest, returning.current_digest);
+                        publish(&disks[13], bucket, transaction).await;
                     } else {
                         assert_eq!(select_adoption_authority(&[first, journal], &marker_copy, first), journal);
                     }
@@ -4857,7 +4906,7 @@ mod tests {
 
                     let mut marker_first = marker_prepare.take().expect("earlier marker-only prepare");
                     marker_first.journal.as_mut().expect("marker journal").transaction = transaction;
-                    let mut copies = [marker_first, state.clone()];
+                    let mut copies = [marker_first, witness.clone(), state.clone()];
                     for (delta, expected) in [(0, false), (1, true)] {
                         let mut replacement = live.clone();
                         replacement.mod_time = Some(marker.mod_time.expect("marker time") + time::Duration::seconds(delta));
@@ -4868,10 +4917,14 @@ mod tests {
                             copy.current_digest = Some(replacement.metadata_digest);
                             copy.current_versions = vec![replacement.clone()];
                         }
-                        assert_eq!(
-                            finished_null_delete(&copies, incarnation, &HashSet::new(), &HashSet::from([Uuid::nil()])),
-                            expected
-                        );
+                        // GC can leave the marker alone, or just the marker
+                        // and an adopted witness without the live backup.
+                        for survivors in [&copies[..1], &copies[..2], &copies[..]] {
+                            assert_eq!(
+                                finished_null_delete(survivors, incarnation, &HashSet::new(), &HashSet::from([Uuid::nil()])),
+                                expected
+                            );
+                        }
                     }
                 }
                 let summary = set

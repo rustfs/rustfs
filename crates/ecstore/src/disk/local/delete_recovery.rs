@@ -2921,7 +2921,11 @@ impl LocalDisk {
             {
                 return Err(DiskError::OutdatedXLMeta);
             }
-            journal.original_versions.clone_from(&authority.original_versions);
+            // An admitted split has two distinct physical originals. Retain
+            // the one paired with this disk's immutable backup digest.
+            if !authority.matches_split_peer(&journal.original_versions) {
+                journal.original_versions.clone_from(&authority.original_versions);
+            }
             journal.deleted_versions.clone_from(&authority.deleted_versions);
         }
         drop(plan);

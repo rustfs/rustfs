@@ -3434,8 +3434,7 @@ impl DeleteRecoveryJournal {
         } else {
             (original, other)
         };
-        self.original_digest.is_some()
-            && live.data_dir.is_some()
+        live.data_dir.is_some()
             && request.data_dir == live.data_dir
             && request.mod_time == marker.mod_time
             && marker.data_dir.is_none()
@@ -3477,7 +3476,7 @@ impl DeleteRecoveryJournal {
         if self.requests.len() == 1
             && rustfs_utils::http::metadata_compat::contains_key_str(&self.requests[0].metadata, SPLIT_DELETE_PROOF)
         {
-            return current == self.original_versions || self.matches_split_peer(current);
+            return self.original_digest.is_some() && (current == self.original_versions || self.matches_split_peer(current));
         }
         let mut originals = std::collections::HashMap::with_capacity(self.original_versions.len());
         for version in &self.original_versions {
