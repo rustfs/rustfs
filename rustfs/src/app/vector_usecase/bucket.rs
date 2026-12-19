@@ -71,10 +71,30 @@ struct ListIndexesScanLimits {
     initial_object_scan_limit: NonZeroUsize,
     max_object_scan_limit: NonZeroUsize,
     max_scanned_objects: usize,
+    #[cfg(test)]
+    elapsed: Option<Duration>,
+}
+
+impl ListIndexesScanLimits {
+    fn elapsed(&self, started: Instant) -> Duration {
+        #[cfg(test)]
+        if let Some(elapsed) = self.elapsed {
+            return elapsed;
+        }
+        started.elapsed()
+    }
 }
 
 #[cfg(test)]
-static LIST_INDEXES_SCAN_BUDGET_OVERRIDE: std::sync::Mutex<Option<(BucketHandle, Option<usize>, usize)>> =
+#[derive(Default)]
+struct ListIndexesScanOverride {
+    object_scan_limit: Option<usize>,
+    max_scanned_objects: Option<usize>,
+    elapsed: Option<Duration>,
+}
+
+#[cfg(test)]
+static LIST_INDEXES_SCAN_BUDGET_OVERRIDE: std::sync::Mutex<Option<(BucketHandle, ListIndexesScanOverride)>> =
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
@@ -82,12 +102,12 @@ struct ListIndexesScanBudgetGuard;
 
 #[cfg(test)]
 impl ListIndexesScanBudgetGuard {
-    fn install(bucket: BucketHandle, object_scan_limit: Option<usize>, max_scanned_objects: usize) -> Self {
+    fn install(bucket: BucketHandle, limits: ListIndexesScanOverride) -> Self {
         let mut slot = LIST_INDEXES_SCAN_BUDGET_OVERRIDE
             .lock()
             .expect("list indexes scan budget override");
         assert!(slot.is_none(), "list indexes scan budget override already installed");
-        *slot = Some((bucket, object_scan_limit, max_scanned_objects));
+        *slot = Some((bucket, limits));
         Self
     }
 }
@@ -111,20 +131,35 @@ pub(super) async fn with_list_indexes_scan_budget_for_test<F, T>(
 where
     F: std::future::Future<Output = T>,
 {
-    let _guard = ListIndexesScanBudgetGuard::install(bucket.clone(), Some(object_scan_limit), max_scanned_objects);
+    let _guard = ListIndexesScanBudgetGuard::install(
+        bucket.clone(),
+        ListIndexesScanOverride {
+            object_scan_limit: Some(object_scan_limit),
+            max_scanned_objects: Some(max_scanned_objects),
+            elapsed: None,
+        },
+    );
     future.await
 }
 
 #[cfg(test)]
-pub(super) async fn with_list_indexes_max_scanned_objects_for_test<F, T>(
+pub(super) async fn with_list_indexes_scan_time_for_test<F, T>(
     bucket: &BucketHandle,
-    max_scanned_objects: usize,
+    elapsed: Duration,
+    max_scanned_objects: Option<usize>,
     future: F,
 ) -> T
 where
     F: std::future::Future<Output = T>,
 {
-    let _guard = ListIndexesScanBudgetGuard::install(bucket.clone(), None, max_scanned_objects);
+    let _guard = ListIndexesScanBudgetGuard::install(
+        bucket.clone(),
+        ListIndexesScanOverride {
+            elapsed: Some(elapsed),
+            max_scanned_objects,
+            ..Default::default()
+        },
+    );
     future.await
 }
 
@@ -217,12 +252,12 @@ fn list_indexes_scan_limits(bucket: &BucketHandle, page_size: NonZeroUsize) -> L
         let guard = LIST_INDEXES_SCAN_BUDGET_OVERRIDE
             .lock()
             .expect("list indexes scan budget override");
-        if let Some((target, object_scan_limit, max_scanned_objects)) = guard.as_ref()
+        if let Some((target, limits)) = guard.as_ref()
             && target == bucket
         {
-            let (initial_object_scan_limit, max_object_scan_limit) = match object_scan_limit {
+            let (initial_object_scan_limit, max_object_scan_limit) = match limits.object_scan_limit {
                 Some(limit) => {
-                    let scan_limit = NonZeroUsize::new(*limit).unwrap_or(NonZeroUsize::MIN);
+                    let scan_limit = NonZeroUsize::new(limit).unwrap_or(NonZeroUsize::MIN);
                     (scan_limit, scan_limit)
                 }
                 None => (default_initial, default_max),
@@ -230,7 +265,8 @@ fn list_indexes_scan_limits(bucket: &BucketHandle, page_size: NonZeroUsize) -> L
             return ListIndexesScanLimits {
                 initial_object_scan_limit,
                 max_object_scan_limit,
-                max_scanned_objects: *max_scanned_objects,
+                max_scanned_objects: limits.max_scanned_objects.unwrap_or(LIST_INDEXES_MAX_SCANNED_OBJECTS),
+                elapsed: limits.elapsed,
             };
         }
     }
@@ -238,6 +274,8 @@ fn list_indexes_scan_limits(bucket: &BucketHandle, page_size: NonZeroUsize) -> L
         initial_object_scan_limit: default_initial,
         max_object_scan_limit: default_max,
         max_scanned_objects: LIST_INDEXES_MAX_SCANNED_OBJECTS,
+        #[cfg(test)]
+        elapsed: None,
     }
 }
 
@@ -975,7 +1013,8 @@ impl DefaultVectorUsecase {
             let scan_started = Instant::now();
 
             'pages: loop {
-                if scanned_raw_objects >= scan_limits.max_scanned_objects || scan_started.elapsed() >= LIST_INDEXES_SCAN_DEADLINE
+                if scanned_raw_objects >= scan_limits.max_scanned_objects
+                    || scan_limits.elapsed(scan_started) >= LIST_INDEXES_SCAN_DEADLINE
                 {
                     return Err(ProtocolError::new(
                         ErrorCode::ServiceUnavailable,

@@ -5,7 +5,7 @@ use super::*;
 use crate::app::storage_api::test::RUSTFS_META_BUCKET;
 use crate::app::vector_usecase::bucket::{
     LIST_INDEXES_MAX_SCANNED_OBJECTS, ListIndexesScanObservation, observe_list_indexes_scan_for_test,
-    with_list_indexes_max_scanned_objects_for_test, with_list_indexes_scan_budget_for_test,
+    with_list_indexes_scan_budget_for_test, with_list_indexes_scan_time_for_test,
 };
 use crate::table_catalog::{
     CatalogHead, EcStoreTableCatalogObjectBackend, TableCatalogEntryState, TableCatalogObjectBackend as _,
@@ -989,13 +989,34 @@ fn vector_list_indexes_sparse_catalog_preserves_production_scan_budget_for_small
         .collect::<Vec<_>>()
         .await;
 
+        // Keep ECStore I/O speed independent of the raw-object budget assertions.
+        let request = Request::ListIndexes(
+            serde_json::from_value(json!({
+                "vectorBucketName": bucket,
+                "maxResults": 1
+            }))
+            .unwrap(),
+        );
+        let (expired, observation) = observe_list_indexes_scan_for_test(
+            &handle,
+            with_list_indexes_scan_time_for_test(&handle, Duration::from_secs(15), None, fixture.execute(request)),
+        )
+        .await;
+        assert_eq!(expired.expect_err("scan deadline reached").code(), ErrorCode::ServiceUnavailable);
+        assert_eq!(observation.backend_list_calls, 0);
+
         // 1. Production-limit unfiltered request (`prefix = None`, `maxResults = 1`):
         //    starts with a 64-object scan, ramps to 1,000-object pages upon skipping tombstones,
         //    returns `sparse-zzz-active`, and finishes in one response with `nextToken = None`!
         let ((unfiltered_out, unfiltered_obs, _), unfiltered_backend_obs) = observe_ecstore_catalog_list_objects_page_for_test(
             RUSTFS_META_BUCKET,
             &entries_prefix,
-            execute_observed_list_indexes(&fixture, &handle, &bucket, None, Some(1), None),
+            with_list_indexes_scan_time_for_test(
+                &handle,
+                Duration::ZERO,
+                None,
+                execute_observed_list_indexes(&fixture, &handle, &bucket, None, Some(1), None),
+            ),
         )
         .await;
         assert_eq!(
@@ -1027,7 +1048,12 @@ fn vector_list_indexes_sparse_catalog_preserves_production_scan_budget_for_small
         let ((prefixed_out, prefixed_obs, _), prefixed_backend_obs) = observe_ecstore_catalog_list_objects_page_for_test(
             RUSTFS_META_BUCKET,
             &entries_prefix,
-            execute_observed_list_indexes(&fixture, &handle, &bucket, Some("sparse-"), Some(1), None),
+            with_list_indexes_scan_time_for_test(
+                &handle,
+                Duration::ZERO,
+                None,
+                execute_observed_list_indexes(&fixture, &handle, &bucket, Some("sparse-"), Some(1), None),
+            ),
         )
         .await;
         assert_eq!(
@@ -1065,9 +1091,10 @@ fn vector_list_indexes_sparse_catalog_preserves_production_scan_budget_for_small
                 &entries_prefix,
                 observe_list_indexes_scan_for_test(
                     &handle,
-                    with_list_indexes_max_scanned_objects_for_test(
+                    with_list_indexes_scan_time_for_test(
                         &handle,
-                        5_300,
+                        Duration::ZERO,
+                        Some(5_300),
                         fixture.execute(Request::ListIndexes(serde_json::from_value(payload).unwrap())),
                     ),
                 ),
