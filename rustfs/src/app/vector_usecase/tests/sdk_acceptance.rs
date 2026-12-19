@@ -3,237 +3,25 @@
 
 mod authorization;
 mod boundaries;
-mod encryption;
+pub(super) mod encryption;
 mod pagination;
 
+use super::compat_harness::{SdkServer, cleanup_iam, restore_permissions};
 use super::{Fixture, run_large_stack_test};
-use crate::server::ExternalRequestContextLayer;
 use aws_sdk_s3vectors::{
-    Client,
-    config::{BehaviorVersion, Credentials, Region},
     error::ProvideErrorMetadata,
     types::{DataType, DistanceMetric, IndexMode, MetadataConfiguration, PutInputVector, VectorData},
 };
-use aws_smithy_types::{Document, retry::RetryConfig, timeout::TimeoutConfig};
+use aws_smithy_types::Document;
 use futures_util::FutureExt;
-use http_body_util::BodyExt as _;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::Arc,
 };
-use tokio::{sync::oneshot, task::JoinHandle};
-use tower::Layer as _;
 use uuid::Uuid;
-
-#[derive(Clone, Debug)]
-struct Observation {
-    method: http::Method,
-    uri: http::Uri,
-    status: http::StatusCode,
-    body_len: usize,
-    body_sha256: [u8; 32],
-    request_marker: Option<String>,
-    content_length: Option<u64>,
-}
-
-struct SdkServer {
-    client: Client,
-    observations: Arc<Mutex<Vec<Observation>>>,
-    stop: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
-}
-
-impl SdkServer {
-    async fn new(fixture: &Fixture) -> Self {
-        let (server, server_ctx) = Self::start_uninstalled(fixture).await;
-        assert!(server_ctx.install(fixture.app.clone()));
-        server
-    }
-
-    async fn start_uninstalled(fixture: &Fixture) -> (Self, Arc<crate::runtime_sources::ServerContextSlot>) {
-        let root = fixture.app.action_credentials().get().unwrap();
-        let server_ctx = crate::runtime_sources::ServerContextSlot::new();
-        assert!(server_ctx.installed_app_context().is_none());
-        let vector = crate::server::vector::assemble(
-            crate::server::vector::VectorAssembly {
-                server_ctx: server_ctx.clone(),
-                root_access_key: root.access_key.clone(),
-                root_secret_key: root.secret_key.clone(),
-                region: Some(fixture.service.region.clone()),
-                body_read_timeout: Duration::from_secs(10),
-            },
-            fixture.service.limits,
-            fixture.service.max_write_attempts,
-        )
-        .unwrap();
-        let fallback = tower::service_fn(
-            async |request: http::Request<_>| -> Result<http::Response<crate::server::EdgeBody>, crate::server::EdgeError> {
-                panic!("Vector request reached ordinary S3: {} {}", request.method(), request.uri());
-            },
-        );
-        let service = crate::server::vector::VectorDispatch::new(fallback, Ok(vector));
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let address = listener.local_addr().unwrap();
-        assert!(address.ip().is_loopback());
-        let observations = Arc::new(Mutex::new(Vec::new()));
-        let observed = observations.clone();
-        let (stop, mut stopped) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            let mut connections = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    _ = &mut stopped => break,
-                    incoming = listener.accept() => {
-                        let (stream, peer) = incoming.unwrap();
-                        assert!(peer.ip().is_loopback());
-                        let service = service.clone();
-                        let observed = observed.clone();
-                        connections.spawn(async move {
-                            let handler = tower::service_fn(move |request: http::Request<hyper::body::Incoming>| {
-                                let mut service = service.clone();
-                                let observed = observed.clone();
-                                async move {
-                                    assert!(request.extensions().get::<crate::app::storage_api::vector_usecase::RequestContext>().is_some());
-                                    let method = request.method().clone();
-                                    let uri = request.uri().clone();
-                                    let request_marker = request.headers().get("x-rustfs-sdk-observation")
-                                        .map(|value| value.to_str().unwrap().to_owned());
-                                    let content_length = request.headers().get(http::header::CONTENT_LENGTH)
-                                        .map(|value| value.to_str().unwrap().parse::<u64>().unwrap());
-                                    let body_observation = Arc::new(Mutex::new((0_usize, Sha256::new())));
-                                    let streamed_observation = body_observation.clone();
-                                    let request = request.map(|body| body.map_frame(move |frame| {
-                                        if let Some(data) = frame.data_ref() {
-                                            let mut recorded = streamed_observation.lock().unwrap();
-                                            recorded.0 += data.len();
-                                            recorded.1.update(data);
-                                        }
-                                        frame
-                                    }));
-                                    let response = tower::Service::call(&mut service, request).await.unwrap();
-                                    let (body_len, digest) = body_observation.lock().unwrap().clone();
-                                    observed.lock().unwrap().push(Observation {
-                                        method, uri, status: response.status(), body_len,
-                                        body_sha256: digest.finalize().into(), request_marker, content_length,
-                                    });
-                                    Ok::<_, std::convert::Infallible>(response)
-                                }
-                            });
-                            let handler = ExternalRequestContextLayer::new(false).layer(handler);
-                            hyper::server::conn::http1::Builder::new()
-                                .keep_alive(false)
-                                .serve_connection(
-                                    hyper_util::rt::TokioIo::new(stream),
-                                    hyper_util::service::TowerToHyperService::new(handler),
-                                )
-                                .await
-                                .unwrap();
-                        });
-                    }
-                    completed = connections.join_next(), if !connections.is_empty() => {
-                        completed.unwrap().unwrap();
-                    }
-                }
-            }
-            while let Some(completed) = connections.join_next().await {
-                completed.unwrap();
-            }
-        });
-        // The connector bypasses proxy environment variables explicitly.
-        let http_client = aws_smithy_http_client::Builder::new().build_with_connector_fn(|settings, components| {
-            let mut builder =
-                aws_smithy_http_client::Connector::builder().proxy_config(aws_smithy_http_client::proxy::ProxyConfig::disabled());
-            builder.set_connector_settings(settings.cloned());
-            builder.set_sleep_impl(components.and_then(|runtime| runtime.sleep_impl()));
-            builder.build_http()
-        });
-        let config = aws_sdk_s3vectors::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .region(Region::new(fixture.service.region.clone()))
-            .endpoint_url(format!("http://{address}"))
-            .credentials_provider(Credentials::new(
-                fixture.credentials.access_key.clone(),
-                fixture.credentials.secret_key.clone(),
-                None,
-                None,
-                "dynamic-local-iam-fixture",
-            ))
-            .http_client(http_client)
-            .retry_config(RetryConfig::disabled())
-            .timeout_config(
-                TimeoutConfig::builder()
-                    .operation_timeout(Duration::from_secs(30))
-                    .connect_timeout(Duration::from_secs(5))
-                    .read_timeout(Duration::from_secs(30))
-                    .build(),
-            )
-            .build();
-        (
-            Self {
-                client: Client::from_conf(config),
-                observations,
-                stop: Some(stop),
-                task,
-            },
-            server_ctx,
-        )
-    }
-
-    fn assert_success_routes(&self, actions: &[&str]) {
-        let observations = self.observations.lock().unwrap();
-        for action in actions {
-            assert!(
-                observations.iter().any(|item| {
-                    item.method == http::Method::POST
-                        && item.uri.path() == format!("/{action}")
-                        && item.status == http::StatusCode::OK
-                }),
-                "successful SDK request missing for {action}"
-            );
-        }
-        for method in [http::Method::GET, http::Method::POST, http::Method::DELETE] {
-            assert!(
-                observations.iter().any(|item| {
-                    item.method == method && item.uri.path().starts_with("/tags/") && item.status == http::StatusCode::OK
-                }),
-                "successful SDK tags request missing for {method}"
-            );
-        }
-        assert!(observations.iter().any(|item| {
-            item.method == http::Method::DELETE
-                && item.uri.path().starts_with("/tags/")
-                && item
-                    .uri
-                    .query()
-                    .unwrap_or_default()
-                    .split('&')
-                    .filter(|value| value.starts_with("tagKeys="))
-                    .count()
-                    == 2
-                && item.status == http::StatusCode::OK
-        }));
-    }
-
-    async fn finish(mut self) {
-        self.stop.take().unwrap().send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(30), &mut self.task)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-}
-
-impl Drop for SdkServer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
 
 fn metadata(group: &str) -> Document {
     Document::Object(HashMap::from([
@@ -249,21 +37,6 @@ fn vector(key: &str, data: [f32; 2], group: &str) -> PutInputVector {
         .metadata(metadata(group))
         .build()
         .unwrap()
-}
-
-async fn restore_permissions(fixture: &Fixture) {
-    fixture
-        .set_statements(json!([
-            {"Effect":"Allow","Action":"s3vectors:*","Resource":"*"},
-            {"Effect":"Deny","Action":"s3:*","Resource":"*"}
-        ]))
-        .await;
-}
-
-async fn cleanup_iam(fixture: &Fixture) {
-    let iam = fixture.app.iam().handle();
-    iam.delete_user(&fixture.credentials.access_key, false).await.unwrap();
-    iam.delete_policy(&fixture.policy, false).await.unwrap();
 }
 
 macro_rules! assert_sdk_error {

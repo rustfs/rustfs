@@ -443,12 +443,12 @@ impl HealManager {
             }
 
             if let Some(mut request) = selected_request {
-                // Replacement work has its own durable retry budget and resumes
-                // from a checkpoint. A generic task deadline can strand a drive.
-                if !request
-                    .heal_type
-                    .is_automatic_replacement(request.source, &request.heal_endpoints)
-                {
+                // Automatic erasure-set heals (replacement, unclean-shutdown
+                // recovery and pool-metadata recovery) have their own durable
+                // retry budget and resume from a checkpoint. A generic task
+                // deadline aborts them as terminal without a retry and strands
+                // the checkpoint.
+                if !request.heal_type.is_automatic_erasure_set_heal(request.source) {
                     request.options.timeout.get_or_insert(config.task_timeout);
                 }
                 let task_priority = request.priority;
