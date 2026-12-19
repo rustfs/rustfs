@@ -2,6 +2,8 @@
 
 Compare **time to all verified results**, including queueing, staging, cold dependencies and transfer. Prefer an existing verified binary with the same provenance. For one small patch compare a warm local build first. For four versions compare one large Spot host (e.g. 64 vCPU with four 14-job builds) with four smaller hosts. Limit concurrent links by measured peak RAM and scratch. Split into batches when tight.
 
+For parallel jobs with identical inputs, stage each approved source and dependency bundle once per trust boundary. Reuse immutable content by digest, verify it at each destination and keep build outputs isolated. Share a test archive only with matching source, recipe, lockfile, toolchain, target, profile and features. A prebuilt test driver must also match its pinned harness and runtime. A cache hit never counts as an executed test.
+
 ## Stage
 
 1. Copy the trusted [bootstrap](../scripts/bootstrap.sh) and [build driver](../scripts/build.sh) separately into a private `$HOME/tools` directory outside the snapshots. On a fresh Ubuntu 24.04 host install system packages **before** staging untrusted code with `sudo -n bash bootstrap.sh --packages`. As the unprivileged build user run `bash bootstrap.sh --toolchain`. On a prepared image use `bash bootstrap.sh --check`. For a trusted disposable worker with sudo, `--install` combines setup. Install the pinned generators from [CI setup](../../../../.github/actions/setup/action.yml) only for tasks that regenerate sources.

@@ -140,6 +140,19 @@ pub struct RestoreEventData {
     pub lifecycle_restore_storage_class: String,
 }
 
+/// Multipart-upload-specific event attributes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultipartUploadEventData {
+    pub upload_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_size: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "partETag")]
+    pub part_etag: Option<String>,
+}
+
 /// Represents a storage event
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,6 +182,9 @@ pub struct Event {
     /// Additional restore event data when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub glacier_event_data: Option<GlacierEventData>,
+    /// Multipart upload event details when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multipart_upload_event_data: Option<MultipartUploadEventData>,
     /// Information about the source of the event
     pub source: Source,
     #[serde(skip)]
@@ -233,6 +249,7 @@ impl Event {
                 },
             },
             glacier_event_data: None,
+            multipart_upload_event_data: None,
             source: Source {
                 host: "127.0.0.1".to_string(),
                 port: "9000".to_string(),
@@ -241,7 +258,7 @@ impl Event {
         }
     }
     /// Return event mask
-    pub fn mask(&self) -> u64 {
+    pub fn mask(&self) -> u128 {
         self.event_name.mask()
     }
 
@@ -339,6 +356,7 @@ impl Event {
             response_elements: resp_elements,
             s3: s3_metadata,
             glacier_event_data,
+            multipart_upload_event_data: args.multipart_upload_event_data,
             source: Source {
                 host: args.host,
                 port: if args.port == 0 {
@@ -409,6 +427,7 @@ pub struct EventArgs {
     pub host: String,
     pub port: u16,
     pub user_agent: String,
+    pub multipart_upload_event_data: Option<MultipartUploadEventData>,
 }
 
 impl EventArgs {
@@ -460,6 +479,7 @@ pub struct EventArgsBuilder {
     host: String,
     port: u16,
     user_agent: String,
+    multipart_upload_event_data: Option<MultipartUploadEventData>,
 }
 
 impl EventArgsBuilder {
@@ -551,6 +571,12 @@ impl EventArgsBuilder {
         self
     }
 
+    /// Sets the multipart upload event details.
+    pub fn multipart_upload_event_data(mut self, data: MultipartUploadEventData) -> Self {
+        self.multipart_upload_event_data = Some(data);
+        self
+    }
+
     /// Builds the final `EventArgs` instance.
     ///
     /// This method consumes the builder and returns the constructed `EventArgs`.
@@ -567,6 +593,7 @@ impl EventArgsBuilder {
             host: self.host,
             port: self.port,
             user_agent: self.user_agent,
+            multipart_upload_event_data: self.multipart_upload_event_data,
         }
     }
 }
@@ -604,6 +631,42 @@ mod tests {
         .build();
         let event = Event::new(args);
         assert_eq!(event.event_version, "2.3");
+    }
+
+    #[test]
+    fn multipart_upload_event_serializes_multipart_upload_event_data() {
+        let args = EventArgsBuilder::new(
+            EventName::MultipartUploadPartUploaded,
+            "bucket",
+            NotifyObjectInfo {
+                bucket: "bucket".to_string(),
+                name: "key".to_string(),
+                size: 5,
+                ..Default::default()
+            },
+        )
+        .multipart_upload_event_data(MultipartUploadEventData {
+            upload_id: "upload-1".to_string(),
+            part_number: Some(2),
+            part_size: Some(5),
+            part_etag: Some("abc123".to_string()),
+        })
+        .build();
+        let event = Event::new(args);
+        assert_eq!(event.event_version, "2.4");
+        let json = serde_json::to_value(&event).expect("event should serialize");
+        assert_eq!(
+            json["multipartUploadEventData"],
+            serde_json::json!({
+                "uploadId": "upload-1",
+                "partNumber": 2,
+                "partSize": 5,
+                "partETag": "abc123",
+            })
+        );
+        let plain = Event::new(EventArgsBuilder::new(EventName::ObjectCreatedPut, "bucket", NotifyObjectInfo::default()).build());
+        let plain_json = serde_json::to_value(&plain).expect("event should serialize");
+        assert!(plain_json.get("multipartUploadEventData").is_none());
     }
 
     #[test]
@@ -863,6 +926,7 @@ mod event_args_tests {
             host: String::new(),
             port: 0,
             user_agent: String::new(),
+            multipart_upload_event_data: None,
         }
     }
 

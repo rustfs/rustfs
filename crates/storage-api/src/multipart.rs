@@ -55,6 +55,7 @@ pub trait MultipartUploadInspection: Send + Sync {
 #[derive(Debug, Default, Clone)]
 pub struct MultipartUploadResult {
     pub upload_id: String,
+    pub version_id: Option<String>,
     pub checksum_algo: Option<String>,
     pub checksum_type: Option<String>,
     /// The block size persisted in the multipart session's authoritative
@@ -80,6 +81,8 @@ pub struct MultipartInfo {
     pub object: String,
     pub upload_id: String,
     pub initiated: Option<OffsetDateTime>,
+    /// Version identifier assigned to the upload on a versioned bucket.
+    pub version_id: Option<String>,
     pub user_defined: HashMap<String, String>,
 }
 

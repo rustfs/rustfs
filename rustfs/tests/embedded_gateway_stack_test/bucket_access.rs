@@ -664,7 +664,7 @@ async fn versioning_writes_preserve_refusal_order_and_stored_bytes(server: RustF
     }
 
     for (client, bucket, code, http) in [
-        (&root, OTHER, "InvalidArgument", 400),
+        (&root, OTHER, "MalformedXML", 400),
         (&root, MISSING, "NoSuchBucket", 404),
         (&writer, OTHER, "AccessDenied", 403),
     ] {
@@ -673,9 +673,37 @@ async fn versioning_writes_preserve_refusal_order_and_stored_bytes(server: RustF
             .await
             .expect_err("invalid versioning status");
         assert_eq!(refusal(&invalid), (Some(code.into()), Some(http)), "{bucket}");
-        if code == "InvalidArgument" {
-            assert_eq!(invalid.message(), Some("bucket versioning configuration has an invalid status"));
+        if code == "MalformedXML" {
+            assert_eq!(invalid.message(), Some("Status must be either Enabled or Suspended"));
         }
+    }
+    assert_eq!(stored_versioning(OTHER).await, VERSIONING_ENABLED.as_bytes());
+
+    for (document, message) in [
+        (
+            "<VersioningConfiguration><Status>Paused</Status></VersioningConfiguration>",
+            "Status must be either Enabled or Suspended",
+        ),
+        (
+            "<VersioningConfiguration><Status>Disabled</Status></VersioningConfiguration>",
+            "Status must be either Enabled or Suspended",
+        ),
+        (
+            "<VersioningConfiguration><Status>Suspended</Status><MfaDelete>Suspended</MfaDelete></VersioningConfiguration>",
+            "MfaDelete must be either Enabled or Disabled",
+        ),
+    ] {
+        let invalid = put_versioning_document(&root, OTHER, document).await.expect_err(document);
+        assert_eq!(refusal(invalid.as_ref()), (Some("MalformedXML".into()), Some(400)), "{document}");
+        assert_eq!(invalid.message(), Some(message), "{document}");
+        assert_eq!(stored_versioning(OTHER).await, VERSIONING_ENABLED.as_bytes(), "{document}");
+        let state = root
+            .get_bucket_versioning()
+            .bucket(OTHER)
+            .send()
+            .await
+            .expect("read back after rejected update");
+        assert_eq!(state.status(), Some(&BucketVersioningStatus::Enabled), "{document}");
     }
 
     let malformed = put_versioning_document(&root, OTHER, "<VersioningConfiguration>")

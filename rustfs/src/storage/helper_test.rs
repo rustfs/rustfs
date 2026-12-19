@@ -393,7 +393,11 @@ fn audit_only_helper_audits_operations_without_a_notification_event() {
                     "/audit-bucket/object.txt",
                     EventName::ObjectAccessedAttributes,
                 ),
-                (S3Operation::UploadPart, "/audit-bucket/object.txt", EventName::AuditS3Operation),
+                (
+                    S3Operation::UploadPart,
+                    "/audit-bucket/object.txt",
+                    EventName::MultipartUploadPartUploaded,
+                ),
                 (S3Operation::UploadPartCopy, "/audit-bucket/object.txt", EventName::AuditS3Operation),
                 (S3Operation::PutBucketPolicy, "/audit-bucket", EventName::AuditS3Operation),
                 (S3Operation::PutBucketVersioning, "/audit-bucket", EventName::AuditS3Operation),

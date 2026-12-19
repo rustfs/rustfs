@@ -18,7 +18,7 @@
 use super::{
     OpRow, Served, bucket_engine,
     object_write::{request_version_id, retain_until_with_offset},
-    row,
+    resp, row,
 };
 use crate::app::RequestEnvelope;
 use crate::app::bucket_usecase::DefaultBucketUsecase;
@@ -32,7 +32,7 @@ use crate::bucket_engine::dispatch::bound_bucket;
 use crate::runtime_sources::{AppContext, ServerContextSlot};
 use crate::storage_api::server::http::access::access_owned::listing_multipart::{
     CreateMultipartAuthorization, authorize_abort_multipart_upload, authorize_bucket_listing, authorize_create_multipart_upload,
-    authorize_list_multipart_uploads, authorize_list_objects_v2, authorize_list_parts,
+    authorize_get_part, authorize_list_multipart_uploads, authorize_list_objects_v2, authorize_list_parts,
 };
 use futures::future::BoxFuture;
 use rustfs_gateway::{Req, Resp, dto};
@@ -50,6 +50,7 @@ pub(super) const ROWS: &[OpRow] = &[
     row::<dto::ListObjectVersions>(),
     row::<dto::ListMultipartUploads>(),
     row::<dto::ListParts>(),
+    row::<dto::GetPart>(),
     row::<dto::CreateMultipartUpload>(),
     row::<dto::AbortMultipartUpload>(),
 ];
@@ -265,6 +266,31 @@ fn list_parts_output(page: ListPartsInfo) -> S3Result<dto::ListPartsOutput> {
     })
 }
 
+impl Served for dto::GetPart {
+    const METRIC: S3Operation = S3Operation::GetPart;
+
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let server_ctx = server_context(envelope)?;
+            let input = request.input();
+            authorize_get_part(&server_ctx, envelope, input.bucket.as_str(), input.key.as_str()).await
+        })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let answered = DefaultMultipartUsecase::with_context(context)
+                .execute_get_part(envelope, request.into_input())
+                .await?;
+            Ok(resp::<Self>(answered))
+        })
+    }
+}
+
 impl Served for dto::CreateMultipartUpload {
     const METRIC: S3Operation = S3Operation::CreateMultipartUpload;
 
@@ -323,6 +349,7 @@ impl Served for dto::CreateMultipartUpload {
                 bucket: input.bucket,
                 key: input.key,
                 upload_id: output.upload_id,
+                version_id: output.version_id,
                 server_side_encryption: output.server_side_encryption.map(dto::ServerSideEncryption::custom),
                 sse_customer_algorithm: output.sse_customer_algorithm,
                 sse_customer_key_md5: output.sse_customer_key_md5,

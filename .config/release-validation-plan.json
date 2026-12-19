@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "plan_id": "rustfs-release-validation",
-  "description": "Certification for immutable candidates. All shipped platforms require native identity and startup; stable and prerelease require the pinned upgrade matrix. Linux-only acceptance never authorizes publication.",
+  "description": "All shipped platforms require native identity and startup. Prereleases ship Linux and stable releases also ship macOS and Windows. Both require the pinned upgrade matrix. The initial Linux acceptance never authorizes publication.",
   "release_types": [
     "preview",
     "prerelease",
@@ -31,12 +31,14 @@
     {
       "os": "macos",
       "arch": "aarch64",
-      "abi": "none"
+      "abi": "none",
+      "release_types": ["stable"]
     },
     {
       "os": "windows",
       "arch": "x86_64",
-      "abi": "msvc"
+      "abi": "msvc",
+      "release_types": ["stable"]
     }
   ],
   "targets_basis": "Platform matrix of .github/workflows/build.yml (prepare-platform-matrix). gnu and macOS targets build with the pyroscope feature; musl and Windows targets build with no extra features.",
@@ -110,7 +112,7 @@
           }
         ]
       },
-      "applies_basis": "preview releases use the pre-declared smaller set (identity lane only). The upgrade lane is only exercised on linux-x86_64-gnu, the platform of the pinned source assets."
+      "applies_basis": "Public preview versions use the prerelease profile, including upgrades on linux-x86_64-gnu. Only the legacy preview profile is identity-only."
     }
   ],
   "upgrade_sources": {

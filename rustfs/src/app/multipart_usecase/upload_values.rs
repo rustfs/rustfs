@@ -63,6 +63,14 @@ pub(crate) struct UploadPartWriteInput {
 
 pub(crate) struct UploadPartWriteOutput {
     pub(crate) e_tag: Option<String>,
+    /// Logical plaintext size of the uploaded part.
+    pub(crate) size: i64,
+    /// Version identifier assigned to the upload, when the bucket is versioned.
+    pub(crate) version_id: Option<String>,
+    /// Upload identifier the part belongs to.
+    pub(crate) upload_id: String,
+    /// Part number that was uploaded.
+    pub(crate) part_number: i32,
     pub(crate) checksum_crc32: Option<String>,
     pub(crate) checksum_crc32c: Option<String>,
     pub(crate) checksum_crc64nvme: Option<String>,

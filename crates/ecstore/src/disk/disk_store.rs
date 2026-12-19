@@ -4489,6 +4489,16 @@ impl DiskAPI for LocalDiskWrapper {
         Ok(Box::new(SlowDiskWriter::new(writer, self.endpoint())))
     }
 
+    async fn append_file_synced(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
+        self.track_disk_health_mutation(
+            "append_file_synced",
+            DiskMetricMutation::Write,
+            || async { self.disk.append_file_synced(volume, path, data).await },
+            get_max_timeout_duration(),
+        )
+        .await
+    }
+
     async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> Result<crate::disk::FileWriter> {
         let writer = self
             .track_disk_health_mutation(

@@ -4149,7 +4149,7 @@ pub(crate) fn queue_replication_heal_internal(
         }
 
         // Without a configuration or targets there is nothing to replicate —
-        // except a version purge the bucket still owes: its stored decision names
+        // except a version purge the bucket still owes: its purge state names
         // the targets, and the delete worker settles the ones no longer
         // configured as abandoned (rustfs/backlog#2340).
         if (rcfg.config.is_none() || rcfg.remotes.is_none()) && !owes_version_purge(&oi) {

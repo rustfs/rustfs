@@ -44,11 +44,13 @@ pub(crate) use conditions::{
     merge_request_object_tag_conditions, remaining_retention_days,
 };
 pub(crate) use conditions::{
-    ObjectTagConditions, authorization_conditions, get_or_fetch_object_tag_conditions, request_authz_facts, request_principal,
-    resource_free_condition_values, root_access_key,
+    MultipartSseConditions, ObjectTagConditions, authorization_conditions, get_or_fetch_object_tag_conditions,
+    request_authz_facts, request_principal, resource_free_condition_values, root_access_key,
 };
 #[cfg(test)]
-pub(crate) use conditions::{authorization_conditions_with_internal, existing_object_tag_conditions};
+pub(crate) use conditions::{
+    authorization_conditions_with_internal, existing_object_tag_conditions, maybe_merge_multipart_sse_conditions,
+};
 #[cfg(test)]
 pub(crate) use conditions::{
     bucket_policy_needs_existing_object_tag_from_hint, load_bucket_policy_existing_object_tag_hint,

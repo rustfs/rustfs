@@ -409,6 +409,10 @@ fn upload_part_output_projection_matches_original_fields_and_refusals() {
             };
             let current = UploadPartWriteOutput {
                 e_tag: raw.map(str::to_owned),
+                size: 0,
+                version_id: None,
+                upload_id: String::new(),
+                part_number: 0,
                 checksum_crc32: field(0),
                 checksum_crc32c: field(1),
                 checksum_crc64nvme: field(2),
