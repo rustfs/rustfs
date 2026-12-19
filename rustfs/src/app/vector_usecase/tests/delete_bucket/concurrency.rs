@@ -6,7 +6,7 @@ use crate::app::bucket_usecase::ListManagedBucketsPauseGuard;
 use crate::app::storage_api::test::RUSTFS_META_BUCKET;
 use crate::app::vector_usecase::bucket::{
     VectorBucketPauseGuard, VectorBucketPausePoint, map_list_indexes_non_race_conflict, normalize_resource_list_error,
-    with_list_indexes_scan_budget_for_test,
+    observe_list_indexes_scan_for_test, with_list_indexes_scan_budget_for_test,
 };
 use crate::table_catalog::{
     EcStoreTableCatalogObjectBackend, TableBucketEntry, TableCatalogObjectBackend as _, TableCatalogPutPrecondition,
@@ -631,8 +631,9 @@ fn vector_list_indexes_handles_concurrent_delete_recreate_lookahead_parent_delet
         assert_eq!(second_names, vec!["idx-d"]);
         assert!(second_page.next_token.is_none());
 
-        // 2. Sparse `prefix` scan budget bounds unbounded catalog walks with 503 ServiceUnavailable,
-        //    and succeeds when within budget.
+        // 2. Sparse `prefix` queries seek directly along the ordered index-name key path
+        //    in 1 catalog page (never scanning unrelated `skip-*` names or hitting 503),
+        //    while excessive tombstones *inside* a matching prefix remain bounded by 503.
         for i in 0..5 {
             fixture
                 .execute(create_index_request(&bucket, &format!("skip-{i}")))
@@ -644,49 +645,92 @@ fn vector_list_indexes_handles_concurrent_delete_recreate_lookahead_parent_delet
             .await
             .expect("create sparse target index");
 
-        // Catalog table pages are ordered by `table_catalog_path_hash(index_name)`, so query both
-        // a zero-match prefix (`nomatch-`, maxResults = 1) and a 1-match sparse prefix (`zzz-`,
-        // maxResults = 2) over the 8 active indexes to deterministically exceed `max_scanned_pages = 2`.
-        for (sparse_prefix, max_results) in [("nomatch-", 1), ("zzz-", 2)] {
-            let budget_err = with_list_indexes_scan_budget_for_test(
+        let (nomatch_res, nomatch_obs) = observe_list_indexes_scan_for_test(
+            &handle,
+            with_list_indexes_scan_budget_for_test(
                 &handle,
                 2,
-                2,
+                4,
                 fixture.execute(Request::ListIndexes(
                     serde_json::from_value(json!({
                         "vectorBucketName": bucket,
-                        "prefix": sparse_prefix,
-                        "maxResults": max_results
+                        "prefix": "nomatch-",
+                        "maxResults": 1
                     }))
                     .unwrap(),
                 )),
-            )
-            .await
-            .expect_err("sparse prefix exceeding page budget must fail boundedly");
-            assert_eq!(budget_err.code(), ErrorCode::ServiceUnavailable);
-        }
-
-        let within_budget = with_list_indexes_scan_budget_for_test(
-            &handle,
-            2,
-            16,
-            fixture.execute(Request::ListIndexes(
-                serde_json::from_value(json!({
-                    "vectorBucketName": bucket,
-                    "prefix": "zzz-",
-                    "maxResults": 2
-                }))
-                .unwrap(),
-            )),
+            ),
         )
-        .await
-        .expect("sparse prefix within budget succeeds");
-        let Response::ListIndexes(within_budget) = within_budget else {
+        .await;
+        let Response::ListIndexes(nomatch_out) = nomatch_res.expect("sparse zero-match prefix succeeds within 4-object budget")
+        else {
+            panic!("expected ListIndexes output");
+        };
+        assert!(nomatch_out.indexes.is_empty());
+        assert!(nomatch_out.next_token.is_none());
+        assert_eq!(nomatch_obs.catalog_pages_fetched, 1);
+        assert_eq!(nomatch_obs.backend_raw_objects_scanned, 0);
+
+        let (tail_res, tail_obs) = observe_list_indexes_scan_for_test(
+            &handle,
+            with_list_indexes_scan_budget_for_test(
+                &handle,
+                2,
+                4,
+                fixture.execute(Request::ListIndexes(
+                    serde_json::from_value(json!({
+                        "vectorBucketName": bucket,
+                        "prefix": "zzz-",
+                        "maxResults": 2
+                    }))
+                    .unwrap(),
+                )),
+            ),
+        )
+        .await;
+        let Response::ListIndexes(within_budget) = tail_res.expect("sparse tail prefix succeeds within 4-object budget") else {
             panic!("expected ListIndexes output");
         };
         assert_eq!(within_budget.indexes.len(), 1);
         assert_eq!(within_budget.indexes[0].index_name, "zzz-target");
         assert!(within_budget.next_token.is_none());
+        assert_eq!(tail_obs.catalog_pages_fetched, 1);
+        // `CreateIndex("zzz-target")` writes both `create-intent.json` and `table-entry.json`.
+        assert_eq!(tail_obs.backend_raw_objects_scanned, 2);
+
+        for i in 0..5 {
+            let tomb = format!("tomb-{i}");
+            fixture
+                .execute(create_index_request(&bucket, &tomb))
+                .await
+                .expect("create index before tombstone deletion");
+            fixture
+                .execute(Request::DeleteIndex(
+                    serde_json::from_value(json!({"vectorBucketName": bucket, "indexName": tomb})).unwrap(),
+                ))
+                .await
+                .expect("delete index leaving in-prefix non-active catalog state");
+        }
+        let (budget_res, budget_obs) = observe_list_indexes_scan_for_test(
+            &handle,
+            with_list_indexes_scan_budget_for_test(
+                &handle,
+                2,
+                4,
+                fixture.execute(Request::ListIndexes(
+                    serde_json::from_value(json!({
+                        "vectorBucketName": bucket,
+                        "prefix": "tomb-",
+                        "maxResults": 2
+                    }))
+                    .unwrap(),
+                )),
+            ),
+        )
+        .await;
+        let budget_err = budget_res.expect_err("excessive in-prefix tombstones exceeding raw-object budget must fail boundedly");
+        assert_eq!(budget_err.code(), ErrorCode::ServiceUnavailable);
+        assert_eq!(budget_obs.backend_raw_objects_scanned, 4);
 
         // 3. Non-index-race Catalog conflict (corrupted TableBucketEntry binding while
         //    the physical ECStore bucket still exists) must fail closed with a modeled 500
