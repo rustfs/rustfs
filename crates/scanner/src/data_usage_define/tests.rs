@@ -4238,6 +4238,10 @@ fn durable_progress_rejects_reset_regression_and_uncommitted_discovery() {
         .expect("commit raw page");
     let committed = cache.durable_scan_progress();
     assert!(committed.advanced_from(&before));
+    let mut downgraded = committed.clone();
+    downgraded.started_plan = Some(TEST_PLAN_DIGEST.unverified_after_mutation());
+    assert!(!downgraded.advanced_from(&committed), "a downgrade alone is not progress");
+    assert!(downgraded.advanced_from(&before), "newly committed work still counts");
     assert!(!before.advanced_from(&committed), "a reset is not progress");
     let mut replaced = committed.clone();
     replaced.identity.as_mut().expect("identity").publication_epoch += 1;

@@ -703,7 +703,10 @@ impl DataUsageDurableProgress {
                 .zip(previous.identity)
                 .is_some_and(|(current, previous)| current.same_checkpoint_scope(&previous))
             || self.started_plan.is_none()
-            || self.started_plan != previous.started_plan
+            // A live mutation downgrades this same walk. The downgrade alone
+            // earns no turn: the position must still advance below.
+            || (self.started_plan != previous.started_plan
+                && self.started_plan != previous.started_plan.map(DataUsageScanPlanDigest::unverified_after_mutation))
         {
             return false;
         }
@@ -821,6 +824,15 @@ impl DataUsageCacheSource {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(transparent)]
 pub struct DataUsageScanPlanDigest(pub [u8; 32]);
+
+impl DataUsageScanPlanDigest {
+    pub(crate) fn unverified_after_mutation(self) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"scanner-live-directory-mutation-v1");
+        hash.update(self.0);
+        Self(hash.finalize().into())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1156,11 +1168,6 @@ pub struct DataUsageCacheInfo {
     /// Original accepted-frontier measurement time; absent on legacy checkpoints.
     #[serde(default)]
     pub scan_coverage_measured_at: Option<u64>,
-    /// Durable sweep taint: a directory changed during traversal earlier in this active
-    /// sweep, so later resumed quanta must not certify `snapshot_complete = true` or prune
-    /// unseen debt (`rustfs/rustfs#10641`).
-    #[serde(default)]
-    pub scan_live_directory_mutated: bool,
 }
 
 impl Serialize for DataUsageCacheInfo {
@@ -1195,8 +1202,7 @@ impl Serialize for DataUsageCacheInfo {
             + usize::from(!self.scan_bucket_incarnations.is_empty())
             + usize::from(self.scan_bucket_service.is_some())
             + usize::from(!self.scan_bucket_observations.is_empty())
-            + usize::from(!self.scan_bucket_value_origins.is_empty())
-            + usize::from(self.scan_live_directory_mutated);
+            + usize::from(!self.scan_bucket_value_origins.is_empty());
         let mut state = serializer.serialize_map(Some(field_count))?;
         state.serialize_entry("name", &self.name)?;
         state.serialize_entry("next_cycle", &self.next_cycle)?;
@@ -1288,9 +1294,6 @@ impl Serialize for DataUsageCacheInfo {
         }
         if !self.scan_bucket_value_origins.is_empty() {
             state.serialize_entry("scan_bucket_value_origins", &self.scan_bucket_value_origins)?;
-        }
-        if self.scan_live_directory_mutated {
-            state.serialize_entry("scan_live_directory_mutated", &true)?;
         }
         state.end()
     }
@@ -1702,7 +1705,6 @@ impl DataUsageCache {
             self.info.scan_source_trees.clear();
             self.info.scan_coverage_receipt = None;
             self.info.scan_coverage_measured_at = None;
-            self.info.scan_live_directory_mutated = false;
         }
         // Old readers do not understand coverage sweeps. An absent plan makes
         // their existing prepare path rebuild instead of promoting mixed data.
