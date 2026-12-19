@@ -1,21 +1,20 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/jdx/arbitre/main/schema/arbitre-config.json
 # Candidate arbitre config for rustfs — VALIDATION COPY ONLY.
-# This file lives under .arbitre-test/ and is NOT the repository config.
-# It is applied with `arbitre -c <this file>` during validation; the real
-# .github/actionlint.yaml is left untouched.
+# Lives under .arbitre-test/ and applied with `arbitre -c <this file>`; the real
+# .github/actionlint.yaml is left untouched. Promote to .github/arbitre.yaml only
+# after an owner decision and a baseline retire plan.
 #
-# Adoption strategy: start at `correctness` (actionlint-equivalent) so the
-# gate stays green, then turn on high-signal security rules as `warn` so
-# findings are visible without blocking. Promote a rule to `error` only
-# after its backlog is fixed.
+# Adoption strategy:
+#   1. correctness (actionlint-equivalent) keeps the existing gate green.
+#   2. High-signal security rules are `warn` so findings are visible, not blocking.
+#   3. Known-intentional designs are documented ignores (with reason + expiry).
+#   4. Use `--baseline` to ratchet: fix findings, never weaken a rule to go green.
 
 profile: correctness
 
-# Declare the custom self-hosted labels used in runs-on: across workflows.
-# Keep in sync with .github/actionlint.yaml (read-only source for now).
-# ubicloud-* is injected via build.yml matrix and macos-latest-xlarge is a
-# GitHub-hosted larger runner, so neither needs declaring here (see
-# .github/workflows/README.md).
+# Custom self-hosted labels used in runs-on:. Keep in sync with
+# .github/actionlint.yaml. ubicloud-* is injected via build.yml matrix and
+# macos-latest-xlarge is GitHub-hosted, so neither needs declaring here.
 self-hosted-runner:
   labels:
     - sm-standard-2
@@ -25,8 +24,13 @@ self-hosted-runner:
     - pf-testing
     - rdma
 
+# Ratchet adoption: enable once a baseline is written and committed, then lower
+# the count over time. Off by default so this validation copy shows all findings.
+# baseline: auto
+
 rules:
-  # Security rules worth surfacing early; keep non-blocking during adoption.
+  # Security posture surfaced as warnings during adoption. Promote a rule to
+  # `error` only after its backlog is fixed.
   template-injection: warn
   secrets-inherit: warn
   overprovisioned-secrets: warn
@@ -37,10 +41,56 @@ rules:
   concurrency-limits: warn
   pipeline-without-pipefail: warn
   obfuscation: warn
+  adhoc-packages: warn
+  unused-job-output: warn
+  github-env: warn
 
-  # Correctness finding caused by a newer action metadata than local actionlint.
-  # Tracked as warn until cla.yml is updated in a dedicated change.
+  # Newer action metadata than local actionlint flags the legacy `app-id` input.
+  # It is still valid for private-key auth; switching to `client-id` requires OIDC
+  # and would change the CLA bot's auth model. Owner decision pending.
   deprecated-action-input: warn
 
-  # Intentionally not enabled yet (need owner decisions / large backlog):
-  #   unpinned-uses (all actions are tag-pinned, not SHA-pinned by policy)
+  # Intentionally not enabled (need owner decisions / large backlog):
+  #   unpinned-uses — actions are tag-pinned, not SHA-pinned, by repository policy.
+  #   missing-permissions — one legacy job (stale.yml); fix in a dedicated change.
+
+# Accepted findings that are intentional designs, not defects. Scoped by file +
+# rule so they survive line edits; each carries a reason and an expiry so the
+# acceptance is reconsidered rather than becoming permanent.
+ignores:
+  - rule: dangerous-triggers
+    file: .github/workflows/cla.yml
+    reason: >-
+      CLA bot needs pull_request_target + issue_comment to write the CLA check
+      result and read the token, by design.
+    expires: "2027-12-31"
+  - rule: dangerous-triggers
+    file: .github/workflows/issue-translator.yml
+    reason: >-
+      Issue translation reacts to issue_comment with a write token and no secrets;
+      the handler validates the actor and payload.
+    expires: "2027-12-31"
+  - rule: dangerous-triggers
+    file: .github/workflows/nightly-jepsen.yml
+    reason: >-
+      Watchdog pattern: workflow_run opens/updates a tracking issue with a write
+      token and backlog secret.
+    expires: "2027-12-31"
+  - rule: dangerous-triggers
+    file: .github/workflows/scheduled-validation-watchdog.yml
+    reason: >-
+      Watchdog must run when the self-hosted pool is down; workflow_run with a
+      write token and backlog secret is intentional.
+    expires: "2027-12-31"
+  - rule: dangerous-triggers
+    file: .github/workflows/rustfs-functional-chain.yml
+    reason: >-
+      Downstream chain triggered by workflow_run; token is read-only by design.
+    expires: "2027-12-31"
+  - rule: cache-poisoning
+    file: .github/actions/setup/action.yml
+    reason: >-
+      Tag-push cache restore is a release-leg design; the shared cache keys are
+      sole-written by cache-warm.yml. Changing this rotates keys and causes cold
+      builds across many lanes. Owner decision pending.
+    expires: "2027-12-31"

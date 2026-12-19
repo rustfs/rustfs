@@ -119,8 +119,8 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x auto-testing/rustfs-s3-compat-test.sh
-          PACKAGE_URL='${{ inputs.package_url }}'
-          RUSTFS_VERSION='${{ inputs.rustfs_version }}'
+          PACKAGE_URL="${INPUTS_PACKAGE_URL}"
+          RUSTFS_VERSION="${INPUTS_RUSTFS_VERSION}"
           ARGS=(--all-topologies -y --log-file "${LOG_FILE}")
           if [ -n "${PACKAGE_URL}" ]; then
             ARGS+=(--package-url "${PACKAGE_URL}")
@@ -130,6 +130,9 @@ jobs:
             ARGS+=(--package-url "${RUSTFS_NIGHTLY_PACKAGE_URL}")
           fi
           ./auto-testing/rustfs-s3-compat-test.sh "${ARGS[@]}"
+        env:
+          INPUTS_PACKAGE_URL: ${{ inputs.package_url }}
+          INPUTS_RUSTFS_VERSION: ${{ inputs.rustfs_version }}
 
       - name: Generate report
         id: chain_report
