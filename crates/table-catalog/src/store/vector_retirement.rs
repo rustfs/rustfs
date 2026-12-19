@@ -2814,10 +2814,15 @@ impl VectorRetirementDiscoveryCursor {
 #[derive(Debug, Clone)]
 pub struct VectorRetirementAuthoritySnapshot {
     authorization_ref: CatalogMetadataRef,
+    execution_identity: VectorMaintenanceExecutionIdentityV1,
     state: Option<VectorRetirementProgressState>,
 }
 impl VectorRetirementAuthoritySnapshot {
-    permit_getters! { authorization_ref:CatalogMetadataRef,state:Option<VectorRetirementProgressState> }
+    permit_getters! {
+        authorization_ref:CatalogMetadataRef,
+        execution_identity:VectorMaintenanceExecutionIdentityV1,
+        state:Option<VectorRetirementProgressState>
+    }
 }
 pub struct VectorRetirementDiscoveryPage {
     items: Vec<VectorRetirementAuthoritySnapshot>,
@@ -2937,6 +2942,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 };
                 items.push(VectorRetirementAuthoritySnapshot {
                     authorization_ref: exact,
+                    execution_identity: auth.execution_identity,
                     state,
                 });
                 remaining -= 1;

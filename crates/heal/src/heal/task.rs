@@ -155,8 +155,14 @@ pub enum HealType {
 }
 
 impl HealType {
+    /// Automatic erasure-set heals (replacement or unclean-shutdown recovery)
+    /// resume from a durable checkpoint with their own bounded retry budget.
+    pub(crate) fn is_automatic_erasure_set_heal(&self, source: HealRequestSource) -> bool {
+        source == HealRequestSource::AutoHeal && matches!(self, Self::ErasureSet { .. })
+    }
+
     pub(crate) fn is_automatic_replacement(&self, source: HealRequestSource, endpoints: &[String]) -> bool {
-        source == HealRequestSource::AutoHeal && matches!(self, Self::ErasureSet { .. }) && !endpoints.is_empty()
+        self.is_automatic_erasure_set_heal(source) && !endpoints.is_empty()
     }
 
     pub(crate) fn kind_label(&self) -> &'static str {

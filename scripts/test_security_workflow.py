@@ -498,12 +498,29 @@ class FunctionalWorkflowTests(unittest.TestCase):
                         # composite conditions (e.g. always() && inputs.cleanup_after != 'false'):
                         # blank every inputs.* token so the literal guard stays meaningful
                         context[expression] = re.sub(r"inputs\.\w+", "", expression)
+                def render(value):
+                    return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: context[match[1]], value)
+
+                def render_env(value):
+                    # Unset secrets/variables render empty, matching GitHub's
+                    # behavior; injected inputs are present in `context`.
+                    return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: context.get(match[1], ""), value)
+
                 def execute(name):
                     lines = steps[name]
-                    rendered = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: context[match[1]], shell_body(lines))
+                    rendered = render(shell_body(lines))
+                    # GitHub injects step-level `env:` into the shell. Injected
+                    # input values (e.g. INPUTS_PACKAGE_URL) are exposed there after
+                    # the workflow moved `${{ inputs.* }}` out of inline shell strings,
+                    # so mirror that behavior instead of leaving them unbound.
+                    step_env = {}
+                    for line in yaml_block(lines, "env", 8) or []:
+                        if line.strip() and not line.lstrip().startswith("#"):
+                            key, value = line.strip().split(": ", 1)
+                            step_env[key] = render_env(value.strip("'\""))
                     return subprocess.run(
                         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", rendered],
-                        cwd=root, env={**env, "LOG_FILE": str(root / "suite.log")}, capture_output=True, text=True,
+                        cwd=root, env={**env, **step_env, "LOG_FILE": str(root / "suite.log")}, capture_output=True, text=True,
                     )
                 failed = execute(test_name)
                 self.assertEqual(failed.returncode, 17, failed.stderr)

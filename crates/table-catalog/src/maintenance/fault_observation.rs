@@ -40,6 +40,7 @@ pub enum VectorMaintenanceObservedOperation {
     PrepareGc,
     EnrollCurrent,
     EnrollDeleted,
+    AdvanceResource,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -415,7 +416,9 @@ impl VectorMaintenanceTaskObservation {
                 Ok(Ok(VectorMaintenanceWorkerResult::TextRetry { diagnostic: None, .. })) => {
                     (VectorMaintenanceObservedResult::Skipped, None, None)
                 }
-                Ok(Ok(VectorMaintenanceWorkerResult::Prepared)) => (VectorMaintenanceObservedResult::Prepared, None, None),
+                Ok(Ok(VectorMaintenanceWorkerResult::Prepared | VectorMaintenanceWorkerResult::NextTarget { .. })) => {
+                    (VectorMaintenanceObservedResult::Prepared, None, None)
+                }
                 Ok(Ok(VectorMaintenanceWorkerResult::Finished(state))) => {
                     let error = (*state == VectorMaintenanceJobState::Failed)
                         .then(|| self.failure(data.phase, &VectorMaintenanceExecutionError::FailedJob));

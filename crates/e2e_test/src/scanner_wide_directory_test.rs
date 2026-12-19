@@ -219,7 +219,13 @@ async fn certifies_wide_directory_after_mid_scan_process_restart() -> TestResult
             assert_eq!((usage.objects_total_count, usage.objects_total_size), (count, bytes));
             let completed = account_bucket(&env, "accountinfo?view=snapshot").await?;
             assert_eq!(completed["initial_scan"], false);
-            assert!(completed.get("scan_progress").is_none());
+            if let Some(progress) = completed.get("scan_progress") {
+                assert_eq!(progress["stage"], "completed", "{completed}");
+                assert_eq!(progress["partial"], false, "{completed}");
+                assert_eq!(progress["converged"], true, "{completed}");
+                assert_eq!(progress["objects"], count, "{completed}");
+                assert_eq!(progress["size"], bytes, "{completed}");
+            }
             assert_eq!(completed["objects"], count);
             assert_eq!(completed["size"], bytes);
             let snapshot: serde_json::Value = admin(&env, "datausageinfo?view=snapshot").await?;

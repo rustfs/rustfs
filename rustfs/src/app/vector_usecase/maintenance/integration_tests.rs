@@ -256,8 +256,8 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
                 assert!(reopened.install(fixture.app.clone()));
                 fixture.service.server = reopened.clone();
                 let runtime = spawn(reopened, None, &shutdown);
-                let wait_active = async || {
-                    timeout(Duration::from_secs(60), async {
+                let wait_active = async |phase_label: &'static str| {
+                    let res = timeout(Duration::from_secs(60), async {
                         loop {
                             let entry = read().await;
                             // The foreground put superseded the interrupted job.
@@ -279,12 +279,26 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
                             tokio::time::sleep(Duration::from_millis(25)).await;
                         }
                     })
-                    .await
-                    .expect("restart resolves the superseded job and reaches ACTIVE");
+                    .await;
+                    if res.is_err() {
+                        let entry = read().await;
+                        let recovered = catalog
+                            .read_vector_maintenance_job(resource, interrupted)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        panic!(
+                            "wait_active({phase_label}) timed out: checkpoint={:?}, entry_version={}, recovered_state={:?}, attempt={}",
+                            checkpoint(&entry),
+                            VectorMaintenanceHeadV1::from_entry(&entry).unwrap().entry_version(),
+                            recovered.job().state(),
+                            recovered.job().attempt(),
+                        );
+                    }
                 };
-                wait_active().await;
+                wait_active("first").await;
                 update_text_field(&fixture, public_name, "add", "title").await;
-                wait_active().await;
+                wait_active("second").await;
                 crate::startup_shutdown::stop_catalog_background_task(Some(runtime))
                     .await
                     .expect("drain required jobs");
@@ -1090,25 +1104,44 @@ fn vector_maintenance_deleted_discovery_refreshes_enrolled_intent_before_recover
                 NonZeroUsize::new(calls).expect("nonzero discovery calls"),
             )
         };
-        let mut page = executor
-            .source
-            .next_targets(None, NonZeroUsize::new(1).unwrap(), &budget(64))
-            .await
-            .expect("discover the actual Deleted resource");
-        assert!(page.failures.is_empty());
-        assert_eq!(page.targets.len(), 1);
-        let VectorMaintenanceTarget::Preparation {
-            resource,
-            kind,
-            expected,
-        } = page.targets.pop().unwrap()
-        else {
-            panic!("unenrolled Deleted resource must require preparation");
+        let mut scan_cursor = None;
+        let (resource, kind, expected, cursor) = loop {
+            let mut page = executor
+                .source
+                .next_targets(scan_cursor.as_ref(), NonZeroUsize::new(1).unwrap(), &budget(64))
+                .await
+                .expect("discover the actual Deleted resource");
+            assert!(page.failures.is_empty());
+            let Some(target) = page.targets.pop() else {
+                scan_cursor = Some(page.next_cursor.expect("continue across shared test buckets"));
+                continue;
+            };
+            let target_identity = match &target {
+                VectorMaintenanceTarget::NewJob(spec) => spec.resource().identity().unwrap(),
+                VectorMaintenanceTarget::TextBuild { resource, .. }
+                | VectorMaintenanceTarget::ExistingJob { resource, .. }
+                | VectorMaintenanceTarget::Preparation { resource, .. }
+                | VectorMaintenanceTarget::PrepareRecovery { resource, .. }
+                | VectorMaintenanceTarget::InspectRetirementRecovery { resource, .. }
+                | VectorMaintenanceTarget::PrepareGc { resource, .. } => resource.identity().unwrap(),
+            };
+            if target_identity != identity {
+                scan_cursor = Some(page.next_cursor.expect("continue across shared test buckets"));
+                continue;
+            }
+            let VectorMaintenanceTarget::Preparation {
+                resource,
+                kind,
+                expected,
+            } = target
+            else {
+                panic!("unenrolled Deleted resource must require preparation");
+            };
+            break (resource, kind, expected, page.next_cursor.expect("resource discovery remains active"));
         };
         assert_eq!(resource.identity().unwrap(), identity);
         assert_eq!(kind, VectorMaintenancePreparationKind::Deleted);
         let previous = CatalogMetadataRef::try_from(&expected).expect("exact pre-enrollment reference");
-        let cursor = page.next_cursor.expect("resource discovery remains active");
         assert_eq!(cursor.active_buckets.len(), 1);
         assert_eq!(cursor.active_buckets[0].resource_stage, VectorMaintenanceResourceStage::Recovery);
         let observed = cursor.active_buckets[0].current_resource.as_ref().unwrap();
@@ -1557,5 +1590,1013 @@ fn vector_system_maintenance_executes_active_dual_gate_history_gc() {
         let mut keys = [first_page.vectors[0].key.as_str(), second_page.vectors[0].key.as_str()];
         keys.sort_unstable();
         assert_eq!(keys, ["cursor-a", "cursor-b"]);
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_faults_and_single_quota_release() {
+    use super::fault_test::observed_bucket_accounted_usage;
+    use crate::app::storage_api::object_usecase::StorageObjectOptions;
+    use crate::app::storage_api::test::{
+        RUSTFS_META_BUCKET,
+        bucket::quota::{BucketQuota, checker::QuotaChecker},
+        contract::{
+            list::ListOperations as _,
+            object::{ObjectIO as _, ObjectOperations as _},
+        },
+        data_usage::{apply_bucket_usage_memory_overlay, seed_bucket_usage_memory_for_test},
+        set_disk::{initialize_quota_ledger_for_test, retry_quota_reconciliation_for_test},
+    };
+    use crate::vector::protocol::Response;
+    use std::collections::BTreeMap;
+    use std::num::{NonZeroU16, NonZeroUsize};
+    use time::{Duration, OffsetDateTime};
+    use tokio::time::{Duration as TokioDuration, Instant, timeout};
+
+    for enable_override in [None, Some("on"), Some("off")] {
+        temp_env::with_vars(
+            [
+                (rustfs_config::ENV_S3VECTORS_ENABLE, Some("true")),
+                (ENV_S3VECTORS_MAINTENANCE_ENABLE, enable_override),
+                (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
+            ],
+            move || {
+                run_large_stack_test("vector-pr01-delete-index-auto-reclaim", move || async move {
+                    let mut fixture = Fixture::new().await;
+                    let bucket_name = format!("reclaim-{}", uuid::Uuid::new_v4().simple());
+                    fixture
+                        .execute(Request::CreateVectorBucket(
+                            serde_json::from_value(json!({"vectorBucketName": bucket_name})).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+
+                    let bucket_req =
+                        Request::GetVectorBucket(serde_json::from_value(json!({"vectorBucketName": bucket_name})).unwrap());
+                    let admitted = fixture.service.admit(fixture.verified(bucket_req)).await.unwrap();
+                    let bucket = admitted.bucket.as_ref().unwrap().clone();
+                    drop(admitted);
+
+                    let native = fixture.app.object_store();
+                    let catalog = Arc::new(
+                        Catalog::for_vector_scope(
+                            Backend::new_with_managed_candidate_reader(
+                                native.clone(),
+                                Arc::new(super::super::dataset::CandidateReader::default()),
+                            ),
+                            bucket.clone(),
+                        )
+                        .await
+                        .unwrap(),
+                    );
+                    let storage_bucket = bucket.storage_bucket_id().as_str().to_owned();
+                    const QUOTA_OVERLAY_BASELINE: u64 = 1_000_000;
+                    let observed_overlay_usage = |target_bucket: &str| {
+                        let target_bucket = target_bucket.to_owned();
+                        async move {
+                            let mut usage = rustfs_data_usage::DataUsageInfo::default();
+                            apply_bucket_usage_memory_overlay(&mut usage).await;
+                            usage.buckets_usage.get(&target_bucket).map(|entry| entry.size)
+                        }
+                    };
+                    seed_bucket_usage_memory_for_test(&storage_bucket, QUOTA_OVERLAY_BASELINE).await;
+                    let metadata_sys = crate::app::storage_api::test::get_global_bucket_metadata_sys().unwrap();
+                    let mut quota_checker = QuotaChecker::new(metadata_sys);
+                    quota_checker
+                        .set_quota_config(&storage_bucket, BucketQuota::new(Some(64 * 1024 * 1024)))
+                        .await
+                        .unwrap();
+                    initialize_quota_ledger_for_test(native.clone(), &storage_bucket)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        observed_bucket_accounted_usage(&fixture.app, &bucket).await,
+                        0,
+                        "empty Vector bucket must start at zero accounted quota usage"
+                    );
+                    assert_eq!(
+                        observed_overlay_usage(&storage_bucket).await,
+                        Some(QUOTA_OVERLAY_BASELINE),
+                        "seeded quota overlay must match baseline before writes"
+                    );
+
+                    let expired_time = OffsetDateTime::now_utc() - Duration::hours(2);
+                    let populate_and_age_index = async |service_fixture: &Fixture, index_name: &str| {
+                        service_fixture
+                            .execute(Request::CreateIndex(
+                                serde_json::from_value(json!({
+                                    "vectorBucketName": bucket_name,
+                                    "indexName": index_name,
+                                    "dataType": "float32",
+                                    "dimension": 2,
+                                    "distanceMetric": "euclidean"
+                                }))
+                                .unwrap(),
+                            ))
+                            .await
+                            .unwrap();
+
+                        // Write >1,050 rows across 3 fragments so both ANN (>=1,024 rows) and Compaction (>=2 fragments)
+                        // would trigger if performance optimization were active, plus a paginated QueryVectors session.
+                        for batch in 0..3_usize {
+                            let vectors = (0..360_usize)
+                                .map(|offset| {
+                                    let id = batch * 360 + offset;
+                                    json!({
+                                        "key": format!("vec-{id:04}"),
+                                        "data": {"float32": [id as f32, batch as f32]},
+                                        "metadata": {"batch": batch}
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            service_fixture
+                                .execute(Request::PutVectors(
+                                    serde_json::from_value(json!({
+                                        "vectorBucketName": bucket_name,
+                                        "indexName": index_name,
+                                        "vectors": vectors
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .await
+                                .unwrap();
+                        }
+                        let Response::QueryVectors(page) = service_fixture
+                            .execute(Request::QueryVectors(
+                                serde_json::from_value(json!({
+                                    "vectorBucketName": bucket_name,
+                                    "indexName": index_name,
+                                    "topK": 150,
+                                    "queryVector": {"float32": [0.0, 0.0]}
+                                }))
+                                .unwrap(),
+                            ))
+                            .await
+                            .unwrap()
+                        else {
+                            panic!("expected QueryVectors response");
+                        };
+                        assert!(page.next_token.is_some(), "paginated query must persist a .session object");
+
+                        let (guard, entry) = catalog
+                            .begin_vector_operation(
+                                &bucket,
+                                &Namespace::parse("indexes").unwrap(),
+                                &CatalogName::parse(index_name).unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        let identity = entry.head().resource_identity().clone();
+                        drop(guard);
+
+                        let table_prefix = format!(".rustfs-table/{}/", identity.table_id().as_str());
+                        let listed = native
+                            .clone()
+                            .list_objects_v2(&storage_bucket, &table_prefix, None, None, 1000, false, None, false)
+                            .await
+                            .unwrap();
+                        assert!(!listed.is_truncated && listed.objects.len() >= 8);
+                        for object in &listed.objects {
+                            native
+                                .put_object_metadata(
+                                    &storage_bucket,
+                                    &object.name,
+                                    &StorageObjectOptions {
+                                        mod_time: Some(expired_time),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                                .unwrap();
+                        }
+                        identity
+                    };
+
+                    let build_scheduler =
+                        |app: Arc<AppContext>, queue_capacity: usize, requests: Option<Arc<VectorTextBuildRequests>>| async move {
+                            let (sys_id, _) = resolve_identity(&app, "").await.unwrap();
+                            let exec_id =
+                                VectorMaintenanceExecutionIdentityV1::try_new(sys_id.account().into(), *sys_id.user_generation())
+                                    .unwrap();
+                            let config = VectorMaintenanceRuntimeConfig {
+                                enabled: enable_override == Some("on"),
+                                execution_account: String::new(),
+                                queue_capacity: NonZeroUsize::new(queue_capacity).unwrap(),
+                                retry_initial_backoff: TokioDuration::from_secs(1),
+                                text_build_requests: Some(
+                                    requests.unwrap_or_else(|| Arc::new(VectorTextBuildRequests::default())),
+                                ),
+                                ..Default::default()
+                            };
+                            let source = Arc::new(source::MaintenanceSource {
+                                app: app.clone(),
+                                backend: Backend::new_with_managed_candidate_reader(
+                                    app.object_store(),
+                                    Arc::new(super::super::dataset::CandidateReader::default()),
+                                ),
+                                identity: exec_id.clone(),
+                                policy: config.job_policy().unwrap(),
+                                gc_scan: parking_lot::Mutex::new(None),
+                            });
+                            let executor =
+                                Arc::new(MaintenanceExecutor::new(app, sys_id, fixture.service.limits, source.clone()));
+                            VectorMaintenanceScheduler::new(config, source.backend.clone(), source, executor, exec_id, None)
+                                .unwrap()
+                        };
+
+                    let verify_single_quota_accounting = async |identity: &CatalogResourceIdentity, expected_bytes: u64| {
+                        let budget = VectorMaintenanceDiscoveryBudget::new(
+                            CancellationToken::new(),
+                            Instant::now() + TokioDuration::from_secs(30),
+                            NonZeroUsize::new(128).unwrap(),
+                        );
+                        let (jobs, next) = catalog
+                            .list_vector_maintenance_jobs(identity, None, NonZeroU16::new(64).unwrap(), &budget)
+                            .await
+                            .unwrap()
+                            .into_parts();
+                        assert!(next.is_none() && !jobs.is_empty());
+                        for job in &jobs {
+                            if enable_override != Some("on") {
+                                assert!(
+                                    job.job().kind().is_necessary_maintenance(),
+                                    "unexpected performance optimization job {:?} under enable={enable_override:?}",
+                                    job.job().kind()
+                                );
+                            }
+                            assert_eq!(*job.job().state(), VectorMaintenanceJobState::Succeeded);
+                        }
+
+                        // Inspect every persisted retirement progress & authorization record to ensure no object key
+                        // double-released quota and total released bytes equal the exact populated usage.
+                        let maintenance_root = jobs[0]
+                            .observed_object()
+                            .object_key()
+                            .as_str()
+                            .split_once("/jobs/")
+                            .expect("job path under maintenance root")
+                            .0;
+                        let prefix = format!("{maintenance_root}/progress/");
+                        let progress_files = native
+                            .clone()
+                            .list_objects_v2(RUSTFS_META_BUCKET, &prefix, None, None, 100, false, None, false)
+                            .await
+                            .unwrap();
+                        assert!(!progress_files.objects.is_empty(), "retirement progress must be recorded");
+                        let mut accounted_deletes = BTreeMap::<String, usize>::new();
+                        let mut total_released_bytes = 0_u64;
+                        for item in progress_files.objects {
+                            let mut reader = native
+                                .get_object_reader(
+                                    RUSTFS_META_BUCKET,
+                                    &item.name,
+                                    None,
+                                    http::HeaderMap::new(),
+                                    &StorageObjectOptions::default(),
+                                )
+                                .await
+                                .unwrap();
+                            let mut bytes = Vec::new();
+                            tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut bytes).await.unwrap();
+                            let progress = decode_vector_maintenance_record::<VectorRetirementProgressV1>(&bytes).unwrap();
+                            assert_eq!(*progress.state(), VectorRetirementProgressState::Completed);
+                            let progress_json = serde_json::to_value(&progress).unwrap();
+                            let auth_key = progress_json["authorization_ref"]["object_key"]
+                                .as_str()
+                                .expect("authorization object key");
+                            let mut auth_reader = native
+                                .get_object_reader(
+                                    RUSTFS_META_BUCKET,
+                                    auth_key,
+                                    None,
+                                    http::HeaderMap::new(),
+                                    &StorageObjectOptions::default(),
+                                )
+                                .await
+                                .unwrap();
+                            let mut auth_bytes = Vec::new();
+                            tokio::io::AsyncReadExt::read_to_end(&mut auth_reader, &mut auth_bytes)
+                                .await
+                                .unwrap();
+                            let auth_json: serde_json::Value = serde_json::from_slice(&auth_bytes).unwrap();
+                            let auth_targets = auth_json["targets"].as_array().expect("authorization targets");
+                            for target in progress.targets() {
+                                let receipt = target.receipt().as_ref().expect("completed target receipt");
+                                if let Some(accounting) = receipt.accounting() {
+                                    let object_key = auth_targets[*target.ordinal() as usize]["object_key"]
+                                        .as_str()
+                                        .expect("target object_key")
+                                        .to_owned();
+                                    *accounted_deletes.entry(object_key).or_default() += 1;
+                                    let acc_json = serde_json::to_value(accounting).unwrap();
+                                    total_released_bytes += acc_json["size"].as_u64().expect("committed accounting size");
+                                }
+                            }
+                        }
+                        assert!(!accounted_deletes.is_empty());
+                        assert!(
+                            accounted_deletes.values().all(|count| *count == 1),
+                            "every retired object key must release quota at most once: {accounted_deletes:?}"
+                        );
+                        assert_eq!(
+                            total_released_bytes, expected_bytes,
+                            "sum of retired delete accounting receipts must match exact populated index bytes"
+                        );
+                    };
+
+                    // --- Case 1: Live DeleteIndex notification + duplicate concurrent scheduler execution ---
+                    let slot_live = crate::runtime_sources::ServerContextSlot::new();
+                    assert!(slot_live.install(fixture.app.clone()));
+                    fixture.service.server = slot_live.clone();
+                    let shutdown_live = CancellationToken::new();
+                    let runtime_live = spawn(slot_live.clone(), None, &shutdown_live);
+
+                    let direct_id = populate_and_age_index(&fixture, "reclaim.direct").await;
+                    let usage_direct = observed_bucket_accounted_usage(&fixture.app, &bucket).await;
+                    assert!(usage_direct > 0, "populated index + session must consume quota");
+                    assert_eq!(
+                        observed_overlay_usage(&storage_bucket).await,
+                        Some(QUOTA_OVERLAY_BASELINE + usage_direct),
+                        "immediate quota overlay must reflect exact populated index usage"
+                    );
+
+                    // Commit DeleteIndex; schedule_deleted_index notifies the live background worker immediately.
+                    fixture
+                        .execute(Request::DeleteIndex(
+                            serde_json::from_value(json!({
+                                "vectorBucketName": bucket_name,
+                                "indexName": "reclaim.direct"
+                            }))
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+
+                    // Race a duplicate scheduler concurrently against the live background worker.
+                    let mut duplicate_scheduler = build_scheduler(fixture.app.clone(), 16, None).await;
+                    let dup_token = CancellationToken::new();
+                    let _ = duplicate_scheduler
+                        .run_pass(&dup_token, Instant::now() + TokioDuration::from_secs(30))
+                        .await
+                        .unwrap();
+                    let _ = duplicate_scheduler.drain().await;
+
+                    let direct_prefix = format!(".rustfs-table/{}/", direct_id.table_id().as_str());
+                    let direct_wait = timeout(TokioDuration::from_secs(60), async {
+                        loop {
+                            let remaining = native
+                                .clone()
+                                .list_objects_v2(&storage_bucket, &direct_prefix, None, None, 32, false, None, false)
+                                .await
+                                .unwrap();
+                            if remaining.objects.is_empty() {
+                                let poll_budget = VectorMaintenanceDiscoveryBudget::new(
+                                    CancellationToken::new(),
+                                    Instant::now() + TokioDuration::from_secs(10),
+                                    NonZeroUsize::new(128).unwrap(),
+                                );
+                                let (poll_jobs, _) = catalog
+                                    .list_vector_maintenance_jobs(&direct_id, None, NonZeroU16::new(64).unwrap(), &poll_budget)
+                                    .await
+                                    .unwrap()
+                                    .into_parts();
+                                if !poll_jobs.is_empty()
+                                    && poll_jobs
+                                        .iter()
+                                        .all(|j| *j.job().state() == VectorMaintenanceJobState::Succeeded)
+                                {
+                                    break;
+                                }
+                            }
+                            let _ = duplicate_scheduler
+                                .run_pass(&dup_token, Instant::now() + TokioDuration::from_secs(30))
+                                .await;
+                            let _ = duplicate_scheduler.drain().await;
+                            tokio::time::sleep(TokioDuration::from_millis(40)).await;
+                        }
+                    })
+                    .await;
+
+                    crate::startup_shutdown::stop_catalog_background_task(Some(runtime_live))
+                        .await
+                        .unwrap();
+                    if direct_wait.is_err() {
+                        let rem = native
+                            .clone()
+                            .list_objects_v2(&storage_bucket, &direct_prefix, None, None, 100, false, None, false)
+                            .await
+                            .unwrap();
+                        let poll_budget = VectorMaintenanceDiscoveryBudget::new(
+                            CancellationToken::new(),
+                            Instant::now() + TokioDuration::from_secs(10),
+                            NonZeroUsize::new(128).unwrap(),
+                        );
+                        let (poll_jobs, _) = catalog
+                            .list_vector_maintenance_jobs(&direct_id, None, NonZeroU16::new(64).unwrap(), &poll_budget)
+                            .await
+                            .unwrap()
+                            .into_parts();
+                        let job_summaries: Vec<String> = poll_jobs
+                            .iter()
+                            .map(|j| {
+                                let job = j.job();
+                                let val = serde_json::to_value(job).unwrap();
+                                format!(
+                                    "{:?}:{:?}:attempt={}/{}:retry={:?}:fail={}",
+                                    job.kind(),
+                                    job.state(),
+                                    job.attempt(),
+                                    job.policy().max_attempts(),
+                                    job.next_retry_at(),
+                                    val["failure"]
+                                )
+                            })
+                            .collect();
+                        panic!(
+                            "direct_wait timed out: rem_objs={}, dup_fail={:?}, jobs={job_summaries:?}",
+                            rem.objects.len(),
+                            duplicate_scheduler.take_failure(),
+                        );
+                    }
+                    assert_eq!(
+                        observed_overlay_usage(&storage_bucket).await,
+                        Some(QUOTA_OVERLAY_BASELINE),
+                        "immediate delete accounting must return exactly to baseline without double-decrement"
+                    );
+                    retry_quota_reconciliation_for_test(native.clone(), &storage_bucket)
+                        .await
+                        .unwrap();
+                    verify_single_quota_accounting(&direct_id, usage_direct).await;
+                    assert_eq!(
+                        observed_bucket_accounted_usage(&fixture.app, &bucket).await,
+                        0,
+                        "durable quota ledger usage must reconcile to zero without double-release"
+                    );
+
+                    // --- Case 2: Queue full during DeleteIndex + Node A stops (lease expiry) + Node B lease takeover + duplicate execution ---
+                    seed_bucket_usage_memory_for_test(&storage_bucket, QUOTA_OVERLAY_BASELINE).await;
+                    let slot_a = crate::runtime_sources::ServerContextSlot::new();
+                    assert!(slot_a.install(fixture.app.clone()));
+                    fixture.service.server = slot_a.clone();
+                    let takeover_id = populate_and_age_index(&fixture, "reclaim.takeover").await;
+                    let usage_takeover = observed_bucket_accounted_usage(&fixture.app, &bucket).await;
+                    assert!(usage_takeover > 0);
+                    assert_eq!(
+                        observed_overlay_usage(&storage_bucket).await,
+                        Some(QUOTA_OVERLAY_BASELINE + usage_takeover),
+                        "immediate quota overlay must reflect exact takeover index usage"
+                    );
+
+                    // Node A has queue_capacity = 2 (1 compute slot, 1 control slot). Pre-fill the single control slot
+                    // with an unrelated index from a separate bucket so DeleteIndex's notification hits a full queue!
+                    let dummy_bucket = format!("dummy-{}", uuid::Uuid::new_v4().simple());
+                    fixture
+                        .execute(Request::CreateVectorBucket(
+                            serde_json::from_value(json!({"vectorBucketName": dummy_bucket})).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    fixture
+                        .execute(Request::CreateIndex(
+                            serde_json::from_value(json!({
+                                "vectorBucketName": dummy_bucket,
+                                "indexName": "dummy.occupant",
+                                "dataType": "float32",
+                                "dimension": 2,
+                                "distanceMetric": "euclidean"
+                            }))
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    let dummy_entry = {
+                        let req = Request::GetIndex(
+                            serde_json::from_value(json!({
+                                "vectorBucketName": dummy_bucket,
+                                "indexName": "dummy.occupant"
+                            }))
+                            .unwrap(),
+                        );
+                        let adm = fixture.service.admit(fixture.verified(req)).await.unwrap();
+                        let dummy_cat = adm.catalog.as_ref().unwrap().clone();
+                        let (_, entry) = dummy_cat
+                            .begin_vector_operation(
+                                adm.bucket.as_ref().unwrap(),
+                                &Namespace::parse("indexes").unwrap(),
+                                &CatalogName::parse("dummy.occupant").unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        entry
+                    };
+                    let scheduler_a = build_scheduler(fixture.app.clone(), 2, Some(slot_a.text_build_requests.clone())).await;
+                    slot_a.text_build_requests.submit_deleted_index(&dummy_entry);
+
+                    // DeleteIndex commits while Node A's control queue is full!
+                    fixture
+                        .execute(Request::DeleteIndex(
+                            serde_json::from_value(json!({
+                                "vectorBucketName": bucket_name,
+                                "indexName": "reclaim.takeover"
+                            }))
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    drop(scheduler_a);
+
+                    // Simulate Node A partially advancing cleanup (enrolling + creating & claiming DeleteRecovery and HistoryGc)
+                    // and then stopping mid-execution so its leases expire!
+                    let (sys_id, _) = resolve_identity(&fixture.app, "").await.unwrap();
+                    let exec_id =
+                        VectorMaintenanceExecutionIdentityV1::try_new(sys_id.account().into(), *sys_id.user_generation())
+                            .unwrap();
+                    let policy = VectorMaintenancePolicyV1::try_new(900, 60, 3, 1, 1).unwrap();
+                    let source_a = Arc::new(source::MaintenanceSource {
+                        app: fixture.app.clone(),
+                        backend: Backend::new_with_managed_candidate_reader(
+                            native.clone(),
+                            Arc::new(super::super::dataset::CandidateReader::default()),
+                        ),
+                        identity: exec_id.clone(),
+                        policy: policy.clone(),
+                        gc_scan: parking_lot::Mutex::new(None),
+                    });
+                    let executor_a =
+                        MaintenanceExecutor::new(fixture.app.clone(), sys_id, fixture.service.limits, source_a.clone());
+                    let control_a = VectorMaintenanceControl::new(
+                        CancellationToken::new(),
+                        Instant::now() + TokioDuration::from_secs(60),
+                        VectorMaintenanceBudgets::new(&VectorMaintenanceRuntimeConfig::default(), None).unwrap(),
+                    );
+
+                    let takeover_ns = Namespace::parse("indexes").unwrap();
+                    let takeover_name = CatalogName::parse("reclaim.takeover").unwrap();
+                    let takeover_res = VectorMaintenanceResourceV1::try_new(&takeover_id, &takeover_ns, &takeover_name).unwrap();
+                    let snap0 = catalog
+                        .read_vector_maintenance_resource(&takeover_id, &takeover_ns, &takeover_name)
+                        .await
+                        .unwrap();
+                    let intent_ref = snap0.observed_object().clone();
+                    executor_a
+                        .prepare(
+                            catalog.clone(),
+                            VectorMaintenancePreparationAction::EnrollDeleted {
+                                resource: takeover_id.clone(),
+                                expected_intent: intent_ref.clone(),
+                                update_id: vector_maintenance_enroll_deleted_update_id(&takeover_id, &intent_ref).unwrap(),
+                            },
+                            control_a.clone(),
+                        )
+                        .await
+                        .unwrap();
+                    let snap1 = catalog
+                        .read_vector_maintenance_resource(&takeover_id, &takeover_ns, &takeover_name)
+                        .await
+                        .unwrap();
+                    executor_a
+                        .prepare(
+                            catalog.clone(),
+                            VectorMaintenancePreparationAction::PrepareRecovery {
+                                resource: takeover_res.clone(),
+                                kind: VectorMaintenanceKind::DeleteRecovery,
+                                expected_source: VectorMaintenanceSourceV1::try_new(
+                                    VectorMaintenanceSourceKind::DeleteIntent,
+                                    snap1.source_intent().unwrap().into(),
+                                )
+                                .unwrap(),
+                            },
+                            control_a.clone(),
+                        )
+                        .await
+                        .unwrap();
+                    executor_a
+                        .prepare(
+                            catalog.clone(),
+                            VectorMaintenancePreparationAction::PrepareGc {
+                                resource: takeover_res.clone(),
+                                kind: VectorMaintenanceKind::HistoryGc,
+                                expected_head: Box::new(snap1.head().unwrap().clone()),
+                            },
+                            control_a.clone(),
+                        )
+                        .await
+                        .unwrap();
+
+                    // Node A claims both jobs (attempt = 1) and stops before finishing; expire both leases on disk!
+                    let worker_a =
+                        VectorMaintenanceWorker::try_new("stopped-node-a".into(), uuid::Uuid::new_v4(), exec_id.clone()).unwrap();
+                    let budget = VectorMaintenanceDiscoveryBudget::new(
+                        CancellationToken::new(),
+                        Instant::now() + TokioDuration::from_secs(30),
+                        NonZeroUsize::new(64).unwrap(),
+                    );
+                    let (seeded_jobs, _) = catalog
+                        .list_vector_maintenance_jobs(&takeover_id, None, NonZeroU16::new(16).unwrap(), &budget)
+                        .await
+                        .unwrap()
+                        .into_parts();
+                    assert_eq!(seeded_jobs.len(), 2);
+                    let paths = crate::table_catalog::test_support::vector_catalog_paths();
+                    let mut delete_intent_job_id = None;
+                    let mut partial_gc_job_id = None;
+                    let overlay_before_partial = observed_overlay_usage(&storage_bucket).await.unwrap();
+                    for seeded in seeded_jobs {
+                        let job_id = *seeded.job().job_id();
+                        let current_res = catalog
+                            .read_vector_maintenance_resource(&takeover_id, &takeover_ns, &takeover_name)
+                            .await
+                            .unwrap();
+                        let VectorMaintenanceClaimOutcome::Acquired(work) = catalog
+                            .claim_vector_maintenance_job(
+                                &takeover_id,
+                                job_id,
+                                VectorMaintenanceClaimCondition::from_snapshot(&seeded, current_res),
+                                worker_a.clone(),
+                                uuid::Uuid::new_v4(),
+                            )
+                            .await
+                            .unwrap()
+                        else {
+                            panic!("node A must claim initial job");
+                        };
+                        match *work.snapshot().job().kind() {
+                            VectorMaintenanceKind::DeleteRecovery => {
+                                // Catalog-only recovery job enters RecoveryRequired (interrupted node stop).
+                                let dispatch = catalog.begin_vector_maintenance_dispatch(work.lease()).await.unwrap();
+                                let interrupted = catalog
+                                    .finish_vector_maintenance_job(
+                                        &dispatch,
+                                        *work.snapshot().job().revision(),
+                                        VectorMaintenanceExecutionOutcome::Unknown {
+                                            reason: VectorMaintenanceFailureCode::Interrupted,
+                                        },
+                                    )
+                                    .await
+                                    .unwrap();
+                                assert_eq!(*interrupted.job().state(), VectorMaintenanceJobState::RecoveryRequired);
+                                delete_intent_job_id = Some(job_id);
+                            }
+                            VectorMaintenanceKind::HistoryGc => {
+                                // Node A publishes the retirement authorization and commits 1 real object delete (releasing
+                                // partial quota for ordinal 0 while leaving ordinals 1..3 Pending), then crashes with an
+                                // expired Running lease on disk!
+                                let dispatch = Arc::new(catalog.begin_vector_maintenance_dispatch(work.lease()).await.unwrap());
+                                let partial_progress = executor_a
+                                    .execute_gc_single_target_for_test(
+                                        catalog.clone(),
+                                        &work,
+                                        control_a.clone().with_dispatch(dispatch),
+                                    )
+                                    .await
+                                    .unwrap();
+                                assert_ne!(*partial_progress.state(), VectorRetirementProgressState::Completed);
+                                assert!(
+                                    partial_progress.targets().len() >= 2,
+                                    "HistoryGc must span multiple targets to exercise partial delete takeover"
+                                );
+                                assert_eq!(*partial_progress.targets()[0].state(), VectorRetirementTargetState::DeleteCommitted);
+                                assert!(
+                                    partial_progress.targets()[1..]
+                                        .iter()
+                                        .all(|target| *target.state() == VectorRetirementTargetState::Pending)
+                                );
+                                let overlay_after_partial = observed_overlay_usage(&storage_bucket).await.unwrap();
+                                assert!(
+                                    overlay_after_partial < overlay_before_partial
+                                        && overlay_after_partial > QUOTA_OVERLAY_BASELINE,
+                                    "Node A partial delete must decrement quota for ordinal 0 only before lease takeover"
+                                );
+
+                                let latest_job = catalog
+                                    .read_vector_maintenance_job(&takeover_id, job_id)
+                                    .await
+                                    .unwrap()
+                                    .unwrap();
+                                let mut json_job = serde_json::to_value(latest_job.job()).unwrap();
+                                let past_exp = OffsetDateTime::now_utc() - Duration::seconds(5);
+                                let past_hb =
+                                    past_exp - Duration::seconds(*latest_job.job().policy().lease_timeout_seconds() as i64);
+                                let fmt_ts = |ts: OffsetDateTime| {
+                                    format!(
+                                        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
+                                        ts.year(),
+                                        u8::from(ts.month()),
+                                        ts.day(),
+                                        ts.hour(),
+                                        ts.minute(),
+                                        ts.second(),
+                                        ts.nanosecond()
+                                    )
+                                };
+                                let hb_str = fmt_ts(past_hb);
+                                let exp_str = fmt_ts(past_exp);
+                                json_job["created_at"] = json!(hb_str);
+                                json_job["updated_at"] = json!(hb_str);
+                                json_job["lease"]["claimed_at"] = json!(hb_str);
+                                json_job["lease"]["heartbeat_at"] = json!(hb_str);
+                                json_job["lease"]["expires_at"] = json!(exp_str);
+                                let expired_bytes = serde_json::to_vec(&json_job).unwrap();
+                                let expired_job =
+                                    decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&expired_bytes).unwrap();
+                                let job_key = latest_job.observed_object().object_key().as_str().to_owned();
+                                let _ = &paths;
+                                source_a
+                                    .backend
+                                    .put_object(
+                                        RUSTFS_META_BUCKET,
+                                        &job_key,
+                                        encode_vector_maintenance_record(&expired_job).unwrap(),
+                                        TableCatalogPutPrecondition::IfMatch(latest_job.observed_object().etag().unwrap().into()),
+                                    )
+                                    .await
+                                    .unwrap();
+                                partial_gc_job_id = Some(job_id);
+                            }
+                            other => panic!("unexpected seeded job kind: {other:?}"),
+                        }
+                    }
+                    let delete_intent_job_id = delete_intent_job_id.expect("DeleteRecovery(DeleteIntent) seeded");
+                    let partial_gc_job_id = partial_gc_job_id.expect("HistoryGc seeded");
+
+                    // Start Node B (fresh ServerContextSlot with zero notifications in memory) AND a duplicate concurrent scheduler!
+                    let slot_b = crate::runtime_sources::ServerContextSlot::new();
+                    assert!(slot_b.install(fixture.app.clone()));
+                    let shutdown_b = CancellationToken::new();
+                    let runtime_b = spawn(slot_b.clone(), None, &shutdown_b);
+                    let mut duplicate_b = build_scheduler(fixture.app.clone(), 16, None).await;
+
+                    let takeover_prefix = format!(".rustfs-table/{}/", takeover_id.table_id().as_str());
+                    let takeover_wait = timeout(TokioDuration::from_secs(60), async {
+                        loop {
+                            let remaining = native
+                                .clone()
+                                .list_objects_v2(&storage_bucket, &takeover_prefix, None, None, 32, false, None, false)
+                                .await
+                                .unwrap();
+                            if remaining.objects.is_empty() {
+                                let poll_budget = VectorMaintenanceDiscoveryBudget::new(
+                                    CancellationToken::new(),
+                                    Instant::now() + TokioDuration::from_secs(10),
+                                    NonZeroUsize::new(128).unwrap(),
+                                );
+                                let (poll_jobs, _) = catalog
+                                    .list_vector_maintenance_jobs(&takeover_id, None, NonZeroU16::new(64).unwrap(), &poll_budget)
+                                    .await
+                                    .unwrap()
+                                    .into_parts();
+                                if !poll_jobs.is_empty()
+                                    && poll_jobs
+                                        .iter()
+                                        .all(|j| *j.job().state() == VectorMaintenanceJobState::Succeeded)
+                                {
+                                    break;
+                                }
+                            }
+                            let _ = duplicate_b
+                                .run_pass(&dup_token, Instant::now() + TokioDuration::from_secs(30))
+                                .await;
+                            let _ = duplicate_b.drain().await;
+                            tokio::time::sleep(TokioDuration::from_millis(100)).await;
+                        }
+                    })
+                    .await;
+
+                    crate::startup_shutdown::stop_catalog_background_task(Some(runtime_b))
+                        .await
+                        .unwrap();
+                    if takeover_wait.is_err() {
+                        let rem = native
+                            .clone()
+                            .list_objects_v2(&storage_bucket, &takeover_prefix, None, None, 100, false, None, false)
+                            .await
+                            .unwrap();
+                        let poll_budget = VectorMaintenanceDiscoveryBudget::new(
+                            CancellationToken::new(),
+                            Instant::now() + TokioDuration::from_secs(10),
+                            NonZeroUsize::new(128).unwrap(),
+                        );
+                        let (poll_jobs, _) = catalog
+                            .list_vector_maintenance_jobs(&takeover_id, None, NonZeroU16::new(64).unwrap(), &poll_budget)
+                            .await
+                            .unwrap()
+                            .into_parts();
+                        let snap = catalog
+                            .read_vector_maintenance_resource(&takeover_id, &takeover_ns, &takeover_name)
+                            .await
+                            .unwrap();
+                        let job_summaries: Vec<String> = poll_jobs
+                            .iter()
+                            .map(|j| {
+                                let job = j.job();
+                                let val = serde_json::to_value(job).unwrap();
+                                format!(
+                                    "{:?}:{:?}:attempt={}/{}:retry={:?}:fail={}:worker={:?}",
+                                    job.kind(),
+                                    job.state(),
+                                    job.attempt(),
+                                    job.policy().max_attempts(),
+                                    job.next_retry_at(),
+                                    val["failure"],
+                                    job.lease().as_ref().map(|l| l.worker_id())
+                                )
+                            })
+                            .collect();
+                        let dup_fail = duplicate_b.take_failure();
+                        panic!(
+                            "Node B startup Catalog scan + lease takeover timed out: rem_objs={}, snap_state={:?}, dup_fail={dup_fail:?}, jobs={job_summaries:?}",
+                            rem.objects.len(),
+                            snap.state(),
+                        );
+                    }
+                    assert_eq!(
+                        observed_overlay_usage(&storage_bucket).await,
+                        Some(QUOTA_OVERLAY_BASELINE),
+                        "immediate delete accounting must return exactly to baseline after lease takeover and duplicate execution"
+                    );
+                    retry_quota_reconciliation_for_test(native.clone(), &storage_bucket)
+                        .await
+                        .unwrap();
+
+                    // Verify Node B took over DeleteRecovery(DeleteIntent) at attempt >= 2, recovered Node A's partially
+                    // executed HistoryGc retirement via DeleteRecovery(RetirementAuthorization) without double-releasing
+                    // ordinal 0, and resolved Node A's expired HistoryGc job to Succeeded!
+                    let recovered_delete_intent = catalog
+                        .read_vector_maintenance_job(&takeover_id, delete_intent_job_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(*recovered_delete_intent.job().state(), VectorMaintenanceJobState::Succeeded);
+                    assert!(
+                        *recovered_delete_intent.job().attempt() >= 2,
+                        "lease takeover on catalog-only recovery must advance attempt"
+                    );
+                    assert_ne!(
+                        recovered_delete_intent.job().lease().as_ref().unwrap().worker_id(),
+                        "stopped-node-a",
+                        "Node B must take over lease ownership from stopped Node A"
+                    );
+
+                    let recovered_partial_gc = catalog
+                        .read_vector_maintenance_job(&takeover_id, partial_gc_job_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(*recovered_partial_gc.job().state(), VectorMaintenanceJobState::Succeeded);
+
+                    let final_budget = VectorMaintenanceDiscoveryBudget::new(
+                        CancellationToken::new(),
+                        Instant::now() + TokioDuration::from_secs(10),
+                        NonZeroUsize::new(128).unwrap(),
+                    );
+                    let (final_jobs, _) = catalog
+                        .list_vector_maintenance_jobs(&takeover_id, None, NonZeroU16::new(64).unwrap(), &final_budget)
+                        .await
+                        .unwrap()
+                        .into_parts();
+                    let retirement_recovery = final_jobs
+                        .iter()
+                        .find(|job| {
+                            *job.job().kind() == VectorMaintenanceKind::DeleteRecovery
+                                && job
+                                    .job()
+                                    .input()
+                                    .source()
+                                    .as_ref()
+                                    .is_some_and(|source| *source.kind() == VectorMaintenanceSourceKind::RetirementAuthorization)
+                        })
+                        .expect("Node B must create and complete DeleteRecovery(RetirementAuthorization) for partial HistoryGc");
+                    assert_eq!(*retirement_recovery.job().state(), VectorMaintenanceJobState::Succeeded);
+                    assert_ne!(
+                        retirement_recovery.job().lease().as_ref().unwrap().worker_id(),
+                        "stopped-node-a",
+                        "Node B must execute retirement recovery for Node A's partially deleted authorization"
+                    );
+
+                    verify_single_quota_accounting(&takeover_id, usage_takeover).await;
+                    assert_eq!(
+                        observed_bucket_accounted_usage(&fixture.app, &bucket).await,
+                        0,
+                        "durable quota ledger usage must return to zero exactly once after lease takeover and duplicate execution"
+                    );
+
+                    quota_checker
+                        .set_quota_config(&storage_bucket, BucketQuota::new(None))
+                        .await
+                        .unwrap();
+                })
+            },
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn active_resource_aged_objects_probe_scans_past_fresh_prefixes_without_false_positives() {
+    use crate::app::storage_api::object_usecase::StorageObjectOptions;
+    use crate::app::storage_api::test::contract::object::ObjectOperations as _;
+    use std::num::NonZeroUsize;
+    use time::{Duration, OffsetDateTime};
+    use tokio::time::{Duration as TokioDuration, Instant};
+
+    run_large_stack_test("vector-pr01-aged-object-probe", || async {
+        let (fixture, executor, catalog, initial, _) = fixture().await;
+        let identity = initial.head().resource_identity().clone();
+        let storage_bucket = identity.storage_bucket_id();
+        let table_id = identity.table_id().as_str();
+        let native = fixture.app.object_store();
+        let make_budget = || {
+            VectorMaintenanceDiscoveryBudget::new(
+                CancellationToken::new(),
+                Instant::now() + TokioDuration::from_secs(10),
+                NonZeroUsize::new(32).unwrap(),
+            )
+        };
+        let put_with_age = async |key: &str, age: Duration| {
+            executor
+                .source
+                .backend
+                .put_object(storage_bucket, key, vec![0x42; 32], TableCatalogPutPrecondition::Any)
+                .await
+                .unwrap();
+            native
+                .put_object_metadata(
+                    storage_bucket,
+                    key,
+                    &StorageObjectOptions {
+                        mod_time: Some(OffsetDateTime::now_utc() - age),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        };
+
+        // 1. Fresh index + fresh data file + 20m-old pagination session (< 1h session retention) -> false (no false positive).
+        let fresh_data = format!(".rustfs-table/{table_id}/dataset/data/0000-fresh.lance");
+        let fresh_session = format!(".rustfs-table/{table_id}/query-results/{}.session", "0".repeat(64));
+        put_with_age(&fresh_data, Duration::minutes(2)).await;
+        put_with_age(&fresh_session, Duration::minutes(20)).await;
+        let observed = catalog
+            .read_vector_maintenance_resource(&identity, initial.head().namespace(), initial.head().name())
+            .await
+            .unwrap();
+        assert_eq!(
+            executor
+                .source
+                .active_resource_has_aged_objects(&observed, &make_budget())
+                .await
+                .unwrap(),
+            Some(false),
+            "20m-old pagination session (<60m) and fresh data file (<15m) must not trigger aged-object probe"
+        );
+
+        // 2. Aged pagination session (>60m) sorting lexicographically AFTER the fresh session -> true.
+        let aged_session = format!(".rustfs-table/{table_id}/query-results/{}.session", "f".repeat(64));
+        put_with_age(&aged_session, Duration::minutes(65)).await;
+        assert_eq!(
+            executor
+                .source
+                .active_resource_has_aged_objects(&observed, &make_budget())
+                .await
+                .unwrap(),
+            Some(true),
+            "aged pagination session (>60m) sorting after a fresh session must be discovered"
+        );
+        native
+            .delete_object(storage_bucket, &aged_session, StorageObjectOptions::default())
+            .await
+            .unwrap();
+
+        // 3. Aged data file (>15m) sorting lexicographically AFTER the fresh data file -> true.
+        let aged_data = format!(".rustfs-table/{table_id}/dataset/data/ffff-aged.lance");
+        put_with_age(&aged_data, Duration::minutes(20)).await;
+        assert_eq!(
+            executor
+                .source
+                .active_resource_has_aged_objects(&observed, &make_budget())
+                .await
+                .unwrap(),
+            Some(true),
+            "aged data file (>15m) sorting after fresh data files must be discovered"
+        );
+        native
+            .delete_object(storage_bucket, &aged_data, StorageObjectOptions::default())
+            .await
+            .unwrap();
+
+        // 4. Orphan transaction file under dataset/_transactions/ (>15m) with no aged _versions/ or data/ -> true.
+        let aged_txn = format!(".rustfs-table/{table_id}/dataset/_transactions/0-orphan.txn");
+        put_with_age(&aged_txn, Duration::minutes(20)).await;
+        assert_eq!(
+            executor
+                .source
+                .active_resource_has_aged_objects(&observed, &make_budget())
+                .await
+                .unwrap(),
+            Some(true),
+            "aged orphan transaction file under _transactions/ must be discovered"
+        );
     });
 }

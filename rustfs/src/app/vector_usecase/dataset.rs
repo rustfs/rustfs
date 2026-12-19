@@ -173,6 +173,10 @@ impl VectorRequestAccess for IndexRequest<'_> {
         self.owner.server.text_build_requests.submit(entry, checkpoint);
     }
 
+    fn schedule_deleted_index(&self, entry: &crate::table_catalog::VectorCatalogEntry) {
+        self.owner.server.text_build_requests.submit_deleted_index(entry);
+    }
+
     fn pagination_principal(&self) -> Result<[u8; 32], VectorServiceError> {
         Ok(self.authorization.verified.pagination_principal()?)
     }

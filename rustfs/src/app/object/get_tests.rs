@@ -46,6 +46,22 @@ async fn conditional_reader_scope_keeps_large_futures_off_the_request_stack() {
         read.await;
     }
 }
+#[tokio::test]
+async fn uncached_get_read_future_does_not_carry_the_cached_path_state() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let usecase = DefaultObjectUsecase::with_context(None);
+    let manager = get_concurrency_manager();
+    let policy = GetObjectTimeoutPolicy::default();
+    let wrapper = RequestTimeoutWrapper::with_request_id(policy.clone(), "get-read-future-size");
+    let envelope = get_envelope(HeaderMap::new(), http::Extensions::new());
+    let input = GetObjectFields::from(gateway_dto::GetObjectInput::default());
+    let opts = ObjectOptions::default();
+    let read = usecase.prepare_get_object_read_execution(
+        &envelope, &input, manager, store, &wrapper, &policy, "bucket", "object", None, &opts, None, None,
+    );
+    let size = std::mem::size_of_val(&read);
+    assert!(size <= 16 * 1024, "the GET read future embeds the cached path's state: {size} bytes");
+}
 
 #[tokio::test(start_paused = true)]
 async fn cold_fill_disk_admission_preserves_slow_down() {
