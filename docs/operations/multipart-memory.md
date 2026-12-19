@@ -39,15 +39,25 @@ Build with `--features diagnostic-allocator-live` to count live requested bytes 
 
 The memory sampler also exports `rustfs_runtime_worker_threads`. With `RUSTFLAGS="--cfg tokio_unstable"`, it exports serving-runtime blocking-thread total, idle, and active gauges under `rustfs_runtime_blocking_threads_*`, with `rustfs_runtime_blocking_pool_metrics_available = 1`. An ordinary build reports availability `0`. These metrics describe the serving runtime; isolated disk fsync and cleanup runtimes have their own execution ownership. Enable the allocator feature separately when both views are needed. Tokio's `tokio_unstable` configuration uses the stable compiler and opts into Tokio's unstable telemetry API.
 
+The same sampler records `rustfs_runtime_alive_tasks` (including tasks waiting on I/O) and `rustfs_runtime_global_queue_depth` (runnable tasks in the shared queue, excluding local worker queues). Both gauges work with stable Tokio. They are point-in-time observations taken before the sampling job enters the blocking pool. Short bursts can fall between samples.
+
+### Serving runtime limits
+
+The server rejects zero values for `RUSTFS_RUNTIME_WORKER_THREADS`, `RUSTFS_RUNTIME_MAX_BLOCKING_THREADS`, `RUSTFS_RUNTIME_THREAD_STACK_SIZE`, `RUSTFS_RUNTIME_GLOBAL_QUEUE_INTERVAL` and `RUSTFS_RUNTIME_EVENT_INTERVAL` before creating the runtime. The combined worker and blocking thread count must fit in a platform-sized unsigned integer. Remove the named override to restore its default. `RUSTFS_RUNTIME_THREAD_KEEP_ALIVE=0` remains valid.
+
+`RUSTFS_RUNTIME_MAX_IO_EVENTS_PER_TICK` sets the event buffer capacity (default 1024, range 1 through 2147483647). Optional `RUSTFS_RUNTIME_MAX_IO_EVENTS_PER_BUSY_TICK` limits zero-wait polls to a smaller batch when workers have runnable tasks. It must be positive and no larger than the regular capacity. An unset or equal value reuses the regular buffer. A smaller value allocates a second event buffer and leaves excess events for subsequent polls. Waiting polls retain the full capacity. As with other numeric runtime settings, values that fail unsigned integer parsing fall back to the default.
+
+When bursts of ready sockets coincide with growing queues, compare a smaller busy limit against the unset baseline under the same load. Check request latency, throughput and CPU usage together. Smaller batches can require more polls to drain a burst. Remove the override and restart to restore the shared buffer.
+
 ### Linux transparent huge pages
 
 Linux RustFS binaries disable transparent huge pages for mimalloc by default. This reduces resident memory when reclaimable allocations occupy only part of a huge page. Check `THP_enabled` in `/proc/<pid>/status` and `AnonHugePages` in `/proc/<pid>/smaps_rollup` to verify the running process. Both values should be zero with the default. The Linux binary uses mimalloc's default purge delay (1000 ms with the bundled version) so recently freed pages can be reused between requests. Set `MIMALLOC_PURGE_DELAY` before startup to override the delay in milliseconds. Use `0` to restore immediate purging if the workload needs earlier memory return.
 
 ### Idle reclaim
 
-The reclaim loop waits for request, delete-tail, scanner, heal, EC and GET-buffer activity to become idle. Continuous traffic can skip reclaim. Check the activity gauges, skipped reasons and idle streak rather than assuming that waiting a fixed period guarantees collection.
+With `RUSTFS_ALLOCATOR_RECLAIM_ENABLED=true` (the default), the first sample runs after one full `RUSTFS_ALLOCATOR_RECLAIM_INTERVAL_SECS` period. Each sample checks request, delete-tail, scanner, heal, EC and GET-buffer activity. An active sample clears the idle streak. The default of three consecutive idle samples (`RUSTFS_ALLOCATOR_RECLAIM_IDLE_INTERVALS=3`) at 30 seconds each allows the first collection after about 90 seconds. A delayed sample counts once. The next period starts after sampling or collection finishes. Check the activity gauges, skipped reasons and idle streak when interpreting a capture.
 
-A successful MiMalloc collect call collects the executing thread's heap. The reclaim ok counter does not prove that all Tokio worker or blocking-thread heaps have been collected. It cannot by itself rule out allocator retention. Avoid adding forced collection to each request without a measured cause and performance evidence.
+On the multi-threaded server runtime, Tokio can hand off scheduling to another thread while mimalloc collects the calling thread's heap and checks shared arenas. The reclaim success counter does not establish that every worker heap was collected or that RSS decreased. Cancellation stops future samples. A collection already in progress runs to completion.
 
 ## Isolate the retaining path
 
