@@ -1634,23 +1634,30 @@ impl ErasureSetHealer {
                     Error::Storage(super::EcstoreError::ErasureReadQuorum | super::EcstoreError::InsufficientReadQuorum(..))
                 ) && deletable_iam_entry(object)
                     && version_id.is_none_or(|id| id.is_empty() || uuid::Uuid::parse_str(id).is_ok_and(|id| id.is_nil()))
-                    && self
+                {
+                    match self
                         .storage
                         .replacement_iam_remnant(object, &config_opts, target_endpoints)
-                        .await?
-                {
-                    // No repair or absence receipt. A resumed pass must recheck
-                    // this key in case a new write has established quorum.
-                    debug!(
-                        target: "rustfs::heal::erasure_healer",
-                        event = EVENT_HEAL_ERASURE_OBJECT_STATE,
-                        component = LOG_COMPONENT_HEAL,
-                        subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
-                        state = "iam_remnant",
-                        set_disk_id,
-                        "Replacement left subquorum IAM metadata in place"
-                    );
-                    return Ok(());
+                        .await
+                    {
+                        Ok(true) => {
+                            // A resumed pass must recheck the key in case a new write has established quorum.
+                            debug!(
+                                target: "rustfs::heal::erasure_healer",
+                                event = EVENT_HEAL_ERASURE_OBJECT_STATE,
+                                component = LOG_COMPONENT_HEAL,
+                                subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
+                                state = "iam_remnant",
+                                set_disk_id,
+                                "Replacement left subquorum IAM metadata in place"
+                            );
+                            return Ok(());
+                        }
+                        Err(stop @ (Error::TaskCancelled | Error::TaskTimeout)) => return Err(stop),
+                        // An inconclusive probe leaves the original quorum error for
+                        // the pass-level readiness check and bounded retry.
+                        Ok(false) | Err(_) => {}
+                    }
                 }
                 match Self::classify_heal_object_error(&err) {
                     HealObjectOutcome::Absent => Ok(()),
@@ -3111,6 +3118,7 @@ mod resume_loop_tests {
         /// Fail every source listing, as when too few source drives answer.
         fail_replacement_listing: AtomicBool,
         iam_remnant: AtomicBool,
+        iam_probe_error: Mutex<Option<Error>>,
         /// Replacement targets passed to each source listing.
         replacement_listing_targets: Mutex<Vec<Vec<String>>>,
         incarnations: Mutex<HashMap<String, uuid::Uuid>>,
@@ -3396,6 +3404,9 @@ mod resume_loop_tests {
         async fn replacement_iam_remnant(&self, _object: &str, opts: &HealOpts, targets: &[String]) -> Result<bool> {
             assert!(!opts.remove);
             assert_eq!(targets, ["replacement-a"]);
+            if let Some(error) = self.iam_probe_error.lock().expect("IAM probe fault").take() {
+                return Err(error);
+            }
             Ok(self.iam_remnant.load(Ordering::SeqCst))
         }
         async fn replacement_targets_have_version(
@@ -4451,6 +4462,24 @@ mod resume_loop_tests {
     }
 
     #[tokio::test]
+    async fn replacement_system_config_probe_preserves_cancellation_and_timeout() {
+        let identity = "config/iam/users/alice/identity.json";
+        for stop in [Error::TaskCancelled, Error::TaskTimeout] {
+            let (env, healer, _) = system_config_replacement(&[identity, IAM_FORMAT]).await;
+            env.storage
+                .set_outcome(identity, None, HealOutcome::StorageError(EcstoreError::ErasureReadQuorum));
+            let expected = std::mem::discriminant(&stop);
+            *env.storage.iam_probe_error.lock().expect("IAM probe fault") = Some(stop);
+            let error = healer
+                .heal_erasure_set(&["b".to_owned()], "pool_0_set_0")
+                .await
+                .expect_err("probe interrupted");
+            assert_eq!(std::mem::discriminant(&error), expected);
+            assert_eq!(env.storage.calls().last(), Some(&(identity.to_owned(), None)));
+        }
+    }
+
+    #[tokio::test]
     async fn replacement_system_config_preserves_unproven_quorum_failures() {
         let identity = "config/iam/users/alice/identity.json";
         for (key, evidence, error) in [
@@ -4473,6 +4502,40 @@ mod resume_loop_tests {
                 .await;
             assert_eq!(state.retry_count, 1);
             assert!(!state.completed);
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_system_config_probe_failure_preserves_pass_and_retry_budget() {
+        let identity = "config/iam/users/alice/identity.json";
+        for unready in [true, false] {
+            let (env, healer, task_id) = system_config_replacement(&[identity, IAM_FORMAT]).await;
+            env.storage
+                .set_outcome(identity, None, HealOutcome::StorageError(EcstoreError::ErasureReadQuorum));
+            *env.storage.iam_probe_error.lock().expect("IAM probe fault") = Some(Error::Storage(EcstoreError::DiskNotFound));
+            env.storage.replacement_targets_unready.store(unready, Ordering::SeqCst);
+            let error = healer
+                .heal_erasure_set(&["b".to_owned()], "pool_0_set_0")
+                .await
+                .expect_err("unproven IAM metadata must retry");
+            assert_eq!(
+                env.storage.calls().last(),
+                Some(&(IAM_FORMAT.to_owned(), None)),
+                "finish the remaining configuration repairs"
+            );
+            assert_eq!(matches!(error, Error::ReplacementTargetNotReady(_)), unready);
+            let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+                .await
+                .expect("retained replacement")
+                .get_state()
+                .await;
+            assert_eq!(state.replacement_retry_waiting_for_target, unready);
+            assert_eq!(state.retry_count, u32::from(!unready));
+            assert!(!state.completed);
+            let checkpoint = CheckpointManager::load_from_disk(env.healer.disk.clone(), &task_id)
+                .await
+                .expect("rewound checkpoint");
+            assert!(checkpoint.get_checkpoint().await.skipped_objects.is_empty());
         }
     }
 
