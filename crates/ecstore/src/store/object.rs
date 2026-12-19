@@ -5320,7 +5320,10 @@ impl ECStore {
             }
             let expected_data_bytes = usize::try_from(data.size()).ok();
             let mut transition_opts = opts.clone();
-            let target_set_idx = self.pools[idx].get_disks_by_key(object.as_ref()).set_index;
+            let target_set_id = super::rebalance::pool_space_set_id(
+                &self.pools[idx],
+                self.pools[idx].get_disks_by_key(object.as_ref()).set_index,
+            );
             let result = self
                 .run_decommission_capacity_admitted_mutation_with_capacity_lease(
                     idx,
@@ -5352,12 +5355,10 @@ impl ECStore {
                     },
                 )
                 .await;
-            if let Err(err) = &result {
-                self.ctx.pool_space_cache.forget_after_write_error(
-                    super::rebalance::pool_space_id(&self.pools[idx]),
-                    target_set_idx,
-                    err,
-                );
+            if let Err(err) = &result
+                && let Some(set_id) = target_set_id
+            {
+                self.ctx.pool_space_cache.forget_after_write_error(set_id, err);
             }
             transition_opts.no_lock = request_opts.no_lock;
             let result = enqueue_transition_after_write(self, result, LcEventSrc::S3PutObject, &transition_opts).await;
