@@ -6190,6 +6190,7 @@ async fn scanner_usage_state_reset_publishes_fenced_bootstrap_marker() {
 }
 
 #[tokio::test]
+#[serial]
 async fn scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted_backup() {
     let mut evidence_cases = Vec::new();
     for backup_epoch in [7_u64, 8_u64] {
@@ -6291,6 +6292,7 @@ async fn scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted
 }
 
 #[tokio::test]
+#[serial]
 async fn scanner_usage_state_reset_fences_epoch_above_identityless_companion_slot() {
     let (_temp_dir, store) = setup_scanner_cycle_store().await;
     let cycle = CurrentCycle {
@@ -6352,6 +6354,83 @@ async fn scanner_usage_state_reset_fences_epoch_above_identityless_companion_slo
         .expect("reset marker should load cleanly");
     assert_eq!(floor.leader_epoch, 11);
     assert_eq!(state, PersistedUsageFloorStartup::BootstrapPending);
+}
+
+#[tokio::test]
+#[serial]
+async fn scanner_usage_state_reset_fences_epoch_above_identityless_primary() {
+    let (_temp_dir, store) = setup_scanner_cycle_store().await;
+    let cycle = CurrentCycle {
+        current: 41,
+        next: 42,
+        cycle_completed: vec![Timestamp::now()],
+        started: Timestamp::now(),
+    };
+    save_config(
+        store.clone(),
+        DATA_USAGE_BLOOM_NAME_PATH.as_str(),
+        encode_scanner_cycle_state(&cycle, 7).expect("cycle state should encode"),
+    )
+    .await
+    .expect("cycle state should persist");
+    let primary = DataUsageInfo {
+        last_update: Some(std::time::SystemTime::UNIX_EPOCH),
+        scanner_epoch: Some(10),
+        scanner_cycle: Some(41),
+        usage_snapshot_complete: false,
+        usage_snapshot_converged: Some(false),
+        ..Default::default()
+    };
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&primary).expect("identity-less primary should encode"),
+    )
+    .await
+    .expect("identity-less primary should persist");
+
+    let result = reset_scanner_usage_state_for_full_rebuild(CancellationToken::new(), store.clone())
+        .await
+        .expect("usage state reset should fence above an identity-less primary slot");
+    assert_eq!(result.leader_epoch, 11);
+    let (floor, state) = persisted_usage_floor_for_startup(store.clone(), true)
+        .await
+        .expect("reset marker should load cleanly");
+    assert_eq!(floor.leader_epoch, 11);
+    assert_eq!(state, PersistedUsageFloorStartup::BootstrapPending);
+}
+
+#[tokio::test]
+#[serial]
+async fn scanner_usage_state_reset_slots_reject_overwriting_newer_bootstrap_marker() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let marker = DataUsageInfo {
+        last_update: Some(std::time::SystemTime::UNIX_EPOCH),
+        scanner_epoch: Some(9),
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_bootstrap_pending: true,
+        ..Default::default()
+    };
+    let encoded = serde_json::to_vec(&marker).expect("newer bootstrap marker should encode");
+    save_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str(), encoded.clone())
+        .await
+        .expect("newer bootstrap marker should persist");
+    let slots = read_usage_state_reset_slots(store.clone())
+        .await
+        .expect("usage reset slots should be inspected");
+    let err = reset_scanner_usage_state_slots_for_full_rebuild(store.clone(), &slots, 0, 8, || true)
+        .await
+        .expect_err("a reset intent below the persisted bootstrap epoch must fail closed");
+    assert!(
+        err.to_string().contains("scanner usage reset bootstrap epoch changed"),
+        "unexpected newer bootstrap marker error: {err}"
+    );
+    assert_eq!(
+        read_config(store, DATA_USAGE_OBJ_NAME_PATH.as_str())
+            .await
+            .expect("newer marker should remain"),
+        encoded
+    );
 }
 
 #[tokio::test]

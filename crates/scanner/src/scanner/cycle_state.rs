@@ -2863,7 +2863,11 @@ pub(super) async fn reset_scanner_usage_state_slots_for_full_rebuild(
     if !owns_reset() {
         return Err(ScannerError::Other("scanner usage reset ownership was lost".to_string()));
     }
-    let resuming_bootstrap = usage_state_reset_resume_epoch(slots)? == Some(leader_epoch);
+    let resume_epoch = usage_state_reset_resume_epoch(slots)?;
+    if resume_epoch.is_some_and(|epoch| epoch > leader_epoch) {
+        return Err(ScannerError::Other("scanner usage reset bootstrap epoch changed".to_string()));
+    }
+    let resuming_bootstrap = resume_epoch == Some(leader_epoch);
     if !resuming_bootstrap {
         // Replace a missing, identity-less, or stale bootstrap marker with the
         // reset intent at `leader_epoch`; the conditional write fences any
@@ -3416,18 +3420,19 @@ async fn reset_scanner_usage_state_for_full_rebuild_locked(
         .map(slot_observed_epoch)
         .max()
         .unwrap_or_default();
+    let max_observed_epoch = slots.iter().map(slot_observed_epoch).max().unwrap_or_default();
     // Reuse a persisted bootstrap marker only while it still agrees with the
     // cycle fence, is newer than every companion slot, and does not regress
-    // the cycle fence. A marker at or below a backup, an identity-less
-    // companion slot, or the cycle fence is superseded at a fresh epoch instead
-    // of trapping the recovery on a conflict.
+    // the cycle fence. A marker at or below a backup, an identity-less slot, or
+    // the cycle fence is superseded at a fresh epoch instead of trapping the
+    // recovery on a conflict.
     let reusable_bootstrap_epoch =
         resume_epoch.filter(|epoch| *epoch == cycle_epoch && max_other_epoch < *epoch && usage_floor.next_cycle <= cycle.next);
     let leader_epoch = match reusable_bootstrap_epoch {
         Some(epoch) => epoch,
         None => cycle_epoch
             .max(usage_floor.leader_epoch)
-            .max(max_other_epoch)
+            .max(max_observed_epoch)
             .checked_add(1)
             .filter(|epoch| *epoch < u64::MAX)
             .ok_or_else(|| ScannerError::Other("scanner leader epoch is exhausted".to_string()))?,
