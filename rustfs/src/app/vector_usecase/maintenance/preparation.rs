@@ -84,7 +84,7 @@ impl MaintenanceExecutor {
                         && *expected_source.kind() == VectorMaintenanceSourceKind::DeleteIntent
                         && snapshot.state() == VectorMaintenanceResourceState::Deleted;
                     let source = if create_intent {
-                        Self::copy_pending_create_source(&catalog, &snapshot, &expected).await?
+                        Self::copy_pending_create_source(catalog.as_ref(), &snapshot, &expected).await?
                     } else if deleted_intent {
                         let guard = catalog.begin_vector_maintenance_resource_operation(&snapshot).await?;
                         if snapshot.source_intent() != Some(&expected) {
@@ -162,8 +162,8 @@ impl MaintenanceExecutor {
         .boxed()
     }
 
-    async fn copy_pending_create_source(
-        catalog: &Catalog,
+    pub(super) async fn copy_pending_create_source<B: TableCatalogObjectBackend>(
+        catalog: &ObjectTableCatalogStore<B>,
         snapshot: &VectorMaintenanceResourceSnapshot,
         expected: &CatalogMetadataRef,
     ) -> TableCatalogStoreResult<CatalogMetadataRef> {
@@ -178,10 +178,14 @@ impl MaintenanceExecutor {
             // The exact read is bounded by the discovered length. A concurrent
             // publication can grow the intent before the copy reads it.
             Err(error @ (TableCatalogStoreError::Invalid(_) | TableCatalogStoreError::NotFound(_))) => {
-                let current = catalog
+                match catalog
                     .read_vector_maintenance_resource(snapshot.resource(), snapshot.namespace(), snapshot.name())
-                    .await?;
-                Err(if matches(&current) { error } else { changed() })
+                    .await
+                {
+                    Ok(current) if matches(&current) => Err(error),
+                    Ok(_) | Err(TableCatalogStoreError::NotFound(_)) => Err(changed()),
+                    Err(recheck) => Err(recheck),
+                }
             }
             result => result,
         }
