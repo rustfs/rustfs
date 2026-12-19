@@ -18,6 +18,12 @@ use rustfs_utils::hash::HashAlgorithm;
 
 const MAX_HANDOFF_LINEAGE: usize = 32;
 
+pub(super) enum HandoffAdmission {
+    Active,
+    PreformatRetry,
+    LegacyTimeout(Vec<Option<String>>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplacementHandoffPhase {
@@ -144,7 +150,9 @@ impl ResumeManager {
         // Retain the execution leases through validation and the Prepared CAS.
         // Budget admission, its one-shot marker, and its reserved successor are
         // one durable decision, so a crash cannot grant an unbound retry.
-        self.prepare_replacement_handoff_inner(&execution, buckets, true).await?;
+        self.reserve_replacement_handoff(&state, &execution, buckets, HandoffAdmission::PreformatRetry)
+            .await?;
+        self.ensure_handoff_successor().await?;
         Ok(true)
     }
 
@@ -186,10 +194,9 @@ impl ResumeManager {
         if state.replacement_phase == ReplacementPhase::CleanupPending {
             return Ok(state);
         }
-        let identities = storage.replacement_target_identities(&state.replacement_targets).await?;
         if state.replacement_phase != ReplacementPhase::HandoffPending
             && state.replacement_phase != ReplacementPhase::OwnershipPending
-            && identities == state.replacement_target_identities
+            && storage.replacement_target_identities(&state.replacement_targets).await? == state.replacement_target_identities
         {
             return Ok(state);
         }
@@ -237,7 +244,13 @@ impl ResumeManager {
                 .get_state()
                 .await);
         }
-        let buckets = storage.list_buckets().await?.into_iter().map(|bucket| bucket.name).collect();
+        // A prepared transaction already owns its bucket plan. Replaying it
+        // must not depend on a second successful cluster listing.
+        let buckets = if state.replacement_handoff.is_some() {
+            Vec::new()
+        } else {
+            storage.list_buckets().await?.into_iter().map(|bucket| bucket.name).collect()
+        };
         Ok(self.prepare_replacement_handoff(&execution, buckets).await?.get_state().await)
     }
 
@@ -248,21 +261,21 @@ impl ResumeManager {
         execution: &ReplacementExecution,
         buckets: Vec<String>,
     ) -> Result<ResumeManager> {
-        self.prepare_replacement_handoff_inner(execution, buckets, false).await
+        let state = self.get_state().await;
+        self.reserve_replacement_handoff(&state, execution, buckets, HandoffAdmission::Active)
+            .await?;
+        self.ensure_handoff_successor().await
     }
 
-    async fn prepare_replacement_handoff_inner(
+    pub(super) async fn reserve_replacement_handoff(
         &self,
+        state: &ResumeState,
         execution: &ReplacementExecution,
         mut buckets: Vec<String>,
-        preformat_retry: bool,
-    ) -> Result<ResumeManager> {
-        let state = self.get_state().await;
-        if preformat_retry && !preformat_handoff_retry_candidate(&state) {
-            return Err(replacement_recovery_conflict("pre-format recovery eligibility changed"));
-        }
+        admission: HandoffAdmission,
+    ) -> Result<()> {
         if let Some(handoff) = &state.replacement_handoff {
-            Self::validate_handoff(handoff, &state)?;
+            Self::validate_handoff(handoff, state)?;
             let raw = Self::read_state_file(&self.disk, &state.task_id, self.state_file).await?;
             let durable: ResumeState = serde_json::from_slice(&raw).map_err(|error| Error::Serialization(error.to_string()))?;
             if durable.replacement_revision != state.replacement_revision
@@ -275,7 +288,7 @@ impl ResumeManager {
             if handoff.phase != ReplacementHandoffPhase::Committed && handoff.link.targets != execution.identities() {
                 self.rebind_pending_handoff(execution).await?;
             }
-            return self.ensure_handoff_successor().await;
+            return Ok(());
         }
         if !matches!(state.replacement_execution_protocol, 1 | 2)
             || !matches!(
@@ -291,10 +304,12 @@ impl ResumeManager {
                 "replacement generation is not eligible for an online handoff",
             ));
         }
-        // A handoff is not a rebuild attempt. Only a generation whose rebuild
-        // budget is already spent stays terminal; the compatibility re-arm
-        // below is the single exception for stranded pre-format intents.
-        if !preformat_retry && state.retry_count >= state.max_retries {
+        let eligible = match admission {
+            HandoffAdmission::Active => state.retry_count < state.max_retries,
+            HandoffAdmission::PreformatRetry => preformat_handoff_retry_candidate(state),
+            HandoffAdmission::LegacyTimeout(_) => state.legacy_replacement_timeout_can_rearm(),
+        };
+        if !eligible {
             return Err(Error::ReplacementRetryBudgetExhausted);
         }
         if state.replacement_phase == ReplacementPhase::OwnershipPending {
@@ -314,21 +329,30 @@ impl ResumeManager {
                 return Err(replacement_recovery_conflict("ownership handoff has not committed"));
             }
         }
-        let endpoints = execution
+        if !execution
             .identities()
             .iter()
-            .map(|target| target.endpoint.clone())
-            .collect::<Vec<_>>();
-        if endpoints != state.replacement_targets {
+            .map(|target| &target.endpoint)
+            .eq(&state.replacement_targets)
+        {
             return Err(replacement_recovery_conflict("replacement handoff changed its target slots"));
         }
-        let markers = execution.markers().await?;
-        let old_marker = format!("{}:{}", state.set_disk_id, state.task_id);
-        if markers.iter().flatten().any(|marker| marker != &old_marker) {
-            return Err(Error::ReplacementOwnershipConflict(
-                "handoff found an unknown healing marker owner".to_string(),
-            ));
-        }
+        let retry = !matches!(admission, HandoffAdmission::Active);
+        let preformat = matches!(admission, HandoffAdmission::PreformatRetry);
+        let markers = match admission {
+            // These exact owners were checked under the same execution leases.
+            HandoffAdmission::LegacyTimeout(markers) => markers,
+            _ => {
+                let markers = execution.markers().await?;
+                let old_marker = format!("{}:{}", state.set_disk_id, state.task_id);
+                if markers.iter().flatten().any(|marker| marker != &old_marker) {
+                    return Err(Error::ReplacementOwnershipConflict(
+                        "handoff found an unknown healing marker owner".to_string(),
+                    ));
+                }
+                markers
+            }
+        };
         // Keep obligations from the old pass as well as newly created buckets.
         // A deleted bucket must be handled by the scan's incarnation checks.
         buckets.extend(state.replacement_buckets.iter().cloned());
@@ -336,7 +360,7 @@ impl ResumeManager {
         buckets.dedup();
         let raw = Self::read_state_file(&self.disk, &state.task_id, self.state_file).await?;
         let observed: ResumeState = serde_json::from_slice(&raw).map_err(|error| Error::Serialization(error.to_string()))?;
-        if observed.replacement_revision != state.replacement_revision {
+        if observed.replacement_revision != state.replacement_revision || (retry && observed != *state) {
             return Err(replacement_recovery_conflict("replacement changed before handoff preparation"));
         }
         let link = ReplacementHandoffLink {
@@ -355,8 +379,10 @@ impl ResumeManager {
             if current.replacement_revision != state.replacement_revision {
                 return Err(replacement_recovery_conflict("replacement changed during handoff preparation"));
             }
-            if preformat_retry {
+            if preformat {
                 current.replacement_preformat_handoff_retry_done = true;
+            }
+            if retry {
                 // The successor inherits this count unchanged and must have
                 // exactly one actual rebuild attempt under the same cap.
                 current.retry_count = current.max_retries - 1;
@@ -372,7 +398,7 @@ impl ResumeManager {
         self.save_state_strict().await?;
         #[cfg(test)]
         tests::fail_at(&state.task_id, "prepared")?;
-        self.ensure_handoff_successor().await
+        Ok(())
     }
 
     pub(super) fn validate_handoff(handoff: &ReplacementHandoff, state: &ResumeState) -> Result<()> {

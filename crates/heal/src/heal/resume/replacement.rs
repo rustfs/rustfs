@@ -424,6 +424,31 @@ pub struct ReplacementTargetIdentity {
     pub filesystem_identity: String,
 }
 
+impl ReplacementTargetIdentity {
+    // Linux encodes mount ID, device and inode as canonical decimal u64s.
+    // A remount can authorize a fresh scan, never reuse of a prior executor.
+    pub(super) fn same_root_after_remount(&self, current: &Self) -> bool {
+        fn root(identity: &str) -> Option<(u64, u64)> {
+            let mut fields = identity.split(':');
+            let mut number = || {
+                let value = fields.next()?;
+                if !value.as_bytes().first()?.is_ascii_digit() || value.starts_with('0') {
+                    return None;
+                }
+                value.parse::<u64>().ok()
+            };
+            let _mount_id = number()?;
+            let root = (number()?, number()?);
+            fields.next().is_none().then_some(root)
+        }
+        self.endpoint == current.endpoint
+            && self.canonical_path == current.canonical_path
+            && !self.physical_device_ids.is_empty()
+            && self.physical_device_ids == current.physical_device_ids
+            && root(&self.filesystem_identity).is_some_and(|old| Some(old) == root(&current.filesystem_identity))
+    }
+}
+
 /// Durable terminal evidence for one automatic replacement generation. This
 /// lives on the healthy non-target anchor rather than in the resumable state,
 /// because resume cleanup must not erase proof that the generation completed.
