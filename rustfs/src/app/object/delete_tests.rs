@@ -2559,14 +2559,22 @@ fn delete_objects_pre_stat_kept_for_object_lock_buckets() {
 }
 
 #[test]
-fn delete_objects_pre_stat_kept_for_explicit_version_deletes() {
+fn delete_objects_pre_stat_skips_unconditional_explicit_versions_only() {
     let opts = ObjectOptions {
         version_id: Some(Uuid::new_v4().to_string()),
         versioned: true,
         version_suspended: false,
         ..Default::default()
     };
+    assert!(can_skip_delete_objects_pre_stat(false, &opts, false, false));
+    assert!(!can_skip_delete_objects_pre_stat(true, &opts, false, false));
     assert!(!can_skip_delete_objects_pre_stat(false, &opts, true, false));
+    assert!(!can_skip_delete_objects_pre_stat(false, &opts, false, true));
+    let conditional = ObjectOptions {
+        http_preconditions: Some(Default::default()),
+        ..opts
+    };
+    assert!(!can_skip_delete_objects_pre_stat(false, &conditional, false, false));
 }
 
 #[test]
