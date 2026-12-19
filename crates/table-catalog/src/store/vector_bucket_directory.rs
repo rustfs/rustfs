@@ -1,0 +1,1300 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+//! Ordered Vector Bucket Directory indexed by `(account, region, public_bucket_name)`.
+//!
+//! Directory entries live in `RUSTFS_META_BUCKET` under
+//! `s3vectors/catalog/bucket-directory/v1/<scope_hash>/<public_bucket_name>`.
+//! Because `<public_bucket_name>` contains only `[a-z0-9-]` (never `/`) and has
+//! no trailing file extension, full object keys sort in exact byte-lexicographical
+//! order of `<public_bucket_name>`, allowing direct prefix and cursor range scans
+//! without enumerating physical S3 or system buckets.
+
+use super::*;
+use crate::storage_api::BucketMetadata;
+use crate::storage_api::table::BUCKET_VECTOR_STORAGE_PREFIX;
+use crate::storage_api::table::managed::{
+    AccountNamespaceId, BucketHandle, BucketIdentityError, BucketIncarnation, BucketKind, BucketPublicName, StorageBucketId,
+};
+use futures::future::BoxFuture;
+use std::sync::RwLock;
+
+pub const VECTOR_BUCKET_DIRECTORY_VERSION: u16 = 1;
+pub const VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES: usize = 16 * 1024;
+pub const VECTOR_BUCKET_DIRECTORY_ROOT: &str = "s3vectors/catalog/bucket-directory/v1/";
+pub const DEFAULT_VECTOR_BUCKET_RESERVATION_LEASE: StdDuration = StdDuration::from_secs(30);
+
+fn is_lower_ascii_alphanumeric(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit()
+}
+
+/// Canonical AWS S3 Vectors `VectorBucketName` validation (`3..=63` lowercase
+/// ASCII letters, digits, or hyphens, starting and ending with alphanumeric).
+pub fn is_valid_vector_bucket_public_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes.first().copied().is_some_and(is_lower_ascii_alphanumeric)
+        && bytes.last().copied().is_some_and(is_lower_ascii_alphanumeric)
+        && bytes.iter().all(|byte| is_lower_ascii_alphanumeric(*byte) || *byte == b'-')
+}
+
+/// Returns `true` when at least one valid `VectorBucketName` can start with `prefix`.
+/// Any prefix outside `[a-z0-9-]` or starting with `'-'` or exceeding 63 bytes can
+/// never match a valid `VectorBucketName` and may short-circuit before storage I/O.
+pub fn is_valid_vector_bucket_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && bytes.first().copied().is_some_and(is_lower_ascii_alphanumeric)
+        && bytes.iter().all(|byte| is_lower_ascii_alphanumeric(*byte) || *byte == b'-')
+}
+
+/// Single DRY validator for a `BucketKind::Vector` handle's public name,
+/// physical storage bucket ID (`rustfs-v-<32|48 lowercase hex>`), and incarnation.
+pub fn validate_vector_bucket_handle_syntax(handle: &BucketHandle) -> Result<(), BucketIdentityError> {
+    if !is_valid_vector_bucket_public_name(handle.public_name().as_str()) {
+        return Err(BucketIdentityError::InvalidPublicName);
+    }
+    if !BucketMetadata::is_canonical_vector_storage_bucket_id(handle.storage_bucket_id().as_str()) {
+        return Err(BucketIdentityError::InvalidStorageBucketId);
+    }
+    if handle.incarnation().as_uuid().is_nil() {
+        return Err(BucketIdentityError::NilIncarnation);
+    }
+    Ok(())
+}
+
+/// Allocate a fresh physical `StorageBucketId` and `BucketIncarnation` for a new
+/// Vector bucket creation attempt.
+pub fn allocate_vector_bucket_handle(
+    account_namespace_id: AccountNamespaceId,
+    region: String,
+    public_name: BucketPublicName,
+) -> Result<BucketHandle, BucketIdentityError> {
+    if !is_valid_vector_bucket_public_name(public_name.as_str()) {
+        return Err(BucketIdentityError::InvalidPublicName);
+    }
+    let physical_uuid = Uuid::new_v4();
+    if physical_uuid.is_nil() {
+        return Err(BucketIdentityError::InvalidStorageBucketId);
+    }
+    let storage_bucket_id = StorageBucketId::try_new(format!("{BUCKET_VECTOR_STORAGE_PREFIX}{}", physical_uuid.simple()))?;
+    let incarnation = BucketIncarnation::try_new(Uuid::new_v4())?;
+    let handle = BucketHandle::try_from_parts(
+        BucketKind::Vector,
+        account_namespace_id,
+        region,
+        public_name,
+        storage_bucket_id,
+        incarnation,
+    )?;
+    validate_vector_bucket_handle_syntax(&handle)?;
+    Ok(handle)
+}
+
+fn validate_directory_region(region: &str) -> TableCatalogStoreResult<()> {
+    if region.is_empty() || region.len() > 255 || region.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(TableCatalogStoreError::Invalid("invalid Vector bucket directory region".to_string()));
+    }
+    Ok(())
+}
+
+pub fn vector_bucket_directory_scope_hash(account: &AccountNamespaceId, region: &str) -> TableCatalogStoreResult<String> {
+    validate_directory_region(region)?;
+    let mut digest = Sha256::new();
+    digest.update(b"rustfs.s3vectors.bucket-directory-scope.v1");
+    for part in [account.as_str(), region] {
+        let len = u32::try_from(part.len())
+            .map_err(|_| TableCatalogStoreError::Invalid("Vector bucket directory scope component overflow".to_string()))?;
+        digest.update(len.to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    let bytes: [u8; 32] = digest.finalize().into();
+    Ok(hex_simd::encode_to_string(bytes, hex_simd::AsciiCase::Lower))
+}
+
+pub fn vector_bucket_directory_scope_prefix(account: &AccountNamespaceId, region: &str) -> TableCatalogStoreResult<String> {
+    Ok(format!(
+        "{VECTOR_BUCKET_DIRECTORY_ROOT}{}/",
+        vector_bucket_directory_scope_hash(account, region)?
+    ))
+}
+
+pub fn vector_bucket_directory_entry_path(
+    account: &AccountNamespaceId,
+    region: &str,
+    public_name: &BucketPublicName,
+) -> TableCatalogStoreResult<String> {
+    if !is_valid_vector_bucket_public_name(public_name.as_str()) {
+        return Err(TableCatalogStoreError::Invalid("invalid Vector bucket public name".to_string()));
+    }
+    Ok(format!(
+        "{}{}",
+        vector_bucket_directory_scope_prefix(account, region)?,
+        public_name.as_str()
+    ))
+}
+
+fn format_utc_rfc3339(timestamp: OffsetDateTime) -> TableCatalogStoreResult<String> {
+    let utc = timestamp.to_offset(time::UtcOffset::UTC);
+    utc.format(&time::format_description::well_known::Rfc3339)
+        .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket directory timestamp: {err}")))
+}
+
+fn parse_utc_rfc3339(value: &str, label: &str) -> TableCatalogStoreResult<OffsetDateTime> {
+    let parsed = OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket directory {label}: {err}")))?;
+    if parsed.offset() != time::UtcOffset::UTC {
+        return Err(TableCatalogStoreError::Invalid(format!("Vector bucket directory {label} must use UTC")));
+    }
+    Ok(parsed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum VectorBucketDirectoryPhase {
+    Reserved,
+    Committed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VectorBucketDirectoryRecordV1 {
+    pub version: u16,
+    pub phase: VectorBucketDirectoryPhase,
+    pub bucket: VectorBucketBindingV1,
+    pub reservation_id: Uuid,
+    pub owner_boot_id: Uuid,
+    pub lease_expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    pub reserved_at: String,
+    pub updated_at: String,
+}
+
+impl VectorBucketDirectoryRecordV1 {
+    pub fn validate(&self) -> TableCatalogStoreResult<BucketHandle> {
+        if self.version != VECTOR_BUCKET_DIRECTORY_VERSION {
+            return Err(TableCatalogStoreError::Unsupported(format!(
+                "unsupported Vector bucket directory version: {}",
+                self.version
+            )));
+        }
+        let handle = self.bucket.to_handle()?;
+        validate_vector_bucket_handle_syntax(&handle)
+            .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket directory handle: {err}")))?;
+        if self.reservation_id.is_nil() || self.owner_boot_id.is_nil() {
+            return Err(TableCatalogStoreError::Invalid(
+                "Vector bucket directory reservation identity cannot be nil".to_string(),
+            ));
+        }
+        parse_utc_rfc3339(&self.lease_expires_at, "lease_expires_at")?;
+        parse_utc_rfc3339(&self.reserved_at, "reserved_at")?;
+        parse_utc_rfc3339(&self.updated_at, "updated_at")?;
+        match self.phase {
+            VectorBucketDirectoryPhase::Reserved => {
+                if self.created_at.is_some() {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "reserved Vector bucket directory entry must not carry created_at".to_string(),
+                    ));
+                }
+            }
+            VectorBucketDirectoryPhase::Committed => {
+                let created_at = self.created_at.as_deref().ok_or_else(|| {
+                    TableCatalogStoreError::Invalid("committed Vector bucket directory entry requires created_at".to_string())
+                })?;
+                parse_utc_rfc3339(created_at, "created_at")?;
+            }
+        }
+        Ok(handle)
+    }
+
+    pub fn lease_expires_at_utc(&self) -> TableCatalogStoreResult<OffsetDateTime> {
+        parse_utc_rfc3339(&self.lease_expires_at, "lease_expires_at")
+    }
+
+    pub fn created_at_utc(&self) -> TableCatalogStoreResult<OffsetDateTime> {
+        let created = self.created_at.as_deref().ok_or_else(|| {
+            TableCatalogStoreError::Invalid("Vector bucket directory entry has no committed creation time".to_string())
+        })?;
+        parse_utc_rfc3339(created, "created_at")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorBucketDirectorySnapshot {
+    pub record: VectorBucketDirectoryRecordV1,
+    pub handle: BucketHandle,
+    pub reference: CatalogMetadataRef,
+}
+
+impl VectorBucketDirectorySnapshot {
+    fn from_stored_object(expected_path: &str, object: &TableCatalogObject) -> TableCatalogStoreResult<Self> {
+        let record: VectorBucketDirectoryRecordV1 = serde_json::from_slice(&object.data).map_err(|err| {
+            TableCatalogStoreError::Invalid(format!("invalid Vector bucket directory record at {expected_path}: {err}"))
+        })?;
+        let handle = record.validate()?;
+        let canonical_path =
+            vector_bucket_directory_entry_path(handle.account_namespace_id(), handle.region(), handle.public_name())?;
+        if canonical_path != expected_path {
+            return Err(TableCatalogStoreError::Invalid(
+                "Vector bucket directory record identity does not match its object path".to_string(),
+            ));
+        }
+        let reference = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(expected_path.to_owned())?, object)?;
+        if reference.etag().is_none_or(str::is_empty) {
+            return Err(TableCatalogStoreError::Unavailable(
+                "Vector bucket directory record has no conditional-write ETag".to_string(),
+            ));
+        }
+        Ok(Self {
+            record,
+            handle,
+            reference,
+        })
+    }
+
+    pub fn is_committed(&self) -> bool {
+        self.record.phase == VectorBucketDirectoryPhase::Committed
+    }
+
+    pub fn bucket_handle(&self) -> &BucketHandle {
+        &self.handle
+    }
+
+    pub fn created_at(&self) -> TableCatalogStoreResult<OffsetDateTime> {
+        self.record.created_at_utc()
+    }
+
+    pub fn etag(&self) -> TableCatalogStoreResult<&str> {
+        self.reference.etag().filter(|etag| !etag.is_empty()).ok_or_else(|| {
+            TableCatalogStoreError::Unavailable("Vector bucket directory snapshot lacks an exact ETag".to_string())
+        })
+    }
+}
+
+/// Per-node / per-AppContext boot and active-reservation tracker so interrupted
+/// local creations can be recovered immediately on drop while active local or
+/// peer creations stay protected from premature takeover.
+#[derive(Debug)]
+pub struct VectorBucketDirectoryRuntime {
+    boot_id: Uuid,
+    lease_duration: RwLock<StdDuration>,
+    active_reservations: Arc<parking_lot::Mutex<BTreeSet<Uuid>>>,
+}
+
+impl Default for VectorBucketDirectoryRuntime {
+    fn default() -> Self {
+        Self::new(DEFAULT_VECTOR_BUCKET_RESERVATION_LEASE)
+    }
+}
+
+impl VectorBucketDirectoryRuntime {
+    pub fn new(lease_duration: StdDuration) -> Self {
+        Self {
+            boot_id: Uuid::new_v4(),
+            lease_duration: RwLock::new(lease_duration),
+            active_reservations: Arc::new(parking_lot::Mutex::new(BTreeSet::new())),
+        }
+    }
+
+    pub fn boot_id(&self) -> Uuid {
+        self.boot_id
+    }
+
+    pub fn lease_duration(&self) -> StdDuration {
+        *self.lease_duration.read().expect("vector bucket lease duration")
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_lease_duration_for_test(&self, duration: StdDuration) {
+        *self.lease_duration.write().expect("vector bucket lease duration") = duration;
+    }
+
+    pub fn register_active_reservation(&self, reservation_id: Uuid) -> ActiveVectorBucketReservationGuard {
+        self.active_reservations.lock().insert(reservation_id);
+        ActiveVectorBucketReservationGuard {
+            reservation_id,
+            active: Arc::clone(&self.active_reservations),
+        }
+    }
+
+    pub fn is_active_reservation(&self, reservation_id: Uuid) -> bool {
+        self.active_reservations.lock().contains(&reservation_id)
+    }
+
+    /// Determines whether a `Reserved` directory record belongs to an abandoned
+    /// or crashed creator and is eligible for recovery or cleanup.
+    pub fn is_reservation_abandoned(
+        &self,
+        record: &VectorBucketDirectoryRecordV1,
+        now: OffsetDateTime,
+        single_node_restart: bool,
+    ) -> TableCatalogStoreResult<bool> {
+        if record.phase != VectorBucketDirectoryPhase::Reserved {
+            return Ok(false);
+        }
+        if record.owner_boot_id == self.boot_id {
+            return Ok(!self.is_active_reservation(record.reservation_id));
+        }
+        if single_node_restart {
+            return Ok(true);
+        }
+        Ok(now >= record.lease_expires_at_utc()?)
+    }
+}
+
+pub struct ActiveVectorBucketReservationGuard {
+    reservation_id: Uuid,
+    active: Arc<parking_lot::Mutex<BTreeSet<Uuid>>>,
+}
+
+impl Drop for ActiveVectorBucketReservationGuard {
+    fn drop(&mut self) {
+        self.active.lock().remove(&self.reservation_id);
+    }
+}
+
+/// Conditional directory update modes for `DeleteVectorBucket` (PR 02 & PR 03)
+/// and controlled directory transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VectorBucketDirectoryUpdate {
+    /// Atomically unbind the committed public name when it still points to the
+    /// expected `(storage_bucket_id, bucket_incarnation)` (and optional ETag).
+    UnbindCommitted,
+    /// Atomically replace the committed record for the same `(account, region, public_name)`
+    /// via `IfMatch(current_etag)`.
+    ReplaceCommitted(Box<VectorBucketDirectoryRecordV1>),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VectorBucketDirectoryListStats {
+    pub catalog_list_pages: usize,
+    pub catalog_keys_listed: usize,
+    pub catalog_records_read: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorBucketDirectoryRawPage {
+    pub entries: Vec<VectorBucketDirectorySnapshot>,
+    pub last_key_name: Option<String>,
+    pub is_truncated: bool,
+    pub stats: VectorBucketDirectoryListStats,
+}
+
+/// Point-lookup the raw directory entry (either `Reserved` or `Committed`) for
+/// `(account, region, public_name)`.
+pub fn lookup_vector_bucket_directory_entry<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    account: &'a AccountNamespaceId,
+    region: &'a str,
+    public_name: &'a BucketPublicName,
+) -> BoxFuture<'a, TableCatalogStoreResult<Option<VectorBucketDirectorySnapshot>>> {
+    Box::pin(async move {
+        let path = vector_bucket_directory_entry_path(account, region, public_name)?;
+        let Some(object) = backend
+            .read_object_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(VectorBucketDirectorySnapshot::from_stored_object(&path, &object)?))
+    })
+}
+
+/// Resolve the active `Committed` Vector bucket directory snapshot for
+/// `(account, region, public_name)`. Uncommitted `Reserved` records are never
+/// returned (`Ok(None)`).
+pub fn resolve_committed_vector_bucket<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    account: &'a AccountNamespaceId,
+    region: &'a str,
+    public_name: &'a BucketPublicName,
+) -> BoxFuture<'a, TableCatalogStoreResult<Option<VectorBucketDirectorySnapshot>>> {
+    Box::pin(async move {
+        let Some(snapshot) = lookup_vector_bucket_directory_entry(backend, account, region, public_name).await? else {
+            return Ok(None);
+        };
+        if !snapshot.is_committed() {
+            return Ok(None);
+        }
+        Ok(Some(snapshot))
+    })
+}
+
+/// Verify that `expected` is the currently committed Vector bucket instance in
+/// the Catalog directory AND matches physical `BucketMetadata`.
+pub fn verify_committed_vector_bucket<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    expected: &'a BucketHandle,
+) -> BoxFuture<'a, TableCatalogStoreResult<VectorBucketDirectorySnapshot>> {
+    Box::pin(async move {
+        if expected.kind() != BucketKind::Vector {
+            return Err(TableCatalogStoreError::Invalid(
+                "Vector bucket verification requires Vector kind".to_string(),
+            ));
+        }
+        validate_vector_bucket_handle_syntax(expected)
+            .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket handle: {err}")))?;
+        let Some(snapshot) =
+            resolve_committed_vector_bucket(backend, expected.account_namespace_id(), expected.region(), expected.public_name())
+                .await?
+        else {
+            return Err(TableCatalogStoreError::NotFound(format!(
+                "Vector bucket {}",
+                expected.public_name().as_str()
+            )));
+        };
+        if snapshot.bucket_handle() != expected {
+            return Err(TableCatalogStoreError::NotFound(format!(
+                "Vector bucket {} instance changed",
+                expected.public_name().as_str()
+            )));
+        }
+        backend.revalidate_bucket_handle(expected).await?;
+        Ok(snapshot)
+    })
+}
+
+/// Reserve `(account, region, public_name)` in the Vector Bucket Directory via
+/// conditional `IfAbsent` write before creating the physical bucket.
+pub fn reserve_vector_bucket<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    handle: &'a BucketHandle,
+    reservation_id: Uuid,
+    owner_boot_id: Uuid,
+    lease_duration: StdDuration,
+) -> BoxFuture<'a, TableCatalogStoreResult<VectorBucketDirectorySnapshot>> {
+    Box::pin(async move {
+        if handle.kind() != BucketKind::Vector {
+            return Err(TableCatalogStoreError::Invalid(
+                "Vector bucket reservation requires Vector kind".to_string(),
+            ));
+        }
+        validate_vector_bucket_handle_syntax(handle)
+            .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket handle: {err}")))?;
+        if reservation_id.is_nil() || owner_boot_id.is_nil() {
+            return Err(TableCatalogStoreError::Invalid(
+                "Vector bucket reservation requires non-nil reservation and boot IDs".to_string(),
+            ));
+        }
+        let path = vector_bucket_directory_entry_path(handle.account_namespace_id(), handle.region(), handle.public_name())?;
+        let lock = backend.acquire_write_lock(RUSTFS_META_BUCKET, &path).await?;
+        let fence = TableCatalogObjectMutationFence::from_signals([lock.lock_lost_signal()]);
+        fence.ensure_held()?;
+
+        if let Some(existing_obj) = backend
+            .read_object_unlocked_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+            .await?
+        {
+            let existing = VectorBucketDirectorySnapshot::from_stored_object(&path, &existing_obj)?;
+            return match existing.record.phase {
+                VectorBucketDirectoryPhase::Committed => Err(TableCatalogStoreError::AlreadyExists(format!(
+                    "Vector bucket {}",
+                    handle.public_name().as_str()
+                ))),
+                VectorBucketDirectoryPhase::Reserved => Err(TableCatalogStoreError::Conflict(format!(
+                    "Vector bucket {} creation is already in progress",
+                    handle.public_name().as_str()
+                ))),
+            };
+        }
+
+        let now = OffsetDateTime::now_utc();
+        let lease_delta = Duration::try_from(lease_duration).unwrap_or_else(|_| {
+            Duration::seconds(i64::try_from(DEFAULT_VECTOR_BUCKET_RESERVATION_LEASE.as_secs()).unwrap_or(30))
+        });
+        let now_str = format_utc_rfc3339(now)?;
+        let lease_expires_at = format_utc_rfc3339(now.saturating_add(lease_delta))?;
+        let record = VectorBucketDirectoryRecordV1 {
+            version: VECTOR_BUCKET_DIRECTORY_VERSION,
+            phase: VectorBucketDirectoryPhase::Reserved,
+            bucket: VectorBucketBindingV1::from_handle(handle)?,
+            reservation_id,
+            owner_boot_id,
+            lease_expires_at,
+            created_at: None,
+            reserved_at: now_str.clone(),
+            updated_at: now_str,
+        };
+        record.validate()?;
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|err| TableCatalogStoreError::Internal(format!("serialize Vector bucket reservation: {err}")))?;
+
+        backend
+            .put_object_unlocked_fenced(
+                RUSTFS_META_BUCKET,
+                &path,
+                bytes.clone(),
+                TableCatalogPutPrecondition::IfAbsent,
+                lock.write_commit_guards(),
+                &fence,
+            )
+            .await?;
+
+        let stored = backend
+            .read_object_unlocked_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+            .await?
+            .ok_or_else(|| {
+                TableCatalogStoreError::Unavailable("Vector bucket reservation write has no read-back confirmation".to_string())
+            })?;
+        if stored.data != bytes {
+            return Err(TableCatalogStoreError::Conflict(
+                "Vector bucket reservation changed concurrently".to_string(),
+            ));
+        }
+        fence.ensure_held()?;
+        VectorBucketDirectorySnapshot::from_stored_object(&path, &stored)
+    })
+}
+
+/// Transition a `Reserved` directory entry to `Committed` via conditional
+/// `IfMatch(reservation_etag)` after the physical bucket and its configuration
+/// have been durably committed.
+pub fn publish_vector_bucket<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    reservation: &'a VectorBucketDirectorySnapshot,
+    created_at: OffsetDateTime,
+) -> BoxFuture<'a, TableCatalogStoreResult<VectorBucketDirectorySnapshot>> {
+    Box::pin(async move {
+        let handle = reservation.bucket_handle();
+        let expected_etag = reservation.etag()?;
+        let path = vector_bucket_directory_entry_path(handle.account_namespace_id(), handle.region(), handle.public_name())?;
+        backend.revalidate_bucket_handle(handle).await?;
+
+        let lock = backend.acquire_write_lock(RUSTFS_META_BUCKET, &path).await?;
+        let fence = TableCatalogObjectMutationFence::from_signals([lock.lock_lost_signal()]);
+        fence.ensure_held()?;
+        backend.revalidate_bucket_handle(handle).await?;
+
+        let current_obj = backend
+            .read_object_unlocked_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+            .await?
+            .ok_or_else(|| {
+                TableCatalogStoreError::Conflict("Vector bucket reservation disappeared before publication".to_string())
+            })?;
+        let current = VectorBucketDirectorySnapshot::from_stored_object(&path, &current_obj)?;
+        if current.record.reservation_id != reservation.record.reservation_id || current.handle != *handle {
+            return Err(TableCatalogStoreError::Conflict(
+                "Vector bucket reservation was superseded before publication".to_string(),
+            ));
+        }
+        if current.is_committed() {
+            fence.ensure_held()?;
+            return Ok(current);
+        }
+        if current.etag()? != expected_etag {
+            return Err(TableCatalogStoreError::Conflict(
+                "Vector bucket reservation ETag changed before publication".to_string(),
+            ));
+        }
+
+        let mut published = current.record.clone();
+        published.phase = VectorBucketDirectoryPhase::Committed;
+        published.created_at = Some(format_utc_rfc3339(created_at)?);
+        published.updated_at = object::next_table_catalog_update_time(Some(&published.updated_at));
+        published.validate()?;
+        let bytes = serde_json::to_vec(&published)
+            .map_err(|err| TableCatalogStoreError::Internal(format!("serialize Vector bucket publication: {err}")))?;
+
+        backend
+            .put_object_unlocked_fenced(
+                RUSTFS_META_BUCKET,
+                &path,
+                bytes.clone(),
+                TableCatalogPutPrecondition::IfMatch(expected_etag.to_owned()),
+                lock.write_commit_guards(),
+                &fence,
+            )
+            .await?;
+
+        let stored = backend
+            .read_object_unlocked_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+            .await?
+            .ok_or_else(|| {
+                TableCatalogStoreError::Unavailable("Vector bucket publication has no read-back confirmation".to_string())
+            })?;
+        if stored.data != bytes {
+            return Err(TableCatalogStoreError::Conflict(
+                "Vector bucket publication changed concurrently".to_string(),
+            ));
+        }
+        fence.ensure_held()?;
+        VectorBucketDirectorySnapshot::from_stored_object(&path, &stored)
+    })
+}
+
+/// Conditionally delete an uncommitted `Reserved` directory entry via
+/// `IfMatch(reservation_etag)` after verifying or cleaning up its incomplete
+/// physical bucket.
+pub fn abort_vector_bucket_reservation<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    reservation: &'a VectorBucketDirectorySnapshot,
+) -> BoxFuture<'a, TableCatalogStoreResult<bool>> {
+    Box::pin(async move {
+        if reservation.is_committed() {
+            return Err(TableCatalogStoreError::Conflict(
+                "cannot abort an already committed Vector bucket directory entry".to_string(),
+            ));
+        }
+        let handle = reservation.bucket_handle();
+        let expected_etag = reservation.etag()?;
+        let path = vector_bucket_directory_entry_path(handle.account_namespace_id(), handle.region(), handle.public_name())?;
+        let Some(current_obj) = backend
+            .read_object_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let current = VectorBucketDirectorySnapshot::from_stored_object(&path, &current_obj)?;
+        if current.record.reservation_id != reservation.record.reservation_id
+            || current.is_committed()
+            || current.etag()? != expected_etag
+        {
+            return Ok(false);
+        }
+        let fence = TableCatalogObjectMutationFence::default();
+        match backend
+            .delete_object_if_match_fenced(RUSTFS_META_BUCKET, &path, expected_etag, &fence)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(TableCatalogStoreError::Conflict(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    })
+}
+
+/// Conditionally update or unbind a `Committed` Vector bucket directory record.
+///
+/// Designed for both immediate empty-bucket deletion and PR 03's single-step
+/// conditional directory unbind under the bucket lifecycle lock.
+pub fn conditionally_update_vector_bucket_directory<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    expected: &'a BucketHandle,
+    expected_etag: Option<&'a str>,
+    lifecycle: Option<Arc<BucketIncarnationFenceGuard>>,
+    update: VectorBucketDirectoryUpdate,
+) -> BoxFuture<'a, TableCatalogStoreResult<Option<VectorBucketDirectorySnapshot>>> {
+    Box::pin(async move {
+        if expected.kind() != BucketKind::Vector {
+            return Err(TableCatalogStoreError::Invalid(
+                "Vector bucket directory conditional update requires Vector kind".to_string(),
+            ));
+        }
+        validate_vector_bucket_handle_syntax(expected)
+            .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket handle: {err}")))?;
+        let path =
+            vector_bucket_directory_entry_path(expected.account_namespace_id(), expected.region(), expected.public_name())?;
+
+        let lifecycle_guard = match lifecycle {
+            Some(native) => Some(backend.reuse_bucket_lifecycle_read(expected, native).await?),
+            None => None,
+        };
+        let mut fence = TableCatalogObjectMutationFence::from_signals([lifecycle_guard
+            .as_ref()
+            .and_then(TableCatalogLockGuard::lock_lost_signal)]);
+        fence.ensure_held()?;
+
+        match update {
+            VectorBucketDirectoryUpdate::UnbindCommitted => {
+                let Some(current_obj) = backend
+                    .read_object_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+                    .await?
+                else {
+                    if expected_etag.is_some() {
+                        return Err(TableCatalogStoreError::Conflict(
+                            "Vector bucket directory entry disappeared before conditional unbind".to_string(),
+                        ));
+                    }
+                    return Ok(None);
+                };
+                let current = VectorBucketDirectorySnapshot::from_stored_object(&path, &current_obj)?;
+                if !current.is_committed() || current.bucket_handle() != expected {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "Vector bucket directory entry no longer binds the expected instance".to_string(),
+                    ));
+                }
+                let current_etag = current.etag()?.to_owned();
+                if let Some(expected_etag) = expected_etag
+                    && current_etag != expected_etag
+                {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "Vector bucket directory ETag changed before conditional unbind".to_string(),
+                    ));
+                }
+                fence.ensure_held()?;
+                backend
+                    .delete_object_if_match_fenced(RUSTFS_META_BUCKET, &path, &current_etag, &fence)
+                    .await?;
+                fence.ensure_held()?;
+                Ok(None)
+            }
+            VectorBucketDirectoryUpdate::ReplaceCommitted(mut next) => {
+                let next_handle = next.validate()?;
+                if next_handle.account_namespace_id() != expected.account_namespace_id()
+                    || next_handle.region() != expected.region()
+                    || next_handle.public_name() != expected.public_name()
+                    || next.phase != VectorBucketDirectoryPhase::Committed
+                {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "replacement Vector bucket directory record must remain Committed for the same public name".to_string(),
+                    ));
+                }
+                let lock = backend.acquire_write_lock(RUSTFS_META_BUCKET, &path).await?;
+                fence.extend_signals([lock.lock_lost_signal()]);
+                fence.ensure_held()?;
+
+                let current_obj = backend
+                    .read_object_unlocked_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+                    .await?
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::Conflict(
+                            "Vector bucket directory entry disappeared before conditional replacement".to_string(),
+                        )
+                    })?;
+                let current = VectorBucketDirectorySnapshot::from_stored_object(&path, &current_obj)?;
+                if !current.is_committed() || current.bucket_handle() != expected {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "Vector bucket directory entry no longer binds the expected instance".to_string(),
+                    ));
+                }
+                let current_etag = current.etag()?.to_owned();
+                if let Some(expected_etag) = expected_etag
+                    && current_etag != expected_etag
+                {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "Vector bucket directory ETag changed before conditional replacement".to_string(),
+                    ));
+                }
+
+                next.updated_at = object::next_table_catalog_update_time(Some(&current.record.updated_at));
+                next.validate()?;
+                let bytes = serde_json::to_vec(&next)
+                    .map_err(|err| TableCatalogStoreError::Internal(format!("serialize Vector bucket replacement: {err}")))?;
+
+                backend
+                    .put_object_unlocked_fenced(
+                        RUSTFS_META_BUCKET,
+                        &path,
+                        bytes.clone(),
+                        TableCatalogPutPrecondition::IfMatch(current_etag),
+                        lock.write_commit_guards(),
+                        &fence,
+                    )
+                    .await?;
+
+                let stored = backend
+                    .read_object_unlocked_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+                    .await?
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::Unavailable(
+                            "Vector bucket directory replacement has no read-back confirmation".to_string(),
+                        )
+                    })?;
+                if stored.data != bytes {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "Vector bucket directory replacement changed concurrently".to_string(),
+                    ));
+                }
+                fence.ensure_held()?;
+                Ok(Some(VectorBucketDirectorySnapshot::from_stored_object(&path, &stored)?))
+            }
+        }
+    })
+}
+
+/// Read one ordered batch of committed Vector bucket directory entries starting
+/// from `prefix` and/or strictly after `start_after`.
+///
+/// Uncommitted `Reserved` entries are skipped in-place without returning them to
+/// callers; corrupted records or versioned/delete-marked catalog metadata fail closed.
+pub fn list_committed_vector_buckets_raw_page<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    account: &'a AccountNamespaceId,
+    region: &'a str,
+    prefix: Option<&'a str>,
+    start_after: Option<&'a str>,
+    limit: NonZeroUsize,
+) -> BoxFuture<'a, TableCatalogStoreResult<VectorBucketDirectoryRawPage>> {
+    Box::pin(async move {
+        let scope_prefix = vector_bucket_directory_scope_prefix(account, region)?;
+        if let Some(after) = start_after
+            && (!is_valid_vector_bucket_public_name(after) || prefix.is_some_and(|p| !after.starts_with(p)))
+        {
+            return Err(TableCatalogStoreError::Invalid(
+                "Vector bucket directory continuation cursor is invalid".to_string(),
+            ));
+        }
+        if let Some(prefix) = prefix
+            && !is_valid_vector_bucket_prefix(prefix)
+        {
+            return Ok(VectorBucketDirectoryRawPage {
+                entries: Vec::new(),
+                last_key_name: None,
+                is_truncated: false,
+                stats: VectorBucketDirectoryListStats::default(),
+            });
+        }
+
+        let scan_prefix = match prefix {
+            Some(prefix) => format!("{scope_prefix}{prefix}"),
+            None => scope_prefix.clone(),
+        };
+        let marker = start_after.map(|after| format!("{scope_prefix}{after}"));
+        let batch_limit = NonZeroUsize::new(limit.get().min(TABLE_CATALOG_LIST_MAX_KEYS)).unwrap_or(NonZeroUsize::MIN);
+
+        let mut stats = VectorBucketDirectoryListStats {
+            catalog_list_pages: 1,
+            catalog_keys_listed: 0,
+            catalog_records_read: 0,
+        };
+        let page = backend
+            .list_catalog_objects_page(RUSTFS_META_BUCKET, &scan_prefix, marker.as_deref(), batch_limit)
+            .await?;
+        if page.objects.len() > batch_limit.get() || (page.is_truncated && page.objects.is_empty()) {
+            return Err(TableCatalogStoreError::Unavailable(
+                "Vector bucket directory listing received an invalid page".to_string(),
+            ));
+        }
+        stats.catalog_keys_listed = page.objects.len();
+
+        let mut entries = Vec::with_capacity(page.objects.len());
+        let mut previous_key = marker;
+        let mut last_key_name = None;
+        let mut left_prefix = false;
+
+        for object in page.objects {
+            if !object.key.starts_with(&scan_prefix) || previous_key.as_ref().is_some_and(|prev| object.key <= *prev) {
+                return Err(TableCatalogStoreError::Invalid(
+                    "Vector bucket directory scan did not advance monotonically within its prefix".to_string(),
+                ));
+            }
+            if object.delete_marker || object.version_id.is_some() {
+                return Err(TableCatalogStoreError::Invalid(
+                    "Vector bucket directory encountered versioned or delete-marked Catalog metadata".to_string(),
+                ));
+            }
+            let name = object.key.strip_prefix(&scope_prefix).ok_or_else(|| {
+                TableCatalogStoreError::Invalid("Vector bucket directory key escaped its scope prefix".to_string())
+            })?;
+            if !is_valid_vector_bucket_public_name(name) {
+                return Err(TableCatalogStoreError::Invalid(format!(
+                    "Vector bucket directory contains unexpected object path: {}",
+                    object.key
+                )));
+            }
+            if prefix.is_some_and(|p| !name.starts_with(p)) {
+                left_prefix = true;
+                break;
+            }
+            previous_key = Some(object.key.clone());
+            last_key_name = Some(name.to_owned());
+
+            stats.catalog_records_read += 1;
+            let Some(stored) = backend
+                .read_object_limited(RUSTFS_META_BUCKET, &object.key, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+                .await?
+            else {
+                continue;
+            };
+            let snapshot = VectorBucketDirectorySnapshot::from_stored_object(&object.key, &stored)?;
+            if !snapshot.is_committed() {
+                continue;
+            }
+            entries.push(snapshot);
+        }
+
+        Ok(VectorBucketDirectoryRawPage {
+            entries,
+            last_key_name,
+            is_truncated: !left_prefix && page.is_truncated,
+            stats,
+        })
+    })
+}
+
+/// Enumerate uncommitted `Reserved` Vector bucket directory records within
+/// `(account, region)` so startup or periodic recovery can finalize or clean up
+/// interrupted bucket creations.
+pub fn list_reserved_vector_buckets<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    account: &'a AccountNamespaceId,
+    region: &'a str,
+) -> BoxFuture<'a, TableCatalogStoreResult<Vec<VectorBucketDirectorySnapshot>>> {
+    Box::pin(async move {
+        let scope_prefix = vector_bucket_directory_scope_prefix(account, region)?;
+        let batch_limit = NonZeroUsize::new(128).unwrap_or(NonZeroUsize::MIN);
+        let mut marker: Option<String> = None;
+        let mut reserved = Vec::new();
+        loop {
+            let page = backend
+                .list_catalog_objects_page(RUSTFS_META_BUCKET, &scope_prefix, marker.as_deref(), batch_limit)
+                .await?;
+            if page.objects.len() > batch_limit.get() || (page.is_truncated && page.objects.is_empty()) {
+                return Err(TableCatalogStoreError::Unavailable(
+                    "Vector bucket directory recovery scan received an invalid page".to_string(),
+                ));
+            }
+            for object in page.objects {
+                if !object.key.starts_with(&scope_prefix) || marker.as_ref().is_some_and(|prev| object.key <= *prev) {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "Vector bucket directory recovery scan did not advance".to_string(),
+                    ));
+                }
+                if object.delete_marker || object.version_id.is_some() {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "Vector bucket directory encountered versioned or delete-marked Catalog metadata".to_string(),
+                    ));
+                }
+                let name = object.key.strip_prefix(&scope_prefix).ok_or_else(|| {
+                    TableCatalogStoreError::Invalid("Vector bucket directory key escaped its scope prefix".to_string())
+                })?;
+                if !is_valid_vector_bucket_public_name(name) {
+                    return Err(TableCatalogStoreError::Invalid(format!(
+                        "Vector bucket directory contains unexpected object path: {}",
+                        object.key
+                    )));
+                }
+                marker = Some(object.key.clone());
+                let Some(stored) = backend
+                    .read_object_limited(RUSTFS_META_BUCKET, &object.key, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
+                    .await?
+                else {
+                    continue;
+                };
+                let snapshot = VectorBucketDirectorySnapshot::from_stored_object(&object.key, &stored)?;
+                if !snapshot.is_committed() {
+                    reserved.push(snapshot);
+                }
+            }
+            if !page.is_truncated {
+                break;
+            }
+        }
+        Ok(reserved)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestCatalogObjectBackend;
+
+    fn test_account() -> AccountNamespaceId {
+        AccountNamespaceId::empty()
+    }
+
+    #[tokio::test]
+    async fn vector_bucket_directory_allocates_distinct_physical_ids_and_sorts_lexicographically() {
+        let backend = TestCatalogObjectBackend::default();
+        let account = test_account();
+        let region = "us-east-1";
+
+        let same_a = allocate_vector_bucket_handle(
+            account.clone(),
+            region.to_owned(),
+            BucketPublicName::try_new("same-public-name".to_owned()).unwrap(),
+        )
+        .unwrap();
+        let same_b = allocate_vector_bucket_handle(
+            account.clone(),
+            region.to_owned(),
+            BucketPublicName::try_new("same-public-name".to_owned()).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(same_a.storage_bucket_id(), same_b.storage_bucket_id());
+        assert_ne!(same_a.incarnation(), same_b.incarnation());
+        validate_vector_bucket_handle_syntax(&same_a).unwrap();
+        validate_vector_bucket_handle_syntax(&same_b).unwrap();
+
+        // Register an S3 Tables bucket entry in the same `.rustfs.sys` backend to verify non-interference.
+        let s3_table_store = crate::ObjectTableCatalogStore::new(backend.clone());
+        s3_table_store
+            .put_table_bucket(crate::test_support::test_bucket_entry("analytics-tables"))
+            .await
+            .unwrap();
+
+        let boot_id = Uuid::new_v4();
+        let created_base = OffsetDateTime::from_unix_timestamp(1_760_000_000).unwrap();
+        for (idx, name) in ["zzz", "aaa-bbb", "aaa", "aaa0", "bbb"].into_iter().enumerate() {
+            let handle = allocate_vector_bucket_handle(
+                account.clone(),
+                region.to_owned(),
+                BucketPublicName::try_new(name.to_owned()).unwrap(),
+            )
+            .unwrap();
+            let reserved = reserve_vector_bucket(&backend, &handle, Uuid::new_v4(), boot_id, StdDuration::from_secs(30))
+                .await
+                .unwrap();
+            assert!(!reserved.is_committed());
+            backend
+                .state
+                .lock()
+                .await
+                .bucket_handles
+                .insert(handle.storage_bucket_id().as_str().to_owned(), handle.clone());
+            let published =
+                publish_vector_bucket(&backend, &reserved, created_base + Duration::seconds(i64::try_from(idx).unwrap()))
+                    .await
+                    .unwrap();
+            assert!(published.is_committed());
+            assert_eq!(published.bucket_handle(), &handle);
+        }
+
+        // Leave one uncommitted `Reserved` entry interleaved in the `aaa*` range.
+        let uncommitted_name = BucketPublicName::try_new("aaa-reserved".to_owned()).unwrap();
+        let uncommitted_handle =
+            allocate_vector_bucket_handle(account.clone(), region.to_owned(), uncommitted_name.clone()).unwrap();
+        let uncommitted =
+            reserve_vector_bucket(&backend, &uncommitted_handle, Uuid::new_v4(), boot_id, StdDuration::from_secs(30))
+                .await
+                .unwrap();
+        assert!(!uncommitted.is_committed());
+        assert!(
+            resolve_committed_vector_bucket(&backend, &account, region, &uncommitted_name)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            verify_committed_vector_bucket(&backend, &uncommitted_handle).await,
+            Err(TableCatalogStoreError::NotFound(_))
+        ));
+
+        // Walk committed entries across pages of size 2 and verify exact ASCII byte order.
+        let mut collected = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = list_committed_vector_buckets_raw_page(
+                &backend,
+                &account,
+                region,
+                None,
+                after.as_deref(),
+                NonZeroUsize::new(2).unwrap(),
+            )
+            .await
+            .unwrap();
+            for entry in &page.entries {
+                collected.push(entry.bucket_handle().public_name().as_str().to_owned());
+            }
+            if !page.is_truncated {
+                break;
+            }
+            after = page.last_key_name;
+            assert!(after.is_some());
+        }
+        assert_eq!(collected, vec!["aaa", "aaa-bbb", "aaa0", "bbb", "zzz"]);
+
+        // Prefix scan for `aaa` skips `aaa-reserved` and stops cleanly before `bbb`.
+        let prefix_page =
+            list_committed_vector_buckets_raw_page(&backend, &account, region, Some("aaa"), None, NonZeroUsize::new(10).unwrap())
+                .await
+                .unwrap();
+        let prefix_names: Vec<_> = prefix_page
+            .entries
+            .iter()
+            .map(|entry| entry.bucket_handle().public_name().as_str())
+            .collect();
+        assert_eq!(prefix_names, vec!["aaa", "aaa-bbb", "aaa0"]);
+        assert!(!prefix_page.is_truncated);
+
+        // End-of-directory prefix `zzz` seeks directly to `zzz`.
+        let tail_page =
+            list_committed_vector_buckets_raw_page(&backend, &account, region, Some("zzz"), None, NonZeroUsize::new(10).unwrap())
+                .await
+                .unwrap();
+        assert_eq!(tail_page.entries.len(), 1);
+        assert_eq!(tail_page.entries[0].bucket_handle().public_name().as_str(), "zzz");
+        assert_eq!(tail_page.stats.catalog_keys_listed, 1);
+
+        // Reserved recovery scan sees only the uncommitted reservation.
+        let reserved_only = list_reserved_vector_buckets(&backend, &account, region).await.unwrap();
+        assert_eq!(reserved_only.len(), 1);
+        assert_eq!(reserved_only[0].bucket_handle(), &uncommitted_handle);
+
+        // S3 Tables catalog bucket entry remains untouched.
+        let table_bucket = s3_table_store
+            .get_table_bucket("analytics-tables")
+            .await
+            .unwrap()
+            .expect("S3 table bucket intact");
+        assert_eq!(table_bucket.catalog_type, crate::TABLE_BUCKET_CATALOG_TYPE);
+    }
+
+    #[tokio::test]
+    async fn vector_bucket_directory_enforces_conditional_reserve_publish_abort_and_pr03_updates() {
+        let backend = TestCatalogObjectBackend::default();
+        let account = test_account();
+        let region = "us-east-1";
+        let public_name = BucketPublicName::try_new("contested-bucket".to_owned()).unwrap();
+
+        let handle_1 = allocate_vector_bucket_handle(account.clone(), region.to_owned(), public_name.clone()).unwrap();
+        let handle_2 = allocate_vector_bucket_handle(account.clone(), region.to_owned(), public_name.clone()).unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let b1 = backend.clone();
+        let h1 = handle_1.clone();
+        let bar1 = barrier.clone();
+        let t1 = tokio::spawn(async move {
+            bar1.wait().await;
+            reserve_vector_bucket(&b1, &h1, Uuid::new_v4(), Uuid::new_v4(), StdDuration::from_secs(30)).await
+        });
+        let b2 = backend.clone();
+        let h2 = handle_2.clone();
+        let bar2 = barrier.clone();
+        let t2 = tokio::spawn(async move {
+            bar2.wait().await;
+            reserve_vector_bucket(&b2, &h2, Uuid::new_v4(), Uuid::new_v4(), StdDuration::from_secs(30)).await
+        });
+
+        let (r1, r2) = tokio::join!(t1, t2);
+        let (r1, r2) = (r1.unwrap(), r2.unwrap());
+        assert_eq!(usize::from(r1.is_ok()) + usize::from(r2.is_ok()), 1);
+        let winner = r1.or(r2).unwrap();
+        let winner_handle = winner.bucket_handle().clone();
+        let loser_handle = if winner_handle == handle_1 {
+            handle_2.clone()
+        } else {
+            handle_1.clone()
+        };
+
+        // Conditional update rejects uncommitted `Reserved` entries.
+        assert!(matches!(
+            conditionally_update_vector_bucket_directory(
+                &backend,
+                &winner_handle,
+                None,
+                None,
+                VectorBucketDirectoryUpdate::UnbindCommitted
+            )
+            .await,
+            Err(TableCatalogStoreError::Conflict(_))
+        ));
+
+        backend
+            .state
+            .lock()
+            .await
+            .bucket_handles
+            .insert(winner_handle.storage_bucket_id().as_str().to_owned(), winner_handle.clone());
+        let created_t0 = OffsetDateTime::from_unix_timestamp(1_760_001_000).unwrap();
+        let committed = publish_vector_bucket(&backend, &winner, created_t0).await.unwrap();
+        assert!(committed.is_committed());
+        assert_eq!(committed.created_at().unwrap(), created_t0);
+
+        // Once committed, aborting the old reservation is a safe no-op (`Ok(false)`).
+        assert!(!abort_vector_bucket_reservation(&backend, &winner).await.unwrap());
+
+        // Stale / wrong handle and wrong ETag are rejected on conditional updates.
+        assert!(matches!(
+            conditionally_update_vector_bucket_directory(
+                &backend,
+                &loser_handle,
+                None,
+                None,
+                VectorBucketDirectoryUpdate::UnbindCommitted
+            )
+            .await,
+            Err(TableCatalogStoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            conditionally_update_vector_bucket_directory(
+                &backend,
+                &winner_handle,
+                Some("wrong-etag"),
+                None,
+                VectorBucketDirectoryUpdate::UnbindCommitted
+            )
+            .await,
+            Err(TableCatalogStoreError::Conflict(_))
+        ));
+
+        // Conditional `ReplaceCommitted` updates `created_at` with IfMatch.
+        let created_t1 = created_t0 + Duration::seconds(42);
+        let mut updated_record = committed.record.clone();
+        updated_record.created_at = Some(format_utc_rfc3339(created_t1).unwrap());
+        let replaced = conditionally_update_vector_bucket_directory(
+            &backend,
+            &winner_handle,
+            Some(committed.etag().unwrap()),
+            None,
+            VectorBucketDirectoryUpdate::ReplaceCommitted(Box::new(updated_record)),
+        )
+        .await
+        .unwrap()
+        .expect("updated snapshot");
+        assert_eq!(replaced.created_at().unwrap(), created_t1);
+
+        // Conditional `UnbindCommitted` (PR 03 hook) removes the committed binding and frees the name.
+        let unbound = conditionally_update_vector_bucket_directory(
+            &backend,
+            &winner_handle,
+            Some(replaced.etag().unwrap()),
+            None,
+            VectorBucketDirectoryUpdate::UnbindCommitted,
+        )
+        .await
+        .unwrap();
+        assert!(unbound.is_none());
+        assert!(
+            resolve_committed_vector_bucket(&backend, &account, region, &public_name)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Recreate under the same public name allocates and publishes a fresh physical handle.
+        let recreated_handle = allocate_vector_bucket_handle(account.clone(), region.to_owned(), public_name.clone()).unwrap();
+        assert_ne!(recreated_handle.storage_bucket_id(), winner_handle.storage_bucket_id());
+        let recreated_res =
+            reserve_vector_bucket(&backend, &recreated_handle, Uuid::new_v4(), Uuid::new_v4(), StdDuration::from_secs(30))
+                .await
+                .unwrap();
+        backend
+            .state
+            .lock()
+            .await
+            .bucket_handles
+            .insert(recreated_handle.storage_bucket_id().as_str().to_owned(), recreated_handle.clone());
+        let recreated = publish_vector_bucket(&backend, &recreated_res, created_t1 + Duration::seconds(10))
+            .await
+            .unwrap();
+        assert_eq!(recreated.bucket_handle(), &recreated_handle);
+
+        // Verify runtime abandonment rules (in-flight guard vs dropped guard vs restart).
+        let runtime = VectorBucketDirectoryRuntime::new(StdDuration::from_secs(30));
+        let active_id = Uuid::new_v4();
+        let guard = runtime.register_active_reservation(active_id);
+        let temp_handle = allocate_vector_bucket_handle(
+            account.clone(),
+            region.to_owned(),
+            BucketPublicName::try_new("lease-check-bucket".to_owned()).unwrap(),
+        )
+        .unwrap();
+        let active_snap = reserve_vector_bucket(&backend, &temp_handle, active_id, runtime.boot_id(), runtime.lease_duration())
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        assert!(!runtime.is_reservation_abandoned(&active_snap.record, now, false).unwrap());
+        drop(guard);
+        assert!(runtime.is_reservation_abandoned(&active_snap.record, now, false).unwrap());
+
+        let other_runtime = VectorBucketDirectoryRuntime::new(StdDuration::from_secs(30));
+        assert!(
+            !other_runtime
+                .is_reservation_abandoned(&active_snap.record, now, false)
+                .unwrap()
+        );
+        assert!(
+            other_runtime
+                .is_reservation_abandoned(&active_snap.record, now, true)
+                .unwrap()
+        );
+        assert!(
+            other_runtime
+                .is_reservation_abandoned(&active_snap.record, now + Duration::seconds(60), false)
+                .unwrap()
+        );
+    }
+}

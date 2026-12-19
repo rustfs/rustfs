@@ -488,8 +488,7 @@ pub(crate) mod startup {
         pub(crate) use crate::storage::storage_api::managed::ManagedObjectOperation;
         #[cfg(all(test, unix))]
         pub(crate) use crate::storage::storage_api::managed::{
-            AccountNamespaceId, BucketHandle, BucketIncarnation, BucketKind, BucketPublicName, ManagedTableId,
-            make_managed_bucket,
+            AccountNamespaceId, BucketHandle, BucketKind, BucketPublicName, ManagedTableId, make_managed_bucket,
         };
         #[cfg(all(test, unix))]
         pub(crate) use crate::storage::storage_api::request_context_consumer::RequestContext;

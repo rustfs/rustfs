@@ -24,6 +24,7 @@ use super::storage_api::managed::{
     StorageBucketId,
 };
 
+#[cfg(test)]
 pub(crate) type ManagedBucketSnapshotList = Vec<(BucketHandle, Arc<managed::BucketMetadata>)>;
 
 use super::storage_api::bucket_usecase::StorageObjectInfo as ObjectInfo;
@@ -56,9 +57,9 @@ use super::storage_api::bucket_usecase::bucket::{
     utils::{BucketConfigXml, serialize},
     versioning_sys::BucketVersioningSys,
 };
-#[cfg(test)]
-use super::storage_api::bucket_usecase::contract::bucket::DeleteBucketOptions;
-use super::storage_api::bucket_usecase::contract::bucket::{BucketOperations, BucketOptions, MakeBucketOptions};
+use super::storage_api::bucket_usecase::contract::bucket::{
+    BucketOperations, BucketOptions, DeleteBucketOptions, MakeBucketOptions,
+};
 use super::storage_api::bucket_usecase::contract::list::{
     ListObjectVersionsInfo as StorageListObjectVersionsInfo, ListObjectsV2Info as StorageListObjectsV2Info,
 };
@@ -452,26 +453,127 @@ pub(crate) enum BucketResolveError {
     Storage(#[from] StorageError),
 }
 
-pub(crate) fn vector_storage_bucket_id(
-    account: &AccountNamespaceId,
-    region: &str,
-    public_name: &BucketPublicName,
-) -> Result<StorageBucketId, BucketResolveError> {
-    use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
-    digest.update(b"rustfs.vector-bucket.v1");
-    for value in [account.as_str(), region, public_name.as_str()] {
-        let length = u32::try_from(value.len()).map_err(|_| BucketIdentityError::InvalidPublicName)?;
-        digest.update(length.to_be_bytes());
-        digest.update(value.as_bytes());
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedVectorBucketSummary {
+    pub handle: BucketHandle,
+    pub created: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VectorBucketListStats {
+    pub catalog_list_pages: usize,
+    pub catalog_keys_listed: usize,
+    pub catalog_records_read: usize,
+    pub physical_bucket_metadata_reads: usize,
+    pub physical_bucket_list_calls: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VectorBucketListPage {
+    pub entries: Vec<ListedVectorBucketSummary>,
+    pub has_more: bool,
+    pub stats: VectorBucketListStats,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VectorBucketRecoveryOutcome {
+    ActiveInFlight,
+    CleanedUp,
+    Published(BucketHandle),
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VectorBucketCreateFaultPoint {
+    AfterDirectoryReserve,
+    DuringPhysicalCreateUncommitted,
+    BeforeDirectoryPublish,
+}
+
+#[cfg(test)]
+type VectorBucketCreateFaultHook = Arc<dyn Fn(&BucketHandle, VectorBucketCreateFaultPoint) -> bool + Send + Sync>;
+
+#[cfg(test)]
+static VECTOR_BUCKET_CREATE_FAULT_HOOK: std::sync::Mutex<Option<VectorBucketCreateFaultHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct VectorBucketCreateFaultGuard;
+
+#[cfg(test)]
+impl VectorBucketCreateFaultGuard {
+    pub(crate) fn install<F>(hook: F) -> Self
+    where
+        F: Fn(&BucketHandle, VectorBucketCreateFaultPoint) -> bool + Send + Sync + 'static,
+    {
+        let mut slot = VECTOR_BUCKET_CREATE_FAULT_HOOK
+            .lock()
+            .expect("vector bucket create fault hook");
+        assert!(slot.is_none(), "vector bucket create fault hook already installed");
+        *slot = Some(Arc::new(hook));
+        Self
     }
-    let digest = digest.finalize();
-    let mut name = String::from(managed::BUCKET_VECTOR_STORAGE_PREFIX);
-    for byte in &digest[..24] {
-        use std::fmt::Write;
-        write!(&mut name, "{byte:02x}").map_err(|_| BucketIdentityError::InvalidStorageBucketId)?;
+}
+
+#[cfg(test)]
+impl Drop for VectorBucketCreateFaultGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = VECTOR_BUCKET_CREATE_FAULT_HOOK.lock() {
+            *slot = None;
+        }
     }
-    Ok(StorageBucketId::try_new(name)?)
+}
+
+#[cfg(test)]
+fn should_inject_vector_bucket_create_fault(handle: &BucketHandle, point: VectorBucketCreateFaultPoint) -> bool {
+    let hook = VECTOR_BUCKET_CREATE_FAULT_HOOK
+        .lock()
+        .expect("vector bucket create fault hook")
+        .clone();
+    hook.is_some_and(|hook| hook(handle, point))
+}
+
+#[cfg(test)]
+type VectorBucketListStatsObserver = Arc<dyn Fn(VectorBucketListStats) + Send + Sync>;
+
+#[cfg(test)]
+static VECTOR_BUCKET_LIST_STATS_OBSERVER: std::sync::Mutex<Option<VectorBucketListStatsObserver>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct VectorBucketListStatsGuard;
+
+#[cfg(test)]
+impl VectorBucketListStatsGuard {
+    pub(crate) fn install<F>(observer: F) -> Self
+    where
+        F: Fn(VectorBucketListStats) + Send + Sync + 'static,
+    {
+        let mut slot = VECTOR_BUCKET_LIST_STATS_OBSERVER
+            .lock()
+            .expect("vector bucket list stats observer");
+        assert!(slot.is_none(), "vector bucket list stats observer already installed");
+        *slot = Some(Arc::new(observer));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for VectorBucketListStatsGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = VECTOR_BUCKET_LIST_STATS_OBSERVER.lock() {
+            *slot = None;
+        }
+    }
+}
+
+#[cfg(test)]
+fn record_vector_bucket_list_stats(stats: VectorBucketListStats) {
+    let observer = VECTOR_BUCKET_LIST_STATS_OBSERVER
+        .lock()
+        .expect("vector bucket list stats observer")
+        .clone();
+    if let Some(observer) = observer {
+        observer(stats);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -665,6 +767,12 @@ fn page_list_buckets(
     (buckets, continuation_token, params.prefix.clone())
 }
 
+type VectorCatalogBackendParts = (
+    Arc<AppContext>,
+    Arc<ECStore>,
+    crate::table_catalog::EcStoreTableCatalogObjectBackend<ECStore>,
+);
+
 impl DefaultBucketUsecase {
     fn validate_managed_bucket_deployment(&self, account: &AccountNamespaceId, region: &str) -> Result<(), BucketResolveError> {
         if self.context.is_none() {
@@ -680,29 +788,69 @@ impl DefaultBucketUsecase {
         Ok(())
     }
 
-    pub(super) fn checked_storage_bucket_id(
-        &self,
-        kind: BucketKind,
-        account: &AccountNamespaceId,
-        region: &str,
-        public_name: &BucketPublicName,
-    ) -> Result<StorageBucketId, BucketResolveError> {
-        self.validate_managed_bucket_deployment(account, region)?;
-        if kind == BucketKind::Vector {
-            let name = public_name.as_str().as_bytes();
-            if !(3..=63).contains(&name.len())
-                || !name
-                    .iter()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
-                || !name.first().is_some_and(u8::is_ascii_alphanumeric)
-                || !name.last().is_some_and(u8::is_ascii_alphanumeric)
-            {
-                return Err(BucketIdentityError::InvalidPublicName.into());
-            }
-            vector_storage_bucket_id(account, region, public_name)
-        } else {
-            Ok(StorageBucketId::try_new(public_name.as_str().to_owned())?)
+    fn vector_catalog_backend(&self) -> Result<VectorCatalogBackendParts, BucketResolveError> {
+        let context = self.context.clone().ok_or(BucketResolveError::CapabilityUnavailable)?;
+        let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+        let backend = crate::table_catalog::EcStoreTableCatalogObjectBackend::new_with_registration_cache(
+            store.clone(),
+            context.table_catalog_registration_cache(),
+        );
+        Ok((context, store, backend))
+    }
+
+    /// Unified syntax and deployment check for any resolved `BucketKind::Vector` handle.
+    pub(crate) fn validate_vector_bucket_handle(&self, identity: &BucketHandle) -> Result<(), BucketResolveError> {
+        if identity.kind() != BucketKind::Vector {
+            return Err(BucketResolveError::KindMismatch);
         }
+        self.validate_managed_bucket_deployment(identity.account_namespace_id(), identity.region())?;
+        crate::table_catalog::validate_vector_bucket_handle_syntax(identity)?;
+        Ok(())
+    }
+
+    /// Verify that `expected` remains the currently `Committed` Vector bucket instance
+    /// in the Catalog Vector Bucket Directory.
+    pub(crate) fn verify_committed_vector_bucket_directory_handle<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
+    ) -> BoxFuture<'a, Result<crate::table_catalog::VectorBucketDirectorySnapshot, BucketResolveError>> {
+        async move {
+            self.validate_vector_bucket_handle(expected)?;
+            let (_, _, backend) = self.vector_catalog_backend()?;
+            let snapshot = crate::table_catalog::resolve_committed_vector_bucket(
+                &backend,
+                expected.account_namespace_id(),
+                expected.region(),
+                expected.public_name(),
+            )
+            .await
+            .map_err(StorageError::other)?;
+            let Some(snapshot) = snapshot else {
+                return Err(BucketResolveError::MissingIdentity);
+            };
+            if snapshot.bucket_handle() != expected {
+                return Err(BucketResolveError::MissingIdentity);
+            }
+            Ok(snapshot)
+        }
+        .boxed()
+    }
+
+    /// Acquire the physical bucket incarnation fence AND verify `expected` is still
+    /// the active committed instance in the Catalog Vector Bucket Directory.
+    pub(crate) fn acquire_active_vector_bucket_guard<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
+    ) -> BoxFuture<'a, Result<BucketIncarnationFenceGuard, BucketResolveError>> {
+        async move {
+            let guard = self.acquire_bucket_handle_guard(expected).await?;
+            self.verify_committed_vector_bucket_directory_handle(expected).await?;
+            if guard.is_lock_lost() {
+                return Err(StorageError::PreconditionFailed.into());
+            }
+            Ok(guard)
+        }
+        .boxed()
     }
 
     pub(crate) fn resolve_bucket_handle<'a>(
@@ -713,7 +861,31 @@ impl DefaultBucketUsecase {
         public_name: &'a BucketPublicName,
     ) -> BoxFuture<'a, Result<BucketHandle, BucketResolveError>> {
         async move {
-            let storage_id = self.checked_storage_bucket_id(kind, account_namespace_id, region, public_name)?;
+            self.validate_managed_bucket_deployment(account_namespace_id, region)?;
+            if kind == BucketKind::Vector {
+                if !crate::table_catalog::is_valid_vector_bucket_public_name(public_name.as_str()) {
+                    return Err(BucketIdentityError::InvalidPublicName.into());
+                }
+                let (_, _, backend) = self.vector_catalog_backend()?;
+                let Some(snapshot) =
+                    crate::table_catalog::resolve_committed_vector_bucket(&backend, account_namespace_id, region, public_name)
+                        .await
+                        .map_err(StorageError::other)?
+                else {
+                    return Err(BucketResolveError::MissingIdentity);
+                };
+                let handle = snapshot.bucket_handle().clone();
+                if handle.public_name() != public_name
+                    || handle.account_namespace_id() != account_namespace_id
+                    || handle.region() != region
+                {
+                    return Err(BucketResolveError::IdentityMismatch);
+                }
+                let _guard = self.acquire_active_vector_bucket_guard(&handle).await?;
+                return Ok(handle);
+            }
+
+            let storage_id = StorageBucketId::try_new(public_name.as_str().to_owned())?;
             let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
             let metadata = managed::get_bucket_metadata(&store, storage_id.as_str())
                 .await
@@ -734,7 +906,29 @@ impl DefaultBucketUsecase {
         .boxed()
     }
 
-    /// Creation retains the existing lifecycle/metadata/namespace lock order and EC commit behavior.
+    /// Allocate a fresh physical storage bucket ID and incarnation, reserve the public
+    /// name in the Catalog Vector Bucket Directory, create and persist the physical
+    /// managed bucket configuration, and publish the committed directory record.
+    pub(crate) fn create_vector_bucket<'a>(
+        &'a self,
+        account: &'a AccountNamespaceId,
+        region: &'a str,
+        public_name: &'a BucketPublicName,
+        encryption_config_xml: Vec<u8>,
+        tagging_config_xml: Vec<u8>,
+    ) -> BoxFuture<'a, Result<BucketHandle, BucketResolveError>> {
+        async move {
+            self.validate_managed_bucket_deployment(account, region)?;
+            let handle =
+                crate::table_catalog::allocate_vector_bucket_handle(account.clone(), region.to_owned(), public_name.clone())?;
+            self.create_managed_bucket(handle, encryption_config_xml, tagging_config_xml)
+                .await
+        }
+        .boxed()
+    }
+
+    /// Creation retains the existing lifecycle/metadata/namespace lock order and EC commit behavior,
+    /// coordinated through two-phase Catalog Vector Bucket Directory reservation and publication.
     pub(crate) fn create_managed_bucket(
         &self,
         identity: BucketHandle,
@@ -742,20 +936,67 @@ impl DefaultBucketUsecase {
         tagging_config_xml: Vec<u8>,
     ) -> BoxFuture<'_, Result<BucketHandle, BucketResolveError>> {
         async move {
-            if identity.kind() != BucketKind::Vector {
-                return Err(BucketResolveError::KindMismatch);
-            }
-            let expected_storage = self.checked_storage_bucket_id(
-                identity.kind(),
+            self.validate_vector_bucket_handle(&identity)?;
+            let (context, store, backend) = self.vector_catalog_backend()?;
+            let runtime = context.vector_bucket_directory_runtime();
+
+            if let Some(existing) = crate::table_catalog::lookup_vector_bucket_directory_entry(
+                &backend,
                 identity.account_namespace_id(),
                 identity.region(),
                 identity.public_name(),
-            )?;
-            if &expected_storage != identity.storage_bucket_id() {
-                return Err(BucketResolveError::IdentityMismatch);
+            )
+            .await
+            .map_err(StorageError::other)?
+            {
+                if existing.is_committed() {
+                    if existing.bucket_handle() == &identity {
+                        let guard = self.acquire_active_vector_bucket_guard(&identity).await?;
+                        let metadata = self.read_managed_bucket_metadata(&identity, &guard).await?;
+                        if metadata.encryption_config_xml != encryption_config_xml
+                            || metadata.tagging_config_xml != tagging_config_xml
+                        {
+                            return Err(BucketResolveError::IdentityMismatch);
+                        }
+                        return Ok(identity);
+                    }
+                    return Err(StorageError::PreconditionFailed.into());
+                }
+                match self.recover_vector_bucket_reservation(&existing, false).await? {
+                    VectorBucketRecoveryOutcome::ActiveInFlight | VectorBucketRecoveryOutcome::Published(_) => {
+                        return Err(StorageError::PreconditionFailed.into());
+                    }
+                    VectorBucketRecoveryOutcome::CleanedUp => {}
+                }
             }
-            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
-            match managed::make_managed_bucket(
+
+            let reservation_id = uuid::Uuid::new_v4();
+            let _active_reservation = runtime.register_active_reservation(reservation_id);
+            let reservation = match crate::table_catalog::reserve_vector_bucket(
+                &backend,
+                &identity,
+                reservation_id,
+                runtime.boot_id(),
+                runtime.lease_duration(),
+            )
+            .await
+            {
+                Ok(reservation) => reservation,
+                Err(
+                    crate::table_catalog::TableCatalogStoreError::AlreadyExists(_)
+                    | crate::table_catalog::TableCatalogStoreError::Conflict(_),
+                ) => {
+                    return Err(StorageError::PreconditionFailed.into());
+                }
+                Err(err) => return Err(StorageError::other(err).into()),
+            };
+
+            #[cfg(test)]
+            if should_inject_vector_bucket_create_fault(&identity, VectorBucketCreateFaultPoint::AfterDirectoryReserve) {
+                return Err(StorageError::other("injected interruption after Vector bucket directory reservation").into());
+            }
+
+            let created_at = match managed::make_managed_bucket(
                 &store,
                 &identity,
                 &encryption_config_xml,
@@ -764,25 +1005,219 @@ impl DefaultBucketUsecase {
             )
             .await
             {
-                Ok(()) => self.validate_bucket_handle(&identity).await?,
+                Ok(()) => {
+                    #[cfg(test)]
+                    if should_inject_vector_bucket_create_fault(
+                        &identity,
+                        VectorBucketCreateFaultPoint::DuringPhysicalCreateUncommitted,
+                    ) {
+                        let mut uncommitted = (*store
+                            .get_bucket_metadata_from_disk(identity.storage_bucket_id().as_str())
+                            .await?)
+                            .clone();
+                        uncommitted.mark_creation_uncommitted_for_test();
+                        uncommitted.save_with_store(store.clone()).await?;
+                        return Err(StorageError::other("injected interruption during physical Vector bucket creation").into());
+                    }
+                    let guard = self.acquire_bucket_handle_guard(&identity).await?;
+                    let metadata = self.read_managed_bucket_metadata(&identity, &guard).await?;
+                    metadata.created
+                }
                 Err(StorageError::PreconditionFailed) => {
-                    let _guard = match self.acquire_bucket_handle_guard(&identity).await {
+                    let guard = match self.acquire_bucket_handle_guard(&identity).await {
                         Ok(guard) => guard,
                         Err(BucketResolveError::Storage(StorageError::BucketNotFound(_))) => {
+                            let _ = crate::table_catalog::abort_vector_bucket_reservation(&backend, &reservation).await;
                             return Err(StorageError::PreconditionFailed.into());
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            let _ = crate::table_catalog::abort_vector_bucket_reservation(&backend, &reservation).await;
+                            return Err(error);
+                        }
                     };
-                    let metadata = managed::get_bucket_metadata(&store, identity.storage_bucket_id().as_str()).await?;
+                    let metadata = self.read_managed_bucket_metadata(&identity, &guard).await?;
                     if metadata.encryption_config_xml != encryption_config_xml
                         || metadata.tagging_config_xml != tagging_config_xml
                     {
+                        drop(guard);
+                        let _ = store
+                            .delete_bucket(identity.storage_bucket_id().as_str(), &DeleteBucketOptions::default())
+                            .await;
+                        let _ = crate::table_catalog::abort_vector_bucket_reservation(&backend, &reservation).await;
                         return Err(BucketResolveError::IdentityMismatch);
                     }
+                    metadata.created
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    let _ = store
+                        .delete_bucket(identity.storage_bucket_id().as_str(), &DeleteBucketOptions::default())
+                        .await;
+                    let _ = crate::table_catalog::abort_vector_bucket_reservation(&backend, &reservation).await;
+                    return Err(error.into());
+                }
+            };
+
+            #[cfg(test)]
+            if should_inject_vector_bucket_create_fault(&identity, VectorBucketCreateFaultPoint::BeforeDirectoryPublish) {
+                return Err(StorageError::other("injected interruption before Vector bucket directory publication").into());
             }
+
+            if let Err(err) = crate::table_catalog::publish_vector_bucket(&backend, &reservation, created_at).await {
+                if matches!(err, crate::table_catalog::TableCatalogStoreError::Conflict(_)) {
+                    let committed = crate::table_catalog::resolve_committed_vector_bucket(
+                        &backend,
+                        identity.account_namespace_id(),
+                        identity.region(),
+                        identity.public_name(),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    if committed.as_ref().is_none_or(|entry| entry.bucket_handle() != &identity) {
+                        let _ = store
+                            .delete_bucket(identity.storage_bucket_id().as_str(), &DeleteBucketOptions::default())
+                            .await;
+                    }
+                }
+                return Err(StorageError::other(err).into());
+            }
+
+            let _guard = self.acquire_active_vector_bucket_guard(&identity).await?;
             Ok(identity)
+        }
+        .boxed()
+    }
+
+    /// Recover or clean up an abandoned `Reserved` Vector bucket directory record.
+    ///
+    /// - If the physical bucket was never created or its commit record is incomplete,
+    ///   any partial physical volume/metadata is removed and the `Reserved` directory
+    ///   record is conditionally deleted.
+    /// - If the physical bucket and its authoritative configuration were completely
+    ///   committed before interruption, the directory record is conditionally promoted
+    ///   to `Committed`.
+    pub(crate) fn recover_vector_bucket_reservation<'a>(
+        &'a self,
+        reservation: &'a crate::table_catalog::VectorBucketDirectorySnapshot,
+        single_node_restart: bool,
+    ) -> BoxFuture<'a, Result<VectorBucketRecoveryOutcome, BucketResolveError>> {
+        async move {
+            let handle = reservation.bucket_handle();
+            self.validate_vector_bucket_handle(handle)?;
+            if reservation.is_committed() {
+                return Ok(VectorBucketRecoveryOutcome::Published(handle.clone()));
+            }
+            let (context, store, backend) = self.vector_catalog_backend()?;
+            let abandoned = context
+                .vector_bucket_directory_runtime()
+                .is_reservation_abandoned(&reservation.record, time::OffsetDateTime::now_utc(), single_node_restart)
+                .map_err(StorageError::other)?;
+            if !abandoned {
+                return Ok(VectorBucketRecoveryOutcome::ActiveInFlight);
+            }
+
+            let storage_id = handle.storage_bucket_id().as_str();
+            let physical_ready = match managed::get_bucket_metadata(&store, storage_id).await {
+                Ok(metadata) => {
+                    if metadata.is_uncommitted_vector_creation_intent()? {
+                        None
+                    } else {
+                        match acquire_managed_bucket_incarnation_fence_checked(&store, storage_id, handle.incarnation().as_uuid())
+                            .await
+                        {
+                            Ok(guard) => match self.read_managed_bucket_metadata(handle, &guard).await {
+                                Ok(validated) => Some(validated.created),
+                                Err(BucketResolveError::Storage(err)) if is_managed_bucket_absent_error(&err) => None,
+                                Err(_) => None,
+                            },
+                            Err(err) if is_managed_bucket_absent_error(&err) => None,
+                            Err(_) => None,
+                        }
+                    }
+                }
+                Err(err) if is_managed_bucket_absent_error(&err) => None,
+                Err(err) => return Err(err.into()),
+            };
+
+            if let Some(created_at) = physical_ready {
+                match crate::table_catalog::publish_vector_bucket(&backend, reservation, created_at).await {
+                    Ok(published) => return Ok(VectorBucketRecoveryOutcome::Published(published.handle)),
+                    Err(crate::table_catalog::TableCatalogStoreError::Conflict(_)) => {
+                        if let Some(committed) = crate::table_catalog::resolve_committed_vector_bucket(
+                            &backend,
+                            handle.account_namespace_id(),
+                            handle.region(),
+                            handle.public_name(),
+                        )
+                        .await
+                        .map_err(StorageError::other)?
+                            && committed.bucket_handle() == handle
+                        {
+                            return Ok(VectorBucketRecoveryOutcome::Published(handle.clone()));
+                        }
+                        let _ = store.delete_bucket(storage_id, &DeleteBucketOptions::default()).await;
+                        return Ok(VectorBucketRecoveryOutcome::CleanedUp);
+                    }
+                    Err(err) => return Err(StorageError::other(err).into()),
+                }
+            }
+
+            match store.delete_bucket(storage_id, &DeleteBucketOptions::default()).await {
+                Ok(()) => {}
+                Err(err) if is_managed_bucket_absent_error(&err) => {}
+                Err(err) => return Err(err.into()),
+            }
+            crate::table_catalog::abort_vector_bucket_reservation(&backend, reservation)
+                .await
+                .map_err(StorageError::other)?;
+            Ok(VectorBucketRecoveryOutcome::CleanedUp)
+        }
+        .boxed()
+    }
+
+    /// Sweep uncommitted `Reserved` records in the Vector Bucket Directory for
+    /// `(account, region)` and recover or clean up abandoned instances.
+    pub(crate) fn recover_vector_bucket_directory<'a>(
+        &'a self,
+        account: &'a AccountNamespaceId,
+        region: &'a str,
+        single_node_restart: bool,
+    ) -> BoxFuture<'a, Result<Vec<VectorBucketRecoveryOutcome>, BucketResolveError>> {
+        async move {
+            self.validate_managed_bucket_deployment(account, region)?;
+            let (_, _, backend) = self.vector_catalog_backend()?;
+            let reserved = crate::table_catalog::list_reserved_vector_buckets(&backend, account, region)
+                .await
+                .map_err(StorageError::other)?;
+            let mut outcomes = Vec::with_capacity(reserved.len());
+            for entry in &reserved {
+                outcomes.push(self.recover_vector_bucket_reservation(entry, single_node_restart).await?);
+            }
+            Ok(outcomes)
+        }
+        .boxed()
+    }
+
+    /// Conditionally update or unbind a committed Vector bucket directory record.
+    pub(crate) fn conditionally_update_vector_bucket_directory<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
+        expected_etag: Option<&'a str>,
+        lifecycle: Option<Arc<BucketIncarnationFenceGuard>>,
+        update: crate::table_catalog::VectorBucketDirectoryUpdate,
+    ) -> BoxFuture<'a, Result<Option<crate::table_catalog::VectorBucketDirectorySnapshot>, BucketResolveError>> {
+        async move {
+            self.validate_vector_bucket_handle(expected)?;
+            let (_, _, backend) = self.vector_catalog_backend()?;
+            crate::table_catalog::conditionally_update_vector_bucket_directory(
+                &backend,
+                expected,
+                expected_etag,
+                lifecycle,
+                update,
+            )
+            .await
+            .map_err(|err| StorageError::other(err).into())
         }
         .boxed()
     }
@@ -796,15 +1231,9 @@ impl DefaultBucketUsecase {
                 return Err(BucketResolveError::CapabilityUnavailable);
             }
             if expected.kind() == BucketKind::Vector {
-                let storage_id = self.checked_storage_bucket_id(
-                    expected.kind(),
-                    expected.account_namespace_id(),
-                    expected.region(),
-                    expected.public_name(),
-                )?;
-                if &storage_id != expected.storage_bucket_id() {
-                    return Err(BucketResolveError::IdentityMismatch);
-                }
+                self.validate_vector_bucket_handle(expected)?;
+            } else {
+                self.validate_managed_bucket_deployment(expected.account_namespace_id(), expected.region())?;
             }
             let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
             let storage_id = expected.storage_bucket_id().as_str();
@@ -827,18 +1256,7 @@ impl DefaultBucketUsecase {
     }
 
     pub(crate) fn checked_vector_store(&self, identity: &BucketHandle) -> Result<Arc<ECStore>, BucketResolveError> {
-        if identity.kind() != BucketKind::Vector {
-            return Err(BucketResolveError::KindMismatch);
-        }
-        let expected_storage = self.checked_storage_bucket_id(
-            identity.kind(),
-            identity.account_namespace_id(),
-            identity.region(),
-            identity.public_name(),
-        )?;
-        if &expected_storage != identity.storage_bucket_id() {
-            return Err(BucketResolveError::IdentityMismatch);
-        }
+        self.validate_vector_bucket_handle(identity)?;
         self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)
     }
 
@@ -859,17 +1277,36 @@ impl DefaultBucketUsecase {
         E: Send + 'a,
     {
         async move {
+            enum DirectoryGuardedPrecheck<E> {
+                Directory(BucketResolveError),
+                Caller(E),
+            }
+
             let store = self
                 .checked_vector_store(identity)
                 .map_err(managed::ManagedBucketPrecheckError::Storage)?;
-            managed::mutate_managed_bucket_config_with_precheck(&store, identity, mutation, precheck)
-                .await
-                .map_err(|error| match error {
-                    managed::ManagedBucketPrecheckError::Precheck(error) => managed::ManagedBucketPrecheckError::Precheck(error),
-                    managed::ManagedBucketPrecheckError::Storage(error) => {
-                        managed::ManagedBucketPrecheckError::Storage(error.into())
-                    }
-                })
+            let usecase = self.clone();
+            let expected = identity.clone();
+            managed::mutate_managed_bucket_config_with_precheck(&store, identity, mutation, move |metadata| {
+                let caller_fut = precheck(metadata);
+                async move {
+                    usecase
+                        .verify_committed_vector_bucket_directory_handle(&expected)
+                        .await
+                        .map_err(DirectoryGuardedPrecheck::Directory)?;
+                    caller_fut.await.map_err(DirectoryGuardedPrecheck::Caller)
+                }
+            })
+            .await
+            .map_err(|error| match error {
+                managed::ManagedBucketPrecheckError::Precheck(DirectoryGuardedPrecheck::Directory(error)) => {
+                    managed::ManagedBucketPrecheckError::Storage(error)
+                }
+                managed::ManagedBucketPrecheckError::Precheck(DirectoryGuardedPrecheck::Caller(error)) => {
+                    managed::ManagedBucketPrecheckError::Precheck(error)
+                }
+                managed::ManagedBucketPrecheckError::Storage(error) => managed::ManagedBucketPrecheckError::Storage(error.into()),
+            })
         }
         .boxed()
     }
@@ -926,8 +1363,228 @@ impl DefaultBucketUsecase {
         .boxed()
     }
 
-    /// Returns current validated snapshots for an already-authorized Vector list request.
-    /// Later resource operations must reacquire their protection and resolve current authorization.
+    /// Point-resolve the committed Vector bucket handle at `public_name` for
+    /// `ListVectorBuckets` continuation anchor identity verification without
+    /// scanning physical or directory buckets.
+    pub(crate) fn resolve_listed_vector_bucket_anchor<'a>(
+        &'a self,
+        account: &'a AccountNamespaceId,
+        region: &'a str,
+        public_name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<BucketHandle>, BucketResolveError>> {
+        async move {
+            self.validate_managed_bucket_deployment(account, region)?;
+            if !crate::table_catalog::is_valid_vector_bucket_public_name(public_name) {
+                return Err(BucketIdentityError::InvalidPublicName.into());
+            }
+            let name = BucketPublicName::try_new(public_name.to_owned())?;
+            let (_, store, backend) = self.vector_catalog_backend()?;
+            for _attempt in 0..2 {
+                let Some(snapshot) = crate::table_catalog::resolve_committed_vector_bucket(&backend, account, region, &name)
+                    .await
+                    .map_err(StorageError::other)?
+                else {
+                    return Ok(None);
+                };
+                let handle = snapshot.bucket_handle().clone();
+                let storage_id = handle.storage_bucket_id().as_str();
+                let raw_meta = match managed::get_bucket_metadata(&store, storage_id).await {
+                    Ok(meta) => meta,
+                    Err(err) if is_managed_bucket_absent_error(&err) => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                if raw_meta.is_uncommitted_vector_creation_intent()? {
+                    return Ok(None);
+                }
+                let guard =
+                    match acquire_managed_bucket_incarnation_fence_checked(&store, storage_id, handle.incarnation().as_uuid())
+                        .await
+                    {
+                        Ok(guard) => guard,
+                        Err(err) if is_managed_bucket_absent_error(&err) => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                match self.read_managed_bucket_metadata(&handle, &guard).await {
+                    Ok(_) => {}
+                    Err(BucketResolveError::Storage(err)) if is_managed_bucket_absent_error(&err) => continue,
+                    Err(err) => return Err(err),
+                }
+                let Some(latest) = crate::table_catalog::resolve_committed_vector_bucket(&backend, account, region, &name)
+                    .await
+                    .map_err(StorageError::other)?
+                else {
+                    return Ok(None);
+                };
+                if latest.bucket_handle() == &handle {
+                    return Ok(Some(handle));
+                }
+            }
+            Ok(None)
+        }
+        .boxed()
+    }
+
+    /// Read one bounded page of committed Vector buckets directly from the ordered
+    /// Catalog Vector Bucket Directory starting at `prefix` / `start_after`,
+    /// without enumerating physical S3 or system buckets.
+    pub(crate) fn list_vector_buckets_page<'a>(
+        &'a self,
+        account: &'a AccountNamespaceId,
+        region: &'a str,
+        prefix: Option<&'a str>,
+        start_after: Option<&'a str>,
+        max_results: usize,
+    ) -> BoxFuture<'a, Result<VectorBucketListPage, BucketResolveError>> {
+        async move {
+            self.validate_managed_bucket_deployment(account, region)?;
+            let (_, store, backend) = self.vector_catalog_backend()?;
+            let target_count = max_results
+                .checked_add(1)
+                .ok_or_else(|| StorageError::other("Vector bucket page size overflow"))?;
+            let mut entries = Vec::with_capacity(target_count.min(64));
+            let mut cursor = start_after.map(str::to_owned);
+            let mut stats = VectorBucketListStats::default();
+
+            if max_results == 0 {
+                #[cfg(test)]
+                record_vector_bucket_list_stats(stats);
+                return Ok(VectorBucketListPage {
+                    entries,
+                    has_more: false,
+                    stats,
+                });
+            }
+
+            while entries.len() < target_count {
+                let needed = std::num::NonZeroUsize::new(target_count - entries.len()).unwrap_or(std::num::NonZeroUsize::MIN);
+                let raw_page = crate::table_catalog::list_committed_vector_buckets_raw_page(
+                    &backend,
+                    account,
+                    region,
+                    prefix,
+                    cursor.as_deref(),
+                    needed,
+                )
+                .await
+                .map_err(StorageError::other)?;
+                stats.catalog_list_pages += raw_page.stats.catalog_list_pages;
+                stats.catalog_keys_listed += raw_page.stats.catalog_keys_listed;
+                stats.catalog_records_read += raw_page.stats.catalog_records_read;
+
+                #[cfg(test)]
+                {
+                    let hook = LIST_MANAGED_BUCKETS_PAUSE_HOOK
+                        .lock()
+                        .expect("list managed buckets hook")
+                        .clone();
+                    if let Some(hook) = hook {
+                        hook().await;
+                    }
+                }
+
+                for initial in raw_page.entries {
+                    if entries.len() >= target_count {
+                        break;
+                    }
+                    let public_name = initial.bucket_handle().public_name().clone();
+                    let mut candidate = Some(initial);
+                    for attempt in 0..2 {
+                        let current = match candidate.take() {
+                            Some(current) if attempt == 0 => current,
+                            _ => {
+                                stats.catalog_records_read += 1;
+                                let Some(reloaded) = crate::table_catalog::resolve_committed_vector_bucket(
+                                    &backend,
+                                    account,
+                                    region,
+                                    &public_name,
+                                )
+                                .await
+                                .map_err(StorageError::other)?
+                                else {
+                                    break;
+                                };
+                                reloaded
+                            }
+                        };
+                        let handle = current.bucket_handle().clone();
+                        let storage_id = handle.storage_bucket_id().as_str();
+                        stats.physical_bucket_metadata_reads += 1;
+                        let raw_meta = match managed::get_bucket_metadata(&store, storage_id).await {
+                            Ok(meta) => meta,
+                            Err(err) if is_managed_bucket_absent_error(&err) => continue,
+                            Err(err) => return Err(err.into()),
+                        };
+                        if raw_meta.is_uncommitted_vector_creation_intent()? {
+                            break;
+                        }
+                        if raw_meta.bucket_kind()? != BucketKind::Vector {
+                            return Err(BucketResolveError::KindMismatch);
+                        }
+                        let guard = match acquire_managed_bucket_incarnation_fence_checked(
+                            &store,
+                            storage_id,
+                            handle.incarnation().as_uuid(),
+                        )
+                        .await
+                        {
+                            Ok(guard) => guard,
+                            Err(err) if is_managed_bucket_absent_error(&err) => continue,
+                            Err(err) => return Err(err.into()),
+                        };
+                        match self.read_managed_bucket_metadata(&handle, &guard).await {
+                            Ok(_) => {}
+                            Err(BucketResolveError::Storage(err)) if is_managed_bucket_absent_error(&err) => continue,
+                            Err(err) => return Err(err),
+                        }
+                        stats.catalog_records_read += 1;
+                        let Some(latest) =
+                            crate::table_catalog::resolve_committed_vector_bucket(&backend, account, region, &public_name)
+                                .await
+                                .map_err(StorageError::other)?
+                        else {
+                            break;
+                        };
+                        if latest.bucket_handle() != &handle {
+                            candidate = Some(latest);
+                            continue;
+                        }
+                        let created = latest.created_at().map_err(StorageError::other)?;
+                        entries.push(ListedVectorBucketSummary { handle, created });
+                        break;
+                    }
+                }
+
+                if entries.len() >= target_count || !raw_page.is_truncated {
+                    break;
+                }
+                let Some(last_key) = raw_page.last_key_name else {
+                    break;
+                };
+                if cursor.as_deref() == Some(last_key.as_str()) {
+                    return Err(StorageError::other("Vector bucket directory pagination cursor did not advance").into());
+                }
+                cursor = Some(last_key);
+            }
+
+            let has_more = entries.len() > max_results;
+            if has_more {
+                entries.truncate(max_results);
+            }
+            #[cfg(test)]
+            record_vector_bucket_list_stats(stats);
+            Ok(VectorBucketListPage {
+                entries,
+                has_more,
+                stats,
+            })
+        }
+        .boxed()
+    }
+
+    /// Returns current validated snapshots for committed Vector buckets by walking
+    /// the ordered Catalog Vector Bucket Directory rather than enumerating physical buckets.
+    #[cfg(test)]
     pub(crate) fn list_managed_buckets<'a>(
         &'a self,
         account: &'a AccountNamespaceId,
@@ -935,67 +1592,35 @@ impl DefaultBucketUsecase {
     ) -> BoxFuture<'a, Result<ManagedBucketSnapshotList, BucketResolveError>> {
         async move {
             self.validate_managed_bucket_deployment(account, region)?;
-            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
-            let buckets = store
-                .list_bucket(&BucketOptions {
-                    no_metadata: true,
-                    ..Default::default()
-                })
-                .await?;
-            #[cfg(test)]
-            {
-                let hook = LIST_MANAGED_BUCKETS_PAUSE_HOOK
-                    .lock()
-                    .expect("list managed buckets hook")
-                    .clone();
-                if let Some(hook) = hook {
-                    hook().await;
-                }
-            }
             let mut snapshots = Vec::new();
-            for bucket in buckets {
-                if !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
-                    continue;
-                }
-                let mut observed = None;
-                for _attempt in 0..2 {
-                    let metadata = match managed::get_bucket_metadata(&store, &bucket.name).await {
-                        Ok(metadata) => metadata,
-                        Err(error) if is_managed_bucket_absent_error(&error) => break,
-                        Err(error) => return Err(error.into()),
-                    };
-                    if metadata.is_uncommitted_vector_creation_intent()? {
-                        break;
-                    }
-                    if metadata.bucket_kind()? != BucketKind::Vector {
-                        break;
-                    }
-                    let identity = metadata.bucket_handle(account, region)?;
-                    let guard = match acquire_managed_bucket_incarnation_fence_checked(
-                        &store,
-                        &bucket.name,
-                        identity.incarnation().as_uuid(),
-                    )
-                    .await
-                    {
+            let mut after: Option<String> = None;
+            loop {
+                let page = self
+                    .list_vector_buckets_page(account, region, None, after.as_deref(), 500)
+                    .await?;
+                let last = page
+                    .entries
+                    .last()
+                    .map(|entry| entry.handle.public_name().as_str().to_owned());
+                for item in page.entries {
+                    let guard = match self.acquire_active_vector_bucket_guard(&item.handle).await {
                         Ok(guard) => guard,
-                        Err(error) if is_managed_bucket_absent_error(&error) => continue,
-                        Err(error) => return Err(error.into()),
+                        Err(BucketResolveError::MissingIdentity) => continue,
+                        Err(BucketResolveError::Storage(err)) if is_managed_bucket_absent_error(&err) => continue,
+                        Err(err) => return Err(err),
                     };
-                    match self.read_managed_bucket_metadata(&identity, &guard).await {
-                        Ok(snapshot) => {
-                            observed = Some((identity, snapshot));
-                            break;
-                        }
-                        Err(BucketResolveError::Storage(error)) if is_managed_bucket_absent_error(&error) => continue,
-                        Err(error) => return Err(error),
-                    }
+                    let snapshot = match self.read_managed_bucket_metadata(&item.handle, &guard).await {
+                        Ok(snapshot) => snapshot,
+                        Err(BucketResolveError::Storage(err)) if is_managed_bucket_absent_error(&err) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    snapshots.push((item.handle, snapshot));
                 }
-                if let Some(entry) = observed {
-                    snapshots.push(entry);
+                if !page.has_more {
+                    break;
                 }
+                after = last;
             }
-            snapshots.sort_by(|left, right| left.0.public_name().as_str().cmp(right.0.public_name().as_str()));
             Ok(snapshots)
         }
         .boxed()
@@ -2109,13 +2734,21 @@ mod tests {
     }
 
     #[test]
-    fn vector_storage_id_uses_versioned_length_prefixed_identity() {
+    fn vector_bucket_handle_allocation_assigns_distinct_physical_ids_and_incarnations() {
         let account = AccountNamespaceId::empty();
         let public_name = BucketPublicName::try_new("my-vectors".into()).expect("public name");
-        let id = vector_storage_bucket_id(&account, "us-east-1", &public_name).expect("storage identity");
-        assert_eq!(id.as_str(), "rustfs-v-5116163f2a2e3c469d61cc3623014d1bf542342a26548465");
-        assert_eq!(id.as_str().len(), 57);
-        assert_ne!(id, vector_storage_bucket_id(&account, "us-west-2", &public_name).expect("other region"));
+        let first = crate::table_catalog::allocate_vector_bucket_handle(account.clone(), "us-east-1".into(), public_name.clone())
+            .expect("first allocated handle");
+        let second = crate::table_catalog::allocate_vector_bucket_handle(account, "us-east-1".into(), public_name)
+            .expect("second allocated handle");
+        assert!(managed::BucketMetadata::is_canonical_vector_storage_bucket_id(
+            first.storage_bucket_id().as_str()
+        ));
+        assert!(managed::BucketMetadata::is_canonical_vector_storage_bucket_id(
+            second.storage_bucket_id().as_str()
+        ));
+        assert_ne!(first.storage_bucket_id(), second.storage_bucket_id());
+        assert_ne!(first.incarnation(), second.incarnation());
     }
 
     #[tokio::test]
@@ -2199,16 +2832,8 @@ mod tests {
             .expect("SSE configuration");
         let name = BucketPublicName::try_new(format!("created-{}", uuid::Uuid::new_v4().simple())).expect("name");
         let account = AccountNamespaceId::empty();
-        let storage_id = vector_storage_bucket_id(&account, access.bucket().region(), &name).expect("storage name");
-        let identity = BucketHandle::try_from_parts(
-            BucketKind::Vector,
-            account,
-            access.bucket().region().into(),
-            name,
-            storage_id,
-            BucketIncarnation::try_new(uuid::Uuid::new_v4()).expect("incarnation"),
-        )
-        .expect("identity");
+        let identity = crate::table_catalog::allocate_vector_bucket_handle(account, access.bucket().region().into(), name)
+            .expect("identity");
         for _ in 0..2 {
             assert_eq!(
                 usecase
@@ -2409,19 +3034,15 @@ mod tests {
     #[serial_test::serial]
     async fn managed_bucket_list_returns_only_validated_vector_snapshots() {
         use crate::app::object::ManagedEncryption;
-        use crate::app::storage_api::managed::BucketIncarnation;
         let (request, access, store, _reset) =
             crate::app::object::managed_request_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
         let usecase = DefaultBucketUsecase::with_context(request.server_context().unwrap().installed_app_context());
         let first = access.bucket();
         let public_name = BucketPublicName::try_new(format!("aaa-vector-{}", uuid::Uuid::new_v4().simple())).unwrap();
-        let second = BucketHandle::try_from_parts(
-            BucketKind::Vector,
+        let second = crate::table_catalog::allocate_vector_bucket_handle(
             first.account_namespace_id().clone(),
             first.region().to_owned(),
             public_name.clone(),
-            vector_storage_bucket_id(first.account_namespace_id(), first.region(), &public_name).unwrap(),
-            BucketIncarnation::try_new(uuid::Uuid::new_v4()).unwrap(),
         )
         .unwrap();
         usecase

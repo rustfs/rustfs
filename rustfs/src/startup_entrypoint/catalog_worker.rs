@@ -10,8 +10,8 @@ use crate::app::{RequestEnvelope, RequestHead, object::ManagedEncryption};
 use crate::server::ExternalRequestContextLayer;
 use crate::startup_services::{ManagedLanceObjects, managed_lance_objects};
 use crate::storage_api::startup::services::{
-    AccountNamespaceId, BucketHandle, BucketIncarnation, BucketKind, BucketPublicName, ECStore, MakeBucketOptions,
-    ManagedObjectAccess, ManagedObjectOperation, ManagedTableId, ReqInfo, RequestContext, ServerContextSlot, make_managed_bucket,
+    AccountNamespaceId, BucketHandle, BucketKind, BucketPublicName, ECStore, MakeBucketOptions, ManagedObjectAccess,
+    ManagedObjectOperation, ManagedTableId, ReqInfo, RequestContext, ServerContextSlot, make_managed_bucket,
 };
 use crate::storage_api::table::RUSTFS_META_BUCKET;
 use crate::table_catalog::test_support::catalog_write_faults::{
@@ -1646,18 +1646,18 @@ impl Worker {
                     .region()
                     .map(|region| region.to_string())
                     .unwrap_or_else(|| "us-east-1".into());
-                let bucket = BucketHandle::try_from_parts(
-                    BucketKind::Vector,
-                    account.clone(),
-                    region.clone(),
-                    name.clone(),
-                    crate::app::bucket_usecase::vector_storage_bucket_id(&account, &region, &name).map_err(invalid)?,
-                    BucketIncarnation::try_new(Uuid::new_v4()).map_err(invalid)?,
-                )
-                .map_err(invalid)?;
-                make_managed_bucket(&self.store, &bucket, &encryption.xml()?, &[], &MakeBucketOptions::default())
-                    .await
-                    .map_err(invalid)?;
+                let bucket = if let Some(app) = self.server_ctx.installed_app_context() {
+                    crate::app::bucket_usecase::DefaultBucketUsecase::with_context(Some(app))
+                        .create_vector_bucket(&account, &region, &name, encryption.xml()?, Vec::new())
+                        .await
+                        .map_err(invalid)?
+                } else {
+                    let bucket = crate::table_catalog::allocate_vector_bucket_handle(account, region, name).map_err(invalid)?;
+                    make_managed_bucket(&self.store, &bucket, &encryption.xml()?, &[], &MakeBucketOptions::default())
+                        .await
+                        .map_err(invalid)?;
+                    bucket
+                };
                 let identity = Identity {
                     bucket: VectorBucketBindingV1::from_handle(&bucket)?,
                     table_id: Uuid::new_v4().to_string(),

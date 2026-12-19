@@ -124,6 +124,11 @@ impl IndexRequest<'_> {
             if resource.vector_bucket() != Some(bucket) {
                 return Err(denied());
             }
+            self.owner
+                .buckets()
+                .verify_committed_vector_bucket_directory_handle(bucket)
+                .await
+                .map_err(bucket_error)?;
             let snapshot = self
                 .owner
                 .buckets()
@@ -194,7 +199,7 @@ impl VectorRequestAccess for IndexRequest<'_> {
             Arc::new(
                 self.owner
                     .buckets()
-                    .acquire_bucket_handle_guard(self.bucket())
+                    .acquire_active_vector_bucket_guard(self.bucket())
                     .await
                     .map_err(bucket_error)?,
             )
@@ -214,7 +219,7 @@ impl VectorRequestAccess for IndexRequest<'_> {
         let lifecycle = self
             .owner
             .buckets()
-            .acquire_bucket_handle_guard(bucket)
+            .acquire_active_vector_bucket_guard(bucket)
             .await
             .map_err(bucket_error)?;
         let snapshot = self

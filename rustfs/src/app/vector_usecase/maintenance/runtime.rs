@@ -80,7 +80,11 @@ fn admitted_runtime<'a>(
 ) -> BoxFuture<'a, Result<Option<CatalogBackgroundTask>, VectorMaintenanceExecutionError>> {
     async move {
         let mut config = VectorMaintenanceRuntimeConfig::from_server_config(&snapshot)?.with_env_overrides()?;
-        if super::super::s3vectors_enabled_from_env() || config.enabled {
+        let s3vectors_enabled = super::super::s3vectors_enabled_from_env();
+        if s3vectors_enabled {
+            recover_vector_bucket_directory_on_startup(&app).await;
+        }
+        if s3vectors_enabled || config.enabled {
             config.text_build_requests = Some(server.text_build_requests.clone());
         } else {
             return Ok(None);
@@ -89,6 +93,38 @@ fn admitted_runtime<'a>(
         spawn_vector_maintenance(config, server, backend, context, node_admission, cancellation).map_err(Into::into)
     }
     .boxed()
+}
+
+async fn recover_vector_bucket_directory_on_startup(app: &Arc<AppContext>) {
+    let region = app
+        .region()
+        .get()
+        .map(|region| region.to_string())
+        .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned());
+    let single_node_restart = app.object_store().instance_endpoints().is_some_and(|pools| {
+        !pools.as_ref().is_empty()
+            && pools
+                .as_ref()
+                .iter()
+                .all(|pool| pool.endpoints.as_ref().iter().all(|endpoint| endpoint.is_local))
+    });
+    let usecase = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(Some(app.clone()));
+    if let Err(error) = usecase
+        .recover_vector_bucket_directory(
+            &crate::app::storage_api::managed::AccountNamespaceId::empty(),
+            &region,
+            single_node_restart,
+        )
+        .await
+    {
+        tracing::warn!(
+            event = EVENT_VECTOR_MAINTENANCE_ADMISSION,
+            component = LOG_COMPONENT,
+            subsystem = LOG_SUBSYSTEM,
+            error = %error,
+            "Vector bucket directory startup recovery sweep encountered an error"
+        );
+    }
 }
 
 async fn execution_context(

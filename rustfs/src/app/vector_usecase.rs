@@ -217,7 +217,7 @@ impl DefaultVectorUsecase {
         async move {
             let request = verified.request();
             let bucket_name = handle.public_name().as_str();
-            let guard = match usecase.acquire_bucket_handle_guard(handle).await {
+            let guard = match usecase.acquire_active_vector_bucket_guard(handle).await {
                 Ok(guard) => guard,
                 Err(error) => {
                     let mapped = bucket_error(error);
@@ -337,6 +337,13 @@ impl DefaultVectorUsecase {
                                 }
                             };
                             let guard = operation.lifecycle_guard().map_err(catalog_error)?;
+                            if let Err(error) = usecase.verify_committed_vector_bucket_directory_handle(&handle).await {
+                                let mapped = bucket_error(error);
+                                if mapped.code() == ErrorCode::NotFound {
+                                    self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
+                                }
+                                return Err(mapped);
+                            }
                             let snapshot = match usecase.read_managed_bucket_metadata(&handle, &guard).await {
                                 Ok(snapshot) => snapshot,
                                 Err(error) => {
@@ -365,7 +372,7 @@ impl DefaultVectorUsecase {
                             catalog = Some(store);
                         }
                         RequestTarget::Bucket(_) | RequestTarget::NewIndex { .. } => {
-                            let guard = match usecase.acquire_bucket_handle_guard(&handle).await {
+                            let guard = match usecase.acquire_active_vector_bucket_guard(&handle).await {
                                 Ok(guard) => guard,
                                 Err(error) => {
                                     let mapped = bucket_error(error);
@@ -715,6 +722,9 @@ fn bucket_error(error: crate::app::bucket_usecase::BucketResolveError) -> Protoc
         E::MissingIdentity => ProtocolError::new(ErrorCode::NotFound, "Vector bucket does not exist"),
         E::CapabilityUnavailable => unavailable(),
         E::Storage(error) => {
+            if crate::storage_api::error::is_unreadable_config_error(&error) {
+                return ProtocolError::new(ErrorCode::InternalServer, "Vector operation failed");
+            }
             if let crate::app::storage_api::vector_usecase::StorageError::Io(context) = &error
                 && let Some(catalog) = context
                     .get_ref()
