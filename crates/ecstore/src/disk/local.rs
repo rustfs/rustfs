@@ -13673,10 +13673,9 @@ impl LocalDisk {
             .await;
         }
 
-        // With the delete log on, DeleteObjects keys take the fused fast path
-        // of DeleteObject (one version, no generation guard), so they log too.
-        if self.delete_log.is_some()
-            && expected_current.is_none()
+        // Reuse DeleteObject's preparation and receipt for one version per
+        // key. Guarded deletes must compare the generation before staging.
+        if expected_current.is_none()
             && let [fi] = fis
             && let Some(rollback_dir) = opts.old_data_dir
             && let Some(()) = self

@@ -4239,9 +4239,10 @@ impl LocalDisk {
                     let old_data_path = old_dir
                         .map(|uuid| (uuid.to_string(), file_path.join(uuid.to_string())))
                         .filter(|(_, p)| old_data_dir_state.unwrap_or_else(|| p.is_dir()));
-                    if barrier && let Err(err) = os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref()) {
-                        let _ = std::fs::remove_dir_all(&destination);
-                        return Err(err);
+                    if barrier {
+                        // The rename is visible even if its sync fails. Keep the
+                        // prepared journal and backup for rollback in that case.
+                        os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref())?;
                     }
                     #[cfg(all(test, unix))]
                     fused_prepare_checkpoint::run(&file_path);
@@ -12363,17 +12364,31 @@ mod tests {
         };
         let tx = Uuid::new_v4();
         let keys = ["batch/k0", "batch/k1", "batch/k2", "batch/k3"];
+        let mut groups = Vec::new();
         for key in keys {
             let root = disk.io_get_object_path("recovery", key).expect("object path");
             fs::create_dir_all(&root).await.expect("create object dir");
             fs::write(root.join(STORAGE_FORMAT_FILE), &bytes).await.expect("seed xl.meta");
-            assert_eq!(
-                disk.try_fused_recoverable_delete_version("recovery", key, &info, &opts, tx, None)
-                    .await
-                    .expect("prepare batch key"),
-                Some(())
-            );
+            groups.push(FileInfoVersions {
+                name: key.to_owned(),
+                versions: vec![FileInfo {
+                    name: key.to_owned(),
+                    ..request()
+                }],
+                ..Default::default()
+            });
         }
+        let errors = disk
+            .delete_versions_recoverable(
+                "recovery",
+                groups,
+                DeleteOptions {
+                    old_data_dir: Some(tx),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(errors, vec![None; keys.len()]);
 
         let pub_items: Vec<_> = keys
             .iter()
@@ -12389,6 +12404,7 @@ mod tests {
             .expect("batch publish");
         assert!(!pub_outcome.work_limit_exceeded);
         assert_eq!(pub_outcome.results.len(), keys.len());
+        assert_eq!(budget.remaining(), 1024, "prepared receipts must avoid rescanning every key");
 
         let mut finish_items = Vec::with_capacity(keys.len());
         let mut states = Vec::with_capacity(keys.len());
