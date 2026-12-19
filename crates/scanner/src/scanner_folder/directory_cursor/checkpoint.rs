@@ -344,9 +344,7 @@ impl DirectoryCheckpoint {
     // totals. Validate the old receipt before binding it to the mixed plan.
     pub(in crate::scanner_folder) fn downgrade_after_mutation(mut self, old: &DataUsageCacheInfo) -> Option<Self> {
         let manifest = self.bound_manifest(old)?;
-        let mut progress = old.scan_progress?;
-        progress.started_plan = progress.requested_plan.unverified_after_mutation();
-        self.scope.progress = progress;
+        self.scope.progress = old.scan_progress?.downgrade_after_mutation(old.scan_mutation_origin);
         self.digest = self.checksum(manifest)?;
         Some(self)
     }

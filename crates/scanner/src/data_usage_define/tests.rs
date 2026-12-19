@@ -4200,6 +4200,28 @@ fn scan_frontier_receipt_binds_nested_debt_outside_raw_lexical_prefix() {
 }
 
 #[test]
+fn live_mutation_origin_only_recognizes_the_matching_downgrade() {
+    let original = DataUsageScanProgress {
+        started_plan: TEST_PLAN_DIGEST,
+        requested_plan: DataUsageScanPlanDigest([42; 32]),
+    };
+    let downgraded = original.downgrade_after_mutation(None);
+    assert_eq!(downgraded.started_plan, TEST_PLAN_DIGEST.unverified_after_mutation());
+    assert_eq!(downgraded.requested_plan, original.requested_plan);
+    assert_eq!(original.downgrade_after_mutation(Some(original.requested_plan)), downgraded);
+    let next = DataUsageScanProgress {
+        requested_plan: DataUsageScanPlanDigest([43; 32]),
+        ..downgraded
+    };
+    assert_eq!(next.downgrade_after_mutation(Some(TEST_PLAN_DIGEST)), next);
+    let legacy = DataUsageScanProgress {
+        requested_plan: TEST_PLAN_DIGEST,
+        ..downgraded
+    };
+    assert_eq!(legacy.downgrade_after_mutation(None), legacy);
+}
+
+#[test]
 fn durable_progress_rejects_reset_regression_and_uncommitted_discovery() {
     let identity = DataUsageScanIdentity {
         version: 1,

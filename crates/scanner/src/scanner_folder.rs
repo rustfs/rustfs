@@ -617,6 +617,7 @@ fn force_compact_limit_for_sweep(interrupted: bool) -> usize {
 }
 
 fn clear_sweep_position(info: &mut DataUsageCacheInfo) {
+    info.scan_mutation_origin = None;
     info.scan_resume_after = None;
     info.scan_checkpoint = None;
     info.scan_raw_enumeration_cursor = None;
@@ -3200,12 +3201,13 @@ impl FolderScanner {
                     );
                     // Bind the downgrade to the existing plan before a parent acknowledges
                     // this child. Older readers also reject a mixed sweep for certification.
-                    let Some(progress) = &mut self.new_cache.info.scan_progress else {
+                    let Some(progress) = self.old_cache.info.scan_progress else {
                         return Err(ScannerError::Io(err));
                     };
-                    let unverified = progress.requested_plan.unverified_after_mutation();
-                    if progress.started_plan != unverified {
-                        progress.started_plan = unverified;
+                    let downgraded = progress.downgrade_after_mutation(self.old_cache.info.scan_mutation_origin);
+                    if self.new_cache.info.scan_progress != Some(downgraded) {
+                        self.new_cache.info.scan_progress = Some(downgraded);
+                        self.new_cache.info.scan_mutation_origin = Some(progress.started_plan);
                         self.new_cache.info.scan_source_trees.clear();
                     }
                     listing.abandoned_children.clear();

@@ -1857,12 +1857,11 @@ mod live_mutation {
         cache
     }
 
-    fn resume(cache: &mut DataUsageCache) {
+    fn resume(cache: &mut DataUsageCache, cycle: u64, plan: crate::DataUsageScanPlanDigest) {
         let identity = cache.info.scan_identity.expect("fixture identity");
         let source = cache.info.source.expect("fixture source");
-        let plan = crate::DataUsageScanPlanDigest([31; 32]);
         assert_eq!(
-            cache.prepare_bucket_checkpoint("bucket", 1, 0, source, plan, identity),
+            cache.prepare_bucket_checkpoint("bucket", cycle, 0, source, plan, identity),
             crate::data_usage_define::DataUsageCachePrepareOutcome::Reused
         );
         crate::scanner_io::bind_usage_watch_to_checkpoint(cache, None, plan);
@@ -1871,23 +1870,29 @@ mod live_mutation {
     #[tokio::test]
     #[serial]
     async fn mutated_prefix_stays_uncertified_across_replica_handoff_and_compacted_resume() {
+        check_mutated_prefix(1, crate::DataUsageScanPlanDigest([31; 32])).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn cross_cycle_mutation_preserves_durable_progress_under_a_new_requested_plan() {
+        check_mutated_prefix(2, crate::DataUsageScanPlanDigest([42; 32])).await;
+    }
+
+    async fn check_mutated_prefix(cycle: u64, plan: crate::DataUsageScanPlanDigest) {
         for compacted in [false, true] {
             let width = if compacted { 5 } else { usize::MAX };
             super::super::super::TEST_FORCE_COMPACTION_WIDTH
-                .scope(width, check_resumed_prefix(compacted))
+                .scope(width, check_resumed_prefix(compacted, cycle, plan))
                 .await;
         }
     }
 
-    async fn check_resumed_prefix(compacted: bool) {
+    async fn check_resumed_prefix(compacted: bool, cycle: u64, plan: crate::DataUsageScanPlanDigest) {
         let temp = tempfile::tempdir().expect("fixture");
         let root = temp.path().join("disk");
         let cache = fixture(&root).await;
-        for n in 0..10 {
-            let key = format!("aaa/obj-{n:04}");
-            let data = metadata_for_object_version("bucket", &key, Some(Uuid::from_u128(100 + n)));
-            write_test_object_metadata_bytes(&root, "bucket", &key, &data).await;
-        }
+        populate_first_prefix(&root).await;
         // Interrupt enumeration inside the first prefix so it owns a directory stamp.
         let first = scan_one_restart_round(
             &root,
@@ -1900,7 +1905,11 @@ mod live_mutation {
         .await;
         assert!(!first.finished);
         let mut cache = first.outcome;
-        resume(&mut cache);
+        let started = cache.info.scan_progress.expect("initial plan").started_plan;
+        resume(&mut cache, cycle, plan);
+        let resumed = cache.info.scan_progress.expect("resumed plan");
+        assert_eq!((resumed.started_plan, resumed.requested_plan), (started, plan));
+        assert_eq!(started != plan, cycle != 1);
         assert!(cache.raw_enumeration_page_index_for_parent("bucket/aaa").is_some());
         let before = cache.durable_scan_progress();
 
@@ -1939,9 +1948,15 @@ mod live_mutation {
             panic!("expected a budget checkpoint after the mutation");
         };
         let mut cache = DataUsageCache::unmarshal(&partial.marshal_msg().expect("save checkpoint")).expect("reload checkpoint");
-        assert!(cache.durable_scan_progress().advanced_from(&before));
+        assert!(
+            cache.durable_scan_progress().advanced_from(&before),
+            "lost durable progress on cycle {cycle}, compacted={compacted}"
+        );
         assert!(cache.completed_bucket_observation().is_none());
         let progress = cache.info.scan_progress.expect("saved sweep");
+        assert_eq!(progress.started_plan, started.unverified_after_mutation());
+        assert_eq!(cache.info.scan_mutation_origin, Some(started));
+        assert_eq!(progress.requested_plan, plan);
         assert_ne!(progress.started_plan, progress.requested_plan);
         let mut saw_periodic = false;
         while let Ok(periodic) = rx.try_recv() {
@@ -1955,6 +1970,7 @@ mod live_mutation {
                     .any(|d| d.covers_bound_path(&periodic.info, "bucket/aaa"))
             {
                 assert_eq!(periodic.info.scan_progress, Some(progress));
+                assert_eq!(periodic.info.scan_mutation_origin, Some(started));
                 saw_periodic = true;
             }
         }
@@ -1980,13 +1996,14 @@ mod live_mutation {
             cache.info.scan_directory_work.clear();
             let original = cache.info.scan_directory_source.clone().expect("original source");
             seed_flat_bucket(&peer, 4).await;
-            resume(&mut cache);
+            populate_first_prefix(&peer).await;
+            resume(&mut cache, cycle, plan);
             let switched = scan_one_replica_round(
                 &peer,
                 Some(&root),
                 cache,
                 ScannerCycleBudgetConfig {
-                    max_entries: Some(2),
+                    max_entries: Some(12),
                     ..Default::default()
                 },
             )
@@ -1995,17 +2012,68 @@ mod live_mutation {
             cache = switched.outcome;
             assert!(cache.info.scan_source_trees.contains_key(&original));
             assert_eq!(cache.info.scan_progress, Some(progress));
+            resume(&mut cache, cycle, plan);
+            let peer_before = cache.durable_scan_progress();
+            let peer_result = BEFORE_VERIFY_CURRENT_HOOK
+                .scope(
+                    std::cell::RefCell::new(Some(("bucket/aaa".to_owned(), insert_after_eof(&peer, "aaa/late")))),
+                    scan_one_replica_round(
+                        &peer,
+                        Some(&root),
+                        cache,
+                        ScannerCycleBudgetConfig {
+                            max_objects: Some(12),
+                            ..Default::default()
+                        },
+                    ),
+                )
+                .await;
+            assert!(!peer_result.finished);
+            cache = peer_result.outcome;
+            assert!(
+                cache.info.scan_source_trees.contains_key(&original),
+                "a second mutation discarded the parked replica"
+            );
+            assert!(cache.durable_scan_progress().advanced_from(&peer_before));
+            assert_eq!(cache.info.scan_progress, Some(progress));
         }
-        resume(&mut cache);
+        resume(&mut cache, cycle, plan);
+        if compacted && started != plan {
+            // Without a producer watch, a changed request restarts a compacted
+            // walk at its pivot. Only membership survives that restart.
+            assert!(cache.info.scan_directory_work.iter().any(DirectoryCheckpoint::is_circular));
+            assert!(
+                cache
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .all(|d| d.progress(&cache.info).is_none())
+            );
+            let recount = scan_one_restart_round(&root, cache, Default::default()).await;
+            assert!(recount.finished && recount.outcome.info.snapshot_complete);
+            assert!(recount.outcome.info.scan_mutation_origin.is_none());
+            assert_eq!(recount.outcome.checked_flatten("bucket").expect("recounted root").objects, 15);
+            assert!(recount.outcome.completed_bucket_observation().is_none());
+            return;
+        }
         let tail = scan_one_replica_round(&root, (!compacted).then_some(peer.as_path()), cache, Default::default()).await;
         assert!(!tail.finished && !tail.outcome.info.snapshot_complete);
         let mut cache = tail.outcome;
         assert_eq!(cache.completed_bucket_observation().expect("mixed observation").entry.objects, 14);
         assert!(!cache.has_scan_position());
-        resume(&mut cache);
+        assert!(cache.info.scan_mutation_origin.is_none());
+        resume(&mut cache, cycle, plan);
         let clean = scan_one_restart_round(&root, cache, Default::default()).await;
         assert!(clean.finished && clean.outcome.info.snapshot_complete);
         assert_eq!(clean.outcome.checked_flatten("bucket").expect("clean root").objects, 15);
         assert!(clean.outcome.completed_bucket_observation().is_none());
+    }
+
+    async fn populate_first_prefix(root: &std::path::Path) {
+        for n in 0..10 {
+            let key = format!("aaa/obj-{n:04}");
+            let data = metadata_for_object_version("bucket", &key, Some(Uuid::from_u128(100 + n)));
+            write_test_object_metadata_bytes(root, "bucket", &key, &data).await;
+        }
     }
 }

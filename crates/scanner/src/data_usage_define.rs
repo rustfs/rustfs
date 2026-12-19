@@ -557,6 +557,22 @@ pub struct DataUsageScanProgress {
     pub requested_plan: DataUsageScanPlanDigest,
 }
 
+impl DataUsageScanProgress {
+    /// Derive both the active sweep and its receipts from the plan on entry.
+    /// The requested plan can change across cycles while this walk continues.
+    pub(crate) fn downgrade_after_mutation(mut self, origin: Option<DataUsageScanPlanDigest>) -> Self {
+        // A second change may arrive on another replica under a newer request.
+        // Only a matching origin can identify an already downgraded sweep.
+        if origin.is_some_and(|plan| plan.unverified_after_mutation() == self.started_plan)
+            || self.requested_plan.unverified_after_mutation() == self.started_plan
+        {
+            return self;
+        }
+        self.started_plan = self.started_plan.unverified_after_mutation();
+        self
+    }
+}
+
 impl Serialize for DataUsageScanProgress {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(2))?;
@@ -1168,6 +1184,10 @@ pub struct DataUsageCacheInfo {
     /// Original accepted-frontier measurement time; absent on legacy checkpoints.
     #[serde(default)]
     pub scan_coverage_measured_at: Option<u64>,
+    /// Original plan for recognizing repeated directory mutations across requests.
+    /// Older readers can ignore this hint: the mixed plan still prevents certification.
+    #[serde(default)]
+    pub scan_mutation_origin: Option<DataUsageScanPlanDigest>,
 }
 
 impl Serialize for DataUsageCacheInfo {
@@ -1189,6 +1209,7 @@ impl Serialize for DataUsageCacheInfo {
             + usize::from(self.scan_usage_watch.is_some())
             + usize::from(self.scan_coverage_receipt.is_some())
             + usize::from(self.scan_coverage_measured_at.is_some())
+            + usize::from(self.scan_mutation_origin.is_some())
             + usize::from(self.scan_coverage_digest.is_some())
             + usize::from(self.tier_registry_generation.is_some())
             + usize::from(!self.size_reconciliation.is_empty())
@@ -1294,6 +1315,9 @@ impl Serialize for DataUsageCacheInfo {
         }
         if !self.scan_bucket_value_origins.is_empty() {
             state.serialize_entry("scan_bucket_value_origins", &self.scan_bucket_value_origins)?;
+        }
+        if let Some(origin) = self.scan_mutation_origin {
+            state.serialize_entry("scan_mutation_origin", &origin)?;
         }
         state.end()
     }
@@ -1695,6 +1719,7 @@ impl DataUsageCache {
                 started_plan: checkpoint_plan_digest,
                 requested_plan: checkpoint_plan_digest,
             });
+            self.info.scan_mutation_origin = None;
             self.info.scan_resume_after = None;
             self.info.scan_checkpoint = None;
             self.info.scan_raw_enumeration_cursor = None;
