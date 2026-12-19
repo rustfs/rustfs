@@ -39,17 +39,20 @@ pub enum CrashPoint {
     MultipartBeforeCommitRename,
     /// Multipart commit: after `rename_data` succeeds, before stale part cleanup (post-commit).
     MultipartAfterCommitBeforeCleanup,
+    /// Durable append: after bytes are written to the segment file, before the file sync.
+    AppendAfterWriteBeforeFsync,
 }
 
 impl CrashPoint {
     /// Return every crash point variant in canonical order for exhaustive matrix testing.
-    pub const ALL: [CrashPoint; 6] = [
+    pub const ALL: [CrashPoint; 7] = [
         CrashPoint::RenameAfterDataRename,
         CrashPoint::RenameAfterBackupBeforeMetaCommit,
         CrashPoint::RenameAfterMetaCommit,
         CrashPoint::MetaWriteAfterTmpBeforeRename,
         CrashPoint::MultipartBeforeCommitRename,
         CrashPoint::MultipartAfterCommitBeforeCleanup,
+        CrashPoint::AppendAfterWriteBeforeFsync,
     ];
 }
 

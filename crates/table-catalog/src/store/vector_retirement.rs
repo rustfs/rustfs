@@ -1340,9 +1340,16 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         continue;
                     };
                     let job = decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&stored.data)?;
-                    for attempt in 1..=job.policy.max_attempts {
-                        for stage in job.kind().engine_stages() {
-                            if let Ok(stage_id) = vector_maintenance_stage_commit_id(*job.job_id(), attempt, stage) {
+                    if job.kind == VectorMaintenanceKind::TextBuild {
+                        // An unfinished attempt still needs its receipt for recovery.
+                        // Completed results protect the stages they reference below.
+                        if job.attempt > 0 && job.finished_at.is_none() {
+                            failed_logs.remove(job.stage_commit_id("text-build")?.as_str());
+                        }
+                    } else {
+                        for attempt in 1..=job.policy.max_attempts {
+                            for stage in job.kind().engine_stages() {
+                                let stage_id = vector_maintenance_stage_commit_id(*job.job_id(), attempt, stage)?;
                                 failed_logs.remove(stage_id.as_str());
                             }
                         }
@@ -1743,10 +1750,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let mut published = Vec::new();
             for stage in &recovery.stages {
                 stage.validate()?;
-                if stage.commit_id
-                    != vector_maintenance_stage_commit_id(original.job.job_id, original.job.attempt, &stage.stage)?.as_str()
-                    || stage.expected_head != expected
-                {
+                if stage.commit_id != original.job.stage_commit_id(&stage.stage)?.as_str() || stage.expected_head != expected {
                     return Err(TableCatalogStoreError::Conflict("recovery stage identity or predecessor changed".into()));
                 }
                 let matching = logs.iter().filter(|log| log.commit_id == stage.commit_id).collect::<Vec<_>>();
@@ -1881,6 +1885,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     job_id: original.job.job_id,
                     recorded_by_job_id: lease.job_id,
                     attempt: original.job.attempt,
+                    text_retry_generation: original.job.text_retry_generation,
                     resource: original.job.resource.clone(),
                     finished_at: next.updated_at.clone(),
                     effect,

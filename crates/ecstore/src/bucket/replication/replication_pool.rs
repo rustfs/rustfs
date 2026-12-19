@@ -4149,7 +4149,7 @@ pub(crate) fn queue_replication_heal_internal(
         }
 
         // Without a configuration or targets there is nothing to replicate —
-        // except a version purge the bucket still owes: its stored decision names
+        // except a version purge the bucket still owes: its purge state names
         // the targets, and the delete worker settles the ones no longer
         // configured as abandoned (rustfs/backlog#2340).
         if (rcfg.config.is_none() || rcfg.remotes.is_none()) && !owes_version_purge(&oi) {
@@ -7862,6 +7862,9 @@ mod tests {
         assert_eq!(retained.object, entry.object);
         assert_eq!(retained.version_id, entry.version_id);
         assert_eq!(retained.target_arns, entry.target_arns);
+        tokio::time::timeout(Duration::from_secs(1), pool.mrf_replay_notify.notified())
+            .await
+            .expect("a retained startup replay must wake the runtime retry loop before its periodic interval");
     }
 
     #[tokio::test]
@@ -8318,6 +8321,61 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), notified)
             .await
             .expect("ReplicationPoolTrait::notify_mrf_replay must wake mrf_replay_notify");
+    }
+
+    #[tokio::test]
+    async fn mrf_persister_notifies_only_after_successful_flush() {
+        temp_env::async_with_vars([("RUSTFS_REPL_MRF_FLUSH_INTERVAL_MS", Some("10"))], async {
+            let shared = empty_resync_shared_state();
+            shared.fail_next_write.store(true, Ordering::SeqCst);
+            shared.block_next_write.store(true, Ordering::SeqCst);
+            let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("mrf-flush-notify", shared.clone()))).await;
+            pool.start_mrf_persister().await;
+            pool.mrf_save_tx
+                .send(MrfReplicateEntry {
+                    bucket: "mrf-flush-notify".to_string(),
+                    object: "retry-after-commit".to_string(),
+                    op: MrfOpKind::Object,
+                    ..Default::default()
+                })
+                .await
+                .expect("failure should enter the persister");
+
+            // The first write failed; the retry stops before committing any bytes.
+            tokio::time::timeout(Duration::from_secs(2), shared.write_started.notified())
+                .await
+                .expect("retry should block at the persistence boundary");
+            let notified = pool.mrf_replay_notify.notified();
+            tokio::pin!(notified);
+            assert!(
+                futures::poll!(notified.as_mut()).is_pending(),
+                "a failed or still-uncommitted flush must not wake replay"
+            );
+            assert!(shared.data.lock().expect("test data lock should not be poisoned").is_empty());
+
+            shared.allow_write.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), notified)
+                .await
+                .expect("committed entries must wake replay without waiting for its periodic interval");
+            let data = shared.data.lock().expect("test data lock should not be poisoned").clone();
+            let entries = decode_mrf_file(&data).expect("the notified journal must contain committed work");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].object, "retry-after-commit");
+            let handle = pool
+                .task_handles
+                .lock()
+                .await
+                .pop()
+                .expect("persister task should be tracked");
+            handle.abort();
+            assert!(
+                handle
+                    .await
+                    .expect_err("persister should stop on cancellation")
+                    .is_cancelled()
+            );
+        })
+        .await;
     }
 
     #[tokio::test]

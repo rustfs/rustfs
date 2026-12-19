@@ -190,6 +190,7 @@ fn heal_deleted_object_replication_info(roi: &ReplicateObjectInfo) -> DeletedObj
         bucket: roi.bucket.clone(),
         op_type: ReplicationType::Heal,
         event_type: REPLICATE_HEAL_DELETE.to_string(),
+        heal_target_arns: roi.dsc.replicate_target_arns(),
         ..Default::default()
     }
 }

@@ -158,7 +158,7 @@ async fn assert_unreadable_lifecycle_is_retained(corrupt: fn(&mut Value)) {
     let before = durable_files(&env.disk_paths);
     assert!(before.iter().any(Option::is_some), "fixture must contain actual committed files");
     assert!(
-        read_replay_source(config.journal_max_bytes, config.journal_max_bytes * 4)
+        read_replay_source(config.journal_max_bytes, config.journal_max_bytes * 4, config.admission_log_enabled)
             .await
             .is_err(),
         "an unreadable companion must not be treated as an absent legacy companion"

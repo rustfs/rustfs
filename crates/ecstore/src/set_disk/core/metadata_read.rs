@@ -18,7 +18,8 @@
 #[cfg(test)]
 use super::io_primitives::{disk_call_counters, rename_fanout_barrier};
 use super::metadata_quorum::{
-    MetadataDiskObservation, MetadataQuorumAccumulator, is_metadata_fanout_ignored_error, metadata_early_stop_candidate_matches,
+    MetadataAbsenceTally, MetadataDiskObservation, MetadataQuorumAccumulator, is_metadata_fanout_ignored_error,
+    metadata_early_stop_candidate_matches,
 };
 use crate::diagnostics::get::{
     GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_BODY_VERIFY, GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_DELETED,
@@ -26,10 +27,10 @@ use crate::diagnostics::get::{
     GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_NOT_INLINE, GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_PART_SHAPE,
     GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_REMOTE, GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_SIZE,
     GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_TRANSFORMED, GET_METADATA_EARLY_STOP_REASON_INSUFFICIENT_QUORUM,
-    GET_METADATA_EARLY_STOP_REASON_UNSAFE_REQUEST, GET_METADATA_RESPONSE_CORRUPT, GET_METADATA_RESPONSE_DISK_NOT_FOUND,
-    GET_METADATA_RESPONSE_ERROR, GET_METADATA_RESPONSE_IGNORED, GET_METADATA_RESPONSE_NOT_FOUND, GET_METADATA_RESPONSE_TIMEOUT,
-    GET_METADATA_RESPONSE_VALID, GET_METADATA_RESPONSE_VERSION_NOT_FOUND, GET_OBJECT_PATH_INTERNAL_META,
-    GET_OBJECT_PATH_LEGACY_DUPLEX,
+    GET_METADATA_EARLY_STOP_REASON_NOT_FOUND, GET_METADATA_EARLY_STOP_REASON_UNSAFE_REQUEST, GET_METADATA_RESPONSE_CORRUPT,
+    GET_METADATA_RESPONSE_DISK_NOT_FOUND, GET_METADATA_RESPONSE_ERROR, GET_METADATA_RESPONSE_IGNORED,
+    GET_METADATA_RESPONSE_NOT_FOUND, GET_METADATA_RESPONSE_TIMEOUT, GET_METADATA_RESPONSE_VALID,
+    GET_METADATA_RESPONSE_VERSION_NOT_FOUND, GET_OBJECT_PATH_INTERNAL_META, GET_OBJECT_PATH_LEGACY_DUPLEX,
 };
 use crate::disk::disk_store::get_drive_metadata_timeout;
 use crate::disk::{
@@ -884,7 +885,7 @@ const BOUNDED_FANOUT_MULTI_PENDING_HEDGE_DELAY: Duration = Duration::from_millis
 /// Post-quorum straggler grace once all disks have been queried and a valid,
 /// conflict-free read quorum has already been observed. Prevents hung drives
 /// from pinning GET latency to the full 5s drive metadata timeout.
-const METADATA_POST_QUORUM_STRAGGLER_GRACE: Duration = Duration::from_millis(250);
+pub(in crate::set_disk) const METADATA_POST_QUORUM_STRAGGLER_GRACE: Duration = Duration::from_millis(250);
 /// Post-quorum straggler grace for non-healing full-wait metadata reads
 /// once a verified, conflict-free write/read quorum has already replied.
 const FULL_WAIT_POST_QUORUM_STRAGGLER_GRACE: Duration = Duration::from_millis(350);
@@ -1016,6 +1017,7 @@ impl SetDisks {
             true,
             0,
             false,
+            false,
         )
         .await
     }
@@ -1046,14 +1048,19 @@ impl SetDisks {
             caller_allows_early_stop,
             default_parity_count,
             false,
+            false,
         )
         .await
     }
 
+    /// The metadata fan-out behind an object lookup (`get_object_fileinfo*`).
+    ///
+    /// With `allow_absence_cutoff` it stops waiting for slower drives once a
+    /// strict majority reports the key absent (see `MetadataAbsenceTally`).
+    /// Only callers that report that not-found answer unchanged may set it.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::set_disk) async fn read_metadata_for_get_object(
+    pub(in crate::set_disk) async fn read_metadata_for_object_lookup(
         disks: &[Option<DiskStore>],
-        org_bucket: &str,
         bucket: &str,
         object: &str,
         version_id: &str,
@@ -1061,10 +1068,12 @@ impl SetDisks {
         incl_free_versions: bool,
         caller_allows_early_stop: bool,
         default_parity_count: usize,
+        allow_coalescing: bool,
+        allow_absence_cutoff: bool,
     ) -> disk::error::Result<MetadataReadResult> {
         Self::read_metadata_inner(
             disks,
-            org_bucket,
+            "",
             bucket,
             object,
             version_id,
@@ -1074,7 +1083,8 @@ impl SetDisks {
             true,
             caller_allows_early_stop,
             default_parity_count,
-            true,
+            allow_coalescing,
+            allow_absence_cutoff,
         )
         .await
     }
@@ -1104,6 +1114,8 @@ impl SetDisks {
             true,
             false,
             false,
+            0,
+            false,
         )
         .await
     }
@@ -1127,6 +1139,11 @@ impl SetDisks {
         caller_allows_early_stop: bool,
         default_parity_count: usize,
         allow_coalescing: bool,
+        // Stop waiting once the not-found answer is decided. Only callers that
+        // report that answer unchanged may set this; absence proofs that need
+        // every drive (versioned PUT heads, clean-absence checks, replication
+        // proxy fallbacks) keep waiting.
+        allow_absence_cutoff: bool,
     ) -> disk::error::Result<MetadataReadResult> {
         let early_stop_enabled =
             caller_allows_early_stop && observe && (is_get_metadata_early_stop_enabled() || is_version_early_stop_enabled());
@@ -1145,6 +1162,7 @@ impl SetDisks {
                 non_inline_data_read_early_stop_allowed(read_data, bucket, object),
                 default_parity_count,
                 allow_coalescing,
+                allow_absence_cutoff,
             )
             .await;
         }
@@ -1169,6 +1187,8 @@ impl SetDisks {
             observe,
             allow_coalescing,
             true,
+            default_parity_count,
+            allow_absence_cutoff,
         )
         .await
     }
@@ -1186,6 +1206,8 @@ impl SetDisks {
         observe: bool,
         allow_coalescing: bool,
         allow_straggler_cutoff: bool,
+        default_parity_count: usize,
+        allow_absence_cutoff: bool,
     ) -> disk::error::Result<MetadataReadResult> {
         let timing_enabled = observe && rustfs_io_metrics::get_stage_metrics_enabled();
         let fanout_start = timing_enabled.then(Instant::now);
@@ -1262,6 +1284,7 @@ impl SetDisks {
         // replied. Late-refresh recovery explicitly opts out so omitted slower
         // disks can still be discovered after a partial layout fails data quorum.
         let bound_stragglers = !healing && !incl_free_versions && allow_straggler_cutoff;
+        let mut absence_decided = false;
         if bound_stragglers {
             use futures::stream::{FuturesUnordered, StreamExt};
 
@@ -1278,6 +1301,7 @@ impl SetDisks {
             let mut matching_votes = 0usize;
             let mut conflicting = false;
             let mut required_quorum: Option<usize> = None;
+            let mut absence = MetadataAbsenceTally::default();
             let grace_sleep = None;
             tokio::pin!(grace_sleep);
 
@@ -1334,6 +1358,7 @@ impl SetDisks {
                             if let Some(observations) = &mut observations {
                                 observations.push(MetadataFanoutObservation::from_error(&e, elapsed));
                             }
+                            absence.observe(&e);
                             slots[index].result = Some(Err(e));
                         }
                     },
@@ -1343,6 +1368,17 @@ impl SetDisks {
                         }
                         slots[index].result = Some(Err(DiskError::Unexpected));
                     }
+                }
+                if allow_absence_cutoff
+                    && !pending.is_empty()
+                    && absence.is_decided(disks.len(), default_parity_count, !version_id.is_empty())
+                {
+                    // The slower drives cannot change the not-found answer.
+                    // Their slots stay unanswered: legacy readers see them as
+                    // unavailable (Timeout), but they are not recorded as
+                    // stalled stragglers below.
+                    absence_decided = true;
+                    break;
                 }
                 if grace_sleep.is_none()
                     && !conflicting
@@ -1355,7 +1391,10 @@ impl SetDisks {
             // Dropping remaining `AbortOnDropJoinHandle`s aborts hung tasks.
             drop(pending);
             for slot in &mut slots {
+                // An absence cutoff cancels the tail without a grace window,
+                // so a drive still running then is not a stalled straggler.
                 if slot.result.is_none()
+                    && !absence_decided
                     && let Some(Some(disk)) = disks.get(slot.disk_index)
                     && let Disk::Remote(remote) = disk.as_ref()
                 {
@@ -1397,6 +1436,16 @@ impl SetDisks {
         });
         let cancelled = slots.iter().filter(|slot| slot.result.is_none()).count();
         if observe {
+            if absence_decided {
+                // Count the cutoff like the early-stop fan-out's, so unlocked
+                // pool lookups show up beside locked reads.
+                let metrics_path = metadata_metrics_path(bucket);
+                rustfs_io_metrics::record_get_object_metadata_early_stop_hit(
+                    metrics_path,
+                    GET_METADATA_EARLY_STOP_REASON_NOT_FOUND,
+                );
+                rustfs_io_metrics::record_get_object_metadata_early_stop_saved_responses(metrics_path, cancelled);
+            }
             rustfs_io_metrics::record_get_object_metadata_fanout_lifecycle(
                 metadata_metrics_path(bucket),
                 scheduled_count,
@@ -1426,6 +1475,7 @@ impl SetDisks {
         allow_non_inline_data_read_early_stop: bool,
         default_parity_count: usize,
         allow_coalescing: bool,
+        allow_absence_cutoff: bool,
     ) -> disk::error::Result<MetadataReadResult> {
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let fanout_start = stage_metrics_enabled.then(Instant::now);
@@ -1435,6 +1485,7 @@ impl SetDisks {
         let mut observations = Vec::with_capacity(disks.len());
         let mut accumulator =
             MetadataQuorumAccumulator::new(disks.len(), default_parity_count, true).with_requested_version_id(version_id);
+        let mut absence = MetadataAbsenceTally::default();
         let opts = ReadOptions {
             incl_free_versions,
             read_data,
@@ -1715,6 +1766,7 @@ impl SetDisks {
                     }
                     Err(err) => {
                         observations.push(MetadataFanoutObservation::from_error(&err, elapsed));
+                        absence.observe(&err);
                         slots[index].result = Some(Err(err));
                         accumulator.observe(&slots[index]);
                     }
@@ -1733,6 +1785,44 @@ impl SetDisks {
                         accumulator.observe(&slots[index]);
                     }
                 }
+            }
+
+            // Unanswered drives, dispatched or not, cannot change a decided
+            // not-found answer; stop instead of waiting out the straggler grace.
+            let unanswered = disks.len().saturating_sub(observations.len());
+            if allow_absence_cutoff
+                && unanswered > 0
+                && absence.is_decided(disks.len(), default_parity_count, !version_id.is_empty())
+            {
+                join_set.abort_all();
+                rustfs_io_metrics::record_get_object_metadata_early_stop_hit(
+                    metrics_path,
+                    GET_METADATA_EARLY_STOP_REASON_NOT_FOUND,
+                );
+                rustfs_io_metrics::record_get_object_metadata_early_stop_saved_responses(metrics_path, unanswered);
+                let mut cancelled_count = 0usize;
+                while let Some(join_result) = join_set.join_next_with_id().await {
+                    if matches!(join_result, Err(join_error) if join_error.is_cancelled()) {
+                        cancelled_count = cancelled_count.saturating_add(1);
+                    }
+                }
+                rustfs_io_metrics::record_get_object_metadata_fanout_lifecycle(
+                    metrics_path,
+                    scheduled_count,
+                    scheduled_count.saturating_sub(cancelled_count),
+                    cancelled_count,
+                );
+                let diagnostics =
+                    MetadataFanoutDiagnostics::new(fanout_start.map_or(Duration::ZERO, |s| s.elapsed()), observations);
+                return Ok(MetadataReadResult {
+                    // Unanswered drives stay unavailable to legacy readers, as
+                    // after a valid-quorum grace.
+                    quorum_grace_elapsed: true,
+                    slots,
+                    diagnostics,
+                    condition_stopped: false,
+                    verified_inline_body: None,
+                });
             }
 
             if (!force_full_wait || read_condition_active)

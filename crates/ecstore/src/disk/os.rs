@@ -719,6 +719,35 @@ pub(crate) fn fsync_directory_handle_std(dir: &Path, opened: Option<&std::fs::Fi
     Ok(())
 }
 
+/// Fsync every directory in a pinned directory guard from the deepest component
+/// up to the existing base, making each newly created child entry durable.
+#[cfg(unix)]
+pub(crate) fn fsync_directory_guard_std(guard: &ExistingBaseDirectoryGuard, dir_path: &Path, base_dir: &Path) -> io::Result<()> {
+    use std::os::fd::AsFd;
+    let relative = existing_base_directory_suffix(dir_path, base_dir)?;
+    let mut paths = Vec::with_capacity(guard.len());
+    let mut current = base_dir.to_path_buf();
+    paths.push(current.clone());
+    for component in relative.components() {
+        match component {
+            Component::Normal(component) => {
+                current.push(component);
+                paths.push(current.clone());
+            }
+            Component::CurDir => {}
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid directory guard path")),
+        }
+    }
+    if guard.len() != paths.len() {
+        return Err(io::Error::other("directory guard path mismatch"));
+    }
+    for (directory, path) in guard.iter().zip(paths.iter()).rev() {
+        let opened = std::fs::File::from(directory.as_fd().try_clone_to_owned()?);
+        fsync_directory_handle_std(path, Some(&opened))?;
+    }
+    Ok(())
+}
+
 /// Open an existing file to read it and flush it. Windows flushes only a
 /// handle with write access, so the file is opened read-write there; other
 /// platforms keep the read-only open that `sync_all` already accepts.
@@ -6937,6 +6966,17 @@ impl PublicationRoot {
         }
         #[cfg(not(target_os = "linux"))]
         std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path)
+    }
+
+    pub(crate) fn open_append(&self, path: &Path) -> io::Result<std::fs::File> {
+        record_native_publication(path);
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{Mode, OFlags};
+            self.open_relative(path, OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY, Mode::from_raw_mode(0o666))
+        }
+        #[cfg(not(target_os = "linux"))]
+        std::fs::OpenOptions::new().create(true).append(true).open(path)
     }
 
     pub(crate) fn create_truncate_with_parent(&self, path: &Path) -> io::Result<(std::fs::File, Option<std::fs::File>)> {

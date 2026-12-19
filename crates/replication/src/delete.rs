@@ -33,15 +33,30 @@ pub struct DeletedObjectReplicationInfo {
     pub op_type: ReplicationType,
     pub reset_id: String,
     pub target_arn: String,
+    /// The targets a scanner heal decided this delete still has to reach.
+    /// Empty for every other producer.
+    pub heal_target_arns: Vec<String>,
 }
 
 impl DeletedObjectReplicationInfo {
+    /// The targets this work item is for.
+    ///
+    /// A live delete, a journal replay and a replica delete carry a
+    /// replication state written for exactly the targets they were admitted
+    /// to, so its keys are their admission. A scanner heal instead reads the
+    /// version's whole per-target status history from disk and decides anew
+    /// against the current configuration. That history is not its admission:
+    /// limiting a heal to it would never deliver a delete to a target that
+    /// replaced the one it was recorded for. A heal therefore names its
+    /// targets itself.
     pub fn admitted_target_arns(&self) -> Vec<String> {
         if !self.target_arn.is_empty() {
             return vec![self.target_arn.clone()];
         }
 
-        let mut target_arns = if !self.delete_object.force_delete_target_arns.is_empty() {
+        let mut target_arns = if !self.heal_target_arns.is_empty() {
+            self.heal_target_arns.clone()
+        } else if !self.delete_object.force_delete_target_arns.is_empty() {
             self.delete_object.force_delete_target_arns.clone()
         } else {
             self.delete_object
@@ -309,6 +324,47 @@ mod tests {
         ReplicationWorkerOperation, VersionPurgeStatusType,
     };
     use uuid::Uuid;
+
+    fn delete_with_recorded_status(arn: &str) -> DeletedObjectReplicationInfo {
+        DeletedObjectReplicationInfo {
+            bucket: "bucket".to_string(),
+            op_type: ReplicationType::Heal,
+            delete_object: DeletedObject {
+                object_name: "object".to_string(),
+                delete_marker: true,
+                delete_marker_version_id: Some(Uuid::new_v4()),
+                replication_state: Some(ReplicationState {
+                    targets: HashMap::from([(arn.to_string(), ReplicationStatusType::Failed)]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_heal_names_its_own_targets_instead_of_the_recorded_ones() {
+        let mut heal = delete_with_recorded_status("arn:removed");
+        heal.heal_target_arns = vec!["arn:replacement".to_string(), "arn:added".to_string()];
+
+        assert_eq!(heal.admitted_target_arns(), ["arn:added", "arn:replacement"]);
+        assert_eq!(heal.to_mrf_entry().target_arns, ["arn:added", "arn:replacement"]);
+    }
+
+    #[test]
+    fn a_delete_without_heal_targets_is_admitted_to_its_recorded_ones() {
+        assert_eq!(delete_with_recorded_status("arn:recorded").admitted_target_arns(), ["arn:recorded"]);
+    }
+
+    #[test]
+    fn a_resync_target_outranks_heal_targets() {
+        let mut resync = delete_with_recorded_status("arn:recorded");
+        resync.heal_target_arns = vec!["arn:healed".to_string()];
+        resync.target_arn = "arn:resynced".to_string();
+
+        assert_eq!(resync.admitted_target_arns(), ["arn:resynced"]);
+    }
 
     #[test]
     fn deleted_object_replication_info_encodes_delete_mrf_entry() {

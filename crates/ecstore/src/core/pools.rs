@@ -3804,6 +3804,10 @@ fn resolve_decommission_preflight_heal_result<T>(bucket: &str, result: Result<T>
         // heal instead of waiting; the refusal crosses the disk layer as
         // `TooManyOpenFiles`. Keep it retryable so the start answers 503.
         Error::SlowDown | Error::TooManyOpenFiles => Error::SlowDown,
+        // A bucket heal that resolves to remove mode takes the bucket lifecycle
+        // writer; contention on it or a lost lock quorum is transient too.
+        Error::Lock(rustfs_lock::error::LockError::Timeout { .. } | rustfs_lock::error::LockError::AlreadyLocked { .. })
+        | Error::NamespaceLockQuorumUnavailable { .. } => Error::SlowDown,
         err => Error::other(format!("decommission preflight heal failed for bucket {bucket}: {err}")),
     })
 }
@@ -39727,7 +39731,22 @@ mod pools_tests {
 
     #[test]
     fn test_resolve_decommission_preflight_heal_result_keeps_busy_gate_retryable() {
-        for busy in [Error::SlowDown, Error::TooManyOpenFiles] {
+        for busy in [
+            Error::SlowDown,
+            Error::TooManyOpenFiles,
+            Error::Lock(rustfs_lock::error::LockError::timeout(
+                "bucket-a/lifecycle",
+                std::time::Duration::from_secs(5),
+            )),
+            Error::Lock(rustfs_lock::error::LockError::already_locked("bucket-a/lifecycle", "peer")),
+            Error::NamespaceLockQuorumUnavailable {
+                mode: "bucket_heal_lifecycle_write",
+                bucket: "bucket-a".to_string(),
+                object: "lifecycle".to_string(),
+                required: 1,
+                achieved: 0,
+            },
+        ] {
             let err = resolve_decommission_preflight_heal_result::<()>("bucket-a", Err(busy))
                 .expect_err("a refused heal must fail the start");
             assert_eq!(err, Error::SlowDown);

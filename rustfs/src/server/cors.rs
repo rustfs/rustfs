@@ -45,15 +45,19 @@ pub(crate) struct CorsRequest {
     pub(crate) origin: Option<http::HeaderValue>,
     pub(crate) requested_method: Option<http::HeaderValue>,
     pub(crate) requested_headers: Option<http::HeaderValue>,
+    pub(crate) repeated_requested_headers: bool,
     pub(crate) credentialed: bool,
 }
 
 impl CorsRequest {
     pub(crate) fn from_headers(headers: &http::HeaderMap) -> Self {
+        let mut values = headers.get_all(request::ACCESS_CONTROL_REQUEST_HEADERS).iter();
+        let requested_headers = values.next().cloned();
         Self {
             origin: headers.get(standard::ORIGIN).cloned(),
             requested_method: headers.get(request::ACCESS_CONTROL_REQUEST_METHOD).cloned(),
-            requested_headers: headers.get(request::ACCESS_CONTROL_REQUEST_HEADERS).cloned(),
+            requested_headers,
+            repeated_requested_headers: values.next().is_some(),
             credentialed: headers.contains_key(http::header::AUTHORIZATION)
                 || headers.contains_key(http::header::COOKIE)
                 || headers.contains_key("x-amz-security-token")

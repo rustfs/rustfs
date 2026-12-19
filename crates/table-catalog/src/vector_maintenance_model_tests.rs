@@ -65,6 +65,7 @@ const JOB: &str = r####"{
   "last_update_sha256": "e030db8b46e8f5abfaa72bf5a6fc13e1d8e9a6d04f278556deed6cade4e3491a",
   "state": "QUEUED",
   "attempt": 0,
+  "text_retry_generation": 0,
   "lease": null,
   "created_at": "2026-11-22T00:00:00.000000000Z",
   "updated_at": "2026-11-22T00:00:00.000000000Z",
@@ -77,11 +78,22 @@ const JOB: &str = r####"{
 #[test]
 fn maintenance_record_requires_explicit_null_and_rejects_unknown_fields() {
     let original: serde_json::Value = serde_json::from_str(JOB).unwrap();
-    for field in ["lease", "next_retry_at", "result_ref", "initiator_ref"] {
+    for field in [
+        "lease",
+        "next_retry_at",
+        "result_ref",
+        "initiator_ref",
+        "text_retry_generation",
+    ] {
         let mut value = original.clone();
         value.as_object_mut().unwrap().remove(field);
         assert!(decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&serde_json::to_vec(&value).unwrap()).is_err());
     }
+    let mut invalid_generation = original.clone();
+    invalid_generation["text_retry_generation"] = serde_json::json!(1);
+    assert!(
+        decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&serde_json::to_vec(&invalid_generation).unwrap()).is_err()
+    );
     let mut value = original;
     value["unknown"] = serde_json::json!(true);
     assert!(decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&serde_json::to_vec(&value).unwrap()).is_err());

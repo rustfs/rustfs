@@ -2328,29 +2328,7 @@ pub(crate) async fn signed_request(
     body: Option<Vec<u8>>,
     content_type: Option<&str>,
 ) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
-    let uri = url.parse::<http::Uri>()?;
-    let authority = uri.authority().ok_or("request URL missing authority")?.to_string();
-    let mut request = http::Request::builder().method(method.clone()).uri(uri);
-    request = request.header(HOST, authority);
-    request = request.header("x-amz-content-sha256", UNSIGNED_PAYLOAD);
-    if let Some(content_type) = content_type {
-        request = request.header(CONTENT_TYPE, content_type);
-    }
-
-    let content_len = body.as_ref().map(|body| body.len() as i64).unwrap_or_default();
-    let signed = sign_v4(request.body(Body::empty())?, content_len, access_key, secret_key, "", "us-east-1");
-
-    let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes())?;
-    let client = local_http_client();
-    let mut request_builder = client.request(reqwest_method, url);
-    for (name, value) in signed.headers() {
-        request_builder = request_builder.header(name, value);
-    }
-    if let Some(body) = body {
-        request_builder = request_builder.body(body);
-    }
-
-    Ok(request_builder.send().await?)
+    signed_request_with_client(&local_http_client(), method, url, access_key, secret_key, body, content_type).await
 }
 
 /// Like [`signed_request`], but uses a caller-supplied `reqwest::Client`
@@ -2366,11 +2344,20 @@ pub(crate) async fn signed_request_with_client(
 ) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
     let uri = url.parse::<http::Uri>()?;
     let authority = uri.authority().ok_or("request URL missing authority")?.to_string();
+    let bucket_config = method == http::Method::PUT
+        && content_type == Some("application/xml")
+        && matches!(uri.query(), Some("replication" | "versioning"));
     let mut request = http::Request::builder().method(method.clone()).uri(uri);
     request = request.header(HOST, authority);
     request = request.header("x-amz-content-sha256", UNSIGNED_PAYLOAD);
     if let Some(content_type) = content_type {
         request = request.header(CONTENT_TYPE, content_type);
+    }
+
+    if bucket_config && let Some(bytes) = body.as_deref() {
+        use md5::{Digest, Md5};
+
+        request = request.header("content-md5", base64_simd::STANDARD.encode_to_string(Md5::digest(bytes)));
     }
 
     let content_len = body.as_ref().map(|body| body.len() as i64).unwrap_or_default();

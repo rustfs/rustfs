@@ -748,7 +748,7 @@ fn deferred_history_cas_cannot_install_an_abandoned_receipt() {
             assert!(matches!(worker.complete().await, EcstoreConditionalFileUpdate::Mismatch));
         }
         let limit = runtime.config.journal_max_bytes;
-        let replay = read_replay_source(limit, limit.saturating_mul(4))
+        let replay = read_replay_source(limit, limit.saturating_mul(4), runtime.config.admission_log_enabled)
             .await
             .expect("read rollback")
             .expect("checkpoint");
@@ -842,10 +842,11 @@ fn nonempty_late_commit_preserves_remaining_and_new_admissions() {
         assert_eq!(runtime.runtime_checkpoint, Some((runtime.checkpoint_owner, sequence + 1)));
         assert!(runtime.partial_writes.pending_checkpoint.is_none());
         let limit = runtime.config.journal_max_bytes;
-        let replay = crate::heal::mrf_queue::read_replay_source(limit, limit.saturating_mul(4))
-            .await
-            .expect("read successor")
-            .expect("committed successor");
+        let replay =
+            crate::heal::mrf_queue::read_replay_source(limit, limit.saturating_mul(4), runtime.config.admission_log_enabled)
+                .await
+                .expect("read successor")
+                .expect("committed successor");
         assert_eq!(replay.intents.len(), 2);
         let ids: HashSet<_> = replay.lifecycle.iter().map(|item| item.responsibility_id).collect();
         assert_eq!(ids, HashSet::from([remaining, incoming]));
@@ -908,10 +909,11 @@ fn terminal_only_late_commit_allows_the_next_durable_admission() {
         assert_eq!(runtime.runtime_checkpoint, Some((runtime.checkpoint_owner, sequence + 1)));
         assert!(!runtime.dirty);
         let limit = runtime.config.journal_max_bytes;
-        let replay = crate::heal::mrf_queue::read_replay_source(limit, limit.saturating_mul(4))
-            .await
-            .expect("read checkpoint")
-            .expect("successor");
+        let replay =
+            crate::heal::mrf_queue::read_replay_source(limit, limit.saturating_mul(4), runtime.config.admission_log_enabled)
+                .await
+                .expect("read checkpoint")
+                .expect("successor");
         assert_eq!(replay.intents.len(), 1);
         assert_eq!(replay.intents[0].object.as_ref(), "after-late-proof");
         let mut restored = ManagementHistory::default();
@@ -1096,6 +1098,13 @@ fn dispatch_lifecycle_change_is_persisted_by_the_next_flush() {
 
 #[tokio::test(start_paused = true)]
 async fn unknown_source_deleted_bucket_writer_without_fleet_proof_keeps_v1_visible_and_backed_off() {
+    // This case needs a process without a fleet proof.
+    if crate::tests::run_isolated(
+        module_path!(),
+        "unknown_source_deleted_bucket_writer_without_fleet_proof_keeps_v1_visible_and_backed_off",
+    ) {
+        return;
+    }
     let storage = Arc::new(ProbeStorage {
         lookup: Mutex::new(Lookup::Identity(None)),
         calls: AtomicUsize::new(0),
@@ -1286,12 +1295,23 @@ fn unknown_source_deleted_bucket_writer_failed_companion_keeps_owner_until_bound
 #[test]
 #[serial]
 fn unknown_source_deleted_bucket_writer_lost_result_is_resolved_by_exact_commit_readback() {
+    // Readback deliberately installs a conflicting fleet topology.
+    if crate::tests::run_isolated(
+        module_path!(),
+        "unknown_source_deleted_bucket_writer_lost_result_is_resolved_by_exact_commit_readback",
+    ) {
+        return;
+    }
     check_lifecycle_readback(false);
 }
 
 #[test]
 #[serial]
 fn lifecycle_retry_requires_the_frozen_history_before_publishing_evidence() {
+    // Readback deliberately installs a conflicting fleet topology.
+    if crate::tests::run_isolated(module_path!(), "lifecycle_retry_requires_the_frozen_history_before_publishing_evidence") {
+        return;
+    }
     check_lifecycle_readback(true);
 }
 

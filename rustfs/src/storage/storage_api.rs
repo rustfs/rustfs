@@ -97,10 +97,10 @@ pub(crate) mod contract {
     }
 
     pub(crate) mod multipart {
-        pub(crate) use super::super::storage_contracts::MultipartCompletionAuthorization;
+        pub(crate) use super::super::storage_contracts::{MultipartCompletionAuthorization, MultipartOperations};
         pub(crate) const MAX_MULTIPART_PART_NUMBER: i32 = 10000;
         #[cfg(test)]
-        pub(crate) use super::super::storage_contracts::{CompletePart, MultipartOperations, PartInfo};
+        pub(crate) use super::super::storage_contracts::{CompletePart, PartInfo};
     }
 
     pub(crate) mod object {
@@ -152,10 +152,12 @@ pub(crate) use super::sse::{
 pub(crate) mod access_consumer {
     pub(crate) use super::super::access_owned;
     pub(crate) use super::super::access_owned::bucket_core::requested_bucket_force_delete;
+    #[cfg(test)]
+    pub(crate) use super::super::access_owned::listing_multipart::authorize_get_part;
+    pub(crate) use super::super::access_owned::listing_multipart::{authorize_get_part_active, authorize_get_part_version};
     pub(crate) use super::super::access_owned::object_commit::CopySourceObject;
     pub(crate) use super::super::access_owned::object_commit::authorize_copy_object_tags;
     pub(crate) use super::super::access_owned::object_read::authorize_get_object;
-    pub(crate) use super::super::authorization::ObjectTagConditions;
     pub(crate) use super::super::authorization::{AccessMarkers, VerifiedSignature, admit_operation, resolve_req_info};
     pub(crate) use super::super::authorization::{
         AuthorizationRequest, has_bypass_governance_header, recursive_force_delete_has_authenticated_caller,
@@ -167,6 +169,7 @@ pub(crate) mod access_consumer {
         bucket_config_mutation_incarnation, load_bucket_generation_from_store, odm_read_generation, prepare_odm_read_generation,
         retained_table_data_plane_publication_guards,
     };
+    pub(crate) use super::super::authorization::{MultipartSseConditions, ObjectTagConditions};
     pub(crate) use super::super::authorization::{
         TABLE_DATA_PLANE_LIST_CURSOR_PREFIX, TableDataPlaneListAccess, TableDataPlaneListCursorPosition,
         TableDataPlanePublicationGuards,
@@ -191,7 +194,7 @@ pub(crate) mod access_consumer {
     pub(crate) use super::super::req_info::ReqInfo;
     pub(crate) use super::super::request_markers::StagedMultipartPartAuthorization;
     pub(crate) use super::super::request_markers::{
-        MultipartStagingOperation, PostObjectPolicyHeaders, PostObjectRequestMarker, RequestedCopySource,
+        MultipartSseOperation, MultipartStagingOperation, PostObjectPolicyHeaders, PostObjectRequestMarker, RequestedCopySource,
         RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
     };
     pub(crate) use super::ecstore_bucket::utils::check_object_args;
@@ -238,6 +241,9 @@ pub(crate) mod deadlock_detector_consumer {
 
 pub(crate) mod ecfs_consumer {
     pub(crate) mod contract {
+        pub(crate) mod multipart {
+            pub(crate) use super::super::super::contract::multipart::MultipartOperations;
+        }
         pub(crate) mod object {
             pub(crate) use super::super::super::contract::object::ObjectOperations;
         }
@@ -782,13 +788,13 @@ pub(crate) mod ecstore_object {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::object::GetObjectBodySource;
     pub(crate) use rustfs_ecstore::api::object::{
-        DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY,
-        EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER,
-        EcBlockSizeHintOutcome, EncryptionResolutionError, EncryptionResolutionErrorKind, GetObjectBodyCacheHook,
-        GetObjectBodyCacheHookLookup, GetObjectReadCondition, GetObjectReadMetadata, ObjectEncryptionResolver,
-        ObjectMutationHook, PrepareSelectObjectSnapshotError, PreparedGetObjectReader, ReadEncryptionMaterial,
-        ReadEncryptionMode, ReadEncryptionRequest, ReplicaTagRepairCondition, SelectObjectSnapshot, WriteCommitGuard,
-        WriteCompletion, get_object_body_cache_plaintext_len, lookup_get_object_body_cache_hook,
+        ActiveMultipartPart, CompletedMultipartObject, DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX,
+        EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER,
+        EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, EncryptionResolutionError, EncryptionResolutionErrorKind,
+        GetObjectBodyCacheHook, GetObjectBodyCacheHookLookup, GetObjectReadCondition, GetObjectReadMetadata,
+        ObjectEncryptionResolver, ObjectMutationHook, PrepareSelectObjectSnapshotError, PreparedGetObjectReader,
+        ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest, ReplicaTagRepairCondition, SelectObjectSnapshot,
+        WriteCommitGuard, WriteCompletion, get_object_body_cache_plaintext_len, lookup_get_object_body_cache_hook,
         register_get_object_body_cache_hook, register_object_mutation_hook, resolve_ec_block_size_hint,
         unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
     };
@@ -797,8 +803,9 @@ pub(crate) mod ecstore_object {
 }
 
 pub(crate) use ecstore_object::{
-    DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER,
-    EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, resolve_ec_block_size_hint,
+    ActiveMultipartPart, CompletedMultipartObject, DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX,
+    EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER,
+    EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, resolve_ec_block_size_hint,
 };
 
 #[cfg(all(test, feature = "m-compatible"))]

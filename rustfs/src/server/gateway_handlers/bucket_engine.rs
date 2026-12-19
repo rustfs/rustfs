@@ -97,6 +97,7 @@ const UNROUTED: &[&str] = &[
     dto::GetObjectLegalHold::NAME,
     dto::GetObjectRetention::NAME,
     dto::GetObjectTagging::NAME,
+    dto::GetPart::NAME,
     dto::GetObjectTorrent::NAME,
     dto::ListMultipartUploads::NAME,
     dto::ListObjectVersions::NAME,
