@@ -1306,7 +1306,7 @@ impl DeleteLog {
         self.wait_for_batch(lsn, 1)
     }
 
-    /// Let concurrently scheduled receipts share a record and extent sync.
+    /// Let concurrently scheduled intents or receipts share a record and extent sync.
     /// The width is only a hint: a sibling can fall back or be cancelled.
     pub(super) fn wait_for_batch(&self, lsn: u64, width: usize) -> io::Result<()> {
         let (target, wait) = if width > 1 {
