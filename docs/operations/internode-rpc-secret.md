@@ -48,7 +48,20 @@ A rejected file is reported by category, with the field and the position where t
 A server that takes its secret from `RUSTFS_RPC_SECRET` or from the root credentials accepts that one value only. To move a cluster onto the file without rejected calls between servers, write the value the cluster uses now as `signing` in the first file, then restart the servers one at a time with `RUSTFS_RPC_SECRET_FILE` set. The servers keep signing with the same value, and from then on the secret can be replaced through the file.
 
 - `RUSTFS_RPC_SECRET` is used after trimming, so write the trimmed value.
-- A value that the file rules reject, such as one with a space, cannot be moved this way. Neither can the secret derived from the root credentials, which has no configured value to copy. The first file then carries a new secret, and every server has to restart onto it together, as for any change of `RUSTFS_RPC_SECRET`.
+- A value that the file rules reject, such as one with a space, cannot be moved this way. The secret derived from the root credentials is not configured anywhere, so it can only be moved this way if its value is computed first. Otherwise the first file carries a new secret, and every server has to restart onto it together, as for any change of `RUSTFS_RPC_SECRET`.
+
+## Replacing the secret
+
+Every server of the cluster must run a release that reads the RPC secret file before the servers sign with different values. A replacement then takes three files. Roll each one out to every server, restarting them one at a time, before writing the next.
+
+| Step | `signing` | `accept_only` | Effect |
+|---|---|---|---|
+| 1 | old value | new value | Every server accepts the new value. |
+| 2 | new value | old value | Every server signs with the new value and still accepts the old one. |
+| 3 | new value | absent | Every server stops accepting the old value. |
+
+- Finish a step on every server before starting the next. Otherwise a server can sign with a value that another server does not accept yet, or no longer accepts.
+- Multipart recovery and abort certificates are signed with the RPC secret and stored with their upload. After step 3, a certificate signed with the old value no longer verifies. This concerns only an upload that went through a failed completion recovery or an unfinished abort before step 3 and that still exists afterwards.
 
 ## Log lines
 

@@ -140,8 +140,8 @@ pub(crate) async fn init_startup_listen_context(
         "Starting RustFS server"
     );
 
-    // Before the credentials are published, so that a rejected RPC secret file
-    // stops the start without leaving process-wide state behind.
+    // Before the root credentials are published: a rejected RPC secret file
+    // stops the start with no credentials published and no RPC secret stored.
     init_startup_rpc_secrets()?;
     init_startup_action_credentials(config)?;
     startup_runtime_sources::publish_server_port(server_port);
@@ -239,8 +239,8 @@ pub(crate) async fn init_embedded_startup_listen_context(
         ));
     }
 
-    // Before the credentials are published, so that a rejected RPC secret file
-    // stops the start without leaving process-wide state behind.
+    // Before the root credentials are published: a rejected RPC secret file
+    // stops the start with no credentials published and no RPC secret stored.
     init_startup_rpc_secrets()?;
 
     // Embedded startup tolerates already-initialized credentials so multiple

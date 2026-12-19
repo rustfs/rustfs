@@ -696,10 +696,14 @@ impl FrameAuthenticator {
     /// Copy the RPC secrets once, so a stream signs and verifies with the
     /// same values for its whole lifetime.
     fn from_rpc_secret(request_id: Uuid) -> Result<Self, ScannerError> {
-        let mut secrets = try_get_rpc_verification_tokens()
-            .map_err(|err| ScannerError::Other(format!("remote namespace scanner authentication unavailable: {err}")))?
-            .into_iter();
-        // The signing secret is always the first verification secret.
+        let secrets = try_get_rpc_verification_tokens()
+            .map_err(|err| ScannerError::Other(format!("remote namespace scanner authentication unavailable: {err}")))?;
+        Self::from_verification_secrets(request_id, secrets)
+    }
+
+    /// `secrets` lists the signing secret first; every other entry is accepted only.
+    fn from_verification_secrets(request_id: Uuid, secrets: Vec<String>) -> Result<Self, ScannerError> {
+        let mut secrets = secrets.into_iter();
         let secret = secrets
             .next()
             .ok_or_else(|| ScannerError::Other("remote namespace scanner authentication unavailable".to_string()))?;
