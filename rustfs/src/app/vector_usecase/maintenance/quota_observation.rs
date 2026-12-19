@@ -530,6 +530,93 @@ pub(super) async fn read_quota_snapshot(
 }
 
 #[cfg(test)]
+pub(crate) async fn observed_bucket_accounted_usage(
+    app: &Arc<AppContext>,
+    bucket: &crate::app::storage_api::managed::BucketHandle,
+) -> u64 {
+    let store = app.object_store();
+    let name = bucket.storage_bucket_id().as_str();
+    let incarnation = bucket.incarnation().as_uuid();
+    let identity = storage::identity_read_guard(name, incarnation, store.id)
+        .await
+        .expect("acquire bucket identity read guard");
+    let mut guards = Vec::new();
+    let metadata = storage::persisted_bucket_metadata(&store, name)
+        .await
+        .expect("read persisted bucket metadata");
+    metadata.validate_bucket_handle(bucket).expect("validate bucket handle");
+    let revision = metadata.quota_config_updated_at.unix_timestamp_nanos();
+    let quota: BucketQuota = serde_json::from_slice(&metadata.quota_config_json).expect("decode persisted bucket quota");
+    let mut snapshot = CandidateQuotaSnapshot {
+        observation_token: Uuid::new_v4(),
+        instance_id: store.id,
+        bucket: VectorBucketBindingV1::from_handle(bucket).expect("bucket binding"),
+        table_id: String::new(),
+        observed_at: OffsetDateTime::now_utc().to_string(),
+        quota_config_base64: base64_simd::STANDARD.encode_to_string(&metadata.quota_config_json),
+        quota_config_sha256: sha256(&metadata.quota_config_json),
+        quota_revision_unix_nanos: revision.to_string(),
+        protocol: quota.reservation_protocol,
+        quota_limit: quota.quota,
+        validation: true,
+        issues: Vec::new(),
+        records: Vec::new(),
+    };
+    let root = format!("config/quota-ledger/{name}.json");
+    let mut keys = Vec::new();
+    if snapshot.protocol == Some(1) {
+        let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &root).await.expect("ledger lock");
+        guards.push(lock.get_read_lock(storage::lock_timeout()).await.expect("ledger read"));
+        keys.push(root);
+    } else {
+        let allocator = format!("{root}.allocator.{incarnation}.{revision}.json");
+        let lock = store
+            .new_ns_lock(RUSTFS_META_BUCKET, &allocator)
+            .await
+            .expect("allocator lock");
+        guards.push(lock.get_write_lock(storage::lock_timeout()).await.expect("allocator write"));
+        keys.push(allocator);
+        for index in 0..SHARD_COUNT {
+            let key = format!("{root}.shards/{incarnation}/{revision}.{index:02}.json");
+            let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &key).await.expect("shard lock");
+            guards.push(lock.get_read_lock(storage::lock_timeout()).await.expect("shard read"));
+            keys.push(key);
+        }
+    }
+    let mut remaining = MAX_RAW_BYTES - metadata.quota_config_json.len();
+    for key in keys {
+        snapshot.records.push(read_record(&store, &key, &mut remaining).await);
+    }
+    validate_records(&mut snapshot, revision);
+    check_guards(&identity, &guards).expect("quota guards held");
+    assert!(
+        snapshot.validation && snapshot.issues.is_empty(),
+        "quota ledger validation failed: {:?}",
+        snapshot.issues
+    );
+    let usage = if snapshot.protocol == Some(1) {
+        let ledger = decode_record::<SingleLedger>(&mut snapshot, 0).expect("decode v1 quota ledger");
+        assert!(ledger.reservations.is_empty(), "unexpected active v1 quota reservations");
+        ledger.accounted_usage
+    } else {
+        let mut total = 0_u64;
+        for index in 0..SHARD_COUNT {
+            let ordinal = usize::from(index) + 1;
+            if snapshot.records[ordinal].absent {
+                continue;
+            }
+            let shard = decode_record::<Shard>(&mut snapshot, ordinal).expect("decode v2 quota shard");
+            assert!(shard.reservations.is_empty(), "unexpected active v2 quota reservations");
+            total = total.checked_add(shard.accounted_usage).expect("quota shard usage overflow");
+        }
+        total
+    };
+    drop(guards);
+    drop(identity);
+    usage
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

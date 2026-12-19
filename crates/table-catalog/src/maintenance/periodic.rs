@@ -96,6 +96,7 @@ pub struct VectorMaintenanceActiveBucketCursor {
     pub retirements: Option<VectorRetirementDiscoveryCursor>,
     pub current_resource: Option<VectorMaintenanceResourceSnapshot>,
     pub resource_stage: VectorMaintenanceResourceStage,
+    pub has_succeeded_intent_recovery: bool,
 }
 
 pub struct VectorMaintenanceDiscoveryFailure {
@@ -107,6 +108,15 @@ pub struct VectorMaintenanceTargetPage {
     pub targets: Vec<VectorMaintenanceTarget>,
     pub failures: Vec<VectorMaintenanceDiscoveryFailure>,
     pub next_cursor: Option<VectorMaintenanceDiscoveryCursor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VectorMaintenanceResourceGcStage {
+    History,
+    HistoryPrepared,
+    Orphan,
+    OrphanPrepared,
+    Done,
 }
 
 #[async_trait::async_trait]
@@ -131,29 +141,30 @@ pub trait VectorMaintenanceSource: Send + Sync {
         budget: &VectorMaintenanceDiscoveryBudget,
     ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage>;
 
-    /// Find superseded text jobs when periodic maintenance is disabled.
-    async fn next_text_recovery_targets(
+    /// Discover the next single-resource necessary maintenance target for targeted
+    /// notifications (such as `DeleteIndex`) and multi-step single-resource continuation.
+    async fn next_resource_target(
         &self,
-        _cursor: Option<&VectorMaintenanceDiscoveryCursor>,
-        _limit: NonZeroUsize,
+        _resource: &VectorMaintenanceResourceV1,
+        _gc_stage: VectorMaintenanceResourceGcStage,
         _budget: &VectorMaintenanceDiscoveryBudget,
-    ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
-        Ok(VectorMaintenanceTargetPage {
-            targets: Vec::new(),
-            failures: Vec::new(),
-            next_cursor: None,
-        })
+    ) -> TableCatalogStoreResult<Option<(VectorMaintenanceTarget, VectorMaintenanceResourceGcStage)>> {
+        Ok(None)
     }
 }
 
+#[derive(Debug)]
 pub struct VectorMaintenanceQueuedTarget {
     resource: VectorMaintenanceResourceV1,
     action: VectorMaintenanceQueuedAction,
+    continuation: Option<VectorMaintenanceResourceGcStage>,
 }
 
+#[derive(Debug)]
 enum VectorMaintenanceQueuedAction {
     TextBuild((Uuid, u64)),
     TextRetry((Uuid, u64), OffsetDateTime),
+    AdvanceResource(VectorMaintenanceResourceGcStage),
     InspectRetirementRecovery {
         job_id: Uuid,
         expected_revision: Uuid,
@@ -178,6 +189,19 @@ enum VectorMaintenanceQueuedAction {
 }
 
 impl VectorMaintenanceQueuedTarget {
+    fn new(resource: VectorMaintenanceResourceV1, action: VectorMaintenanceQueuedAction) -> Self {
+        Self {
+            resource,
+            action,
+            continuation: None,
+        }
+    }
+
+    fn with_continuation(mut self, continuation: Option<VectorMaintenanceResourceGcStage>) -> Self {
+        self.continuation = continuation.filter(|stage| *stage != VectorMaintenanceResourceGcStage::Done);
+        self
+    }
+
     fn kind(&self) -> Option<VectorMaintenanceKind> {
         match &self.action {
             VectorMaintenanceQueuedAction::TextBuild(_) | VectorMaintenanceQueuedAction::TextRetry(..) => {
@@ -229,6 +253,7 @@ impl VectorMaintenanceQueuedTarget {
                     VectorMaintenanceQueuedAction::TextBuild((a, _)) | VectorMaintenanceQueuedAction::TextRetry((a, _), _),
                     VectorMaintenanceQueuedAction::TextBuild((b, _)) | VectorMaintenanceQueuedAction::TextRetry((b, _), _),
                 ) => a == b,
+                (VectorMaintenanceQueuedAction::AdvanceResource(_), VectorMaintenanceQueuedAction::AdvanceResource(_)) => true,
                 (
                     VectorMaintenanceQueuedAction::InspectRetirementRecovery {
                         job_id: a,
@@ -239,6 +264,26 @@ impl VectorMaintenanceQueuedTarget {
                         expected_revision: br,
                     },
                 ) => a == b && ar == br,
+                (
+                    VectorMaintenanceQueuedAction::PrepareRecovery {
+                        kind: ka,
+                        expected_source: sa,
+                    },
+                    VectorMaintenanceQueuedAction::PrepareRecovery {
+                        kind: kb,
+                        expected_source: sb,
+                    },
+                ) => ka == kb && sa == sb,
+                (
+                    VectorMaintenanceQueuedAction::PrepareGc {
+                        kind: ka,
+                        expected_head: ha,
+                    },
+                    VectorMaintenanceQueuedAction::PrepareGc {
+                        kind: kb,
+                        expected_head: hb,
+                    },
+                ) => ka == kb && ha == hb,
                 (VectorMaintenanceQueuedAction::Job { job_id: a, .. }, VectorMaintenanceQueuedAction::Job { job_id: b, .. }) => {
                     a == b
                 }
@@ -293,6 +338,7 @@ struct VectorMaintenanceQueueSlot {
 #[derive(Debug, Default)]
 pub struct VectorTextBuildRequests {
     queue: parking_lot::Mutex<std::sync::Weak<SharedVectorMaintenanceQueue>>,
+    overflowed: std::sync::atomic::AtomicBool,
     pub(super) ready: tokio::sync::Notify,
 }
 
@@ -307,18 +353,59 @@ impl VectorTextBuildRequests {
         }
     }
 
+    /// Submit a newly committed `DeleteIndex` by resource instance so background
+    /// necessary maintenance reclaims its Catalog history, dataset files, and quota.
+    pub fn submit_deleted_index(&self, entry: &VectorCatalogEntry) {
+        let head = entry.head();
+        if let Ok(resource) = VectorMaintenanceResourceV1::try_new(head.resource_identity(), head.namespace(), head.name()) {
+            self.enqueue_resource_advance(resource, VectorMaintenanceResourceGcStage::History);
+        }
+    }
+
     fn enqueue(&self, resource: VectorMaintenanceResourceV1, checkpoint: (Uuid, u64)) {
         let Some(queue) = self.queue.lock().upgrade() else {
             return;
         };
-        let target = VectorMaintenanceQueuedTarget {
-            resource,
-            action: VectorMaintenanceQueuedAction::TextBuild(checkpoint),
-        };
+        let target = VectorMaintenanceQueuedTarget::new(resource, VectorMaintenanceQueuedAction::TextBuild(checkpoint));
         // A full queue can still hold ready work after node admission recovers.
-        if matches!(queue.push(target), Ok(true) | Err(_)) {
-            self.ready.notify_one();
+        match queue.push(target) {
+            Ok(true) => self.ready.notify_one(),
+            Ok(false) => {}
+            Err(_) => {
+                self.mark_overflow();
+                self.ready.notify_one();
+            }
         }
+    }
+
+    pub(super) fn enqueue_resource_advance(
+        &self,
+        resource: VectorMaintenanceResourceV1,
+        stage: VectorMaintenanceResourceGcStage,
+    ) {
+        if stage == VectorMaintenanceResourceGcStage::Done {
+            return;
+        }
+        let Some(queue) = self.queue.lock().upgrade() else {
+            return;
+        };
+        let target = VectorMaintenanceQueuedTarget::new(resource, VectorMaintenanceQueuedAction::AdvanceResource(stage));
+        match queue.push(target) {
+            Ok(true) => self.ready.notify_one(),
+            Ok(false) => {}
+            Err(_) => {
+                self.mark_overflow();
+                self.ready.notify_one();
+            }
+        }
+    }
+
+    pub(super) fn mark_overflow(&self) {
+        self.overflowed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn take_overflow(&self) -> bool {
+        self.overflowed.swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 }
 
@@ -333,6 +420,16 @@ impl SharedVectorMaintenanceQueue {
 
     fn len(&self) -> usize {
         self.slots.lock().len()
+    }
+
+    fn available_slots(&self, text_only: bool) -> usize {
+        let queue = self.slots.lock();
+        let compute_free = queue.lane_capacity.saturating_sub(queue.compute.len());
+        if text_only {
+            compute_free
+        } else {
+            compute_free.min(queue.lane_capacity.saturating_sub(queue.control.len()))
+        }
     }
 
     fn try_admit(
@@ -422,6 +519,18 @@ impl VectorMaintenanceQueue {
                 }
                 return Ok(advanced);
             }
+            if let (
+                VectorMaintenanceQueuedAction::AdvanceResource(queued),
+                VectorMaintenanceQueuedAction::AdvanceResource(incoming),
+            ) = (&mut slot.target.action, &target.action)
+            {
+                *queued = (*queued).min(*incoming);
+                return Ok(false);
+            }
+            slot.target.continuation = match (slot.target.continuation, target.continuation) {
+                (Some(existing), Some(incoming)) => Some(existing.min(incoming)),
+                (existing, incoming) => existing.or(incoming),
+            };
             return Ok(false);
         }
         let bytes = target.heap_bytes().ok_or(VectorMaintenanceBudgetError::Exceeded {
@@ -524,7 +633,8 @@ impl VectorMaintenanceQueue {
         lane.push(slot);
     }
 
-    fn earliest_due(&self) -> Option<OffsetDateTime> {
+    fn earliest_due(&self, include_overdue: bool) -> Option<OffsetDateTime> {
+        let now = OffsetDateTime::now_utc();
         self.compute
             .iter()
             .chain(&self.control)
@@ -533,7 +643,7 @@ impl VectorMaintenanceQueue {
                 VectorMaintenanceQueuedAction::TextRetry(_, due) => Some(due),
                 _ => None,
             })
-            .filter(|due| *due > OffsetDateTime::now_utc())
+            .filter(|due| include_overdue || *due > now)
             .min()
     }
 }
@@ -681,6 +791,8 @@ use tokio::task::JoinHandle;
 pub struct VectorMaintenancePassReport {
     pub discovered: u64,
     pub(super) more_text_pages: bool,
+    pub(super) more_catalog_pages: bool,
+    pub(super) paused_on_capacity: bool,
     pub queued: u64,
     pub skipped: u64,
     pub started: u64,
@@ -790,10 +902,6 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
         Ok(())
     }
 
-    pub(super) fn periodic_enabled(&self) -> bool {
-        self.config.enabled
-    }
-
     pub(super) fn text_build_requests(&self) -> Option<Arc<VectorTextBuildRequests>> {
         self.config.text_build_requests.clone()
     }
@@ -803,7 +911,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
         cancellation: &'a CancellationToken,
         deadline: Instant,
     ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenancePassReport>> {
-        self.run_discovery(cancellation, deadline, !self.config.enabled)
+        self.run_discovery(cancellation, deadline, false)
     }
 
     pub(super) fn run_discovery<'a>(
@@ -822,6 +930,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             let mut budget =
                 VectorMaintenanceDiscoveryBudget::new(cancellation.clone(), deadline, self.config.discovery_calls_per_pass);
             budget.text_build_only = text_only;
+            budget.include_optimizations = self.config.enabled;
             let cursor = if text_only { &self.text_cursor } else { &self.cursor };
             if budget.stopped() {
                 return Ok(report);
@@ -830,18 +939,17 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             if budget.stopped() {
                 return Ok(report);
             }
-            // Reuse the idle periodic cursor so job history never blocks discovery
-            // of current BUILDING checkpoints on the independent text cursor.
-            let recover_text = !text_only && !self.config.enabled;
-            let page = if recover_text {
-                self.source
-                    .next_text_recovery_targets(cursor.as_ref(), self.config.resources_per_pass, &budget)
-                    .await?
-            } else {
-                self.source
-                    .next_targets(cursor.as_ref(), self.config.resources_per_pass, &budget)
-                    .await?
-            };
+            // Keep active BUILDING checkpoints on their independent text cursor so job/GC
+            // history never blocks full-text build discovery, while `cursor` sweeps all
+            // necessary maintenance (and performance optimizations when enabled).
+            let available_slots = self.queue.available_slots(text_only);
+            if available_slots == 0 && self.has_in_flight() {
+                report.paused_on_capacity = true;
+                return Ok(report);
+            }
+            let page_limit = NonZeroUsize::new(self.config.resources_per_pass.get().min(available_slots.max(1)))
+                .ok_or_else(|| TableCatalogStoreError::Invalid("empty maintenance discovery page limit".into()))?;
+            let page = self.source.next_targets(cursor.as_ref(), page_limit, &budget).await?;
             if page
                 .targets
                 .len()
@@ -868,11 +976,9 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             let mut complete_page = true;
             let mut visited = Vec::with_capacity(self.config.resources_per_pass.get());
             for target in page.targets {
-                if recover_text && !matches!(target, VectorMaintenanceTarget::ExistingJob { .. }) {
-                    return Err(TableCatalogStoreError::Invalid("text recovery requires an existing job".into()));
-                }
-                // Text checkpoints are ready to queue even when discovery used its final I/O call.
-                if !admission_open(cancellation, deadline) || (!text_only && budget.stopped()) {
+                // Zero-I/O targets are ready to queue even when discovery used its final I/O call;
+                // targets requiring store reads check `budget.try_start_call()` inside `prepare_target`.
+                if !admission_open(cancellation, deadline) {
                     complete_page = false;
                     break;
                 }
@@ -892,14 +998,20 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 visited.push(identity);
                 report.discovered = report.discovered.saturating_add(1);
                 match self.prepare_target(target, &budget).await {
-                    Ok(Some(target)) if recover_text && target.kind() != Some(VectorMaintenanceKind::TextBuild) => {
-                        return Err(TableCatalogStoreError::Invalid("text recovery requires a text build".into()));
+                    Ok(Some(target))
+                        if !budget.include_optimizations()
+                            && target.kind().is_some_and(|kind| kind.is_performance_optimization()) =>
+                    {
+                        return Err(TableCatalogStoreError::Invalid(
+                            "disabled performance optimization emitted an optimization target".into(),
+                        ));
                     }
                     Ok(Some(target)) => match self.queue.push(target) {
                         Ok(true) => report.queued = report.queued.saturating_add(1),
                         Ok(false) => report.skipped = report.skipped.saturating_add(1),
                         Err(_) => {
                             complete_page = false;
+                            report.paused_on_capacity = true;
                             report.skipped = report.skipped.saturating_add(1);
                         }
                     },
@@ -934,7 +1046,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     report.more_text_pages = self.text_cursor.is_some();
                 } else {
                     self.cursor = next_cursor;
-                    report.more_text_pages = recover_text && self.cursor.is_some();
+                    report.more_catalog_pages = self.cursor.is_some();
                 }
             }
             if admission_open(cancellation, deadline) {
@@ -954,142 +1066,15 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
         target: VectorMaintenanceTarget,
         budget: &'a VectorMaintenanceDiscoveryBudget,
     ) -> BoxFuture<'a, TableCatalogStoreResult<Option<VectorMaintenanceQueuedTarget>>> {
-        Box::pin(async move {
-            let (resource, job_id, spec) = match target {
-                VectorMaintenanceTarget::TextBuild { resource, checkpoint } => {
-                    resource.validate()?;
-                    return Ok(Some(VectorMaintenanceQueuedTarget {
-                        resource,
-                        action: VectorMaintenanceQueuedAction::TextBuild(checkpoint),
-                    }));
-                }
-                VectorMaintenanceTarget::InspectRetirementRecovery {
-                    resource,
-                    job_id,
-                    expected_revision,
-                } => {
-                    resource.validate()?;
-                    if job_id.is_nil() || expected_revision.is_nil() {
-                        return Err(TableCatalogStoreError::Invalid("invalid retirement inspection identity".into()));
-                    }
-                    return Ok(Some(VectorMaintenanceQueuedTarget {
-                        resource,
-                        action: VectorMaintenanceQueuedAction::InspectRetirementRecovery {
-                            job_id,
-                            expected_revision,
-                        },
-                    }));
-                }
-                VectorMaintenanceTarget::PrepareRecovery {
-                    resource,
-                    kind,
-                    expected_source,
-                } => {
-                    resource.validate()?;
-                    expected_source.validate()?;
-                    if !matches!(
-                        kind,
-                        VectorMaintenanceKind::CommitRecovery
-                            | VectorMaintenanceKind::CreateRecovery
-                            | VectorMaintenanceKind::DeleteRecovery
-                    ) {
-                        return Err(TableCatalogStoreError::Invalid("invalid maintenance recovery preparation kind".into()));
-                    }
-                    return Ok(Some(VectorMaintenanceQueuedTarget {
-                        resource,
-                        action: VectorMaintenanceQueuedAction::PrepareRecovery { kind, expected_source },
-                    }));
-                }
-                VectorMaintenanceTarget::PrepareGc {
-                    resource,
-                    kind,
-                    expected_head,
-                } => {
-                    resource.validate()?;
-                    expected_head.validate()?;
-                    if !matches!(kind, VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc) {
-                        return Err(TableCatalogStoreError::Invalid("invalid maintenance GC preparation kind".into()));
-                    }
-                    return Ok(Some(VectorMaintenanceQueuedTarget {
-                        resource,
-                        action: VectorMaintenanceQueuedAction::PrepareGc { kind, expected_head },
-                    }));
-                }
-                VectorMaintenanceTarget::Preparation {
-                    resource,
-                    kind,
-                    expected,
-                } => {
-                    resource.validate()?;
-                    let _: CatalogMetadataRef = (&expected).try_into()?;
-                    return Ok(Some(VectorMaintenanceQueuedTarget {
-                        resource,
-                        action: VectorMaintenanceQueuedAction::Preparation { kind, expected },
-                    }));
-                }
-                VectorMaintenanceTarget::ExistingJob { resource, job_id } => (resource, job_id, None),
-                VectorMaintenanceTarget::NewJob(spec) => {
-                    spec.validate()?;
-                    if spec.execution_identity != self.identity || spec.policy != self.policy {
-                        return Err(TableCatalogStoreError::Conflict(
-                            "maintenance plan differs from the installed identity or policy".into(),
-                        ));
-                    }
-                    let spec = VectorMaintenanceJobSpec::from_semantic(*spec)?;
-                    (spec.resource().clone(), spec.job_id(), Some(spec))
-                }
-            };
-            if !budget.try_start_call() {
-                return Ok(None);
-            }
-            let store = ObjectTableCatalogStore::for_vector_scope(self.backend.clone(), resource.bucket().to_handle()?).await?;
-            let snapshot = if let Some(spec) = spec {
-                self.source.check_admission(&self.identity).await?;
-                if !budget.try_start_call() {
-                    return Ok(None);
-                }
-                store.create_vector_maintenance_job(spec).await?
-            } else {
-                if !budget.try_start_call() {
-                    return Ok(None);
-                }
-                let Some(snapshot) = store.read_vector_maintenance_job(&resource.identity()?, job_id).await? else {
-                    return Ok(None);
-                };
-                snapshot
-            };
-            if snapshot.job().resource() != &resource || snapshot.job().execution_identity() != &self.identity {
-                return Ok(None);
-            }
-            if matches!(
-                snapshot.job().state(),
-                VectorMaintenanceJobState::Succeeded
-                    | VectorMaintenanceJobState::Failed
-                    | VectorMaintenanceJobState::ManualReview
-                    | VectorMaintenanceJobState::PartialRecovered
-            ) || (*snapshot.job().state() == VectorMaintenanceJobState::RecoveryRequired
-                && *snapshot.job().kind() != VectorMaintenanceKind::TextBuild)
-            {
-                return Ok(None);
-            }
-            let not_before = snapshot
-                .job()
-                .next_retry_at()
-                .as_ref()
-                .map(|value| {
-                    OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
-                        .map_err(|_| TableCatalogStoreError::Invalid("invalid maintenance retry time".into()))
-                })
-                .transpose()?;
-            Ok(Some(VectorMaintenanceQueuedTarget {
-                resource,
-                action: VectorMaintenanceQueuedAction::Job {
-                    job_id,
-                    kind: *snapshot.job().kind(),
-                    not_before,
-                },
-            }))
-        })
+        prepare_vector_maintenance_target(
+            self.backend.clone(),
+            self.source.as_ref(),
+            &self.identity,
+            &self.policy,
+            target,
+            budget,
+            self.config.text_build_requests.is_some(),
+        )
     }
 
     pub fn start_ready<'a>(&'a mut self, cancellation: &'a CancellationToken) -> BoxFuture<'a, TableCatalogStoreResult<u64>> {
@@ -1129,6 +1114,9 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 };
                 let worker = self.worker.clone();
                 let policy = self.policy.clone();
+                let pass_admission_budget = self.config.pass_admission_budget;
+                let discovery_calls_per_pass = self.config.discovery_calls_per_pass;
+                let include_optimizations = self.config.enabled;
                 let text_notify = self
                     .config
                     .text_build_requests
@@ -1143,11 +1131,20 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 let continuation = text_notify
                     .zip(control.text_progress.clone())
                     .map(|(requests, progress)| (requests, slot.target.resource.clone(), progress));
+                let resource_continuation = self
+                    .config
+                    .text_build_requests
+                    .clone()
+                    .zip(slot.target.continuation)
+                    .map(|(requests, stage)| (requests, slot.target.resource.clone(), stage));
                 #[cfg(any(test, feature = "test-support"))]
                 let observation = self.completion_observer.as_ref().map(|observer| {
                     let (job_id, operation) = match &slot.target.action {
                         VectorMaintenanceQueuedAction::TextBuild(_) | VectorMaintenanceQueuedAction::TextRetry(..) => {
                             (None, VectorMaintenanceObservedOperation::Job)
+                        }
+                        VectorMaintenanceQueuedAction::AdvanceResource(_) => {
+                            (None, VectorMaintenanceObservedOperation::AdvanceResource)
                         }
                         VectorMaintenanceQueuedAction::Job { job_id, .. } => {
                             (Some(*job_id), VectorMaintenanceObservedOperation::Job)
@@ -1176,8 +1173,39 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 let admission_deadline = control.admission_deadline;
                 let execution = async move {
                     let VectorMaintenanceQueueSlot { target, _memory, .. } = slot;
+                    let mut allow_resource_continuation = true;
                     let result = async {
                         control.check_admission()?;
+                        if let VectorMaintenanceQueuedAction::AdvanceResource(stage) = target.action {
+                            let budget = VectorMaintenanceDiscoveryBudget::new(
+                                control.stop_new_work.clone(),
+                                control.admission_deadline.min(Instant::now() + pass_admission_budget),
+                                discovery_calls_per_pass,
+                            )
+                            .with_include_optimizations(include_optimizations);
+                            context.source.check_admission(&context.identity).await?;
+                            let Some((next_target, next_stage)) =
+                                context.source.next_resource_target(&target.resource, stage, &budget).await?
+                            else {
+                                return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
+                            };
+                            let Some(queued) = prepare_vector_maintenance_target(
+                                backend,
+                                context.source.as_ref(),
+                                &context.identity,
+                                &policy,
+                                next_target,
+                                &budget,
+                                false,
+                            )
+                            .await?
+                            else {
+                                return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
+                            };
+                            return Ok(VectorMaintenanceWorkerResult::NextTarget {
+                                target: Box::new(queued.with_continuation(Some(next_stage))),
+                            });
+                        }
                         let store =
                             ObjectTableCatalogStore::for_vector_scope(backend, target.resource.bucket().to_handle()?).await?;
                         match target.action {
@@ -1186,12 +1214,16 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                                 execute_vector_text_build(store, target.resource, checkpoint, policy, worker, context, control)
                                     .await
                             }
+                            VectorMaintenanceQueuedAction::AdvanceResource(_) => {
+                                Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal))
+                            }
                             VectorMaintenanceQueuedAction::InspectRetirementRecovery {
                                 job_id,
                                 expected_revision,
                             } => {
-                                execute_vector_maintenance_action(
-                                    store,
+                                let resource_identity = target.resource.identity()?;
+                                let result = execute_vector_maintenance_action(
+                                    store.clone(),
                                     VectorMaintenancePreparationAction::InspectRetirementRecovery {
                                         resource: target.resource,
                                         job_id,
@@ -1200,7 +1232,19 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                                     context,
                                     control,
                                 )
-                                .await
+                                .await?;
+                                allow_resource_continuation = store
+                                    .read_vector_maintenance_job(&resource_identity, job_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|snapshot| {
+                                        matches!(
+                                            snapshot.job().state(),
+                                            VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::RetryScheduled
+                                        )
+                                    });
+                                Ok(result)
                             }
                             VectorMaintenanceQueuedAction::PrepareRecovery { kind, expected_source } => {
                                 execute_vector_maintenance_action(
@@ -1238,17 +1282,31 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                         }
                     }
                     .await;
-                    if matches!(
+                    let completed = matches!(
                         &result,
                         Ok(VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)
-                            | VectorMaintenanceWorkerResult::Prepared)
-                    ) {
+                            | VectorMaintenanceWorkerResult::Prepared
+                            | VectorMaintenanceWorkerResult::NextTarget { .. })
+                    );
+                    let resource_changed = matches!(
+                        &result,
+                        Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged))
+                    );
+                    if completed {
                         permit.complete();
                         if let Some((requests, resource, progress)) = continuation
                             && let Some(&checkpoint) = progress.get()
                         {
                             requests.enqueue(resource, checkpoint);
                         }
+                    } else {
+                        drop(permit);
+                    }
+                    if (completed || resource_changed)
+                        && allow_resource_continuation
+                        && let Some((requests, resource, stage)) = resource_continuation
+                    {
+                        requests.enqueue_resource_advance(resource, stage);
                     }
                     // The descriptor allocation also remains owned while dispatch uses its strings.
                     drop(_memory);
@@ -1275,12 +1333,13 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
     }
 
     pub fn next_retry_delay(&self) -> Option<StdDuration> {
+        let include_overdue = !self.has_in_flight() && self.admission_retry_at.is_none();
         let job_retry = self
             .queue
             .slots
             .lock()
-            .earliest_due()
-            .and_then(|due| StdDuration::try_from(due - OffsetDateTime::now_utc()).ok());
+            .earliest_due(include_overdue)
+            .map(|due| StdDuration::try_from(due - OffsetDateTime::now_utc()).unwrap_or(StdDuration::ZERO));
         let admission_retry = self.admission_retry_at.map(|at| at.saturating_duration_since(Instant::now()));
         job_retry.into_iter().chain(admission_retry).min()
     }
@@ -1352,10 +1411,10 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 not_before,
                 diagnostic,
             }) => {
-                let target = VectorMaintenanceQueuedTarget {
-                    resource: *resource,
-                    action: VectorMaintenanceQueuedAction::TextRetry(checkpoint, not_before),
-                };
+                let target = VectorMaintenanceQueuedTarget::new(
+                    *resource,
+                    VectorMaintenanceQueuedAction::TextRetry(checkpoint, not_before),
+                );
                 match self.queue.push(target) {
                     Ok(true) => report.queued = report.queued.saturating_add(1),
                     Ok(false) | Err(_) => report.skipped = report.skipped.saturating_add(1),
@@ -1363,6 +1422,25 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 report.retry_pending = report.retry_pending.saturating_add(1);
                 let Some(error) = diagnostic else { return };
                 Err(*error)
+            }
+            Ok(VectorMaintenanceWorkerResult::NextTarget { target }) => {
+                match self.queue.push(*target) {
+                    Ok(true) => {
+                        report.queued = report.queued.saturating_add(1);
+                        if let Some(requests) = &self.config.text_build_requests {
+                            requests.ready.notify_one();
+                        }
+                    }
+                    Ok(false) => report.skipped = report.skipped.saturating_add(1),
+                    Err(_) => {
+                        if let Some(requests) = &self.config.text_build_requests {
+                            requests.mark_overflow();
+                            requests.ready.notify_one();
+                        }
+                        report.skipped = report.skipped.saturating_add(1);
+                    }
+                }
+                Ok(VectorMaintenanceWorkerResult::Prepared)
             }
             result => result,
         };
@@ -1377,6 +1455,194 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             }
         }
     }
+}
+
+fn default_target_continuation(
+    kind: Option<VectorMaintenanceKind>,
+    is_control_preparation: bool,
+) -> Option<VectorMaintenanceResourceGcStage> {
+    match kind {
+        Some(
+            VectorMaintenanceKind::CommitRecovery | VectorMaintenanceKind::CreateRecovery | VectorMaintenanceKind::DeleteRecovery,
+        ) => Some(VectorMaintenanceResourceGcStage::History),
+        Some(VectorMaintenanceKind::HistoryGc) => Some(VectorMaintenanceResourceGcStage::HistoryPrepared),
+        Some(VectorMaintenanceKind::OrphanGc) => Some(VectorMaintenanceResourceGcStage::OrphanPrepared),
+        None if is_control_preparation => Some(VectorMaintenanceResourceGcStage::History),
+        _ => None,
+    }
+}
+
+fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
+    backend: B,
+    source: &'a dyn VectorMaintenanceSource,
+    identity: &'a VectorMaintenanceExecutionIdentityV1,
+    policy: &'a VectorMaintenancePolicyV1,
+    target: VectorMaintenanceTarget,
+    budget: &'a VectorMaintenanceDiscoveryBudget,
+    attach_default_continuation: bool,
+) -> BoxFuture<'a, TableCatalogStoreResult<Option<VectorMaintenanceQueuedTarget>>> {
+    Box::pin(async move {
+        let with_default = |target: VectorMaintenanceQueuedTarget, is_control_preparation: bool| {
+            if attach_default_continuation {
+                let stage = default_target_continuation(target.kind(), is_control_preparation);
+                target.with_continuation(stage)
+            } else {
+                target
+            }
+        };
+        let (resource, job_id, spec) = match target {
+            VectorMaintenanceTarget::TextBuild { resource, checkpoint } => {
+                resource.validate()?;
+                return Ok(Some(VectorMaintenanceQueuedTarget::new(
+                    resource,
+                    VectorMaintenanceQueuedAction::TextBuild(checkpoint),
+                )));
+            }
+            VectorMaintenanceTarget::InspectRetirementRecovery {
+                resource,
+                job_id,
+                expected_revision,
+            } => {
+                resource.validate()?;
+                if job_id.is_nil() || expected_revision.is_nil() {
+                    return Err(TableCatalogStoreError::Invalid("invalid retirement inspection identity".into()));
+                }
+                return Ok(Some(with_default(
+                    VectorMaintenanceQueuedTarget::new(
+                        resource,
+                        VectorMaintenanceQueuedAction::InspectRetirementRecovery {
+                            job_id,
+                            expected_revision,
+                        },
+                    ),
+                    true,
+                )));
+            }
+            VectorMaintenanceTarget::PrepareRecovery {
+                resource,
+                kind,
+                expected_source,
+            } => {
+                resource.validate()?;
+                expected_source.validate()?;
+                if !matches!(
+                    kind,
+                    VectorMaintenanceKind::CommitRecovery
+                        | VectorMaintenanceKind::CreateRecovery
+                        | VectorMaintenanceKind::DeleteRecovery
+                ) {
+                    return Err(TableCatalogStoreError::Invalid("invalid maintenance recovery preparation kind".into()));
+                }
+                return Ok(Some(with_default(
+                    VectorMaintenanceQueuedTarget::new(
+                        resource,
+                        VectorMaintenanceQueuedAction::PrepareRecovery { kind, expected_source },
+                    ),
+                    true,
+                )));
+            }
+            VectorMaintenanceTarget::PrepareGc {
+                resource,
+                kind,
+                expected_head,
+            } => {
+                resource.validate()?;
+                expected_head.validate()?;
+                if !matches!(kind, VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc) {
+                    return Err(TableCatalogStoreError::Invalid("invalid maintenance GC preparation kind".into()));
+                }
+                return Ok(Some(with_default(
+                    VectorMaintenanceQueuedTarget::new(
+                        resource,
+                        VectorMaintenanceQueuedAction::PrepareGc { kind, expected_head },
+                    ),
+                    true,
+                )));
+            }
+            VectorMaintenanceTarget::Preparation {
+                resource,
+                kind,
+                expected,
+            } => {
+                resource.validate()?;
+                let _: CatalogMetadataRef = (&expected).try_into()?;
+                return Ok(Some(with_default(
+                    VectorMaintenanceQueuedTarget::new(resource, VectorMaintenanceQueuedAction::Preparation { kind, expected }),
+                    true,
+                )));
+            }
+            VectorMaintenanceTarget::ExistingJob { resource, job_id } => (resource, job_id, None),
+            VectorMaintenanceTarget::NewJob(spec) => {
+                spec.validate()?;
+                if &spec.execution_identity != identity || &spec.policy != policy {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "maintenance plan differs from the installed identity or policy".into(),
+                    ));
+                }
+                let spec = VectorMaintenanceJobSpec::from_semantic(*spec)?;
+                (spec.resource().clone(), spec.job_id(), Some(spec))
+            }
+        };
+        if !budget.try_start_call() {
+            return Ok(None);
+        }
+        let store = ObjectTableCatalogStore::for_vector_scope(backend, resource.bucket().to_handle()?).await?;
+        let snapshot = if let Some(spec) = spec {
+            source.check_admission(identity).await?;
+            if !budget.try_start_call() {
+                return Ok(None);
+            }
+            store.create_vector_maintenance_job(spec).await?
+        } else {
+            if !budget.try_start_call() {
+                return Ok(None);
+            }
+            let Some(snapshot) = store.read_vector_maintenance_job(&resource.identity()?, job_id).await? else {
+                return Ok(None);
+            };
+            snapshot
+        };
+        if snapshot.job().resource() != &resource || snapshot.job().execution_identity() != identity {
+            return Ok(None);
+        }
+        let reclaimable_recovery = *snapshot.job().state() == VectorMaintenanceJobState::RecoveryRequired
+            && (*snapshot.job().kind() == VectorMaintenanceKind::TextBuild
+                || (snapshot.job().is_catalog_only_recovery()
+                    && snapshot.job().attempt() < snapshot.job().policy().max_attempts()));
+        if matches!(
+            snapshot.job().state(),
+            VectorMaintenanceJobState::Succeeded
+                | VectorMaintenanceJobState::Failed
+                | VectorMaintenanceJobState::ManualReview
+                | VectorMaintenanceJobState::PartialRecovered
+        ) || (*snapshot.job().state() == VectorMaintenanceJobState::RecoveryRequired && !reclaimable_recovery)
+        {
+            return Ok(None);
+        }
+        let not_before = if let Some(value) = snapshot.job().next_retry_at() {
+            Some(
+                OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                    .map_err(|_| TableCatalogStoreError::Invalid("invalid maintenance retry time".into()))?,
+            )
+        } else if *snapshot.job().state() == VectorMaintenanceJobState::RecoveryRequired
+            && snapshot.job().is_catalog_only_recovery()
+        {
+            Some(snapshot.job().text_retry_at()?)
+        } else {
+            None
+        };
+        Ok(Some(with_default(
+            VectorMaintenanceQueuedTarget::new(
+                resource,
+                VectorMaintenanceQueuedAction::Job {
+                    job_id,
+                    kind: *snapshot.job().kind(),
+                    not_before,
+                },
+            ),
+            false,
+        )))
+    })
 }
 
 fn interrupted_on_shutdown(
@@ -2162,6 +2428,7 @@ mod vector_queue_tests {
                 retirements: None,
                 current_resource: None,
                 resource_stage: VectorMaintenanceResourceStage::Retirements,
+                has_succeeded_intent_recovery: false,
             }],
             ..Default::default()
         };
@@ -2781,14 +3048,14 @@ mod vector_queue_tests {
     }
 
     fn job(id: u128, kind: VectorMaintenanceKind) -> VectorMaintenanceQueuedTarget {
-        VectorMaintenanceQueuedTarget {
-            resource: resource(uuid::Uuid::from_u128(id)),
-            action: VectorMaintenanceQueuedAction::Job {
+        VectorMaintenanceQueuedTarget::new(
+            resource(uuid::Uuid::from_u128(id)),
+            VectorMaintenanceQueuedAction::Job {
                 job_id: uuid::Uuid::from_u128(id),
                 kind,
                 not_before: None,
             },
-        }
+        )
     }
 
     fn text_scheduler(
@@ -2960,9 +3227,8 @@ mod vector_queue_tests {
         let index = resource(Uuid::from_u128(1));
         let build = Uuid::from_u128(2);
         let other = Uuid::from_u128(3);
-        let discovered = |id, completed| VectorMaintenanceQueuedTarget {
-            resource: index.clone(),
-            action: VectorMaintenanceQueuedAction::TextBuild((id, completed)),
+        let discovered = |id, completed| {
+            VectorMaintenanceQueuedTarget::new(index.clone(), VectorMaintenanceQueuedAction::TextBuild((id, completed)))
         };
 
         // Discovery can observe the old checkpoint while its worker is publishing the next one.
@@ -2973,9 +3239,11 @@ mod vector_queue_tests {
                 .expect("queue discovered checkpoint")
         );
         assert!(scheduler.queue.push(discovered(other, 0)).expect("fill the compute lane"));
-        let retry = || VectorMaintenanceQueuedTarget {
-            resource: index.clone(),
-            action: VectorMaintenanceQueuedAction::TextRetry((build, 0), OffsetDateTime::now_utc() + time::Duration::minutes(5)),
+        let retry = || {
+            VectorMaintenanceQueuedTarget::new(
+                index.clone(),
+                VectorMaintenanceQueuedAction::TextRetry((build, 0), OffsetDateTime::now_utc() + time::Duration::minutes(5)),
+            )
         };
         assert!(!scheduler.queue.push(retry()).expect("delay the queued checkpoint"));
         requests.enqueue(index.clone(), (build, 1));
@@ -3140,9 +3408,11 @@ mod vector_queue_tests {
             )
             .unwrap();
             let (job_id, _) = vector_maintenance_job_ids(&spec).unwrap();
-            let target = || VectorMaintenanceQueuedTarget {
-                resource: resource.clone(),
-                action: VectorMaintenanceQueuedAction::TextBuild((Uuid::from_u128(1), 0)),
+            let target = || {
+                VectorMaintenanceQueuedTarget::new(
+                    resource.clone(),
+                    VectorMaintenanceQueuedAction::TextBuild((Uuid::from_u128(1), 0)),
+                )
             };
             let token = CancellationToken::new();
             let scheduler = || {
@@ -3195,19 +3465,16 @@ mod vector_queue_tests {
         let now = OffsetDateTime::now_utc();
         let due = now + time::Duration::minutes(5);
         let checkpoint = (Uuid::new_v4(), 1);
-        let first = |action| VectorMaintenanceQueuedTarget {
-            resource: resource(Uuid::from_u128(1)),
-            action,
-        };
+        let first = |action| VectorMaintenanceQueuedTarget::new(resource(Uuid::from_u128(1)), action);
         let retry = || first(VectorMaintenanceQueuedAction::TextRetry(checkpoint, due));
         let rediscovered = || first(VectorMaintenanceQueuedAction::TextBuild(checkpoint));
-        let second = VectorMaintenanceQueuedTarget {
-            resource: resource(Uuid::from_u128(2)),
-            action: VectorMaintenanceQueuedAction::TextBuild((Uuid::new_v4(), 0)),
-        };
+        let second = VectorMaintenanceQueuedTarget::new(
+            resource(Uuid::from_u128(2)),
+            VectorMaintenanceQueuedAction::TextBuild((Uuid::new_v4(), 0)),
+        );
         assert!(queue.push(retry()).unwrap());
         assert!(!queue.push(rediscovered()).unwrap());
-        assert_eq!(queue.earliest_due(), Some(due));
+        assert_eq!(queue.earliest_due(false), Some(due));
         assert!(queue.pop_ready(VectorMaintenanceLane::Compute, now).is_none());
         assert!(queue.push(second).unwrap());
         assert!(queue.push(rediscovered()).is_err());
@@ -3241,10 +3508,7 @@ mod vector_queue_tests {
         let now = OffsetDateTime::now_utc();
         let due = now + time::Duration::minutes(5);
         let checkpoint = (Uuid::new_v4(), 10);
-        let target = |action| VectorMaintenanceQueuedTarget {
-            resource: resource(Uuid::from_u128(1)),
-            action,
-        };
+        let target = |action| VectorMaintenanceQueuedTarget::new(resource(Uuid::from_u128(1)), action);
         assert!(
             queue
                 .push(target(VectorMaintenanceQueuedAction::TextBuild(checkpoint)))
@@ -3261,7 +3525,7 @@ mod vector_queue_tests {
                 .unwrap()
         );
         assert_eq!(queue.len(), 1);
-        assert_eq!(queue.earliest_due(), Some(due));
+        assert_eq!(queue.earliest_due(false), Some(due));
         assert!(queue.push(job(2, VectorMaintenanceKind::AnnBuild)).unwrap());
         assert_eq!(
             queue.pop_ready(VectorMaintenanceLane::Compute, now).unwrap().target.kind(),

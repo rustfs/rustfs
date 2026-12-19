@@ -148,6 +148,7 @@ async fn registration_cache_rejects_incomplete_and_versioned_inventories() {
                 version_id,
                 etag: Some("etag".to_string()),
                 delete_marker,
+                mod_time: None,
             }],
         );
         assert!(store.create_table(registration_entry(&namespace, "candidate")).await.is_err());

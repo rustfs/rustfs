@@ -274,6 +274,7 @@ pub struct VectorMaintenanceDiscoveryBudget {
     deadline: Instant,
     remaining_calls: AtomicUsize,
     pub(super) text_build_only: bool,
+    pub(super) include_optimizations: bool,
 }
 
 impl VectorMaintenanceDiscoveryBudget {
@@ -283,12 +284,23 @@ impl VectorMaintenanceDiscoveryBudget {
             deadline,
             remaining_calls: AtomicUsize::new(calls.get()),
             text_build_only: false,
+            include_optimizations: true,
         }
     }
 
     /// Whether discovery is restricted to user-requested metadata builds.
     pub fn text_build_only(&self) -> bool {
         self.text_build_only
+    }
+
+    /// Whether performance optimization tasks (`AnnBuild`, `Compaction`) are enabled for this pass.
+    pub fn include_optimizations(&self) -> bool {
+        self.include_optimizations
+    }
+
+    pub fn with_include_optimizations(mut self, include: bool) -> Self {
+        self.include_optimizations = include;
+        self
     }
 
     pub fn try_start_call(&self) -> bool {

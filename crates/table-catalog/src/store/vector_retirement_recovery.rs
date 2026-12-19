@@ -4,15 +4,20 @@
 use super::*;
 use futures::future::BoxFuture;
 
+#[derive(Clone, PartialEq, Eq)]
+struct PublishedRetirementInspection {
+    authorization_ref: CatalogMetadataRef,
+    progress_ref: CatalogMetadataRef,
+    progress: VectorRetirementProgressV1,
+}
+
 /// A read-only inspection contains no lock owner and grants no object mutation capability.
 #[derive(Clone)]
 pub struct VectorRetirementJobRecoveryInspection {
     owner: Arc<()>,
     job: VectorMaintenanceJobSnapshot,
     resource: VectorMaintenanceResourceSnapshot,
-    authorization_ref: CatalogMetadataRef,
-    progress_ref: CatalogMetadataRef,
-    progress: VectorRetirementProgressV1,
+    published: Option<PublishedRetirementInspection>,
     requests: Vec<VectorRetirementRecoveryRequest>,
 }
 impl VectorRetirementJobRecoveryInspection {
@@ -22,8 +27,16 @@ impl VectorRetirementJobRecoveryInspection {
     pub fn resource(&self) -> &VectorMaintenanceResourceSnapshot {
         &self.resource
     }
+    pub fn published_progress(&self) -> Option<&VectorRetirementProgressV1> {
+        self.published.as_ref().map(|published| &published.progress)
+    }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn progress(&self) -> &VectorRetirementProgressV1 {
-        &self.progress
+        &self
+            .published
+            .as_ref()
+            .expect("published retirement inspection progress")
+            .progress
     }
     pub fn requests(&self) -> &[VectorRetirementRecoveryRequest] {
         &self.requests
@@ -34,10 +47,15 @@ impl VectorRetirementJobRecoveryInspection {
         &self,
         completions: &[VectorMaintenanceOwnedCompletion],
     ) -> TableCatalogStoreResult<VectorMaintenanceOwnedCompletion> {
+        let Some(published) = &self.published else {
+            return Err(TableCatalogStoreError::Conflict(
+                "unpublished retirement job has no owned delete completions".into(),
+            ));
+        };
         let lease = VectorMaintenanceLeaseToken::from_job(&self.job.job)?;
         let mut required = BTreeSet::new();
         let mut terminal = BTreeSet::new();
-        for target in &self.progress.targets {
+        for target in &published.progress.targets {
             let Some(dispatch) = &target.dispatch else { continue };
             if dispatch.job_id != lease.job_id || dispatch.attempt != lease.attempt {
                 continue;
@@ -201,26 +219,68 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             };
             if job.job.revision != expected_revision
                 || &job.job.execution_identity != identity
-                || job.job.kind != VectorMaintenanceKind::DeleteRecovery
+                || !matches!(
+                    job.job.kind,
+                    VectorMaintenanceKind::DeleteRecovery | VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc
+                )
                 || !inspectable
             {
                 return Err(TableCatalogStoreError::Conflict(
                     "retirement inspection job state or identity changed".into(),
                 ));
             }
-            let source = job
-                .job
-                .input
-                .source
-                .as_ref()
-                .ok_or_else(|| maintenance_error("retirement recovery source missing"))?;
-            if source.kind != VectorMaintenanceSourceKind::RetirementAuthorization {
-                return Err(maintenance_error("retirement inspection requires exact authorization source"));
-            }
-            let source_object = self
-                .maintenance_read_ref(&CatalogMetadataRef::try_from(&source.reference)?)
-                .await?;
-            let auth = decode_vector_maintenance_record::<VectorRetirementAuthorizationV1>(&source_object.data)?;
+            let auth = if job.job.kind == VectorMaintenanceKind::DeleteRecovery {
+                let source = job
+                    .job
+                    .input
+                    .source
+                    .as_ref()
+                    .ok_or_else(|| maintenance_error("retirement recovery source missing"))?;
+                if source.kind != VectorMaintenanceSourceKind::RetirementAuthorization {
+                    return Err(maintenance_error("retirement inspection requires exact authorization source"));
+                }
+                let source_object = self
+                    .maintenance_read_ref(&CatalogMetadataRef::try_from(&source.reference)?)
+                    .await?;
+                Some(decode_vector_maintenance_record::<VectorRetirementAuthorizationV1>(&source_object.data)?)
+            } else {
+                let plan_ref = job
+                    .job
+                    .input
+                    .plan_ref
+                    .as_ref()
+                    .ok_or_else(|| maintenance_error("retirement GC plan missing"))?;
+                let namespace = Namespace::parse(&job.job.resource.namespace).map_err(|e| maintenance_error(&e.to_string()))?;
+                let name = CatalogName::parse(&job.job.resource.name).map_err(|e| maintenance_error(&e.to_string()))?;
+                let current = self
+                    .maintenance_resource_under_protection(resource, &namespace, &name)
+                    .await?;
+                let mut matched = None;
+                if let Some(binding) = &current.maintenance {
+                    self.visit_vector_retirements(resource, binding, |authorization| {
+                        if authorization.created_by_job_id == job.job.job_id {
+                            matched = Some(authorization.clone());
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                }
+                let Some(auth) = matched else {
+                    protection.fence.ensure_held()?;
+                    return Ok(VectorRetirementJobRecoveryInspection {
+                        owner: self.vector_owner.clone(),
+                        job,
+                        resource: current,
+                        published: None,
+                        requests: Vec::new(),
+                    });
+                };
+                if &auth.plan_ref != plan_ref {
+                    return Err(maintenance_error("retirement inspection GC plan differs from published authority"));
+                }
+                Some(auth)
+            };
+            let auth = auth.ok_or_else(|| maintenance_error("retirement inspection authority missing"))?;
             let path = format!(
                 "{}authorizations/{}.json",
                 self.paths.vector_maintenance_prefix(resource)?,
@@ -278,9 +338,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 owner: self.vector_owner.clone(),
                 job,
                 resource: current,
-                authorization_ref,
-                progress_ref,
-                progress,
+                published: Some(PublishedRetirementInspection {
+                    authorization_ref,
+                    progress_ref,
+                    progress,
+                }),
                 requests,
             })
         })
@@ -317,10 +379,28 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let original = &inspection.job;
             let resource = original.job.resource.identity()?;
             let mut protection = self.protect_retirement_job_inspection(original).await?;
-            let terminal =
-                inspection.requests.is_empty() && inspection.progress.state == VectorRetirementProgressState::Completed;
-            let payload = serde_json::json!({"authorization_ref": CatalogMetadataRefRecordV1::from(&inspection.authorization_ref),
-                "progress_ref": CatalogMetadataRefRecordV1::from(&inspection.progress_ref), "complete": terminal});
+            let terminal = inspection.published.as_ref().is_some_and(|published| {
+                inspection.requests.is_empty() && published.progress.state == VectorRetirementProgressState::Completed
+            });
+            let payload = match &inspection.published {
+                Some(published) => serde_json::json!({
+                    "authorization_ref": CatalogMetadataRefRecordV1::from(&published.authorization_ref),
+                    "progress_ref": CatalogMetadataRefRecordV1::from(&published.progress_ref),
+                    "complete": terminal
+                }),
+                None => {
+                    let plan_ref = original
+                        .job
+                        .input
+                        .plan_ref
+                        .as_ref()
+                        .ok_or_else(|| maintenance_error("retirement GC plan missing"))?;
+                    serde_json::json!({
+                        "plan_ref": plan_ref,
+                        "published": false
+                    })
+                }
+            };
             let current = self
                 .maintenance_read_job(&resource, original.job.job_id, false)
                 .await?
@@ -346,9 +426,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 )
                 .await?;
             if fresh.resource != inspection.resource
-                || fresh.authorization_ref != inspection.authorization_ref
-                || fresh.progress_ref != inspection.progress_ref
-                || fresh.progress != inspection.progress
+                || fresh.published != inspection.published
                 || fresh.requests != inspection.requests
             {
                 return Err(TableCatalogStoreError::Conflict("retirement recovery observation changed".into()));
@@ -356,74 +434,100 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let mut next = original.job.clone();
             let now = OffsetDateTime::now_utc();
             next.updated_at = maintenance_format_time(now);
-            if terminal {
-                if !evidence.is_empty() {
-                    return Err(maintenance_error("completed retirement has unexpected recovery evidence"));
-                }
-                let progress_copy = self
-                    .maintenance_copy_source(&resource, &inspection.progress_ref, &protection.fence)
-                    .await?;
-                let result = VectorMaintenanceResultV1 {
-                    version: 1,
-                    job_id: next.job_id,
-                    recorded_by_job_id: next.job_id,
-                    attempt: next.attempt,
-                    text_retry_generation: next.text_retry_generation,
-                    resource: next.resource.clone(),
-                    finished_at: next.updated_at.clone(),
-                    effect: VectorMaintenanceResultEffect::Retired,
-                    stages: Vec::new(),
-                    commit_refs: Vec::new(),
-                    retirement_refs: vec![(&inspection.authorization_ref).into()],
-                    output_refs: vec![(&progress_copy).into()],
-                    reason: None,
-                };
-                let bytes = encode_vector_maintenance_record(&result)?;
-                let sha = hex_simd::encode_to_string(Sha256::digest(&bytes), hex_simd::AsciiCase::Lower);
-                let path = format!(
-                    "{}results/{}/attempt-{}/{sha}.json",
-                    self.paths.vector_maintenance_prefix(&resource)?,
-                    table_catalog_path_hash(&next.job_id.to_string()),
-                    next.attempt
-                );
-                let reference = self
-                    .maintenance_write_immutable(&resource, path, bytes, &protection.fence)
-                    .await?;
-                next.state = VectorMaintenanceJobState::Succeeded;
-                next.result_ref = Some((&reference).into());
-                next.finished_at = Some(next.updated_at.clone());
-                next.failure = None;
-                next.next_retry_at = None;
-            } else {
-                let completion = completion
-                    .ok_or_else(|| TableCatalogStoreError::Conflict("original retirement owner completion is unknown".into()))?;
-                inspection.merge_owned_completions(&[completion])?;
-                if evidence.len() != inspection.requests.len() {
-                    return Err(maintenance_error("retirement recovery evidence omits targets"));
-                }
-                let mut seen = BTreeSet::new();
-                for value in evidence {
-                    if !seen.insert(value.request.ordinal) || !inspection.requests.contains(&value.request) {
-                        return Err(maintenance_error("retirement recovery evidence target differs"));
+            if let Some(published) = &inspection.published {
+                if terminal {
+                    if !evidence.is_empty() {
+                        return Err(maintenance_error("completed retirement has unexpected recovery evidence"));
                     }
-                    let current = self
-                        .backend
-                        .object_metadata(resource.storage_bucket_id(), &value.request.target.object_key)
+                    let progress_copy = self
+                        .maintenance_copy_source(&resource, &published.progress_ref, &protection.fence)
                         .await?;
-                    match (current, value.observed) {
-                        (None, None) => {}
-                        (Some(current), Some(observed)) => {
-                            let key = CatalogObjectKey::try_new(value.request.target.object_key.clone())?;
-                            if VectorRetirementTargetV1::from_object_metadata(&resource, key.clone(), &current)?
-                                != value.request.target
-                                || VectorRetirementTargetV1::from_object_metadata(&resource, key, &observed)?
-                                    != value.request.target
-                            {
-                                return Err(TableCatalogStoreError::Conflict("retirement recovery target changed".into()));
-                            }
-                        }
-                        _ => return Err(TableCatalogStoreError::Conflict("retirement recovery presence changed".into())),
+                    let result = VectorMaintenanceResultV1 {
+                        version: 1,
+                        job_id: next.job_id,
+                        recorded_by_job_id: next.job_id,
+                        attempt: next.attempt,
+                        text_retry_generation: next.text_retry_generation,
+                        resource: next.resource.clone(),
+                        finished_at: next.updated_at.clone(),
+                        effect: VectorMaintenanceResultEffect::Retired,
+                        stages: Vec::new(),
+                        commit_refs: Vec::new(),
+                        retirement_refs: vec![(&published.authorization_ref).into()],
+                        output_refs: vec![(&progress_copy).into()],
+                        reason: None,
+                    };
+                    let bytes = encode_vector_maintenance_record(&result)?;
+                    let sha = hex_simd::encode_to_string(Sha256::digest(&bytes), hex_simd::AsciiCase::Lower);
+                    let path = format!(
+                        "{}results/{}/attempt-{}/{sha}.json",
+                        self.paths.vector_maintenance_prefix(&resource)?,
+                        table_catalog_path_hash(&next.job_id.to_string()),
+                        next.attempt
+                    );
+                    let reference = self
+                        .maintenance_write_immutable(&resource, path, bytes, &protection.fence)
+                        .await?;
+                    next.state = VectorMaintenanceJobState::Succeeded;
+                    next.result_ref = Some((&reference).into());
+                    next.finished_at = Some(next.updated_at.clone());
+                    next.failure = None;
+                    next.next_retry_at = None;
+                } else {
+                    let completion = completion.ok_or_else(|| {
+                        TableCatalogStoreError::Conflict("original retirement owner completion is unknown".into())
+                    })?;
+                    inspection.merge_owned_completions(&[completion])?;
+                    if evidence.len() != inspection.requests.len() {
+                        return Err(maintenance_error("retirement recovery evidence omits targets"));
                     }
+                    let mut seen = BTreeSet::new();
+                    for value in evidence {
+                        if !seen.insert(value.request.ordinal) || !inspection.requests.contains(&value.request) {
+                            return Err(maintenance_error("retirement recovery evidence target differs"));
+                        }
+                        let current = self
+                            .backend
+                            .object_metadata(resource.storage_bucket_id(), &value.request.target.object_key)
+                            .await?;
+                        match (current, value.observed) {
+                            (None, None) => {}
+                            (Some(current), Some(observed)) => {
+                                let key = CatalogObjectKey::try_new(value.request.target.object_key.clone())?;
+                                if VectorRetirementTargetV1::from_object_metadata(&resource, key.clone(), &current)?
+                                    != value.request.target
+                                    || VectorRetirementTargetV1::from_object_metadata(&resource, key, &observed)?
+                                        != value.request.target
+                                {
+                                    return Err(TableCatalogStoreError::Conflict("retirement recovery target changed".into()));
+                                }
+                            }
+                            _ => return Err(TableCatalogStoreError::Conflict("retirement recovery presence changed".into())),
+                        }
+                    }
+                    if next.attempt >= next.policy.max_attempts {
+                        protection.fence.ensure_held()?;
+                        return Ok(current);
+                    }
+                    let seconds = next
+                        .policy
+                        .retry_initial_backoff_seconds
+                        .saturating_mul(1u64 << (next.attempt - 1))
+                        .min(next.policy.retry_max_backoff_seconds);
+                    next.state = VectorMaintenanceJobState::RetryScheduled;
+                    next.failure = Some(VectorMaintenanceFailureCode::Interrupted);
+                    next.next_retry_at = Some(maintenance_format_time(now + Duration::seconds(seconds as i64)));
+                    next.finished_at = None;
+                    next.result_ref = None;
+                }
+            } else {
+                if !evidence.is_empty() || completion.is_some() {
+                    return Err(maintenance_error("unpublished retirement job has unexpected recovery evidence"));
+                }
+                if original.job.state == VectorMaintenanceJobState::ManualReview {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "manual review retirement job requires operator resolution".into(),
+                    ));
                 }
                 if next.attempt >= next.policy.max_attempts {
                     protection.fence.ensure_held()?;
