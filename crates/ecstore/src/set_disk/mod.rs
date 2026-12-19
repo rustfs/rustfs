@@ -1268,6 +1268,13 @@ pub use ops::multipart::multipart_object_checksum_record;
 #[cfg(test)]
 pub(crate) use ops::object::replication_status_writeback_is_current_for;
 
+/// Exercise the production historical-delete decoder on a single backup.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_historical_delete_backup(raw: &[u8]) -> bool {
+    ops::delete_recovery::historical_null_version(raw, "bucket", "key", Uuid::nil())
+        .is_some_and(|info| !info.deleted && info.inline_data())
+}
+
 /// Resolve a synthetic metadata fanout with the production set quorum reducer.
 ///
 /// The caller supplies one error slot per metadata record.
