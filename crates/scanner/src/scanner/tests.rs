@@ -6190,6 +6190,84 @@ async fn scanner_usage_state_reset_publishes_fenced_bootstrap_marker() {
 }
 
 #[tokio::test]
+async fn scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted_backup() {
+    for backup_epoch in [7_u64, 8_u64] {
+        let (_temp_dir, store) = setup_scanner_cycle_store().await;
+        let cycle = CurrentCycle {
+            current: 41,
+            next: 42,
+            cycle_completed: vec![Timestamp::now()],
+            started: Timestamp::now(),
+        };
+        save_config(
+            store.clone(),
+            DATA_USAGE_BLOOM_NAME_PATH.as_str(),
+            encode_scanner_cycle_state(&cycle, 7).expect("cycle state should encode"),
+        )
+        .await
+        .expect("cycle state should persist");
+        let marker = DataUsageInfo {
+            last_update: Some(std::time::SystemTime::UNIX_EPOCH),
+            scanner_epoch: Some(7),
+            usage_snapshot_converged: Some(false),
+            usage_snapshot_bootstrap_pending: true,
+            ..Default::default()
+        };
+        save_config(
+            store.clone(),
+            DATA_USAGE_OBJ_NAME_PATH.as_str(),
+            serde_json::to_vec(&marker).expect("bootstrap marker should encode"),
+        )
+        .await
+        .expect("bootstrap marker should persist");
+        let backup_path = format!("{}.bkp", DATA_USAGE_OBJ_NAME_PATH.as_str());
+        let mut backup = complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH), 0);
+        backup.scanner_epoch = Some(backup_epoch);
+        backup.scanner_cycle = Some(41);
+        save_config(
+            store.clone(),
+            backup_path.as_str(),
+            serde_json::to_vec(&backup).expect("persisted backup should encode"),
+        )
+        .await
+        .expect("persisted backup should persist");
+
+        let startup_err = persisted_usage_floor_for_startup(store.clone(), false)
+            .await
+            .expect_err("a bootstrap marker below a persisted backup must fail closed at startup");
+        assert!(
+            startup_err
+                .to_string()
+                .contains("scanner usage bootstrap conflicts with a persisted backup"),
+            "unexpected startup error: {startup_err}"
+        );
+
+        let expected_epoch = backup_epoch + 1;
+        let result = reset_scanner_usage_state_for_full_rebuild(CancellationToken::new(), store.clone())
+            .await
+            .expect("usage state reset should supersede the stale bootstrap marker");
+        assert_eq!(result.leader_epoch, expected_epoch);
+        assert_eq!(result.next_cycle, 42);
+        assert!(result.reset_paths.contains(&backup_path));
+
+        let (floor, state) = persisted_usage_floor_for_startup(store.clone(), true)
+            .await
+            .expect("superseded reset marker should load cleanly");
+        assert_eq!(floor.leader_epoch, expected_epoch);
+        assert_eq!(state, PersistedUsageFloorStartup::BootstrapPending);
+        let usage = read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+            .await
+            .expect("reset marker should remain");
+        let usage = serde_json::from_slice::<DataUsageInfo>(&usage).expect("reset marker should decode");
+        assert_eq!(usage.scanner_epoch, Some(expected_epoch));
+        assert!(matches!(
+            read_config(store.clone(), backup_path.as_str()).await,
+            Err(EcstoreError::ConfigNotFound)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn scanner_usage_state_reset_bootstrap_survives_stale_cleanup_slots_after_restart() {
     let store = Arc::new(MemoryConfigStore::default());
     let mut marker = DataUsageInfo {
