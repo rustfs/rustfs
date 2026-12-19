@@ -3374,15 +3374,44 @@ pub(crate) const SPLIT_DELETE_PROOF: &str = "split-delete-proof";
 /// Bind the two exact generations admitted under the same namespace lock.
 /// The journal already persists the delete request on every prepared drive.
 pub(crate) fn split_delete_proof(live: &DeleteRecoveryVersionIdentity, marker: &DeleteRecoveryVersionIdentity) -> String {
+    format!(
+        "{}{}",
+        hex_simd::encode_to_string(live.metadata_digest, hex_simd::AsciiCase::Lower),
+        split_marker_binding(marker, live.data_dir.unwrap_or_default())
+    )
+}
+
+fn split_marker_binding(marker: &DeleteRecoveryVersionIdentity, dir: Uuid) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::new()
-        .chain_update(live.metadata_digest)
         .chain_update(marker.metadata_digest)
+        .chain_update(dir.as_bytes())
         .finalize();
     hex_simd::encode_to_string(digest, hex_simd::AsciiCase::Lower)
 }
 
 impl DeleteRecoveryJournal {
+    pub(crate) fn split_marker_dir(&self) -> Option<Uuid> {
+        let ([request], [marker]) = (self.requests.as_slice(), self.original_versions.as_slice()) else {
+            return None;
+        };
+        let dir = request.data_dir.filter(|dir| !dir.is_nil() && *dir != self.transaction)?;
+        let proof = rustfs_utils::http::metadata_compat::get_consistent_str(&request.metadata, SPLIT_DELETE_PROOF)?;
+        (marker.deleted
+            && marker.version_id.is_none()
+            && request.version_id.is_none()
+            && !request.deleted
+            && !request.mark_deleted
+            && !request.tier_free_version()
+            && self.target_digest.is_none()
+            && self.deleted_versions == [Uuid::nil()]
+            && self.bucket_incarnation.is_some_and(|id| !id.is_nil())
+            && request.mod_time == marker.mod_time
+            && proof.len() == 128
+            && proof.ends_with(&split_marker_binding(marker, dir)))
+        .then_some(dir)
+    }
+
     pub(crate) fn matches_split_peer(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
         let ([request], [original], [other]) = (self.requests.as_slice(), self.original_versions.as_slice(), current) else {
             return false;
@@ -3405,7 +3434,10 @@ impl DeleteRecoveryJournal {
         } else {
             (original, other)
         };
-        live.data_dir.is_some()
+        self.original_digest.is_some()
+            && live.data_dir.is_some()
+            && request.data_dir == live.data_dir
+            && request.mod_time == marker.mod_time
             && marker.data_dir.is_none()
             && live.mod_time.zip(marker.mod_time).is_some_and(|(a, b)| a < b)
             && rustfs_utils::http::metadata_compat::get_consistent_str(&request.metadata, SPLIT_DELETE_PROOF)

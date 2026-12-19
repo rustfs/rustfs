@@ -2898,6 +2898,21 @@ impl LocalDisk {
             original_versions,
             predecessors,
         };
+        // A split marker has no data reference. Journal only the exact
+        // residual part admitted with it, on both preparation and replay.
+        if let Some(dir) = journal.split_marker_dir() {
+            if !journal.data_dirs.is_empty()
+                || authority.is_some_and(|a| !a.matches_split_peer(&journal.original_versions) || a.data_dirs != [dir])
+            {
+                return Err(DiskError::OutdatedXLMeta);
+            }
+            match self.list_dir("", volume, &format!("{object}/{dir}"), 2).await {
+                Ok(entries) if entries == ["part.1"] => journal.data_dirs.push(dir),
+                Err(DiskError::FileNotFound) => {}
+                Ok(_) => return Err(DiskError::OutdatedXLMeta),
+                Err(error) => return Err(error),
+            }
+        }
         if let Some(authority) = authority {
             if authority.volume != volume
                 || authority.object != object
@@ -2905,22 +2920,6 @@ impl LocalDisk {
                 || authority.bucket_incarnation != incarnation
             {
                 return Err(DiskError::OutdatedXLMeta);
-            }
-            // A marker has no data directory of its own. Only a certified
-            // split peer can identify the residual shard beside that marker.
-            if let [origin] = authority.original_versions.as_slice()
-                && !origin.deleted
-                && authority.matches_split_peer(&journal.original_versions)
-            {
-                let dir = origin.data_dir.ok_or(DiskError::OutdatedXLMeta)?;
-                if dir.is_nil() || dir == transaction || authority.data_dirs != [dir] || !journal.data_dirs.is_empty() {
-                    return Err(DiskError::OutdatedXLMeta);
-                }
-                let entries = self.list_dir("", volume, &format!("{object}/{dir}"), 2).await?;
-                if entries != ["part.1"] {
-                    return Err(DiskError::OutdatedXLMeta);
-                }
-                journal.data_dirs.push(dir);
             }
             journal.original_versions.clone_from(&authority.original_versions);
             journal.deleted_versions.clone_from(&authority.deleted_versions);
@@ -3925,6 +3924,8 @@ impl LocalDisk {
         prevalidated_paths: Option<PrevalidatedDeleteContext>,
     ) -> Result<Option<()>> {
         if !opts.recoverable_delete
+            || (fi.data_dir.is_some()
+                && rustfs_utils::http::metadata_compat::contains_key_str(&fi.metadata, crate::disk::SPLIT_DELETE_PROOF))
             || opts.undo_write
             || opts.expected_delete_marker.is_some()
             || pool_meta_native::is_object(&self.root, volume, object)

@@ -3048,7 +3048,13 @@ fn finished_null_delete(
     let Some(source) = copies
         .iter()
         .filter_map(|c| c.journal.as_ref())
-        .find(|j| !j.requests.is_empty())
+        .filter(|j| {
+            !j.requests.is_empty()
+                && j.original_versions
+                    .iter()
+                    .any(|v| !v.deleted && v.version_id.unwrap_or_default().is_nil())
+        })
+        .max_by_key(|j| j.original_digest.is_some())
     else {
         return false;
     };
@@ -3068,6 +3074,13 @@ fn finished_null_delete(
     {
         return false;
     }
+    // Split requests retain the marker time even after its own receipt is collected.
+    let floor = if rustfs_utils::http::metadata_compat::contains_key_str(&request.metadata, crate::disk::SPLIT_DELETE_PROOF) {
+        let Some(marker_time) = request.mod_time else { return false };
+        old.mod_time.max(Some(marker_time))
+    } else {
+        old.mod_time
+    };
     // Without a marker decision, require a unanimous newer object.
     // A foreign version on one returning member is not a successor proof.
     if markers.is_empty()
@@ -3075,7 +3088,7 @@ fn finished_null_delete(
             versions.iter().any(|v| {
                 !v.deleted
                     && !source.original_versions.contains(v)
-                    && matches!((v.mod_time, old.mod_time), (Some(new), Some(previous)) if new > previous)
+                    && matches!((v.mod_time, floor), (Some(new), Some(previous)) if new > previous)
             })
         })
     {
@@ -3090,8 +3103,7 @@ fn finished_null_delete(
             None => true,
             Some(v) => {
                 slots.next().is_none()
-                    && (markers.contains(v)
-                        || matches!((v.mod_time, old.mod_time), (Some(new), Some(previous)) if new > previous))
+                    && (markers.contains(v) || matches!((v.mod_time, floor), (Some(new), Some(previous)) if new > previous))
             }
         };
         let retained = |v: &&DeleteRecoveryVersionIdentity| v.version_id.is_some_and(|id| !id.is_nil() && !deleted.contains(&id));
@@ -3455,7 +3467,7 @@ impl SetDisks {
         object: &str,
         opts: &crate::object_api::ObjectOptions,
         split: bool,
-    ) -> Option<(rustfs_filemeta::FileInfo, Option<String>)> {
+    ) -> Option<(rustfs_filemeta::FileInfo, Option<(String, time::OffsetDateTime)>)> {
         if crate::bucket::lockless_cache::is_lockless_cache_bucket(bucket)
             || opts.expiration.expire
             || opts
@@ -3552,7 +3564,7 @@ impl SetDisks {
             if source.mod_time? >= marker.mod_time? || source.data_dir != Some(dir) {
                 return None;
             }
-            Some(crate::disk::split_delete_proof(&generation?, &marker))
+            Some((crate::disk::split_delete_proof(&generation?, &marker), marker.mod_time?))
         } else {
             None
         };
@@ -4621,20 +4633,40 @@ mod tests {
 
     #[tokio::test]
     async fn historical_delete_metadata_split_preserves_external_shards() {
-        exercise_historical_split("historical-delete-metadata-split", false, false).await;
+        exercise_historical_split("historical-delete-metadata-split", SplitCase::Unstamped).await;
     }
 
     #[tokio::test]
     async fn historical_delete_metadata_split_commits_unqualified_delete() {
-        exercise_historical_split("historical-delete-metadata-commit", true, false).await;
+        exercise_historical_split("historical-delete-metadata-commit", SplitCase::Ordinary).await;
     }
 
     #[tokio::test]
     async fn historical_delete_metadata_split_recovers_interrupted_prepare_and_partial_commit() {
-        exercise_historical_split("historical-delete-interrupted", true, true).await;
+        exercise_historical_split("historical-delete-interrupted", SplitCase::Interrupted).await;
     }
 
-    async fn exercise_historical_split(bucket: &str, stamped: bool, interrupt: bool) {
+    #[tokio::test]
+    async fn historical_delete_metadata_missing_residual_directory_is_idempotent() {
+        exercise_historical_split("historical-delete-missing-part", SplitCase::MissingPart).await;
+    }
+
+    #[tokio::test]
+    async fn historical_delete_metadata_marker_first_replacement_retires_receipts() {
+        exercise_historical_split("historical-delete-marker-first", SplitCase::Replacement).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum SplitCase {
+        Unstamped,
+        Ordinary,
+        Interrupted,
+        MissingPart,
+        Replacement,
+    }
+
+    async fn exercise_historical_split(bucket: &str, case: SplitCase) {
+        let stamped = case != SplitCase::Unstamped;
         let object = "object";
         let (dirs, store, disks) = fixture_with_drive_count(bucket, 16).await;
         store.pools[0].disk_set[0].set_test_storage_class_config(
@@ -4714,7 +4746,8 @@ mod tests {
         assert!(heal.absence.is_none());
         let after: Vec<_> = roots.iter().map(|root| root.is_dir().then(|| snapshot(root))).collect();
         assert_eq!(after, before, "heal must retain every shard and its metadata");
-        if interrupt {
+        if !matches!(case, SplitCase::Ordinary | SplitCase::Unstamped) {
+            let mut marker_prepare = None;
             let set = &store.pools[0].disk_set[0];
             let identity = |index: usize| {
                 let bytes = std::fs::read(roots[index].join(STORAGE_FORMAT_FILE)).expect("read split replica");
@@ -4724,6 +4757,8 @@ mod tests {
             let live = identity(0);
             let marker = identity(11);
             let mut request = FileInfo {
+                data_dir: live.data_dir,
+                mod_time: marker.mod_time,
                 name: object.to_owned(),
                 ..Default::default()
             };
@@ -4732,7 +4767,9 @@ mod tests {
                 crate::disk::SPLIT_DELETE_PROOF,
                 crate::disk::split_delete_proof(&live, &marker),
             );
-            for (slots, committed) in [(0..3, false), (11..12, false), (0..9, true)] {
+            let replacement = case == SplitCase::Replacement;
+            let participants = if replacement { 12 } else { 9 };
+            for (slots, committed) in [(0..3, false), (11..12, false), (0..participants, true)] {
                 let transaction = Uuid::new_v4();
                 for slot in slots.clone() {
                     disks[slot]
@@ -4750,6 +4787,14 @@ mod tests {
                         .await
                         .expect("prepare one participant");
                 }
+                if slots.start == 11 {
+                    marker_prepare = Some(
+                        disks[11]
+                            .inspect_delete_transaction(bucket, object, transaction)
+                            .await
+                            .expect("marker preparation"),
+                    );
+                }
                 if committed {
                     for slot in slots {
                         publish(&disks[slot], bucket, transaction).await;
@@ -4758,11 +4803,76 @@ mod tests {
                         .inspect_delete_transaction(bucket, object, transaction)
                         .await
                         .expect("inspect committed source");
-                    let journal = state.journal.expect("persisted proof");
+                    let journal = state.journal.as_ref().expect("persisted proof");
                     let mut foreign = marker.clone();
                     foreign.metadata_digest[0] ^= 1;
                     assert!(!journal.matches_adoption_source(&[foreign]));
                     assert!(journal.matches_adoption_source(std::slice::from_ref(&marker)));
+                    let absent = disks[12]
+                        .inspect_delete_transaction(bucket, object, transaction)
+                        .await
+                        .expect("missing slot");
+                    let witness = disks[12]
+                        .settle_delete_transaction(
+                            bucket,
+                            object,
+                            transaction,
+                            absent.fingerprint,
+                            DeleteRecoveryAction::AdoptCommit {
+                                authority: Box::new(journal.clone()),
+                            },
+                        )
+                        .await
+                        .expect("publish witness first");
+                    let marker_copy = disks[11]
+                        .inspect_delete_transaction(bucket, object, transaction)
+                        .await
+                        .expect("unprepared marker");
+                    let first = witness.journal.as_ref().expect("witness receipt");
+                    if replacement {
+                        assert_eq!(marker_copy.journal.expect("prepared marker").data_dirs, journal.data_dirs);
+                    } else {
+                        assert_eq!(select_adoption_authority(&[first, journal], &marker_copy, first), journal);
+                    }
+                    if case == SplitCase::MissingPart {
+                        std::fs::remove_dir_all(roots[11].join(&data_dir)).expect("simulate prior shard cleanup");
+                    }
+                    if replacement {
+                        let mut reader = PutObjReader::from_vec(b"new generation".to_vec());
+                        store
+                            .put_object(
+                                bucket,
+                                object,
+                                &mut reader,
+                                &ObjectOptions {
+                                    mod_time: Some(marker.mod_time.expect("marker time") + time::Duration::seconds(2)),
+                                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .expect("publish newer object before recovery");
+                    }
+                    set.disks.write().await.rotate_left(if replacement { 11 } else { 12 });
+
+                    let mut marker_first = marker_prepare.take().expect("earlier marker-only prepare");
+                    marker_first.journal.as_mut().expect("marker journal").transaction = transaction;
+                    let mut copies = [marker_first, state.clone()];
+                    for (delta, expected) in [(0, false), (1, true)] {
+                        let mut replacement = live.clone();
+                        replacement.mod_time = Some(marker.mod_time.expect("marker time") + time::Duration::seconds(delta));
+                        replacement.metadata_digest[0] ^= 1;
+                        for copy in &mut copies {
+                            copy.state = DeleteRecoveryState::CommitFinished;
+                            copy.commit_data_safe = true;
+                            copy.current_digest = Some(replacement.metadata_digest);
+                            copy.current_versions = vec![replacement.clone()];
+                        }
+                        assert_eq!(
+                            finished_null_delete(&copies, incarnation, &HashSet::new(), &HashSet::from([Uuid::nil()])),
+                            expected
+                        );
+                    }
                 }
                 let summary = set
                     .recover_delete_object(
@@ -4781,8 +4891,17 @@ mod tests {
                     "{summary:?}"
                 );
                 if committed {
-                    assert_eq!(summary.committed, 1);
-                    assert!(roots.iter().all(|root| !root.join(STORAGE_FORMAT_FILE).exists()));
+                    set.disks.write().await.rotate_right(if replacement { 11 } else { 12 });
+                    if replacement {
+                        assert_eq!(body(&store, bucket, None).await, b"new generation");
+                        store
+                            .delete_object(bucket, object, ObjectOptions::default())
+                            .await
+                            .expect("delete surviving replacement");
+                    } else {
+                        assert_eq!(summary.committed, 1);
+                        assert!(roots.iter().all(|root| !root.join(STORAGE_FORMAT_FILE).exists()));
+                    }
                 } else {
                     assert_eq!(summary.rolled_back, 1);
                     assert_eq!(
@@ -4831,6 +4950,15 @@ mod tests {
                 before
             );
             assert_historical_delete(&store, bucket, &roots, None).await;
+            assert!(!roots[11].join(&data_dir).exists(), "the marker must release the admitted shard");
+            store
+                .delete_object(bucket, object, ObjectOptions::default())
+                .await
+                .expect("delete replacement");
+            store
+                .delete_bucket(bucket, &DeleteBucketOptions::default())
+                .await
+                .expect("no stranded shard after ordinary split delete");
         } else {
             let delete = store.delete_object(bucket, object, ObjectOptions::default()).await;
             assert!(matches!(delete, Err(StorageError::MetadataGenerationSplit)), "{delete:?}");

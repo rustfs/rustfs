@@ -15087,7 +15087,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         };
 
         dfi.set_tier_free_version_id(&find_vid.to_string());
-        if let Some(proof) = split_proof {
+        if let Some((proof, marker_time)) = split_proof {
+            dfi.data_dir = authoritative_file_info.data_dir;
+            dfi.mod_time = Some(marker_time);
             insert_str(&mut dfi.metadata, crate::disk::SPLIT_DELETE_PROOF, proof);
         }
 
