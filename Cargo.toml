@@ -407,7 +407,7 @@ rustc-hash = { version = "2.1.5" }
 serial_test = "4.0.1"
 shadow-rs = { default-features = false, version = "2.0.0" }
 siphasher = "1.0.5"
-smallvec = { version = "1.16.6" }
+smallvec = { version = "1.16.7" }
 compact_str = "0.10.0"
 snap = "1.1.2"
 starshard = { version = "2.4.2" }
@@ -435,7 +435,7 @@ winapi-util = "0.1.11"
 windows = { version = "0.101.0" }
 windows-sys = "0.101.0"
 xxhash-rust = { version = "0.8.21" }
-zip = { version = "9.9.0", default-features = false, features = ["bzip2", "deflate-flate2-zlib-rs", "deflate64", "lzma", "ppmd", "time", "xz", "zstd"] }
+zip = { version = "9.10.0", default-features = false, features = ["bzip2", "deflate-flate2-zlib-rs", "deflate64", "lzma", "ppmd", "time", "xz", "zstd"] }
 zstd = "0.14.5"
 
 # Observability and Metrics
@@ -460,7 +460,7 @@ russh = { version = "0.66.2" }
 russh-sftp = "4.0.0"
 
 # WebDAV
-dav-server = { version = "0.12.0", default-features = false }
+dav-server = { version = "0.12.1", default-features = false }
 
 # Performance Analysis and Memory Profiling
 rustfs-mimalloc = { version = "0.8.1" }
