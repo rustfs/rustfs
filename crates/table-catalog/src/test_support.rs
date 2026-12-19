@@ -1106,6 +1106,7 @@ impl TableCatalogObjectBackend for TestCatalogObjectBackend {
                 version_id: None,
                 etag: (!state.etagless_objects.contains(key)).then(|| record.etag.clone()),
                 delete_marker: false,
+                mod_time: record.mod_time,
             })
             .collect())
     }

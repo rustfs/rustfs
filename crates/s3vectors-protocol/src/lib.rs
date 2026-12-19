@@ -19,6 +19,7 @@ pub mod dto;
 mod error;
 pub mod gateway;
 pub mod gateway_error_bridge;
+pub mod model_check;
 pub mod pagination;
 mod route;
 mod validation;

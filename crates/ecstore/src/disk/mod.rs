@@ -1593,6 +1593,15 @@ impl DiskAPI for Disk {
         }
     }
 
+    async fn append_file_synced(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
+        match self {
+            Disk::Local(local_disk) => local_disk.append_file_synced(volume, path, data).await,
+            Disk::Remote(_) => Err(DiskError::MethodNotAllowed),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.append_file_synced(volume, path, data).await,
+        }
+    }
+
     #[tracing::instrument(level = "trace", skip_all)]
     async fn create_file(&self, _origvolume: &str, volume: &str, path: &str, _file_size: i64) -> Result<FileWriter> {
         match self {
@@ -2568,6 +2577,11 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
     }
 
     async fn append_file(&self, volume: &str, path: &str) -> Result<FileWriter>;
+    /// Append bytes and make the appended range durable before returning.
+    /// Backends without a durable append primitive keep the fail-closed default.
+    async fn append_file_synced(&self, _volume: &str, _path: &str, _data: Bytes) -> Result<()> {
+        Err(DiskError::MethodNotAllowed)
+    }
     async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> Result<FileWriter>;
     async fn create_file_with_cache_reclaim(
         &self,
@@ -3941,9 +3955,15 @@ pub enum DeleteRecoveryRpcOperation {
         max_entries: Option<u32>,
     },
     InspectBucketEmpty,
+    /// Read-only, request-ordered probes with a separate discovery limit per key.
+    ProbeEmptyBoundedBatch {
+        objects: Vec<(String, u32)>,
+    },
 }
 
 impl DeleteRecoveryRpcOperation {
+    pub const MAX_EMPTY_PROBES: usize = crate::object_api::BULK_DELETE_SOURCE_READS;
+
     pub fn try_publish_prepared_batch(items: Vec<(String, Uuid)>, max_entries: Option<u32>) -> Self {
         Self::TryPublishPreparedBatch {
             items: items
@@ -4032,6 +4052,8 @@ pub enum DeleteRecoveryRpcReply {
     BucketEmpty {
         empty: bool,
     },
+    /// The requested key, charged entries and proof of complete, empty discovery.
+    ProbedEmptyBoundedBatch(Vec<(String, u32, bool)>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

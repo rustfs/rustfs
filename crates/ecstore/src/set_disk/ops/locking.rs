@@ -158,7 +158,20 @@ impl SetDisks {
             .iter()
             .find(|key| !uses_short_object_write_lease(key))
             .unwrap_or(&resources[0]);
-        let lock = self.namespace_lock_for_key(policy_key.clone()).await;
+        let mut lock = self.namespace_lock_for_key(policy_key.clone()).await;
+        // A repeated key can occupy a window by itself. Taking both votes in parallel
+        // can split them with a PUT. Transaction locks use a separate versioned key.
+        if let [resource] = resources
+            && resource.version.is_none()
+            && lock.is_multi_voter_distributed()
+        {
+            lock.order_object_writes();
+            return vec![
+                lock.get_write_lock(timeout)
+                    .await
+                    .map_err(|error| self.map_namespace_lock_error(bucket, resource.object.as_ref(), mode, error)),
+            ];
+        }
         lock.get_write_locks_batch(resources, timeout)
             .await
             .into_iter()

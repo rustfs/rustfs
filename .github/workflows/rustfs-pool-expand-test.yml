@@ -180,14 +180,17 @@ jobs:
             --warp-endpoint "${RUSTFS_POOL_WARP_ENDPOINT}" \
             --node-endpoints "${RUSTFS_POOL_NODE_ENDPOINTS}" \
             --log-file "${POOL_ARTIFACT_DIR}/pool-test.log")
-          if [ -n "${{ inputs.package_url }}" ]; then
-            ARGS+=(--package-url "${{ inputs.package_url }}")
-          elif [ -n "${{ inputs.rustfs_version }}" ]; then
-            ARGS+=(--version "${{ inputs.rustfs_version }}")
+          if [ -n "${INPUTS_PACKAGE_URL}" ]; then
+            ARGS+=(--package-url "${INPUTS_PACKAGE_URL}")
+          elif [ -n "${INPUTS_RUSTFS_VERSION}" ]; then
+            ARGS+=(--version "${INPUTS_RUSTFS_VERSION}")
           else
             ARGS+=(--package-url "${{ env.RUSTFS_NIGHTLY_PACKAGE_URL }}")
           fi
           ./auto-testing/rustfs_pool_expand.sh "${ARGS[@]}"
+        env:
+          INPUTS_PACKAGE_URL: ${{ inputs.package_url }}
+          INPUTS_RUSTFS_VERSION: ${{ inputs.rustfs_version }}
 
       - name: Preflight checks
         timeout-minutes: 5
@@ -197,14 +200,17 @@ jobs:
             --warp-endpoint "${RUSTFS_POOL_WARP_ENDPOINT}" \
             --node-endpoints "${RUSTFS_POOL_NODE_ENDPOINTS}" \
             --log-file "${POOL_ARTIFACT_DIR}/pool-test.log")
-          if [ -n "${{ inputs.package_url }}" ]; then
-            ARGS+=(--package-url "${{ inputs.package_url }}")
-          elif [ -n "${{ inputs.rustfs_version }}" ]; then
-            ARGS+=(--version "${{ inputs.rustfs_version }}")
+          if [ -n "${INPUTS_PACKAGE_URL}" ]; then
+            ARGS+=(--package-url "${INPUTS_PACKAGE_URL}")
+          elif [ -n "${INPUTS_RUSTFS_VERSION}" ]; then
+            ARGS+=(--version "${INPUTS_RUSTFS_VERSION}")
           else
             ARGS+=(--package-url "${{ env.RUSTFS_NIGHTLY_PACKAGE_URL }}")
           fi
           ./auto-testing/rustfs_pool_expand.sh "${ARGS[@]}"
+        env:
+          INPUTS_PACKAGE_URL: ${{ inputs.package_url }}
+          INPUTS_RUSTFS_VERSION: ${{ inputs.rustfs_version }}
 
       - name: Reset dedicated pool proxy
         timeout-minutes: 2

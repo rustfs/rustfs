@@ -144,8 +144,8 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x auto-testing/rustfs-replication-test.sh
-          PACKAGE_URL='${{ inputs.package_url }}'
-          RUSTFS_VERSION='${{ inputs.rustfs_version }}'
+          PACKAGE_URL="${INPUTS_PACKAGE_URL}"
+          RUSTFS_VERSION="${INPUTS_RUSTFS_VERSION}"
           SUITE='${{ inputs.suite }}'
           ARGS=(-y --log-file "${LOG_FILE}")
           if [ "${SUITE}" = "all" ] || [ -z "${SUITE}" ] || [ "${SUITE}" = "null" ]; then
@@ -161,6 +161,9 @@ jobs:
             ARGS+=(--package-url "${RUSTFS_NIGHTLY_PACKAGE_URL}")
           fi
           ./auto-testing/rustfs-replication-test.sh "${ARGS[@]}"
+        env:
+          INPUTS_PACKAGE_URL: ${{ inputs.package_url }}
+          INPUTS_RUSTFS_VERSION: ${{ inputs.rustfs_version }}
 
       - name: Generate report
         id: chain_report

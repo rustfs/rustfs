@@ -443,6 +443,18 @@ class SelectTargetsTests(unittest.TestCase):
         self.assertEqual(result["targets"], ["peer_ip_snapshot"])
         self.assertFalse(result["run_mutants"])
 
+    def test_replication_paths_select_expired_retention_target(self) -> None:
+        for path in ("crates/replication/src/object.rs", "crates/ecstore/src/bucket/replication/replication_resyncer.rs"):
+            with self.subTest(path=path):
+                result = select_from_changed_files(
+                    event_name="pull_request",
+                    mode="smoke",
+                    max_total_time=60,
+                    registered=list(ALL_TARGETS),
+                    changed_files=[path],
+                )
+                self.assertIn("replication_expired_retention", result["targets"])
+
     def test_heal_contracts_changes_select_background_admission(self) -> None:
         result = select_from_changed_files(
             event_name="pull_request",

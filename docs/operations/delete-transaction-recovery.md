@@ -324,7 +324,7 @@ For example:
 python3 scripts/test/delete_recovery_perf.py \
   --baseline-binary ./baseline/rustfs --baseline-receipt ./baseline/build.json \
   --candidate-binary ./candidate/rustfs --candidate-receipt ./candidate/build.json \
-  --image rust:1.99.1-trixie --artifact-dir ./delete-performance-results \
+  --image rust:1.100.1-trixie --artifact-dir ./delete-performance-results \
   --cpuset-cpus 2-5 --memory 4g
 ```
 
