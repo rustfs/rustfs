@@ -174,6 +174,228 @@ async fn list_all_vector_bucket_names(
     collected
 }
 
+async fn create_physical_bucket(cluster: &IsolatedCluster, handle: &BucketHandle) {
+    crate::app::storage_api::managed::make_managed_bucket(&cluster.store, handle, &[], &[], &MakeBucketOptions::default())
+        .await
+        .unwrap();
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_bucket_upgrade_preserves_legacy_identity_and_rejects_shadowing() {
+    run_large_stack_test("vector-bucket-upgrade", || async {
+        let cluster = IsolatedCluster::new().await;
+        let account = AccountNamespaceId::empty();
+        let region = &cluster.node_a.service.region;
+        let legacy = |name: &str| {
+            let name = BucketPublicName::try_new(name.to_owned()).unwrap();
+            let id = crate::app::bucket_usecase::legacy_vector_storage_bucket_id(&account, region, &name).unwrap();
+            BucketHandle::try_from_parts(
+                BucketKind::Vector,
+                account.clone(),
+                region.clone(),
+                name,
+                id,
+                BucketIncarnation::try_new(Uuid::new_v4()).unwrap(),
+            )
+            .unwrap()
+        };
+        let existing = legacy("legacy-startup");
+        create_physical_bucket(&cluster, &existing).await;
+        // Both nodes must wait for migration on their very first request.
+        let (listed, peer) = tokio::join!(
+            list_all_vector_bucket_names(&cluster.node_a, Some("legacy-"), 1),
+            list_all_vector_bucket_names(&cluster.node_b, Some("legacy-"), 1),
+        );
+        assert_eq!(peer.len(), 1);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].vector_bucket_name, existing.public_name().as_str());
+
+        // A legacy writer may have added a bucket since this node's startup scan.
+        let late = legacy("legacy-late");
+        create_physical_bucket(&cluster, &late).await;
+        for handle in [existing, late] {
+            let name = handle.public_name().as_str();
+            let create = Request::CreateVectorBucket(serde_json::from_value(json!({"vectorBucketName": name})).unwrap());
+            assert_eq!(cluster.node_b.execute(create).await.unwrap_err().code(), ErrorCode::Conflict);
+            let resolved = cluster
+                .node_a
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, region, handle.public_name())
+                .await
+                .unwrap();
+            assert_eq!(resolved, handle);
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_bucket_peer_recovery_preserves_live_storage_and_continues_after_identity_error() {
+    run_large_stack_test("vector-bucket-recovery-fencing", || async {
+        use crate::table_catalog::{allocate_vector_bucket_handle, reserve_vector_bucket, verify_vector_bucket_snapshot};
+        use std::time::Duration;
+        let cluster = IsolatedCluster::new().await;
+        let node = &cluster.node_b;
+        maintenance::ensure_directory_initialized(&node.app).await.unwrap();
+        let buckets = node.service.buckets();
+        let backend = EcStoreTableCatalogObjectBackend::new(cluster.store.clone());
+        let account = AccountNamespaceId::empty();
+        let region = &node.service.region;
+        let owner = cluster.node_a.app.vector_bucket_directory_runtime().boot_id();
+        let reserve = |name: &'static str, duration| {
+            let backend = &backend;
+            let account = &account;
+            async move {
+                let handle = allocate_vector_bucket_handle(
+                    account.clone(),
+                    region.clone(),
+                    BucketPublicName::try_new(name.to_owned()).unwrap(),
+                )
+                .unwrap();
+                reserve_vector_bucket(backend, &handle, Uuid::new_v4(), owner, duration)
+                    .await
+                    .unwrap()
+            }
+        };
+        let foreign = reserve("aaa-mismatched", Duration::ZERO).await;
+        let other = BucketHandle::try_from_parts(
+            BucketKind::Vector,
+            account.clone(),
+            region.clone(),
+            foreign.handle.public_name().clone(),
+            foreign.handle.storage_bucket_id().clone(),
+            BucketIncarnation::try_new(Uuid::new_v4()).unwrap(),
+        )
+        .unwrap();
+        create_physical_bucket(&cluster, &other).await;
+        let active = reserve("bbb-creating", Duration::from_secs(3600)).await;
+        let complete = reserve("ccc-complete", Duration::ZERO).await;
+        create_physical_bucket(&cluster, complete.bucket_handle()).await;
+        let abandoned = reserve("ddd-interrupted", Duration::ZERO).await;
+        let id = abandoned.handle.storage_bucket_id().as_str();
+        cluster.store.fail_next_bucket_creation_after_intent_for_test(id);
+        assert!(
+            crate::app::storage_api::managed::make_managed_bucket(
+                &cluster.store,
+                abandoned.bucket_handle(),
+                &[],
+                &[],
+                &MakeBucketOptions::default()
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            cluster
+                .store
+                .get_bucket_metadata_from_disk(id)
+                .await
+                .unwrap()
+                .is_uncommitted_vector_creation_intent()
+                .unwrap()
+        );
+
+        assert!(
+            buckets
+                .recover_vector_bucket_directory(&account, region, false)
+                .await
+                .is_err()
+        );
+        verify_vector_bucket_snapshot(&backend, &foreign).await.unwrap();
+        buckets.acquire_bucket_handle_guard(&other).await.unwrap();
+        verify_vector_bucket_snapshot(&backend, &active).await.unwrap();
+        assert_eq!(
+            buckets.recover_vector_bucket_reservation(&complete, false).await.unwrap(),
+            VectorBucketRecoveryOutcome::Published(complete.handle.clone())
+        );
+        buckets
+            .acquire_active_vector_bucket_guard(complete.bucket_handle())
+            .await
+            .unwrap();
+        assert!(
+            crate::table_catalog::lookup_vector_bucket_directory_entry(
+                &backend,
+                &account,
+                region,
+                abandoned.handle.public_name()
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(matches!(
+            cluster.store.get_bucket_metadata_from_disk(id).await,
+            Err(crate::app::storage_api::vector_usecase::StorageError::ConfigNotFound)
+        ));
+
+        // A delayed creator cannot write a new intent after its reservation was removed.
+        let delayed = crate::app::storage_api::managed::make_reserved_vector_bucket(
+            &cluster.store,
+            abandoned.bucket_handle(),
+            &[],
+            &[],
+            Box::pin(async {
+                verify_vector_bucket_snapshot(&backend, &abandoned)
+                    .await
+                    .map_err(crate::app::storage_api::vector_usecase::StorageError::other)
+            }),
+        )
+        .await;
+        assert!(delayed.is_err());
+        assert!(matches!(
+            cluster.store.get_bucket_metadata_from_disk(id).await,
+            Err(crate::app::storage_api::vector_usecase::StorageError::ConfigNotFound)
+        ));
+
+        // The next periodic pass still reaches later expired peer reservations.
+        let expired = reserve("zzz-expired", Duration::ZERO).await;
+        maintenance::run_directory_pass(&node.app).await;
+        assert!(
+            crate::table_catalog::lookup_vector_bucket_directory_entry(&backend, &account, region, expired.handle.public_name())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        verify_vector_bucket_snapshot(&backend, &active).await.unwrap();
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_bucket_anchor_retries_require_confirmed_directory_absence() {
+    run_large_stack_test("vector-bucket-anchor", || async {
+        let cluster = IsolatedCluster::new().await;
+        let buckets = cluster.node_a.service.buckets();
+        let account = AccountNamespaceId::empty();
+        let region = &cluster.node_a.service.region;
+        let name = BucketPublicName::try_new("anchor-identity".to_owned()).unwrap();
+        assert!(
+            buckets
+                .resolve_listed_vector_bucket_anchor(&account, region, name.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let handle = buckets
+            .create_vector_bucket(&account, region, &name, vec![], vec![])
+            .await
+            .unwrap();
+        cluster
+            .store
+            .delete_managed_bucket_with_preparation(&handle, |_| async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(matches!(
+            buckets
+                .resolve_listed_vector_bucket_anchor(&account, region, name.as_str())
+                .await,
+            Err(BucketResolveError::CapabilityUnavailable)
+        ));
+    });
+}
+
 #[test]
 #[serial_test::serial]
 fn vector_bucket_concurrent_same_name_create_across_two_nodes_elects_single_winner() {
@@ -308,6 +530,8 @@ fn vector_bucket_fault_injection_isolates_uncommitted_instances_and_recovers_ato
     run_large_stack_test("vector-pr02-fault-injection-and-recovery", || async {
         let cluster = IsolatedCluster::new().await;
 
+        // Both nodes are running before the simulated interruption.
+        maintenance::ensure_directory_initialized(&cluster.node_b.app).await.unwrap();
         for (label, point, expects_publish_on_recovery) in [
             ("after-reserve", VectorBucketCreateFaultPoint::AfterDirectoryReserve, false),
             (

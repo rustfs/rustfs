@@ -1,30 +1,44 @@
 #!/usr/bin/env python3
-"""Test S3 Vectors same-version write, stop, cold restart, and crash/interruption recovery.
-
-Run with Python 3.11+, boto3, and a built RustFS binary.
-"""
+"""Verify Lance 14.0.2 -> 15.0.0 -> 14.0.2 compatibility and S3 Vectors restart recovery."""
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError, ConnectionClosedError, EndpointConnectionError
 
+ROOT = Path(__file__).resolve().parents[2]
 BUCKET = "alpha-vector-restart"
 RECREATE_BUCKET = "beta-vector-recreate"
 TAIL_BUCKET = "zzz-vector-tail"
 INDEX = {"vectorBucketName": BUCKET, "indexName": "vectors"}
+
+
+def require_lance_version(binary, source, expected):
+    report = subprocess.check_output([binary, "--version"], text=True)
+    revision = re.search(r"^git commit\s*:\s*([a-f0-9]{40})\s*$", report, re.MULTILINE)
+    if not revision:
+        raise ValueError(f"Missing build revision in {binary} --version")
+    commit = revision[1]
+    lock = subprocess.check_output(["git", "-C", source, "show", f"{commit}:Cargo.lock"], text=True)
+    versions = [pkg["version"] for pkg in tomllib.loads(lock)["package"] if pkg["name"] == "lance"]
+    if versions != [expected]:
+        raise ValueError(f"{binary} at {commit} uses Lance {versions}, expected {expected}")
+    print(f"RustFS {commit} uses Lance {expected}", flush=True)
 
 
 def make_client(env):
@@ -94,7 +108,6 @@ def check_vectors(client, *expected):
 
 def list_all_buckets(client, *, prefix=None, page_size=2):
     names = []
-    summaries = []
     token = None
     while True:
         kwargs = {"maxResults": page_size}
@@ -111,7 +124,6 @@ def list_all_buckets(client, *, prefix=None, page_size=2):
             if "rustfs-v-" in item["vectorBucketArn"]:
                 raise AssertionError(f"Physical bucket ID leaked into public ARN: {item['vectorBucketArn']}")
             names.append(name)
-            summaries.append(item)
         token = page.get("nextToken")
         if not token:
             break
@@ -120,7 +132,7 @@ def list_all_buckets(client, *, prefix=None, page_size=2):
     return names
 
 
-def verify_restart_and_interruption_recovery(binary, directory):
+def server_environment(directory):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         address = f"127.0.0.1:{sock.getsockname()[1]}"
@@ -136,7 +148,53 @@ def verify_restart_and_interruption_recovery(binary, directory):
         RUSTFS_S3VECTORS_ENABLE="true",
         RUSTFS_SSE_S3_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
     )
+    return env
 
+
+def upgrade_and_rollback(previous, current, directory):
+    env = server_environment(directory)
+    keep = vector("keep", [1, 0], "seed")
+    original = vector("update", [0, 1], "seed")
+    removed = vector("remove", [1, 1], "seed")
+    updated = vector("update", [3, 4], "upgrade")
+    added = vector("added", [5, 6], "upgrade")
+    rolled_back = vector("added", [7, 8], "rollback")
+    print("Creating and mutating the index with Lance 14.0.2", flush=True)
+    with server(previous, directory, env) as (client, _proc):
+        client.create_vector_bucket(vectorBucketName=BUCKET)
+        client.create_index(**INDEX, dataType="float32", dimension=2, distanceMetric="euclidean")
+        client.put_vectors(**INDEX, vectors=[keep, original, removed, vector("seed-delete", [2, 2], "seed")])
+        client.delete_vectors(**INDEX, keys=["seed-delete"])
+        check_vectors(client, keep, original, removed)
+    print("Reading and updating the index with Lance 15.0.0", flush=True)
+    with server(current, directory, env) as (client, _proc):
+        if list_all_buckets(client, prefix=BUCKET) != [BUCKET]:
+            raise AssertionError("Legacy bucket missing after upgrade")
+        client.get_vector_bucket(vectorBucketName=BUCKET)
+        try:
+            client.create_vector_bucket(vectorBucketName=BUCKET)
+        except ClientError as exc:
+            if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 409:
+                raise
+        else:
+            raise AssertionError("Duplicate create shadowed the legacy bucket")
+        check_vectors(client, keep, original, removed)
+        client.put_vectors(**INDEX, vectors=[updated, added])
+        client.delete_vectors(**INDEX, keys=["remove"])
+        check_vectors(client, keep, updated, added)
+    print("Reading and updating the upgraded index with Lance 14.0.2", flush=True)
+    with server(previous, directory, env) as (client, _proc):
+        check_vectors(client, keep, updated, added)
+        client.put_vectors(**INDEX, vectors=[rolled_back])
+        client.delete_vectors(**INDEX, keys=["update"])
+        check_vectors(client, keep, rolled_back)
+    print("Reopening the rollback writes with Lance 14.0.2", flush=True)
+    with server(previous, directory, env) as (client, _proc):
+        check_vectors(client, keep, rolled_back)
+
+
+def verify_restart_and_interruption_recovery(binary, directory):
+    env = server_environment(directory)
     keep = vector("keep", [1, 0], "seed")
     original = vector("update", [0, 1], "seed")
     removed = vector("remove", [1, 1], "seed")
@@ -209,36 +267,33 @@ def verify_restart_and_interruption_recovery(binary, directory):
 
     print("Stage 3: Injecting ungraceful SIGKILL during concurrent bucket creations", flush=True)
     crash_candidates = [f"crash-candidate-{idx:02d}" for idx in range(8)]
-    with server(binary, directory, env, crash_on_exit=True) as (client, _proc):
-        client.put_vectors(**INDEX, vectors=[post_crash])
-        check_vectors(client, keep, updated, added, post_crash)
+    started = threading.Event()
+    acknowledged = set()
 
-        started = threading.Event()
+    def create_in_flight():
+        with closing(make_client(env)) as worker:
+            worker.meta.events.register("before-send.s3vectors.CreateVectorBucket", lambda **kwargs: started.set())
+            for candidate in crash_candidates:
+                try:
+                    worker.create_vector_bucket(vectorBucketName=candidate)
+                except (ConnectionClosedError, EndpointConnectionError):
+                    break
+                acknowledged.add(candidate)
 
-        def create_in_flight():
-            worker = make_client(env)
-            try:
-                for idx, candidate in enumerate(crash_candidates):
-                    if idx == 0:
-                        started.set()
-                    try:
-                        worker.create_vector_bucket(vectorBucketName=candidate)
-                    except Exception:
-                        break
-            finally:
-                worker.close()
-
-        bg = threading.Thread(target=create_in_flight, daemon=True)
-        bg.start()
-        started.wait(timeout=5)
-        time.sleep(0.02)
-        # Exiting context sends SIGKILL while bucket creations may be mid-flight.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with server(binary, directory, env, crash_on_exit=True) as (client, _proc):
+            client.put_vectors(**INDEX, vectors=[post_crash])
+            check_vectors(client, keep, updated, added, post_crash)
+            pending = executor.submit(create_in_flight)
+            if not started.wait(timeout=10):
+                raise RuntimeError("Timed out waiting for CreateVectorBucket to start")
+        pending.result(timeout=35)
 
     print("Stage 4: Restarting after SIGKILL, verifying recovery and continued read/write", flush=True)
     with server(binary, directory, env) as (client, _proc):
         check_vectors(client, keep, updated, added, post_crash)
         listed_after_crash = set(list_all_buckets(client, page_size=2))
-        for committed_name in (BUCKET, RECREATE_BUCKET, TAIL_BUCKET):
+        for committed_name in (BUCKET, RECREATE_BUCKET, TAIL_BUCKET, *acknowledged):
             if committed_name not in listed_after_crash:
                 raise AssertionError(f"Committed bucket {committed_name} missing after crash recovery")
 
@@ -264,11 +319,16 @@ def verify_restart_and_interruption_recovery(binary, directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, help="RustFS binary under test")
+    parser.add_argument("previous", type=Path, help="RustFS binary built with Lance 14.0.2")
+    parser.add_argument("current", type=Path, help="RustFS binary built with Lance 15.0.0")
+    parser.add_argument("--previous-source", type=Path, default=ROOT, help="repository containing the previous build revision")
     args = parser.parse_args()
-    binary = args.binary.resolve()
-    if not binary.is_file():
-        raise FileNotFoundError(f"RustFS binary does not exist: {binary}")
+    previous, current = args.previous.resolve(), args.current.resolve()
+    require_lance_version(previous, args.previous_source, "14.0.2")
+    require_lance_version(current, ROOT, "15.0.0")
+    with tempfile.TemporaryDirectory(prefix="rustfs-lance-upgrade-") as temp:
+        upgrade_and_rollback(previous, current, Path(temp))
+    print("Lance 14.0.2 -> 15.0.0 -> 14.0.2 read/write and cold reopen passed", flush=True)
     with tempfile.TemporaryDirectory(prefix="rustfs-vector-restart-") as temp:
-        verify_restart_and_interruption_recovery(binary, Path(temp))
+        verify_restart_and_interruption_recovery(current, Path(temp))
     print("S3 Vectors same-version write, stop, restart, and crash recovery passed", flush=True)

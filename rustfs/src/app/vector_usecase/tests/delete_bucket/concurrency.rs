@@ -92,6 +92,70 @@ fn vector_list_error_normalization_rejects_unmodeled_conflicts_and_maps_catalog_
 
 #[test]
 #[serial_test::serial]
+fn vector_bucket_interrupted_delete_retains_identity_until_storage_cleanup_completes() {
+    run_large_stack_test("vector-bucket-delete-recovery", || async {
+        use crate::table_catalog::{VectorBucketDirectoryPhase, lookup_vector_bucket_directory_entry};
+        let fixture = Fixture::new().await;
+        let store = fixture.app.object_store();
+        let backend = EcStoreTableCatalogObjectBackend::new(store.clone());
+        for boundary in [
+            VectorBucketPausePoint::AfterDeletePreparation,
+            VectorBucketPausePoint::AfterPhysicalDelete,
+        ] {
+            let name = format!("interrupted-{}", Uuid::new_v4().simple());
+            create_bucket(&fixture, &name).await;
+            let handle = resolve_handle(&fixture, &name).await;
+            let (paused_rx, _release, pause_state) = one_shot_pause();
+            let expected = handle.clone();
+            let _pause = VectorBucketPauseGuard::install(move |observed, stage| {
+                let state = pause_state.clone();
+                let expected = expected.clone();
+                async move {
+                    if stage == boundary && observed == expected {
+                        trigger_one_shot_pause(&state).await;
+                    }
+                }
+            });
+            let service = fixture.service.clone();
+            let target = handle.clone();
+            let task = tokio::spawn(async move { service.delete_vector_bucket_for_test(&target).await });
+            tokio::time::timeout(Duration::from_secs(10), paused_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            let lookup = || {
+                lookup_vector_bucket_directory_entry(
+                    &backend,
+                    handle.account_namespace_id(),
+                    handle.region(),
+                    handle.public_name(),
+                )
+            };
+            let pending = lookup().await.unwrap().unwrap();
+            assert_eq!(pending.record.phase, VectorBucketDirectoryPhase::Deleting);
+            assert_eq!(pending.bucket_handle(), &handle);
+            let id = handle.storage_bucket_id().as_str();
+            assert_eq!(
+                store.get_bucket_metadata_from_disk(id).await.is_ok(),
+                boundary == VectorBucketPausePoint::AfterDeletePreparation
+            );
+            let buckets = fixture.service.buckets();
+            buckets.recover_vector_bucket_reservation(&pending, false).await.unwrap();
+            assert!(lookup().await.unwrap().is_none());
+            assert!(matches!(store.get_bucket_metadata_from_disk(id).await, Err(StorageError::ConfigNotFound)));
+            create_bucket(&fixture, &name).await;
+            let replacement = resolve_handle(&fixture, &name).await;
+            assert_ne!(replacement.storage_bucket_id(), handle.storage_bucket_id());
+            assert!(buckets.recover_vector_bucket_reservation(&pending, false).await.is_err());
+            assert_eq!(resolve_handle(&fixture, &name).await, replacement);
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn vector_create_index_reuses_lifecycle_guard_without_deadlocking_queued_bucket_delete() {
     run_large_stack_test("vector-f01-no-lifecycle-deadlock", || async {
         let fixture = Fixture::new().await;

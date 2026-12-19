@@ -277,22 +277,31 @@ impl DefaultVectorUsecase {
             let reader = Arc::new(dataset::CandidateReader::default());
             let mut catalog = None;
             let mut resource = None;
+            let initialize_directory = async {
+                let app = self.server.installed_app_context().ok_or_else(unavailable)?;
+                maintenance::ensure_directory_initialized(&app)
+                    .await
+                    .map_err(|_| unavailable())
+            };
             let bucket = match &target {
                 RequestTarget::Service => {
                     verified
                         .authorize_with_envelope(envelope, request, &VectorTarget::Service)
                         .await?;
+                    initialize_directory.await?;
                     None
                 }
                 RequestTarget::NewBucket(public_name) => {
                     verified
                         .authorize_with_envelope(envelope, request, &VectorTarget::NewBucket { public_name })
                         .await?;
+                    initialize_directory.await?;
                     None
                 }
                 RequestTarget::Bucket(name)
                 | RequestTarget::NewIndex { bucket: name, .. }
                 | RequestTarget::Index { bucket: name, .. } => {
+                    initialize_directory.await?;
                     let usecase = self.buckets();
                     let handle = match usecase
                         .resolve_bucket_handle(

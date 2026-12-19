@@ -938,6 +938,28 @@ impl BucketMetadata {
         .map_err(Error::other)
     }
 
+    pub(crate) fn validate_managed_creation_intent(&self, expected: &BucketHandle) -> Result<()> {
+        if !self.bucket_creation_commit_record_present
+            || !self.bucket_incarnation_sidecar
+            || !self.is_uncommitted_vector_creation_intent()?
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        let binding = self
+            .identity_record()?
+            .and_then(|record| record.binding)
+            .ok_or(Error::PreconditionFailed)?;
+        if binding.account_namespace_id != expected.account_namespace_id().as_str()
+            || binding.region != expected.region()
+            || binding.public_name != expected.public_name().as_str()
+            || binding.storage_bucket_id != expected.storage_bucket_id().as_str()
+            || binding.bucket_incarnation_id != expected.incarnation().as_uuid()
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_managed_bucket_delete_identity(&self, expected: &BucketHandle) -> Result<()> {
         if self.bucket_kind()? != BucketKind::Vector {
             return Err(Error::PreconditionFailed);

@@ -39,7 +39,11 @@ pub(crate) fn spawn(
             }
         };
         let config = app.server_config().get().unwrap_or_default();
-        let result = admitted_runtime(app, server, config, node_admission, &cancellation).await;
+        let enabled = super::super::s3vectors_enabled_from_env();
+        if enabled {
+            run_directory_pass(&app).await;
+        }
+        let result = admitted_runtime(app.clone(), server, config, node_admission, &cancellation).await;
         let mut worker = match result {
             Ok(Some(worker)) => worker,
             Ok(None) => return Ok(()),
@@ -54,7 +58,18 @@ pub(crate) fn spawn(
         };
         // The outer task keeps the original owner until every admitted operation joins.
         // Its caller retains the original shutdown deadline when this takes longer.
-        match worker.join_result().await {
+        let period = crate::table_catalog::DEFAULT_VECTOR_BUCKET_RESERVATION_LEASE;
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = worker.join_result() => break result,
+                _ = cancellation.cancelled() => break worker.join_result().await,
+                _ = interval.tick(), if enabled => run_directory_pass(&app).await,
+            }
+        };
+        match result {
             Some(Ok(())) => Ok(()),
             Some(Err(error)) => {
                 tracing::error!(
@@ -81,9 +96,6 @@ fn admitted_runtime<'a>(
     async move {
         let mut config = VectorMaintenanceRuntimeConfig::from_server_config(&snapshot)?.with_env_overrides()?;
         let s3vectors_enabled = super::super::s3vectors_enabled_from_env();
-        if s3vectors_enabled {
-            recover_vector_bucket_directory_on_startup(&app).await;
-        }
         if s3vectors_enabled || config.enabled {
             config.text_build_requests = Some(server.text_build_requests.clone());
         } else {
@@ -95,34 +107,71 @@ fn admitted_runtime<'a>(
     .boxed()
 }
 
-async fn recover_vector_bucket_directory_on_startup(app: &Arc<AppContext>) {
-    let region = app
-        .region()
+/// Requests and the background worker share the startup barrier. A failed
+/// migration leaves it open for retry, so an old bucket cannot be shadowed.
+pub(crate) fn ensure_directory_initialized(
+    app: &Arc<AppContext>,
+) -> BoxFuture<'_, Result<(), crate::app::bucket_usecase::BucketResolveError>> {
+    Box::pin(async move {
+        let runtime = app.vector_bucket_directory_runtime();
+        runtime
+            .startup
+            .get_or_try_init(|| async {
+                let single_node_restart = app.object_store().instance_endpoints().is_some_and(|pools| {
+                    !pools.as_ref().is_empty()
+                        && pools
+                            .as_ref()
+                            .iter()
+                            .all(|pool| pool.endpoints.as_ref().iter().all(|endpoint| endpoint.is_local))
+                });
+                let region = directory_region(app);
+                let usecase = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(Some(app.clone()));
+                let imported = usecase
+                    .import_legacy_vector_buckets(&crate::app::storage_api::managed::AccountNamespaceId::empty(), &region)
+                    .await;
+                recover_directory(app, single_node_restart).await;
+                imported
+            })
+            .await?;
+        Ok(())
+    })
+}
+
+fn directory_region(app: &AppContext) -> String {
+    app.region()
         .get()
         .map(|region| region.to_string())
-        .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned());
-    let single_node_restart = app.object_store().instance_endpoints().is_some_and(|pools| {
-        !pools.as_ref().is_empty()
-            && pools
-                .as_ref()
-                .iter()
-                .all(|pool| pool.endpoints.as_ref().iter().all(|endpoint| endpoint.is_local))
-    });
+        .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned())
+}
+
+pub(in crate::app::vector_usecase) async fn run_directory_pass(app: &Arc<AppContext>) {
+    if app.vector_bucket_directory_runtime().startup.initialized() {
+        recover_directory(app, false).await;
+    } else if let Err(error) = ensure_directory_initialized(app).await {
+        tracing::warn!(
+            event = EVENT_VECTOR_MAINTENANCE_ADMISSION,
+            component = LOG_COMPONENT, subsystem = LOG_SUBSYSTEM, result = "retry",
+            error = %error,
+            "Vector bucket directory initialization failed"
+        );
+    }
+}
+
+async fn recover_directory(app: &Arc<AppContext>, single_node_restart: bool) {
     let usecase = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(Some(app.clone()));
     if let Err(error) = usecase
         .recover_vector_bucket_directory(
             &crate::app::storage_api::managed::AccountNamespaceId::empty(),
-            &region,
+            &directory_region(app),
             single_node_restart,
         )
         .await
     {
         tracing::warn!(
             event = EVENT_VECTOR_MAINTENANCE_ADMISSION,
-            component = LOG_COMPONENT,
-            subsystem = LOG_SUBSYSTEM,
+            component = LOG_COMPONENT, subsystem = LOG_SUBSYSTEM, result = "retry",
             error = %error,
-            "Vector bucket directory startup recovery sweep encountered an error"
+            "Vector bucket directory recovery incomplete"
         );
     }
 }

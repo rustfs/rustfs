@@ -2314,6 +2314,36 @@ pub(crate) mod managed {
         store.validate_bucket_incarnation_fence(guard, bucket)
     }
 
+    pub(crate) fn make_reserved_vector_bucket<'a>(
+        store: &'a ECStore,
+        identity: &'a BucketHandle,
+        encryption_config_xml: &'a [u8],
+        tagging_config_xml: &'a [u8],
+        precheck: super::BoxFuture<'a, Result<()>>,
+    ) -> super::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            store
+                .make_managed_bucket_with_precheck(
+                    identity,
+                    encryption_config_xml,
+                    tagging_config_xml,
+                    &MakeBucketOptions::default(),
+                    precheck,
+                )
+                .await
+        })
+    }
+
+    pub(crate) fn recover_managed_bucket_cleanup<'a>(
+        store: &'a ECStore,
+        identity: &'a BucketHandle,
+        abort_creation: bool,
+        authorize: super::BoxFuture<'a, Result<()>>,
+    ) -> super::BoxFuture<'a, Result<()>> {
+        store.recover_managed_bucket_cleanup(identity, abort_creation, authorize)
+    }
+
+    #[cfg(test)]
     pub(crate) fn make_managed_bucket<'a>(
         store: &'a ECStore,
         identity: &'a BucketHandle,

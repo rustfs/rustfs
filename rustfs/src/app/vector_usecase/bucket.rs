@@ -20,6 +20,8 @@ const LIST_INDEXES_SCAN_DEADLINE: Duration = Duration::from_secs(15);
 pub(super) enum VectorBucketPausePoint {
     BeforeIndexCatalogParent,
     BeforeBucketControlMutationLock,
+    AfterDeletePreparation,
+    AfterPhysicalDelete,
     AfterListIndexesPageFetched,
 }
 
@@ -266,35 +268,6 @@ impl DefaultVectorUsecase {
         .boxed()
     }
 
-    fn map_delete_storage_error<'a>(
-        &'a self,
-        identity: &'a BucketHandle,
-        error: crate::app::bucket_usecase::BucketResolveError,
-    ) -> BoxFuture<'a, ProtocolError> {
-        async move {
-            use crate::app::bucket_usecase::BucketResolveError as E;
-            use crate::app::storage_api::vector_usecase::StorageError;
-
-            if matches!(&error, E::Storage(StorageError::PreconditionFailed) | E::Storage(StorageError::Io(_)))
-                && let Err(recheck) = self.buckets().acquire_active_vector_bucket_guard(identity).await
-                && matches!(
-                    recheck,
-                    E::MissingIdentity
-                        | E::Storage(
-                            StorageError::BucketNotFound(_)
-                                | StorageError::ConfigNotFound
-                                | StorageError::VolumeNotFound
-                                | StorageError::ObjectNotFound(_, _)
-                        )
-                )
-            {
-                return ProtocolError::new(ErrorCode::NotFound, "Vector bucket does not exist");
-            }
-            bucket_error(error)
-        }
-        .boxed()
-    }
-
     pub(super) fn delete_vector_bucket_with_precheck<'a, P, PFut, E>(
         &'a self,
         identity: &'a BucketHandle,
@@ -314,19 +287,23 @@ impl DefaultVectorUsecase {
                 .map_err(ManagedBucketPrecheckError::Storage)?;
             #[cfg(test)]
             let mut diagnostic = crate::table_catalog::CatalogRetirementDeleteProbe::begin(identity, store.id);
-            let catalog = crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(
-                crate::table_catalog::EcStoreTableCatalogObjectBackend::new(store.clone()),
-                identity.clone(),
-            )
-            .await
-            .map_err(StorageError::other);
+            let binding = buckets
+                .verify_committed_vector_bucket_directory_handle(identity)
+                .await
+                .map_err(ManagedBucketPrecheckError::Storage)?;
+            let backend = crate::table_catalog::EcStoreTableCatalogObjectBackend::new(store.clone());
+            let catalog = crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(backend.clone(), identity.clone())
+                .await
+                .map_err(StorageError::other);
             #[cfg(test)]
             diagnostic.catalog_scope_returned(&catalog);
             let catalog = catalog
                 .map_err(crate::app::bucket_usecase::BucketResolveError::Storage)
                 .map_err(ManagedBucketPrecheckError::Storage)?;
             let prepared_identity = identity.clone();
-            let buckets_for_prepare = buckets.clone();
+            let mut pending = None;
+            let cleanup = &mut pending;
+            let prepare_backend = &backend;
             let cleanup_instance_id = store.id;
             #[cfg(test)]
             diagnostic.managed_started();
@@ -347,22 +324,23 @@ impl DefaultVectorUsecase {
                     }
                     let execution = execution?;
                     let result = async {
+                        crate::table_catalog::verify_vector_bucket_snapshot(prepare_backend, &binding)
+                            .await
+                            .map_err(StorageError::other)?;
                         catalog
                             .prepare_vector_bucket_delete(&prepared_identity, guard.clone(), execution)
                             .await
                             .map_err(StorageError::other)?;
-                        buckets_for_prepare
-                            .conditionally_update_vector_bucket_directory(
-                                &prepared_identity,
-                                None,
-                                Some(guard),
-                                crate::table_catalog::VectorBucketDirectoryUpdate::UnbindCommitted,
-                            )
-                            .await
-                            .map_err(|err| match err {
-                                crate::app::bucket_usecase::BucketResolveError::Storage(storage) => storage,
-                                other => StorageError::other(other),
-                            })?;
+                        if guard.is_lock_lost() {
+                            return Err(StorageError::PreconditionFailed);
+                        }
+                        *cleanup = Some(
+                            crate::table_catalog::begin_vector_bucket_cleanup(prepare_backend, &binding)
+                                .await
+                                .map_err(StorageError::other)?,
+                        );
+                        #[cfg(test)]
+                        maybe_pause_vector_bucket(&prepared_identity, VectorBucketPausePoint::AfterDeletePreparation).await;
                         Ok(())
                     }
                     .await;
@@ -376,7 +354,13 @@ impl DefaultVectorUsecase {
                 Ok(()) => {
                     #[cfg(test)]
                     diagnostic.managed_returned(&Ok::<(), StorageError>(()));
-                    Ok(())
+                    #[cfg(test)]
+                    maybe_pause_vector_bucket(identity, VectorBucketPausePoint::AfterPhysicalDelete).await;
+                    let pending =
+                        pending.ok_or_else(|| ManagedBucketPrecheckError::Storage(StorageError::PreconditionFailed.into()))?;
+                    crate::table_catalog::finish_vector_bucket_cleanup(&backend, &pending)
+                        .await
+                        .map_err(|error| ManagedBucketPrecheckError::Storage(StorageError::other(error).into()))
                 }
                 Err(ManagedBucketPrecheckError::Storage(error)) => {
                     let probe_result = Err::<(), StorageError>(error);
@@ -445,9 +429,7 @@ impl DefaultVectorUsecase {
                     match deletion.await {
                         Ok(()) => Ok(Response::DeleteVectorBucket(dto::DeleteVectorBucketOutput {})),
                         Err(ManagedBucketPrecheckError::Precheck(error)) => Err(error),
-                        Err(ManagedBucketPrecheckError::Storage(error)) => {
-                            Err(self.map_delete_storage_error(bucket, error).await)
-                        }
+                        Err(ManagedBucketPrecheckError::Storage(error)) => Err(bucket_error(error)),
                     }
                 }
                 AuthorizedBucketMutationPlan::MutateConfig { mutation, response } => {
