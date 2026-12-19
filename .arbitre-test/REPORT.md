@@ -121,9 +121,47 @@ reproduces the findings without them.
 5. Do not enable `unpinned-uses` as `error`: this repo pins actions by tag by policy, not
    by commit SHA, so enabling it would flag nearly every workflow.
 
+## Workflow performance analysis
+
+A follow-up request asked to improve CI speed across all workflows. A full inventory of
+the 79 workflows was taken (triggers, concurrency, self-hosted placement, cache keys,
+matrix, and the shared `./.github/actions/setup` used 60 times across 37 workflows),
+cross-checked against arbitre's performance rules and `.github/workflows/README.md`.
+The honest finding is that this repository's CI is already deeply optimized: dedicated
+docs govern runner billing, cache ownership, and placement, and the setup action already
+uses apt retries, pinned protoc/flatc, lld parallel linking with bounded threads, and a
+tuned `cache-all-crates: false`. Most surface-level "optimizations" are false positives
+or would violate an existing invariant:
+
+- **19 workflows without `concurrency:`**: 17 are `workflow_dispatch`, `schedule`,
+  `workflow_call`, or `workflow_run` triggers where a concurrency group adds no value or
+  could cancel required work. The remaining two are a disabled workflow and a
+  `workflow_run` monitor that must keep running when the self-hosted pool is down.
+  Not changed.
+- **7 workflows with both `push` and `pull_request`**: 6 already restrict `push` to
+  `branches: [main]` and/or `paths`, so a PR commit does not run twice. Not changed.
+- **`cache-poisoning` on tag pushes** (2): a security invariant, not a speed win; fixing
+  it would disable caches on release legs. Left for an owner decision.
+- **`obfuscation` / `unused-job-output`** (13): readability and hygiene, not runtime cost.
+
+The one change with a clear, low-risk benefit was applied:
+
+- **`agent-v1-protocol-regression.yml`**: the `push` trigger had a `paths` filter but no
+  `branches` filter, so a commit pushed to any branch with an open PR ran the workflow
+  twice (once on `push`, once on `pull_request`). Added `branches: [ main ]`, matching the
+  other six dual-trigger workflows. This keeps post-merge validation on `main` and
+  removes the duplicate run on PR branches.
+
+No change was made to the shared setup action or cache keys: those are already tuned and
+any edit rotates widely shared cache keys (see the cache rule in the workflow README),
+which would cause cold builds across many lanes — a performance regression, not a gain.
+
 ## Verification status
 
 Implemented and locally verified: tool download, baseline scans, candidate config, fix
-on a sample, baseline adoption, CI sample lint. Not done: applying any change to tracked
-workflows/configs, running `arbitre run` (needs sandbox support and action inputs), and
-any online checks (GitHub API rate-limited in this environment).
+on a sample, baseline adoption, CI sample lint, and the `agent-v1-protocol-regression.yml`
+trigger change. `actionlint` and `arbitre --profile correctness` were rerun after the
+change. Not done: running `arbitre run` (needs sandbox support and action inputs), any
+online checks (GitHub API rate-limited in this environment), and measuring actual CI
+minutes before/after (requires merged runs on GitHub). The "no change" decisions above
+are based on repository rules and static analysis, not on measured run data.

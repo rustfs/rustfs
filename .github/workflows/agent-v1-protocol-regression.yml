@@ -11,6 +11,7 @@ on:
       - "crates/connect/src/diagnostics/job_delivery.rs"
       - ".github/workflows/agent-v1-protocol-regression.yml"
   push:
+    branches: [ main ]
     paths:
       - "protocol/agent/v1/**"
       - "scripts/test_agent_v1_*.py"
