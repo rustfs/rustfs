@@ -423,6 +423,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         HEAL,
         RouteRiskLevel::Sensitive,
     ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v4/heal/replacement-recovery/{set_disk_id}/{generation}/retry",
+        HEAL,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Get, "/rustfs/admin/v3/tier", LIST_TIER, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v3/tier-stats", LIST_TIER, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v3/tier/{tier}", LIST_TIER, RouteRiskLevel::Sensitive),
@@ -2685,6 +2691,13 @@ mod tests {
     fn route_policy_allows_server_info_for_ilm_expiry_status() {
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/ilm/expiry/status", SERVER_INFO);
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v3/ilm/expiry/status", SET_TIER);
+    }
+
+    #[test]
+    fn route_policy_requires_heal_for_replacement_retry() {
+        let path = "/rustfs/admin/v4/heal/replacement-recovery/{set_disk_id}/{generation}/retry";
+        assert_action(HttpMethod::Post, path, HEAL);
+        assert_not_action(HttpMethod::Post, path, SERVER_INFO);
     }
 
     #[test]

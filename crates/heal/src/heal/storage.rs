@@ -192,6 +192,24 @@ pub enum ReplacementResumeDisk {
     Existing(DiskStore),
 }
 
+async fn complete_retry_inventory(slots: Vec<Option<DiskStore>>, width: usize) -> Result<Vec<DiskStore>> {
+    let unavailable = || Error::ReplacementTargetNotReady("replacement retry requires the entire formatted set".into());
+    if width == 0 || slots.len() != width {
+        return Err(unavailable());
+    }
+    let mut disks = Vec::with_capacity(width);
+    let mut ids = HashSet::with_capacity(width);
+    for slot in slots {
+        let disk = slot.ok_or_else(unavailable)?;
+        let id = disk.get_disk_id().await?.filter(|id| !id.is_nil()).ok_or_else(unavailable)?;
+        if !ids.insert(id) {
+            return Err(unavailable());
+        }
+        disks.push(disk);
+    }
+    Ok(disks)
+}
+
 fn replacement_resume_conflict_for_other_tasks(
     requested_task_id: &str,
     observed_other_tasks: &std::collections::HashSet<String>,
@@ -502,6 +520,11 @@ pub trait HealStorageAPI: Send + Sync {
         }
     }
 
+    /// Can a replacement pass omit this unbound name without retiring an identity?
+    async fn is_empty_replacement_bucket_remnant(&self, _bucket: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Whether the exact old bucket generation has a durable deletion record.
     /// Alternate backends must fail closed unless they can validate the same
     /// deployment, bucket and incarnation identity.
@@ -740,6 +763,11 @@ pub trait HealStorageAPI: Send + Sync {
         Err(Error::Storage(StorageError::PreconditionFailed))
     }
 
+    /// Without a full, locked observation a read quorum failure remains retryable.
+    async fn replacement_iam_remnant(&self, _object: &str, _opts: &HealOpts, _targets: &[String]) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Read target-specific physical evidence for one replacement version.
     ///
     /// This is only used by automatic replacement healing after the normal
@@ -847,6 +875,11 @@ pub trait HealStorageAPI: Send + Sync {
         _cancellation: Option<&CancellationToken>,
     ) -> Result<Vec<DiskStore>> {
         Ok(Vec::new())
+    }
+
+    /// Unlike discovery, explicit retries need evidence from every configured slot.
+    async fn replacement_retry_disks(&self, _set_disk_id: &str) -> Result<Vec<DiskStore>> {
+        Err(Error::other("full replacement retry inventory is unsupported"))
     }
 
     /// Reopen the exact surviving disk that owns an existing replacement
@@ -1345,12 +1378,20 @@ impl ECStoreHealStorage {
 
     async fn resume_disk_inventory(&self, set_disk_id: &str) -> Result<Vec<DiskStore>> {
         let (pool_idx, set_idx) = crate::heal::utils::parse_set_disk_id(set_disk_id)?;
-        let disks = StorageAdminApi::disk_set_inventory(self.live_ecstore().as_ref(), DiskSetSelector::new(pool_idx, set_idx))
+        Ok(self
+            .resume_disk_slots(pool_idx, set_idx)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    async fn resume_disk_slots(&self, pool_idx: usize, set_idx: usize) -> Result<Vec<Option<DiskStore>>> {
+        StorageAdminApi::disk_set_inventory(self.live_ecstore().as_ref(), DiskSetSelector::new(pool_idx, set_idx))
             .await
             .map_err(|e| Error::TaskExecutionFailed {
                 message: format!("Failed to get disks for pool {pool_idx} set {set_idx}: {e}"),
-            })?;
-        Ok(disks.into_iter().flatten().collect())
+            })
     }
 
     async fn object_result_with_receipt(
@@ -1891,6 +1932,13 @@ impl HealStorageAPI for ECStoreHealStorage {
             .map_err(Error::Storage)
     }
 
+    async fn is_empty_replacement_bucket_remnant(&self, bucket: &str) -> Result<bool> {
+        self.live_ecstore()
+            .is_empty_replacement_bucket_remnant(bucket)
+            .await
+            .map_err(Error::Storage)
+    }
+
     async fn mrf_bucket_incarnation_retired(&self, bucket: &str, expected: Uuid) -> Result<bool> {
         self.live_ecstore()
             .is_bucket_incarnation_retired(bucket, expected)
@@ -2374,6 +2422,13 @@ impl HealStorageAPI for ECStoreHealStorage {
             .map_err(|error| incarnation_storage_error(bucket, expected, error))
     }
 
+    async fn replacement_iam_remnant(&self, object: &str, opts: &HealOpts, targets: &[String]) -> Result<bool> {
+        self.live_ecstore()
+            .replacement_iam_remnant(object, opts, targets)
+            .await
+            .map_err(Error::Storage)
+    }
+
     async fn replacement_targets_have_version(
         &self,
         bucket: &str,
@@ -2637,6 +2692,13 @@ impl HealStorageAPI for ECStoreHealStorage {
         Ok(formatted)
     }
 
+    async fn replacement_retry_disks(&self, set_disk_id: &str) -> Result<Vec<DiskStore>> {
+        let (pool, set) = crate::heal::utils::parse_set_disk_id(set_disk_id)?;
+        let slots = self.resume_disk_slots(pool, set).await?;
+        let counts = StorageAdminApi::set_drive_counts(self.live_ecstore().as_ref());
+        complete_retry_inventory(slots, counts.get(pool).copied().unwrap_or_default()).await
+    }
+
     async fn get_replacement_resume_disk(
         &self,
         set_disk_id: &str,
@@ -2773,6 +2835,24 @@ mod tests {
     use rustfs_concurrency::adaptive::{FeedbackController, FeedbackObservation, NodeAdmission, ResourcePressure};
     use std::collections::HashSet;
     use std::{num::NonZeroU16, sync::Arc, time::Duration};
+
+    #[tokio::test]
+    async fn admin_replacement_retry_rejects_incomplete_set_inventory() {
+        assert!(super::complete_retry_inventory(vec![], 3).await.is_err());
+        assert!(super::complete_retry_inventory(vec![None], 1).await.is_err());
+        let dir = tempfile::TempDir::new().expect("create blank disk");
+        let endpoint = crate::heal::Endpoint::try_from(dir.path().to_string_lossy().as_ref()).expect("disk endpoint");
+        let disk = crate::heal::new_disk(
+            &endpoint,
+            &crate::heal::DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("open unformatted disk");
+        assert!(super::complete_retry_inventory(vec![Some(disk)], 1).await.is_err());
+    }
 
     fn admission(open: bool) -> Arc<NodeAdmission> {
         let gate = NodeAdmission::new(NonZeroU16::new(1).expect("one slot"));

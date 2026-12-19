@@ -256,6 +256,12 @@ pub fn register_heal_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
         AdminOperation(&ReplacementRecoveryStatusHandler {}),
     )?;
 
+    r.insert(
+        Method::POST,
+        &format!("{ADMIN_PREFIX}{REPLACEMENT_RECOVERY_STATUS_ROUTE_SUFFIX}/{{set_disk_id}}/{{generation}}/retry"),
+        AdminOperation(&ReplacementRecoveryRetryHandler {}),
+    )?;
+
     Ok(())
 }
 
@@ -1999,6 +2005,49 @@ impl Operation for BackgroundHealStatusHandler {
     }
 }
 
+struct ReplacementRecoveryRetryHandler {}
+
+fn replacement_retry_target(set_disk_id: &str, id: &str) -> S3Result<(usize, usize, uuid::Uuid)> {
+    let (pool, set) = rustfs_heal::heal::utils::parse_set_disk_id(set_disk_id)
+        .map_err(|_| s3_error!(InvalidArgument, "invalid replacement set"))?;
+    let generation = uuid::Uuid::parse_str(id).map_err(|_| s3_error!(InvalidArgument, "invalid replacement generation"))?;
+    if format_set_disk_id(pool, set) != set_disk_id || generation.is_nil() || generation.to_string() != id {
+        return Err(s3_error!(
+            InvalidArgument,
+            "use the exact set and generation from replacement recovery status"
+        ));
+    }
+    Ok((pool, set, generation))
+}
+
+#[async_trait::async_trait]
+impl Operation for ReplacementRecoveryRetryHandler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        validate_heal_admin_request(&req).await?;
+        if req.uri().query().is_some() || req.take_body().store_all_limited(0).await.is_err() {
+            return Err(s3_error!(InvalidRequest, "replacement retry takes no query or body"));
+        }
+        let (pool, set, generation) = replacement_retry_target(
+            params.get("set_disk_id").unwrap_or_default(),
+            params.get("generation").unwrap_or_default(),
+        )?;
+        let manager = rustfs_heal::get_heal_manager().ok_or_else(|| s3_error!(ServiceUnavailable, "heal manager unavailable"))?;
+        match manager.retry_exhausted_replacement(pool, set, generation).await {
+            Ok(true) => Ok(AdminResponse::new(StatusCode::ACCEPTED, Body::empty())),
+            Ok(false) => Err(s3_error!(OperationAborted, "no matching exhausted replacement rebuild")),
+            Err(
+                rustfs_heal::Error::ReplacementTargetNotReady(_)
+                | rustfs_heal::Error::ReplacementOwnershipConflict(_)
+                | rustfs_heal::Error::ReplacementGenerationConflict { .. },
+            ) => Err(s3_error!(OperationAborted, "check target node, mount identity and generation ownership")),
+            Err(_) => Err(s3_error!(
+                ServiceUnavailable,
+                "could not confirm retry admission. Check replacement recovery status"
+            )),
+        }
+    }
+}
+
 pub struct ReplacementRecoveryStatusHandler {}
 
 #[async_trait::async_trait]
@@ -2375,23 +2424,48 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn admin_replacement_retry_requires_exact_status_identifiers(
+            pool in proptest::num::usize::ANY,
+            set in proptest::num::usize::ANY,
+            bits in 1_u128..=u128::MAX,
+            suffix in ".{1,16}",
+        ) {
+            let generation = uuid::Uuid::from_u128(bits);
+            let id = generation.to_string();
+            let target = format!("pool_{pool}_set_{set}");
+            let parse = super::replacement_retry_target;
+            proptest::prop_assert_eq!(parse(&target, &id).expect("canonical target"), (pool, set, generation));
+            let ambiguous_set = format!("pool_0{pool}_set_{set}");
+            let extended_id = format!("{id}{suffix}");
+            proptest::prop_assert!(parse(&ambiguous_set, &id).is_err());
+            proptest::prop_assert!(parse(&target, &extended_id).is_err());
+            proptest::prop_assert!(parse(&target, &generation.simple().to_string()).is_err());
+            proptest::prop_assert!(parse(&target, &uuid::Uuid::nil().to_string()).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn replacement_recovery_diagnostics_require_authentication() {
         let mut router = super::S3Router::new(false);
         super::register_heal_route(&mut router).expect("register production Heal routes");
         for prefix in ["/rustfs/admin", "/minio/admin"] {
             let path = format!("{prefix}/v4/heal/replacement-recovery");
-            assert!(router.contains_compatible_route(http::Method::GET, &path));
-            let request = TestRequest::new(http::Method::GET, path).build();
-            let err = router
-                .admit(request.method(), request.uri(), request.headers(), false)
-                .expect_err("diagnostics router must require a signature");
-            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
-            let err = dispatch(&router, request.into_envelope(), rustfs_s3_types::Body::empty())
-                .await
-                .expect_err("diagnostics handler must authenticate before inspecting local records");
-            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-            assert!(err.to_string().contains("authentication required"));
+            let retry = format!("{path}/pool_0_set_0/00000000-0000-4000-8000-000000000001/retry");
+            for (method, path) in [(http::Method::GET, path), (http::Method::POST, retry)] {
+                assert!(router.contains_compatible_route(method.clone(), &path));
+                let request = TestRequest::new(method, path).build();
+                let err = router
+                    .admit(request.method(), request.uri(), request.headers(), false)
+                    .expect_err("replacement recovery routes must require a signature");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+                let err = dispatch(&router, request.into_envelope(), rustfs_s3_types::Body::empty())
+                    .await
+                    .expect_err("handler must authenticate before inspecting or changing local records");
+                assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+                assert!(err.to_string().contains("authentication required"));
+            }
         }
     }
 

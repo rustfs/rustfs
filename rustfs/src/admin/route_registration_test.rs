@@ -270,6 +270,11 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         ),
         admin_route(Method::POST, "/v4/heal/mrf/cluster/responsibilities/actions"),
         admin_route(Method::GET, "/v4/heal/replacement-recovery"),
+        admin_route_sample(
+            Method::POST,
+            "/v4/heal/replacement-recovery/{set_disk_id}/{generation}/retry",
+            "/v4/heal/replacement-recovery/pool_0_set_0/00000000-0000-4000-8000-000000000001/retry",
+        ),
         admin_route(Method::GET, "/v3/tier"),
         admin_route(Method::GET, "/v3/tier-stats"),
         admin_route_sample(Method::GET, "/v3/tier/{tier}", "/v3/tier/HOT"),
