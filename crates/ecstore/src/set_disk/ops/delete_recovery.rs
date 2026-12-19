@@ -5774,8 +5774,11 @@ mod tests {
         let data = put(&store, bucket, &[42; 4096], true).await.unwrap();
         let inc = store.bucket_incarnation_id_from_disk(bucket).await.unwrap();
         let mut pending = Vec::new();
-        for i in 0..16 {
-            pending.push(publish_versioned_marker(&disks, bucket, inc, (i < 2).then_some(0)).await);
+        // Only three of six drives attest to the first marker. The later
+        // payload purge has quorum, but cannot certify this marker's creation.
+        pending.push(publish_versioned_marker(&disks[3..], bucket, inc, None).await);
+        for i in 1..16 {
+            pending.push(publish_versioned_marker(&disks, bucket, inc, (i == 1).then_some(0)).await);
         }
         let mut committed = vec![data];
         for i in 0..3 {
