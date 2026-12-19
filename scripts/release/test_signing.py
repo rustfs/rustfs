@@ -406,6 +406,7 @@ class GitHubAttestationTests(unittest.TestCase):
     def test_explicit_absence_is_distinguished_from_verification_errors(self):
         for message in (
             self.ABSENCE_404,
+            "\nError: no attestations found\n",
             "✗ No attestations found for subject sha256:" + "a" * 64,
             "Error: no attestations found with predicate type: https://slsa.dev/provenance/v1",
         ):
@@ -414,6 +415,7 @@ class GitHubAttestationTests(unittest.TestCase):
                 self.assertFalse(publish.github_attestation_present("sha256:" + "a" * 64, signing.PROVENANCE_PREDICATE_TYPE))
         for message in (
             "Error: no attestations were verified",
+            "Error: no attestations found: certificate identity mismatch",
             "Error: HTTP 500: Internal Server Error",
             "Error: failed to fetch remote image: connection refused",
         ):

@@ -243,6 +243,7 @@ def images(inputs, directory, *, latest=False):
 
 
 GITHUB_ATTESTATION_ABSENT = (
+    re.compile(r"(?:^|\n)error:\s*no attestations found\s*$"),
     "no attestations found for subject",
     "no attestations found with predicate type",
     f"http 404: not found (https://api.github.com/repos/{c.REPOSITORY}/attestations/".lower(),
@@ -266,7 +267,9 @@ def github_attestation_present(digest, predicate_type):
     detail = "\n".join(part for part in (result.stderr, result.stdout) if part).strip()
     if len(detail) > 1000:
         detail = detail[-1000:]
-    if any(marker in detail.lower() for marker in GITHUB_ATTESTATION_ABSENT):
+    lowered = detail.lower()
+    if any(marker.search(lowered) if isinstance(marker, re.Pattern) else marker in lowered
+           for marker in GITHUB_ATTESTATION_ABSENT):
         return False
     raise ValueError(f"GitHub attestation verification failed for image digest {digest}: {detail}")
 
