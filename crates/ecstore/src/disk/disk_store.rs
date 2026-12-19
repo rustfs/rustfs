@@ -5309,19 +5309,23 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), entered.notified())
             .await
             .expect("walk should reach the blocked output writer");
-        assert!(
-            !wrapper.background_io_active_for_tests(),
-            "filesystem read permits must be released before metacache output backpressure"
-        );
 
+        // The blocking reader can wake the writer before it drops the disk permit.
+        // Check that a real checkpoint can acquire it while output is still stalled.
         let checkpoint_permit = tokio::time::timeout(
             Duration::from_secs(1),
             crate::disk::with_background_disk_io(CancellationToken::new(), wrapper.acquire_disk_io_permit()),
         )
         .await
         .expect("checkpoint admission should progress while the scanner consumer is paused")
+        .expect("checkpoint admission should succeed")
         .expect("checkpoint should acquire the disk gate");
+        assert!(!walk.is_finished(), "the writer should still be stalled");
         drop(checkpoint_permit);
+        assert!(
+            !wrapper.background_io_active_for_tests(),
+            "a stalled writer must not retain disk admission"
+        );
         walk.abort();
         let _ = walk.await;
     }
