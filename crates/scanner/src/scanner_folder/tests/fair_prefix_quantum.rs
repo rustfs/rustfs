@@ -14,6 +14,29 @@ const PHYSICAL_READ_COST: Duration = Duration::from_secs(60);
 
 tokio::task_local! {
     static SLOW_DIRECTORY: (PathBuf, Cell<usize>);
+    static BEFORE_VERIFY_CURRENT_HOOK: std::cell::RefCell<Option<(String, Box<dyn FnOnce() + Send>)>>;
+    static FORCED_UNFINISHED_FOLDER: std::cell::RefCell<Option<String>>;
+}
+
+pub(in crate::scanner_folder) fn run_before_verify_current_hook(folder_name: &str) {
+    let _ = BEFORE_VERIFY_CURRENT_HOOK.try_with(|slot| {
+        let should_fire = slot.borrow().as_ref().is_some_and(|(target, _)| target == folder_name);
+        if should_fire && let Some((_, hook)) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+pub(in crate::scanner_folder) fn take_forced_unfinished_listing(folder_name: &str) -> bool {
+    FORCED_UNFINISHED_FOLDER
+        .try_with(|slot| {
+            let matches = slot.borrow().as_deref() == Some(folder_name);
+            if matches {
+                *slot.borrow_mut() = None;
+            }
+            matches
+        })
+        .unwrap_or(false)
 }
 
 pub(in crate::scanner_folder) fn is_slow_directory(path: &str) -> bool {
@@ -1401,5 +1424,202 @@ async fn changed_directory_listing_clears_its_physical_receipt() {
     assert!(
         saved.lock().expect("receipt").is_none(),
         "an invalid listing cannot retain a resumable receipt"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+#[serial]
+async fn live_root_mutation_during_traversal_records_uncertified_observation() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let mut cache = seed_flat_bucket(&disk_root, 16).await;
+    // Seed an old-cache child that is absent on disk; live mutation must skip
+    // AbandonedFolders healing on the concurrently mutated bucket root.
+    cache.replace(
+        "bucket/stale-abandoned-child",
+        "bucket",
+        DataUsageEntry {
+            objects: 1,
+            size: 1,
+            ..Default::default()
+        },
+    );
+    let source = cache.info.source.expect("fixture source");
+    let identity = cache.info.scan_identity.expect("fixture identity");
+    let plan = crate::DataUsageScanPlanDigest([31; 32]);
+    let disk = open_fixture_disk(&disk_root).await;
+
+    let live_meta = metadata_for_object_version("bucket", "live-mpu-object", Some(Uuid::from_u128(999)));
+    let disk_root_for_hook = disk_root.clone();
+    let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let object_dir = disk_root_for_hook.join("bucket").join("live-mpu-object");
+        std::fs::create_dir_all(&object_dir).expect("create concurrent object directory");
+        std::fs::write(object_dir.join(STORAGE_FORMAT_FILE), &live_meta).expect("write concurrent object metadata");
+    });
+
+    let parent = CancellationToken::new();
+    let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, ScannerCycleBudgetConfig::default());
+    let result = BEFORE_VERIFY_CURRENT_HOOK
+        .scope(
+            std::cell::RefCell::new(Some(("bucket".to_owned(), hook))),
+            scan_data_folder(
+                budget.token(),
+                budget,
+                vec![disk.clone()],
+                disk.clone(),
+                cache,
+                None,
+                HealScanMode::Normal,
+                SCANNER_SLEEPER.clone(),
+            ),
+        )
+        .await;
+
+    let Err(ScannerError::PartialCache(partial)) = result else {
+        panic!("concurrent bucket-root mutation must downgrade to PartialCache instead of failing the disk scan: {result:?}");
+    };
+    assert!(
+        !partial.info.snapshot_complete,
+        "a traversal whose directory changed mid-walk must never certify snapshot_complete"
+    );
+    assert!(
+        partial.info.scan_plan_digest.is_none(),
+        "an uncertified mutated sweep must require a fresh verification pass"
+    );
+    let observation = partial
+        .completed_bucket_observation()
+        .expect("full-tree sweep interrupted only at post-EOF verify_current must record an uncertified observation");
+    assert_eq!((observation.entry.objects, observation.entry.size), (16, 16));
+    assert_ne!(
+        observation.started_plan, observation.requested_plan,
+        "recorded observation must carry mixed/unverified plan provenance"
+    );
+
+    // Next quiet cycle without concurrent directory writes must re-verify from
+    // the beginning, count the newly committed object (17 total), certify, and
+    // clear the companion observation.
+    let mut next_cache =
+        DataUsageCache::unmarshal(&partial.marshal_msg().expect("serialize partial cache")).expect("reload partial cache");
+    assert_eq!(
+        next_cache.prepare_bucket_checkpoint("bucket", 2, 0, source, plan, identity),
+        crate::data_usage_define::DataUsageCachePrepareOutcome::Reset,
+        "an uncertified completed observation must start a clean verification pass from scratch"
+    );
+    assert!(
+        next_cache.completed_bucket_observation().is_some(),
+        "preparing the clean verification pass must retain the recorded companion observation"
+    );
+    let parent = CancellationToken::new();
+    let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, ScannerCycleBudgetConfig::default());
+    let complete = scan_data_folder(
+        budget.token(),
+        budget,
+        vec![disk.clone()],
+        disk,
+        next_cache,
+        None,
+        HealScanMode::Normal,
+        SCANNER_SLEEPER.clone(),
+    )
+    .await
+    .expect("quiet follow-up pass must certify");
+    let total = complete.checked_flatten("bucket").expect("certified bucket root");
+    assert_eq!((total.objects, total.size), (17, 17));
+    assert!(complete.info.snapshot_complete);
+    assert!(
+        complete.completed_bucket_observation().is_none(),
+        "certifying the bucket must clear the temporary companion observation"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+#[serial]
+async fn compacted_child_directory_mutation_isolates_without_hard_bucket_failure() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let cache = seed_flat_bucket(&disk_root, 4).await;
+    // Create a nested prefix child under a pre-compacted root entry so queue_walk
+    // uses non-isolated compacted child accounting and bubbles Interrupted to scan_data_folder.
+    let nested_meta = metadata_for_object_version("bucket", "stream/seg-0001", Some(Uuid::from_u128(501)));
+    write_test_object_metadata_bytes(&disk_root, "bucket", "stream/seg-0001", &nested_meta).await;
+
+    let source = cache.info.source.expect("fixture source");
+    let identity = cache.info.scan_identity.expect("fixture identity");
+    let plan = crate::DataUsageScanPlanDigest([31; 32]);
+    let disk = open_fixture_disk(&disk_root).await;
+
+    // Seed a prior completed observation via a live root mutation pass first,
+    // proving a subsequent mid-listing compacted-child Interrupted keeps the
+    // prior observation and avoids hard bucket_failure_debt.
+    let hook: Box<dyn FnOnce() + Send> = Box::new({
+        let bucket_dir = disk_root.join("bucket");
+        move || {
+            let marker = bucket_dir.join(".rustfs-touch-probe");
+            std::fs::write(&marker, b"x").expect("touch marker");
+            std::fs::remove_file(&marker).expect("remove marker");
+        }
+    });
+    let parent = CancellationToken::new();
+    let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, ScannerCycleBudgetConfig::default());
+    let Err(ScannerError::PartialCache(prior_partial)) = BEFORE_VERIFY_CURRENT_HOOK
+        .scope(
+            std::cell::RefCell::new(Some(("bucket".to_owned(), hook))),
+            scan_data_folder(
+                budget.token(),
+                budget,
+                vec![disk.clone()],
+                disk.clone(),
+                cache,
+                None,
+                HealScanMode::Normal,
+                SCANNER_SLEEPER.clone(),
+            ),
+        )
+        .await
+    else {
+        panic!("expected initial PartialCache with observation");
+    };
+    assert!(prior_partial.completed_bucket_observation().is_some());
+
+    let mut resumed = DataUsageCache::unmarshal(&prior_partial.marshal_msg().expect("serialize")).expect("unmarshal");
+    resumed.prepare_bucket_checkpoint("bucket", 2, 0, source, plan, identity);
+    resumed.replace(
+        "bucket",
+        "",
+        DataUsageEntry {
+            compacted: true,
+            ..Default::default()
+        },
+    );
+
+    let parent = CancellationToken::new();
+    let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, ScannerCycleBudgetConfig::default());
+    let result = FORCED_UNFINISHED_FOLDER
+        .scope(
+            std::cell::RefCell::new(Some("bucket/stream".to_owned())),
+            scan_data_folder(
+                budget.token(),
+                budget,
+                vec![disk.clone()],
+                disk,
+                resumed,
+                None,
+                HealScanMode::Normal,
+                SCANNER_SLEEPER.clone(),
+            ),
+        )
+        .await;
+
+    let Err(ScannerError::PartialCache(partial)) = result else {
+        panic!("mid-listing Interrupted on compacted child must downgrade to PartialCache, not hard scan_failed: {result:?}");
+    };
+    assert!(!partial.info.snapshot_complete);
+    assert!(partial.info.scan_plan_digest.is_none());
+    assert!(partial.info.scan_directory_work.is_empty());
+    assert!(
+        partial.completed_bucket_observation().is_some(),
+        "prior valid bucket observation must remain available across transient directory churn"
     );
 }
