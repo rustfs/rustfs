@@ -3333,6 +3333,225 @@ fn marker_source_to_repair(
     missing_source.then(|| source.clone())
 }
 
+/// Only a single null version may contribute to an explicit absence delete.
+/// The shallow header selects the version on mutation, while the body owns
+/// the object protection and layout. Both must agree.
+pub(in crate::set_disk) fn historical_null_version(
+    raw: &[u8],
+    bucket: &str,
+    object: &str,
+    incarnation: Uuid,
+) -> Option<rustfs_filemeta::FileInfo> {
+    use rustfs_filemeta::{FileMeta, VersionType};
+    let (meta, _) = FileMeta::load_with_borrowed_inline_data(raw).ok()?;
+    let [version] = meta.versions.as_slice() else { return None };
+    let info = version.into_fileinfo(bucket, object, true).ok()?;
+    info.validate_for_metadata_read().ok()?;
+    if version.header.version_id != Some(Uuid::nil())
+        || version.header.free_version()
+        || info.version_id.is_some_and(|id| !id.is_nil())
+        || info.mod_time.is_none()
+        || info.mod_time != version.header.mod_time
+        || info.tier_free_version()
+        || info.transition_version.is_some()
+        || info.transition_version_id.is_some()
+        || info.transition_version_state != Default::default()
+        || !info.replication_status().is_empty()
+        || !info.delete_marker_replication_status().is_empty()
+        || !info.version_purge_status().is_empty()
+    {
+        return None;
+    }
+    let safe = match version.header.version_type {
+        VersionType::Object => is_unprotected_null_object(&info) && matches!(info.parts.as_slice(), [part] if part.number == 1),
+        VersionType::Delete => {
+            info.is_canonical_delete_marker()
+                && info.delete_marker_incarnation() == Some(incarnation)
+                && !crate::disk::has_object_lock_metadata(&info)
+                && info.transition_status.is_empty()
+                && info.transition_tier.is_empty()
+                && info.transitioned_objname.is_empty()
+        }
+        _ => false,
+    };
+    safe.then_some(info)
+}
+
+#[derive(Default)]
+struct HistoricalReplica {
+    current: Option<rustfs_filemeta::FileInfo>,
+    backup: Option<(Uuid, rustfs_filemeta::FileInfo)>,
+    data_dir: Option<Uuid>,
+}
+
+/// Bound the exceptional path to xl.meta and at most one canonical UUID
+/// directory containing either part.1 or a bare rollback backup. In particular
+/// no prepare, receipt, overwrite proof, or sibling transaction may be hidden
+/// by discovery's normal filtering of live write backups.
+async fn historical_replica(
+    disk: &DiskStore,
+    bucket: &str,
+    object: &str,
+    incarnation: Uuid,
+    budget: &crate::object_api::DeleteRecoveryWorkBudget,
+) -> Option<HistoricalReplica> {
+    let transactions = discover_bounded(disk, bucket, object, budget).await.ok()?;
+    let mut replica = HistoricalReplica::default();
+    let (entries, current) = tokio::join!(disk.list_dir("", bucket, object, 3), disk.read_xl(bucket, object, false));
+    let entries = match entries {
+        Ok(entries) if entries.len() <= 2 => entries,
+        Err(DiskError::FileNotFound) if transactions.is_empty() && matches!(current, Err(DiskError::FileNotFound)) => {
+            return Some(replica);
+        }
+        _ => return None,
+    };
+    let listed = entries.iter().any(|entry| entry == crate::disk::STORAGE_FORMAT_FILE);
+    replica.current = match current {
+        Ok(raw) if listed => Some(historical_null_version(&raw.buf, bucket, object, incarnation)?),
+        Err(DiskError::FileNotFound) if !listed => None,
+        _ => return None,
+    };
+    for entry in entries {
+        if entry == crate::disk::STORAGE_FORMAT_FILE {
+            continue;
+        }
+        let dir = entry.strip_suffix('/')?;
+        let id = Uuid::parse_str(dir).ok()?;
+        if id.is_nil() || id.to_string() != dir || replica.data_dir.is_some() || replica.backup.is_some() {
+            return None;
+        }
+        let path = format!("{object}/{dir}");
+        let children = disk.list_dir("", bucket, &path, 2).await.ok()?;
+        let [child] = children.as_slice() else { return None };
+        match child.as_str() {
+            "part.1" => replica.data_dir = Some(id),
+            crate::disk::STORAGE_FORMAT_FILE_BACKUP => {
+                let raw = disk.read_all(bucket, &format!("{path}/{child}")).await.ok()?;
+                let backup = historical_null_version(&raw, bucket, object, incarnation)?;
+                if backup.deleted || !backup.inline_data() {
+                    return None;
+                }
+                replica.backup = Some((id, backup));
+            }
+            _ => return None,
+        }
+    }
+    match transactions.as_slice() {
+        [] => Some(replica),
+        [tx] if replica.backup.as_ref()?.0 == tx.transaction => Some(replica),
+        _ => None,
+    }
+}
+
+impl SetDisks {
+    /// Called only under the bucket lifecycle, bucket metadata, object write
+    /// and delete transaction locks, in that order. Backup copies and markers
+    /// never count as live votes. The normal delete transaction still has to
+    /// acquire its own prepare and commit quorums.
+    pub(super) async fn historical_delete_source(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &crate::object_api::ObjectOptions,
+        split: bool,
+    ) -> Option<rustfs_filemeta::FileInfo> {
+        if crate::bucket::lockless_cache::is_lockless_cache_bucket(bucket)
+            || opts.expiration.expire
+            || opts
+                .delete_replication_config_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.replication_config().is_some())
+            || opts.synthetic_version_id
+            || opts.delete_marker
+            || opts.replica_delete_marker_create
+            || opts.delete_replication.is_some()
+            || opts.lifecycle_expiry_policy.is_some()
+            || opts.hourly_expiry_target.is_some()
+            || opts.scanner_publication_commit_scope.is_some()
+            || opts.conditional_delete_generations.is_some()
+        {
+            return None;
+        }
+        let guards = opts.borrowed_write_guards(bucket, object);
+        if guards.is_empty() || guards.iter().any(|guard| guard.is_lock_lost() || guard.is_released()) {
+            return None;
+        }
+        let incarnation = crate::bucket::metadata_sys::historical_delete_incarnation_in(&self.ctx, bucket, opts).await?;
+        let budget = opts.delete_recovery_work_budget.as_deref()?;
+        let disks = self.disk_inventory().await;
+        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+            return None;
+        }
+        let replicas = join_all(
+            disks
+                .iter()
+                .flatten()
+                .map(|disk| historical_replica(disk, bucket, object, incarnation, budget)),
+        )
+        .await;
+        let mut source = None;
+        let mut generation = None;
+        let mut marker = None;
+        let mut backup_id = None;
+        let mut backup_count = 0;
+        let mut live = 0;
+        for (slot, replica) in replicas.into_iter().enumerate() {
+            let HistoricalReplica {
+                current,
+                backup,
+                data_dir,
+            } = replica?;
+            if let Some(id) = backup.as_ref().map(|(id, _)| *id) {
+                if split || backup_id.replace(id).is_some_and(|prev| prev != id) {
+                    return None;
+                }
+                backup_count += 1;
+            }
+            if let Some(info) = &current {
+                if info.deleted {
+                    if !split || marker.replace((info.mod_time?, data_dir?)).is_some() {
+                        return None;
+                    }
+                    continue;
+                }
+                if info.inline_data() == split || split != data_dir.is_some() || (split && info.data_dir != data_dir) {
+                    return None;
+                }
+                live += 1;
+            } else if data_dir.is_some() {
+                return None;
+            }
+            for info in current.into_iter().chain(backup.map(|(_, info)| info)) {
+                if info.erasure.parity_blocks != self.default_parity_count
+                    || info.erasure.distribution.len() != self.set_drive_count
+                    || info.erasure.distribution.get(slot) != Some(&info.erasure.index)
+                {
+                    return None;
+                }
+                if source.is_none() && live > 0 {
+                    source = Some(info.clone());
+                }
+                let identity = DeleteRecoveryVersionIdentity::from_file_info(info).ok()?;
+                if generation.as_ref().is_some_and(|prev| *prev != identity) {
+                    return None;
+                }
+                generation = Some(identity);
+            }
+        }
+        let source = source?;
+        if live <= self.set_drive_count / 2 || live >= source.erasure.data_blocks || backup_count > self.set_drive_count / 2 {
+            return None;
+        }
+        if split {
+            let (time, dir) = marker?;
+            if source.mod_time? >= time || source.data_dir != Some(dir) {
+                return None;
+            }
+        }
+        Some(source)
+    }
+}
+
 fn unavailable(error: &DiskError) -> bool {
     if unsupported_recovery(error) {
         return true;
@@ -4394,7 +4613,15 @@ mod tests {
 
     #[tokio::test]
     async fn historical_delete_metadata_split_preserves_external_shards() {
-        let bucket = "historical-delete-metadata-split";
+        exercise_historical_split("historical-delete-metadata-split", false).await;
+    }
+
+    #[tokio::test]
+    async fn historical_delete_metadata_split_commits_unqualified_delete() {
+        exercise_historical_split("historical-delete-metadata-commit", true).await;
+    }
+
+    async fn exercise_historical_split(bucket: &str, stamped: bool) {
         let object = "object";
         let (dirs, store, disks) = fixture_with_drive_count(bucket, 16).await;
         store.pools[0].disk_set[0].set_test_storage_class_config(
@@ -4420,7 +4647,9 @@ mod tests {
             mod_time: Some(source.mod_time.expect("object modification time") + time::Duration::seconds(1)),
             ..Default::default()
         };
-        marker.set_delete_marker_incarnation(incarnation);
+        if stamped {
+            marker.set_delete_marker_incarnation(incarnation);
+        }
         let mut marker_meta = rustfs_filemeta::FileMeta::new();
         marker_meta
             .delete_version(&marker)
@@ -4454,8 +4683,7 @@ mod tests {
 
         let head = store.get_object_info(bucket, object, &ObjectOptions::default()).await;
         assert!(matches!(head, Err(StorageError::MetadataGenerationSplit)), "{head:?}");
-        let delete = store.delete_object(bucket, object, ObjectOptions::default()).await;
-        assert!(matches!(delete, Err(StorageError::MetadataGenerationSplit)), "{delete:?}");
+
         let heal = store
             .heal_object_at_incarnation(
                 bucket,
@@ -4472,12 +4700,79 @@ mod tests {
         assert!(matches!(heal.error, Some(StorageError::MetadataGenerationSplit)), "{heal:?}");
         assert!(heal.absence.is_none());
         let after: Vec<_> = roots.iter().map(|root| root.is_dir().then(|| snapshot(root))).collect();
-        assert_eq!(after, before, "DELETE and heal must retain every shard and its metadata");
+        assert_eq!(after, before, "heal must retain every shard and its metadata");
+        if stamped {
+            for opts in [
+                ObjectOptions {
+                    versioned: true,
+                    ..Default::default()
+                },
+                ObjectOptions {
+                    version_suspended: true,
+                    ..Default::default()
+                },
+                ObjectOptions {
+                    http_preconditions: Some(Default::default()),
+                    ..Default::default()
+                },
+            ] {
+                let result = store.delete_object(bucket, object, opts).await;
+                assert!(result.is_err(), "only an unqualified unversioned request can resolve the split");
+            }
+            assert_eq!(
+                roots
+                    .iter()
+                    .map(|root| root.is_dir().then(|| snapshot(root)))
+                    .collect::<Vec<_>>(),
+                before
+            );
+            assert_historical_delete(&store, bucket, &roots, None).await;
+        } else {
+            let delete = store.delete_object(bucket, object, ObjectOptions::default()).await;
+            assert!(matches!(delete, Err(StorageError::MetadataGenerationSplit)), "{delete:?}");
+            assert_eq!(
+                roots
+                    .iter()
+                    .map(|root| root.is_dir().then(|| snapshot(root)))
+                    .collect::<Vec<_>>(),
+                before
+            );
+        }
+    }
+
+    async fn assert_historical_delete(store: &Arc<ECStore>, bucket: &str, roots: &[std::path::PathBuf], backup: Option<&str>) {
+        let result = store
+            .delete_object(bucket, "object", ObjectOptions::default())
+            .await
+            .expect("commit the unprotected null generation");
+        assert!(result.name.is_empty(), "a partial generation must not create an accounting delta");
+        assert!(roots.iter().all(|root| !root.join(STORAGE_FORMAT_FILE).exists()));
+        if let Some(backup) = backup {
+            assert!(
+                roots
+                    .iter()
+                    .all(|root| !root.join(backup).join(crate::disk::STORAGE_FORMAT_FILE_BACKUP).exists())
+            );
+        }
+        let head = store.get_object_info(bucket, "object", &ObjectOptions::default()).await;
+        assert!(matches!(head, Err(StorageError::ObjectNotFound(_, _))), "{head:?}");
+        let retry = store.delete_object(bucket, "object", ObjectOptions::default()).await;
+        assert!(matches!(retry, Ok(_) | Err(StorageError::ObjectNotFound(_, _))), "{retry:?}");
+        put(store, bucket, b"replacement", false).await;
+        assert_eq!(body(store, bucket, None).await, b"replacement");
     }
 
     #[tokio::test]
     async fn historical_delete_metadata_subquorum_preserves_protected_inline_backups() {
-        let bucket = "historical-delete-inline-backup";
+        exercise_historical_inline("historical-delete-inline-backup", true).await;
+    }
+
+    #[tokio::test]
+    async fn historical_delete_metadata_subquorum_commits_matching_inline_backups() {
+        exercise_historical_inline("historical-delete-inline-commit", false).await;
+    }
+
+    async fn exercise_historical_inline(bucket: &str, protected: bool) {
         let object = "object";
         let (dirs, store, disks) = fixture_with_drive_count(bucket, 16).await;
         store.pools[0].disk_set[0].set_test_storage_class_config(
@@ -4504,16 +4799,17 @@ mod tests {
             assert_eq!((source.erasure.data_blocks, source.erasure.parity_blocks), (12, 4));
             assert!(source.inline_data());
             assert!(source.data.is_some(), "backup must retain the inline payload");
-            source.metadata.insert("x-amz-object-lock-legal-hold".into(), "ON".into());
-            let mut backup = rustfs_filemeta::FileMeta::new();
-            backup.add_version(source).expect("create protected rollback metadata");
+            let raw = if protected && index == 15 {
+                source.metadata.insert("x-amz-object-lock-legal-hold".into(), "ON".into());
+                let mut backup = rustfs_filemeta::FileMeta::new();
+                backup.add_version(source).expect("create protected rollback metadata");
+                backup.marshal_msg().expect("encode protected rollback metadata")
+            } else {
+                std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("copy original metadata for this drive")
+            };
             let backup_dir = root.join(&backup_id);
             std::fs::create_dir(&backup_dir).expect("create legacy backup directory");
-            std::fs::write(
-                backup_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP),
-                backup.marshal_msg().expect("encode protected rollback metadata"),
-            )
-            .expect("seed legacy rollback evidence");
+            std::fs::write(backup_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), raw).expect("seed legacy rollback evidence");
             if index >= 10 {
                 std::fs::remove_file(root.join(STORAGE_FORMAT_FILE)).expect("remove this replica's current metadata");
             }
@@ -4525,6 +4821,20 @@ mod tests {
 
         let head = store.get_object_info(bucket, object, &ObjectOptions::default()).await;
         assert!(matches!(head, Err(StorageError::ObjectNotFound(_, _))), "{head:?}");
+        if !protected {
+            // A separate legacy receipt cannot be adopted as a pure write backup.
+            let receipt = roots[15]
+                .join(&backup_id)
+                .join(crate::disk::local::DELETE_QUORUM_COMMITTED_FILE);
+            std::fs::write(&receipt, b"").expect("seed a legacy commit witness");
+            let delete = store.delete_object(bucket, object, ObjectOptions::default()).await;
+            assert!(matches!(delete, Err(StorageError::InsufficientReadQuorum(_, _))), "{delete:?}");
+            assert_eq!(std::fs::read(&receipt).expect("preserve witness"), b"");
+            std::fs::remove_file(&receipt).expect("restore the pure backup fixture");
+            assert_eq!(roots.iter().map(|root| snapshot(root)).collect::<Vec<_>>(), before);
+            assert_historical_delete(&store, bucket, &roots, Some(&backup_id)).await;
+            return;
+        }
         let delete = store.delete_object(bucket, object, ObjectOptions::default()).await;
         assert!(matches!(delete, Err(StorageError::InsufficientReadQuorum(_, _))), "{delete:?}");
         let (_, bulk_errors) = store

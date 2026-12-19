@@ -4893,15 +4893,8 @@ impl SetDisks {
             .map_err(Error::other)?
     }
 
-    async fn reclaim_missing_delete_residue(
-        &self,
-        bucket: &str,
-        object: &str,
-        opts: &ObjectOptions,
-        lock_guard: Option<&Arc<super::super::ObjectLockDiagGuard>>,
-        transaction_guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
-    ) -> Result<bool> {
-        if is_meta_bucketname(bucket)
+    fn unqualified_residue_delete(bucket: &str, opts: &ObjectOptions) -> bool {
+        !(is_meta_bucketname(bucket)
             || opts.version_id.is_some()
             || opts.versioned
             || opts.version_suspended
@@ -4911,7 +4904,18 @@ impl SetDisks {
             || opts.replication_request
             || opts.lifecycle_delete_all.is_some()
             || opts.delete_prefix
-            || opts.expected_current_version_id.is_some()
+            || opts.expected_current_version_id.is_some())
+    }
+
+    async fn reclaim_missing_delete_residue(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        lock_guard: Option<&Arc<super::super::ObjectLockDiagGuard>>,
+        transaction_guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
+    ) -> Result<bool> {
+        if !Self::unqualified_residue_delete(bucket, opts)
             || !metadata_sys::has_authoritative_never_versioned_state_in(&self.ctx, bucket)
                 .await
                 .unwrap_or(false)
@@ -14759,6 +14763,26 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // disk array, so the object-derived quorum here is unused.
         let (mut goi, mut authoritative_file_info, _write_quorum, mut gerr) =
             self.get_object_info_fileinfo_and_quorum(bucket, object, &opts).await;
+        // A failed read cannot authorize mutation. Only a complete, locked
+        // inventory can supply a source for the normal delete transaction.
+        let historical_delete = if matches!(
+            gerr,
+            Some(StorageError::MetadataGenerationSplit | StorageError::InsufficientReadQuorum(_, _))
+        ) && Self::unqualified_residue_delete(bucket, &opts)
+            && transaction_guard.is_some()
+            && let Some(source) = self
+                .historical_delete_source(bucket, object, &opts, matches!(gerr, Some(StorageError::MetadataGenerationSplit)))
+                .boxed()
+                .await
+        {
+            ensure_delete_commit_locks_held(_lock_guard.as_deref(), bucket, object, &opts)?;
+            goi = ObjectInfo::from_file_info(&source, bucket, object, false);
+            authoritative_file_info = source;
+            gerr = None;
+            true
+        } else {
+            false
+        };
         // A quorum-resolved marker returns not-found with a populated name.
         // Only missing metadata needs recovery; unrelated legacy residue or
         // an offline disk must not block a new marker write at quorum.
@@ -15118,7 +15142,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             let _ = scope.mark_committed();
         }
         record_delete_vote_rpcs();
-        Ok(obj_info)
+        // A partial generation may already be absent from usage. Let the
+        // scanner reconcile it instead of subtracting another object's bytes.
+        Ok(if historical_delete { ObjectInfo::default() } else { obj_info })
     }
 
     #[tracing::instrument(level = "trace", skip(self))]
