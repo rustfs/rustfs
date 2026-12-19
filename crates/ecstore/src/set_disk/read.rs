@@ -1412,6 +1412,11 @@ impl SetDisks {
         let allow_read_version_coalescing = purpose == MetadataReadPurpose::GetObjectReader
             && !is_meta_bucket
             && crate::runtime::global::get_metadata_read_version_coalescing_service_ready();
+        let batching = if allow_read_version_coalescing {
+            super::core::metadata_read::MetadataBatching::Get
+        } else {
+            super::core::metadata_read::MetadataBatching::for_delete_source(opts)
+        };
         // Absence proofs that need every drive keep the full fan-out; every
         // other mode reports a decided not-found answer unchanged.
         let allow_absence_cutoff = !matches!(dangling_read, DanglingRead::RequireAbsenceQuorum | DanglingRead::VersionedPut);
@@ -1424,7 +1429,7 @@ impl SetDisks {
             opts.incl_free_versions,
             allow_early_stop,
             self.default_parity_count,
-            allow_read_version_coalescing,
+            batching,
             allow_absence_cutoff,
         );
         #[cfg(feature = "diagnostic-read-version-caller")]

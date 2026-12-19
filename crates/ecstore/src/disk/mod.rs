@@ -3955,9 +3955,15 @@ pub enum DeleteRecoveryRpcOperation {
         max_entries: Option<u32>,
     },
     InspectBucketEmpty,
+    /// Read-only, request-ordered probes with a separate discovery limit per key.
+    ProbeEmptyBoundedBatch {
+        objects: Vec<(String, u32)>,
+    },
 }
 
 impl DeleteRecoveryRpcOperation {
+    pub const MAX_EMPTY_PROBES: usize = crate::object_api::BULK_DELETE_SOURCE_READS;
+
     pub fn try_publish_prepared_batch(items: Vec<(String, Uuid)>, max_entries: Option<u32>) -> Self {
         Self::TryPublishPreparedBatch {
             items: items
@@ -4046,6 +4052,8 @@ pub enum DeleteRecoveryRpcReply {
     BucketEmpty {
         empty: bool,
     },
+    /// The requested key, charged entries and proof of complete, empty discovery.
+    ProbedEmptyBoundedBatch(Vec<(String, u32, bool)>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
