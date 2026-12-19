@@ -373,7 +373,10 @@ impl SetDisks {
             target_slots.insert(index);
         }
         let source_count = disks.len().saturating_sub(target_slots.len());
-        let min_disks = source_walk_min_disks(source_count, self.default_read_quorum());
+        // Config writes use max parity, so a *smaller* set of sources than
+        // the default data quorum may hold an entire recoverable IAM entry.
+        let read_quorum = self.default_read_quorum().min(disks.len().div_ceil(2));
+        let min_disks = source_walk_min_disks(source_count, read_quorum);
         self.heal_walk_disks_page(
             disks,
             min_disks,
@@ -920,12 +923,14 @@ mod tests {
         info.version_id = None;
         info.size = 0;
         info.mod_time = Some(OffsetDateTime::from_unix_timestamp(1).expect("fixture timestamp"));
-        let mut metadata = FileMeta::new();
-        metadata
-            .add_version(info)
-            .expect("fixture metadata should accept the version");
-        let bytes = metadata.marshal_msg().expect("fixture metadata should serialize");
         for &index in holders {
+            info.erasure.index = info.erasure.distribution[index];
+            assert!(info.has_valid_erasure_geometry());
+            let mut metadata = FileMeta::new();
+            metadata
+                .add_version(info.clone())
+                .expect("fixture metadata should accept the version");
+            let bytes = metadata.marshal_msg().expect("fixture metadata should serialize");
             let object_dir = temp_dirs[index]
                 .path()
                 .join(crate::disk::RUSTFS_META_BUCKET)
@@ -981,6 +986,68 @@ mod tests {
             )
             .await
             .expect_err("a source walk with no answering source must fail");
+    }
+
+    #[tokio::test]
+    async fn source_walk_must_not_hide_max_parity_configuration() {
+        use crate::set_disk::ops::object::hermetic_set_disks_support::hermetic_set_disks_for_pool_with_default_parity_isolated;
+        let (dirs, _disks, set) = hermetic_set_disks_for_pool_with_default_parity_isolated(6, 0, 1).await;
+        write_system_config(&dirs, &[0, 1, 2], CONFIG_OBJECT, 6).await;
+        take_offline(&set, &[0, 1, 2]).await;
+        set.heal_walk_source_versions_page(
+            crate::disk::RUSTFS_META_BUCKET,
+            "config/",
+            None,
+            1000,
+            10_000,
+            false,
+            &target_name(&set, 5),
+        )
+        .await
+        .expect_err("two empty sources cannot rule out an object on three failed sources");
+    }
+
+    #[tokio::test]
+    async fn replacement_iam_remnant_needs_explicit_misses_and_a_blank_target() {
+        let (dirs, _disks, set) = hermetic_set_disks_isolated(3).await;
+        let object = "config/iam/users/alice/identity.json";
+        let target = target_name(&set, 0);
+        write_system_config(&dirs, &[2], object, 3).await;
+        let bucket = crate::disk::RUSTFS_META_BUCKET;
+        let page = set
+            .heal_walk_source_versions_page(bucket, "config/", None, 1000, 10_000, false, &target)
+            .await
+            .expect("list the unversioned source");
+        assert_eq!(names(&page), [object]);
+        let version = page.0[0].version_id.as_deref().expect("explicit null slot");
+        assert_eq!(version, Uuid::nil().to_string());
+        let (_, error) = set
+            .heal_object(bucket, object, version, &Default::default())
+            .await
+            .expect("inspect the exact version");
+        assert_eq!(error, Some(DiskError::ErasureReadQuorum));
+        assert!(set.replacement_iam_remnant(object, &target).await.expect("probe lone source"));
+        assert!(
+            !set.replacement_iam_remnant(object, &target_name(&set, 2))
+                .await
+                .expect("nonblank target")
+        );
+        assert!(
+            !set.replacement_iam_remnant(object, &["unknown".to_owned()])
+                .await
+                .expect("unknown target")
+        );
+        write_system_config(&dirs, &[1], object, 3).await;
+        assert!(!set.replacement_iam_remnant(object, &target).await.expect("restored quorum"));
+        let metadata = dirs[1]
+            .path()
+            .join(crate::disk::RUSTFS_META_BUCKET)
+            .join(object)
+            .join(crate::disk::STORAGE_FORMAT_FILE);
+        tokio::fs::write(metadata, b"invalid").await.expect("damage one source");
+        assert!(!set.replacement_iam_remnant(object, &target).await.expect("corrupt source"));
+        take_offline(&set, &[1]).await;
+        assert!(!set.replacement_iam_remnant(object, &target).await.expect("offline source"));
     }
 
     #[tokio::test]

@@ -1934,6 +1934,18 @@ impl HealManager {
         self.replacement_recovery_blocks.snapshot()
     }
 
+    /// Authorize one full rescan of an exhausted replacement on the target node.
+    /// A successful durable update permits the next discovery pass to schedule
+    /// work. A repeat while the retry is pending returns `Ok(false)`, as does
+    /// an absent or ineligible generation. If interrupted, check status before retrying.
+    ///
+    /// # Errors
+    /// Returns an error if discovery, target ownership checks or persistence fail.
+    pub async fn retry_exhausted_replacement(&self, pool: usize, set: usize, generation: Uuid) -> Result<bool> {
+        let set_disk_id = super::utils::format_set_disk_id(pool, set);
+        ResumeManager::retry_exhausted_replacement(self.storage.as_ref(), &set_disk_id, &generation.to_string()).await
+    }
+
     /// Node-local diagnostic listing. A failed inventory is explicitly
     /// unknown; listing never repairs records or revalidates checkpoints.
     pub async fn local_recovery_diagnostics(&self) -> crate::LocalHealRecoveryDiagnostics {

@@ -28,13 +28,16 @@ async fn namespace_snapshot(storage: &dyn HealStorageAPI, state: &ResumeState) -
         let Some(incarnation) = storage.replacement_bucket_incarnation(&bucket.name).await? else {
             // A returning disk may still list a retired volume. Only the admitted
             // old UUID plus its durable receipt can discharge that obligation.
-            if let Some(expected) = state
+            let expected = state
                 .replacement_bucket_incarnations
                 .as_ref()
                 .and_then(|map| map.get(&bucket.name))
-                .or_else(|| state.replacement_retired_bucket_incarnations.get(&bucket.name))
-                && storage.mrf_bucket_incarnation_retired(&bucket.name, *expected).await?
-            {
+                .or_else(|| state.replacement_retired_bucket_incarnations.get(&bucket.name));
+            let ignorable = match expected {
+                Some(id) => storage.mrf_bucket_incarnation_retired(&bucket.name, *id).await?,
+                None => storage.is_empty_replacement_bucket_remnant(&bucket.name).await?,
+            };
+            if ignorable {
                 continue;
             }
             return Err(Error::ReplacementNamespaceChanged);
@@ -188,6 +191,59 @@ mod tests {
     };
     use rustfs_heal_contracts::heal_channel::HealOpts;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn replacement_bucket_pass_ignores_only_unbound_empty_minority() {
+        let (directories, store) = Box::pin(isolated_store_over_temp_disks()).await;
+        Box::pin(init_bucket_metadata_sys(store.clone(), Vec::new())).await;
+        let storage = ECStoreHealStorage::new(store.clone());
+        let bucket = "replacement-unbound";
+        let mut state = ResumeState::new(
+            ResumeUtils::generate_task_id(),
+            "erasure_set".to_owned(),
+            "pool_0_set_0".to_owned(),
+            vec![bucket.to_owned()],
+        );
+        let remnant = directories[0].path().join(bucket);
+        tokio::fs::create_dir(&remnant).await.expect("return a single empty volume");
+        assert!(
+            namespace_snapshot(&storage, &state)
+                .await
+                .expect("a lone empty directory must not restart replacement")
+                .is_empty()
+        );
+        assert!(remnant.is_dir(), "omission must not delete the directory");
+
+        state.replacement_bucket_incarnations = Some(BTreeMap::from([(bucket.to_owned(), Uuid::new_v4())]));
+        assert!(
+            matches!(namespace_snapshot(&storage, &state).await, Err(Error::ReplacementNamespaceChanged)),
+            "an admitted identity still needs a retirement receipt"
+        );
+        state.replacement_bucket_incarnations = None;
+        let hidden = remnant.join(".hidden");
+        tokio::fs::write(&hidden, b"shard").await.expect("add a hidden file");
+        assert!(
+            matches!(namespace_snapshot(&storage, &state).await, Err(Error::ReplacementNamespaceChanged)),
+            "an unreadable minority can still hold data"
+        );
+        tokio::fs::remove_file(hidden).await.expect("remove test shard");
+        let second = directories[1].path().join(bucket);
+        tokio::fs::create_dir(&second).await.expect("reach read quorum");
+        assert!(
+            matches!(namespace_snapshot(&storage, &state).await, Err(Error::ReplacementNamespaceChanged)),
+            "an empty volume at read quorum is not a remnant"
+        );
+        tokio::fs::remove_dir(second).await.expect("return to minority");
+        let metadata = format!("{BUCKET_META_PREFIX}/{bucket}/.metadata.bin");
+        Box::pin(save_config(store, &metadata, b"unreadable".to_vec()))
+            .await
+            .expect("publish metadata without a sidecar");
+        assert!(
+            matches!(namespace_snapshot(&storage, &state).await, Err(Error::ReplacementNamespaceChanged)),
+            "a missing sidecar cannot discharge persisted bucket metadata"
+        );
+    }
 
     #[tokio::test]
     #[serial_test::serial]

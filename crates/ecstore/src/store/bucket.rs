@@ -775,6 +775,56 @@ impl ECStore {
         }
     }
 
+    /// Check an unbound replacement candidate without creating, retiring or
+    /// deleting a bucket. An absent name or empty minority is safe to omit
+    /// only when no set has a readable namespace and no metadata is published.
+    ///
+    /// # Errors
+    /// Propagates incomplete topology, disk, metadata and transaction failures.
+    pub fn is_empty_replacement_bucket_remnant<'a>(&'a self, bucket: &'a str) -> futures::future::BoxFuture<'a, Result<bool>> {
+        use crate::bucket::metadata::{BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE};
+
+        Box::pin(async move {
+            if self.pools.is_empty()
+                || self
+                    .pools
+                    .iter()
+                    .any(|pool| pool.disk_set.is_empty() || pool.disk_set.len() != pool.set_count)
+            {
+                return Err(Error::ErasureReadQuorum);
+            }
+            // As in bucket creation, take the metadata transaction before the
+            // object locks. Recheck both the sidecar and legacy metadata inside
+            // the same transaction as the volume probes to fence recreation.
+            let transaction = metadata_sys::acquire_bucket_metadata_transaction_read_lock_in(&self.ctx, bucket).await?;
+            for file in [BUCKET_INCARNATION_FILE, BUCKET_METADATA_FILE] {
+                let path = format!("{BUCKET_META_PREFIX}/{bucket}/{file}");
+                match self
+                    .handle_get_object_info(RUSTFS_META_BUCKET, &path, &ObjectOptions::default())
+                    .await
+                {
+                    Ok(_) => return Ok(false),
+                    Err(Error::FileNotFound | Error::ObjectNotFound(_, _)) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            let mut checks = stream::iter(
+                self.bucket_sets()
+                    .map(|(_, _, set)| async move { set.has_only_empty_subquorum_volumes(bucket).await }),
+            )
+            .buffer_unordered(SCANNER_BUCKET_LIST_SET_CONCURRENCY);
+            while let Some(check) = checks.next().await {
+                if !check? {
+                    return Ok(false);
+                }
+            }
+            if transaction.is_lock_lost() {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(true)
+        })
+    }
+
     /// Return whether an old bucket generation has a durable retirement record.
     /// A live matching incarnation is never considered retired, even if a stale
     /// record exists from a previous generation.
@@ -5453,6 +5503,37 @@ mod tests {
                 .await
                 .expect("metadata marker should be written");
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn replacement_bucket_remnant_requires_empty_minority_across_all_pools() {
+        let (temp, store) = setup_bucket_quorum_test_env(&[3, 3], Some(1)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "empty-replacement-candidate";
+        let remaining = temp.path().join("pool0-disk2").join(bucket);
+        tokio::fs::create_dir(&remaining).await.expect("seed one stale directory");
+        assert!(
+            store
+                .is_empty_replacement_bucket_remnant(bucket)
+                .await
+                .expect("probe all disks")
+        );
+        let other = &store.pools[1].disk_set[0];
+        let offline = take_set_disks_offline(&store, other, &[2]).await;
+        assert!(store.is_empty_replacement_bucket_remnant(bucket).await.is_err());
+        restore_set_disks(&store, other, offline).await;
+        for disk in 0..2 {
+            tokio::fs::create_dir(temp.path().join(format!("pool1-disk{disk}")).join(bucket))
+                .await
+                .expect("establish namespace read quorum on the other pool");
+        }
+        assert!(
+            !store
+                .is_empty_replacement_bucket_remnant(bucket)
+                .await
+                .expect("probe restored topology")
+        );
     }
 
     #[tokio::test]
