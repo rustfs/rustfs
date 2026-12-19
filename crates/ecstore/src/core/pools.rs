@@ -25457,6 +25457,7 @@ mod tests {
                 replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
                     expected_generation: expected_generation.clone(),
                     mode: ReplicationStatusWritebackMode::Update,
+                    expected_state: None,
                 })),
                 ..Default::default()
             };
@@ -25471,6 +25472,7 @@ mod tests {
                 replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
                     expected_generation,
                     mode: ReplicationStatusWritebackMode::ValidateOnly,
+                    expected_state: None,
                 })),
                 ..Default::default()
             };

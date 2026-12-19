@@ -20,7 +20,7 @@ use super::replication_filemeta_boundary::{replication_state_from_filemeta, vers
 pub(crate) type ReplicationObjectStore = crate::store::ECStore;
 pub(crate) use crate::object_api::{
     GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader, ReplicationStatusWritebackCondition,
-    ReplicationStatusWritebackMode, WriteCommitGuard, WriteCompletion,
+    ReplicationStatusWritebackMode, ReplicationWritebackStateExpectation, WriteCommitGuard, WriteCompletion,
 };
 #[cfg(test)]
 pub(crate) use crate::object_api::{NamespaceLockFence, NamespaceLockSignalTestFence};
