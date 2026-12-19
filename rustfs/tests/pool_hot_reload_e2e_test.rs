@@ -81,6 +81,28 @@ async fn signed_json_post(
     (status, parsed)
 }
 
+// Completion is durable before the worker releases its movement slot. Only
+// that exclusion may delay a valid removal within the original drain deadline.
+async fn removal_preflight(client: &Client, endpoint: &str, deadline: Instant) -> serde_json::Value {
+    loop {
+        let (status, report) =
+            signed_json_post(client, endpoint, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "decommission preflight failed: {report}");
+        let Some([error]) = report["errors"].as_array().map(Vec::as_slice) else {
+            return report;
+        };
+        let draining = report["checks"].as_array().is_some_and(|checks| {
+            checks
+                .iter()
+                .any(|check| check["id"] == "movement_exclusion" && check["status"] == "fail" && check["summary"] == *error)
+        });
+        if !draining || Instant::now() >= deadline {
+            return report;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 async fn signed_json_get(client: &Client, endpoint: &str, path_and_query: &str) -> (StatusCode, serde_json::Value) {
     let (status, bytes) = signed_http(client, endpoint, Method::GET, path_and_query, Vec::new()).await;
     let parsed = serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&bytes) }));
@@ -523,7 +545,9 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         std::fs::write(&config_file, format!("RUSTFS_VOLUMES=\"{pool1_spec}\"\n"))
             .expect("update env config file for decommission removal");
 
-        assert_decommission_preflight(&client, &endpoint, deadline).await;
+        let dec_preflight = removal_preflight(&client, &endpoint, deadline).await;
+        assert_eq!(dec_preflight["ready"], true, "decommission preflight should pass: {dec_preflight}");
+        assert_eq!(dec_preflight["readyForHotReload"], true);
 
         let (status, retired) = signed_json_post(
             &client,
@@ -1094,7 +1118,8 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
 
         std::fs::write(&config_file, format!("RUSTFS_VOLUMES=\"{pool1_spec} {pool2_spec}\"\n"))
             .expect("write 3->2 decommission config");
-        assert_decommission_preflight(&client, &endpoint, deadline).await;
+        let pf_3_to_2 = removal_preflight(&client, &endpoint, deadline).await;
+        assert_eq!(pf_3_to_2["ready"], true, "3->2 preflight failed: {pf_3_to_2}");
 
         let (status, ex_3_to_2) = signed_json_post(
             &client,
@@ -1151,25 +1176,4 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
 
         server.shutdown().await;
     });
-}
-
-async fn assert_decommission_preflight(client: &Client, endpoint: &str, deadline: Instant) {
-    loop {
-        let (status, report) =
-            signed_json_post(client, endpoint, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
-        assert_eq!(status, StatusCode::OK, "decommission preflight failed: {report}");
-        // Completion is persisted before the worker releases its canceler. Only that drain may still block reload.
-        if let Some([error]) = report["errors"].as_array().map(Vec::as_slice)
-            && error
-                .as_str()
-                .is_some_and(|message| message.starts_with("a pool decommission drain is actively running"))
-        {
-            assert!(Instant::now() < deadline, "decommission worker did not stop: {report}");
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            continue;
-        }
-        assert_eq!(report["ready"], true, "decommission preflight should pass: {report}");
-        assert_eq!(report["readyForHotReload"], true, "hot reload should be ready: {report}");
-        return;
-    }
 }
