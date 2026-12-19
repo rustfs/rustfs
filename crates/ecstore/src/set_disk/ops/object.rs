@@ -4701,6 +4701,7 @@ impl SetDisks {
                 DeleteRecoveryContext {
                     work_budget: opts.delete_recovery_work_budget.clone(),
                     explicit_delete: true,
+                    accept_offline_committed_delete: true,
                     transaction_guard: transaction_guard.cloned(),
                     namespace_owner: Some(Arc::new((
                         self.ctx.begin_namespace_commit_for_bucket(bucket),
@@ -11405,6 +11406,7 @@ fn batch_delete_source_inputs(
         version_suspended,
         object_lock_delete: opts.object_lock_delete.clone(),
         object_lock_config_snapshot: Some(Arc::clone(object_lock_config)),
+        bulk_delete_io_budget: opts.bulk_delete_io_budget.clone(),
         no_lock: true,
         suppress_read_repair: guarded,
         ..Default::default()
@@ -11765,37 +11767,14 @@ impl SetDisks {
                 }
             }
         }
-        let metadata_read = Self::read_metadata_observed(
-            disks,
-            "",
-            bucket,
-            object,
-            "",
-            false,
-            false,
-            incl_free_versions,
-            true,
-            self.default_parity_count,
-        );
+        let metadata_read = Self::probe_all_drives_missing(disks, bucket, object, incl_free_versions);
         #[cfg(feature = "diagnostic-read-version-caller")]
-        let metadata_read_result = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
+        let metadata_read = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
             rustfs_io_metrics::internode_metrics::ReadVersionRequestCaller::Object,
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::ObjectRead,
             metadata_read,
-        )
-        .await;
-        #[cfg(not(feature = "diagnostic-read-version-caller"))]
-        let metadata_read_result = metadata_read.await;
-
-        let Ok(metadata_read) = metadata_read_result else {
-            return None;
-        };
-        let metadata_fanout_complete = metadata_read.is_complete();
-        let (_parts_metadata, errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
-        let all_drives_clean_not_found = metadata_fanout_complete
-            && errs.len() == self.set_drive_count
-            && errs.iter().all(|err| matches!(err, Some(DiskError::FileNotFound)));
-        all_drives_clean_not_found.then_some(metadata_fanout_diagnostics)
+        );
+        metadata_read.await
     }
 
     /// The caller holds every object read lock. Only an explicit FileNotFound
@@ -11861,44 +11840,57 @@ impl SetDisks {
     ///    cannot be misclassified as clean absence.
     /// 4. Confirm the set's disk membership and caller's namespace lock fence
     ///    remained intact throughout the probe.
-    async fn probe_batch_delete_prelock_clean_absence(
+    async fn probe_batch_delete_prelock_clean_absence<'a>(
         &self,
         bucket: &str,
-        object: &str,
-        incl_free_versions: bool,
+        targets: &[(&'a str, &str, bool, bool)],
         recovery_work_budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
         outer_fence: Option<&NamespaceLockFence>,
-        repeated_in_batch: bool,
-    ) -> bool {
+    ) -> Vec<&'a str> {
         if outer_fence.is_some_and(NamespaceLockFence::is_lock_lost) {
-            return false;
+            return Vec::new();
         }
         let disks = self.get_disks_internal().await;
-        if self
-            .read_metadata_all_drives_clean_not_found(&disks, bucket, object, incl_free_versions)
-            .await
-            .is_none()
-        {
-            return false;
+        let first =
+            join_all(targets.iter().map(|(_, object, incl_free, _)| {
+                self.read_metadata_all_drives_clean_not_found(&disks, bucket, object, *incl_free)
+            }))
+            .await;
+        let missing = targets
+            .iter()
+            .zip(first)
+            .filter_map(|(target, read)| read.map(|_| target))
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            return Vec::new();
         }
-        if !self
-            .has_no_pending_delete_recovery_transactions_for_prelock(bucket, object, recovery_work_budget, repeated_in_batch)
-            .await
-        {
-            return false;
-        }
-        let Some(metadata_fanout_diagnostics) = self
-            .read_metadata_all_drives_clean_not_found(&disks, bucket, object, incl_free_versions)
-            .await
-        else {
-            return false;
-        };
+        let probes = missing
+            .iter()
+            .map(|(_, object, _, repeated)| (*object, *repeated))
+            .collect::<Vec<_>>();
+        let empty = Self::probe_prelock_empty_transactions(&disks, bucket, &probes, recovery_work_budget).await;
+        let confirmed = missing
+            .into_iter()
+            .zip(empty)
+            .filter_map(|(target, clean)| clean.then_some(target))
+            .collect::<Vec<_>>();
+        let second =
+            join_all(confirmed.iter().map(|(_, object, incl_free, _)| {
+                self.read_metadata_all_drives_clean_not_found(&disks, bucket, object, *incl_free)
+            }))
+            .await;
         if !self.disks_unchanged(&disks).await || outer_fence.is_some_and(NamespaceLockFence::is_lock_lost) {
-            return false;
+            return Vec::new();
         }
-        metadata_fanout_diagnostics.record(GET_OBJECT_PATH_LEGACY_DUPLEX);
-        rustfs_io_metrics::record_get_object_metadata_quorum_result(GET_OBJECT_PATH_LEGACY_DUPLEX, "not_found");
-        true
+        confirmed
+            .into_iter()
+            .zip(second)
+            .filter_map(|((key, ..), observation)| {
+                observation?.record(GET_OBJECT_PATH_LEGACY_DUPLEX);
+                rustfs_io_metrics::record_get_object_metadata_quorum_result(GET_OBJECT_PATH_LEGACY_DUPLEX, "not_found");
+                Some(*key)
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11939,7 +11931,7 @@ impl SetDisks {
     ) -> BatchDeletePrefetchRead {
         if recovery_prefetch == BatchDeleteRecoveryPrefetch::CleanAbsence {
             let disks = self.get_disks_internal().await;
-            let metadata_read = Self::read_metadata_observed(
+            let metadata_read = Self::read_metadata_inner(
                 &disks,
                 "",
                 bucket,
@@ -11949,7 +11941,10 @@ impl SetDisks {
                 false,
                 check_opts.incl_free_versions,
                 true,
+                true,
                 self.default_parity_count,
+                crate::set_disk::core::metadata_read::MetadataBatching::for_delete_source(check_opts),
+                false,
             );
             #[cfg(feature = "diagnostic-read-version-caller")]
             let metadata_read_result = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
@@ -12830,37 +12825,27 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         }
                     }
                 }
-                let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
-                let outer_fence_ref = outer_namespace_lock_fence.as_ref();
-                let mut candidates = candidates.into_iter();
-                let probes = futures::stream::iter(std::iter::from_fn(move || {
-                    loop {
-                        let (lock_name, target) = candidates.next()?;
-                        let Some((object_name, incl_free_versions, repeated_in_batch)) = target else {
-                            continue;
+                let probe_targets: Vec<_> = candidates
+                    .into_iter()
+                    .filter_map(|(lock_name, target)| {
+                        target.map(|(object_name, incl_free, repeated)| (lock_name, object_name, incl_free, repeated))
+                    })
+                    .collect();
+                if !probe_targets.is_empty() {
+                    let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
+                    let outer_fence_ref = outer_namespace_lock_fence.as_ref();
+                    for targets in probe_targets.chunks(BULK_DELETE_SOURCE_READS) {
+                        let Ok(permits) = u32::try_from(targets.len()) else {
+                            break;
                         };
-                        return Some(async move {
-                            let _permit = bulk_delete_io_permit(source_limit).await;
-                            let clean_absent = self
-                                .probe_batch_delete_prelock_clean_absence(
-                                    bucket,
-                                    object_name,
-                                    incl_free_versions,
-                                    recovery_work_budget,
-                                    outer_fence_ref,
-                                    repeated_in_batch,
-                                )
-                                .await;
-                            (lock_name, clean_absent)
-                        });
-                    }
-                }))
-                .buffer_unordered(BULK_DELETE_SOURCE_READS);
-                let mut probes = std::pin::pin!(probes);
-                while let Some((lock_name, clean_absent)) = probes.next().await {
-                    if clean_absent {
-                        locked_objects.remove(lock_name);
-                        prelock_clean_absent_keys.insert(lock_name);
+                        let _permits = bulk_delete_io_permits(source_limit, permits).await;
+                        for lock_name in self
+                            .probe_batch_delete_prelock_clean_absence(bucket, targets, recovery_work_budget, outer_fence_ref)
+                            .await
+                        {
+                            locked_objects.remove(lock_name);
+                            prelock_clean_absent_keys.insert(lock_name);
+                        }
                     }
                 }
             }
@@ -12921,6 +12906,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             !is_meta_bucket && !opts.data_movement && !opts.replication_request && opts.http_preconditions.is_none();
         let mut vers_map: HashMap<&str, FileInfoVersions> = HashMap::new();
         let mut skipped_clean_missing = vec![false; objects.len()];
+        let mut offline_committed = vec![false; objects.len()];
         let mut tier_reference_leases: Vec<(usize, String, Option<TierDestinationId>)> = Vec::new();
         let mut tier_free_version_receipt_candidates: HashMap<usize, TierFreeVersionReceiptCandidate> = HashMap::new();
         let mut delete_marker_purge_candidates = vec![None; objects.len()];
@@ -13094,6 +13080,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         DeleteRecoveryContext {
                             work_budget: opts.delete_recovery_work_budget.clone(),
                             dry_run: !opts.no_lock,
+                            accept_offline_committed_delete: dobj.version_id.is_some() || (!versioned && !version_suspended),
                             transaction_guard: transaction_guards.get(lock_names[i].as_ref()).cloned(),
                             namespace_owner: opts.delete_mutation_owner.clone(),
                             ..DeleteRecoveryContext::new(opts.expected_bucket_incarnation_id, &|| {
@@ -13103,7 +13090,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     )
                     .await;
                 match recovery {
-                    Ok(recovery) if !opts.no_lock && recovery.discovered > 0 && recovery.pending == 0 => {
+                    Ok(recovery)
+                        if !opts.no_lock
+                            && recovery.discovered > 0
+                            && recovery.pending == 0
+                            && recovery.committed_while_offline == 0 =>
+                    {
                         deferred_recovery_indices.push(i);
                         continue;
                     }
@@ -13117,6 +13109,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             StorageError::SlowDown
                         });
                         continue;
+                    }
+                    Ok(recovery) if recovery.committed_while_offline > 0 => {
+                        // The delete already has a quorum receipt; leave its offline
+                        // participant and recovery hint intact instead of issuing a
+                        // new transaction that could acknowledge the pending hint.
+                        offline_committed[i] = true;
                     }
                     Ok(recovery) if recovery.rolled_back > 0 || recovery.committed > 0 => {
                         let _permit = bulk_delete_io_permit(source_limit).await;
@@ -13140,15 +13138,17 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 .is_some_and(|err| is_err_object_not_found(err) || is_err_version_not_found(err));
             let goi_name_empty = goi.name.is_empty();
             let clean_confirmed_missing = confirmed_no_recovery && clean_object_absence && goi_name_empty;
-            if should_enqueue_missing_delete_retry(
-                source_missing,
-                clean_confirmed_missing,
-                dobj,
-                versioned,
-                version_suspended,
-                &opts,
-                guarded,
-            ) {
+            if !offline_committed[i]
+                && should_enqueue_missing_delete_retry(
+                    source_missing,
+                    clean_confirmed_missing,
+                    dobj,
+                    versioned,
+                    version_suspended,
+                    &opts,
+                    guarded,
+                )
+            {
                 missing_delete_retry_indices.push(i);
             }
             // A pool-local miss keeps the existing idempotent batch-delete
@@ -13380,7 +13380,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
             // A confirmed clean miss still has the caller's raw lock.
             let lock_name = lock_names[i].as_ref();
-            if locked_objects.contains(lock_name) || prelock_clean_absent_keys.contains(lock_name) {
+            if offline_committed[i] {
+                skipped_clean_missing[i] = true;
+            } else if locked_objects.contains(lock_name) || prelock_clean_absent_keys.contains(lock_name) {
                 if skip_vers_map_clean_miss {
                     skipped_clean_missing[i] = true;
                 } else {
@@ -14153,6 +14155,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     DeleteRecoveryContext {
                         work_budget: opts.delete_recovery_work_budget.clone(),
                         explicit_delete,
+                        accept_offline_committed_delete: true,
                         namespace_owner: Some(Arc::new((
                             self.ctx.begin_namespace_commit_for_bucket(bucket),
                             opts.delete_mutation_owner.clone(),
@@ -14541,6 +14544,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     object,
                     DeleteRecoveryContext {
                         work_budget: opts.delete_recovery_work_budget.clone(),
+                        accept_offline_committed_delete: opts.version_id.is_some()
+                            || (!opts.versioned && !opts.version_suspended),
                         transaction_guard: transaction_guard.clone(),
                         namespace_owner: Some(Arc::new((
                             self.ctx.begin_namespace_commit_for_bucket(bucket),
@@ -20812,8 +20817,8 @@ mod get_object_downstream_close_accounting_tests {
             legacy_completed,
             internal_cancelled,
             legacy_cancelled,
-            internal_not_found_miss,
-            legacy_not_found_miss,
+            internal_not_found_hit,
+            legacy_not_found_hit,
             internal_saved,
             legacy_saved,
         ) = metrics::with_local_recorder(&recorder, || {
@@ -20888,7 +20893,7 @@ mod get_object_downstream_close_accounting_tests {
                         "rustfs_io_get_object_metadata_early_stop_total",
                         &[
                             ("path", GET_OBJECT_PATH_INTERNAL_META),
-                            ("decision", "miss"),
+                            ("decision", "hit"),
                             ("reason", GET_METADATA_EARLY_STOP_REASON_NOT_FOUND),
                         ],
                     ),
@@ -20896,7 +20901,7 @@ mod get_object_downstream_close_accounting_tests {
                         "rustfs_io_get_object_metadata_early_stop_total",
                         &[
                             ("path", GET_OBJECT_PATH_LEGACY_DUPLEX),
-                            ("decision", "miss"),
+                            ("decision", "hit"),
                             ("reason", GET_METADATA_EARLY_STOP_REASON_NOT_FOUND),
                         ],
                     ),
@@ -20918,7 +20923,9 @@ mod get_object_downstream_close_accounting_tests {
             legacy_unknown, 0,
             "internal metadata miss must not be attributed to legacy_duplex/unknown"
         );
-        assert_eq!(internal_fanout, vec![4.0], "internal metadata fanout must retain its path label");
+        // Three of the four drives decide the absence; the fan-out stops waiting
+        // for the fourth (see MetadataAbsenceTally).
+        assert_eq!(internal_fanout, vec![3.0], "internal metadata fanout must retain its path label");
         assert!(legacy_fanout.is_empty(), "internal metadata fanout must not leak into legacy_duplex");
         assert_eq!(
             internal_scheduled,
@@ -20929,9 +20936,11 @@ mod get_object_downstream_close_accounting_tests {
             legacy_scheduled.is_empty(),
             "internal metadata lifecycle scheduled count must not leak into legacy_duplex"
         );
+        // The fourth local read may finish before the abort reaches it, so it
+        // is counted either as completed or as cancelled, never both.
         assert_eq!(
-            internal_completed,
-            vec![4.0],
+            internal_completed.len(),
+            1,
             "internal metadata lifecycle completed count must retain its path label"
         );
         assert!(
@@ -20939,30 +20948,39 @@ mod get_object_downstream_close_accounting_tests {
             "internal metadata lifecycle completed count must not leak into legacy_duplex"
         );
         assert_eq!(
-            internal_cancelled,
-            vec![0.0],
-            "internal metadata full-wait lifecycle must record zero cancellations"
+            internal_cancelled.len(),
+            1,
+            "internal metadata lifecycle cancelled count must retain its path label"
+        );
+        assert!(
+            internal_cancelled[0] <= 1.0,
+            "at most the one unanswered drive is cancelled: {internal_cancelled:?}"
+        );
+        assert_eq!(
+            internal_completed[0] + internal_cancelled[0],
+            4.0,
+            "every scheduled read is either completed or cancelled"
         );
         assert!(
             legacy_cancelled.is_empty(),
             "internal metadata lifecycle cancelled count must not leak into legacy_duplex"
         );
         assert_eq!(
-            internal_not_found_miss, 1,
-            "internal metadata not-found early-stop miss must retain its path label"
+            internal_not_found_hit, 1,
+            "internal metadata not-found early stop must retain its path label"
         );
         assert_eq!(
-            legacy_not_found_miss, 0,
-            "internal metadata not-found early-stop miss must not leak into legacy_duplex"
+            legacy_not_found_hit, 0,
+            "internal metadata not-found early stop must not leak into legacy_duplex"
         );
         assert_eq!(
             internal_saved,
-            vec![0.0],
-            "internal metadata not-found miss must record zero saved responses on internal_meta"
+            vec![1.0],
+            "internal metadata not-found early stop must record the saved response on internal_meta"
         );
         assert!(
             legacy_saved.is_empty(),
-            "internal metadata not-found miss saved responses must not leak into legacy_duplex"
+            "internal metadata not-found saved responses must not leak into legacy_duplex"
         );
     }
 }
@@ -35598,6 +35616,397 @@ mod degraded_missing_delete_tests {
             object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))),
             ..Default::default()
         }
+    }
+
+    async fn assert_unversioned_absent(set: &SetDisks, bucket: &str, object: &str) {
+        let head = set
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect_err("deleted unversioned key must not be readable");
+        assert!(is_err_object_not_found(&head), "expected not-found head, got {head:?}");
+        let read = set
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
+            .await;
+        let Err(read) = read else {
+            panic!("deleted unversioned key must not be readable");
+        };
+        assert!(is_err_object_not_found(&read), "expected not-found read, got {read:?}");
+    }
+
+    #[tokio::test]
+    async fn degraded_existing_unversioned_delete_with_one_drive_offline_succeeds_and_retries() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+        let bucket = "degraded-existing-unversioned-delete";
+        let object = "object.bin";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let mut reader = PutObjReader::from_vec(vec![9_u8; 4 * 1024 * 1024]);
+        set.put_object(
+            bucket,
+            object,
+            &mut reader,
+            &ObjectOptions {
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("write source object before the outage");
+        disks[0].force_offline_for_test();
+
+        set.delete_object(bucket, object, delete_options())
+            .await
+            .expect("unversioned delete committed at write quorum must succeed");
+        assert_unversioned_absent(&set, bucket, object).await;
+        let retry = set.delete_object(bucket, object, delete_options()).await;
+        assert!(
+            retry.is_ok() || retry.as_ref().is_err_and(is_err_object_not_found),
+            "retrying a committed unversioned delete must report idempotent absence, not pending quorum: {retry:?}"
+        );
+        assert_unversioned_absent(&set, bucket, object).await;
+    }
+
+    #[tokio::test]
+    async fn degraded_existing_unversioned_delete_with_missing_drive_slot_succeeds_and_retries() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+        let bucket = "degraded-existing-unversioned-missing-slot";
+        let object = "object.bin";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let mut reader = PutObjReader::from_vec(vec![9_u8; 4096]);
+        set.put_object(
+            bucket,
+            object,
+            &mut reader,
+            &ObjectOptions {
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("write source object before the outage");
+        set.disks.write().await[0] = None;
+
+        set.delete_object(bucket, object, delete_options())
+            .await
+            .expect("unversioned delete committed at write quorum must succeed");
+        assert_unversioned_absent(&set, bucket, object).await;
+        let retry = set.delete_object(bucket, object, delete_options()).await;
+        assert!(
+            retry.is_ok() || retry.as_ref().is_err_and(is_err_object_not_found),
+            "retrying a committed unversioned delete must report idempotent absence, not pending quorum: {retry:?}"
+        );
+        assert_unversioned_absent(&set, bucket, object).await;
+    }
+
+    #[tokio::test]
+    async fn degraded_existing_unversioned_batch_delete_succeeds_and_retries() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+        let bucket = "degraded-existing-unversioned-batch";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        for object in ["a", "b"] {
+            let mut reader = PutObjReader::from_vec(vec![9_u8; 4096]);
+            set.put_object(
+                bucket,
+                object,
+                &mut reader,
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write source object before the outage");
+        }
+        disks[0].force_offline_for_test();
+        let objects = ["a", "b"]
+            .into_iter()
+            .map(|name| ObjectToDelete {
+                object_name: name.to_owned(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+
+        let (_, errors) = set.delete_objects(bucket, objects.clone(), delete_options()).await;
+        assert!(errors.iter().all(Option::is_none), "batch delete at quorum must succeed: {errors:?}");
+        for object in ["a", "b"] {
+            assert_unversioned_absent(&set, bucket, object).await;
+        }
+        let (_, errors) = set.delete_objects(bucket, objects, delete_options()).await;
+        assert!(
+            errors.iter().all(Option::is_none),
+            "retrying a committed batch delete must succeed: {errors:?}"
+        );
+        for object in ["a", "b"] {
+            assert_unversioned_absent(&set, bucket, object).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn degraded_batch_delete_retry_keeps_hint_until_drive_returns() {
+        use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        use crate::storage_api_contracts::bucket::{BucketOperations, MakeBucketOptions};
+        use rustfs_heal_contracts::heal_channel::HealOpts;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        store.pools[0].stop_endpoint_monitor_for_test().await;
+        store.background_cancel_token().expect("fixture background token").cancel();
+        tokio::task::yield_now().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "degraded-batch-retry-hint";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create batch retry bucket");
+        let set = store.pools[0].disk_set[0].clone();
+        let disks: Vec<_> = set
+            .disk_inventory()
+            .await
+            .into_iter()
+            .map(|disk| disk.expect("fixture drive is online"))
+            .collect();
+        let object = "object.bin";
+        let mut reader = PutObjReader::from_vec(vec![9_u8; 4 * 1024 * 1024]);
+        store
+            .put_object(
+                bucket,
+                object,
+                &mut reader,
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write source before drive outage");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+        let key = crate::store::delete_recovery_runtime::DeleteRecoveryKey {
+            pool: 0,
+            set: 0,
+            bucket: bucket.to_owned(),
+            object: object.to_owned(),
+            incarnation: Some(incarnation),
+        };
+        disks[0].force_offline_for_test();
+        let objects = vec![ObjectToDelete {
+            object_name: object.to_owned(),
+            ..Default::default()
+        }];
+
+        let (_, errors) = store.delete_objects(bucket, objects.clone(), delete_options()).await;
+        assert!(errors.iter().all(Option::is_none), "first degraded batch delete: {errors:?}");
+        assert!(set.ctx.delete_recovery_hints().is_pending(&key));
+        assert_unversioned_absent(&set, bucket, object).await;
+
+        let (_, errors) = store.delete_objects(bucket, objects, delete_options()).await;
+        assert!(errors.iter().all(Option::is_none), "retry degraded batch delete: {errors:?}");
+        assert!(
+            set.ctx.delete_recovery_hints().is_pending(&key),
+            "retry must not acknowledge or evict the committed delete's recovery hint"
+        );
+        assert_unversioned_absent(&set, bucket, object).await;
+
+        disks[0].reset_health_for_store_init_retry();
+        let report = store
+            .recover_delete_transactions(bucket, &HealOpts::default())
+            .await
+            .expect("returning drive cleanup");
+        assert!(report.detail.contains("committed=1"), "unexpected cleanup report: {}", report.detail);
+        for disk in &disks {
+            assert!(
+                disk.discover_delete_transactions(bucket, Some(object), None, 128)
+                    .await
+                    .expect("discover cleanup evidence")
+                    .transactions
+                    .is_empty(),
+                "returning drive cleanup must remove delete transaction evidence"
+            );
+        }
+        assert_unversioned_absent(&set, bucket, object).await;
+    }
+
+    async fn prepare_recoverable_delete(disk: &DiskStore, bucket: &str, object: &str, transaction: Uuid) {
+        let source = disk
+            .read_version("", bucket, object, "", &crate::disk::ReadOptions::default())
+            .await
+            .expect("read source before preparing delete");
+        let errors = disk
+            .delete_versions_recoverable(
+                bucket,
+                vec![FileInfoVersions {
+                    name: object.to_owned(),
+                    versions: vec![source],
+                    ..Default::default()
+                }],
+                DeleteOptions {
+                    recoverable_delete: true,
+                    old_data_dir: Some(transaction),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(errors.iter().all(Option::is_none), "prepare delete: {errors:?}");
+        let state = disk
+            .inspect_delete_transaction(bucket, object, transaction)
+            .await
+            .expect("inspect prepared delete");
+        assert_eq!(state.state, crate::disk::DeleteRecoveryState::NewPrepared);
+    }
+
+    async fn publish_recoverable_delete(disk: &DiskStore, bucket: &str, object: &str, transaction: Uuid) {
+        let state = disk
+            .inspect_delete_transaction(bucket, object, transaction)
+            .await
+            .expect("inspect prepared delete");
+        disk.settle_delete_transaction(
+            bucket,
+            object,
+            transaction,
+            state.fingerprint,
+            crate::disk::DeleteRecoveryAction::PublishCommit,
+        )
+        .await
+        .expect("publish delete commit");
+        let state = disk
+            .inspect_delete_transaction(bucket, object, transaction)
+            .await
+            .expect("inspect committed delete");
+        assert!(
+            matches!(
+                state.state,
+                crate::disk::DeleteRecoveryState::QuorumCommitted | crate::disk::DeleteRecoveryState::CommitFinished
+            ) && state.commit_data_safe,
+            "unexpected committed state: {state:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn degraded_offline_committed_recovery_rejects_unsafe_or_mixed_states() {
+        for shape in ["prepared", "legacy", "sub-quorum"] {
+            let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+            let bucket = "degraded-offline-unsafe-state";
+            let object = "object";
+            for disk in &disks {
+                disk.make_volume(bucket).await.expect("create fixture bucket");
+            }
+            let mut reader = PutObjReader::from_vec(vec![7_u8; 4096]);
+            set.put_object(
+                bucket,
+                object,
+                &mut reader,
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write source before preparing delete");
+            let transaction = Uuid::new_v4();
+            match shape {
+                "prepared" => {
+                    for disk in disks.iter().skip(1) {
+                        prepare_recoverable_delete(disk, bucket, object, transaction).await;
+                    }
+                }
+                "legacy" => {
+                    let legacy = Uuid::new_v4();
+                    for disk in disks.iter().skip(1) {
+                        disk.delete_version(
+                            bucket,
+                            object,
+                            FileInfo {
+                                name: object.to_owned(),
+                                version_id: None,
+                                ..Default::default()
+                            },
+                            false,
+                            DeleteOptions {
+                                old_data_dir: Some(legacy),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("leave legacy delete residue");
+                        let inspection = disk
+                            .inspect_delete_transaction(bucket, object, legacy)
+                            .await
+                            .expect("inspect legacy residue");
+                        assert_eq!(inspection.state, crate::disk::DeleteRecoveryState::LegacyAmbiguous);
+                    }
+                }
+                "sub-quorum" => {
+                    prepare_recoverable_delete(&disks[1], bucket, object, transaction).await;
+                    publish_recoverable_delete(&disks[1], bucket, object, transaction).await;
+                }
+                _ => unreachable!("named negative state shape"),
+            }
+            disks[0].force_offline_for_test();
+            let summary = set
+                .recover_delete_key(
+                    bucket,
+                    object,
+                    DeleteRecoveryContext {
+                        dry_run: true,
+                        accept_offline_committed_delete: true,
+                        ..DeleteRecoveryContext::new(None, &|| true)
+                    },
+                )
+                .await
+                .expect("offline recovery summary");
+            assert_eq!(
+                summary.committed_while_offline, 0,
+                "unsafe shape {shape} must not be accepted offline: {summary:?}"
+            );
+            assert!(summary.pending > 0 || summary.blocked > 0, "unsafe shape {shape}: {summary:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn degraded_offline_committed_recovery_rejects_mismatched_bucket_incarnation() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+        let bucket = "degraded-offline-incarnation";
+        let object = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let mut reader = PutObjReader::from_vec(vec![7_u8; 4096]);
+        set.put_object(
+            bucket,
+            object,
+            &mut reader,
+            &ObjectOptions {
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("write source before delete");
+        disks[0].force_offline_for_test();
+        set.delete_object(bucket, object, delete_options())
+            .await
+            .expect("delete commits at write quorum");
+
+        let summary = set
+            .recover_delete_key(
+                bucket,
+                object,
+                DeleteRecoveryContext {
+                    dry_run: true,
+                    accept_offline_committed_delete: true,
+                    ..DeleteRecoveryContext::new(Some(Uuid::new_v4()), &|| true)
+                },
+            )
+            .await
+            .expect("offline recovery summary");
+        assert_eq!(summary.committed_while_offline, 0, "{summary:?}");
+        assert!(summary.blocked > 0 && summary.pending > 0, "{summary:?}");
     }
 
     #[tokio::test]

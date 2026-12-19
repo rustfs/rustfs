@@ -15,6 +15,8 @@ Require the exact final SemVer target before version edits or publication. If un
 - Promote the accepted bytes. Final publication never recompiles binaries or rebuilds packages/images. Infrastructure retries reuse successful artifacts; changed source or inputs require a new candidate and affected acceptance.
 - Phase failures block dependents. No latest/default-channel update before versioned delivery. Use the [pipeline runbook](../../../docs/operations/release-pipeline.md) for executable entry points, locks and recovery.
 
+For intermediate fixes, [select affected checks](../cloud-compute/references/test.md#intermediate-changes) and batch pending changes before dispatching release CI. Use [local or cloud capacity](../cloud-compute/SKILL.md#choose-where-to-run-each-check) as each check requires. The selected release candidate still needs full exact-SHA CI, field acceptance and confirmation.
+
 ## Read by phase
 
 | Phase | Procedure |

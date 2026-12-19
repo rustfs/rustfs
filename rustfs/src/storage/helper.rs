@@ -568,6 +568,16 @@ impl OperationHelper {
         self
     }
 
+    /// Sets multipart upload details for event notifications.
+    pub fn multipart_upload_event_data(mut self, data: rustfs_notify::MultipartUploadEventData) -> Self {
+        if let Self::Enabled(state) = &mut self
+            && let Some(builder) = state.event_builder.take()
+        {
+            state.event_builder = Some(builder.multipart_upload_event_data(data));
+        }
+        self
+    }
+
     /// Set the event name for event notifications.
     pub fn event_name(mut self, event_name: EventName) -> Self {
         if let Self::Enabled(state) = &mut self {

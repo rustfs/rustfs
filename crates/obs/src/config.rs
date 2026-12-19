@@ -42,7 +42,9 @@ use rustfs_config::observability::{
     ENV_OBS_LOG_ZSTD_FALLBACK_TO_GZIP, ENV_OBS_LOG_ZSTD_WORKERS, ENV_OBS_LOGGER_LEVEL, ENV_OBS_LOGS_EXPORT_ENABLED,
     ENV_OBS_METER_INTERVAL, ENV_OBS_METRIC_ENDPOINT, ENV_OBS_METRICS_EXPORT_ENABLED, ENV_OBS_PROFILING_ENDPOINT,
     ENV_OBS_PROFILING_EXPORT_ENABLED, ENV_OBS_SAMPLE_RATIO, ENV_OBS_SERVICE_NAME, ENV_OBS_SERVICE_VERSION, ENV_OBS_TLS_CA_FILE,
-    ENV_OBS_TRACE_ENDPOINT, ENV_OBS_TRACES_EXPORT_ENABLED, ENV_OBS_USE_STDOUT,
+    ENV_OBS_TLS_CLIENT_CERT_FILE, ENV_OBS_TLS_CLIENT_KEY_FILE, ENV_OBS_TRACE_ENDPOINT, ENV_OBS_TRACES_EXPORT_ENABLED,
+    ENV_OBS_USE_STDOUT, ENV_OTEL_EXPORTER_OTLP_CERTIFICATE, ENV_OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
+    ENV_OTEL_EXPORTER_OTLP_CLIENT_KEY,
 };
 use rustfs_config::{
     APP_NAME, DEFAULT_LOG_KEEP_FILES, DEFAULT_LOG_LEVEL, DEFAULT_LOG_ROTATION_TIME, DEFAULT_OBS_LOG_FILENAME,
@@ -65,6 +67,17 @@ fn get_env_nonempty_str(name: &str, default: &str) -> String {
         Ok(value) if !value.trim().is_empty() => value,
         _ => default.to_string(),
     }
+}
+
+/// Resolve a TLS file path from the canonical `RUSTFS_OBS_*` variable, falling
+/// back to the standard OpenTelemetry variable when the canonical one is unset
+/// or empty. Surrounding whitespace is ignored.
+fn get_env_tls_file(name: &str, otel_fallback: &str) -> Option<String> {
+    [name, otel_fallback].into_iter().find_map(|key| {
+        get_env_opt_str(key)
+            .map(|path| path.trim().to_string())
+            .filter(|path| !path.is_empty())
+    })
 }
 
 /// Full observability configuration used by all telemetry backends.
@@ -144,6 +157,11 @@ pub struct OtelConfig {
     /// Absolute path to a PEM bundle whose certificates are added to the
     /// system trust roots used by OTLP/HTTP exporters.
     pub tls_ca_file: Option<String>,
+    /// Absolute path to the PEM client certificate presented to OTLP/HTTP
+    /// collectors for mutual TLS.
+    pub tls_client_cert_file: Option<String>,
+    /// Absolute path to the PEM private key matching `tls_client_cert_file`.
+    pub tls_client_key_file: Option<String>,
     /// Dedicated profiling endpoint.
     pub profiling_endpoint: Option<String>,
     /// Whether to export distributed traces (default: `true`).
@@ -342,9 +360,9 @@ impl OtelConfig {
             trace_timeout_millis: get_env_opt_u64(ENV_OBS_ENDPOINT_TRACES_TIMEOUT_MILLIS),
             metric_timeout_millis: get_env_opt_u64(ENV_OBS_ENDPOINT_METRICS_TIMEOUT_MILLIS),
             log_timeout_millis: get_env_opt_u64(ENV_OBS_ENDPOINT_LOGS_TIMEOUT_MILLIS),
-            tls_ca_file: get_env_opt_str(ENV_OBS_TLS_CA_FILE)
-                .map(|path| path.trim().to_string())
-                .filter(|path| !path.is_empty()),
+            tls_ca_file: get_env_tls_file(ENV_OBS_TLS_CA_FILE, ENV_OTEL_EXPORTER_OTLP_CERTIFICATE),
+            tls_client_cert_file: get_env_tls_file(ENV_OBS_TLS_CLIENT_CERT_FILE, ENV_OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE),
+            tls_client_key_file: get_env_tls_file(ENV_OBS_TLS_CLIENT_KEY_FILE, ENV_OTEL_EXPORTER_OTLP_CLIENT_KEY),
             profiling_endpoint: get_env_opt_str(ENV_OBS_PROFILING_ENDPOINT),
             traces_export_enabled: Some(get_env_bool(ENV_OBS_TRACES_EXPORT_ENABLED, DEFAULT_OBS_TRACES_EXPORT_ENABLED)),
             metrics_export_enabled: Some(get_env_bool(ENV_OBS_METRICS_EXPORT_ENABLED, DEFAULT_OBS_METRICS_EXPORT_ENABLED)),
@@ -661,18 +679,87 @@ mod tests {
     #[test]
     fn otlp_tls_ca_file_environment_preserves_unset_empty_and_configured_values() {
         with_profiling_env_lock(|| {
-            temp_env::with_var_unset(ENV_OBS_TLS_CA_FILE, || {
+            temp_env::with_vars_unset([ENV_OBS_TLS_CA_FILE, ENV_OTEL_EXPORTER_OTLP_CERTIFICATE], || {
                 assert_eq!(OtelConfig::extract_otel_config_from_env(None).tls_ca_file, None);
             });
-            temp_env::with_var(ENV_OBS_TLS_CA_FILE, Some(""), || {
-                assert_eq!(OtelConfig::extract_otel_config_from_env(None).tls_ca_file, None);
-            });
+            temp_env::with_vars(
+                [
+                    (ENV_OBS_TLS_CA_FILE, Some("")),
+                    (ENV_OTEL_EXPORTER_OTLP_CERTIFICATE, Some("")),
+                ],
+                || {
+                    assert_eq!(OtelConfig::extract_otel_config_from_env(None).tls_ca_file, None);
+                },
+            );
             temp_env::with_var(ENV_OBS_TLS_CA_FILE, Some("/etc/rustfs/otlp-ca.pem"), || {
                 assert_eq!(
                     OtelConfig::extract_otel_config_from_env(None).tls_ca_file.as_deref(),
                     Some("/etc/rustfs/otlp-ca.pem")
                 );
             });
+        });
+    }
+
+    #[test]
+    fn otlp_tls_client_files_prefer_rustfs_variables_and_fall_back_to_opentelemetry() {
+        with_profiling_env_lock(|| {
+            temp_env::with_vars_unset(
+                [
+                    ENV_OBS_TLS_CA_FILE,
+                    ENV_OBS_TLS_CLIENT_CERT_FILE,
+                    ENV_OBS_TLS_CLIENT_KEY_FILE,
+                    ENV_OTEL_EXPORTER_OTLP_CERTIFICATE,
+                    ENV_OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
+                    ENV_OTEL_EXPORTER_OTLP_CLIENT_KEY,
+                ],
+                || {
+                    let config = OtelConfig::extract_otel_config_from_env(None);
+                    assert_eq!(config.tls_ca_file, None);
+                    assert_eq!(config.tls_client_cert_file, None);
+                    assert_eq!(config.tls_client_key_file, None);
+                },
+            );
+
+            temp_env::with_vars(
+                [
+                    (ENV_OBS_TLS_CLIENT_CERT_FILE, Some(" /etc/rustfs/client.pem ")),
+                    (ENV_OBS_TLS_CLIENT_KEY_FILE, Some("/etc/rustfs/client-key.pem")),
+                    (ENV_OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE, Some("/otel/client.pem")),
+                    (ENV_OTEL_EXPORTER_OTLP_CLIENT_KEY, Some("/otel/client-key.pem")),
+                ],
+                || {
+                    let config = OtelConfig::extract_otel_config_from_env(None);
+                    assert_eq!(config.tls_client_cert_file.as_deref(), Some("/etc/rustfs/client.pem"));
+                    assert_eq!(config.tls_client_key_file.as_deref(), Some("/etc/rustfs/client-key.pem"));
+                },
+            );
+
+            temp_env::with_vars(
+                [
+                    (ENV_OBS_TLS_CLIENT_CERT_FILE, Some("")),
+                    (ENV_OBS_TLS_CLIENT_KEY_FILE, None),
+                    (ENV_OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE, Some("/otel/client.pem")),
+                    (ENV_OTEL_EXPORTER_OTLP_CLIENT_KEY, Some("/otel/client-key.pem")),
+                ],
+                || {
+                    let config = OtelConfig::extract_otel_config_from_env(None);
+                    assert_eq!(config.tls_client_cert_file.as_deref(), Some("/otel/client.pem"));
+                    assert_eq!(config.tls_client_key_file.as_deref(), Some("/otel/client-key.pem"));
+                },
+            );
+
+            temp_env::with_vars(
+                [
+                    (ENV_OBS_TLS_CA_FILE, None),
+                    (ENV_OTEL_EXPORTER_OTLP_CERTIFICATE, Some("/otel/ca.pem")),
+                ],
+                || {
+                    assert_eq!(
+                        OtelConfig::extract_otel_config_from_env(None).tls_ca_file.as_deref(),
+                        Some("/otel/ca.pem")
+                    );
+                },
+            );
         });
     }
 

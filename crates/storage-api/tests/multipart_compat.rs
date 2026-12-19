@@ -48,6 +48,7 @@ fn multipart_info_retains_exhaustive_literal_and_pattern() {
         object: "key".to_owned(),
         upload_id: "upload".to_owned(),
         initiated: None,
+        version_id: None,
         user_defined: HashMap::new(),
     };
     let MultipartInfo {
@@ -55,9 +56,11 @@ fn multipart_info_retains_exhaustive_literal_and_pattern() {
         object,
         upload_id,
         initiated,
+        version_id,
         user_defined,
     } = info;
     assert_eq!((bucket.as_str(), object.as_str(), upload_id.as_str()), ("bucket", "key", "upload"));
     assert!(initiated.is_none());
+    assert!(version_id.is_none());
     assert!(user_defined.is_empty());
 }

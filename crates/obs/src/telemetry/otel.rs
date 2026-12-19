@@ -205,7 +205,7 @@ pub(super) fn init_observability_http(
     logger_level: &str,
     is_production: bool,
 ) -> Result<OtelGuard, TelemetryError> {
-    let otlp_tls_ca_bundle = OtlpTlsCaBundle::load(config)?;
+    let otlp_tls = OtlpTlsConfig::load(config)?;
 
     // ── Resource & sampling ──────────────────────────────────────────────────
     // Build the common resource once so all enabled signals report the same
@@ -230,12 +230,10 @@ pub(super) fn init_observability_http(
     let log_ep = resolve_signal_endpoint(config.log_endpoint.as_deref(), root_ep, "/v1/logs");
 
     // ── Tracer provider (HTTP) ────────────────────────────────────────────────
-    let tracer_provider =
-        build_tracer_provider(&trace_ep, config, otlp_tls_ca_bundle.as_ref(), res.clone(), sampler, use_stdout)?;
+    let tracer_provider = build_tracer_provider(&trace_ep, config, otlp_tls.as_ref(), res.clone(), sampler, use_stdout)?;
 
     // ── Meter provider (HTTP) ─────────────────────────────────────────────────
-    let meter_provider =
-        build_meter_provider(&metric_ep, config, otlp_tls_ca_bundle.as_ref(), res.clone(), &service_name, use_stdout)?;
+    let meter_provider = build_meter_provider(&metric_ep, config, otlp_tls.as_ref(), res.clone(), &service_name, use_stdout)?;
 
     // ── Logger Logic ──────────────────────────────────────────────────────────
     // Logging is the only signal that may intentionally route to either OTLP
@@ -254,7 +252,7 @@ pub(super) fn init_observability_http(
         // Init OTLP logger logic.
         // We initialize the OTLP collector and honor the configured stdout setting
         // (e.g. via RUSTFS_OBS_USE_STDOUT / config.use_stdout) when building the provider.
-        logger_provider = build_logger_provider(&log_ep, config, otlp_tls_ca_bundle.as_ref(), res, use_stdout)?;
+        logger_provider = build_logger_provider(&log_ep, config, otlp_tls.as_ref(), res, use_stdout)?;
 
         // Build bridge to capture `tracing` events.
         otel_bridge = logger_provider.as_ref().map(OpenTelemetryTracingBridge::new);
@@ -403,7 +401,7 @@ pub(super) fn init_observability_http(
 fn build_tracer_provider(
     trace_ep: &str,
     config: &OtelConfig,
-    otlp_tls_ca_bundle: Option<&OtlpTlsCaBundle>,
+    otlp_tls: Option<&OtlpTlsConfig>,
     res: opentelemetry_sdk::Resource,
     sampler: Sampler,
     use_stdout: bool,
@@ -425,7 +423,7 @@ fn build_tracer_provider(
     if let Some(timeout) = timeout {
         exporter_builder = exporter_builder.with_timeout(timeout);
     }
-    if let Some(http_client) = build_otlp_http_client(otlp_tls_ca_bundle, timeout, OTEL_EXPORTER_OTLP_TRACES_TIMEOUT)? {
+    if let Some(http_client) = build_otlp_http_client(otlp_tls, timeout, OTEL_EXPORTER_OTLP_TRACES_TIMEOUT)? {
         exporter_builder = exporter_builder.with_http_client(http_client);
     }
     let exporter = exporter_builder
@@ -515,7 +513,7 @@ fn resolve_signal_endpoint(signal_endpoint: Option<&str>, root_ep: &str, suffix:
 fn build_meter_provider(
     metric_ep: &str,
     config: &OtelConfig,
-    otlp_tls_ca_bundle: Option<&OtlpTlsCaBundle>,
+    otlp_tls: Option<&OtlpTlsConfig>,
     res: opentelemetry_sdk::Resource,
     service_name: &str,
     use_stdout: bool,
@@ -538,7 +536,7 @@ fn build_meter_provider(
     if let Some(timeout) = timeout {
         exporter_builder = exporter_builder.with_timeout(timeout);
     }
-    if let Some(http_client) = build_otlp_http_client(otlp_tls_ca_bundle, timeout, OTEL_EXPORTER_OTLP_METRICS_TIMEOUT)? {
+    if let Some(http_client) = build_otlp_http_client(otlp_tls, timeout, OTEL_EXPORTER_OTLP_METRICS_TIMEOUT)? {
         exporter_builder = exporter_builder.with_http_client(http_client);
     }
     let exporter = exporter_builder
@@ -611,7 +609,7 @@ fn byte_size_histogram_buckets(name: &str) -> Option<&'static [f64]> {
 fn build_logger_provider(
     log_ep: &str,
     config: &OtelConfig,
-    otlp_tls_ca_bundle: Option<&OtlpTlsCaBundle>,
+    otlp_tls: Option<&OtlpTlsConfig>,
     res: opentelemetry_sdk::Resource,
     use_stdout: bool,
 ) -> Result<Option<SdkLoggerProvider>, TelemetryError> {
@@ -632,7 +630,7 @@ fn build_logger_provider(
     if let Some(timeout) = timeout {
         exporter_builder = exporter_builder.with_timeout(timeout);
     }
-    if let Some(http_client) = build_otlp_http_client(otlp_tls_ca_bundle, timeout, OTEL_EXPORTER_OTLP_LOGS_TIMEOUT)? {
+    if let Some(http_client) = build_otlp_http_client(otlp_tls, timeout, OTEL_EXPORTER_OTLP_LOGS_TIMEOUT)? {
         exporter_builder = exporter_builder.with_http_client(http_client);
     }
     let exporter = exporter_builder
@@ -791,29 +789,23 @@ fn resolve_signal_timeout(common_timeout_millis: Option<u64>, signal_timeout_mil
         .map(Duration::from_millis)
 }
 
-struct OtlpTlsCaBundle {
+struct OtlpTlsConfig {
     certificates: Vec<reqwest::Certificate>,
+    identity: Option<reqwest::Identity>,
 }
 
-impl OtlpTlsCaBundle {
+impl OtlpTlsConfig {
     fn load(config: &OtelConfig) -> Result<Option<Self>, TelemetryError> {
-        let Some(ca_file) = config.tls_ca_file.as_deref() else {
-            return Ok(None);
+        let certificates = match config.tls_ca_file.as_deref() {
+            Some(ca_file) => load_otlp_tls_ca_bundle(ca_file)?,
+            None => Vec::new(),
         };
-        let path = Path::new(ca_file);
-        if !path.is_absolute() {
-            return Err(TelemetryError::OtlpTlsCaPathNotAbsolute);
+        let identity =
+            load_otlp_tls_client_identity(config.tls_client_cert_file.as_deref(), config.tls_client_key_file.as_deref())?;
+        if certificates.is_empty() && identity.is_none() {
+            return Ok(None);
         }
-
-        let pem_bundle = fs::read(path).map_err(TelemetryError::OtlpTlsCaRead)?;
-        if pem_bundle.iter().all(u8::is_ascii_whitespace) {
-            return Err(TelemetryError::OtlpTlsCaEmpty);
-        }
-        let certificates = reqwest::Certificate::from_pem_bundle(&pem_bundle).map_err(TelemetryError::OtlpTlsCaParse)?;
-        if certificates.is_empty() {
-            return Err(TelemetryError::OtlpTlsCaInvalid);
-        }
-        Ok(Some(Self { certificates }))
+        Ok(Some(Self { certificates, identity }))
     }
 
     fn build_http_client(
@@ -827,11 +819,16 @@ impl OtlpTlsCaBundle {
             .name("otlp-http-client-init".to_string())
             .spawn({
                 let certificates = self.certificates.clone();
+                let identity = self.identity.clone();
                 move || {
-                    reqwest::blocking::Client::builder()
-                        .timeout(timeout)
-                        .tls_certs_merge(certificates)
-                        .build()
+                    let mut builder = reqwest::blocking::Client::builder().timeout(timeout);
+                    if !certificates.is_empty() {
+                        builder = builder.tls_certs_merge(certificates);
+                    }
+                    if let Some(identity) = identity {
+                        builder = builder.identity(identity);
+                    }
+                    builder.build()
                 }
             })
             .map_err(|error| TelemetryError::Io(error.to_string()))?
@@ -841,13 +838,72 @@ impl OtlpTlsCaBundle {
     }
 }
 
+fn load_otlp_tls_ca_bundle(ca_file: &str) -> Result<Vec<reqwest::Certificate>, TelemetryError> {
+    let path = Path::new(ca_file);
+    if !path.is_absolute() {
+        return Err(TelemetryError::OtlpTlsCaPathNotAbsolute);
+    }
+
+    let pem_bundle = fs::read(path).map_err(TelemetryError::OtlpTlsCaRead)?;
+    if pem_bundle.iter().all(u8::is_ascii_whitespace) {
+        return Err(TelemetryError::OtlpTlsCaEmpty);
+    }
+    let certificates = reqwest::Certificate::from_pem_bundle(&pem_bundle).map_err(TelemetryError::OtlpTlsCaParse)?;
+    if certificates.is_empty() {
+        return Err(TelemetryError::OtlpTlsCaInvalid);
+    }
+    Ok(certificates)
+}
+
+fn load_otlp_tls_client_identity(
+    client_cert_file: Option<&str>,
+    client_key_file: Option<&str>,
+) -> Result<Option<reqwest::Identity>, TelemetryError> {
+    let (Some(client_cert_file), Some(client_key_file)) = (client_cert_file, client_key_file) else {
+        if client_cert_file.is_some() || client_key_file.is_some() {
+            return Err(TelemetryError::OtlpTlsClientIdentityIncomplete);
+        }
+        return Ok(None);
+    };
+
+    let cert_path = Path::new(client_cert_file);
+    if !cert_path.is_absolute() {
+        return Err(TelemetryError::OtlpTlsClientCertPathNotAbsolute);
+    }
+    let key_path = Path::new(client_key_file);
+    if !key_path.is_absolute() {
+        return Err(TelemetryError::OtlpTlsClientKeyPathNotAbsolute);
+    }
+
+    let cert_pem = fs::read(cert_path).map_err(TelemetryError::OtlpTlsClientCertRead)?;
+    if cert_pem.iter().all(u8::is_ascii_whitespace) {
+        return Err(TelemetryError::OtlpTlsClientCertEmpty);
+    }
+    let certificates = reqwest::Certificate::from_pem_bundle(&cert_pem).map_err(TelemetryError::OtlpTlsClientCertParse)?;
+    if certificates.is_empty() {
+        return Err(TelemetryError::OtlpTlsClientCertInvalid);
+    }
+
+    let key_pem = fs::read(key_path).map_err(TelemetryError::OtlpTlsClientKeyRead)?;
+    if key_pem.iter().all(u8::is_ascii_whitespace) {
+        return Err(TelemetryError::OtlpTlsClientKeyEmpty);
+    }
+
+    let mut identity_pem = cert_pem;
+    identity_pem.push(b'\n');
+    identity_pem.extend_from_slice(&key_pem);
+    reqwest::Identity::from_pem(&identity_pem)
+        .map(Some)
+        .map_err(TelemetryError::OtlpTlsClientIdentityParse)
+}
+
 fn build_otlp_http_client(
-    otlp_tls_ca_bundle: Option<&OtlpTlsCaBundle>,
+    otlp_tls: Option<&OtlpTlsConfig>,
     configured_timeout: Option<Duration>,
     otel_signal_timeout_env: &str,
 ) -> Result<Option<reqwest::blocking::Client>, TelemetryError> {
-    otlp_tls_ca_bundle
-        .map(|bundle| bundle.build_http_client(configured_timeout, otel_signal_timeout_env))
+    otlp_tls
+        .map(|tls| tls.build_http_client(configured_timeout, otel_signal_timeout_env))
         .transpose()
 }
 
@@ -879,10 +935,115 @@ mod tests {
         }
     }
 
-    fn load_tls_ca_bundle(path: &Path) -> OtlpTlsCaBundle {
-        OtlpTlsCaBundle::load(&config_with_tls_ca_file(path))
-            .expect("load CA bundle")
-            .expect("configured CA file should produce a bundle")
+    fn load_tls_config(config: &OtelConfig) -> OtlpTlsConfig {
+        OtlpTlsConfig::load(config)
+            .expect("load OTLP TLS config")
+            .expect("configured TLS files should produce a TLS config")
+    }
+
+    fn load_tls_ca_bundle(path: &Path) -> OtlpTlsConfig {
+        load_tls_config(&config_with_tls_ca_file(path))
+    }
+
+    struct TestClientIdentity {
+        cert_pem: String,
+        key_pem: String,
+    }
+
+    fn generate_test_client_identity() -> (String, TestClientIdentity) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+        };
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_key = KeyPair::generate().expect("generate client CA key");
+        let ca = CertifiedIssuer::self_signed(ca_params, ca_key).expect("generate client CA certificate");
+
+        let client_key = KeyPair::generate().expect("generate client key");
+        let mut client_params = CertificateParams::default();
+        client_params.is_ca = IsCa::ExplicitNoCa;
+        client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let client_cert = client_params
+            .signed_by(&client_key, &ca)
+            .expect("sign client certificate with test CA");
+        (
+            ca.pem(),
+            TestClientIdentity {
+                cert_pem: client_cert.pem(),
+                key_pem: client_key.serialize_pem(),
+            },
+        )
+    }
+
+    async fn spawn_test_mtls_server(
+        expected_connections: usize,
+    ) -> (String, String, TestClientIdentity, tokio::task::JoinHandle<(usize, usize)>) {
+        use rustls_pki_types::pem::PemObject;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (client_ca_pem, client_identity) = generate_test_client_identity();
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("generate TLS server certificate");
+        let server_ca_pem = certified.cert.pem();
+        let private_key = rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+            .expect("convert TLS server private key");
+        let mut client_roots = rustls::RootCertStore::empty();
+        client_roots
+            .add(rustls_pki_types::CertificateDer::from_pem_slice(client_ca_pem.as_bytes()).expect("parse client CA certificate"))
+            .expect("trust client CA certificate");
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .expect("installed test TLS provider");
+        let client_verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
+                .build()
+                .expect("build client certificate verifier");
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("test TLS protocol versions")
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(vec![certified.cert.der().clone()], private_key)
+            .expect("build mTLS server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mTLS test server");
+        let endpoint = format!("https://{}", listener.local_addr().expect("read mTLS test server address"));
+        let server = tokio::spawn(async move {
+            let (mut accepted, mut rejected) = (0, 0);
+            while accepted + rejected < expected_connections {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    rejected += 1;
+                    continue;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1_024];
+                while let Ok(read) = stream.read(&mut buffer).await {
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await
+                    .is_err()
+                    || stream.shutdown().await.is_err()
+                {
+                    break;
+                }
+                accepted += 1;
+            }
+            (accepted, rejected)
+        });
+        (endpoint, server_ca_pem, client_identity, server)
     }
 
     async fn spawn_test_tls_server() -> (String, String, tokio::task::JoinHandle<bool>) {
@@ -1016,25 +1177,25 @@ mod tests {
             tls_ca_file: Some("otlp-ca.pem".to_string()),
             ..OtelConfig::default()
         };
-        assert!(matches!(OtlpTlsCaBundle::load(&relative), Err(TelemetryError::OtlpTlsCaPathNotAbsolute)));
+        assert!(matches!(OtlpTlsConfig::load(&relative), Err(TelemetryError::OtlpTlsCaPathNotAbsolute)));
 
         let missing_directory = tempfile::tempdir().expect("create missing CA directory");
         let missing = OtelConfig {
             tls_ca_file: Some(missing_directory.path().join("otlp-ca.pem").display().to_string()),
             ..OtelConfig::default()
         };
-        assert!(matches!(OtlpTlsCaBundle::load(&missing), Err(TelemetryError::OtlpTlsCaRead(_))));
+        assert!(matches!(OtlpTlsConfig::load(&missing), Err(TelemetryError::OtlpTlsCaRead(_))));
 
         let empty = tempfile::NamedTempFile::new().expect("create empty CA file");
         assert!(matches!(
-            OtlpTlsCaBundle::load(&config_with_tls_ca_file(empty.path())),
+            OtlpTlsConfig::load(&config_with_tls_ca_file(empty.path())),
             Err(TelemetryError::OtlpTlsCaEmpty)
         ));
 
         let invalid = tempfile::NamedTempFile::new().expect("create invalid CA file");
         std::fs::write(invalid.path(), b"not a PEM certificate").expect("write invalid CA file");
         assert!(matches!(
-            OtlpTlsCaBundle::load(&config_with_tls_ca_file(invalid.path())),
+            OtlpTlsConfig::load(&config_with_tls_ca_file(invalid.path())),
             Err(TelemetryError::OtlpTlsCaInvalid)
         ));
     }
@@ -1083,6 +1244,183 @@ mod tests {
                 .expect("no CA file keeps the default client")
                 .is_none()
         );
+        assert!(
+            OtlpTlsConfig::load(&OtelConfig::default())
+                .expect("default config has no OTLP TLS files")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn otlp_http_client_builds_identity_only_configuration_without_a_custom_ca() {
+        let certified = rcgen::generate_simple_self_signed(vec!["client.test".to_string()]).expect("generate client certificate");
+        let cert_file = tempfile::NamedTempFile::new().expect("create client certificate file");
+        std::fs::write(cert_file.path(), certified.cert.pem()).expect("write client certificate file");
+        let key_file = tempfile::NamedTempFile::new().expect("create client key file");
+        std::fs::write(key_file.path(), certified.signing_key.serialize_pem()).expect("write client key file");
+        let config = OtelConfig {
+            tls_client_cert_file: Some(cert_file.path().display().to_string()),
+            tls_client_key_file: Some(key_file.path().display().to_string()),
+            ..OtelConfig::default()
+        };
+
+        let tls = load_tls_config(&config);
+        assert!(
+            build_otlp_http_client(Some(&tls), Some(Duration::from_secs(1)), OTEL_EXPORTER_OTLP_TRACES_TIMEOUT)
+                .expect("identity-only TLS config should build a client")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn otlp_http_client_rejects_incomplete_or_invalid_client_identity_files() {
+        let certified = rcgen::generate_simple_self_signed(vec!["client.test".to_string()]).expect("generate client certificate");
+        let valid_cert = tempfile::NamedTempFile::new().expect("create client certificate file");
+        std::fs::write(valid_cert.path(), certified.cert.pem()).expect("write client certificate file");
+        let valid_key = tempfile::NamedTempFile::new().expect("create client key file");
+        std::fs::write(valid_key.path(), certified.signing_key.serialize_pem()).expect("write client key file");
+
+        let only_cert = OtelConfig {
+            tls_client_cert_file: Some(valid_cert.path().display().to_string()),
+            ..OtelConfig::default()
+        };
+        assert!(matches!(
+            OtlpTlsConfig::load(&only_cert),
+            Err(TelemetryError::OtlpTlsClientIdentityIncomplete)
+        ));
+        let only_key = OtelConfig {
+            tls_client_key_file: Some(valid_key.path().display().to_string()),
+            ..OtelConfig::default()
+        };
+        assert!(matches!(
+            OtlpTlsConfig::load(&only_key),
+            Err(TelemetryError::OtlpTlsClientIdentityIncomplete)
+        ));
+
+        let relative_cert = OtelConfig {
+            tls_client_cert_file: Some("otlp-client.pem".to_string()),
+            tls_client_key_file: Some(valid_key.path().display().to_string()),
+            ..OtelConfig::default()
+        };
+        assert!(matches!(
+            OtlpTlsConfig::load(&relative_cert),
+            Err(TelemetryError::OtlpTlsClientCertPathNotAbsolute)
+        ));
+        let relative_key = OtelConfig {
+            tls_client_cert_file: Some(valid_cert.path().display().to_string()),
+            tls_client_key_file: Some("otlp-client-key.pem".to_string()),
+            ..OtelConfig::default()
+        };
+        assert!(matches!(
+            OtlpTlsConfig::load(&relative_key),
+            Err(TelemetryError::OtlpTlsClientKeyPathNotAbsolute)
+        ));
+
+        let missing_directory = tempfile::tempdir().expect("create missing client identity directory");
+        let missing_cert = OtelConfig {
+            tls_client_cert_file: Some(missing_directory.path().join("client.pem").display().to_string()),
+            tls_client_key_file: Some(valid_key.path().display().to_string()),
+            ..OtelConfig::default()
+        };
+        assert!(matches!(
+            OtlpTlsConfig::load(&missing_cert),
+            Err(TelemetryError::OtlpTlsClientCertRead(_))
+        ));
+        let missing_key = OtelConfig {
+            tls_client_cert_file: Some(valid_cert.path().display().to_string()),
+            tls_client_key_file: Some(missing_directory.path().join("client-key.pem").display().to_string()),
+            ..OtelConfig::default()
+        };
+        assert!(matches!(OtlpTlsConfig::load(&missing_key), Err(TelemetryError::OtlpTlsClientKeyRead(_))));
+
+        let empty_cert = tempfile::NamedTempFile::new().expect("create empty client certificate file");
+        let empty_key = tempfile::NamedTempFile::new().expect("create empty client key file");
+        assert!(matches!(
+            OtlpTlsConfig::load(&OtelConfig {
+                tls_client_cert_file: Some(empty_cert.path().display().to_string()),
+                tls_client_key_file: Some(valid_key.path().display().to_string()),
+                ..OtelConfig::default()
+            }),
+            Err(TelemetryError::OtlpTlsClientCertEmpty)
+        ));
+        assert!(matches!(
+            OtlpTlsConfig::load(&OtelConfig {
+                tls_client_cert_file: Some(valid_cert.path().display().to_string()),
+                tls_client_key_file: Some(empty_key.path().display().to_string()),
+                ..OtelConfig::default()
+            }),
+            Err(TelemetryError::OtlpTlsClientKeyEmpty)
+        ));
+
+        let invalid_cert = tempfile::NamedTempFile::new().expect("create invalid client certificate file");
+        std::fs::write(invalid_cert.path(), b"not a PEM certificate").expect("write invalid client certificate file");
+        assert!(matches!(
+            OtlpTlsConfig::load(&OtelConfig {
+                tls_client_cert_file: Some(invalid_cert.path().display().to_string()),
+                tls_client_key_file: Some(valid_key.path().display().to_string()),
+                ..OtelConfig::default()
+            }),
+            Err(TelemetryError::OtlpTlsClientCertInvalid)
+        ));
+
+        let invalid_key = tempfile::NamedTempFile::new().expect("create invalid client key file");
+        std::fs::write(invalid_key.path(), b"not a PEM private key").expect("write invalid client key file");
+        assert!(matches!(
+            OtlpTlsConfig::load(&OtelConfig {
+                tls_client_cert_file: Some(valid_cert.path().display().to_string()),
+                tls_client_key_file: Some(invalid_key.path().display().to_string()),
+                ..OtelConfig::default()
+            }),
+            Err(TelemetryError::OtlpTlsClientIdentityParse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn otlp_http_client_presents_client_certificate_for_mutual_tls() {
+        let (endpoint, server_ca_pem, client_identity, server) = spawn_test_mtls_server(2).await;
+        let ca_file = tempfile::NamedTempFile::new().expect("create server CA file");
+        std::fs::write(ca_file.path(), &server_ca_pem).expect("write server CA file");
+        let cert_file = tempfile::NamedTempFile::new().expect("create client certificate file");
+        std::fs::write(cert_file.path(), &client_identity.cert_pem).expect("write client certificate file");
+        let key_file = tempfile::NamedTempFile::new().expect("create client key file");
+        std::fs::write(key_file.path(), &client_identity.key_pem).expect("write client key file");
+
+        let ca_only_tls = load_tls_ca_bundle(ca_file.path());
+        let ca_only_client =
+            build_otlp_http_client(Some(&ca_only_tls), Some(Duration::from_secs(1)), OTEL_EXPORTER_OTLP_TRACES_TIMEOUT)
+                .expect("build CA-only client")
+                .expect("CA-only config should build a client");
+        let endpoint_for_ca_only = endpoint.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || ca_only_client.get(endpoint_for_ca_only).send().is_err())
+                .await
+                .expect("CA-only blocking client request task"),
+            "a server requiring client certificates must reject a client without an identity"
+        );
+
+        let mtls_config = OtelConfig {
+            tls_ca_file: Some(ca_file.path().display().to_string()),
+            tls_client_cert_file: Some(cert_file.path().display().to_string()),
+            tls_client_key_file: Some(key_file.path().display().to_string()),
+            ..OtelConfig::default()
+        };
+        let mtls_tls = load_tls_config(&mtls_config);
+        let mtls_client =
+            build_otlp_http_client(Some(&mtls_tls), Some(Duration::from_secs(1)), OTEL_EXPORTER_OTLP_TRACES_TIMEOUT)
+                .expect("build mTLS client")
+                .expect("mTLS config should build a client");
+        assert_eq!(
+            tokio::task::spawn_blocking(move || mtls_client.get(&endpoint).send().map(|response| response.status()))
+                .await
+                .expect("mTLS blocking client request task")
+                .expect("mTLS client should complete TLS handshake"),
+            reqwest::StatusCode::OK
+        );
+        let (accepted, rejected) = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("mTLS test server task should finish")
+            .expect("mTLS test server task");
+        assert_eq!((accepted, rejected), (1, 1));
     }
 
     #[derive(Clone)]

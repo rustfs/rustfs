@@ -42,6 +42,7 @@ pub(crate) struct CreateMultipartUploadResult {
     pub(crate) bucket: String,
     pub(crate) key: String,
     pub(crate) upload_id: String,
+    pub(crate) version_id: Option<String>,
     pub(crate) server_side_encryption: Option<String>,
     pub(crate) sse_customer_algorithm: Option<String>,
     pub(crate) sse_customer_key_md5: Option<String>,

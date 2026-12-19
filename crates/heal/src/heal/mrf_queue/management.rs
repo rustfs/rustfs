@@ -442,6 +442,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn management_queries_preserve_active_records_and_unreadable_checkpoint() {
+        // This fixture owns the lifecycle sender for the lifetime of the process.
+        if crate::tests::run_isolated(module_path!(), "management_queries_preserve_active_records_and_unreadable_checkpoint") {
+            return;
+        }
         let env = rustfs_test_utils::TestECStoreEnv::builder()
             .prefix("mrf_management_queries")
             .build()

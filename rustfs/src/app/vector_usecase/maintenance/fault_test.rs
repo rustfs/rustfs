@@ -823,7 +823,7 @@ impl MaintenanceDriver {
                 if !budget.try_start_call() {
                     return Err(TableCatalogStoreError::Unavailable("stage inspection budget exhausted".into()).into());
                 }
-                let commit_id = vector_maintenance_stage_commit_id(*job.job_id(), *job.attempt(), stage)?;
+                let commit_id = job.stage_commit_id(stage)?;
                 let observed_commit = catalog
                     .read_vector_maintenance_test_stage_commit_with_guard(&guard, snapshot, stage)
                     .await?;

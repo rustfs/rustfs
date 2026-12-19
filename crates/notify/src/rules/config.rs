@@ -182,7 +182,7 @@ impl BucketNotificationConfig {
         let rules: Arc<DynRulesContainer> = Arc::new(compiled) as Arc<DynRulesContainer>;
 
         // 2) Calculate event_mask
-        let mut mask = 0u64;
+        let mut mask = 0u128;
         for rule in rules.iter_rules() {
             for ev in rule.subscribed_events() {
                 mask |= ev.mask();

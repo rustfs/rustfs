@@ -1412,36 +1412,26 @@ impl SetDisks {
         let allow_read_version_coalescing = purpose == MetadataReadPurpose::GetObjectReader
             && !is_meta_bucket
             && crate::runtime::global::get_metadata_read_version_coalescing_service_ready();
-        let metadata_read = async {
-            if allow_read_version_coalescing {
-                Self::read_metadata_for_get_object(
-                    &disks,
-                    "",
-                    bucket,
-                    object,
-                    vid,
-                    read_data,
-                    opts.incl_free_versions,
-                    allow_early_stop,
-                    self.default_parity_count,
-                )
-                .await
-            } else {
-                Self::read_metadata_observed(
-                    &disks,
-                    "",
-                    bucket,
-                    object,
-                    vid,
-                    read_data,
-                    false,
-                    opts.incl_free_versions,
-                    allow_early_stop,
-                    self.default_parity_count,
-                )
-                .await
-            }
+        let batching = if allow_read_version_coalescing {
+            super::core::metadata_read::MetadataBatching::Get
+        } else {
+            super::core::metadata_read::MetadataBatching::for_delete_source(opts)
         };
+        // Absence proofs that need every drive keep the full fan-out; every
+        // other mode reports a decided not-found answer unchanged.
+        let allow_absence_cutoff = !matches!(dangling_read, DanglingRead::RequireAbsenceQuorum | DanglingRead::VersionedPut);
+        let metadata_read = Self::read_metadata_for_object_lookup(
+            &disks,
+            bucket,
+            object,
+            vid,
+            read_data,
+            opts.incl_free_versions,
+            allow_early_stop,
+            self.default_parity_count,
+            batching,
+            allow_absence_cutoff,
+        );
         #[cfg(feature = "diagnostic-read-version-caller")]
         let metadata_read_result = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
             rustfs_io_metrics::internode_metrics::ReadVersionRequestCaller::Object,

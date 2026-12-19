@@ -544,7 +544,13 @@ Durable partial-write responsibilities also have node-local MRF metrics:
 | `rustfs_heal_mrf_journal_disks` | Local journal replicas available before cooldown filtering on the last write. |
 | `rustfs_heal_mrf_journal_write_bytes_total` | Logical bytes by `path` (`scoped`, `mirror`). Each confirmed successful replica write contributes one payload. Failed, skipped and unconfirmed writes contribute zero. |
 | `rustfs_heal_mrf_durable_batch_size` | Histogram of durable submissions received per admission batch, including rejected submissions. |
-| `rustfs_heal_mrf_durable_flush_seconds` | Histogram of the flush portion of a durable admission batch, by `result`. |
+| `rustfs_heal_mrf_durable_flush_seconds` | Histogram of durable-admission persistence latency, by `result`; covers either the append-only admission log or the full-checkpoint fallback. |
+| `rustfs_heal_mrf_admission_log_append_bytes_total` | Logical bytes appended to admission segments for acknowledged batches (replicated bytes are counted per successful disk write). |
+| `rustfs_heal_mrf_admission_log_append_records_total` | Admission records appended to segments. |
+| `rustfs_heal_mrf_admission_log_append_failures_total` | Admission segment append failures that fell back to the full checkpoint or returned a persistence error. |
+| `rustfs_heal_mrf_admission_log_replayed_records_total` | Admission records replayed from committed segments. |
+| `rustfs_heal_mrf_admission_log_gc_failures_total` | Covered-segment cleanup failures; segments remain until retry or replay cleanup. |
+| `rustfs_heal_mrf_admission_log_checkpoint_deferred_total` | Periodic checkpoint ticks deferred while durable admissions were recently appended. |
 
 Compare `rustfs_heal_mrf_durable_flush_seconds` with the phase timings and component sizes to locate degraded-PUT latency. Use the journal write counter for confirmed write volume. Multiplying payload size by the disk gauge overestimates it during cooldowns and write failures.
 

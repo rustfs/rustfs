@@ -3,6 +3,9 @@
 
 use super::*;
 
+// The hook blocks object_exists for every request using this bucket.
+pub(super) const RETRY_BUCKET: &str = "owned-retry-transition";
+
 fn owned_config() -> HealConfig {
     HealConfig {
         enable_auto_heal: false,
@@ -243,9 +246,9 @@ async fn owned_manager_real_retry_and_throttle_wake_drain() {
     COMPLETED_RETENTION_HOOKS
         .lock()
         .await
-        .insert("retry-transition".to_owned(), hook.clone());
+        .insert(RETRY_BUCKET.to_owned(), hook.clone());
     manager
-        .submit_heal_request(HealRequest::object("retry-transition".to_owned(), "object".to_owned(), None))
+        .submit_heal_request(HealRequest::object(RETRY_BUCKET.to_owned(), "object".to_owned(), None))
         .await
         .expect("queue actual recoverable storage failure");
     manager.start().await.expect("actual scheduler");
@@ -257,7 +260,7 @@ async fn owned_manager_real_retry_and_throttle_wake_drain() {
     manager.stop().await.expect("actual delayed retry drained");
     assert!(manager.workers.tasks.is_empty());
     assert!(manager.retrying_heals.lock().await.is_empty());
-    COMPLETED_RETENTION_HOOKS.lock().await.remove("retry-transition");
+    COMPLETED_RETENTION_HOOKS.lock().await.remove(RETRY_BUCKET);
 
     let provider: WorkloadSnapshotProviderRef = Arc::new(FixedWorkloadProvider {
         class: WorkloadClass::ForegroundRead,

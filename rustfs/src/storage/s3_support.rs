@@ -958,16 +958,25 @@ pub(crate) async fn apply_cors_headers(bucket: &str, method: &http::Method, requ
         .and_then(|v| v.to_str().ok())
         .unwrap_or(method_str);
 
-    // Get requested headers from preflight request
-    let requested_headers = if is_preflight {
-        request
-            .requested_headers
-            .as_ref()
-            .and_then(|v| v.to_str().ok())
-            .map(|h| h.split(',').map(|s| s.trim().to_lowercase()).collect::<Vec<_>>())
-    } else {
-        None
-    };
+    // Only a single field line represents an unambiguous list for this policy.
+    if is_preflight && request.repeated_requested_headers {
+        return Some(HeaderMap::new());
+    }
+
+    // Keep the original list for the response. Validate field names once before
+    // matching so a wildcard cannot authorize a malformed list.
+    let requested_headers = request
+        .requested_headers
+        .as_ref()
+        .filter(|_| is_preflight)
+        .and_then(|value| value.to_str().ok().map(|names| (value, names)));
+    if let Some((_, names)) = requested_headers
+        && names
+            .split(',')
+            .any(|name| http::HeaderName::from_bytes(name.trim().as_bytes()).is_err())
+    {
+        return Some(HeaderMap::new());
+    }
 
     // Find matching CORS rule
     for rule in cors_config.cors_rules.iter() {
@@ -995,25 +1004,13 @@ pub(crate) async fn apply_cors_headers(bucket: &str, method: &http::Method, requ
             continue;
         }
 
-        // Validate AllowedHeaders if present in the request
-        if let Some(ref req_headers) = requested_headers {
-            if let Some(ref allowed_headers) = rule.allowed_headers {
-                // Check if all requested headers are allowed
-                let all_headers_allowed = req_headers.iter().all(|req_header| {
-                    allowed_headers.iter().any(|allowed_header| {
-                        let allowed_lower = allowed_header.to_lowercase();
-                        // "*" allows all headers, or exact match
-                        allowed_lower == "*" || allowed_lower == *req_header
-                    })
-                });
-
-                if !all_headers_allowed {
-                    // If not all headers are allowed, skip this rule
-                    continue;
-                }
-            } else if !req_headers.is_empty() {
-                // If no AllowedHeaders specified but headers were requested, skip this rule
-                // Unless the rule explicitly allows all headers
+        if let Some((_, names)) = requested_headers {
+            let allowed = rule.allowed_headers.as_deref().unwrap_or_default();
+            if !names
+                .split(',')
+                .map(str::trim)
+                .all(|name| allowed.iter().any(|pattern| matches_allowed_header(pattern, name)))
+            {
                 continue;
             }
         }
@@ -1050,14 +1047,9 @@ pub(crate) async fn apply_cors_headers(bucket: &str, method: &http::Method, requ
             }
         }
 
-        // Access-Control-Allow-Headers (required for preflight if headers were requested)
-        if is_preflight && let Some(ref requested_headers) = requested_headers {
-            // Every requested header matched this rule; do not expose its wildcard
-            // or grant headers that the preflight did not request.
-            let headers_str = requested_headers.join(",");
-            if let Ok(headers_value) = HeaderValue::from_str(&headers_str) {
-                response_headers.insert(cors::response::ACCESS_CONTROL_ALLOW_HEADERS, headers_value);
-            }
+        // Echo only the names the client requested, preserving spelling and order.
+        if let Some((value, _)) = requested_headers {
+            response_headers.insert(cors::response::ACCESS_CONTROL_ALLOW_HEADERS, value.clone());
         }
         // Access-Control-Expose-Headers (for actual requests)
         if !is_preflight && let Some(ref expose_headers) = rule.expose_headers {
@@ -1080,6 +1072,20 @@ pub(crate) async fn apply_cors_headers(bucket: &str, method: &http::Method, requ
 
     Some(HeaderMap::new()) // No matching rule found
 }
+
+/// A single wildcard can match zero or more bytes between non-overlapping literals.
+fn matches_allowed_header(pattern: &str, name: &str) -> bool {
+    let Some((prefix, suffix)) = pattern.split_once('*') else {
+        return pattern.eq_ignore_ascii_case(name);
+    };
+    if suffix.contains('*') || name.len() < prefix.len() + suffix.len() {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 /// Check if an origin matches a pattern (supports wildcards like https://*.example.com)
 pub(crate) fn matches_origin_pattern(pattern: &str, origin: &str) -> bool {
     // Simple wildcard matching: * matches any sequence
