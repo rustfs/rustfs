@@ -1008,6 +1008,10 @@ fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetr
         let q_page = diagnostics.snapshot().queries.last().cloned().unwrap();
         assert_eq!(q_page.mode, VectorQueryMode::Pagination);
         assert_eq!(q_page.outcome, VectorQueryOutcome::Success);
+        assert_eq!(
+            q_page.rows_read, 0,
+            "pagination resume without returnMetadata deserializes .session candidates without reading dataset rows"
+        );
         assert!(q_page.bytes_read > 0, "pagination session + snapshot read bytes recorded");
         assert!(q_page.io_read_ops >= 2);
 
@@ -1108,6 +1112,461 @@ fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetr
             )
             .is_empty()
         );
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_query_rows_read_contract_across_selective_zero_match_ann_fallback_and_pagination_resume() {
+    run_large_stack_test("vector-observability-rows-read-contract", || async {
+        use crate::table_catalog::{METRIC_VECTOR_QUERY_READ_BYTES, METRIC_VECTOR_QUERY_ROWS};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = MetricsAccumulator::new(recorder.snapshotter());
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let fixture = Fixture::new().await;
+        let diagnostics = fixture.service.diagnostics().clone();
+
+        let bucket = format!("obs-rows-contract-{}", Uuid::new_v4().simple());
+        fixture
+            .execute(Request::CreateVectorBucket(
+                serde_json::from_value(json!({ "vectorBucketName": bucket })).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let Response::CreateIndex(created) = fixture
+            .execute(Request::CreateIndex(
+                serde_json::from_value(json!({
+                    "vectorBucketName": bucket,
+                    "indexName": "rows.contract",
+                    "dataType": "float32",
+                    "dimension": 4,
+                    "distanceMetric": "cosine",
+                    "indexMode": "ENHANCED"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected CreateIndexOutput");
+        };
+        let index_arn = created.index_arn;
+
+        // Seed 16 rows where exactly 3 rows carry `"tier": "gold"` and 13 carry `"tier": "silver"`.
+        let initial_vectors: Vec<Value> = (0..16)
+            .map(|i| {
+                json!({
+                    "key": format!("item-{i:04}"),
+                    "data": { "float32": unit_vector_4d(i) },
+                    "metadata": {
+                        "tier": if i < 3 { "gold" } else { "silver" },
+                        "shard": i % 4
+                    }
+                })
+            })
+            .collect();
+        fixture
+            .execute(Request::PutVectors(
+                serde_json::from_value(json!({ "indexArn": index_arn, "vectors": initial_vectors })).unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        let exact_labels = &[("mode", "exact_scan"), ("index_used", "false")];
+
+        // ── 1a. Selective-filter ExactScan (3 of 16 match, returnMetadata=false) ──
+        let rows_before = counter_value(&snapshotter, METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, exact_labels);
+        let bytes_before = counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, exact_labels);
+        let Response::QueryVectors(sel_out) = fixture
+            .execute(Request::QueryVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "topK": 5,
+                    "queryVector": { "float32": [1.0, 0.0, 0.25, 0.0] },
+                    "filter": { "tier": "gold" },
+                    "returnDistance": true
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected QueryVectorsOutput");
+        };
+        assert_eq!(sel_out.vectors.len(), 3);
+        let q_sel = diagnostics.snapshot().queries.last().cloned().unwrap();
+        assert_eq!(q_sel.mode, VectorQueryMode::ExactScan);
+        assert_eq!(q_sel.returned_count, 3);
+        assert_eq!(
+            q_sel.rows_read, 16,
+            "selective-filter exact scan must report all 16 storage rows examined, not just 3 matching rows"
+        );
+        assert!(q_sel.bytes_read > 0);
+        assert!(q_sel.io_read_ops > 0);
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, exact_labels) - rows_before,
+            16
+        );
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, exact_labels) - bytes_before,
+            q_sel.bytes_read
+        );
+
+        // ── 1b. Selective-filter ExactScan with returnMetadata=true (16 examined + 3 hydrated = 19) ──
+        let rows_before = counter_value(&snapshotter, METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, exact_labels);
+        let bytes_before = counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, exact_labels);
+        let Response::QueryVectors(sel_meta_out) = fixture
+            .execute(Request::QueryVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "topK": 5,
+                    "queryVector": { "float32": [1.0, 0.0, 0.25, 0.0] },
+                    "filter": { "tier": "gold" },
+                    "returnMetadata": true
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected QueryVectorsOutput");
+        };
+        assert_eq!(sel_meta_out.vectors.len(), 3);
+        let q_sel_meta = diagnostics.snapshot().queries.last().cloned().unwrap();
+        assert_eq!(q_sel_meta.rows_read, 19, "16 storage rows examined + 3 hydrated metadata rows");
+        assert!(q_sel_meta.bytes_read > 0);
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, exact_labels) - rows_before,
+            19
+        );
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, exact_labels) - bytes_before,
+            q_sel_meta.bytes_read
+        );
+
+        // ── 2. Zero-match filter ExactScan (0 of 16 match, returnMetadata=true) ──
+        let rows_before = counter_value(&snapshotter, METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, exact_labels);
+        let bytes_before = counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, exact_labels);
+        let Response::QueryVectors(zero_out) = fixture
+            .execute(Request::QueryVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "topK": 5,
+                    "queryVector": { "float32": [1.0, 0.0, 0.25, 0.0] },
+                    "filter": { "tier": "nonexistent" },
+                    "returnMetadata": true
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected QueryVectorsOutput");
+        };
+        assert!(zero_out.vectors.is_empty());
+        let q_zero = diagnostics.snapshot().queries.last().cloned().unwrap();
+        assert_eq!(q_zero.mode, VectorQueryMode::ExactScan);
+        assert_eq!(q_zero.returned_count, 0);
+        assert_eq!(
+            q_zero.rows_read, 16,
+            "zero-match exact scan must report all 16 storage rows examined to evaluate the predicate"
+        );
+        assert!(
+            q_zero.bytes_read > 0 && q_zero.io_read_ops > 0,
+            "storage I/O metrics must record object reads even when the filter matches 0 rows"
+        );
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, exact_labels) - rows_before,
+            16
+        );
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, exact_labels) - bytes_before,
+            q_zero.bytes_read
+        );
+        assert_eq!(
+            histogram_samples(&snapshotter, METRIC_VECTOR_QUERY_ROWS, exact_labels),
+            vec![16.0, 19.0, 16.0]
+        );
+        let read_byte_samples = histogram_samples(&snapshotter, METRIC_VECTOR_QUERY_READ_BYTES, exact_labels);
+        assert_eq!(read_byte_samples.len(), 3);
+        assert!(read_byte_samples.iter().all(|&b| b > 0.0));
+
+        // ── 3. Grow to 1,040 rows, build ANN IVF-Flat index, and pin pre-probe vs mid-probe ANN fallback ──
+        for batch_start in (16..1040).step_by(256) {
+            let batch_end = (batch_start + 256).min(1040);
+            let batch: Vec<Value> = (batch_start..batch_end)
+                .map(|i| {
+                    json!({
+                        "key": format!("item-{i:04}"),
+                        "data": { "float32": unit_vector_4d(i) },
+                        "metadata": {
+                            "tier": "silver",
+                            "shard": i % 4
+                        }
+                    })
+                })
+                .collect();
+            fixture
+                .execute(Request::PutVectors(
+                    serde_json::from_value(json!({ "indexArn": index_arn, "vectors": batch })).unwrap(),
+                ))
+                .await
+                .unwrap();
+        }
+
+        let maint_config = VectorMaintenanceRuntimeConfig {
+            enabled: true,
+            execution_account: fixture.credentials.access_key.clone(),
+            resources_per_pass: NonZeroUsize::new(64).unwrap(),
+            discovery_calls_per_pass: NonZeroUsize::new(512).unwrap(),
+            queue_capacity: NonZeroUsize::new(256).unwrap(),
+            diagnostics: Some(diagnostics.clone()),
+            ..VectorMaintenanceRuntimeConfig::default()
+        };
+        maint_config.validate().unwrap();
+        let (backend, exec_ctx, budgets) = maintenance_execution_env(&fixture, &maint_config).await;
+        let (catalog, entry_before_enroll) = fixture.index_entry(&index_arn).await;
+        let resource_identity = entry_before_enroll.head().resource_identity().clone();
+        let before_enroll_head = crate::table_catalog::VectorMaintenanceHeadV1::from_entry(&entry_before_enroll).unwrap();
+        if *before_enroll_head.entry_version() == 3 {
+            let enroll_id =
+                crate::table_catalog::vector_maintenance_enroll_commit_id(&resource_identity, &before_enroll_head).unwrap();
+            let prep_control = crate::table_catalog::VectorMaintenanceControl::new(
+                CancellationToken::new(),
+                tokio::time::Instant::now() + Duration::from_secs(30),
+                budgets,
+            )
+            .with_diagnostics(diagnostics.clone());
+            let prep_res = execute_vector_maintenance_action(
+                (*catalog).clone(),
+                VectorMaintenancePreparationAction::EnrollCurrent {
+                    expected: Box::new(entry_before_enroll),
+                    commit_id: enroll_id,
+                },
+                VectorMaintenanceExecutionContext {
+                    identity: exec_ctx.identity.clone(),
+                    source: exec_ctx.source.clone(),
+                    executor: exec_ctx.executor.clone(),
+                },
+                prep_control,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(prep_res, VectorMaintenanceWorkerResult::Prepared));
+        }
+
+        let (_, enrolled_entry) = fixture.index_entry(&index_arn).await;
+        let head_v1 = crate::table_catalog::VectorMaintenanceHeadV1::from_entry(&enrolled_entry).unwrap();
+        let maint_resource = VectorMaintenanceResourceV1::try_new(
+            enrolled_entry.head().resource_identity(),
+            enrolled_entry.head().namespace(),
+            enrolled_entry.head().name(),
+        )
+        .unwrap();
+        let job_policy = maint_config.job_policy().unwrap();
+        let ann_spec = VectorMaintenanceSemanticSpec::try_new(
+            maint_resource,
+            VectorMaintenanceKind::AnnBuild,
+            VectorMaintenanceOrigin::Periodic,
+            VectorMaintenanceInputV1::try_new(Some(head_v1), None, None).unwrap(),
+            exec_ctx.identity.clone(),
+            None,
+            job_policy,
+        )
+        .unwrap();
+        let mut scheduler =
+            VectorMaintenanceScheduler::new(maint_config, backend, exec_ctx.source, exec_ctx.executor, exec_ctx.identity, None)
+                .unwrap();
+        let shutdown = CancellationToken::new();
+        let prep_budget = crate::table_catalog::VectorMaintenanceDiscoveryBudget::new(
+            shutdown.clone(),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            NonZeroUsize::new(64).unwrap(),
+        );
+        let ann_target = scheduler
+            .prepare_target(crate::table_catalog::VectorMaintenanceTarget::NewJob(Box::new(ann_spec)), &prep_budget)
+            .await
+            .unwrap()
+            .expect("AnnBuild target must prepare");
+        assert!(scheduler.push_test_target(ann_target).unwrap());
+        assert_eq!(scheduler.start_ready(&shutdown).await.unwrap(), 1);
+        let _ = scheduler.drain().await;
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_INDEX_BUILDS_COMPLETED_TOTAL, &[("index_kind", "ivf_flat")]),
+            1
+        );
+
+        // 3a. Pre-probe ANN fallback (`QueryNumericIneligible`): skips ANN probe (0 probe rows) -> 1,040 exact-scan rows.
+        let rows_before = counter_value(&snapshotter, METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, exact_labels);
+        let bytes_before = counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, exact_labels);
+        fixture
+            .execute(Request::QueryVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "topK": 5,
+                    "queryVector": { "float32": [1e-20, 0.0, 0.0, 0.0] }
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let q_pre_fb = diagnostics.snapshot().queries.last().cloned().unwrap();
+        assert_eq!(q_pre_fb.mode, VectorQueryMode::ExactScan);
+        assert_eq!(q_pre_fb.fallback_reason, VectorQueryFallbackReason::QueryNumericIneligible);
+        assert_eq!(q_pre_fb.rows_read, 1040);
+        assert!(q_pre_fb.bytes_read > 0);
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, exact_labels) - rows_before,
+            1040
+        );
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, exact_labels) - bytes_before,
+            q_pre_fb.bytes_read
+        );
+
+        // 3b. Mid-probe ANN fallback (`InsufficientCandidates` on zero-match filter):
+        //     ANN prefilter examines 1,040 rows (0 candidates < topK=5) + fallback exact scan examines 1,040 rows = 2,080!
+        let rows_before = counter_value(&snapshotter, METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, exact_labels);
+        let bytes_before = counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, exact_labels);
+        let Response::QueryVectors(mid_fb_out) = fixture
+            .execute(Request::QueryVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "topK": 5,
+                    "queryVector": { "float32": [1.0, 0.0, 0.25, 0.0] },
+                    "filter": { "tier": "nonexistent" }
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected QueryVectorsOutput");
+        };
+        assert!(mid_fb_out.vectors.is_empty());
+        let q_mid_fb = diagnostics.snapshot().queries.last().cloned().unwrap();
+        assert_eq!(q_mid_fb.mode, VectorQueryMode::ExactScan);
+        assert_eq!(q_mid_fb.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert_eq!(q_mid_fb.fallback_reason, VectorQueryFallbackReason::InsufficientCandidates);
+        assert_eq!(q_mid_fb.returned_count, 0);
+        assert_eq!(
+            q_mid_fb.rows_read, 2080,
+            "mid-probe ANN fallback sums 1,040 ANN prefilter rows + 1,040 fallback exact-scan rows"
+        );
+        assert!(q_mid_fb.bytes_read > 0 && q_mid_fb.io_read_ops > 0);
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, exact_labels) - rows_before,
+            2080
+        );
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, exact_labels) - bytes_before,
+            q_mid_fb.bytes_read
+        );
+
+        // ── 4. Pagination `.session` resume (without vs with returnMetadata) ──
+        let page_labels = &[("mode", "pagination"), ("index_used", "false")];
+
+        // 4a. Without returnMetadata: continuation page reads 0 dataset rows while recording .session I/O bytes.
+        let Response::QueryVectors(ann_p1) = fixture
+            .execute(Request::QueryVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "topK": 120,
+                    "queryVector": { "float32": [1.0, 0.0, 0.25, 0.0] },
+                    "returnDistance": true
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected QueryVectorsOutput");
+        };
+        assert_eq!(ann_p1.vectors.len(), 100);
+        let token_no_meta = ann_p1.next_token.expect("nextToken for topK=120");
+
+        let Response::QueryVectors(ann_p2) = fixture
+            .execute(Request::QueryVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "topK": 120,
+                    "queryVector": { "float32": [1.0, 0.0, 0.25, 0.0] },
+                    "returnDistance": true,
+                    "nextToken": token_no_meta
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected second QueryVectors page");
+        };
+        assert_eq!(ann_p2.vectors.len(), 20);
+        let q_resume_no_meta = diagnostics.snapshot().queries.last().cloned().unwrap();
+        assert_eq!(q_resume_no_meta.mode, VectorQueryMode::Pagination);
+        assert_eq!(q_resume_no_meta.returned_count, 20);
+        assert_eq!(q_resume_no_meta.rows_read, 0);
+        assert!(q_resume_no_meta.bytes_read > 0 && q_resume_no_meta.io_read_ops >= 2);
+        assert_eq!(counter_value(&snapshotter, METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, page_labels), 0);
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, page_labels),
+            q_resume_no_meta.bytes_read
+        );
+        assert_eq!(histogram_samples(&snapshotter, METRIC_VECTOR_QUERY_ROWS, page_labels), vec![0.0]);
+
+        // 4b. With returnMetadata=true: continuation page hydrates 20 metadata rows via take_rows (rows_read = 20).
+        let Response::QueryVectors(ann_meta_p1) = fixture
+            .execute(Request::QueryVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "topK": 120,
+                    "queryVector": { "float32": [1.0, 0.0, 0.25, 0.0] },
+                    "returnMetadata": true
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected QueryVectorsOutput");
+        };
+        assert_eq!(ann_meta_p1.vectors.len(), 100);
+        let token_with_meta = ann_meta_p1.next_token.expect("nextToken for topK=120 with metadata");
+        let bytes_before = counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, page_labels);
+
+        let Response::QueryVectors(ann_meta_p2) = fixture
+            .execute(Request::QueryVectors(
+                serde_json::from_value(json!({
+                    "indexArn": index_arn,
+                    "topK": 120,
+                    "queryVector": { "float32": [1.0, 0.0, 0.25, 0.0] },
+                    "returnMetadata": true,
+                    "nextToken": token_with_meta
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected second QueryVectors page with metadata");
+        };
+        assert_eq!(ann_meta_p2.vectors.len(), 20);
+        let q_resume_meta = diagnostics.snapshot().queries.last().cloned().unwrap();
+        assert_eq!(q_resume_meta.mode, VectorQueryMode::Pagination);
+        assert_eq!(q_resume_meta.returned_count, 20);
+        assert_eq!(
+            q_resume_meta.rows_read, 20,
+            "pagination resume with returnMetadata=true counts the 20 hydrated metadata rows"
+        );
+        assert!(q_resume_meta.bytes_read > 0);
+        assert_eq!(counter_value(&snapshotter, METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, page_labels), 20);
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, page_labels) - bytes_before,
+            q_resume_meta.bytes_read
+        );
+        assert_eq!(histogram_samples(&snapshotter, METRIC_VECTOR_QUERY_ROWS, page_labels), vec![0.0, 20.0]);
     });
 }
 

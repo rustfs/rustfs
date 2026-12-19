@@ -74,6 +74,7 @@ pub(crate) trait VectorSnapshotOps: Send + Sync {
     fn snapshot_digest(&self) -> [u8; 32];
     fn io_snapshot(&self) -> VectorIoSnapshot;
 
+    #[cfg(test)]
     async fn get(&self, keys: &[String], projection: VectorProjection) -> Result<Vec<ProjectedVector>, VectorDatasetError>;
 
     async fn get_with_observation(
@@ -232,6 +233,7 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
         self.inner.io_snapshot()
     }
 
+    #[cfg(test)]
     async fn get(&self, keys: &[String], projection: VectorProjection) -> Result<Vec<ProjectedVector>, VectorDatasetError> {
         self.inner.get(keys, projection).await
     }

@@ -12878,6 +12878,7 @@ dependencies = [
  "hex-simd",
  "lance",
  "lance-core",
+ "lance-datafusion",
  "lance-file",
  "lance-index",
  "lance-io",

@@ -39,6 +39,7 @@ futures = { workspace = true }
 hex-simd = { workspace = true }
 lance = { workspace = true }
 lance-core = { workspace = true }
+lance-datafusion = { workspace = true }
 lance-file = { workspace = true }
 lance-index = { workspace = true }
 lance-io = { workspace = true }

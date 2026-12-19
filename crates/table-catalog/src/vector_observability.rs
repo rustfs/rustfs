@@ -36,7 +36,39 @@ const MAX_PHYSICAL_RESOURCE_ID_BYTES: usize = 128;
 pub const METRIC_VECTOR_QUERIES_TOTAL: &str = "rustfs_vector_queries_total";
 pub const METRIC_VECTOR_QUERY_FALLBACKS_TOTAL: &str = "rustfs_vector_query_fallbacks_total";
 pub const METRIC_VECTOR_QUERY_DURATION_SECONDS: &str = "rustfs_vector_query_duration_seconds";
+/// Monotonic counter of base dataset storage rows examined, exact-reranked, and metadata-hydrated
+/// across successful `QueryVectors` executions (labeled by `mode` and `index_used`).
+///
+/// ### Exact Per-Mode Row Accounting Contract (`N` = live snapshot rows, `H` = `returned_count` when `returnMetadata=true` else `0`)
+/// - **`exact_scan` (`fallback_reason="none"`)**: `N + H`. Counts scanner-level dataset rows
+///   examined from storage fragments (including rows rejected by selective or zero-match metadata
+///   filter predicates, without double-counting late-materialized projected columns) plus `H`.
+/// - **`ann` (`index_used="true"`)**: `P + R + H`, where `P` is base dataset rows examined across
+///   ANN scan passes (`C <= candidate_k` candidate rows fetched when unfiltered on a fully covered
+///   index, or `N_indexed` prefilter rows + `N_unindexed` delta rows when evaluating a metadata
+///   predicate or unindexed delta fragments) and `R` is `take_rows` exact float64 rerank rows (`C`).
+/// - **ANN fallback (`mode="exact_scan", fallback_reason!="none"`)**:
+///   - Pre-probe fallbacks (`dataset_numeric_ineligible`, `query_numeric_ineligible`,
+///     `invalid_index_partitions`) skip the ANN probe (`0` probe rows) and report `N + H`.
+///   - Mid-probe fallbacks (`ann_candidate_invalid`, `insufficient_candidates`,
+///     `candidate_boundary_tie`, `rerank_verification_failed`) sum all dataset rows examined by
+///     attempted ANN probes and partial rerank `take_rows` chunks before fallback triggered, **plus**
+///     the subsequent `N` fallback exact-scan rows and `H` hydrated metadata rows.
+/// - **`full_text`**: `2 * N + H` when query text produces at least one analyzed term (`N` rows
+///   scanned for snapshot-wide BM25 corpus statistics + `N` rows examined by the candidate/filter
+///   pass, even on selective or zero-match filters, plus `H`), or `0 + H` (`0`) when tokenization
+///   yields zero searchable terms.
+/// - **`hybrid`**: sum of the vector leg (`ann` or `exact_scan`/fallback) dataset rows examined +
+///   the `full_text` leg dataset rows examined + `H` fused top-K metadata hydration rows.
+/// - **`pagination` (`.session` continuation resume)**: `H` (`0` when `returnMetadata=false`, or
+///   `returned_count` hydrated via `take_rows` when `returnMetadata=true`). Pre-ranked candidate
+///   keys, locators, distances, and scores are deserialized from the persisted `.session` object
+///   without re-scanning dataset fragments, while `rustfs_vector_query_bytes_read_total` /
+///   `rustfs_vector_query_read_bytes` still record the `.session` and manifest storage reads.
 pub const METRIC_VECTOR_QUERY_ROWS_READ_TOTAL: &str = "rustfs_vector_query_rows_read_total";
+/// Per-query histogram of base dataset storage rows examined, exact-reranked, and
+/// metadata-hydrated; obeys the exact same accounting contract as
+/// [`METRIC_VECTOR_QUERY_ROWS_READ_TOTAL`].
 pub const METRIC_VECTOR_QUERY_ROWS: &str = "rustfs_vector_query_rows";
 pub const METRIC_VECTOR_QUERY_BYTES_READ_TOTAL: &str = "rustfs_vector_query_bytes_read_total";
 pub const METRIC_VECTOR_QUERY_READ_BYTES: &str = "rustfs_vector_query_read_bytes";
@@ -82,11 +114,11 @@ pub fn describe_vector_metrics_once() {
         );
         describe_counter!(
             METRIC_VECTOR_QUERY_ROWS_READ_TOTAL,
-            "Total dataset rows scanned, reranked, and hydrated across S3 Vectors queries."
+            "Total base dataset storage rows examined by scanner/prefilter passes (including rows rejected by selective or zero-match filters), exact-rerank takes, ANN fallback probes + scans, and metadata hydration across successful S3 Vectors queries (0 on pagination session resume without metadata hydration)."
         );
         describe_histogram!(
             METRIC_VECTOR_QUERY_ROWS,
-            "Dataset rows scanned, reranked, and hydrated per S3 Vectors query."
+            "Base dataset storage rows examined by scanner/prefilter passes (including rows rejected by selective or zero-match filters), exact-rerank takes, ANN fallback probes + scans, and metadata hydration per successful S3 Vectors query (0 on pagination session resume without metadata hydration)."
         );
         describe_counter!(
             METRIC_VECTOR_QUERY_BYTES_READ_TOTAL,
@@ -857,6 +889,9 @@ pub struct VectorQueryDiagnosticInput {
     pub fallback_reason: VectorQueryFallbackReason,
     pub top_k: u32,
     pub returned_count: u32,
+    /// Base dataset storage rows examined across scanner/prefilter passes, exact-rerank `take_rows`,
+    /// ANN probe + fallback passes, and metadata hydration (`0` on `.session` pagination resume
+    /// without `returnMetadata`); see [`METRIC_VECTOR_QUERY_ROWS_READ_TOTAL`].
     pub rows_read: u64,
     pub bytes_read: u64,
     pub io_read_ops: u64,
@@ -882,6 +917,9 @@ pub struct VectorQueryDiagnosticRecord {
     pub fallback_reason: VectorQueryFallbackReason,
     pub top_k: u32,
     pub returned_count: u32,
+    /// Base dataset storage rows examined across scanner/prefilter passes, exact-rerank `take_rows`,
+    /// ANN probe + fallback passes, and metadata hydration (`0` on `.session` pagination resume
+    /// without `returnMetadata`); see [`METRIC_VECTOR_QUERY_ROWS_READ_TOTAL`].
     pub rows_read: u64,
     pub bytes_read: u64,
     pub io_read_ops: u64,

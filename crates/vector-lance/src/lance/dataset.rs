@@ -770,10 +770,11 @@ pub(super) fn query_matches_with_observation<'a>(
         if let Some(filter) = filter {
             scanner.filter_expr(filter_expr(filter));
         }
-        let mut stream = scanner.try_into_stream().await?;
+        let (plan, mut stream) = execute_scanner_with_plan(&scanner, Some(256)).await?;
         let mut matches = BinaryHeap::<RankedQueryMatch>::with_capacity(top_k.get());
+        let mut yielded_rows: u64 = 0;
         while let Some(batch) = stream.try_next().await? {
-            rows_read = rows_read.saturating_add(batch.num_rows() as u64);
+            yielded_rows = yielded_rows.saturating_add(batch.num_rows() as u64);
             let keys = required_array::<StringArray>(&batch, KEY_COLUMN)?;
             let row_ids = required_array::<UInt64Array>(&batch, "_rowid")?;
             let vectors = required_array::<FixedSizeListArray>(&batch, VECTOR_COLUMN)?;
@@ -803,6 +804,8 @@ pub(super) fn query_matches_with_observation<'a>(
             }
             tokio::task::yield_now().await;
         }
+        drop(stream);
+        rows_read = rows_read.saturating_add(plan_dataset_rows_read(plan.as_ref()).max(yielded_rows));
         let results = matches.into_sorted_vec().into_iter().map(|value| value.0).collect();
         Ok((
             results,
@@ -850,6 +853,64 @@ pub(super) fn take_rows<'a>(
         let batch = dataset.take_rows(row_ids, projection_request).await?;
         decode_records(&batch, projection)
     })
+}
+
+/// Build and execute a Lance `Scanner` physical plan while retaining the root `ExecutionPlan`
+/// handle so [`plan_dataset_rows_read`] can read operator-level row counters even when a filter
+/// discards rows before output or a caller stops consuming the stream early.
+pub(super) async fn execute_scanner_with_plan(
+    scanner: &lance::dataset::scanner::Scanner,
+    batch_size: Option<usize>,
+) -> Result<
+    (
+        Arc<dyn lance::deps::datafusion::physical_plan::ExecutionPlan>,
+        lance::dataset::scanner::DatasetRecordBatchStream,
+    ),
+    DatasetError,
+> {
+    let plan = scanner.create_plan().await?;
+    let stream = lance_datafusion::exec::execute_plan(
+        plan.clone(),
+        lance_datafusion::exec::LanceExecutionOptions {
+            batch_size,
+            ..Default::default()
+        },
+    )?;
+    Ok((plan, lance::dataset::scanner::DatasetRecordBatchStream::new(stream)))
+}
+
+/// Count base dataset rows examined by a Lance `Scanner` physical plan without double-counting
+/// late column materialization (`FilteredReadExec` / `TakeExec`) on top of an already-counted
+/// dataset scan subtree.
+///
+/// - Leaf/source dataset scans (`FilteredReadExec` / `OrderedIndexScanExec` via `"rows_scanned"`,
+///   and `LanceScanExec` / `LancePushdownScanExec` via `output_rows`) report all live dataset rows
+///   read from fragments, including rows later rejected by a metadata filter predicate.
+/// - Disjoint branches (e.g. `UnionExec` combining ANN indexed candidates + unindexed delta
+///   fragments, or `ANNSubIndexExec` combining IVF partitions + a `FilteredRowIds` prefilter scan)
+///   are summed across children.
+/// - Parent column-take operators (`FilteredReadExec` / `TakeExec`) only materialize remaining
+///   projected columns for a subset of rows emitted by their child subtree (`own <= children` when
+///   the child scanned dataset rows, or `children == 0` when the child searched only an auxiliary
+///   index such as unfiltered `ANNSubIndexExec`), so `children_rows.max(own_dataset_rows)` counts
+///   each examined dataset row once per scan pass.
+pub(super) fn plan_dataset_rows_read(node: &dyn lance::deps::datafusion::physical_plan::ExecutionPlan) -> u64 {
+    let children_rows = node
+        .children()
+        .iter()
+        .fold(0_u64, |acc, child| acc.saturating_add(plan_dataset_rows_read(child.as_ref())));
+    let own_dataset_rows = match node.name() {
+        "FilteredReadExec" | "OrderedIndexScanExec" => node
+            .metrics()
+            .and_then(|metrics| metrics.sum_by_name("rows_scanned"))
+            .map_or(0, |value| u64::try_from(value.as_usize()).unwrap_or(u64::MAX)),
+        "LanceScanExec" | "LancePushdownScanExec" | "TakeExec" => node
+            .metrics()
+            .and_then(|metrics| metrics.output_rows())
+            .map_or(0, |rows| u64::try_from(rows).unwrap_or(u64::MAX)),
+        _ => 0,
+    };
+    children_rows.max(own_dataset_rows)
 }
 
 pub(super) fn column_array<'a, T: Array + 'static>(batch: &'a RecordBatch, column: &'static str) -> Result<&'a T, DatasetError> {
@@ -1363,17 +1424,20 @@ fn ann_query_matches<'a>(
             if let Some(filter) = filter.clone() {
                 scanner.filter_expr(filter_expr(filter));
             }
-            let mut stream = scanner.try_into_stream().await?;
+            let (plan, mut stream) = execute_scanner_with_plan(&scanner, None).await?;
             let mut candidates = Vec::with_capacity(candidate_k);
             let mut ids = BTreeSet::new();
+            let mut yielded_rows: u64 = 0;
             while let Some(batch) = stream.try_next().await? {
-                rows_read = rows_read.saturating_add(batch.num_rows() as u64);
+                yielded_rows = yielded_rows.saturating_add(batch.num_rows() as u64);
                 let keys = required_array::<StringArray>(&batch, KEY_COLUMN)?;
                 let row_ids = required_array::<UInt64Array>(&batch, "_rowid")?;
                 let distances = required_array::<Float32Array>(&batch, "_distance")?;
                 for row in 0..batch.num_rows() {
                     let distance = distances.value(row);
                     if !distance.is_finite() || !ids.insert(row_ids.value(row)) || candidates.len() == candidate_k {
+                        drop(stream);
+                        rows_read = rows_read.saturating_add(plan_dataset_rows_read(plan.as_ref()).max(yielded_rows));
                         return Ok(AnnExecutionOutcome::Fallback {
                             reason: VectorQueryFallbackReason::AnnCandidateInvalid,
                             rows_read,
@@ -1382,6 +1446,8 @@ fn ann_query_matches<'a>(
                     candidates.push((row_ids.value(row), keys.value(row).to_owned(), distance));
                 }
             }
+            drop(stream);
+            rows_read = rows_read.saturating_add(plan_dataset_rows_read(plan.as_ref()).max(yielded_rows));
             if candidates.len() < top_k.get() {
                 continue;
             }
@@ -1857,7 +1923,7 @@ mod unit_tests {
         assert_eq!(tie_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
         assert!(tie_obs.index_built && !tie_obs.index_used);
         assert_eq!(tie_obs.fallback_reason, VectorQueryFallbackReason::CandidateBoundaryTie);
-        assert!(tie_obs.rows_read >= 32);
+        assert_eq!(tie_obs.rows_read, 40, "8 ANN probe candidate rows + 32 fallback exact-scan rows");
 
         // 2. Selective filter leaving only 1 row when top_k = 2 -> InsufficientCandidates fallback!
         let filter = ValidatedFilter::parse(&json!({ "group": "singleton" }), &spec.non_filterable_metadata_keys).unwrap();
@@ -1878,6 +1944,7 @@ mod unit_tests {
         assert_eq!(filtered_matches.len(), 1);
         assert_eq!(filtered_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
         assert_eq!(filtered_obs.fallback_reason, VectorQueryFallbackReason::InsufficientCandidates);
+        assert_eq!(filtered_obs.rows_read, 64, "32 ANN prefilter scan rows + 32 fallback exact-scan rows");
 
         // 3. Distinct nearest neighbors (query near row-31 = [41.0, 0.0, 0.0], top_k = 2) -> ANN Hit!
         let (hit_matches, hit_obs) = query_matches_with_observation(
@@ -1899,6 +1966,7 @@ mod unit_tests {
         assert_eq!(hit_obs.index_state, VectorQueryIndexState::QueryUsedIndex);
         assert!(hit_obs.index_built && hit_obs.index_used);
         assert_eq!(hit_obs.fallback_reason, VectorQueryFallbackReason::None);
+        assert_eq!(hit_obs.rows_read, 16, "8 ANN candidate key rows + 8 exact-rerank take_rows");
         assert_eq!(ann_completed.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // 4. InvalidIndexPartitions proof fallback -> BuildCompletedUnused + InvalidIndexPartitions!
@@ -1918,6 +1986,182 @@ mod unit_tests {
         .unwrap();
         assert_eq!(invalid_part_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
         assert_eq!(invalid_part_obs.fallback_reason, VectorQueryFallbackReason::InvalidIndexPartitions);
+        assert_eq!(invalid_part_obs.rows_read, 32, "pre-probe fallback runs only the 32-row exact scan");
+    }
+
+    #[tokio::test]
+    async fn exact_ann_and_text_scans_count_examined_storage_rows_under_selective_and_zero_match_filters() {
+        use crate::table_catalog::{VectorIndexKind, VectorQueryFallbackReason, VectorQueryIndexState};
+        use lance::deps::arrow_array::RecordBatchIterator;
+        use lance::index::{CreateIndexBuilder, vector::VectorIndexParams};
+        use lance_index::{IndexType, vector::ivf::builder::IvfBuildParams};
+        use std::sync::atomic::AtomicUsize;
+
+        let mut spec = test_spec(&[]);
+        spec.search.fields.insert("body".to_owned(), Some("en".to_owned()));
+
+        let rows: Vec<_> = (0..32)
+            .map(|i| {
+                let category = if i < 2 { "rare" } else { "common" };
+                VectorRecord {
+                    key: format!("row-{i:02}"),
+                    data: vec![(i + 1) as f32, 0.25, 0.5],
+                    metadata: Some(
+                        json!({
+                            "category": category,
+                            "body": format!("aurora Borealis expedition sample {i}"),
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    ),
+                }
+            })
+            .collect();
+        let batch = record_batch(&rows, &spec).unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = Dataset::write(reader, dir.path().join("filter_rows_read.lance").to_str().unwrap(), None)
+            .await
+            .unwrap();
+        let params = VectorIndexParams::with_ivf_flat_params(
+            "l2".try_into().unwrap(),
+            IvfBuildParams {
+                max_iters: 4,
+                sample_rate: 4,
+                ..IvfBuildParams::new(2)
+            },
+        );
+        CreateIndexBuilder::new(&mut dataset, &[VECTOR_COLUMN], IndexType::IvfFlat, &params)
+            .name(super::super::files::ANN_INDEX_NAME.to_owned())
+            .replace(true)
+            .train(true)
+            .await
+            .unwrap();
+
+        let ann_completed = AtomicUsize::new(0);
+        let no_index = AnnProofResolution::NoIndex {
+            build_eligible: false,
+            eligible_kind: None,
+        };
+        let ann_ready = AnnProofResolution::Ready {
+            partitions: 2,
+            kind: VectorIndexKind::IvfFlat,
+        };
+        let selective_filter =
+            ValidatedFilter::parse(&json!({ "category": "rare" }), &spec.non_filterable_metadata_keys).unwrap();
+        let zero_match_filter =
+            ValidatedFilter::parse(&json!({ "category": "nonexistent" }), &spec.non_filterable_metadata_keys).unwrap();
+
+        // 1. ExactScan: unfiltered, selective filter (2 of 32), and zero-match filter (0 of 32) all examine 32 storage rows.
+        let (unfiltered_matches, unfiltered_obs) = query_matches_with_observation(
+            &dataset,
+            &[1.0, 0.25, 0.5],
+            &spec,
+            NonZeroUsize::new(5).unwrap(),
+            None,
+            no_index,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unfiltered_matches.len(), 5);
+        assert_eq!(unfiltered_obs.rows_read, 32);
+
+        let (selective_matches, selective_obs) = query_matches_with_observation(
+            &dataset,
+            &[1.0, 0.25, 0.5],
+            &spec,
+            NonZeroUsize::new(5).unwrap(),
+            Some(selective_filter.clone()),
+            no_index,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selective_matches.len(), 2);
+        assert_eq!(
+            selective_obs.rows_read, 32,
+            "selective-filter exact scan must report all 32 storage rows examined to evaluate the predicate"
+        );
+
+        let (zero_matches, zero_obs) = query_matches_with_observation(
+            &dataset,
+            &[1.0, 0.25, 0.5],
+            &spec,
+            NonZeroUsize::new(5).unwrap(),
+            Some(zero_match_filter.clone()),
+            no_index,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert!(zero_matches.is_empty());
+        assert_eq!(
+            zero_obs.rows_read, 32,
+            "zero-match exact scan must report all 32 storage rows examined even when 0 rows pass the filter"
+        );
+
+        // 2. ANN: selective filter (top_k = 2, 2 matches -> Hit: 32 prefilter rows + 2 exact rerank take_rows = 34)
+        //    and zero-match filter (top_k = 2, 0 matches -> InsufficientCandidates fallback: 32 prefilter + 32 exact scan = 64).
+        let (ann_sel_matches, ann_sel_obs) = query_matches_with_observation(
+            &dataset,
+            &[1.0, 0.25, 0.5],
+            &spec,
+            NonZeroUsize::new(2).unwrap(),
+            Some(selective_filter.clone()),
+            ann_ready,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ann_sel_matches.len(), 2);
+        assert_eq!(ann_sel_obs.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert!(ann_sel_obs.index_used);
+        assert_eq!(ann_sel_obs.rows_read, 34, "32 prefilter scan rows + 2 exact-rerank take_rows");
+
+        let (ann_zero_matches, ann_zero_obs) = query_matches_with_observation(
+            &dataset,
+            &[1.0, 0.25, 0.5],
+            &spec,
+            NonZeroUsize::new(2).unwrap(),
+            Some(zero_match_filter.clone()),
+            ann_ready,
+            &ann_completed,
+        )
+        .await
+        .unwrap();
+        assert!(ann_zero_matches.is_empty());
+        assert_eq!(ann_zero_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert!(!ann_zero_obs.index_used);
+        assert_eq!(ann_zero_obs.fallback_reason, VectorQueryFallbackReason::InsufficientCandidates);
+        assert_eq!(ann_zero_obs.rows_read, 64, "32 ANN prefilter scan rows + 32 fallback exact-scan rows");
+
+        // 3. FullText BM25: corpus stats pass (32 rows) + filtered scoring pass (32 rows) = 64 under selective & zero-match filters.
+        let (ft_sel_matches, ft_sel_rows) = super::super::text::search_with_rows_read(
+            &dataset,
+            &spec.search,
+            &[("body", "aurora")],
+            NonZeroUsize::new(5).unwrap(),
+            Some(selective_filter),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ft_sel_matches.len(), 2);
+        assert_eq!(ft_sel_rows, 64);
+
+        let (ft_zero_matches, ft_zero_rows) = super::super::text::search_with_rows_read(
+            &dataset,
+            &spec.search,
+            &[("body", "aurora")],
+            NonZeroUsize::new(5).unwrap(),
+            Some(zero_match_filter),
+        )
+        .await
+        .unwrap();
+        assert!(ft_zero_matches.is_empty());
+        assert_eq!(ft_zero_rows, 64);
     }
 
     #[tokio::test]
