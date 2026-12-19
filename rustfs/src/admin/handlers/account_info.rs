@@ -23,8 +23,8 @@ use crate::admin::storage_api::bucket::versioning_sys::BucketVersioningSys;
 use crate::admin::storage_api::contract::admin::StorageAdminApi;
 use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOptions};
 use crate::admin::storage_api::data_usage::{
-    load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot, load_bucket_scan_progress_for_admin,
-    verified_account_bucket_usage,
+    AdminUsageSnapshot, ObservedBucketUsage, load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot,
+    load_bucket_scan_progress_for_admin, verified_account_bucket_usage,
 };
 use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::metadata_sys;
@@ -126,6 +126,43 @@ fn apply_usage_to_bucket_access_info(bucket_info: &mut rustfs_madmin::BucketAcce
     });
     bucket_info.object_sizes_histogram = Some(usage.object_size_histogram.clone());
     bucket_info.object_versions_histogram = Some(usage.object_versions_histogram.clone());
+}
+
+fn snapshot_bucket_scan_progress(
+    initial: Option<rustfs_data_usage::BucketScanProgress>,
+    measured: bool,
+    observed: Option<&ObservedBucketUsage>,
+) -> (Option<rustfs_data_usage::BucketScanProgress>, bool) {
+    let initial_scan = initial.is_some();
+    let progress = initial.or_else(|| {
+        if measured {
+            observed.and_then(ObservedBucketUsage::scan_progress)
+        } else {
+            None
+        }
+    });
+    (progress, initial_scan)
+}
+
+fn apply_snapshot_view_to_account_info(account_info: &mut rustfs_madmin::AccountInfo, view: AdminUsageSnapshot) {
+    let AdminUsageSnapshot {
+        usage,
+        observed_buckets,
+        mut initial_scan_progress,
+        ..
+    } = view;
+    account_info.usage_snapshot_converged = usage.usage_snapshot_converged;
+    for bucket in &mut account_info.buckets {
+        let measured = usage.buckets_usage.contains_key(&bucket.name);
+        apply_usage_to_bucket_access_info(bucket, usage.buckets_usage.get(&bucket.name));
+        let (scan_progress, initial_scan) = snapshot_bucket_scan_progress(
+            initial_scan_progress.remove(&bucket.name),
+            measured,
+            observed_buckets.get(&bucket.name),
+        );
+        bucket.scan_progress = scan_progress.map(bucket_scan_progress_response);
+        bucket.initial_scan = Some(initial_scan);
+    }
 }
 
 fn bucket_scan_progress_response(progress: rustfs_data_usage::BucketScanProgress) -> rustfs_madmin::BucketScanProgress {
@@ -367,25 +404,23 @@ impl Operation for AccountInfoHandler {
             .iter()
             .map(|bucket| bucket.name.clone())
             .collect::<Vec<_>>();
-        let snapshot_view = requests_usage_snapshot(req.uri());
-        let (converged, measured, mut progress) = if snapshot_view {
+        if requests_usage_snapshot(req.uri()) {
             let view = load_admin_usage_snapshot(store, &visible_buckets)
                 .await
                 .map_err(|err| data_usage_load_error(err, DATA_USAGE_LOAD_ERROR_MESSAGE))?;
-            (view.usage.usage_snapshot_converged, view.usage.buckets_usage, view.initial_scan_progress)
+            apply_snapshot_view_to_account_info(&mut account_info, view);
         } else {
             let usage = load_admin_data_usage_with_memory_overlay(store.clone())
                 .await
                 .map_err(|err| data_usage_load_error(err, DATA_USAGE_LOAD_ERROR_MESSAGE))?;
-            let progress = load_bucket_scan_progress_for_admin(store.clone(), &visible_buckets, &usage).await;
+            let mut progress = load_bucket_scan_progress_for_admin(store.clone(), &visible_buckets, &usage).await;
             let measured = verified_account_bucket_usage(store, usage.buckets_usage, visible_buckets).await;
-            (usage.usage_snapshot_converged, measured, progress)
-        };
-        account_info.usage_snapshot_converged = converged;
-        for bucket in &mut account_info.buckets {
-            apply_usage_to_bucket_access_info(bucket, measured.get(&bucket.name));
-            bucket.scan_progress = progress.remove(&bucket.name).map(bucket_scan_progress_response);
-            bucket.initial_scan = snapshot_view.then_some(bucket.scan_progress.is_some());
+            account_info.usage_snapshot_converged = usage.usage_snapshot_converged;
+            for bucket in &mut account_info.buckets {
+                apply_usage_to_bucket_access_info(bucket, measured.get(&bucket.name));
+                bucket.scan_progress = progress.remove(&bucket.name).map(bucket_scan_progress_response);
+                bucket.initial_scan = None;
+            }
         }
 
         let data = serde_json::to_vec(&AccountInfoResponse {
@@ -542,6 +577,166 @@ mod tests {
         assert_eq!((bucket_info.objects, bucket_info.size), (Some(90), Some(900)));
         assert_eq!(bucket_info.usage_updated_at, Some(500));
         assert_eq!(bucket_info.scan_progress.expect("separate partial view").objects, Some(7));
+    }
+
+    #[test]
+    fn accountinfo_snapshot_exposes_newer_observation_as_completed_progress() {
+        let observed = ObservedBucketUsage {
+            objects: 25,
+            size: 250,
+            completed_at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(40),
+            sources: 2,
+            newest_source: (2, 9),
+        };
+        let progress = observed.scan_progress().expect("completed observation progress");
+        assert_eq!(progress.stage, BucketScanStage::Completed);
+        assert_eq!(progress.updated_at, 40_000);
+        assert_eq!((progress.objects, progress.size), (Some(25), Some(250)));
+        assert_eq!((progress.sources_observed, progress.sources_total), (2, 2));
+        assert!(!progress.partial);
+        assert!(progress.converged);
+        assert_eq!(progress.blocker, None);
+
+        let (progress, initial_scan) = snapshot_bucket_scan_progress(None, true, Some(&observed));
+        let progress = progress.expect("measured bucket keeps its observation separate from totals");
+        assert_eq!(progress.stage, BucketScanStage::Completed);
+        assert!(!initial_scan, "steady-state observations are not an initial scan");
+        assert!(snapshot_bucket_scan_progress(None, false, Some(&observed)).0.is_none());
+        assert!(snapshot_bucket_scan_progress(None, true, None).0.is_none());
+
+        let initial = rustfs_data_usage::BucketScanProgress {
+            stage: BucketScanStage::Scanning,
+            updated_at: 1000,
+            objects: Some(7),
+            size: Some(71),
+            sources_observed: 1,
+            sources_total: 2,
+            partial: true,
+            converged: false,
+            blocker: Some("runtime_budget".to_owned()),
+        };
+        let (progress, initial_scan) = snapshot_bucket_scan_progress(Some(initial.clone()), false, Some(&observed));
+        assert_eq!(progress, Some(initial));
+        assert!(initial_scan);
+
+        let epoch_observation = ObservedBucketUsage {
+            objects: observed.objects,
+            size: observed.size,
+            completed_at: std::time::SystemTime::UNIX_EPOCH,
+            sources: observed.sources,
+            newest_source: observed.newest_source,
+        };
+        assert!(epoch_observation.scan_progress().is_none());
+
+        let mut bucket = rustfs_madmin::BucketAccessInfo {
+            name: "hot".to_owned(),
+            ..Default::default()
+        };
+        let mut usage = BucketUsageInfo {
+            size: 100,
+            objects_count: 10,
+            usage_value_state: Some(BucketUsageValueState::Carried),
+            ..Default::default()
+        };
+        usage.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: 2,
+            cycle: 3,
+            certified_at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(30),
+        });
+        usage.mark_carried();
+        apply_usage_to_bucket_access_info(&mut bucket, Some(&usage));
+        let (progress, initial_scan) = snapshot_bucket_scan_progress(None, true, Some(&observed));
+        bucket.scan_progress = progress.map(bucket_scan_progress_response);
+        bucket.initial_scan = Some(initial_scan);
+        let value = serde_json::to_value(&bucket).expect("serialize carried bucket with observed progress");
+        assert_eq!((value["objects"].as_u64(), value["size"].as_u64()), (Some(10), Some(100)));
+        assert_eq!(value["usage_value_state"], "carried");
+        assert_eq!(value["usage_updated_at"], 30_000);
+        assert_eq!(value["initial_scan"], false);
+        assert_eq!(value["scan_progress"]["stage"], "completed");
+        assert_eq!(value["scan_progress"]["updated_at"], 40_000);
+        assert_eq!(
+            (value["scan_progress"]["objects"].as_u64(), value["scan_progress"]["size"].as_u64()),
+            (Some(25), Some(250))
+        );
+        assert_eq!(value["scan_progress"]["partial"], false);
+        assert_eq!(value["scan_progress"]["converged"], true);
+    }
+
+    #[test]
+    fn accountinfo_snapshot_applies_observation_without_replacing_carried_totals() {
+        let observed = ObservedBucketUsage {
+            objects: 25,
+            size: 250,
+            completed_at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(40),
+            sources: 2,
+            newest_source: (2, 9),
+        };
+        let mut carried = BucketUsageInfo {
+            size: 100,
+            objects_count: 10,
+            ..Default::default()
+        };
+        carried.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: 2,
+            cycle: 3,
+            certified_at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(30),
+        });
+        carried.mark_carried();
+        let initial = rustfs_data_usage::BucketScanProgress {
+            stage: BucketScanStage::Scanning,
+            updated_at: 1000,
+            objects: Some(7),
+            size: Some(71),
+            sources_observed: 1,
+            sources_total: 2,
+            partial: true,
+            converged: false,
+            blocker: None,
+        };
+        let view = AdminUsageSnapshot {
+            usage: rustfs_data_usage::DataUsageInfo {
+                usage_snapshot_converged: Some(false),
+                buckets_usage: HashMap::from([("hot".to_owned(), carried)]),
+                ..Default::default()
+            },
+            snapshot_view: true,
+            observed_buckets: HashMap::from([("hot".to_owned(), observed)]),
+            initial_scan_progress: HashMap::from([("new".to_owned(), initial)]),
+            unmeasured_buckets: vec!["new".to_owned()],
+        };
+        let mut account = rustfs_madmin::AccountInfo {
+            buckets: vec![
+                rustfs_madmin::BucketAccessInfo {
+                    name: "hot".to_owned(),
+                    ..Default::default()
+                },
+                rustfs_madmin::BucketAccessInfo {
+                    name: "new".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        apply_snapshot_view_to_account_info(&mut account, view);
+        assert_eq!(account.usage_snapshot_converged, Some(false));
+        let hot = serde_json::to_value(&account.buckets[0]).expect("hot bucket wire");
+        assert_eq!((hot["objects"].as_u64(), hot["size"].as_u64()), (Some(10), Some(100)));
+        assert_eq!(hot["usage_value_state"], "carried");
+        assert_eq!(hot["usage_updated_at"], 30_000);
+        assert_eq!(hot["initial_scan"], false);
+        assert_eq!(hot["scan_progress"]["stage"], "completed");
+        assert_eq!(hot["scan_progress"]["updated_at"], 40_000);
+        assert_eq!(
+            (hot["scan_progress"]["objects"].as_u64(), hot["scan_progress"]["size"].as_u64()),
+            (Some(25), Some(250))
+        );
+        let new = serde_json::to_value(&account.buckets[1]).expect("new bucket wire");
+        assert!(new.get("objects").is_none());
+        assert!(new.get("size").is_none());
+        assert_eq!(new["initial_scan"], true);
+        assert_eq!(new["scan_progress"]["stage"], "scanning");
+        assert_eq!(new["scan_progress"]["objects"], 7);
     }
 
     #[test]
