@@ -3912,7 +3912,7 @@ impl LocalDisk {
         transaction: Uuid,
         owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Option<()>> {
-        self.try_fused_recoverable_delete_version_with_paths(volume, object, fi, opts, transaction, owner, None)
+        self.try_fused_recoverable_delete_version_with_paths(volume, object, fi, opts, transaction, owner, None, 1)
             .await
     }
 
@@ -3926,6 +3926,7 @@ impl LocalDisk {
         transaction: Uuid,
         owner: Option<Arc<dyn Send + Sync>>,
         prevalidated_paths: Option<PrevalidatedDeleteContext>,
+        batch_width: usize,
     ) -> Result<Option<()>> {
         if !opts.recoverable_delete
             || (fi.data_dir.is_some()
@@ -4200,7 +4201,9 @@ impl LocalDisk {
                             };
                             match log.log_intent(&intent, &metadata_lock)? {
                                 Some(lsn) => {
-                                    log.wait(lsn)?;
+                                    // Independent preparations may share the sync. Each key still
+                                    // waits for its own durable INTENT before changing the namespace.
+                                    log.wait_for_batch(lsn, batch_width)?;
                                     Some((log, object_dir))
                                 }
                                 None => None,
@@ -10935,6 +10938,55 @@ mod tests {
             std::fs::metadata(destination).expect("published directory").ino(),
             "the sync retry must publish a different, newly written stage"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn delete_log_independent_batch_prepares_both_keys_in_one_durable_extent() {
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        let (temp, mut disk, _, original) = fixture().await;
+        // The test deadline is shorter than the collection timeout. Only the
+        // actual two-key width can close this group without waiting for a timer.
+        disk.delete_log =
+            super::super::delete_log::DeleteLog::open_with(disk.io_root(), true, 1 << 20, Duration::from_secs(10), None)
+                .expect("open delete log");
+        let second = temp.path().join("recovery/second");
+        fs::create_dir(&second).await.expect("second key");
+        fs::write(second.join(STORAGE_FORMAT_FILE), original)
+            .await
+            .expect("second metadata");
+        let transaction = Uuid::new_v4();
+        let keys = ["object", "second"];
+        let groups = keys
+            .into_iter()
+            .map(|name| FileInfoVersions {
+                name: name.to_owned(),
+                versions: vec![FileInfo {
+                    name: name.to_owned(),
+                    ..request()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let options = DeleteOptions {
+            recoverable_delete: true,
+            old_data_dir: Some(transaction),
+            ..Default::default()
+        };
+        let errors = tokio::time::timeout(
+            Duration::from_secs(5),
+            disk.delete_versions_with_namespace_owner("recovery", groups, options, None),
+        )
+        .await
+        .expect("both intents close the group");
+        assert_eq!(errors, vec![None, None]);
+        let log = disk.delete_log.as_ref().expect("enabled log");
+        assert_eq!(log.syncs_for_test(), 2, "one record and one extent sync");
+        for key in keys {
+            let relative = Path::new("recovery").join(key);
+            assert_eq!(log.state(transaction, &relative), Some(false));
+            assert!(!temp.path().join(relative).join(STORAGE_FORMAT_FILE).exists());
+        }
     }
 
     #[cfg(unix)]

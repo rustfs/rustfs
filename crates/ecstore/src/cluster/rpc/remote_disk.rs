@@ -261,49 +261,40 @@ fn is_prepared_delete_batch_fallback_error(error: &Error) -> bool {
         )))
 }
 
-fn estimate_finish_prepared_delete_item_bytes(item: &crate::disk::FinishPreparedDeleteBatchItem) -> usize {
-    let journal = &item.journal;
-    item.object
-        .len()
-        .saturating_add(journal.volume.len())
-        .saturating_add(journal.object.len())
-        .saturating_add(512)
-        .saturating_add(journal.data_dirs.len().saturating_mul(64))
-        .saturating_add(journal.deleted_versions.len().saturating_mul(64))
-        .saturating_add(journal.predecessors.len().saturating_mul(64))
-        .saturating_add(journal.original_versions.len().saturating_mul(256))
-        .saturating_add(journal.requests.len().saturating_mul(2048))
-}
-
-fn next_finish_prepared_delete_chunk_len(
+fn encode_finish_prepared_delete_chunk(
     items: &[crate::disk::FinishPreparedDeleteBatchItem],
     max_entries: Option<u32>,
-) -> Option<usize> {
+    max_bytes: usize,
+) -> Option<(usize, Vec<u8>)> {
+    // Borrow the journal slice until the exact wire size is known. This variant must match
+    // DeleteRecoveryRpcOperation byte for byte, including named fields on older peers.
+    #[derive(Serialize)]
+    enum BorrowedOperation<'a> {
+        TryFinishAndFinalizePreparedBatch {
+            items: &'a [crate::disk::FinishPreparedDeleteBatchItem],
+            max_entries: Option<u32>,
+        },
+    }
+
     let mut len = items.len().min(PREPARED_DELETE_BATCH_MAX_ITEMS);
-    if len == 0 {
-        return None;
-    }
-    let soft_limit = rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES / 2;
-    let estimated_bytes = items[..len]
-        .iter()
-        .fold(0usize, |acc, item| acc.saturating_add(estimate_finish_prepared_delete_item_bytes(item)));
-    if estimated_bytes < soft_limit / 4 {
-        return Some(len);
-    }
-    loop {
-        let operation = DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch {
-            items: items[..len].to_vec(),
+    while len != 0 {
+        // A typical finalization carries one FileInfo plus the journal per key. Bound the
+        // initial reservation by the 32-key chunk cap, independent of peer metadata lengths.
+        let capacity = len * (FILE_INFO_MSGPACK_ENCODE_CAPACITY_HINT + MSGPACK_ENCODE_CAPACITY_HINT);
+        let mut serializer = rmp_serde::Serializer::new(Vec::with_capacity(capacity)).with_struct_map();
+        let operation = BorrowedOperation::TryFinishAndFinalizePreparedBatch {
+            items: &items[..len],
             max_entries,
         };
-        let encoded_len = rmp_serde::to_vec_named(&operation).map(|buf| buf.len()).unwrap_or(usize::MAX);
-        if encoded_len <= soft_limit || (len == 1 && encoded_len <= rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES) {
-            return Some(len);
-        }
-        if len == 1 {
-            return None;
+        if operation.serialize(&mut serializer).is_ok() {
+            let payload = serializer.into_inner();
+            if payload.len() <= max_bytes / 2 || (len == 1 && payload.len() <= max_bytes) {
+                return Some((len, payload));
+            }
         }
         len /= 2;
     }
+    None
 }
 
 fn validate_and_charge_prepared_batch_reply<T>(
@@ -2456,23 +2447,24 @@ impl RemoteDisk {
         let mut results = Vec::with_capacity(total);
         let mut any_work_limit_exceeded = false;
         let mut pending = items.into_iter();
+        let recovery_timeout = Some(crate::disk::get_delete_recovery_timeout()?);
         while !pending.as_slice().is_empty() {
             let max_entries =
                 work_budget.map(|budget| budget.remaining().min(crate::disk::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES));
-            let Some(chunk_len) = next_finish_prepared_delete_chunk_len(pending.as_slice(), max_entries) else {
+            let Some((chunk_len, payload)) = encode_finish_prepared_delete_chunk(
+                pending.as_slice(),
+                max_entries,
+                rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES,
+            ) else {
                 // Single item exceeds RPC payload budget; fall back to inspect/settle for it.
                 results.push(false);
                 pending.next();
                 continue;
             };
+            // Release the encoded journals before waiting for the peer.
+            drop(pending.nth(chunk_len - 1));
             match self
-                .recover_delete_transaction(
-                    volume,
-                    DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch {
-                        items: pending.by_ref().take(chunk_len).collect(),
-                        max_entries,
-                    },
-                )
+                .send_delete_recovery_payload(volume, DELETE_RECOVERY_PROTOCOL_VERSION, payload, recovery_timeout)
                 .await
             {
                 Ok(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
@@ -2557,6 +2549,17 @@ impl RemoteDisk {
         } else {
             None
         };
+        self.send_delete_recovery_payload(volume, protocol_version, payload, recovery_timeout)
+            .await
+    }
+
+    async fn send_delete_recovery_payload(
+        &self,
+        volume: &str,
+        protocol_version: u32,
+        payload: Vec<u8>,
+        recovery_timeout: Option<Duration>,
+    ) -> Result<DeleteRecoveryRpcReply> {
         self.execute_with_timeout(
             || async {
                 let mut client = if let Some(timeout) = recovery_timeout {
@@ -18707,12 +18710,30 @@ mod tests {
                 predecessors: Vec::new(),
             },
         };
-        let many: Vec<_> = (0..40).map(make_item).collect();
-        assert_eq!(
-            next_finish_prepared_delete_chunk_len(&many, Some(1024)),
-            Some(PREPARED_DELETE_BATCH_MAX_ITEMS)
-        );
-        assert_eq!(next_finish_prepared_delete_chunk_len(&many[..5], Some(1024)), Some(5));
+        let mut many: Vec<_> = (0..40).map(make_item).collect();
+        many[0].journal.requests.push(FileInfo {
+            name: "k-0".into(),
+            ..Default::default()
+        });
+        let limit = rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES;
+        for (count, expected, entries) in [
+            (40, PREPARED_DELETE_BATCH_MAX_ITEMS, Some(1024)),
+            (10, 10, None),
+            (5, 5, Some(1024)),
+        ] {
+            let (len, payload) = encode_finish_prepared_delete_chunk(&many[..count], entries, limit).expect("within limit");
+            assert_eq!(len, expected);
+            let owned = DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch {
+                items: many[..expected].to_vec(),
+                max_entries: entries,
+            };
+            assert_eq!(payload, rmp_serde::to_vec_named(&owned).expect("v1 payload"));
+        }
+        let (_, one) = encode_finish_prepared_delete_chunk(&many[..1], None, limit).expect("one item");
+        let (len, split) = encode_finish_prepared_delete_chunk(&many[..2], None, one.len()).expect("first item exactly fits");
+        assert_eq!(len, 1);
+        assert_eq!(split, one);
+        assert!(encode_finish_prepared_delete_chunk(&many[..1], None, one.len() - 1).is_none());
 
         // An old peer rejects the first chunk after its journals have moved.
         // All input slots, including the unsent tail, still require fallback.
