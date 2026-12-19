@@ -19,11 +19,11 @@ use crate::bucket::metadata_sys::acquire_transaction_lock_for_store;
 use crate::bucket::replication::ReplicationMigrationBridge;
 use crate::disk::{BUCKET_META_PREFIX, MIGRATING_META_BUCKET, RUSTFS_META_BUCKET};
 use crate::error::{Error, Result, is_err_strict_not_found, is_err_strict_volume_not_found, to_object_err};
-use crate::object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader};
+use crate::object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader, WriteCompletion};
 use crate::storage_api_contracts::{
     bucket::{BucketInfo, BucketOperations, BucketOptions},
     list::{ListOperations, StorageListObjectVersionsInfo, StorageListObjectsV2Info, StorageObjectInfoOrErr, StorageWalkOptions},
-    object::{DeletedObject, EcstoreObjectOperations, ObjectIO, ObjectOperations, ObjectToDelete},
+    object::{DeletedObject, EcstoreObjectOperations, HTTPPreconditions, ObjectIO, ObjectOperations, ObjectToDelete},
     range::HTTPRangeSpec,
 };
 use crate::store::ECStore;
@@ -279,21 +279,8 @@ pub async fn try_migrate_bucket_metadata_for_buckets(store: Arc<ECStore>, bucket
 
     debug!("Found {} migrating bucket metadata, migrating...", buckets.len());
 
-    let mut opts = ObjectOptions {
-        max_parity: true,
-        ..Default::default()
-    };
-    opts.use_offline_recovery_write();
-    let h = HeaderMap::new();
-
     for bucket in buckets {
-        let meta_path = format!("{BUCKET_META_PREFIX}{SLASH_SEPARATOR}{bucket}{SLASH_SEPARATOR}{BUCKET_METADATA_FILE}");
-        migrate_one_if_missing(&store, bucket, &opts, &h, &meta_path, &format!("bucket metadata: {bucket}")).await?;
-
-        let resync_path = format!(
-            "{BUCKET_META_PREFIX}{SLASH_SEPARATOR}{bucket}{SLASH_SEPARATOR}{REPLICATION_META_DIR}{SLASH_SEPARATOR}{RESYNC_META_FILE}"
-        );
-        migrate_one_if_missing(&store, bucket, &opts, &h, &resync_path, &format!("bucket replication resync: {bucket}")).await?;
+        migrate_bucket_records(&store, bucket).await?;
     }
     Ok(())
 }
@@ -317,27 +304,147 @@ fn migration_write_error(err: Error, path: &str) -> Error {
     to_object_err(err, vec![RUSTFS_META_BUCKET, path])
 }
 
-async fn migrate_one_if_missing(
-    store: &Arc<ECStore>,
-    bucket: &str,
-    opts: &ObjectOptions,
-    headers: &HeaderMap,
-    path: &str,
-    label: &str,
-) -> Result<()> {
-    if migration_target_exists(store.as_ref(), path).await? {
-        debug!("{label} already exists in RustFS, skip");
+/// Imports one bucket's legacy records in a single critical section.
+///
+/// The native `.metadata.bin` marks the bucket's RustFS incarnation: once it
+/// exists, the bucket was imported already or created by RustFS, and the
+/// legacy records do not belong to it. The replication resync record is
+/// therefore imported only while `.metadata.bin` is missing, and before it, so
+/// an interrupted import is completed by the next start.
+async fn migrate_bucket_records(store: &Arc<ECStore>, bucket: &str) -> Result<()> {
+    let meta_path = format!("{BUCKET_META_PREFIX}{SLASH_SEPARATOR}{bucket}{SLASH_SEPARATOR}{BUCKET_METADATA_FILE}");
+    if migration_target_exists(store.as_ref(), &meta_path).await? {
+        debug!("bucket metadata: {bucket} already exists in RustFS, skip");
+        return Ok(());
+    }
+    let resync_path = format!(
+        "{BUCKET_META_PREFIX}{SLASH_SEPARATOR}{bucket}{SLASH_SEPARATOR}{REPLICATION_META_DIR}{SLASH_SEPARATOR}{RESYNC_META_FILE}"
+    );
+    let mut records = Vec::with_capacity(2);
+    for (path, label) in [
+        (resync_path, "bucket replication resync"),
+        (meta_path.clone(), "bucket metadata"),
+    ] {
+        if let Some(data) = read_legacy_bucket_record(store.as_ref(), &path).await? {
+            records.push((path, label, data));
+        }
+    }
+    if records.is_empty() {
         return Ok(());
     }
 
+    // Other nodes may already serve requests while this one starts. Hold the
+    // locks that bucket creation, deletion and configuration writers take
+    // across every record, so the bucket cannot be deleted and recreated
+    // between them, and write only while it exists without native metadata.
+    let lifecycle_guard = store.acquire_bucket_lifecycle_read_lock(bucket).await?;
+    let transaction_guard = await_bucket_namespace_operation(
+        Some(&lifecycle_guard),
+        bucket,
+        "bucket metadata migration transaction acquisition",
+        acquire_transaction_lock_for_store(store.clone(), bucket, "bucket_metadata_migration"),
+    )
+    .await
+    .map_err(|err| migration_lock_error(err, &lifecycle_guard, None, bucket, &meta_path))?;
+    // Startup listed this bucket at read quorum; recheck at the same quorum so
+    // a set with half its drives offline still migrates.
+    match store.check_bucket_presence_at_read_quorum(bucket).await {
+        Ok(()) => {}
+        Err(err) if is_err_strict_volume_not_found(&err) || is_err_strict_not_found(&err) => {
+            debug!("bucket metadata: {bucket} skipped: the bucket was deleted");
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    }
+    if migration_target_exists(store.as_ref(), &meta_path).await? {
+        debug!("bucket metadata: {bucket} was written by another writer, skip");
+        return Ok(());
+    }
+
+    // Live writers such as the resync status saver serialize on the record's
+    // object lock and its preconditions, not on the bucket locks. Create the
+    // record under that lock and only if it is still absent, as they do.
+    let mut opts = ObjectOptions {
+        max_parity: true,
+        http_preconditions: Some(HTTPPreconditions {
+            if_none_match: Some("*".to_owned()),
+            ..Default::default()
+        }),
+        write_completion: WriteCompletion::TailDrained,
+        ..Default::default()
+    };
+    // The commit fences on both guards, so a loss during a write fails it.
+    opts.add_bucket_lifecycle_lock_guard(&lifecycle_guard);
+    opts.add_namespace_lock_guard(&transaction_guard);
+    for (path, label, data) in records {
+        #[cfg(test)]
+        pause_record_write(&path).await;
+        if lifecycle_guard.is_lock_lost() || transaction_guard.is_lock_lost() {
+            return Err(migration_locks_lost(bucket, &path));
+        }
+        match store
+            .put_object(RUSTFS_META_BUCKET, &path, &mut PutObjReader::from_vec(data), &opts)
+            .await
+        {
+            Ok(_) => info!("Migrated {label}: {bucket}"),
+            Err(Error::PreconditionFailed) => debug!("{label}: {bucket} was written by another writer, skip"),
+            Err(err) => {
+                let err = migration_lock_error(err, &lifecycle_guard, Some(&transaction_guard), bucket, &path);
+                return Err(migration_write_error(err, &path));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+struct RecordWritePause {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+static RECORD_WRITE_PAUSES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, RecordWritePause>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Parks the next import of `path` after its checks, right before its write.
+#[cfg(test)]
+fn pause_next_record_write(path: &str) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    RECORD_WRITE_PAUSES.lock().expect("record write pause mutex").insert(
+        path.to_owned(),
+        RecordWritePause {
+            entered: entered_tx,
+            release: release_rx,
+        },
+    );
+    (entered_rx, release_tx)
+}
+
+#[cfg(test)]
+async fn pause_record_write(path: &str) {
+    let pause = RECORD_WRITE_PAUSES.lock().expect("record write pause mutex").remove(path);
+    if let Some(pause) = pause {
+        let _ = pause.entered.send(());
+        let _ = pause.release.await;
+    }
+}
+
+/// Reads and normalizes one legacy bucket record; `None` when it is absent.
+async fn read_legacy_bucket_record(store: &ECStore, path: &str) -> Result<Option<Vec<u8>>> {
+    let opts = ObjectOptions {
+        no_lock: true,
+        ..Default::default()
+    };
     let mut rd = match store
-        .get_object_reader(MIGRATING_META_BUCKET, path, None, headers.clone(), opts)
+        .get_object_reader(MIGRATING_META_BUCKET, path, None, HeaderMap::new(), &opts)
         .await
     {
         Ok(r) => r,
         // Ordinary RustFS deployments have no legacy bucket, and optional
         // legacy settings (such as replication resync) may not exist.
-        Err(err) if is_err_strict_not_found(&err) || is_err_strict_volume_not_found(&err) => return Ok(()),
+        Err(err) if is_err_strict_not_found(&err) || is_err_strict_volume_not_found(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
 
@@ -348,49 +455,7 @@ async fn migrate_one_if_missing(
     let data = normalize_bucket_meta_blob(path, &data)
         .map_err(|_| MigrationMetadataError::Incompatible(path.to_owned()))?
         .unwrap_or(data);
-
-    // Other nodes may already serve requests while this one starts. Write under
-    // the locks that bucket creation, deletion and configuration writers hold,
-    // and only while the bucket exists and its record is still missing.
-    let lifecycle_guard = store.acquire_bucket_lifecycle_read_lock(bucket).await?;
-    let transaction_guard = await_bucket_namespace_operation(
-        Some(&lifecycle_guard),
-        bucket,
-        "bucket metadata migration transaction acquisition",
-        acquire_transaction_lock_for_store(store.clone(), bucket, "bucket_metadata_migration"),
-    )
-    .await
-    .map_err(|err| migration_lock_error(err, &lifecycle_guard, None, bucket, path))?;
-    // Startup listed this bucket at read quorum; recheck at the same quorum so
-    // a set with half its drives offline still migrates.
-    match store.check_bucket_presence_at_read_quorum(bucket).await {
-        Ok(()) => {}
-        Err(err) if is_err_strict_volume_not_found(&err) || is_err_strict_not_found(&err) => {
-            debug!("{label} skipped: the bucket was deleted");
-            return Ok(());
-        }
-        Err(err) => return Err(err),
-    }
-    if migration_target_exists(store.as_ref(), path).await? {
-        debug!("{label} was written by another writer, skip");
-        return Ok(());
-    }
-    if lifecycle_guard.is_lock_lost() || transaction_guard.is_lock_lost() {
-        return Err(migration_locks_lost(bucket, path));
-    }
-
-    // The commit fences on both guards, so a loss during the write fails it.
-    let mut opts = opts.clone();
-    opts.add_bucket_lifecycle_lock_guard(&lifecycle_guard);
-    opts.add_namespace_lock_guard(&transaction_guard);
-    let mut put_data = PutObjReader::from_vec(data);
-    store
-        .put_object(RUSTFS_META_BUCKET, path, &mut put_data, &opts)
-        .await
-        .map_err(|err| migration_lock_error(err, &lifecycle_guard, Some(&transaction_guard), bucket, path))
-        .map_err(|err| migration_write_error(err, path))?;
-    info!("Migrated {label}");
-    Ok(())
+    Ok(Some(data))
 }
 
 /// A lost migration lock is transient: startup retries
@@ -841,8 +906,9 @@ mod tests {
             .await
             .expect("seed .minio.sys bucket metadata");
 
-        // A partial import must report failure, even if the main bucket
-        // metadata copied successfully before an incompatible resync record.
+        // An incompatible resync record fails the import before any record is
+        // written: `.metadata.bin` completes the import, so a copy of it alone
+        // would keep a later start from importing the resync record.
         let resync_path = format!("{BUCKET_META_PREFIX}/interop/.replication/resync.bin");
         ecstore
             .put_object(
@@ -856,6 +922,12 @@ mod tests {
         assert!(
             super::try_migrate_bucket_metadata(ecstore.clone()).await.is_err(),
             "incompatible native metadata must not be reported as a completed migration"
+        );
+        assert!(
+            !super::migration_target_exists(ecstore.as_ref(), &meta_path)
+                .await
+                .expect("probe native record"),
+            "a failed import must not publish the bucket metadata"
         );
         ecstore
             .delete_object(MIGRATING_META_BUCKET, &resync_path, ObjectOptions::default())
@@ -1130,6 +1202,326 @@ mod tests {
                 .await
                 .expect("probe native record"),
             "migration must write the record of a bucket present at read quorum"
+        );
+
+        tokio::fs::remove_dir_all(&base).await.ok();
+    }
+
+    const RESYNC_TARGET_ARN: &str = "arn:replication::1:dest";
+
+    fn resync_record(resync_id: &str) -> Vec<u8> {
+        let mut status = BucketReplicationResyncStatus::new();
+        status.targets_map = HashMap::from([(
+            RESYNC_TARGET_ARN.to_string(),
+            TargetReplicationResyncStatus {
+                resync_id: resync_id.to_string(),
+                resync_status: ResyncStatusType::ResyncStarted,
+                ..Default::default()
+            },
+        )]);
+        ReplicationMigrationBridge::encode_resync_status(&status).expect("encode resync record")
+    }
+
+    /// Seeds a legacy replication resync record whose target carries `resync_id`.
+    async fn seed_legacy_resync(ecstore: &std::sync::Arc<crate::store::ECStore>, bucket: &str, resync_id: &str) -> String {
+        use crate::disk::{BUCKET_META_PREFIX, MIGRATING_META_BUCKET};
+        use crate::object_api::{ObjectOptions, PutObjReader};
+        use crate::storage_api_contracts::object::ObjectIO;
+        let path = format!("{BUCKET_META_PREFIX}/{bucket}/.replication/resync.bin");
+        ecstore
+            .put_object(
+                MIGRATING_META_BUCKET,
+                &path,
+                &mut PutObjReader::from_vec(resync_record(resync_id)),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("seed .minio.sys resync record");
+        path
+    }
+
+    /// Live `resync.bin` writers serialize only on the record's object lock
+    /// and preconditions. A resync status update that publishes the record
+    /// after the migration's checks, before its write, must be kept.
+    #[tokio::test]
+    async fn minio_metadata_migration_keeps_a_resync_record_published_after_its_checks() {
+        use crate::bucket::replication::update_resync_status_cas;
+        use crate::config::com::read_config;
+        let (base, disk_paths, ecstore) = minio_migration_store().await;
+        let bucket = "resync-published";
+        let meta_path = seed_legacy_only_bucket(&ecstore, &disk_paths, bucket).await;
+        let resync_path = seed_legacy_resync(&ecstore, bucket, "legacy-run").await;
+
+        let (entered, release) = super::pause_next_record_write(&resync_path);
+        let buckets = vec![bucket.to_owned()];
+        let migration_store = ecstore.clone();
+        let migration =
+            tokio::spawn(async move { super::try_migrate_bucket_metadata_for_buckets(migration_store, &buckets).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+            .await
+            .expect("migration reaches the resync write")
+            .expect("migration pause");
+
+        let (_, wrote) = update_resync_status_cas(bucket, ecstore.clone(), |status| {
+            status.targets_map.insert(
+                RESYNC_TARGET_ARN.to_string(),
+                TargetReplicationResyncStatus {
+                    resync_id: "live-run".to_string(),
+                    resync_status: ResyncStatusType::ResyncStarted,
+                    ..Default::default()
+                },
+            );
+            Ok(true)
+        })
+        .await
+        .expect("live resync status update");
+        assert!(wrote, "the live update publishes the record");
+
+        release.send(()).expect("release the migration");
+        tokio::time::timeout(std::time::Duration::from_secs(10), migration)
+            .await
+            .expect("migration finishes")
+            .expect("migration task")
+            .expect("migration keeps the live record");
+
+        let native = read_config(ecstore.clone(), &resync_path)
+            .await
+            .expect("read native resync record");
+        let native = ReplicationMigrationBridge::decode_resync_status(&native).expect("decode native resync record");
+        assert_eq!(
+            native.targets_map[RESYNC_TARGET_ARN].resync_id, "live-run",
+            "migration must not overwrite the live resync record"
+        );
+        assert!(
+            super::migration_target_exists(ecstore.as_ref(), &meta_path)
+                .await
+                .expect("probe native record"),
+            "the bucket metadata is still imported"
+        );
+
+        tokio::fs::remove_dir_all(&base).await.ok();
+    }
+
+    /// The migration's create-only write must run under the record's object
+    /// lock, so it waits for a writer that holds it and keeps its record.
+    #[tokio::test]
+    async fn minio_metadata_migration_writes_resync_under_its_object_lock() {
+        use crate::config::com::{read_config, save_config_no_lock, with_config_object_write_lock};
+        let (base, disk_paths, ecstore) = minio_migration_store().await;
+        let bucket = "resync-live";
+        let meta_path = seed_legacy_only_bucket(&ecstore, &disk_paths, bucket).await;
+        let resync_path = seed_legacy_resync(&ecstore, bucket, "legacy-run").await;
+
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let (publish_tx, publish_rx) = tokio::sync::oneshot::channel::<()>();
+        let writer_store = ecstore.clone();
+        let writer_path = resync_path.clone();
+        let writer = tokio::spawn(with_config_object_write_lock(
+            ecstore.clone(),
+            resync_path.clone(),
+            move |guard| async move {
+                held_tx.send(()).expect("report the held record lock");
+                publish_rx.await.expect("publish signal");
+                save_config_no_lock(writer_store, &writer_path, resync_record("live-run"), &guard).await
+            },
+        ));
+        held_rx.await.expect("live writer holds the resync record lock");
+
+        let buckets = vec![bucket.to_owned()];
+        let migration_store = ecstore.clone();
+        let mut migration =
+            tokio::spawn(async move { super::try_migrate_bucket_metadata_for_buckets(migration_store, &buckets).await });
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut migration).await;
+        assert!(
+            early.is_err(),
+            "migration must wait for the live writer's record lock, finished with {early:?}"
+        );
+
+        publish_tx.send(()).expect("release the live writer");
+        writer
+            .await
+            .expect("live writer task")
+            .expect("live writer lock")
+            .expect("live writer publishes its record");
+        tokio::time::timeout(std::time::Duration::from_secs(10), migration)
+            .await
+            .expect("migration finishes after the live writer")
+            .expect("migration task")
+            .expect("migration keeps the live record");
+
+        let native = read_config(ecstore.clone(), &resync_path)
+            .await
+            .expect("read native resync record");
+        let native = ReplicationMigrationBridge::decode_resync_status(&native).expect("decode native resync record");
+        assert_eq!(
+            native.targets_map[RESYNC_TARGET_ARN].resync_id, "live-run",
+            "migration must not overwrite the live writer's resync record"
+        );
+        assert!(
+            super::migration_target_exists(ecstore.as_ref(), &meta_path)
+                .await
+                .expect("probe native record"),
+            "the bucket metadata is still imported"
+        );
+
+        tokio::fs::remove_dir_all(&base).await.ok();
+    }
+
+    /// DeleteBucket followed by CreateBucket must not interleave with the
+    /// import: the new bucket must never receive the old bucket's legacy
+    /// resync record, neither from this migration nor from a later start.
+    #[tokio::test]
+    async fn minio_metadata_migration_does_not_resurrect_resync_into_a_recreated_bucket() {
+        use super::acquire_transaction_lock_for_store;
+        use crate::config::com::read_config;
+        use crate::storage_api_contracts::bucket::{BucketOperations, DeleteBucketOptions, MakeBucketOptions};
+        let legacy_metadata = decode_hex(include_str!("../../tests/fixtures/minio/bucket_metadata.blob.hex"));
+        let (base, disk_paths, ecstore) = minio_migration_store().await;
+        let bucket = "resync-recreated";
+        let meta_path = seed_legacy_only_bucket(&ecstore, &disk_paths, bucket).await;
+        let resync_path = seed_legacy_resync(&ecstore, bucket, "legacy-run").await;
+
+        // Park the migration on a configuration writer while it holds the
+        // bucket lifecycle reader.
+        let config_writer = acquire_transaction_lock_for_store(ecstore.clone(), bucket, "test_bucket_metadata_writer")
+            .await
+            .expect("bucket metadata writer");
+        let buckets = vec![bucket.to_owned()];
+        let migration_store = ecstore.clone();
+        let mut migration =
+            tokio::spawn(async move { super::try_migrate_bucket_metadata_for_buckets(migration_store, &buckets).await });
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut migration).await;
+        assert!(
+            early.is_err(),
+            "migration must wait for the bucket metadata writer, finished with {early:?}"
+        );
+
+        // DeleteBucket and CreateBucket under one bucket lifecycle writer.
+        let recreate_store = ecstore.clone();
+        let mut recreate = tokio::spawn(async move {
+            let _lifecycle = recreate_store.acquire_bucket_lifecycle_write_lock(bucket).await?;
+            recreate_store
+                .delete_bucket(
+                    bucket,
+                    &DeleteBucketOptions {
+                        no_lock: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            recreate_store
+                .make_bucket(
+                    bucket,
+                    &MakeBucketOptions {
+                        no_lock: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+        });
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut recreate).await;
+        assert!(
+            early.is_err(),
+            "the bucket cannot be recreated while the migration holds it, finished with {early:?}"
+        );
+
+        drop(config_writer);
+        tokio::time::timeout(std::time::Duration::from_secs(10), migration)
+            .await
+            .expect("migration finishes after the writer")
+            .expect("migration task")
+            .expect("migration imports the bucket");
+        tokio::time::timeout(std::time::Duration::from_secs(10), recreate)
+            .await
+            .expect("recreation finishes after the migration")
+            .expect("recreation task")
+            .expect("delete and recreate the bucket");
+
+        let recreated = read_config(ecstore.clone(), &meta_path)
+            .await
+            .expect("the recreated bucket has native metadata");
+        assert_ne!(recreated, legacy_metadata, "the recreated bucket keeps its own metadata");
+        assert!(
+            !super::migration_target_exists(ecstore.as_ref(), &resync_path)
+                .await
+                .expect("probe native resync record"),
+            "the recreated bucket must not receive the legacy resync record"
+        );
+
+        // A later start finds the legacy records again.
+        super::try_migrate_bucket_metadata_for_buckets(ecstore.clone(), &[bucket.to_owned()])
+            .await
+            .expect("a later migration skips the recreated bucket");
+        assert!(
+            !super::migration_target_exists(ecstore.as_ref(), &resync_path)
+                .await
+                .expect("probe native resync record"),
+            "a later start must not import the legacy resync record into the recreated bucket"
+        );
+
+        tokio::fs::remove_dir_all(&base).await.ok();
+    }
+
+    /// `.metadata.bin` completes the import, so it must stay unpublished
+    /// when the resync record cannot be written; the next start then imports
+    /// both records.
+    #[tokio::test]
+    async fn minio_metadata_migration_completes_an_interrupted_import_on_the_next_start() {
+        use crate::config::com::read_config;
+        use crate::disk::{BUCKET_META_PREFIX, RUSTFS_META_BUCKET};
+        let (base, disk_paths, ecstore) = minio_migration_store().await;
+        let bucket = "resync-interrupted";
+        let meta_path = seed_legacy_only_bucket(&ecstore, &disk_paths, bucket).await;
+        let resync_path = seed_legacy_resync(&ecstore, bucket, "legacy-run").await;
+
+        // A regular file where the resync record's directory belongs fails its write.
+        let blockers: Vec<_> = disk_paths
+            .iter()
+            .map(|disk| {
+                disk.join(RUSTFS_META_BUCKET)
+                    .join(BUCKET_META_PREFIX)
+                    .join(bucket)
+                    .join(".replication")
+            })
+            .collect();
+        for blocker in &blockers {
+            tokio::fs::create_dir_all(blocker.parent().expect("record directory"))
+                .await
+                .expect("create the bucket record directory");
+            tokio::fs::write(blocker, b"blocker").await.expect("block the resync record");
+        }
+        assert!(
+            super::try_migrate_bucket_metadata_for_buckets(ecstore.clone(), &[bucket.to_owned()])
+                .await
+                .is_err(),
+            "a failed resync write must fail the import"
+        );
+        assert!(
+            !super::migration_target_exists(ecstore.as_ref(), &meta_path)
+                .await
+                .expect("probe native record"),
+            "the bucket metadata must stay unpublished until the resync record is imported"
+        );
+
+        for blocker in &blockers {
+            tokio::fs::remove_file(blocker).await.expect("unblock the resync record");
+        }
+        super::try_migrate_bucket_metadata_for_buckets(ecstore.clone(), &[bucket.to_owned()])
+            .await
+            .expect("the next start completes the import");
+        assert!(
+            super::migration_target_exists(ecstore.as_ref(), &meta_path)
+                .await
+                .expect("probe native record"),
+            "the next start imports the bucket metadata"
+        );
+        let native = read_config(ecstore.clone(), &resync_path)
+            .await
+            .expect("read native resync record");
+        let native = ReplicationMigrationBridge::decode_resync_status(&native).expect("decode native resync record");
+        assert_eq!(
+            native.targets_map[RESYNC_TARGET_ARN].resync_id, "legacy-run",
+            "the next start imports the legacy resync record"
         );
 
         tokio::fs::remove_dir_all(&base).await.ok();
