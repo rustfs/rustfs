@@ -305,7 +305,9 @@ pub(crate) fn generate_exact_serialized_size_record(
 /// Computes a deterministic SHA-256 hex digest of a generated dataset's wire JSON array
 /// so Rust and Python runners can prove identical test input generation.
 pub(crate) fn dataset_wire_sha256(records: &[GeneratedVectorRecord]) -> String {
-    let payload = Value::Array(records.iter().map(GeneratedVectorRecord::to_wire_json).collect());
+    let mut payload = Value::Array(records.iter().map(GeneratedVectorRecord::to_wire_json).collect());
+    // Match Python's sort_keys=True even when the workspace enables serde_json/preserve_order.
+    payload.sort_all_objects();
     let canonical = serde_json::to_vec(&payload).expect("canonical JSON");
     hex_simd::encode_to_string(Sha256::digest(&canonical), hex_simd::AsciiCase::Lower)
 }
