@@ -41,6 +41,9 @@ const EVENT_SERVER_CONFIG_SANITIZED: &str = "server_config_sanitized";
 const EVENT_SERVER_STARTING: &str = "server_starting";
 const EVENT_ACTION_CREDENTIALS_INITIALIZED: &str = "action_credentials_initialized";
 const EVENT_ACTION_CREDENTIALS_INITIALIZATION_FAILED: &str = "action_credentials_initialization_failed";
+const EVENT_RPC_SECRET_FILE_LOADED: &str = "rpc_secret_file_loaded";
+const EVENT_RPC_SECRET_ENV_IGNORED: &str = "rpc_secret_env_ignored";
+const EVENT_RPC_SECRET_FILE_REJECTED: &str = "rpc_secret_file_rejected";
 const DEFAULT_CREDENTIALS_WARNING_MESSAGE: &str = "Detected default root credentials; set RUSTFS_ACCESS_KEY and RUSTFS_SECRET_KEY to non-default values for production deployments";
 
 pub(crate) struct StartupListenContext {
@@ -137,6 +140,9 @@ pub(crate) async fn init_startup_listen_context(
         "Starting RustFS server"
     );
 
+    // Before the root credentials are published: a rejected RPC secret file
+    // stops the start with no credentials published and no RPC secret stored.
+    init_startup_rpc_secrets()?;
     init_startup_action_credentials(config)?;
     startup_runtime_sources::publish_server_port(server_port);
     startup_runtime_sources::publish_server_addr(&config.address).await;
@@ -232,6 +238,10 @@ pub(crate) async fn init_embedded_startup_listen_context(
              Use `find_available_port()` to obtain a free port.",
         ));
     }
+
+    // Before the root credentials are published: a rejected RPC secret file
+    // stops the start with no credentials published and no RPC secret stored.
+    init_startup_rpc_secrets()?;
 
     // Embedded startup tolerates already-initialized credentials so multiple
     // servers can coexist (backlog#1052 S5). Per-server dispatch owns the
@@ -372,6 +382,61 @@ fn init_startup_action_credentials(config: &Config) -> Result<()> {
     }
 }
 
+/// Load the RPC secrets from the RPC secret file when one is configured.
+///
+/// A configured file that cannot be used stops the start in every topology.
+/// There is no fallback to `RUSTFS_RPC_SECRET` or to the secret derived from
+/// the root credentials: this server would sign with a value its peers may
+/// not accept.
+fn init_startup_rpc_secrets() -> Result<()> {
+    match startup_runtime_sources::init_rpc_secrets() {
+        Ok(None) => Ok(()),
+        Ok(Some(loaded)) => {
+            info!(
+                target: "rustfs::main::run",
+                event = EVENT_RPC_SECRET_FILE_LOADED,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_AUTH,
+                path = %loaded.path.display(),
+                accept_only_configured = loaded.accept_only_configured,
+                "Loaded the RPC secrets from the RPC secret file"
+            );
+            if loaded.env_secret_ignored {
+                warn!(
+                    target: "rustfs::main::run",
+                    event = EVENT_RPC_SECRET_ENV_IGNORED,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_AUTH,
+                    "RUSTFS_RPC_SECRET is ignored because RUSTFS_RPC_SECRET_FILE is set"
+                );
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let message = rpc_secret_file_rejected_message(&err);
+            error!(
+                target: "rustfs::main::run",
+                event = EVENT_RPC_SECRET_FILE_REJECTED,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_AUTH,
+                path = %err.path.display(),
+                category = err.error.kind.as_str(),
+                "{message}"
+            );
+            Err(Error::other(message))
+        }
+    }
+}
+
+// The prefix is the one the log-analyzer `rpc-secret-resolution` rule anchors
+// on. The rest names the setting, the path and a category, never file content.
+fn rpc_secret_file_rejected_message(err: &rustfs_credentials::RpcSecretFileLoadError) -> String {
+    format!(
+        "RPC auth secret resolution failed: {}: {err}",
+        rustfs_credentials::RPC_SECRET_FILE_OPERATOR_MESSAGE
+    )
+}
+
 fn s3_http_server_config(config: &Config) -> Config {
     let mut s3_config = config.clone();
     s3_config.console_enable = false;
@@ -442,13 +507,34 @@ fn listener_addresses_overlap(left: SocketAddr, right: SocketAddr) -> bool {
 mod tests {
     use super::{
         DEFAULT_CREDENTIALS_WARNING_MESSAGE, console_http_server_config, find_embedded_available_port,
-        init_startup_listen_context, listener_addresses_overlap, parse_region_list, prepare_embedded_startup_config,
-        s3_http_server_config, validate_console_listener_address,
+        init_embedded_startup_listen_context, init_startup_listen_context, listener_addresses_overlap, parse_region_list,
+        prepare_embedded_startup_config, rpc_secret_file_rejected_message, s3_http_server_config,
+        validate_console_listener_address,
     };
     use crate::config::Config;
     use crate::storage_api::startup::runtime_sources::InstanceContext;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
+
+    #[test]
+    fn rpc_secret_file_rejection_names_the_setting_the_path_and_the_category() {
+        let err = rustfs_credentials::RpcSecretFileLoadError {
+            path: "/etc/rustfs/rpc-secret/rpc-secret.json".into(),
+            error: rustfs_credentials::RpcSecretFileError {
+                kind: rustfs_credentials::RpcSecretFileErrorKind::InvalidSchema,
+                detail: "not an object with the expected fields",
+                field: None,
+                position: None,
+                io_kind: None,
+            },
+        };
+
+        assert_eq!(
+            rpc_secret_file_rejected_message(&err),
+            "RPC auth secret resolution failed: RUSTFS_RPC_SECRET_FILE is set, so the file is the only source of the RPC \
+             secret: RPC secret file /etc/rustfs/rpc-secret/rpc-secret.json rejected: invalid_schema: not an object with the expected fields"
+        );
+    }
 
     #[test]
     fn parse_region_list_takes_first_entry_as_server_region() {
@@ -606,6 +692,75 @@ mod tests {
 
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         assert!(err.to_string().contains("RUSTFS_CONSOLE_ADDRESS"));
+    }
+
+    /// The settings of a start whose RPC secret file does not exist, while
+    /// `RUSTFS_RPC_SECRET` holds a value that a fallback would use.
+    fn missing_rpc_secret_file_settings() -> [(&'static str, Option<std::ffi::OsString>); 2] {
+        let missing = std::env::temp_dir().join(format!("rustfs-absent-rpc-secret-{}.json", std::process::id()));
+        [
+            (rustfs_credentials::ENV_RPC_SECRET_FILE, Some(missing.into_os_string())),
+            (rustfs_credentials::ENV_RPC_SECRET, Some("rpc-secret-from-the-environment".into())),
+        ]
+    }
+
+    /// Whether this process already holds an RPC secret. Such a secret keeps
+    /// precedence and the file is then not read. Every test has its own process
+    /// under nextest; in a shared process an earlier test may have set one.
+    /// Call it with the settings above in place: nothing resolves from them.
+    fn rpc_secret_already_resolved() -> bool {
+        rustfs_credentials::try_get_rpc_token().is_ok()
+    }
+
+    fn assert_start_stopped_by_the_rpc_secret_file(err: &std::io::Error) {
+        let message = err.to_string();
+        assert!(
+            message.starts_with("RPC auth secret resolution failed: RUSTFS_RPC_SECRET_FILE is set"),
+            "{message}"
+        );
+        assert!(message.contains("rejected: missing"), "{message}");
+        // Nothing was stored, and the value of `RUSTFS_RPC_SECRET` was not used instead.
+        assert!(rustfs_credentials::try_get_rpc_token().is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn init_startup_listen_context_stops_on_an_unusable_rpc_secret_file() {
+        temp_env::async_with_vars(missing_rpc_secret_file_settings(), async {
+            if rpc_secret_already_resolved() {
+                return;
+            }
+            let config = Config::new("127.0.0.1:9000", vec!["/tmp/rustfs-data".to_string()]);
+            let instance_ctx = Arc::new(InstanceContext::new());
+
+            let err = match init_startup_listen_context(&config, &instance_ctx).await {
+                Ok(_) => panic!("startup must stop when the configured RPC secret file is unusable"),
+                Err(err) => err,
+            };
+
+            assert_start_stopped_by_the_rpc_secret_file(&err);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn init_embedded_startup_listen_context_stops_on_an_unusable_rpc_secret_file() {
+        temp_env::async_with_vars(missing_rpc_secret_file_settings(), async {
+            if rpc_secret_already_resolved() {
+                return;
+            }
+            let config = Config::new("127.0.0.1:9000", vec!["/tmp/rustfs-data".to_string()]);
+            let instance_ctx = Arc::new(InstanceContext::new());
+
+            let err = match init_embedded_startup_listen_context(&config, &instance_ctx).await {
+                Ok(_) => panic!("embedded startup must stop when the configured RPC secret file is unusable"),
+                Err(err) => err,
+            };
+
+            assert_start_stopped_by_the_rpc_secret_file(&err);
+        })
+        .await;
     }
 
     #[test]

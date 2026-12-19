@@ -2478,6 +2478,7 @@ async fn tampered_frame_authentication_is_rejected() {
     let reader_auth = FrameAuthenticator {
         request_id,
         secret: "different-secret".to_string(),
+        accept_only_secrets: Vec::new(),
     };
     let (mut writer, reader) = tokio::io::duplex(4096);
     tokio::spawn(async move {
@@ -2498,6 +2499,137 @@ async fn tampered_frame_authentication_is_rejected() {
         .await
         .expect_err("tampered authentication must fail");
     assert!(error.to_string().contains("authentication failed"));
+}
+
+fn frame_authenticator_with_secrets(request_id: Uuid, signing: &str, accept_only: &[&str]) -> FrameAuthenticator {
+    FrameAuthenticator {
+        request_id,
+        secret: signing.to_string(),
+        accept_only_secrets: accept_only.iter().map(ToString::to_string).collect(),
+    }
+}
+
+async fn frame_written_by(writer: &FrameAuthenticator, background: bool) -> Vec<u8> {
+    let frame = RemoteScannerFrame::progress(RemoteScannerProgress::default());
+    let mut bytes = Vec::new();
+    if background {
+        let owner = EcstoreBackgroundMemoryBudget::new();
+        owner.set_sampled_limit(64 * 1024, Duration::from_secs(30));
+        write_background_frame(&mut bytes, writer, &mut 0, &frame, &owner)
+            .await
+            .expect("background frame should write");
+    } else {
+        write_frame(&mut bytes, writer, &mut 0, &frame)
+            .await
+            .expect("frame should write");
+    }
+    bytes
+}
+
+async fn frame_read_by(reader: &FrameAuthenticator, bytes: Vec<u8>) -> std::io::Result<RemoteScannerFrame> {
+    read_frame(&mut Cursor::new(bytes), reader, &mut 0, None).await
+}
+
+#[tokio::test]
+async fn frame_authentication_accepts_signing_and_accept_only_secrets() {
+    const SIGNING: &str = "rotation-signing-secret";
+    const ACCEPT_ONLY: &str = "rotation-accept-only-secret";
+    const UNRELATED: &str = "rotation-unrelated-secret";
+    let request_id = Uuid::new_v4();
+    let node = |signing: &str, accept_only: &[&str]| frame_authenticator_with_secrets(request_id, signing, accept_only);
+    let rotating = node(SIGNING, &[ACCEPT_ONLY]);
+    let single = node(SIGNING, &[]);
+
+    for background in [false, true] {
+        frame_read_by(&rotating, frame_written_by(&node(SIGNING, &[]), background).await)
+            .await
+            .expect("the reader's signing secret must be accepted");
+        frame_read_by(&rotating, frame_written_by(&node(ACCEPT_ONLY, &[]), background).await)
+            .await
+            .expect("the reader's accept-only secret must be accepted");
+        frame_read_by(&single, frame_written_by(&rotating, background).await)
+            .await
+            .expect("a node must sign with its signing secret");
+
+        let rejected = [
+            frame_read_by(&rotating, frame_written_by(&node(UNRELATED, &[]), background).await).await,
+            frame_read_by(&single, frame_written_by(&node(ACCEPT_ONLY, &[]), background).await).await,
+            // A node never signs with its accept-only secret.
+            frame_read_by(&node(ACCEPT_ONLY, &[]), frame_written_by(&rotating, background).await).await,
+            // An accepted secret does not relax the binding to the request.
+            frame_read_by(
+                &frame_authenticator_with_secrets(Uuid::new_v4(), SIGNING, &[ACCEPT_ONLY]),
+                frame_written_by(&node(ACCEPT_ONLY, &[]), background).await,
+            )
+            .await,
+        ];
+        for result in rejected {
+            let error = result.expect_err("a frame under an unaccepted secret or request must be rejected");
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert_eq!(error.to_string(), "remote namespace scanner frame authentication failed");
+        }
+    }
+}
+
+#[test]
+fn frame_authenticator_copies_the_rpc_verification_secrets() {
+    let _ = rustfs_credentials::set_global_rpc_secret("remote-scanner-sender-test-secret".to_string());
+    let secrets = rustfs_credentials::try_get_rpc_verification_tokens().expect("RPC verification secrets");
+    let authenticator = FrameAuthenticator::from_rpc_secret(Uuid::new_v4()).expect("frame authenticator");
+
+    assert_eq!(authenticator.secret, rustfs_credentials::try_get_rpc_token().expect("RPC signing secret"));
+    assert_eq!(authenticator.secret, secrets[0]);
+    assert_eq!(authenticator.accept_only_secrets, secrets[1..]);
+}
+
+#[test]
+fn frame_authenticator_signs_with_the_first_secret_and_accepts_the_rest() {
+    let request_id = Uuid::new_v4();
+    let authenticator = FrameAuthenticator::from_verification_secrets(
+        request_id,
+        vec!["frame-signing-secret".to_string(), "frame-accept-only-secret".to_string()],
+    )
+    .expect("frame authenticator");
+    assert_eq!(authenticator.secret, "frame-signing-secret");
+    assert_eq!(authenticator.accept_only_secrets, ["frame-accept-only-secret"]);
+
+    // A frame from a peer that signs with this side's accept-only secret verifies.
+    let peer = FrameAuthenticator::from_verification_secrets(request_id, vec!["frame-accept-only-secret".to_string()])
+        .expect("peer frame authenticator");
+    let signature = peer.sign(0, b"payload").expect("signature");
+    authenticator
+        .verify(0, b"payload", &signature)
+        .expect("a frame signed with the accept-only secret must verify");
+
+    assert!(FrameAuthenticator::from_verification_secrets(request_id, Vec::new()).is_err());
+}
+
+/// The same copy, through the process-wide secrets loaded from an RPC secret file.
+#[test]
+#[serial_test::serial]
+fn frame_authenticator_copies_the_accept_only_secret_of_the_rpc_secret_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("rpc-secret.json");
+    std::fs::write(
+        &path,
+        r#"{"version":1,"signing":"file-signing-secret","accept_only":"file-accept-only-secret"}"#,
+    )
+    .expect("write the RPC secret file");
+
+    temp_env::with_var(rustfs_credentials::ENV_RPC_SECRET_FILE, Some(&path), || {
+        // The RPC secrets are set once per process. Every test has its own process under
+        // nextest; in a shared process an earlier test may have set a secret, which keeps
+        // precedence, and the file is then not loaded.
+        if rustfs_credentials::init_rpc_secrets()
+            .expect("valid RPC secret file")
+            .is_none()
+        {
+            return;
+        }
+        let authenticator = FrameAuthenticator::from_rpc_secret(Uuid::new_v4()).expect("frame authenticator");
+        assert_eq!(authenticator.secret, "file-signing-secret");
+        assert_eq!(authenticator.accept_only_secrets, ["file-accept-only-secret"]);
+    });
 }
 
 #[tokio::test]
