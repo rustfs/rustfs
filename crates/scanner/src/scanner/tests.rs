@@ -6191,6 +6191,7 @@ async fn scanner_usage_state_reset_publishes_fenced_bootstrap_marker() {
 
 #[tokio::test]
 async fn scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted_backup() {
+    let mut evidence_cases = Vec::new();
     for backup_epoch in [7_u64, 8_u64] {
         let (_temp_dir, store) = setup_scanner_cycle_store().await;
         let cycle = CurrentCycle {
@@ -6260,11 +6261,33 @@ async fn scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted
             .expect("reset marker should remain");
         let usage = serde_json::from_slice::<DataUsageInfo>(&usage).expect("reset marker should decode");
         assert_eq!(usage.scanner_epoch, Some(expected_epoch));
-        assert!(matches!(
-            read_config(store.clone(), backup_path.as_str()).await,
-            Err(EcstoreError::ConfigNotFound)
-        ));
+        let backup_removed = matches!(read_config(store.clone(), backup_path.as_str()).await, Err(EcstoreError::ConfigNotFound));
+        assert!(backup_removed, "reset must remove the persisted backup slot");
+        assert!(result.leader_epoch > backup_epoch, "reset must fence an epoch above the backup");
+        evidence_cases.push(serde_json::json!({
+            "backup_epoch": backup_epoch,
+            "leader_epoch": result.leader_epoch,
+            "next_cycle": result.next_cycle,
+            "reset_above_backup": result.leader_epoch > backup_epoch,
+            "backup_removed": backup_removed,
+            "usage_state": "bootstrap-pending",
+            "startup_floor_epoch": floor.leader_epoch,
+            "reset_paths": result.reset_paths,
+        }));
     }
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({
+            "case_id": "USAGE-25",
+            "assertion_id": "USAGE-25-A01",
+            "status": "PASS",
+            "evidence": {"cases": evidence_cases}
+        })
+    );
+    println!(
+        "usage_cleanup: {}",
+        serde_json::json!({"case_id": "USAGE-25", "status": "PASS", "scope": "process-local"})
+    );
 }
 
 #[tokio::test]
