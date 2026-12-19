@@ -101,6 +101,9 @@ pub(crate) trait VectorRequestAccess: Send + Sync {
     /// The committed descriptor remains discoverable if the local queue cannot accept the request.
     fn schedule_text_build(&self, _entry: &VectorCatalogEntry, _checkpoint: (Uuid, u64)) {}
 
+    /// Notify background maintenance after `DeleteIndex` commits; startup and periodic sweeps recover overflows.
+    fn schedule_deleted_index(&self, _entry: &VectorCatalogEntry) {}
+
     fn pagination_principal(&self) -> Result<[u8; 32], VectorServiceError>;
 
     fn pagination_now(&self) -> i64 {
@@ -570,6 +573,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             self.catalog
                 .delete_vector_index_with_guard(&guard, &entry, new_commit_id()?)
                 .await?;
+            context.schedule_deleted_index(&entry);
             drop(managed);
             Ok(())
         })

@@ -31,6 +31,8 @@ const JOIN_OBSERVATION_WINDOW: Duration = Duration::from_millis(100);
 mod deleted_observation;
 #[path = "quota_observation.rs"]
 mod quota_observation;
+#[cfg(test)]
+pub(super) use quota_observation::observed_bucket_accounted_usage;
 #[path = "sdk_observer.rs"]
 mod sdk_observer;
 

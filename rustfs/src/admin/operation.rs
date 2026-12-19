@@ -131,6 +131,7 @@ impl AdminRequest {
 #[derive(Debug)]
 pub struct AdminResponse {
     status: StatusCode,
+    oidc_redirect: bool,
     headers: HeaderMap,
     body: Body,
 }
@@ -139,6 +140,7 @@ impl AdminResponse {
     pub(crate) fn new(status: StatusCode, body: Body) -> Self {
         Self {
             status,
+            oidc_redirect: false,
             headers: HeaderMap::new(),
             body,
         }
@@ -148,6 +150,23 @@ impl AdminResponse {
         let mut response = Self::new(status, body);
         response.headers = headers;
         response
+    }
+
+    pub(crate) fn oidc_redirect(location: http::HeaderValue, state_cookie: http::HeaderValue) -> Self {
+        let mut response = Self::new(StatusCode::FOUND, Body::empty());
+        response.headers.insert(http::header::LOCATION, location);
+        response.headers.insert(http::header::SET_COOKIE, state_cookie);
+        response.oidc_redirect = true;
+        response
+    }
+
+    /// Only a redirect built by RustFS can supply a browser cookie to the admin encoder.
+    pub(crate) fn oidc_state_cookie(&self) -> Option<&http::HeaderValue> {
+        if self.oidc_redirect {
+            self.headers.get(http::header::SET_COOKIE)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn into_parts(self) -> (StatusCode, HeaderMap, Body) {

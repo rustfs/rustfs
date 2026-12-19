@@ -84,6 +84,59 @@ fn host_with_router(mut router: S3Router<AdminOperation>) -> GatewayStack {
     super::super::control_plane::assemble(assembly, iam, root().source(), Arc::new(router)).expect("the host assembles")
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn only_oidc_redirects_set_and_clear_the_browser_state_cookie() {
+    const AUTHORIZE: &str = "/rustfs/admin/v3/oidc/authorize/default";
+    const CALLBACK: &str = "/rustfs/admin/v3/oidc/callback/default";
+    const SET: &str =
+        "rustfs_oidc_state=abc; Path=/rustfs/admin/v3/oidc/callback/default; Max-Age=300; HttpOnly; SameSite=Lax; Secure";
+    const CLEAR: &str =
+        "rustfs_oidc_state=; Path=/rustfs/admin/v3/oidc/callback/default; Max-Age=0; HttpOnly; SameSite=Lax; Secure";
+
+    struct Redirect;
+
+    #[async_trait::async_trait]
+    impl OwnedOperation for Redirect {
+        async fn call(&self, req: AdminRequest, _: matchit::Params<'_, '_>) -> rustfs_s3_types::S3Result<AdminResponse> {
+            let location = http::HeaderValue::from_static("/login");
+            let cookie = http::HeaderValue::from_static(if req.uri().path() == CALLBACK { CLEAR } else { SET });
+            if req.uri().path() == "/rustfs/admin/v3/probe" {
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::LOCATION, location);
+                headers.insert(http::header::SET_COOKIE, cookie);
+                return Ok(AdminResponse::with_headers(StatusCode::FOUND, rustfs_s3_types::Body::empty(), headers));
+            }
+            Ok(AdminResponse::oidc_redirect(location, cookie))
+        }
+    }
+
+    let mut router = S3Router::new(false);
+    for path in [AUTHORIZE, CALLBACK, "/rustfs/admin/v3/probe"] {
+        router
+            .insert(Method::GET, path, AdminOperation(&Redirect))
+            .expect("redirect route");
+    }
+    let stack = super::super::control_plane::assemble(
+        assembly(),
+        Arc::new(ScriptedIam { ready: true }),
+        root().source(),
+        Arc::new(router),
+    )
+    .expect("redirect host");
+    for (request, expected) in [
+        (anonymous(Method::GET, AUTHORIZE), Some(SET)),
+        (anonymous(Method::GET, CALLBACK), Some(CLEAR)),
+        (signed(Method::GET, "/rustfs/admin/v3/probe", ""), None),
+    ] {
+        let (status, headers, _) = answer_request(&stack, request).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(headers[http::header::LOCATION], "/login");
+        let cookies: Vec<_> = headers.get_all(http::header::SET_COOKIE).iter().collect();
+        assert_eq!(cookies, expected.into_iter().collect::<Vec<_>>());
+    }
+}
+
 fn signed(method: Method, path: &str, query: &str) -> Request<Empty<Bytes>> {
     signed_request(Signed::Header, method, path, query, ROOT_ACCESS_KEY, ROOT_SECRET_KEY)
 }

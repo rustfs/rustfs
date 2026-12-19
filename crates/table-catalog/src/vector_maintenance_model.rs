@@ -311,9 +311,9 @@ maintenance_record! { VectorMaintenanceExecutionIdentityV1 {
 } }
 
 maintenance_record! { VectorMaintenancePolicyV1 {
-    lease_timeout_seconds: u64,
+    lease_timeout_seconds: u64 => lease_timeout_seconds,
     heartbeat_interval_seconds: u64 => heartbeat_interval_seconds,
-    max_attempts: u16,
+    max_attempts: u16 => max_attempts,
     retry_initial_backoff_seconds: u64,
     retry_max_backoff_seconds: u64,
 } }
@@ -329,7 +329,7 @@ maintenance_record! { VectorMaintenanceHeadV1 {
 
 maintenance_record! { VectorMaintenanceBindingV1 {
     version: u16,
-    retirement_count: u32,
+    retirement_count: u32 => retirement_count,
     retirement_tip: Option<CatalogMetadataRefRecordV1> => retirement_tip,
 } }
 
@@ -376,6 +376,16 @@ impl VectorMaintenanceKind {
             Self::Compaction => &["reserve-fragments", "rewrite"],
             _ => &[],
         }
+    }
+
+    /// Whether this task is periodic performance optimization rather than required cleanup/recovery.
+    pub const fn is_performance_optimization(self) -> bool {
+        matches!(self, Self::AnnBuild | Self::Compaction)
+    }
+
+    /// Whether this task is necessary maintenance that must execute even when optimization is disabled.
+    pub const fn is_necessary_maintenance(self) -> bool {
+        !self.is_performance_optimization()
     }
 }
 

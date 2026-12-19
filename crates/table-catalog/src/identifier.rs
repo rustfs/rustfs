@@ -52,6 +52,84 @@ impl AsRef<str> for CatalogName {
     }
 }
 
+/// Validated S3 Vectors index-name prefix that can match at least one valid index name.
+///
+/// Valid S3 Vectors index names are `3..=63` ASCII bytes matching
+/// `[a-z0-9][a-z0-9-.]{1,61}[a-z0-9]`. Any prefix capable of matching at least one valid
+/// index name is therefore `1..=63` bytes starting with `[a-z0-9]`, containing only
+/// `[a-z0-9-.]`, and ending with `[a-z0-9]` when already 63 bytes long.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorIndexNamePrefix(String);
+
+impl VectorIndexNamePrefix {
+    pub const MAX_LEN: usize = 63;
+
+    pub fn try_new(value: impl Into<String>) -> Option<Self> {
+        let value = value.into();
+        let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+        let bytes = value.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > Self::MAX_LEN
+            || !bytes.first().copied().is_some_and(alphanumeric)
+            || (bytes.len() == Self::MAX_LEN && !bytes.last().copied().is_some_and(alphanumeric))
+            || !bytes.iter().all(|byte| alphanumeric(*byte) || *byte == b'-' || *byte == b'.')
+        {
+            return None;
+        }
+        Some(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn matches(&self, index_name: &str) -> bool {
+        index_name.starts_with(&self.0)
+    }
+
+    /// Computes the exclusive lexicographical upper bound for `format!("{table_entries_prefix}{self}")`.
+    pub fn exclusive_upper_bound_for_object_prefix(&self, table_entries_prefix: &str) -> String {
+        let mut combined = Vec::with_capacity(table_entries_prefix.len() + self.0.len());
+        combined.extend_from_slice(table_entries_prefix.as_bytes());
+        combined.extend_from_slice(self.0.as_bytes());
+        if let Some(last) = combined.last_mut() {
+            *last = last.saturating_add(1);
+        }
+        String::from_utf8(combined).expect("incrementing [a-z0-9-.] remains 7-bit ASCII")
+    }
+}
+
+impl AsRef<str> for VectorIndexNamePrefix {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Validated `ListIndexes` prefix filter passed into Vector Catalog pagination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VectorIndexListPrefix {
+    /// Prefix can match valid S3 Vectors index names and maps directly to an ordered key sub-range.
+    Match(VectorIndexNamePrefix),
+    /// Prefix satisfies protocol length bounds (`1..=63` chars) but cannot match any valid index name.
+    Unmatchable,
+}
+
+impl VectorIndexListPrefix {
+    pub fn from_requested(value: &str) -> TableCatalogStoreResult<Self> {
+        let char_len = value.chars().count();
+        if !(1..=VectorIndexNamePrefix::MAX_LEN).contains(&char_len) {
+            return Err(TableCatalogStoreError::Invalid(format!(
+                "Vector index list prefix length must be between 1 and {}",
+                VectorIndexNamePrefix::MAX_LEN
+            )));
+        }
+        Ok(match VectorIndexNamePrefix::try_new(value) {
+            Some(prefix) => Self::Match(prefix),
+            None => Self::Unmatchable,
+        })
+    }
+}
+
 impl AsRef<str> for IdentifierSegment {
     fn as_ref(&self) -> &str {
         self.as_str()

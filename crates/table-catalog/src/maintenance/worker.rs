@@ -445,7 +445,19 @@ pub enum VectorMaintenanceExecutionError {
 
 impl VectorMaintenanceExecutionError {
     pub(super) fn is_admission_stop(&self) -> bool {
-        matches!(self, Self::Budget(VectorMaintenanceBudgetError::Stopped))
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(err) = current {
+            if matches!(err.downcast_ref::<Self>(), Some(Self::Budget(VectorMaintenanceBudgetError::Stopped)))
+                || matches!(
+                    err.downcast_ref::<VectorMaintenanceBudgetError>(),
+                    Some(VectorMaintenanceBudgetError::Stopped)
+                )
+            {
+                return true;
+            }
+            current = err.source();
+        }
+        false
     }
 
     fn executor_diagnostic(self, heartbeat: Option<Self>) -> Self {
@@ -470,6 +482,9 @@ impl VectorMaintenanceExecutionError {
     }
 
     pub fn category(&self) -> VectorMaintenanceFailureCode {
+        if self.is_admission_stop() {
+            return VectorMaintenanceFailureCode::Interrupted;
+        }
         match self {
             Self::Budget(VectorMaintenanceBudgetError::Stopped) => VectorMaintenanceFailureCode::Interrupted,
             Self::Budget(_) => VectorMaintenanceFailureCode::CapacityExceeded,
@@ -608,6 +623,9 @@ pub enum VectorMaintenanceWorkerResult {
         checkpoint: (Uuid, u64),
         not_before: OffsetDateTime,
         diagnostic: Option<Box<VectorMaintenanceExecutionError>>,
+    },
+    NextTarget {
+        target: Box<super::periodic::VectorMaintenanceQueuedTarget>,
     },
     Finished(VectorMaintenanceJobState),
     Replay(VectorMaintenanceJobState),
@@ -941,13 +959,19 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
             fault_observation::phase(ObservedPhase::Claim);
             let work = match store
                 .claim_vector_maintenance_job(&resource_identity, job_id, condition, worker, Uuid::new_v4())
-                .await?
+                .await
             {
-                VectorMaintenanceClaimOutcome::Acquired(work) => *work,
-                VectorMaintenanceClaimOutcome::Replay(snapshot) => {
+                Ok(VectorMaintenanceClaimOutcome::Acquired(work)) => *work,
+                Ok(VectorMaintenanceClaimOutcome::Replay(snapshot)) => {
                     return Ok(VectorMaintenanceWorkerResult::Replay(*snapshot.job().state()));
                 }
-                VectorMaintenanceClaimOutcome::NotEligible(reason) => return Ok(VectorMaintenanceWorkerResult::Skipped(reason)),
+                Ok(VectorMaintenanceClaimOutcome::NotEligible(reason)) => {
+                    return Ok(VectorMaintenanceWorkerResult::Skipped(reason));
+                }
+                Err(TableCatalogStoreError::Conflict(_)) => {
+                    return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+                }
+                Err(error) => return Err(error.into()),
             };
             can_retry = work.lease().attempt() < work.snapshot().job().policy().max_attempts;
             let is_retry = work.snapshot().job().is_retry_attempt();
@@ -1181,7 +1205,9 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
             Ok(VectorMaintenanceWorkerResult::Replay(_) | VectorMaintenanceWorkerResult::Skipped(_)) => {
                 (VectorMaintenanceTaskOutcome::Skipped, None)
             }
-            Ok(VectorMaintenanceWorkerResult::Prepared) => (VectorMaintenanceTaskOutcome::Completed, None),
+            Ok(VectorMaintenanceWorkerResult::Prepared | VectorMaintenanceWorkerResult::NextTarget { .. }) => {
+                (VectorMaintenanceTaskOutcome::Completed, None)
+            }
             Err(error) => {
                 let reason = unknown_reason.unwrap_or_else(|| error.category());
                 let (out, code) = classify_unfinished_failure(reason, can_retry);
@@ -1263,7 +1289,7 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
                     control.check_admission()?;
                     #[cfg(any(test, feature = "test-support"))]
                     fault_observation::phase(ObservedPhase::Preparation);
-                    executor
+                    match executor
                         .prepare(
                             store.clone(),
                             VectorMaintenancePreparationAction::EnrollCurrent {
@@ -1272,7 +1298,14 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
                             },
                             control.clone(),
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(_))) => {
+                            return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 super::periodic::VectorMaintenancePreparationKind::Deleted => {
                     let update_id = vector_maintenance_enroll_deleted_update_id(&resource_identity, &expected)?;
@@ -1281,7 +1314,7 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
                     control.check_admission()?;
                     #[cfg(any(test, feature = "test-support"))]
                     fault_observation::phase(ObservedPhase::Preparation);
-                    executor
+                    match executor
                         .prepare(
                             store.clone(),
                             VectorMaintenancePreparationAction::EnrollDeleted {
@@ -1291,7 +1324,14 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
                             },
                             control.clone(),
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(_))) => {
+                            return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             }
             Ok(VectorMaintenanceWorkerResult::Prepared)
@@ -1342,17 +1382,38 @@ pub fn execute_vector_maintenance_action<B: TableCatalogObjectBackend>(
             control.check_admission()?;
             source.check_admission(&identity).await?;
             control.check_admission()?;
+            let is_prepare_or_gc = matches!(
+                action,
+                VectorMaintenancePreparationAction::PrepareRecovery { .. } | VectorMaintenancePreparationAction::PrepareGc { .. }
+            );
+            let is_inspection = matches!(action, VectorMaintenancePreparationAction::InspectRetirementRecovery { .. });
             // The fixed preparation executor checks current action-specific permissions and
             // revalidates the exact source/head while holding the real Catalog protections.
             #[cfg(any(test, feature = "test-support"))]
             fault_observation::phase(ObservedPhase::Preparation);
-            executor.prepare(Arc::new(store), action, control).await?;
-            Ok(VectorMaintenanceWorkerResult::Prepared)
+            match executor.prepare(Arc::new(store), action, control).await {
+                Ok(()) => Ok(VectorMaintenanceWorkerResult::Prepared),
+                Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(ref message)))
+                    if is_prepare_or_gc
+                        || (is_inspection
+                            && matches!(
+                                message.as_str(),
+                                "retirement inspection job state or identity changed"
+                                    | "retirement recovery job changed"
+                                    | "retirement recovery observation changed"
+                                    | "retirement recovery conditional update changed"
+                            )) =>
+                {
+                    Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged))
+                }
+                Err(error) => Err(error),
+            }
         }
         .await;
 
         let (outcome, failure_code) = match &result {
-            Ok(_) => (VectorMaintenanceTaskOutcome::Completed, None),
+            Ok(VectorMaintenanceWorkerResult::Prepared) => (VectorMaintenanceTaskOutcome::Completed, None),
+            Ok(_) => (VectorMaintenanceTaskOutcome::Skipped, None),
             Err(error) => {
                 let (out, code) = classify_unfinished_failure(error.category(), false);
                 (out, Some(code))
