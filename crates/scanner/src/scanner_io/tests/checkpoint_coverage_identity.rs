@@ -169,6 +169,92 @@ fn completed_checkpoint_floor_requires_an_authoritative_baseline() {
     assert_eq!(completed_checkpoint_cycle_floor(Some(b"invalid"), &sources, 9, 12), None);
 }
 
+#[test]
+fn completed_checkpoint_floor_accepts_leader_fenced_and_expanded_baselines() {
+    let pool0 = DataUsageCacheSource::new(0, 0);
+    let pool1 = DataUsageCacheSource::new(1, 0);
+    let single_pool = HashSet::from([pool0]);
+    let expanded_pools = HashSet::from([pool0, pool1]);
+    let foreign_pool = HashSet::from([pool1]);
+
+    // Leader handoff fencing (`leadership.rs`) advances `usage.scanner_epoch`
+    // while leaving each `usage_snapshot_set_states[i].scanner_epoch` at the
+    // original publication epoch (11 <= 25 <= 30).
+    let mut fenced: DataUsageInfo =
+        serde_json::from_slice(&complete_usage_baseline(pool0, DataUsageScanPlanDigest([1; 32]), 7, 11))
+            .expect("complete baseline");
+    fenced.scanner_epoch = Some(25);
+    let fenced_bytes = serde_json::to_vec(&fenced).expect("fenced baseline");
+    assert_eq!(
+        completed_checkpoint_cycle_floor(Some(&fenced_bytes), &single_pool, 9, 30),
+        Some(ScannerPublicationFloor::Published(7)),
+        "leader-fenced authoritative baseline must remain a valid cycle floor"
+    );
+    assert_eq!(
+        completed_checkpoint_cycle_floor(Some(&fenced_bytes), &expanded_pools, 9, 30),
+        Some(ScannerPublicationFloor::Published(7)),
+        "hot-expanded topology must preserve the pre-expansion authoritative cycle floor"
+    );
+    assert_eq!(
+        completed_checkpoint_cycle_floor(Some(&fenced_bytes), &single_pool, 9, 24),
+        None,
+        "fenced epoch ahead of the active leader must still fail closed"
+    );
+    assert_eq!(
+        completed_checkpoint_cycle_floor(Some(&fenced_bytes), &foreign_pool, 9, 30),
+        None,
+        "baseline referencing a source outside the current topology must fail closed"
+    );
+
+    // Torn set state with set_epoch > fenced_epoch must fail closed.
+    let mut torn_epoch = fenced.clone();
+    torn_epoch.usage_snapshot_set_states[0].scanner_epoch = Some(26);
+    let torn_bytes = serde_json::to_vec(&torn_epoch).expect("torn epoch baseline");
+    assert_eq!(
+        completed_checkpoint_cycle_floor(Some(&torn_bytes), &single_pool, 9, 30),
+        None,
+        "set epoch ahead of fenced baseline epoch must fail closed"
+    );
+
+    // Mixed set epochs across pools must fail closed.
+    let mut mixed_sets = fenced;
+    let mut second_state = mixed_sets.usage_snapshot_set_states[0].clone();
+    second_state.pool_index = 1;
+    second_state.scanner_epoch = Some(12);
+    mixed_sets.usage_snapshot_set_states.push(second_state);
+    let mixed_bytes = serde_json::to_vec(&mixed_sets).expect("mixed set epochs baseline");
+    assert_eq!(
+        completed_checkpoint_cycle_floor(Some(&mixed_bytes), &expanded_pools, 9, 30),
+        None,
+        "inconsistent set epochs in one baseline snapshot must fail closed"
+    );
+
+    // An authoritative empty-namespace snapshot (`empty_namespace_usage_candidate`)
+    // has no `usage_snapshot_set_states` entries and zero bucket/object counts.
+    let empty_namespace = DataUsageInfo {
+        last_update: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(10)),
+        scanner_cycle: Some(1),
+        scanner_epoch: Some(25),
+        usage_snapshot_complete: true,
+        usage_snapshot_converged: Some(true),
+        ..Default::default()
+    };
+    let empty_bytes = serde_json::to_vec(&empty_namespace).expect("empty namespace baseline");
+    assert_eq!(
+        completed_checkpoint_cycle_floor(Some(&empty_bytes), &single_pool, 9, 30),
+        Some(ScannerPublicationFloor::Published(1)),
+        "authoritative empty-namespace baseline must remain a valid cycle floor"
+    );
+    let mut malformed_empty = empty_namespace;
+    malformed_empty.objects_total_count = 1;
+    let malformed_empty_bytes = serde_json::to_vec(&malformed_empty).expect("malformed empty baseline");
+    assert_eq!(
+        completed_checkpoint_cycle_floor(Some(&malformed_empty_bytes), &single_pool, 9, 30),
+        None,
+        "empty-set-states baseline with non-zero counts must fail closed"
+    );
+}
+
 async fn put_fixture_object(store: &Arc<ECStore>, bucket: &str, object: &str) {
     let mut reader = ScannerPutObjReader::from_vec(vec![7; 16]);
     store

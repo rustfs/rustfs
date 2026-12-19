@@ -387,7 +387,7 @@ pub(crate) fn completed_checkpoint_cycle_floor(
     next_cycle: u64,
     leader_epoch: u64,
 ) -> Option<ScannerPublicationFloor> {
-    let usage: DataUsageInfo = serde_json::from_slice(data?).ok()?;
+    let mut usage: DataUsageInfo = serde_json::from_slice(data?).ok()?;
     if usage.scanner_epoch.is_some_and(|epoch| epoch > leader_epoch) {
         return None;
     }
@@ -395,14 +395,52 @@ pub(crate) fn completed_checkpoint_cycle_floor(
         return Some(ScannerPublicationFloor::Bootstrap);
     }
     let cycle = usage.scanner_cycle.filter(|cycle| *cycle < next_cycle)?;
-    let plan = DataUsageScanPlanDigest(usage.usage_snapshot_set_states.first()?.scan_plan_digest?);
+    let fenced_epoch = usage.scanner_epoch?;
+    if usage.usage_snapshot_set_states.is_empty() {
+        return (!expected_sources.is_empty()
+            && usage.is_complete_bucket_usage_snapshot()
+            && !usage.usage_snapshot_partial
+            && !usage.usage_snapshot_observational
+            && usage.usage_snapshot_converged.is_some()
+            && usage.buckets_count == 0
+            && usage.buckets_usage.is_empty()
+            && usage.bucket_sizes.is_empty()
+            && usage.objects_total_count == 0
+            && usage.objects_total_size == 0
+            && usage.versions_total_count == 0
+            && usage.delete_markers_total_count == 0)
+            .then_some(ScannerPublicationFloor::Published(cycle));
+    }
+    let baseline_sources = usage
+        .usage_snapshot_set_states
+        .iter()
+        .map(|state| {
+            Some(DataUsageCacheSource::new(
+                usize::try_from(state.pool_index).ok()?,
+                usize::try_from(state.set_index).ok()?,
+            ))
+        })
+        .collect::<Option<HashSet<_>>>()?;
+    if baseline_sources.is_empty() || !baseline_sources.is_subset(expected_sources) {
+        return None;
+    }
+    let first_state = usage.usage_snapshot_set_states.first()?;
+    let set_epoch = first_state.scanner_epoch?;
+    if set_epoch > fenced_epoch {
+        return None;
+    }
+    let plan = DataUsageScanPlanDigest(first_state.scan_plan_digest?);
+    // Leader handoffs fence `usage.scanner_epoch` without rewriting each set
+    // state's original publication epoch; validate all set states against their
+    // consistent publication epoch while still bounding it by `fenced_epoch`.
+    usage.scanner_epoch = Some(set_epoch);
     complete_scanner_cache_snapshot_plan_digest(
         &usage,
         ScannerCacheBaselineProof {
             authoritative_data: None,
             observed_candidate_data: None,
-            expected_sources,
-            leader_epoch: usage.scanner_epoch?,
+            expected_sources: &baseline_sources,
+            leader_epoch: set_epoch,
             want_cycle: cycle,
             scan_plan_digest: plan,
         },

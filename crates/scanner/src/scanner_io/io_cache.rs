@@ -433,6 +433,7 @@ impl ScannerIOCache for SetDisks {
             bucket_coverage_digest,
             checkpoint_coverage_digest,
             checkpoint_coverage_tracks_all_producers,
+            local_activity_dirty_usage_generation,
             completed_checkpoint_cycle_floor,
             requires_full_scan,
             service_cohort,
@@ -1297,6 +1298,11 @@ impl ScannerIOCache for SetDisks {
                         }
                     };
                     let bucket_dirty_generation = dirty_usage_buckets_clone.get(&bucket.name).copied();
+                    let reuse_dirty_generation = distributed_bucket_reuse_dirty_generation(
+                        bucket_dirty_generation,
+                        checkpoint_coverage_tracks_all_producers,
+                        local_activity_dirty_usage_generation,
+                    );
                     let watch_store = usage_watch_store_clone.clone().filter(|store| {
                         store.pools.get(source.pool_index)
                             .and_then(|pool| pool.disk_set.get(source.set_index))
@@ -1328,7 +1334,7 @@ impl ScannerIOCache for SetDisks {
                     let bucket_plans = ScannerBucketPlanDigests::from_work_plans(
                         reuse_work_digest,
                         scanner_single_bucket_coverage_digest(&bucket, source, checkpoint_identity, checkpoint_work_digest),
-                        bucket_dirty_generation,
+                        reuse_dirty_generation,
                         checkpoint_coverage_tracks_all_producers || bucket_usage_watch.is_some(),
                     );
                     let bucket_scan_plan_digest = bucket_plans.reuse;

@@ -800,8 +800,7 @@ impl ECStore {
                 scan_cancel: scan_cancel.as_ref(),
                 explicit_delete,
                 classify_generation_conflicts: true,
-                namespace_owner: (!opts.dry_run)
-                    .then(|| Arc::new((scope.clone(), store.ctx.begin_namespace_commit_for_bucket(&bucket))) as Arc<dyn Send + Sync>),
+                deferred_lock_owner: (!opts.dry_run).then(|| Arc::new(scope.clone()) as Arc<dyn Send + Sync>),
                 ..crate::set_disk::DeleteRecoveryContext::new(Some(scope.incarnation), &can_commit)
             };
             let mut summary = crate::set_disk::DeleteRecoverySummary::default();

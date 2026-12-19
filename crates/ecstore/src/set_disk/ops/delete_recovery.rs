@@ -179,6 +179,10 @@ pub(crate) struct DeleteRecoveryContext<'a> {
     /// generation; every other caller keeps treating it as ambiguous residue.
     pub discard_superseded_write_backups: bool,
     pub namespace_owner: Option<Arc<dyn Send + Sync>>,
+    /// Caller lock/scope guards retained for on-disk recovery without eagerly
+    /// advancing `namespace_commit_generation` when discovery finds no pending
+    /// delete transactions.
+    pub deferred_lock_owner: Option<Arc<dyn Send + Sync>>,
     pub transaction_guard: Option<Arc<rustfs_lock::NamespaceLockGuard>>,
     pub recovery_ticket: Option<crate::store::delete_recovery_runtime::DeleteRecoveryTicket>,
     pub published_hint: Option<(Uuid, &'a [Result<DeleteRecoveryInspection>])>,
@@ -200,6 +204,7 @@ impl<'a> DeleteRecoveryContext<'a> {
             repair_marker_source: false,
             discard_superseded_write_backups: false,
             namespace_owner: None,
+            deferred_lock_owner: None,
             transaction_guard: None,
             recovery_ticket: None,
             published_hint: None,
@@ -1278,7 +1283,8 @@ impl SetDisks {
             .namespace_owner
             .take()
             .unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
-        context.namespace_owner = Some(Arc::new((owner, Arc::clone(&transaction_guard))));
+        let deferred_lock_owner = context.deferred_lock_owner.take();
+        context.namespace_owner = Some(Arc::new((owner, deferred_lock_owner, Arc::clone(&transaction_guard))));
         let can_commit = context.can_commit;
         let can_try_fast_path = !skip_fast_path
             && disks.len() == self.set_drive_count
@@ -1768,11 +1774,8 @@ impl SetDisks {
             && let Some(guard) = bucket_ns_guard
         {
             if !context.dry_run {
-                let namespace_owner = context
-                    .namespace_owner
-                    .clone()
-                    .unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
-                context.namespace_owner = Some(Arc::new((namespace_owner, Arc::clone(guard))));
+                let prev = context.deferred_lock_owner.take();
+                context.deferred_lock_owner = Some(Arc::new((prev, Arc::clone(guard))));
             }
             let can_commit = context.can_commit;
             let fence = || can_commit() && !guard.is_lock_lost();
@@ -1867,11 +1870,8 @@ impl SetDisks {
                 .map_err(DiskError::other)?,
         );
         if !context.dry_run {
-            let namespace_owner = context
-                .namespace_owner
-                .clone()
-                .unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
-            context.namespace_owner = Some(Arc::new((namespace_owner, guard.clone())));
+            let prev = context.deferred_lock_owner.take();
+            context.deferred_lock_owner = Some(Arc::new((prev, guard.clone())));
         }
         let can_commit = context.can_commit;
         let fence = || can_commit() && !guard.is_lock_lost();
@@ -1944,13 +1944,6 @@ impl SetDisks {
         let outer_can_commit = context.can_commit;
         let can_commit_guard = || outer_can_commit() && !transaction_guard.is_lock_lost();
         let can_commit: &(dyn Fn() -> bool + Sync) = &can_commit_guard;
-        if !context.dry_run {
-            let owner = context
-                .namespace_owner
-                .take()
-                .unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
-            context.namespace_owner = Some(Arc::new((owner, Arc::clone(&transaction_guard))));
-        }
         let DeleteRecoveryContext {
             incarnation,
             work_budget,
@@ -1962,6 +1955,7 @@ impl SetDisks {
             repair_marker_source,
             discard_superseded_write_backups,
             namespace_owner,
+            deferred_lock_owner,
             published_hint,
             can_commit: _,
             recovery_ticket: _,
@@ -2072,6 +2066,12 @@ impl SetDisks {
             return Ok(DeleteRecoverySummary {
                 discovered: transactions.len(),
                 pending: 1,
+                no_transactions_at_quorum,
+                ..Default::default()
+            });
+        }
+        if transactions.is_empty() {
+            return Ok(DeleteRecoverySummary {
                 no_transactions_at_quorum,
                 ..Default::default()
             });
@@ -2314,10 +2314,11 @@ impl SetDisks {
                             .is_some_and(|journal| copy.current_digest != journal.target_digest)
                 })
         });
-        let namespace_owner = if dry_run {
+        let namespace_owner: Option<Arc<dyn Send + Sync>> = if dry_run {
             None
         } else {
-            Some(namespace_owner.unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket)))
+            let commit_owner = namespace_owner.unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
+            Some(Arc::new((commit_owner, deferred_lock_owner, Arc::clone(&transaction_guard))))
         };
         if !dry_run && metadata_may_change {
             self.invalidate_get_object_metadata_cache(bucket, object).await;
@@ -10613,5 +10614,83 @@ mod tests {
                 "background recovery must finalize deferred proof for {key}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn healthy_object_heal_and_empty_delete_recovery_do_not_advance_namespace_generation() {
+        use rustfs_storage_api::HealOperations as _;
+        let bucket = "healthy-heal-ns-gen";
+        let (_dirs, store, disks) = fixture(bucket).await;
+        let object = "fake/0001/chunk";
+        store
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(b"healthy-payload".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("seed healthy object");
+        // Drain the seeded PUT's post-ACK commit tail before sampling the baseline generation.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while store.ctx.namespace_commits_pending() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "seeded PUT post-ACK namespace commit tail must drain"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let before = store.ctx.namespace_commit_generation();
+        let empty_recovery = store
+            .recover_delete_transactions_at_incarnation(bucket, Some(object), None, &HealOpts::default())
+            .await
+            .expect("empty delete recovery check should succeed");
+        assert!(empty_recovery.is_none(), "healthy object has no pending delete transactions");
+        assert_eq!(
+            store.ctx.namespace_commit_generation(),
+            before,
+            "empty delete recovery discovery must not advance namespace_commit_generation"
+        );
+
+        let (_heal_result, heal_err) = store
+            .heal_object(bucket, object, "", &HealOpts::default())
+            .await
+            .expect("healthy object heal check should succeed");
+        assert!(heal_err.is_none(), "healthy object heal check should report no error");
+        assert_eq!(
+            store.ctx.namespace_commit_generation(),
+            before,
+            "no-op healthy object heal must not advance namespace_commit_generation or disrupt scanner coverage"
+        );
+
+        // An actual pending delete transaction still acquires a namespace commit guard on settlement.
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+        let delete_opts = DeleteOptions {
+            old_data_dir: Some(Uuid::new_v4()),
+            recoverable_delete: true,
+            delete_recovery_bucket_incarnation: Some(incarnation),
+            ..Default::default()
+        };
+        disks[0]
+            .delete_version(bucket, object, FileInfo::default(), false, delete_opts)
+            .await
+            .expect("prepare single-drive delete transaction");
+
+        let _recovered = store
+            .recover_delete_transactions_at_incarnation(bucket, Some(object), None, &HealOpts::default())
+            .await
+            .expect("pending delete transaction recovery should succeed");
+        assert!(
+            store.ctx.namespace_commit_generation() > before,
+            "settling a real pending delete transaction must still advance namespace_commit_generation"
+        );
+        assert!(
+            !store.ctx.namespace_commits_pending(),
+            "namespace commit guard must drop after delete recovery settlement completes"
+        );
     }
 }

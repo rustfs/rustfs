@@ -453,7 +453,7 @@ pub(in crate::scanner_folder) type Saved = Arc<Mutex<Option<DirectoryCheckpoint>
 
 pub(super) struct Recorder {
     pub(super) slot: Saved,
-    scope: Scope,
+    pub(super) scope: Scope,
     parent: String,
     physical: Option<Physical>,
     pub(super) anchor: Option<native_io::DirectoryAnchor>,

@@ -1550,11 +1550,9 @@ impl DataUsageCache {
             return self.prepare_for_scan(name, next_cycle, leader_epoch, source, scan_plan_digest, true);
         }
         if reusable && (valid_cursor || self.has_validated_directory_position()) {
-            let reason = if self
-                .info
-                .scan_progress
-                .is_some_and(|progress| progress.started_plan != checkpoint_plan_digest)
-            {
+            let reason = if self.info.scan_progress.is_some_and(|progress| {
+                progress.started_plan != progress.requested_plan || progress.started_plan != checkpoint_plan_digest
+            }) {
                 "plan_changed"
             } else if bare_cursor {
                 "cursor_without_receipt"
@@ -1672,7 +1670,15 @@ impl DataUsageCache {
         if let Some(progress) = &mut self.info.scan_progress
             && has_position
         {
-            progress.requested_plan = checkpoint_plan_digest;
+            // Once a resumed sweep becomes mixed, a later cycle returning to
+            // the starting plan digest (for example, re-acquiring a usage
+            // watch after a mutated cycle fell back to a dirty-generation
+            // plan) must keep the sweep mixed so persisted mixed directory
+            // checkpoints remain adoptable and EOF cannot certify an
+            // unverified span.
+            if progress.started_plan == progress.requested_plan || checkpoint_plan_digest != progress.started_plan {
+                progress.requested_plan = checkpoint_plan_digest;
+            }
         } else {
             self.info.scan_progress = Some(DataUsageScanProgress {
                 started_plan: checkpoint_plan_digest,

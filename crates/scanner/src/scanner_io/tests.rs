@@ -3014,6 +3014,7 @@ async fn set_snapshot_reuse_requires_execution_identity_and_fences_stale_writers
             bucket_coverage_digest: DataUsageScanPlanDigest([6; 32]),
             checkpoint_coverage_digest: DataUsageScanPlanDigest([6; 32]),
             checkpoint_coverage_tracks_all_producers: false,
+            local_activity_dirty_usage_generation: None,
             completed_checkpoint_cycle_floor: None,
             requires_full_scan: false,
             execution_digest: empty_execution,

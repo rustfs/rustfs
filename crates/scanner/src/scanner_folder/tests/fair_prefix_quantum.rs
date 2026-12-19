@@ -1403,3 +1403,180 @@ async fn changed_directory_listing_clears_its_physical_receipt() {
         "an invalid listing cannot retain a resumable receipt"
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+#[serial]
+async fn parked_directory_listing_reuses_across_mixed_plan_and_refreshes_checkpoint_scope() {
+    use super::super::directory_cursor::{DirectoryScope, ScannerDirectory, forget_bucket, is_parked};
+    use crate::scanner_io::ScannerUsageWatchProof;
+    use crate::storage_api::scanner_io::ScannerUsageWatchKnown;
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let mut cache = seed_flat_bucket(&disk_root, 16).await;
+    let disk = open_fixture_disk(&disk_root).await;
+    let path = disk_root.join("bucket");
+    let path_str = path.to_str().expect("fixture path");
+    let incarnation = cache.info.scan_identity.expect("identity").bucket_incarnation;
+    let plan_1 = cache.info.scan_progress.expect("initial progress").started_plan;
+    let plan_2 = crate::DataUsageScanPlanDigest([77; 32]);
+    let make_watch = |revision: u64| {
+        let owner = Uuid::from_u128(1);
+        ScannerUsageWatchProof {
+            version: 1,
+            bucket: "bucket".into(),
+            bucket_incarnation: incarnation,
+            structure: plan_1,
+            peers: BTreeMap::from([(
+                owner,
+                ScannerUsageWatchKnown {
+                    owner_id: owner,
+                    session_id: Uuid::from_u128(2),
+                    watch_id: Uuid::from_u128(3 + u128::from(revision)),
+                    bucket_incarnation: incarnation,
+                    revision,
+                    inflight: 0,
+                    coverage_version: 1,
+                    coverage_epoch: 1,
+                    lease_remaining_ms: 600_000,
+                },
+            )]),
+        }
+    };
+    let watch_1 = make_watch(1);
+    let watch_2 = make_watch(2);
+    assert!(watch_1.is_well_formed() && watch_2.is_well_formed());
+    assert_ne!(watch_1.digest(), watch_2.digest());
+
+    // Cycle 1: clean watched start; read 4 entries and park on runtime budget.
+    cache.info.next_cycle = 1;
+    cache.info.scan_usage_watch = Some(watch_1.clone());
+    let scope_1 = DirectoryScope::new(&disk, &cache, FolderScanMode::Namespace, None).expect("scope 1");
+    let parent_1 = CancellationToken::new();
+    let budget_1 = ScannerCycleBudget::new_with_progress_tracking(&parent_1, ScannerCycleBudgetConfig::default());
+    let saved_1 = Arc::new(std::sync::Mutex::new(None));
+    let mut dir_1 = ScannerDirectory::open(path_str, "bucket", Some(scope_1), budget_1.clone(), Some(saved_1.clone()))
+        .await
+        .expect("open cycle 1");
+    for _ in 0..4 {
+        assert!(dir_1.peek_entry().await.expect("peek 1").is_some());
+        dir_1.accept_entry();
+    }
+    budget_1.cancel_for_runtime();
+    drop(dir_1);
+    assert!(is_parked(path_str), "cycle 1 listing must park on runtime budget");
+    let cp_1 = saved_1.lock().expect("slot 1").clone().expect("cycle 1 checkpoint");
+    cache.info.scan_directory_work = vec![cp_1.clone()];
+    assert!(cache.has_scan_position());
+
+    // Negative fence: clean opener with a different watch must not reuse parked clean listing.
+    let mut wrong_watch_cache = cache.clone();
+    wrong_watch_cache.info.next_cycle = 2;
+    wrong_watch_cache.info.scan_usage_watch = Some(watch_2.clone());
+    let wrong_watch_scope =
+        DirectoryScope::new(&disk, &wrong_watch_cache, FolderScanMode::Namespace, None).expect("wrong watch scope");
+    let parent_w = CancellationToken::new();
+    let budget_w = ScannerCycleBudget::new_with_progress_tracking(&parent_w, ScannerCycleBudgetConfig::default());
+    let dir_wrong = ScannerDirectory::open(path_str, "bucket", Some(wrong_watch_scope), budget_w, None)
+        .await
+        .expect("open wrong watch");
+    assert!(
+        !dir_wrong.continues_stream(),
+        "a clean sweep with a different watch digest must not adopt a parked clean listing"
+    );
+    drop(dir_wrong);
+
+    // Re-park cycle 1 cleanly before verifying clean -> mixed reuse + recorder scope refresh.
+    let mut repark_cache = cache.clone();
+    repark_cache.info.scan_directory_work.clear();
+    let scope_1b = DirectoryScope::new(&disk, &repark_cache, FolderScanMode::Namespace, None).expect("scope 1b");
+    let parent_1b = CancellationToken::new();
+    let budget_1b = ScannerCycleBudget::new_with_progress_tracking(&parent_1b, ScannerCycleBudgetConfig::default());
+    let saved_1b = Arc::new(std::sync::Mutex::new(None));
+    let mut dir_1b = ScannerDirectory::open(path_str, "bucket", Some(scope_1b), budget_1b.clone(), Some(saved_1b.clone()))
+        .await
+        .expect("reopen cycle 1");
+    for _ in 0..4 {
+        assert!(dir_1b.peek_entry().await.expect("peek 1b").is_some());
+        dir_1b.accept_entry();
+    }
+    budget_1b.cancel_for_runtime();
+    drop(dir_1b);
+    let cp_1b = saved_1b.lock().expect("slot 1b").clone().expect("cycle 1b checkpoint");
+
+    // Cycle 2: mixed coverage (plan_1 -> plan_2, watch=None) must reuse PARKED listing
+    // and refresh recorder.scope so the saved checkpoint is signed with mixed scope.
+    let mut mixed_cache = cache.clone();
+    mixed_cache.info.next_cycle = 2;
+    mixed_cache.info.scan_progress = Some(crate::DataUsageScanProgress {
+        started_plan: plan_1,
+        requested_plan: plan_2,
+    });
+    mixed_cache.info.scan_usage_watch = None;
+    mixed_cache.info.scan_directory_work = vec![cp_1b.clone()];
+    let scope_2 = DirectoryScope::new(&disk, &mixed_cache, FolderScanMode::Namespace, None).expect("scope 2");
+    let parent_2 = CancellationToken::new();
+    let budget_2 = ScannerCycleBudget::new_with_progress_tracking(&parent_2, ScannerCycleBudgetConfig::default());
+    let saved_2 = Arc::new(std::sync::Mutex::new(Some(cp_1b)));
+    let mut dir_2 = ScannerDirectory::open(path_str, "bucket", Some(scope_2), budget_2.clone(), Some(saved_2.clone()))
+        .await
+        .expect("open cycle 2");
+    assert!(
+        dir_2.continues_stream(),
+        "clean -> mixed transition with the same started_plan must reuse the parked listing"
+    );
+    for _ in 0..4 {
+        assert!(dir_2.peek_entry().await.expect("peek 2").is_some());
+        dir_2.accept_entry();
+    }
+    budget_2.cancel_for_runtime();
+    drop(dir_2);
+    assert!(is_parked(path_str), "cycle 2 listing must re-park on runtime budget");
+    let cp_2 = saved_2.lock().expect("slot 2").clone().expect("cycle 2 refreshed checkpoint");
+
+    // Negative fence: a clean sweep cannot adopt a parked mixed listing.
+    let mut clean_after_mixed = mixed_cache.clone();
+    clean_after_mixed.info.next_cycle = 3;
+    clean_after_mixed.info.scan_progress = Some(crate::DataUsageScanProgress {
+        started_plan: plan_1,
+        requested_plan: plan_1,
+    });
+    clean_after_mixed.info.scan_usage_watch = Some(watch_1.clone());
+    let clean_scope = DirectoryScope::new(&disk, &clean_after_mixed, FolderScanMode::Namespace, None).expect("clean scope");
+    let parent_c = CancellationToken::new();
+    let budget_c = ScannerCycleBudget::new_with_progress_tracking(&parent_c, ScannerCycleBudgetConfig::default());
+    let dir_clean = ScannerDirectory::open(path_str, "bucket", Some(clean_scope), budget_c, None)
+        .await
+        .expect("open clean after mixed");
+    assert!(!dir_clean.continues_stream(), "a clean sweep must never adopt a parked mixed listing");
+    drop(dir_clean);
+
+    // Cycle 3 (cold restore without PARKED): mixed sweep with refreshed watch_2 adopts cp_2
+    // saved by the reused recorder and finishes the remaining 8 entries without restarting.
+    let mut cycle_3_cache = mixed_cache.clone();
+    cycle_3_cache.info.next_cycle = 3;
+    cycle_3_cache.info.scan_usage_watch = Some(watch_2);
+    cycle_3_cache.info.scan_directory_work = vec![cp_2.clone()];
+    forget_bucket(&disk, &cycle_3_cache.info);
+    assert!(!is_parked(path_str));
+    let scope_3 = DirectoryScope::new(&disk, &cycle_3_cache, FolderScanMode::Namespace, None).expect("scope 3");
+    let parent_3 = CancellationToken::new();
+    let budget_3 = ScannerCycleBudget::new_with_progress_tracking(&parent_3, ScannerCycleBudgetConfig::default());
+    let saved_3 = Arc::new(std::sync::Mutex::new(Some(cp_2)));
+    let mut dir_3 = ScannerDirectory::open(path_str, "bucket", Some(scope_3), budget_3, Some(saved_3))
+        .await
+        .expect("cold open cycle 3");
+    assert!(
+        dir_3.continues_stream(),
+        "cold restore must adopt the mixed checkpoint whose recorder.scope was refreshed on parked reuse"
+    );
+    let mut remaining = 0usize;
+    while dir_3.peek_entry().await.expect("peek 3").is_some() {
+        dir_3.accept_entry();
+        remaining += 1;
+    }
+    assert_eq!(remaining, 8, "cycle 3 must read only the remaining 8 of 16 entries");
+    assert_eq!(dir_3.folder_count(), Some(16));
+}
