@@ -1879,6 +1879,174 @@ mod live_mutation {
         check_mutated_prefix(2, crate::DataUsageScanPlanDigest([42; 32])).await;
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn first_live_mutation_after_clean_replica_handoff_preserves_dormant_source_and_progress() {
+        for (cycle, plan) in [
+            (1, crate::DataUsageScanPlanDigest([31; 32])),
+            (2, crate::DataUsageScanPlanDigest([42; 32])),
+        ] {
+            check_first_mutation_after_clean_replica_handoff(cycle, plan).await;
+        }
+    }
+
+    async fn check_first_mutation_after_clean_replica_handoff(cycle: u64, plan: crate::DataUsageScanPlanDigest) {
+        let temp = tempfile::tempdir().expect("fixture");
+        let root = temp.path().join("disk");
+        let peer = temp.path().join("peer");
+        let cache = fixture(&root).await;
+        populate_first_prefix(&root).await;
+        seed_flat_bucket(&peer, 4).await;
+        populate_first_prefix(&peer).await;
+
+        let initial_plan = cache.info.scan_progress.expect("initial plan").started_plan;
+
+        // Quantum 1 (Replica A): complete `bucket/aaa` (10 objects) cleanly with zero
+        // mutations, then stop on budget in a later root entry so `bucket/aaa` is sealed.
+        let first_a = scan_one_replica_round(
+            &root,
+            Some(&peer),
+            cache,
+            ScannerCycleBudgetConfig {
+                max_objects: Some(11),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!first_a.finished);
+        let mut cache = first_a.outcome;
+        assert!(
+            cache
+                .validated_scan_frontier()
+                .is_some_and(|through| scan_frontier_covers_path("bucket/aaa", through)),
+            "Replica A must hold a clean coverage frontier covering bucket/aaa"
+        );
+        assert!(cache.info.scan_mutation_origin.is_none());
+        let original = cache.info.scan_directory_source.clone().expect("Replica A source");
+
+        // Quantum 2 (Replica B): hand off cleanly to `peer` (parking Replica A's linked
+        // `SourceTree` in `scan_source_trees[original]`) and pause mid-enumeration inside
+        // `peer`'s `bucket/aaa` so `peer` owns an active directory stamp.
+        resume(&mut cache, 1, initial_plan);
+        let first_b = scan_one_replica_round(
+            &peer,
+            Some(&root),
+            cache,
+            ScannerCycleBudgetConfig {
+                max_entries: Some(12),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!first_b.finished);
+        cache = first_b.outcome;
+        assert!(cache.info.scan_source_trees.contains_key(&original));
+        assert!(cache.raw_enumeration_page_index_for_parent("bucket/aaa").is_some());
+        assert_eq!(cache.info.scan_progress.expect("clean handoff").started_plan, initial_plan);
+
+        // Quantum 3 (Replica B): resume on `peer` (same-cycle or cross-cycle), trigger the
+        // FIRST post-EOF live mutation in `bucket/aaa` across both replicas, and hit budget
+        // stop in a sibling. Replica A's dormant `SourceTree` must be downgraded (not cleared)
+        // and `durable_scan_progress().advanced_from(&before)` must hold.
+        resume(&mut cache, cycle, plan);
+        let before = cache.durable_scan_progress();
+        let mut dropped_dormant = cache.clone();
+        dropped_dormant.info.scan_source_trees.remove(&original);
+        assert!(
+            !dropped_dormant.durable_scan_progress().advanced_from(&before),
+            "before mutation, dropping Replica A from scan_source_trees must fail advanced_from"
+        );
+
+        let peer_disk = open_fixture_disk(&peer).await;
+        let root_disk = open_fixture_disk(&root).await;
+        let owner = CancellationToken::new();
+        let budget = ScannerCycleBudget::new_with_progress_tracking(
+            &owner,
+            ScannerCycleBudgetConfig {
+                max_objects: Some(12),
+                ..Default::default()
+            },
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let force = crate::scanner_io::tests::checkpoint_retry::force("bucket", 1);
+        let mutate_peer = insert_after_eof(&peer, "aaa/late");
+        let mutate_root = insert_after_eof(&root, "aaa/late");
+        let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+            mutate_peer();
+            mutate_root();
+        });
+        let mutated_b = BEFORE_VERIFY_CURRENT_HOOK
+            .scope(
+                std::cell::RefCell::new(Some(("bucket/aaa".to_owned(), hook))),
+                scan_data_folder_scoped(
+                    budget.token(),
+                    budget,
+                    vec![peer_disk.clone(), root_disk],
+                    peer_disk,
+                    cache,
+                    None,
+                    HealScanMode::Normal,
+                    SCANNER_SLEEPER.clone(),
+                    None,
+                    Some(tx),
+                    None,
+                ),
+            )
+            .await;
+        drop(force);
+        let Err(ScannerError::PartialCache(partial)) = mutated_b else {
+            panic!("expected a budget checkpoint on Replica B after first live mutation");
+        };
+        let mut cache = DataUsageCache::unmarshal(&partial.marshal_msg().expect("save checkpoint")).expect("reload checkpoint");
+        let progress = cache.info.scan_progress.expect("downgraded sweep");
+        assert_eq!(progress.started_plan, initial_plan.unverified_after_mutation());
+        assert_eq!(progress.requested_plan, plan);
+        assert_eq!(cache.info.scan_mutation_origin, Some(initial_plan));
+        assert!(
+            cache.info.scan_source_trees.contains_key(&original),
+            "first live mutation on Replica B must downgrade and retain Replica A's parked SourceTree"
+        );
+        assert!(
+            cache.durable_scan_progress().advanced_from(&before),
+            "first live mutation after clean replica handoff lost durable progress on cycle {cycle}"
+        );
+
+        let mut saw_periodic = false;
+        while let Ok(periodic) = rx.try_recv() {
+            if periodic.info.scan_progress == Some(progress) {
+                assert!(
+                    periodic.info.scan_source_trees.contains_key(&original),
+                    "periodic checkpoint after first mutation must retain downgraded dormant SourceTree"
+                );
+                assert!(periodic.durable_scan_progress().advanced_from(&before));
+                saw_periodic = true;
+            }
+        }
+        assert!(saw_periodic, "expected periodic checkpoint after first live mutation on Replica B");
+
+        // Quantum 4 (Replica A): hand back to Replica A. It must reuse its downgraded
+        // 10-object `bucket/aaa` frontier (observing 14 objects rather than recounting 15),
+        // refuse to certify `snapshot_complete`, and record the 14-object mixed observation.
+        resume(&mut cache, cycle, plan);
+        let tail = scan_one_replica_round(&root, Some(&peer), cache, Default::default()).await;
+        assert!(!tail.finished && !tail.outcome.info.snapshot_complete);
+        let mut cache = tail.outcome;
+        assert_eq!(
+            cache.completed_bucket_observation().expect("mixed observation").entry.objects,
+            14,
+            "Replica A must reuse its parked 10-object aaa/ coverage + 4 root objects"
+        );
+        assert!(!cache.has_scan_position());
+        assert!(cache.info.scan_mutation_origin.is_none());
+
+        // Quantum 5 (Replica A): clean verification pass from scratch counts all 15 objects and certifies.
+        resume(&mut cache, cycle, plan);
+        let clean = scan_one_restart_round(&root, cache, Default::default()).await;
+        assert!(clean.finished && clean.outcome.info.snapshot_complete);
+        assert_eq!(clean.outcome.checked_flatten("bucket").expect("clean root").objects, 15);
+        assert!(clean.outcome.completed_bucket_observation().is_none());
+    }
+
     async fn check_mutated_prefix(cycle: u64, plan: crate::DataUsageScanPlanDigest) {
         for compacted in [false, true] {
             let width = if compacted { 5 } else { usize::MAX };

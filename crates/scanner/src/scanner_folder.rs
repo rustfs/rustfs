@@ -3208,7 +3208,14 @@ impl FolderScanner {
                     if self.new_cache.info.scan_progress != Some(downgraded) {
                         self.new_cache.info.scan_progress = Some(downgraded);
                         self.new_cache.info.scan_mutation_origin = Some(progress.started_plan);
-                        self.new_cache.info.scan_source_trees.clear();
+                        self.new_cache.info.scan_source_trees = std::mem::take(&mut self.new_cache.info.scan_source_trees)
+                            .into_iter()
+                            .filter_map(|(source, tree)| {
+                                Arc::unwrap_or_clone(tree)
+                                    .downgrade_after_mutation(&self.old_cache.info)
+                                    .map(|tree| (source, Arc::new(tree)))
+                            })
+                            .collect();
                     }
                     listing.abandoned_children.clear();
                     return Ok(false);
