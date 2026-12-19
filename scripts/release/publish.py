@@ -16,9 +16,11 @@ import tempfile
 
 import candidate as c
 import pipeline
+import signing
 
 REGISTRIES = ("docker.io/rustfs/rustfs", "ghcr.io/rustfs/rustfs", "quay.io/rustfs/rustfs")
 HELM_OCI_REPOSITORY = "oci://ghcr.io/rustfs/charts"
+ATTESTATION_INPUTS = Path("attestation")
 
 
 def api(path, method="GET", body=None, missing=False):
@@ -34,10 +36,8 @@ def api(path, method="GET", body=None, missing=False):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
-def verify(run_id, expected, directory):
-    current = pipeline.current_run("release-publish.yml")
-    complete = pipeline.get_run(run_id, "release-complete.yml")
-    c.download_artifact(complete, "release-seal", directory)
+def verify_loaded(run_id, expected, directory, current, complete, *, emit=True):
+    directory = Path(directory)
     manifest_path = directory / "release-manifest.json"
     c.require(c.HEX64.fullmatch(expected or "") and c.file_digest(manifest_path) == expected, "publication approval does not match the sealed manifest")
     seal = c.read_json(manifest_path)
@@ -54,9 +54,17 @@ def verify(run_id, expected, directory):
     pipeline.verify_deliveries(inputs, directory)
     pipeline.check_acceptance(seal["acceptance"]["report"])
     c.require(c.HEX64.fullmatch(seal["acceptance"].get("linux_manifest_sha256", "")), "missing Linux acceptance digest")
-    c.emit_output("version", inputs["version"])
-    c.emit_output("source_sha", inputs["source_sha"])
+    if emit:
+        c.emit_output("version", inputs["version"])
+        c.emit_output("source_sha", inputs["source_sha"])
     return inputs, seal, current
+
+
+def verify(run_id, expected, directory):
+    current = pipeline.current_run("release-publish.yml")
+    complete = pipeline.get_run(run_id, "release-complete.yml")
+    c.download_artifact(complete, "release-seal", directory)
+    return verify_loaded(run_id, expected, directory, current, complete)
 
 
 def ensure_tag(inputs, manifest_sha):
@@ -76,18 +84,75 @@ def ensure_tag(inputs, manifest_sha):
 
 def public_files(directory):
     names = {"release-manifest.json", "SHA256SUMS", "SHA512SUMS", "release-evidence.zip"}
-    return sorted(p for p in directory.iterdir() if p.name in names or p.suffix in (".zip", ".deb", ".rpm", ".tgz") or p.name.endswith((".sbom.cdx.json", ".provenance.json")))
+    return sorted(p for p in directory.iterdir() if p.name in names or p.suffix in (".zip", ".deb", ".rpm", ".tgz")
+                  or p.name.endswith((".sbom.cdx.json", ".provenance.json", ".sigstore.json")))
 
 
-def release(inputs, manifest_sha):
-    endpoint = f"repos/{c.REPOSITORY}/releases"
+def verification_notes(inputs, directory=None):
+    version = inputs["version"]
+    if directory is not None:
+        digests = signing.sealed_image_digests(directory)
+        published = (
+            "Published image index digests (identical on Docker Hub, GHCR and Quay):\n\n"
+            f"- `rustfs/rustfs:{version}`: `{digests['musl']}`\n"
+            f"- `rustfs/rustfs:{version}-glibc`: `{digests['gnu']}`\n"
+        )
+        digest_vars = f'MUSL_DIGEST="{digests["musl"]}"\nGLIBC_DIGEST="{digests["gnu"]}"\n'
+    else:
+        published = "Image index digests are recorded in `image-musl.json` and `image-gnu.json` inside `release-evidence.zip`.\n"
+        digest_vars = 'MUSL_DIGEST="sha256:<musl-index-digest>"\nGLIBC_DIGEST="sha256:<glibc-index-digest>"\n'
+    return (
+        "## Verifying this release\n\n"
+        f"{published}\n"
+        "Signatures and attestations use keyless Sigstore signing with GitHub Actions OIDC. Verify the exact image digest before deploying:\n\n"
+        "```bash\n"
+        f"{digest_vars}"
+        '# Use GLIBC_DIGEST instead of MUSL_DIGEST for the glibc image.\n'
+        'IMAGE="docker.io/rustfs/rustfs@${MUSL_DIGEST}"\n'
+        'IMAGE_IDENTITY="https://github.com/rustfs/rustfs/.github/workflows/release-publish.yml@refs/heads/main"\n'
+        'cosign verify --certificate-identity "$IMAGE_IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"\n'
+        'cosign verify-attestation --type slsaprovenance1 --certificate-identity "$IMAGE_IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"\n'
+        'cosign verify-attestation --type cyclonedx --certificate-identity "$IMAGE_IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"\n'
+        'gh attestation verify "oci://$IMAGE" --repo rustfs/rustfs --cert-identity "$IMAGE_IDENTITY"\n'
+        'gh attestation verify "oci://$IMAGE" --repo rustfs/rustfs --cert-identity "$IMAGE_IDENTITY" --predicate-type https://cyclonedx.org/bom\n'
+        "```\n\n"
+        "Verify the signed `SHA256SUMS`, provenance and SBOM release assets with the identity of the sealing workflow:\n\n"
+        "```bash\n"
+        'ASSET_IDENTITY="https://github.com/rustfs/rustfs/.github/workflows/release-complete.yml@refs/heads/main"\n'
+        'cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity "$ASSET_IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS\n'
+        f'cosign verify-blob --bundle rustfs-{version}.provenance.json.sigstore.json --certificate-identity "$ASSET_IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com rustfs-{version}.provenance.json\n'
+        f'cosign verify-blob --bundle rustfs-{version}.sbom.cdx.json.sigstore.json --certificate-identity "$ASSET_IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com rustfs-{version}.sbom.cdx.json\n'
+        "sha256sum --check SHA256SUMS\n"
+        "```\n\n"
+        "See `docs/operations/release-pipeline.md` in the repository for the complete verification commands for images, provenance, SBOM and release assets."
+    )
+
+
+def find_release(inputs, endpoint):
     value = api(endpoint + "/tags/" + inputs["version"], missing=True)
+    if value is not None:
+        return value
+    matches = []
+    for page in range(1, 101):
+        batch = api(f"{endpoint}?per_page=100&page={page}")
+        c.require(isinstance(batch, list), "unexpected GitHub releases response")
+        matches.extend(item for item in batch if isinstance(item, dict) and item.get("tag_name") == inputs["version"])
+        if len(batch) < 100:
+            break
+    c.require(len(matches) <= 1, "multiple GitHub releases use the approved tag; refusing to choose one")
+    return matches[0] if matches else None
+
+
+def release(inputs, manifest_sha, directory=None):
+    endpoint = f"repos/{c.REPOSITORY}/releases"
+    value = find_release(inputs, endpoint)
     marker = f"Release manifest SHA-256: {manifest_sha}"
     if value is None:
         notes = api(endpoint + "/generate-notes", "POST", {"tag_name": inputs["version"], "target_commitish": inputs["source_sha"],
                                                           "previous_tag_name": inputs["previous"]["version"]})
+        body = marker + "\n\n" + notes["body"] + "\n\n" + verification_notes(inputs, directory)
         value = api(endpoint, "POST", {"tag_name": inputs["version"], "target_commitish": inputs["source_sha"],
-                                      "name": f"RustFS {inputs['version']}", "body": marker + "\n\n" + notes["body"],
+                                      "name": f"RustFS {inputs['version']}", "body": body,
                                       "draft": True, "prerelease": "-" in inputs["version"], "make_latest": "false"})
     c.require(marker in value.get("body", ""), "existing release belongs to another sealed candidate")
     return value
@@ -177,9 +242,64 @@ def images(inputs, directory, *, latest=False):
             copy_image(directory / f"image-{variant}.tar", f"{registry}:{tag}", record["digest"], mutable=latest)
 
 
-def publish_version(inputs, seal, directory, manifest_sha):
+GITHUB_ATTESTATION_ABSENT = (
+    re.compile(r"(?:^|\n)error:\s*no attestations found\s*$"),
+    "no attestations found for subject",
+    "no attestations found with predicate type",
+    f"http 404: not found (https://api.github.com/repos/{c.REPOSITORY}/attestations/".lower(),
+)
+
+
+def github_attestation_present(digest, predicate_type):
+    args = [
+        "gh", "attestation", "verify", f"oci://{REGISTRIES[0]}@{digest}",
+        "--repo", c.REPOSITORY,
+        "--cert-identity", signing.IMAGE_SIGNING_IDENTITY,
+        "--cert-oidc-issuer", signing.OIDC_ISSUER,
+        "--predicate-type", predicate_type,
+    ]
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"gh attestation verify could not complete for image digest {digest}: {error}") from None
+    if result.returncode == 0:
+        return True
+    detail = "\n".join(part for part in (result.stderr, result.stdout) if part).strip()
+    if len(detail) > 1000:
+        detail = detail[-1000:]
+    lowered = detail.lower()
+    if any(marker.search(lowered) if isinstance(marker, re.Pattern) else marker in lowered
+           for marker in GITHUB_ATTESTATION_ABSENT):
+        return False
+    raise ValueError(f"GitHub attestation verification failed for image digest {digest}: {detail}")
+
+
+def emit_github_attestation_outputs(inputs, directory, output):
+    signing.prepare_attestation_inputs(inputs, directory, output)
+    digests = signing.sealed_image_digests(directory)
+    outputs = []
+    for label, predicate in (("provenance", signing.PROVENANCE_PREDICATE_TYPE), ("sbom", signing.SBOM_PREDICATE_TYPE)):
+        for variant in signing.IMAGE_VARIANTS:
+            outputs.append((f"{label}_{variant}_needed",
+                            "false" if github_attestation_present(digests[variant], predicate) else "true"))
+    for name, value in outputs:
+        c.emit_output(name, value)
+
+
+def verify_github_attestations(inputs, directory):
+    digests = signing.sealed_image_digests(directory)
+    for label, predicate in (("SLSA provenance", signing.PROVENANCE_PREDICATE_TYPE), ("CycloneDX SBOM", signing.SBOM_PREDICATE_TYPE)):
+        for variant in signing.IMAGE_VARIANTS:
+            c.require(github_attestation_present(digests[variant], predicate),
+                      f"missing GitHub {label} attestation for image-{variant} digest")
+
+
+def publish_version(inputs, seal, directory, manifest_sha, *, sign_images=True,
+                    require_github_attestations=False, undraft=True):
+    directory = Path(directory)
+    signing.verify_release_assets(directory, inputs["version"])
     ensure_tag(inputs, manifest_sha)
-    value = release(inputs, manifest_sha)
+    value = release(inputs, manifest_sha, directory)
     paths = public_files(directory)
     with tempfile.TemporaryDirectory() as temp:
         alias_paths = []
@@ -190,14 +310,22 @@ def publish_version(inputs, seal, directory, manifest_sha):
         github_assets(inputs, value, paths + alias_paths)
     for path in paths:
         prefix = "artifacts/rustfs/release/"
-        if path.name in ("release-manifest.json", "release-evidence.zip", "SHA256SUMS", "SHA512SUMS"):
+        if path.name in ("release-manifest.json", "release-evidence.zip", "SHA256SUMS", "SHA512SUMS", "SHA256SUMS.sigstore.json"):
             prefix += inputs["version"] + "/"
         r2_file(path, prefix + path.name)
     images(inputs, directory)
+    signing.ensure_images(inputs, directory, REGISTRIES, allow_create=sign_images)
+    if require_github_attestations:
+        verify_github_attestations(inputs, directory)
     # Every versioned destination is verified before the draft is made public.
-    if value["draft"]:
+    if undraft and value["draft"]:
         api(f"repos/{c.REPOSITORY}/releases/{value['id']}", "PATCH",
             {"draft": False, "prerelease": "-" in inputs["version"], "make_latest": "false"})
+
+
+def finalize(inputs, seal, directory, manifest_sha):
+    publish_version(inputs, seal, directory, manifest_sha, sign_images=False,
+                    require_github_attestations=True, undraft=True)
 
 
 def stable_key(version):
@@ -259,7 +387,8 @@ def helm(inputs, directory):
 
 def channels(inputs, seal, directory, manifest_sha):
     # Recheck all immutable destinations, including when resuming a failed job.
-    publish_version(inputs, seal, directory, manifest_sha)
+    publish_version(inputs, seal, directory, manifest_sha, sign_images=False,
+                    require_github_attestations=True, undraft=False)
     # The versioned Helm catalog entry must still be completed when a newer
     # release already owns the mutable channels.
     helm(inputs, directory)
@@ -269,7 +398,7 @@ def channels(inputs, seal, directory, manifest_sha):
     if latest and stable_key(latest["tag_name"]) > stable_key(inputs["version"]):
         print("A newer stable release owns the channels; keeping its pointers.")
         return
-    value = release(inputs, manifest_sha)
+    value = release(inputs, manifest_sha, directory)
     # GitHub Latest also acts as a monotonic marker during partial channel
     # failures. Versioned assets and images are already fully available here.
     api(f"repos/{c.REPOSITORY}/releases/{value['id']}", "PATCH", {"make_latest": "true"})
@@ -290,21 +419,37 @@ def channels(inputs, seal, directory, manifest_sha):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("mode", choices=("verify", "version", "channels"))
+    p.add_argument("mode", choices=("verify", "version", "finalize", "channels"))
     p.add_argument("--run-id", type=int, required=True)
     p.add_argument("--digest", required=True)
     p.add_argument("--directory", type=Path, required=True)
     args = p.parse_args()
-    inputs, seal, current = verify(args.run_id, args.digest, args.directory)
-    if args.mode != "verify":
-        for name in ("R2_ENDPOINT", "R2_BUCKET", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "REGISTRY_AUTH_FILE"):
-            c.require(bool(os.environ.get(name)), f"missing publication setting: {name}")
-        if args.mode == "channels":
-            c.require(os.environ.get("HELM_TOKEN") and os.environ.get("OSSUTIL_BIN"), "missing channel publication settings")
-        {"version": publish_version, "channels": channels}[args.mode](inputs, seal, args.directory, args.digest)
-        c.write_json("publication.json", {"schema": 1, "version": inputs["version"], "manifest_sha256": args.digest,
-                                         "source_sha": inputs["source_sha"], "complete_run_id": args.run_id,
-                                         "publish_run_id": current["id"], "stage": args.mode})
+    if args.mode == "verify":
+        verify(args.run_id, args.digest, args.directory)
+        return
+    if args.mode == "finalize":
+        current = pipeline.current_run("release-publish.yml")
+        complete = pipeline.get_run(args.run_id, "release-complete.yml")
+        inputs, seal, current = verify_loaded(args.run_id, args.digest, args.directory, current, complete, emit=False)
+    else:
+        inputs, seal, current = verify(args.run_id, args.digest, args.directory)
+    for name in ("R2_ENDPOINT", "R2_BUCKET", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "REGISTRY_AUTH_FILE"):
+        c.require(bool(os.environ.get(name)), f"missing publication setting: {name}")
+    if args.mode == "version":
+        publish_version(inputs, seal, args.directory, args.digest, sign_images=True,
+                        require_github_attestations=False, undraft=False)
+        emit_github_attestation_outputs(inputs, args.directory, ATTESTATION_INPUTS)
+        return
+    if args.mode == "finalize":
+        finalize(inputs, seal, args.directory, args.digest)
+        stage = "version"
+    else:
+        c.require(os.environ.get("HELM_TOKEN") and os.environ.get("OSSUTIL_BIN"), "missing channel publication settings")
+        channels(inputs, seal, args.directory, args.digest)
+        stage = "channels"
+    c.write_json("publication.json", {"schema": 1, "version": inputs["version"], "manifest_sha256": args.digest,
+                                     "source_sha": inputs["source_sha"], "complete_run_id": args.run_id,
+                                     "publish_run_id": current["id"], "stage": stage})
 
 
 if __name__ == "__main__":
