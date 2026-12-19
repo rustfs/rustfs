@@ -943,6 +943,7 @@ pub struct FolderScanner {
     resume_frontier: Option<String>,
     resume_failed_paths: Vec<String>,
     coverage_gap: bool,
+    live_directory_mutated: bool,
     raw_enumeration_progress: Vec<RawEnumerationProgress>,
     directory_checkpoints: HashMap<String, HashMap<String, directory_cursor::Saved>>,
     pending_size_reconciliation_keys: HashSet<String>,
@@ -2997,9 +2998,13 @@ impl FolderScanner {
             }
         }
         self.budget.record_entries_visited(pending_entry_progress);
+        #[cfg(test)]
+        let forced_unfinished = tests::fair_prefix_quantum::take_forced_unfinished_listing(&folder.name);
+        #[cfg(not(test))]
+        let forced_unfinished = false;
         // A directory with queued children keeps its index until they end:
         // a restart replays this listing to reach the unfinished child.
-        if indexed && dir_reader.as_ref().is_some_and(|reader| !reader.finished_listing()) {
+        if (indexed && dir_reader.as_ref().is_some_and(|reader| !reader.finished_listing())) || forced_unfinished {
             return Err(ScannerError::Io(std::io::Error::new(
                 ErrorKind::Interrupted,
                 "scanner directory changed before listing completed",
@@ -3155,11 +3160,31 @@ impl FolderScanner {
     ) -> Result<bool, ScannerError> {
         let folder = &frame.folder;
         if let Some(reader) = &mut listing.dir_reader {
-            wait_for_scanner_io(
+            #[cfg(test)]
+            tests::fair_prefix_quantum::run_before_verify_current_hook(&folder.name);
+            match wait_for_scanner_io(
                 ctx,
                 run_scanner_node_operation(self.node_admission.as_ref(), ctx, reader.verify_current()),
             )
-            .await???;
+            .await??
+            {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::Interrupted => {
+                    debug!(
+                        target: "rustfs::scanner::folder",
+                        event = EVENT_SCANNER_FOLDER_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_FOLDER,
+                        folder = %folder.name,
+                        state = "dir_changed_during_traversal_observed",
+                        "Scanner observed live directory mutation during traversal; downgrading sweep to uncertified observation"
+                    );
+                    self.live_directory_mutated = true;
+                    listing.abandoned_children.clear();
+                    return Ok(false);
+                }
+                Err(err) => return Err(ScannerError::Io(err)),
+            }
         }
 
         // Scan for healing
@@ -3290,6 +3315,15 @@ pub async fn scan_data_folder(
         Some(Arc::new(crate::scanner_io::ScannerLocalStop::default())),
     )
     .await
+}
+
+fn unverified_live_directory_mutation_plan(
+    plan: crate::data_usage_define::DataUsageScanPlanDigest,
+) -> crate::data_usage_define::DataUsageScanPlanDigest {
+    let mut hash = Sha256::new();
+    hash.update(b"scanner-live-directory-mutation-v1");
+    hash.update(plan.0);
+    crate::data_usage_define::DataUsageScanPlanDigest(hash.finalize().into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3457,6 +3491,7 @@ pub(crate) async fn scan_data_folder_scoped(
         resume_frontier,
         resume_failed_paths,
         coverage_gap: false,
+        live_directory_mutated: false,
         raw_enumeration_progress: Vec::new(),
         directory_checkpoints,
         pending_size_reconciliation_keys: HashSet::new(),
@@ -3513,6 +3548,7 @@ pub(crate) async fn scan_data_folder_scoped(
             directory_cursor::forget_bucket(&scanner.local_disk, &scanner.old_cache.info);
             // Get the new cache and finalize it
             let coverage_gap = scanner.coverage_gap;
+            let live_directory_mutated = scanner.live_directory_mutated;
             scanner.reconcile_failed_objects_after_full_scan();
             scanner.reconcile_size_reconciliation_after_full_scan();
             let new_cache = scanner.as_mut_new_cache();
@@ -3523,10 +3559,28 @@ pub(crate) async fn scan_data_folder_scoped(
                 || new_cache.cache.values().any(|entry| entry.failed_objects > 0)
                 || !new_cache.info.failed_objects.is_empty()
                 || !new_cache.info.size_reconciliation.is_empty();
-            let mixed_coverage = new_cache
-                .info
-                .scan_progress
-                .is_some_and(|progress| progress.started_plan != progress.requested_plan);
+            if live_directory_mutated
+                && !unresolved_objects
+                && let Some(requested_plan) = new_cache
+                    .info
+                    .scan_progress
+                    .map(|progress| progress.requested_plan)
+                    .or(new_cache.info.scan_plan_digest)
+                && new_cache
+                    .info
+                    .scan_progress
+                    .is_none_or(|progress| progress.started_plan == progress.requested_plan)
+            {
+                new_cache.info.scan_progress = Some(crate::data_usage_define::DataUsageScanProgress {
+                    started_plan: unverified_live_directory_mutation_plan(requested_plan),
+                    requested_plan,
+                });
+            }
+            let mixed_coverage = live_directory_mutated
+                || new_cache
+                    .info
+                    .scan_progress
+                    .is_some_and(|progress| progress.started_plan != progress.requested_plan);
             new_cache.info.snapshot_complete = !unresolved_objects && !mixed_coverage;
             if mixed_coverage && !unresolved_objects {
                 new_cache.record_completed_bucket_observation();
@@ -3546,7 +3600,7 @@ pub(crate) async fn scan_data_folder_scoped(
                     progress.started_plan = progress.requested_plan;
                     new_cache.info.scan_plan_digest = None;
                 }
-            } else if coverage_gap {
+            } else if coverage_gap || live_directory_mutated {
                 // Legacy sampling must not certify an incomplete namespace.
                 new_cache.info.scan_plan_digest = None;
             }
@@ -3691,6 +3745,31 @@ pub(crate) async fn scan_data_folder_scoped(
                 partial_cache.info.snapshot_complete = false;
                 close_disk_guard.close().await;
                 return Err(ScannerError::NamespaceNotFoundCache(Box::new(partial_cache)));
+            }
+            if matches!(&e, ScannerError::Io(io) if io.kind() == ErrorKind::Interrupted) {
+                directory_cursor::forget_bucket(&scanner.local_disk, &scanner.old_cache.info);
+                let mut partial_cache = scanner.old_cache;
+                if partial_cache.cache.is_empty() {
+                    partial_cache
+                        .cache
+                        .insert(hash_path(&bucket_name).0, DataUsageEntry::default());
+                }
+                partial_cache.info.last_update = Some(SystemTime::now());
+                partial_cache.info.next_cycle = next_cycle;
+                partial_cache.info.snapshot_complete = false;
+                partial_cache.info.scan_plan_digest = None;
+                partial_cache.info.scan_resume_after = None;
+                partial_cache.info.scan_checkpoint = None;
+                partial_cache.info.scan_raw_enumeration_cursor = None;
+                partial_cache.info.scan_raw_enumeration_page_index = None;
+                partial_cache.info.scan_raw_enumeration_path_page_indexes.clear();
+                partial_cache.info.scan_directory_work.clear();
+                partial_cache.info.scan_directory_source = None;
+                partial_cache.info.scan_source_trees.clear();
+                partial_cache.info.scan_coverage_receipt = None;
+                partial_cache.info.scan_coverage_measured_at = None;
+                close_disk_guard.close().await;
+                return Err(ScannerError::PartialCache(Box::new(partial_cache)));
             }
             if matches!(&e, ScannerError::ResourceDeferred)
                 || scanner.local_stop.as_ref().is_some_and(|stop| stop.reason().is_some())
@@ -3905,6 +3984,7 @@ mod size_reconciliation_reconcile_tests {
             resume_frontier: None,
             resume_failed_paths: Vec::new(),
             coverage_gap: false,
+            live_directory_mutated: false,
             raw_enumeration_progress: Vec::new(),
             directory_checkpoints: HashMap::new(),
             pending_size_reconciliation_keys: HashSet::new(),

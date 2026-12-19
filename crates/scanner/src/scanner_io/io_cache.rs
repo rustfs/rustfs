@@ -25,6 +25,18 @@ pub(super) const MAX_CHECKPOINT_RELOAD_ATTEMPTS: u32 = 3;
 
 pub(super) use crate::workload_admission::pace_scanner_cache_save_for_foreground;
 
+/// Returns `true` when `observation` was produced by a complete EOF walk in the
+/// current `(leader_epoch, want_cycle)` turn and downgraded only due to live
+/// concurrent mutations. Such turns spend their fair service quantum without
+/// accruing `bucket_failure_debt` (`rustfs/rustfs#10641`).
+pub(super) fn current_cycle_observation_excuses_failure_debt(
+    observation: Option<&crate::data_usage_define::DataUsageBucketObservation>,
+    leader_epoch: u64,
+    want_cycle: u64,
+) -> bool {
+    observation.is_some_and(|obs| obs.completed_epoch == leader_epoch && obs.completed_cycle == want_cycle)
+}
+
 pub(super) async fn collect_completed_bucket_results(
     ctx: CancellationToken,
     mut cache: DataUsageCache,
@@ -1448,6 +1460,9 @@ impl ScannerIOCache for SetDisks {
                                     work_guard.mark_service_interrupted();
                                 }
                                 if let Some(observation) = observation {
+                                    if current_cycle_observation_excuses_failure_debt(Some(&observation), leader_epoch, want_cycle) {
+                                        work_guard.mark_service_interrupted();
+                                    }
                                     record_completed_usage_watch(&usage_watch_completions_clone, source, &bucket.name, bucket_usage_watch.as_ref()).await;
                                     bucket_observations_clone.lock().await.insert(bucket.name.clone(), *observation);
                                 }
@@ -2343,6 +2358,9 @@ impl ScannerIOCache for SetDisks {
                         if partial_saved {
                             log_saved_partial_bucket_cache(&cache, &cache_name);
                             if let Some(observation) = cache.completed_bucket_observation() {
+                                if current_cycle_observation_excuses_failure_debt(Some(observation), leader_epoch, want_cycle) {
+                                    work_guard.mark_service_interrupted();
+                                }
                                 record_completed_usage_watch(
                                     &usage_watch_completions_clone, source, &bucket.name,
                                     cache.info.scan_usage_watch.as_ref().or(bucket_usage_watch.as_ref()),
