@@ -3394,7 +3394,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                         Err(attempt) => return attempt,
                     },
                     if is_version_delete_replication(&dobj.delete_object) {
-                        configured_replication_arns(&bucket).await
+                        owed_replication_arns(&bucket).await
                     } else {
                         None
                     },
@@ -3538,7 +3538,8 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             let gone_targets = if is_version_purge {
                 HashSet::new()
             } else {
-                deleted_target_arns(&bucket, &previous_state, &rinfos).await
+                let fenced_owed = scoped.as_ref().map(|replay| replay.fence.configured());
+                deleted_target_arns(&bucket, &previous_state, &rinfos, fenced_owed).await
             };
             let dropped_results = drop_deleted_target_results(&mut rinfos, &gone_targets);
             let expected_targets = expected_targets - dropped_results;
@@ -4412,22 +4413,33 @@ fn unavailable_delete_target_info(dobj: &DeletedObjectReplicationInfo, arn: &str
     rinfo
 }
 
-/// The targets that are gone from the bucket — replicated to by no enabled
-/// rule and no longer defined as a bucket target — among those in the
-/// version's state and this attempt's results. Such a target never reports
-/// again, so its last status (often FAILED) would pin the composite status
-/// forever: HEAD would keep reporting it and the scanner would requeue the
-/// version on every cycle. A target whose rule was dropped but which is still
-/// defined is not gone: a rule may name it again, and the versions it never
-/// received must then still read as unreplicated. Only enabled rules count,
-/// matching what target removal checks: a target named only by a disabled
-/// rule may be removed.
+/// The targets the bucket has given up on (see
+/// [`ReplicationTargetConfigBridge::owed_target_arns`]) among those in the
+/// version's state and this attempt's results. No new work is decided for
+/// such a target, so its last status (often FAILED) would pin the composite
+/// status forever: HEAD would keep reporting it and the scanner would requeue
+/// the version on every cycle.
 ///
-/// Targets this attempt reached are never gone, even if the configuration
+/// A target whose rule was removed is given up on even while its definition
+/// is kept. If a rule names it again, a version whose status was dropped has
+/// no status for it, like a version written in between: existing-object
+/// replication treats it as an existing object, and without that it needs a
+/// resync. A disabled rule only pauses its target, so that status stays for
+/// as long as the target is defined.
+///
+/// Targets this attempt reached are never dropped, even if the configuration
 /// read is older than the decision that chose them; a target that had no
-/// client (deleted after the work was queued) can be. Nothing is gone when
-/// the configuration or the persisted target definitions cannot be read.
-async fn deleted_target_arns(bucket: &str, previous: &ReplicationState, rinfos: &ReplicatedInfos) -> HashSet<String> {
+/// client (deleted after the work was queued) can be. Nothing is dropped
+/// when the configuration or the persisted target definitions cannot be read.
+///
+/// `fenced_owed` is the owed set a journal replay already holds under its
+/// metadata fence; without one the configuration is read now.
+async fn deleted_target_arns(
+    bucket: &str,
+    previous: &ReplicationState,
+    rinfos: &ReplicatedInfos,
+    fenced_owed: Option<&HashSet<String>>,
+) -> HashSet<String> {
     let known: HashSet<&str> = previous
         .targets
         .keys()
@@ -4444,26 +4456,21 @@ async fn deleted_target_arns(bucket: &str, previous: &ReplicationState, rinfos: 
     if known.is_subset(&reached) {
         return HashSet::new();
     }
-    let mut retained = match get_replication_config(bucket).await {
-        Ok(Some(config)) => ReplicationTargetConfigBridge::rule_target_arns(&config),
-        Ok(None) => HashSet::new(),
-        Err(_) => return HashSet::new(),
-    };
-    // The persisted definitions, not the target client cache: the cache can
-    // be empty for a bucket whose targets are still loading.
-    match ReplicationMetadataStore::persisted_bucket_target_arns(bucket).await {
-        Ok(defined) => retained.extend(defined),
-        Err(_) => return HashSet::new(),
+    if let Some(owed) = fenced_owed {
+        return gone_target_arns(&known, &reached, owed);
     }
-    gone_target_arns(&known, &reached, &retained)
+    match owed_replication_arns(bucket).await {
+        Some(owed) => gone_target_arns(&known, &reached, &owed),
+        None => HashSet::new(),
+    }
 }
 
 /// The decision behind [`deleted_target_arns`]: every known target that this
-/// attempt did not reach and that is neither configured nor defined.
-fn gone_target_arns(known: &HashSet<&str>, reached: &HashSet<&str>, retained: &HashSet<String>) -> HashSet<String> {
+/// attempt did not reach and that the bucket no longer owes anything.
+fn gone_target_arns(known: &HashSet<&str>, reached: &HashSet<&str>, owed: &HashSet<String>) -> HashSet<String> {
     known
         .iter()
-        .filter(|arn| !reached.contains(**arn) && !retained.contains(**arn))
+        .filter(|arn| !reached.contains(**arn) && !owed.contains(**arn))
         .map(|arn| (*arn).to_owned())
         .collect()
 }
@@ -4491,17 +4498,20 @@ fn drop_deleted_target_results(rinfos: &mut ReplicatedInfos, gone: &HashSet<Stri
     before - rinfos.targets.len()
 }
 
-/// The targets a pending version purge is still owed to (see
-/// [`ReplicationTargetConfigBridge::purge_owed_target_arns`]), or `None` when
-/// that cannot be decided right now (unreadable/invalid configuration or
-/// target definitions): a purge is only abandoned on positive evidence. No
-/// configuration at all owes no target.
-fn configured_replication_arns(bucket: &str) -> BoxFuture<'_, Option<HashSet<String>>> {
+/// The targets the bucket still owes unfinished replication to (see
+/// [`ReplicationTargetConfigBridge::owed_target_arns`]), or `None` when that
+/// cannot be decided right now (unreadable/invalid configuration or target
+/// definitions): a status is only dropped, and a purge only abandoned, on
+/// positive evidence. No configuration at all owes no target.
+///
+/// The definitions are the persisted ones, not the target client cache: the
+/// cache can be empty for a bucket whose targets are still loading.
+pub(super) fn owed_replication_arns(bucket: &str) -> BoxFuture<'_, Option<HashSet<String>>> {
     Box::pin(async move {
         match get_replication_config(bucket).await {
             Ok(Some(config)) => {
                 let defined = ReplicationMetadataStore::persisted_bucket_target_arns(bucket).await.ok()?;
-                Some(ReplicationTargetConfigBridge::purge_owed_target_arns(&config, &defined))
+                Some(ReplicationTargetConfigBridge::owed_target_arns(&config, &defined))
             }
             Ok(None) => Some(HashSet::new()),
             Err(_) => None,
@@ -6126,7 +6136,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
             } else {
                 ActiveCarriedWriteback::default()
             };
-            let gone_targets = deleted_target_arns(&bucket, &previous_state, &rinfos).await;
+            let gone_targets = deleted_target_arns(&bucket, &previous_state, &rinfos, None).await;
             let target_count = target_count - drop_deleted_target_results(&mut rinfos, &gone_targets);
             let missing_target_outcome = rinfos.targets.len() != target_count;
             // An attempt whose only targets are gone has no result to record,
@@ -8230,19 +8240,19 @@ mod tests {
     }
 
     #[test]
-    fn a_target_neither_configured_nor_defined_nor_reached_is_gone() {
+    fn a_target_neither_owed_nor_reached_is_gone() {
         let gone = gone_target_arns(&arn_set(&["old", "new"]), &arn_set(&["new"]), &owned_arn_set(&["new"]));
         assert_eq!(gone, owned_arn_set(&["old"]));
     }
 
     #[test]
-    fn a_reached_or_still_defined_target_is_not_gone() {
+    fn a_reached_or_still_owed_target_is_not_gone() {
         // "reached" is no longer configured, but this attempt delivered to it;
-        // "defined" lost its rule but is still a bucket target.
+        // "paused" is still owed although this attempt did not drive it.
         let gone = gone_target_arns(
-            &arn_set(&["old", "reached", "defined"]),
+            &arn_set(&["old", "reached", "paused"]),
             &arn_set(&["reached"]),
-            &owned_arn_set(&["defined"]),
+            &owned_arn_set(&["paused"]),
         );
         assert_eq!(gone, owned_arn_set(&["old"]));
     }
@@ -8318,6 +8328,104 @@ mod tests {
         assert_eq!(state.composite_replication_status(), ReplicationStatusType::Failed);
         let mut blank = ReplicationState::default();
         assert!(!drop_deleted_target_statuses(&mut blank, &owned_arn_set(&["old"])));
+    }
+
+    fn rule_for(arn: &str, status: &str) -> PersistedReplicationRule {
+        PersistedReplicationRule {
+            delete_marker_replication: None,
+            delete_replication: None,
+            destination: PersistedReplicationDestination {
+                bucket: arn.to_owned(),
+                ..Default::default()
+            },
+            existing_object_replication: None,
+            filter: None,
+            id: Some(arn.to_owned()),
+            prefix: Some(String::new()),
+            priority: Some(1),
+            source_selection_criteria: None,
+            status: status.to_owned(),
+        }
+    }
+
+    /// One rule decides what a version still owes a target, by what the
+    /// operator did to that target's rule and definition: whether a stored
+    /// status is kept (object version and delete marker) and whether a
+    /// pending version purge is still owed or abandoned. The version is on
+    /// the current target and failed on the old one.
+    #[test]
+    fn what_a_version_owes_a_target_follows_its_rule_and_definition() {
+        // (configuration, the old target's rule status, old target defined, still owed)
+        let cases = [
+            ("rule enabled, target defined", Some("Enabled"), true, true),
+            ("rule disabled, target defined", Some("Disabled"), true, true),
+            ("rule disabled, target deleted", Some("Disabled"), false, false),
+            ("rule removed, target defined", None, true, false),
+            ("rule removed, target deleted", None, false, false),
+        ];
+        for (name, old_rule, old_defined, still_owed) in cases {
+            let mut rules = vec![rule_for("arn:new", "Enabled")];
+            rules.extend(old_rule.map(|status| rule_for("arn:old", status)));
+            let config = PersistedReplicationConfiguration {
+                role: String::new(),
+                rules,
+            };
+            let mut defined = owned_arn_set(&["arn:new"]);
+            if old_defined {
+                defined.insert("arn:old".to_owned());
+            }
+
+            // A version purge pending on the old target is abandoned exactly
+            // when the target is no longer owed.
+            let owed = ReplicationTargetConfigBridge::owed_target_arns(&config, &defined);
+            assert_eq!(owed.contains("arn:old"), still_owed, "{name}: owed");
+            assert!(owed.contains("arn:new"), "{name}: the current target is always owed");
+
+            // An object version or a delete marker: the attempt reached the
+            // current target only.
+            let gone = gone_target_arns(&arn_set(&["arn:old", "arn:new"]), &arn_set(&["arn:new"]), &owed);
+            let mut state = state_with(&[
+                ("arn:old", ReplicationStatusType::Failed),
+                ("arn:new", ReplicationStatusType::Completed),
+            ]);
+            drop_deleted_target_statuses(&mut state, &gone);
+            assert_eq!(state.targets.contains_key("arn:old"), still_owed, "{name}: stored status");
+            let settled = if still_owed {
+                ReplicationStatusType::Failed
+            } else {
+                ReplicationStatusType::Completed
+            };
+            assert_eq!(state.composite_replication_status(), settled, "{name}: composite status");
+        }
+    }
+
+    /// The journal replay hands over the owed set it holds under its fence.
+    /// Only the unreached targets outside it are dropped: a target this
+    /// attempt reached stays even when the set no longer names it.
+    #[tokio::test]
+    async fn a_replay_decides_gone_targets_from_its_fenced_owed_set() {
+        let previous = state_with(&[
+            ("arn:old", ReplicationStatusType::Failed),
+            ("arn:paused", ReplicationStatusType::Failed),
+        ]);
+        let result = |arn: &str, error: Option<&str>| ReplicatedTargetInfo {
+            arn: arn.to_owned(),
+            replication_status: ReplicationStatusType::Failed,
+            error: error.map(str::to_owned),
+            ..Default::default()
+        };
+        let rinfos = ReplicatedInfos {
+            replication_timestamp: None,
+            targets: vec![
+                result("arn:reached", Some("target refused the delete")),
+                result("arn:no-client", Some(TARGET_CLIENT_UNAVAILABLE_ERROR)),
+            ],
+        };
+        let fenced_owed = owned_arn_set(&["arn:paused"]);
+
+        let gone = deleted_target_arns("fenced-bucket", &previous, &rinfos, Some(&fenced_owed)).await;
+
+        assert_eq!(gone, owned_arn_set(&["arn:old", "arn:no-client"]));
     }
 
     #[test]

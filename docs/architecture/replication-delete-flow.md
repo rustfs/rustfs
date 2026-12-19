@@ -153,7 +153,26 @@ A journaled delete in the same situation simply keeps its record for the next pa
 
 ### Target removed or replaced
 
-During replay, a target that is no longer in the configuration is handled by shape. For a delete marker the target is skipped, and the record retires when no target is left. For a version delete the target is settled as abandoned so the source version can be released.
+One rule decides whether the source still owes a target anything (`owed_target_arns`). A target is owed while an enabled rule replicates to it, or while a disabled rule names it and the target is still defined. A disabled rule is a pause: deletes already admitted for its target are still delivered, and re-enabling the rule resumes the rest. Any other target has been given up by the operator, whether or not its definition was kept.
+
+| The target's rule | The target | Owed | Stored status of an object version or a delete marker | Pending version delete |
+|---|---|---|---|---|
+| enabled | defined | yes | kept | delivered |
+| disabled | defined | yes | kept | delivered |
+| disabled | deleted | no | dropped | abandoned |
+| removed | defined or deleted | no | dropped | abandoned |
+
+The rule covers the per-target status of an object version as well as of a delete, and it is applied in three places:
+
+- The status writeback of a replication attempt drops the stored status of a target that is no longer owed and that the attempt did not reach (`deleted_target_arns`).
+- A journal replay skips a recorded target that is no longer owed and retires the record when none is left. This holds for the delete retry journal and for object entries in `mrf.bin` (`mrf_entry_for_owed_targets`). Without it a target that is unreachable but still defined would have its failure written back on every replay.
+- The delete worker abandons a version delete pending on such a target.
+
+A stored status therefore disappears on the first attempt after the configuration change that does not reach that target, not at the moment of the change. It is never dropped while the configuration or the target definitions cannot be read, and never when that would leave the version with no status at all. Until it is dropped, a `FAILED` left by the given-up target keeps the version's status at `FAILED` and the scanner requeues the version on every cycle. A version that no current rule replicates gets no attempt and keeps the status.
+
+When a rule names a given-up target again, the dropped statuses are not restored. Such a version has no status for that target, like a version written while the rule was absent: existing-object replication treats it as an existing object, and a rule without existing-object replication needs a resync.
+
+During replay, a target that is no longer owed is handled by shape. For a delete marker the target is skipped, and the record retires when no target is left. For a version delete the target is settled as abandoned so the source version can be released.
 
 When the ARN is the same but the fingerprint changed, for example an edited endpoint, the record is kept and a warning is logged. The replay never sends to an endpoint the record was not admitted for.
 
@@ -189,4 +208,5 @@ A resync walks every version for one target and re-drives it for that target, in
 - When a source delete marker is removed shortly after it was created, a detached task (`watch_and_purge_source_delete_marker`) removes the marker already delivered to the targets. Its intent is not durable across a process exit.
 - Replay is a single pass at a time for the whole cluster. The catch-up rate of a large delete backlog is bounded by it.
 - A delete marker whose only recorded target is gone, in a bucket where no rule replicates that delete any more, keeps its `FAILED` status. A delete marker written back with no replication status is removed from the source, so the stale status is kept instead.
+- The replay of a delete from `mrf.bin` drives the targets recorded in the entry without consulting the owed-target rule. Only a version delete is checked there, by the delete worker.
 - Scanner heal uses the current configuration. A `PENDING` or `FAILED` delete marker therefore also reaches a target that was added after the delete.

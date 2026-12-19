@@ -11855,7 +11855,8 @@ async fn scanner_cycle(env: &RustFSTestEnvironment) -> Result<u64, Box<dyn Error
 /// scanner requeued the version against the current target on every cycle.
 /// Once the old target is deleted and the version replicated to the current
 /// one, the old target's status must be gone and the scanner must leave the
-/// version alone; while the old target is still defined, its status stays.
+/// version alone; while a disabled rule still names the old target and the
+/// target is defined, the rule is only paused and the status stays.
 /// The delete marker that failed on the old target survives the same
 /// writebacks: written back with no status it would be removed from the
 /// source.
@@ -11924,9 +11925,9 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
     wait_for_source_delete_marker_replication_failed(&source_env, source_bucket, marker_key).await?;
 
     // Replicate to the current target only; a disabled rule still names the
-    // old one, which does not stop its removal. The old target is still
-    // defined, so a rule may name it again: until it is deleted, its FAILED
-    // must keep the version unreplicated even after the current target holds it.
+    // old one, which does not stop its removal. The rule is paused, not
+    // given up: until the old target is deleted, its FAILED must keep the
+    // version unreplicated even after the current target holds it.
     let current_address = current.address();
     let current_arn =
         set_replication_target_with_options(&source_env, source_bucket, target_options(&current_address, current_bucket)).await?;
@@ -11954,7 +11955,7 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
     assert_eq!(
         head.replication_status().map(|status| status.as_str()),
         Some("FAILED"),
-        "a target that is still defined keeps its status"
+        "a target paused by a disabled rule keeps its status"
     );
 
     // Delete the old target outright.
@@ -11996,6 +11997,239 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
 
     removed.shutdown().await;
     current.shutdown().await;
+    Ok(())
+}
+
+/// Removing a target's rule gives the target up even while its definition is
+/// kept: the version and the delete marker that failed on it must stop
+/// reading as unreplicated once the current target holds them, and the
+/// scanner must leave them alone. Before, only deleting the target itself
+/// did that, so removing just the rule left HEAD at FAILED and one request
+/// per version to the current target on every scanner cycle.
+///
+/// The dropped status is not brought back when a rule names the target
+/// again. The version then reads for that target like one written while the
+/// rule was absent, and existing-object replication copies it.
+#[tokio::test]
+async fn test_removed_rule_failed_status_stops_pinning_the_version() -> TestResult {
+    init_logging();
+
+    let source_bucket = "removed-rule-src";
+    let key = "kept-target/pinned.bin";
+    let marker_key = "kept-target/pinned-marker.bin";
+    let fixture = replaced_target_fixture(source_bucket).await?;
+    let source_client = &fixture.source_client;
+    let source_env = &fixture.source_env;
+    let old = &fixture.removed;
+    let current = &fixture.current;
+
+    old.inject_for_key(FakeTargetOperation::PutObject, key, FakeTargetFault::Status(StatusCode::FORBIDDEN), 1_000);
+    old.inject_for_key(
+        FakeTargetOperation::DeleteObject,
+        marker_key,
+        FakeTargetFault::Status(StatusCode::FORBIDDEN),
+        1_000,
+    );
+    for object in [key, marker_key] {
+        source_client
+            .put_object()
+            .bucket(source_bucket)
+            .key(object)
+            .body(ByteStream::from_static(b"pinned payload"))
+            .send()
+            .await?;
+    }
+    wait_for_source_replication_status(source_client, source_bucket, key, "FAILED", false).await?;
+    wait_for_source_replication_status(source_client, source_bucket, marker_key, "COMPLETED", false).await?;
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(marker_key)
+        .send()
+        .await?;
+    wait_for_source_delete_marker_replication_failed(source_env, source_bucket, marker_key).await?;
+
+    // The current target gets the only rule. The old target stays defined.
+    let current_address = current.address();
+    let current_arn = set_replication_target_with_options(
+        source_env,
+        source_bucket,
+        ReplicationTargetOptions {
+            endpoint: &current_address,
+            access_key: FAKE_ACCESS_KEY,
+            secret_key: FAKE_SECRET_KEY,
+            target_bucket: REPLACED_TARGET_CURRENT_BUCKET,
+            secure: false,
+            skip_tls_verify: false,
+            ca_cert_pem: None,
+        },
+    )
+    .await?;
+    let old_arn = fixture.removed_arn.as_str();
+    assert_ne!(current_arn, old_arn);
+    put_bucket_replication_target_rules(source_env, source_bucket, &[(current_arn.as_str(), "Enabled")], true).await?;
+
+    wait_for_source_replication_status(source_client, source_bucket, key, "COMPLETED", false).await?;
+    assert_eq!(current.stored_versions(REPLACED_TARGET_CURRENT_BUCKET, key).len(), 1);
+    let settled = async {
+        loop {
+            let delivered = current
+                .stored_versions(REPLACED_TARGET_CURRENT_BUCKET, marker_key)
+                .iter()
+                .any(|(_, delete_marker)| *delete_marker);
+            if delivered && !source_delete_marker_unreplicated(source_env, source_bucket, marker_key).await? {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(());
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    timeout(Duration::from_secs(90), settled)
+        .await
+        .map_err(|_| "the delete marker still read as unreplicated 90 seconds after its target's rule was removed")??;
+    assert!(
+        delete_marker_last_modified(source_client, source_bucket, marker_key)
+            .await?
+            .is_some(),
+        "the source delete marker must survive the writeback"
+    );
+
+    // Nothing is left to heal: further scanner cycles send neither target
+    // another request for the version or the delete marker.
+    let requests = || {
+        [current, old].map(|target| {
+            [key, marker_key].map(|object| {
+                [
+                    FakeTargetOperation::HeadObject,
+                    FakeTargetOperation::PutObject,
+                    FakeTargetOperation::DeleteObject,
+                ]
+                .map(|operation| target.count_requests(operation, object))
+            })
+        })
+    };
+    let scanner_cycles = async |cycles: u64| {
+        let target = scanner_cycle(source_env).await? + cycles;
+        let wait = async {
+            while scanner_cycle(source_env).await? < target {
+                sleep(Duration::from_millis(250)).await;
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        };
+        timeout(Duration::from_secs(60), wait)
+            .await
+            .map_err(|_| "the scanner did not complete its cycles within 60 seconds")?
+    };
+    // A heal queued before the last writeback may still be in flight.
+    scanner_cycles(2).await?;
+    let settled_requests = requests();
+    scanner_cycles(3).await?;
+    assert_eq!(
+        requests(),
+        settled_requests,
+        "requests per [current, old] target, [version, marker], [HEAD, PUT, DELETE] must not grow once settled"
+    );
+
+    // A rule names the old target again, which now accepts writes. The rule
+    // replicates existing objects, so the version and the delete marker
+    // reach it.
+    old.clear_faults();
+    put_bucket_replication_target_rules(
+        source_env,
+        source_bucket,
+        &[(current_arn.as_str(), "Enabled"), (old_arn, "Enabled")],
+        true,
+    )
+    .await?;
+    let restored = async {
+        loop {
+            let marker_delivered = old
+                .stored_versions(REPLACED_TARGET_REMOVED_BUCKET, marker_key)
+                .iter()
+                .any(|(_, delete_marker)| *delete_marker);
+            if marker_delivered && !old.stored_versions(REPLACED_TARGET_REMOVED_BUCKET, key).is_empty() {
+                return;
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    timeout(Duration::from_secs(60), restored).await.map_err(|_| {
+        format!(
+            "the restored rule did not copy the version and the delete marker to the old target within 60 seconds: version {:?}, marker {:?}",
+            old.stored_versions(REPLACED_TARGET_REMOVED_BUCKET, key),
+            old.stored_versions(REPLACED_TARGET_REMOVED_BUCKET, marker_key)
+        )
+    })?;
+    wait_for_source_replication_status(source_client, source_bucket, key, "COMPLETED", false).await?;
+
+    fixture.removed.shutdown().await;
+    fixture.current.shutdown().await;
+    Ok(())
+}
+
+/// The retry journal must give a target up with its rule too. A version that
+/// failed because its target was unreachable is journaled for that target and
+/// replayed for as long as the target keeps failing. The target still has a
+/// client while its definition is kept, so a replay after the rule was removed
+/// used to write the failure back: the version flipped to FAILED on every
+/// replay until the next scanner cycle settled it again.
+#[tokio::test]
+async fn test_removed_rule_unreachable_target_is_not_retried_from_the_journal() -> TestResult {
+    init_logging();
+
+    let source_bucket = "removed-rule-offline-src";
+    let key = "kept-target/unreachable.bin";
+    let fixture = replaced_target_fixture(source_bucket).await?;
+    let source_client = &fixture.source_client;
+    let source_env = &fixture.source_env;
+    let current = &fixture.current;
+    let old_arn = fixture.removed_arn.clone();
+
+    // The old target stops answering; its definition stays.
+    fixture.removed.shutdown().await;
+    source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .body(ByteStream::from_static(b"unreachable payload"))
+        .send()
+        .await?;
+    wait_for_source_replication_status(source_client, source_bucket, key, "FAILED", false).await?;
+
+    let current_address = current.address();
+    let current_arn = set_replication_target_with_options(
+        source_env,
+        source_bucket,
+        ReplicationTargetOptions {
+            endpoint: &current_address,
+            access_key: FAKE_ACCESS_KEY,
+            secret_key: FAKE_SECRET_KEY,
+            target_bucket: REPLACED_TARGET_CURRENT_BUCKET,
+            secure: false,
+            skip_tls_verify: false,
+            ca_cert_pem: None,
+        },
+    )
+    .await?;
+    assert_ne!(current_arn, old_arn);
+    put_bucket_replication_target_rules(source_env, source_bucket, &[(current_arn.as_str(), "Enabled")], true).await?;
+    wait_for_source_replication_status(source_client, source_bucket, key, "COMPLETED", false).await?;
+
+    // Journal replays back off to 30 seconds between passes while an entry is
+    // retained, so this window spans the passes that used to flip the status.
+    let observed = tokio::time::Instant::now();
+    while observed.elapsed() < Duration::from_secs(40) {
+        let head = source_client.head_object().bucket(source_bucket).key(key).send().await?;
+        assert_eq!(
+            head.replication_status().map(|status| status.as_str()),
+            Some("COMPLETED"),
+            "a journal replay wrote the given-up target's failure back {:?} after the version settled",
+            observed.elapsed()
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(current.stored_versions(REPLACED_TARGET_CURRENT_BUCKET, key).len(), 1);
+
+    fixture.current.shutdown().await;
     Ok(())
 }
 

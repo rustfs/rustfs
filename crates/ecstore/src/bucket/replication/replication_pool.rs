@@ -40,8 +40,8 @@ use super::replication_resync_boundary::{
 };
 use super::replication_resyncer::{
     DeleteReplicationAttempt, ReplicationAttemptDisposition, ReplicationAttemptOrigin, ReplicationResyncer,
-    get_heal_replicate_object_info, persist_pending_replication_status_writeback, replicate_delete_attempt,
-    replicate_delete_with_outcome, replicate_object_with_outcome, update_resync_status_cas,
+    get_heal_replicate_object_info, owed_replication_arns, persist_pending_replication_status_writeback,
+    replicate_delete_attempt, replicate_delete_with_outcome, replicate_object_with_outcome, update_resync_status_cas,
 };
 use super::replication_state::ReplicationStats;
 use super::replication_storage_boundary::{
@@ -56,7 +56,9 @@ use futures::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
 use metrics::{counter, histogram};
 use rustfs_utils::hash::HashAlgorithm;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -1058,6 +1060,12 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                 _ => queue_replication_heal(&entry.bucket, oi, retry_count).await,
             })
         } else {
+            let owed = owed_replication_arns(&entry.bucket).await;
+            let Some(entry) = mrf_entry_for_owed_targets(entry, owed.as_ref()) else {
+                // Every recorded target has been given up: nothing is owed.
+                return Some(ReplicationQueueAdmission::Queued);
+            };
+            let entry = entry.as_ref();
             let carried_generation_matches = mrf_carried_generation_matches(entry, &oi);
             let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type()).await;
             let (_, disposition, pending_status_writeback) =
@@ -1093,6 +1101,37 @@ pub(super) fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
             }
         }
     })
+}
+
+/// The entry limited to the recorded targets the bucket still owes (the
+/// `owed_target_arns` rule of the target configuration bridge), or `None`
+/// when it owes none of them any more.
+///
+/// A journal entry outlives the configuration that admitted it, and it is
+/// replayed for as long as its target keeps failing. A target whose rule was
+/// removed still has a client while its definition is kept, so replaying to
+/// it would write its failure back onto a version the bucket no longer
+/// replicates there, on every replay. `owed` is `None` when the
+/// configuration cannot be read right now, which keeps every target.
+fn mrf_entry_for_owed_targets<'a>(
+    entry: &'a MrfReplicateEntry,
+    owed: Option<&HashSet<String>>,
+) -> Option<Cow<'a, MrfReplicateEntry>> {
+    let Some(owed) = owed else {
+        return Some(Cow::Borrowed(entry));
+    };
+    if entry.target_arns.iter().all(|arn| owed.contains(arn)) {
+        return Some(Cow::Borrowed(entry));
+    }
+    let target_arns: Vec<String> = entry.target_arns.iter().filter(|arn| owed.contains(*arn)).cloned().collect();
+    if target_arns.is_empty() {
+        return None;
+    }
+    let mut limited = entry.clone();
+    limited.target_arns = target_arns;
+    // Verdicts carried for the whole admitted set may name a dropped target.
+    clear_mrf_carried_writeback(&mut limited);
+    Some(Cow::Owned(limited))
 }
 
 /// Rebuild admitted object work with its original retry count.
@@ -7302,6 +7341,46 @@ mod tests {
         dec_mrf_entries(&stats, std::slice::from_ref(&entry));
 
         assert!(stats.runtime_target_backlog_snapshot().is_empty());
+    }
+
+    /// A journal entry is replayed only to the recorded targets the bucket
+    /// still owes; with none left it is finished, and an unreadable
+    /// configuration changes nothing.
+    #[test]
+    fn mrf_replay_keeps_only_the_targets_still_owed() {
+        let entry = MrfReplicateEntry {
+            bucket: "mrf-owed-bucket".to_string(),
+            object: "object".to_string(),
+            op: MrfOpKind::Object,
+            target_arns: vec!["arn:old".to_string(), "arn:new".to_string()],
+            carried_target_statuses: HashMap::from([("arn:old".to_string(), ReplicationStatusType::Failed)]),
+            ..Default::default()
+        };
+        let owed = |arns: &[&str]| arns.iter().map(|arn| (*arn).to_string()).collect::<HashSet<_>>();
+
+        // (owed set, the targets replayed)
+        let cases = [
+            (None, Some(vec!["arn:old", "arn:new"])),
+            (Some(owed(&["arn:old", "arn:new", "arn:other"])), Some(vec!["arn:old", "arn:new"])),
+            (Some(owed(&["arn:new"])), Some(vec!["arn:new"])),
+            (Some(owed(&["arn:other"])), None),
+            (Some(owed(&[])), None),
+        ];
+        for (owed, expected) in cases {
+            let limited = mrf_entry_for_owed_targets(&entry, owed.as_ref());
+            assert_eq!(
+                limited
+                    .as_ref()
+                    .map(|entry| entry.target_arns.iter().map(String::as_str).collect::<Vec<_>>()),
+                expected,
+                "owed {owed:?}"
+            );
+            // A verdict carried for a dropped target must not be written back.
+            if let Some(limited) = limited {
+                let dropped_a_target = limited.target_arns.len() != entry.target_arns.len();
+                assert_eq!(limited.carried_target_statuses.is_empty(), dropped_a_target, "owed {owed:?}");
+            }
+        }
     }
 
     #[test]

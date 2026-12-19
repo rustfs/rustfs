@@ -262,8 +262,8 @@ fn target_pending(delete: &DeletedObjectReplicationInfo, arn: &str) -> bool {
     }
 }
 
-/// The targets a pending version purge is still owed to under this
-/// metadata; see [`ReplicationTargetConfigBridge::purge_owed_target_arns`].
+/// The targets a pending delete is still owed to under this metadata; see
+/// [`ReplicationTargetConfigBridge::owed_target_arns`].
 fn configured_target_arns(metadata: &BucketMetadata) -> HashSet<String> {
     let defined: HashSet<String> = metadata
         .bucket_target_config
@@ -273,7 +273,7 @@ fn configured_target_arns(metadata: &BucketMetadata) -> HashSet<String> {
     metadata
         .replication_config
         .as_ref()
-        .map(|config| ReplicationTargetConfigBridge::purge_owed_target_arns(config, &defined))
+        .map(|config| ReplicationTargetConfigBridge::owed_target_arns(config, &defined))
         .unwrap_or_default()
 }
 
