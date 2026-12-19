@@ -387,22 +387,16 @@ fn run_allocator_reclaim(force: bool) {
 
     match collect_allocator_memory(force) {
         Ok(()) => {
-            counter!("rustfs_memory_allocator_reclaim_total", "backend" => backend.to_string(), "result" => "ok".to_string())
-                .increment(1);
+            counter!("rustfs_memory_allocator_reclaim_total", "backend" => backend, "result" => "ok").increment(1);
             histogram!(
                 "rustfs_memory_allocator_reclaim_duration_seconds",
-                "backend" => backend.to_string(),
-                "result" => "ok".to_string()
+                "backend" => backend,
+                "result" => "ok"
             )
             .record(start.elapsed().as_secs_f64());
         }
         Err(err) => {
-            counter!(
-                "rustfs_memory_allocator_reclaim_total",
-                "backend" => backend.to_string(),
-                "result" => "err".to_string()
-            )
-            .increment(1);
+            counter!("rustfs_memory_allocator_reclaim_total", "backend" => backend, "result" => "err").increment(1);
             warn!(backend, force, error = %err, "allocator reclaim failed");
         }
     }
@@ -420,7 +414,7 @@ pub fn init_allocator_reclaim(ctx: CancellationToken) {
     let backend = allocator_backend();
     let enabled = configured_allocator_reclaim_enabled();
     gauge!("rustfs_memory_allocator_reclaim_enabled").set(if enabled { 1.0 } else { 0.0 });
-    counter!("rustfs_memory_allocator_backend_info", "backend" => backend.to_string()).increment(1);
+    counter!("rustfs_memory_allocator_backend_info", "backend" => backend).increment(1);
 
     let configured_force = configured_allocator_reclaim_force();
     let force = effective_allocator_reclaim_force(backend, configured_force);
@@ -444,57 +438,78 @@ pub fn init_allocator_reclaim(ctx: CancellationToken) {
         return;
     }
 
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        // Avoid catch-up bursts after the runtime has been busy or suspended.
-        // Reclaim decisions are based on current idleness, not on the number
-        // of missed historical ticks.
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut idle_streak = 0_u64;
+    tokio::spawn(allocator_reclaim_loop(
+        ctx,
+        interval,
+        idle_intervals,
+        reclaimable_work_snapshot,
+        move || run_allocator_reclaim(force),
+    ));
+}
 
-        loop {
-            tokio::select! {
-                _ = ctx.cancelled() => {
-                    debug!("allocator reclaim loop cancelled");
-                    break;
-                }
-                _ = ticker.tick() => {
-                    let snapshot = reclaimable_work_snapshot();
-                    let active_signal_count = snapshot.active_signal_count();
-                    gauge!("rustfs_memory_allocator_reclaim_active_requests").set(snapshot.active_requests as f64);
-                    gauge!("rustfs_memory_allocator_reclaim_delete_tail_activity_current").set(snapshot.delete_tail_activity as f64);
-                    gauge!("rustfs_memory_allocator_reclaim_scanner_activity_current").set(snapshot.scanner_activity as f64);
-                    gauge!("rustfs_memory_allocator_reclaim_heal_activity_current").set(snapshot.heal_activity as f64);
-                    gauge!("rustfs_memory_allocator_reclaim_ec_inflight_bytes_current").set(snapshot.ec_inflight_bytes as f64);
-                    gauge!("rustfs_memory_allocator_reclaim_get_buffered_bytes_current").set(snapshot.get_buffered_bytes as f64);
-                    gauge!("rustfs_memory_allocator_reclaim_reclaimable_work_current").set(active_signal_count as f64);
-                    if active_signal_count == 0 {
-                        idle_streak = idle_streak.saturating_add(1);
-                        gauge!("rustfs_memory_allocator_reclaim_idle_streak").set(idle_streak as f64);
-                    } else {
-                        idle_streak = 0;
-                        gauge!("rustfs_memory_allocator_reclaim_idle_streak").set(0.0);
-                    }
-
-                    if idle_streak >= idle_intervals {
-                        // This can return memory to the OS, but it may also
-                        // reduce allocator locality for the next burst. Keep
-                        // it outside active workload windows.
-                        run_allocator_reclaim(force);
-                        idle_streak = 0;
-                        gauge!("rustfs_memory_allocator_reclaim_idle_streak").set(0.0);
-                    } else {
-                        let reason = if active_signal_count > 0 {
-                            "work_inflight"
-                        } else {
-                            "idle_window"
-                        };
-                        counter!("rustfs_memory_allocator_reclaim_skipped_total", "reason" => reason.to_string()).increment(1);
-                    }
-                }
+async fn allocator_reclaim_loop(
+    ctx: CancellationToken,
+    interval: Duration,
+    idle_intervals: u64,
+    mut sample: impl FnMut() -> ReclaimableWorkSnapshot,
+    mut reclaim: impl FnMut(),
+) {
+    let mut idle_streak = 0_u64;
+    loop {
+        // Wait a full period before the first sample and after each collection.
+        // A late wake-up is one observation, never several idle intervals.
+        tokio::select! {
+            biased;
+            _ = ctx.cancelled() => {
+                debug!(
+                    event = "allocator_reclaim_cancelled",
+                    component = "runtime",
+                    subsystem = "memory",
+                    state = "stopping",
+                    "allocator reclaim loop cancelled"
+                );
+                return;
             }
+            _ = tokio::time::sleep(interval) => {}
         }
-    });
+
+        let snapshot = sample();
+        let active_signal_count = snapshot.active_signal_count();
+        gauge!("rustfs_memory_allocator_reclaim_active_requests").set(snapshot.active_requests as f64);
+        gauge!("rustfs_memory_allocator_reclaim_delete_tail_activity_current").set(snapshot.delete_tail_activity as f64);
+        gauge!("rustfs_memory_allocator_reclaim_scanner_activity_current").set(snapshot.scanner_activity as f64);
+        gauge!("rustfs_memory_allocator_reclaim_heal_activity_current").set(snapshot.heal_activity as f64);
+        gauge!("rustfs_memory_allocator_reclaim_ec_inflight_bytes_current").set(snapshot.ec_inflight_bytes as f64);
+        gauge!("rustfs_memory_allocator_reclaim_get_buffered_bytes_current").set(snapshot.get_buffered_bytes as f64);
+        gauge!("rustfs_memory_allocator_reclaim_reclaimable_work_current").set(active_signal_count as f64);
+
+        idle_streak = if active_signal_count == 0 {
+            idle_streak.saturating_add(1)
+        } else {
+            0
+        };
+        gauge!("rustfs_memory_allocator_reclaim_idle_streak").set(idle_streak as f64);
+        if idle_streak < idle_intervals {
+            let reason = if active_signal_count > 0 {
+                "work_inflight"
+            } else {
+                "idle_window"
+            };
+            counter!("rustfs_memory_allocator_reclaim_skipped_total", "reason" => reason).increment(1);
+            continue;
+        }
+
+        // mi_collect visits the calling thread's heap as well as shared arenas.
+        // Hand off scheduling, not the collection, and never queue stale idle
+        // decisions on the blocking pool. Current-thread runtimes cannot hand off.
+        if tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            tokio::task::block_in_place(&mut reclaim);
+        } else {
+            reclaim();
+        }
+        idle_streak = 0;
+        gauge!("rustfs_memory_allocator_reclaim_idle_streak").set(0.0);
+    }
 }
 
 #[cfg(test)]
@@ -502,9 +517,92 @@ mod tests {
     use super::{
         ALLOCATOR_RECLAIM_SERVICE_NAME, AllocatorReclaimCancellationSource, AllocatorReclaimController,
         AllocatorReclaimDesiredState, AllocatorReclaimServiceState, AllocatorReclaimShutdownHandle,
-        AllocatorReclaimWorkerMutation, allocator_backend, build_allocator_reclaim_controller_snapshot,
-        build_allocator_reclaim_status_snapshot, effective_allocator_reclaim_force, reclaimable_work_snapshot,
+        AllocatorReclaimWorkerMutation, ReclaimableWorkSnapshot, allocator_backend, allocator_reclaim_loop,
+        build_allocator_reclaim_controller_snapshot, build_allocator_reclaim_status_snapshot, effective_allocator_reclaim_force,
+        reclaimable_work_snapshot,
     };
+    use std::time::Duration;
+    use tokio::time::{Instant, timeout};
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test(start_paused = true)]
+    async fn reclaim_requires_full_idle_intervals_after_start_work_and_collection() {
+        let ctx = CancellationToken::new();
+        let start = Instant::now();
+        let mut samples = Vec::new();
+        let mut collections = Vec::new();
+        let worker = allocator_reclaim_loop(
+            ctx.clone(),
+            Duration::from_secs(30),
+            3,
+            || {
+                samples.push(start.elapsed().as_secs());
+                ReclaimableWorkSnapshot {
+                    get_buffered_bytes: u64::from(samples.len() == 3),
+                    ..Default::default()
+                }
+            },
+            || {
+                collections.push(start.elapsed().as_secs());
+                if collections.len() == 2 {
+                    ctx.cancel();
+                }
+            },
+        );
+        timeout(Duration::from_secs(300), worker)
+            .await
+            .expect("reclaim loop should stop");
+        assert_eq!(samples, [30, 60, 90, 120, 150, 180, 210, 240, 270]);
+        assert_eq!(collections, [180, 270]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reclaim_skips_missed_samples_and_prefers_shutdown_over_a_ready_timer() {
+        let ctx = CancellationToken::new();
+        let samples = std::cell::Cell::new(0);
+        let worker = allocator_reclaim_loop(
+            ctx.clone(),
+            Duration::from_secs(10),
+            2,
+            || {
+                samples.set(samples.get() + 1);
+                ReclaimableWorkSnapshot::default()
+            },
+            || panic!("must not reclaim on catch-up or shutdown"),
+        );
+        tokio::pin!(worker);
+        assert!(futures::poll!(&mut worker).is_pending());
+        tokio::time::advance(Duration::from_secs(39)).await;
+        assert!(futures::poll!(&mut worker).is_pending());
+        assert_eq!(samples.get(), 1);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(futures::poll!(&mut worker).is_pending());
+        tokio::time::advance(Duration::from_secs(10)).await;
+        ctx.cancel();
+        assert!(futures::poll!(&mut worker).is_ready());
+        assert_eq!(samples.get(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn reclaim_keeps_the_worker_heap_and_allows_other_tasks_to_run() {
+        let ctx = CancellationToken::new();
+        let worker = tokio::spawn(async move {
+            let owner = std::thread::current().id();
+            allocator_reclaim_loop(ctx.clone(), Duration::from_millis(1), 1, ReclaimableWorkSnapshot::default, move || {
+                assert_eq!(std::thread::current().id(), owner);
+                let (tx, rx) = std::sync::mpsc::channel();
+                tokio::spawn(async move { tx.send(()).expect("collector is waiting") });
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("another task must progress during collection");
+                ctx.cancel();
+            })
+            .await;
+        });
+        timeout(Duration::from_secs(10), worker)
+            .await
+            .expect("worker deadline")
+            .expect("collector task");
+    }
 
     #[test]
     fn allocator_backend_name_is_available() {
