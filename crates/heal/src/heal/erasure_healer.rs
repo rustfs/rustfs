@@ -67,6 +67,20 @@ const REPLACEMENT_OBJECT_MAX_RETRIES: u32 = 2;
 /// bucket. User bucket passes never list it, so replacement heals it explicitly.
 const SYSTEM_CONFIG_PREFIX: &str = "config/";
 
+// Only ordinary, individually deletable IAM entries can be stale after a
+// quorum delete. In particular, never excuse missing startup configuration.
+fn deletable_iam_entry(object: &str) -> bool {
+    let Some(path) = object.strip_prefix("config/iam/") else { return false };
+    let mut parts = path.split('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("users"), Some(name), Some("identity.json"), None) | (Some("policies"), Some(name), Some("policy.json"), None) => {
+            !name.is_empty()
+        }
+        (Some("policydb"), Some("users"), Some(file), None) => file.strip_suffix(".json").is_some_and(|name| !name.is_empty()),
+        _ => false,
+    }
+}
+
 fn should_skip_new_version(mod_time_unix_nanos: Option<i128>, started_at_secs: u64) -> bool {
     let Some(mod_time_unix_nanos) = mod_time_unix_nanos else {
         return false;
@@ -1582,73 +1596,75 @@ impl ErasureSetHealer {
             .set_current_item(Some(RUSTFS_META_BUCKET.to_string()), Some(object.to_string()))
             .await?;
 
-        let result = match self
+        // A replacement must never delete system configuration to make
+        // progress, even when a scoped recreate requests dangling cleanup.
+        let config_opts = HealOpts {
+            remove: false,
+            ..self.heal_opts
+        };
+        let (item, error) = self
             .storage
-            .heal_object(RUSTFS_META_BUCKET, object, version_id, &self.heal_opts)
+            .heal_object(RUSTFS_META_BUCKET, object, version_id, &config_opts)
             .await
-        {
-            Ok((result, None)) if target_outcomes_complete(&result, target_endpoints) => {
-                let object_size = result_object_size_u64(&result);
+            .unwrap_or_else(|err| (HealResultItem::default(), Some(err)));
+        let object_size = result_object_size_u64(&item);
+        let result = match error {
+            None if target_outcomes_complete(&item, target_endpoints) => {
                 match self
                     .storage
-                    .replacement_targets_have_version(RUSTFS_META_BUCKET, object, version_id, &self.heal_opts, target_endpoints)
+                    .replacement_targets_have_version(RUSTFS_META_BUCKET, object, version_id, &config_opts, target_endpoints)
                     .await
                 {
-                    Ok(true) => (object_size, Ok(())),
-                    Ok(false) => (
-                        object_size,
-                        Err(Error::transient_skip(format!(
-                            "Skipped replacement system configuration heal for {object} because target readback did not confirm the committed version"
-                        ))),
-                    ),
-                    Err(err) => (
-                        object_size,
-                        Err(Error::transient_skip(format!(
-                            "Skipped replacement system configuration heal for {object} because target readback failed: {err}"
-                        ))),
-                    ),
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(Error::transient_skip(format!(
+                        "Skipped replacement system configuration heal for {object} because target readback did not confirm the committed version"
+                    ))),
+                    Err(err) => Err(Error::transient_skip(format!(
+                        "Skipped replacement system configuration heal for {object} because target readback failed: {err}"
+                    ))),
                 }
             }
-            Ok((result, None)) => (
-                result_object_size_u64(&result),
-                Err(Error::transient_skip(format!(
-                    "Skipped replacement system configuration heal for {object} because a replacement target was not committed"
-                ))),
-            ),
-            Ok((result, Some(err))) => {
-                let object_size = result_object_size_u64(&result);
+            None => Err(Error::transient_skip(format!(
+                "Skipped replacement system configuration heal for {object} because a replacement target was not committed"
+            ))),
+            Some(err @ (Error::TaskCancelled | Error::TaskTimeout)) => return Err(err),
+            Some(err) => {
+                if matches!(
+                    err,
+                    Error::Storage(super::EcstoreError::ErasureReadQuorum | super::EcstoreError::InsufficientReadQuorum(..))
+                ) && deletable_iam_entry(object)
+                    && version_id.is_none_or(|id| id.is_empty() || uuid::Uuid::parse_str(id).is_ok_and(|id| id.is_nil()))
+                    && self
+                        .storage
+                        .replacement_iam_remnant(object, &config_opts, target_endpoints)
+                        .await?
+                {
+                    // No repair or absence receipt. A resumed pass must recheck
+                    // this key in case a new write has established quorum.
+                    debug!(
+                        target: "rustfs::heal::erasure_healer",
+                        event = EVENT_HEAL_ERASURE_OBJECT_STATE,
+                        component = LOG_COMPONENT_HEAL,
+                        subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
+                        state = "iam_remnant",
+                        set_disk_id,
+                        "Replacement left subquorum IAM metadata in place"
+                    );
+                    return Ok(());
+                }
                 match Self::classify_heal_object_error(&err) {
-                    // Deleted since the listing: nothing remains to rebuild.
-                    HealObjectOutcome::Absent => (object_size, Ok(())),
+                    HealObjectOutcome::Absent => Ok(()),
                     HealObjectOutcome::DanglingDeleteDeferred { retry_not_before } => {
-                        (object_size, Err(Error::DanglingDeleteDeferred { retry_not_before }))
+                        Err(Error::DanglingDeleteDeferred { retry_not_before })
                     }
-                    HealObjectOutcome::Transient => (
-                        object_size,
-                        Err(Error::transient_skip(format!(
-                            "Skipped replacement system configuration heal for {object} due to transient error: {err}"
-                        ))),
-                    ),
-                    HealObjectOutcome::Failed => (object_size, Err(err)),
-                }
-            }
-            Err(err @ Error::TaskCancelled) | Err(err @ Error::TaskTimeout) => return Err(err),
-            Err(err) => match Self::classify_heal_object_error(&err) {
-                HealObjectOutcome::Absent => (0, Ok(())),
-                HealObjectOutcome::DanglingDeleteDeferred { retry_not_before } => {
-                    (0, Err(Error::DanglingDeleteDeferred { retry_not_before }))
-                }
-                HealObjectOutcome::Transient => (
-                    0,
-                    Err(Error::transient_skip(format!(
+                    HealObjectOutcome::Transient => Err(Error::transient_skip(format!(
                         "Skipped replacement system configuration heal for {object} due to transient error: {err}"
                     ))),
-                ),
-                HealObjectOutcome::Failed => (0, Err(err)),
-            },
+                    HealObjectOutcome::Failed => Err(err),
+                }
+            }
         };
 
-        let (object_size, result) = result;
         let mut bytes_processed = self.progress.read().await.bytes_processed;
         let mut telemetry_unknown = false;
         let checkpoint_outcome = match result {
@@ -3094,6 +3110,7 @@ mod resume_loop_tests {
         bucket_pages: Mutex<HashMap<String, Page>>,
         /// Fail every source listing, as when too few source drives answer.
         fail_replacement_listing: AtomicBool,
+        iam_remnant: AtomicBool,
         /// Replacement targets passed to each source listing.
         replacement_listing_targets: Mutex<Vec<Vec<String>>>,
         incarnations: Mutex<HashMap<String, uuid::Uuid>>,
@@ -3375,6 +3392,11 @@ mod resume_loop_tests {
         ) -> Result<()> {
             self.validate_bucket_incarnation(bucket, Some(expected)).await?;
             self.heal_replacement_bucket_metadata(bucket, opts, targets).await
+        }
+        async fn replacement_iam_remnant(&self, _object: &str, opts: &HealOpts, targets: &[String]) -> Result<bool> {
+            assert!(!opts.remove);
+            assert_eq!(targets, ["replacement-a"]);
+            Ok(self.iam_remnant.load(Ordering::SeqCst))
         }
         async fn replacement_targets_have_version(
             &self,
@@ -4393,6 +4415,65 @@ mod resume_loop_tests {
         )
         .with_replacement_targets(vec!["replacement-a".to_string()], Some(task_id.clone()));
         (env, healer, task_id)
+    }
+
+    #[tokio::test]
+    async fn replacement_system_config_omits_only_proven_iam_remnants() {
+        let stale = [
+            "config/iam/users/alice/identity.json",
+            "config/iam/policydb/users/alice.json",
+            "config/iam/policies/read/policy.json",
+        ];
+        let (env, mut healer, task_id) = system_config_replacement(&[stale[0], stale[1], stale[2], IAM_FORMAT]).await;
+        healer.heal_opts.remove = true;
+        env.storage.iam_remnant.store(true, Ordering::SeqCst);
+        for key in stale {
+            env.storage
+                .set_outcome(key, None, HealOutcome::StorageError(EcstoreError::ErasureReadQuorum));
+        }
+        healer
+            .heal_erasure_set(&["b".to_string()], "pool_0_set_0")
+            .await
+            .expect("an isolated IAM copy does not block format repair");
+        let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+            .await
+            .expect("retained intent")
+            .get_state()
+            .await;
+        assert_eq!(state.replacement_phase, crate::heal::resume::ReplacementPhase::Verified);
+        assert_eq!(state.retry_count, 0);
+        assert_eq!(env.storage.calls().last(), Some(&(IAM_FORMAT.to_string(), None)));
+        assert_eq!(
+            healer.progress.read().await.objects_healed,
+            2,
+            "only pool.bin and format.json were healed"
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_system_config_preserves_unproven_quorum_failures() {
+        let identity = "config/iam/users/alice/identity.json";
+        for (key, evidence, error) in [
+            (identity, false, EcstoreError::ErasureReadQuorum),
+            (identity, true, EcstoreError::DiskNotFound),
+            (IAM_FORMAT, true, EcstoreError::ErasureReadQuorum),
+            (SERVER_CONFIG, true, EcstoreError::ErasureReadQuorum),
+        ] {
+            let (env, healer, task_id) = system_config_replacement(&[key]).await;
+            env.storage.iam_remnant.store(evidence, Ordering::SeqCst);
+            env.storage.set_outcome(key, None, HealOutcome::StorageError(error));
+            healer
+                .heal_erasure_set(&["b".to_string()], "pool_0_set_0")
+                .await
+                .expect_err("ambiguous failures must be retried");
+            let state = ResumeManager::load_replacement_intent(env.healer.disk.clone(), &task_id)
+                .await
+                .expect("retained intent")
+                .get_state()
+                .await;
+            assert_eq!(state.retry_count, 1);
+            assert!(!state.completed);
+        }
     }
 
     #[tokio::test]
