@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 log_path = Path(os.environ["FAKE_COSIGN_LOG"])
@@ -113,10 +115,13 @@ if args:
             stream.write(json.dumps(entry) + "\n")
         if key in state["attestations"]:
             raise SystemExit(0)
+        if os.environ.get("FAKE_COSIGN_ATTESTATION_VERIFY_ERROR"):
+            print(os.environ["FAKE_COSIGN_ATTESTATION_VERIFY_ERROR"], file=sys.stderr)
+            raise SystemExit(1)
         if reference in state["signatures"]:
             print("Error: none of the attestations matched the predicate type: " + predicate_type, file=sys.stderr)
             raise SystemExit(1)
-        print("Error: no matching attestations: fixture", file=sys.stderr)
+        print("Error: no matching attestations: ", file=sys.stderr)
         raise SystemExit(1)
 with log_path.open("a") as stream:
     stream.write(json.dumps(entry) + "\n")
@@ -296,6 +301,21 @@ class ImageSigningTests(unittest.TestCase):
         self.assertEqual(self.fake.commands("sign"), [])
         self.assertEqual(self.fake.commands("attest"), [])
 
+    def test_wrapped_attestation_verification_error_fails_closed_without_creating(self):
+        self.fake.state.write_text(json.dumps({"signatures": self.refs(), "attestations": []}))
+        with patch.dict(os.environ, self.fake.environment(
+                FAKE_COSIGN_ATTESTATION_VERIFY_ERROR="Error: no matching attestations: certificate identity mismatch")):
+            with self.assertRaisesRegex(ValueError, "certificate identity mismatch"):
+                signing.ensure_images(inputs(), self.directory, publish.REGISTRIES, allow_create=True)
+        self.assertEqual(self.fake.commands("attest"), [])
+
+    def test_empty_no_matching_attestations_remains_absence(self):
+        self.fake.state.write_text(json.dumps({"signatures": self.refs(), "attestations": []}))
+        with patch.dict(os.environ, self.fake.environment(
+                FAKE_COSIGN_ATTESTATION_VERIFY_ERROR="Error: no matching attestations: ")):
+            signing.ensure_images(inputs(), self.directory, publish.REGISTRIES, allow_create=True)
+        self.assertEqual(len(self.fake.commands("attest")), 12)
+
     def test_invalid_digest_and_malformed_provenance_are_rejected(self):
         (self.directory / "image-musl.json").write_text(json.dumps({"digest": "sha256:short"}))
         with patch.dict(os.environ, self.fake.environment()):
@@ -311,6 +331,9 @@ class ImageSigningTests(unittest.TestCase):
 
 
 class GitHubAttestationTests(unittest.TestCase):
+    ABSENCE_404 = ("Error: HTTP 404: Not Found (https://api.github.com/repos/rustfs/rustfs/attestations/"
+                   "sha256:" + "a" * 64 + "?per_page=30&predicate_type=https%3A%2F%2Fslsa.dev%2Fprovenance%2Fv1)")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -319,33 +342,48 @@ class GitHubAttestationTests(unittest.TestCase):
         self.statement = image_fixture(self.directory)
         self.output = self.root / "attestation"
 
+    def command(self, returncode, stderr=""):
+        return subprocess.CompletedProcess(["gh"], returncode, "", stderr)
+
     def test_prepares_predicate_subjects_and_conditional_outputs(self):
         gh_output = self.root / "github-output"
         gh_output.write_text("")
+        observed = []
+        def absent(args, **kwargs):
+            observed.append(args)
+            return self.command(1, self.ABSENCE_404)
         with patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh_output)}), \
-                patch.object(publish, "api", return_value=None) as api:
+                patch.object(publish.subprocess, "run", side_effect=absent) as run:
             publish.emit_github_attestation_outputs(inputs(), self.directory, self.output)
         self.assertEqual(c.read_json(self.output / "provenance-predicate.json"), self.statement["predicate"])
         self.assertEqual((self.output / "subject-musl.txt").read_text(),
                          "a" * 64 + "  docker.io/rustfs/rustfs:1.2.3\n")
         self.assertEqual((self.output / "subject-gnu.txt").read_text(),
                          "b" * 64 + "  docker.io/rustfs/rustfs:1.2.3-glibc\n")
-        lines = gh_output.read_text().splitlines()
-        self.assertEqual(lines, [
+        self.assertEqual(gh_output.read_text().splitlines(), [
             "provenance_musl_needed=true", "provenance_gnu_needed=true",
             "sbom_musl_needed=true", "sbom_gnu_needed=true",
         ])
-        paths = [call.args[0] for call in api.call_args_list]
-        self.assertIn("repos/rustfs/rustfs/attestations/sha256:" + "a" * 64
-                      + "?predicate_type=https%3A%2F%2Fslsa.dev%2Fprovenance%2Fv1", paths)
+        self.assertEqual(run.call_count, 4)
+        self.assertEqual({args[3] for args in observed}, {
+            "oci://docker.io/rustfs/rustfs@sha256:" + "a" * 64,
+            "oci://docker.io/rustfs/rustfs@sha256:" + "b" * 64,
+        })
+        self.assertEqual({args[args.index("--predicate-type") + 1] for args in observed},
+                         {signing.PROVENANCE_PREDICATE_TYPE, signing.SBOM_PREDICATE_TYPE})
+        for args in observed:
+            self.assertEqual(args[:3], ["gh", "attestation", "verify"])
+            self.assertEqual(args[args.index("--repo") + 1], "rustfs/rustfs")
+            self.assertEqual(args[args.index("--cert-identity") + 1], signing.IMAGE_SIGNING_IDENTITY)
+            self.assertEqual(args[args.index("--cert-oidc-issuer") + 1], signing.OIDC_ISSUER)
 
         gh_output.write_text("")
-        def present(path, *args, **kwargs):
-            if "sha256:" + "a" * 64 in path and "slsa.dev" in path:
-                return {"attestations": [{"id": 1}]}
-            return None
+        def present(args, **kwargs):
+            if args[3].endswith("a" * 64) and args[args.index("--predicate-type") + 1] == signing.PROVENANCE_PREDICATE_TYPE:
+                return self.command(0)
+            return self.command(1, self.ABSENCE_404)
         with patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh_output)}), \
-                patch.object(publish, "api", side_effect=present):
+                patch.object(publish.subprocess, "run", side_effect=present):
             publish.emit_github_attestation_outputs(inputs(), self.directory, self.output)
         self.assertEqual(gh_output.read_text().splitlines(), [
             "provenance_musl_needed=false", "provenance_gnu_needed=true",
@@ -353,24 +391,49 @@ class GitHubAttestationTests(unittest.TestCase):
         ])
 
     def test_requires_every_digest_and_predicate_attestation(self):
-        def present(path, *args, **kwargs):
-            return {"attestations": [{"id": 1}]}
-        with patch.object(publish, "api", side_effect=present) as api:
+        with patch.object(publish.subprocess, "run", return_value=self.command(0)) as run:
             publish.verify_github_attestations(inputs(), self.directory)
-        self.assertEqual(api.call_count, 4)
+        self.assertEqual(run.call_count, 4)
 
-        def missing_gnu_sbom(path, *args, **kwargs):
-            if "sha256:" + "b" * 64 in path and "cyclonedx" in path:
-                return None
-            return {"attestations": [{"id": 1}]}
-        with patch.object(publish, "api", side_effect=missing_gnu_sbom):
+        def missing_gnu_sbom(args, **kwargs):
+            if args[3].endswith("b" * 64) and args[args.index("--predicate-type") + 1] == signing.SBOM_PREDICATE_TYPE:
+                return self.command(1, self.ABSENCE_404)
+            return self.command(0)
+        with patch.object(publish.subprocess, "run", side_effect=missing_gnu_sbom):
             with self.assertRaisesRegex(ValueError, "missing GitHub CycloneDX SBOM attestation for image-gnu digest"):
                 publish.verify_github_attestations(inputs(), self.directory)
 
-    def test_malformed_attestation_response_fails_closed(self):
-        with patch.object(publish, "api", return_value={"attestations": "bad"}):
-            with self.assertRaisesRegex(ValueError, "unexpected GitHub attestation response"):
-                publish.verify_github_attestations(inputs(), self.directory)
+    def test_explicit_absence_is_distinguished_from_verification_errors(self):
+        for message in (
+            self.ABSENCE_404,
+            "✗ No attestations found for subject sha256:" + "a" * 64,
+            "Error: no attestations found with predicate type: https://slsa.dev/provenance/v1",
+        ):
+            with self.subTest(message=message), \
+                    patch.object(publish.subprocess, "run", return_value=self.command(1, message)):
+                self.assertFalse(publish.github_attestation_present("sha256:" + "a" * 64, signing.PROVENANCE_PREDICATE_TYPE))
+        for message in (
+            "Error: no attestations were verified",
+            "Error: HTTP 500: Internal Server Error",
+            "Error: failed to fetch remote image: connection refused",
+        ):
+            with self.subTest(message=message), \
+                    patch.object(publish.subprocess, "run", return_value=self.command(1, message)):
+                with self.assertRaisesRegex(ValueError, "GitHub attestation verification failed"):
+                    publish.github_attestation_present("sha256:" + "a" * 64, signing.PROVENANCE_PREDICATE_TYPE)
+
+    def test_verification_error_fails_closed_without_partial_outputs(self):
+        gh_output = self.root / "github-output"
+        gh_output.write_text("")
+        counter = {"calls": 0}
+        def failing(args, **kwargs):
+            counter["calls"] += 1
+            return self.command(0) if counter["calls"] < 4 else self.command(1, "Error: no attestations were verified")
+        with patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh_output)}), \
+                patch.object(publish.subprocess, "run", side_effect=failing):
+            with self.assertRaisesRegex(ValueError, "GitHub attestation verification failed"):
+                publish.emit_github_attestation_outputs(inputs(), self.directory, self.output)
+        self.assertEqual(gh_output.read_text(), "")
 
 
 class PromotionSigningTests(unittest.TestCase):
@@ -487,12 +550,66 @@ class PromotionSigningTests(unittest.TestCase):
         emit.assert_called_once_with(self.value, self.directory, publish.ATTESTATION_INPUTS)
         write.assert_not_called()
 
+    def test_release_reuses_existing_draft_across_finalize_and_rejects_duplicates(self):
+        state = {"releases": [], "created": 0, "notes": 0}
+        calls = []
+        def api_for(state):
+            def api(path, method="GET", body=None, missing=False):
+                calls.append((method, path))
+                if "/releases/tags/" in path:
+                    tag = path.rsplit("/", 1)[-1]
+                    published = [item for item in state["releases"]
+                                 if item.get("tag_name") == tag and not item.get("draft")]
+                    return published[0] if published else None
+                if "/releases?" in path and method == "GET":
+                    query = path.split("?", 1)[1]
+                    params = dict(part.split("=", 1) for part in query.split("&") if "=" in part)
+                    page = int(params.get("page", "1"))
+                    size = int(params.get("per_page", "100"))
+                    return state["releases"][(page - 1) * size:page * size]
+                if path.endswith("/generate-notes") and method == "POST":
+                    state["notes"] += 1
+                    return {"body": "Generated notes"}
+                if path.endswith("/releases") and method == "POST":
+                    state["created"] += 1
+                    value = dict(body, id=state["created"])
+                    state["releases"].append(value)
+                    return value
+                raise AssertionError((method, path, body))
+            return api
+
+        with patch.object(publish, "api", side_effect=api_for(state)):
+            first = publish.release(self.value, "a" * 64, self.directory)
+            second = publish.release(self.value, "a" * 64, self.directory)
+        self.assertEqual(first["id"], 1)
+        self.assertEqual(second["id"], 1)
+        self.assertEqual(state["created"], 1)
+        self.assertEqual(state["notes"], 1)
+        self.assertTrue(any(path.endswith("/releases?per_page=100&page=1") for method, path in calls if method == "GET"))
+
+        state["releases"].append(dict(state["releases"][0], id=2))
+        with patch.object(publish, "api", side_effect=api_for(state)):
+            with self.assertRaisesRegex(ValueError, "multiple GitHub releases"):
+                publish.release(self.value, "a" * 64, self.directory)
+        self.assertEqual(state["created"], 1)
+
+        paged = {"releases": [{"id": index + 10, "tag_name": f"0.0.{index}", "draft": False, "body": ""}
+                              for index in range(100)]
+                 + [{"id": 500, "tag_name": "1.2.3", "draft": True,
+                     "body": "Release manifest SHA-256: " + "a" * 64}], "created": 0, "notes": 0}
+        with patch.object(publish, "api", side_effect=api_for(paged)):
+            found = publish.release(self.value, "a" * 64, self.directory)
+        self.assertEqual(found["id"], 500)
+        self.assertEqual(paged["created"], 0)
+
     def test_release_notes_embed_digests_and_verification_commands(self):
         body = None
         def api(path, method="GET", payload=None, missing=False):
             nonlocal body
             if "/releases/tags/" in path:
                 return None
+            if "/releases?" in path and method == "GET":
+                return []
             if path.endswith("/generate-notes"):
                 return {"body": "Generated notes"}
             if path.endswith("/releases") and method == "POST":

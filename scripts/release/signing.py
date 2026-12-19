@@ -25,8 +25,7 @@ SIGNATURE_ABSENT = (
     "no matching signatures exist",
 )
 ATTESTATION_ABSENT = (
-    "no matching attestations",
-    "no valid bundles exist in registry",
+    re.compile(r"no matching attestations:\s*$"),
     "none of the attestations matched the predicate type",
 )
 
@@ -72,7 +71,7 @@ def _verified(args, label, absent_markers, timeout=600):
     if result.returncode == 0:
         return True
     lowered = detail.lower()
-    if any(marker in lowered for marker in absent_markers):
+    if any(marker.search(lowered) if isinstance(marker, re.Pattern) else marker in lowered for marker in absent_markers):
         return False
     raise ValueError(f"cosign {label} failed: {detail}")
 

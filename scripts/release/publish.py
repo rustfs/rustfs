@@ -13,7 +13,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-from urllib.parse import quote
 
 import candidate as c
 import pipeline
@@ -129,9 +128,24 @@ def verification_notes(inputs, directory=None):
     )
 
 
+def find_release(inputs, endpoint):
+    value = api(endpoint + "/tags/" + inputs["version"], missing=True)
+    if value is not None:
+        return value
+    matches = []
+    for page in range(1, 101):
+        batch = api(f"{endpoint}?per_page=100&page={page}")
+        c.require(isinstance(batch, list), "unexpected GitHub releases response")
+        matches.extend(item for item in batch if isinstance(item, dict) and item.get("tag_name") == inputs["version"])
+        if len(batch) < 100:
+            break
+    c.require(len(matches) <= 1, "multiple GitHub releases use the approved tag; refusing to choose one")
+    return matches[0] if matches else None
+
+
 def release(inputs, manifest_sha, directory=None):
     endpoint = f"repos/{c.REPOSITORY}/releases"
-    value = api(endpoint + "/tags/" + inputs["version"], missing=True)
+    value = find_release(inputs, endpoint)
     marker = f"Release manifest SHA-256: {manifest_sha}"
     if value is None:
         notes = api(endpoint + "/generate-notes", "POST", {"tag_name": inputs["version"], "target_commitish": inputs["source_sha"],
@@ -228,28 +242,52 @@ def images(inputs, directory, *, latest=False):
             copy_image(directory / f"image-{variant}.tar", f"{registry}:{tag}", record["digest"], mutable=latest)
 
 
-def github_attestation_count(digest, predicate_type):
-    path = f"repos/{c.REPOSITORY}/attestations/{digest}?predicate_type={quote(predicate_type, safe='')}"
-    value = api(path, missing=True)
-    if value is None:
-        return 0
-    c.require(isinstance(value, dict) and isinstance(value.get("attestations"), list), "unexpected GitHub attestation response")
-    return len(value["attestations"])
+GITHUB_ATTESTATION_ABSENT = (
+    "no attestations found for subject",
+    "no attestations found with predicate type",
+    f"http 404: not found (https://api.github.com/repos/{c.REPOSITORY}/attestations/".lower(),
+)
+
+
+def github_attestation_present(digest, predicate_type):
+    args = [
+        "gh", "attestation", "verify", f"oci://{REGISTRIES[0]}@{digest}",
+        "--repo", c.REPOSITORY,
+        "--cert-identity", signing.IMAGE_SIGNING_IDENTITY,
+        "--cert-oidc-issuer", signing.OIDC_ISSUER,
+        "--predicate-type", predicate_type,
+    ]
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"gh attestation verify could not complete for image digest {digest}: {error}") from None
+    if result.returncode == 0:
+        return True
+    detail = "\n".join(part for part in (result.stderr, result.stdout) if part).strip()
+    if len(detail) > 1000:
+        detail = detail[-1000:]
+    if any(marker in detail.lower() for marker in GITHUB_ATTESTATION_ABSENT):
+        return False
+    raise ValueError(f"GitHub attestation verification failed for image digest {digest}: {detail}")
 
 
 def emit_github_attestation_outputs(inputs, directory, output):
     signing.prepare_attestation_inputs(inputs, directory, output)
     digests = signing.sealed_image_digests(directory)
+    outputs = []
     for label, predicate in (("provenance", signing.PROVENANCE_PREDICATE_TYPE), ("sbom", signing.SBOM_PREDICATE_TYPE)):
         for variant in signing.IMAGE_VARIANTS:
-            c.emit_output(f"{label}_{variant}_needed", "true" if github_attestation_count(digests[variant], predicate) == 0 else "false")
+            outputs.append((f"{label}_{variant}_needed",
+                            "false" if github_attestation_present(digests[variant], predicate) else "true"))
+    for name, value in outputs:
+        c.emit_output(name, value)
 
 
 def verify_github_attestations(inputs, directory):
     digests = signing.sealed_image_digests(directory)
     for label, predicate in (("SLSA provenance", signing.PROVENANCE_PREDICATE_TYPE), ("CycloneDX SBOM", signing.SBOM_PREDICATE_TYPE)):
         for variant in signing.IMAGE_VARIANTS:
-            c.require(github_attestation_count(digests[variant], predicate) > 0,
+            c.require(github_attestation_present(digests[variant], predicate),
                       f"missing GitHub {label} attestation for image-{variant} digest")
 
 
