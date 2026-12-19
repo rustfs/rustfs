@@ -78,10 +78,14 @@ impl MaintenanceExecutor {
                         )
                         .await?;
                     let expected = CatalogMetadataRef::try_from(expected_source.reference())?;
-                    let source = if kind == VectorMaintenanceKind::DeleteRecovery
+                    let create_intent = kind == VectorMaintenanceKind::CreateRecovery
+                        && *expected_source.kind() == VectorMaintenanceSourceKind::CreateIntent;
+                    let deleted_intent = kind == VectorMaintenanceKind::DeleteRecovery
                         && *expected_source.kind() == VectorMaintenanceSourceKind::DeleteIntent
-                        && snapshot.state() == VectorMaintenanceResourceState::Deleted
-                    {
+                        && snapshot.state() == VectorMaintenanceResourceState::Deleted;
+                    let source = if create_intent {
+                        Self::copy_pending_create_source(&catalog, &snapshot, &expected).await?
+                    } else if deleted_intent {
                         let guard = catalog.begin_vector_maintenance_resource_operation(&snapshot).await?;
                         if snapshot.source_intent() != Some(&expected) {
                             return Err(TableCatalogStoreError::Conflict(
@@ -97,12 +101,7 @@ impl MaintenanceExecutor {
                     } else {
                         catalog.copy_vector_maintenance_source(&identity, &expected).await?
                     };
-                    if (kind == VectorMaintenanceKind::CreateRecovery
-                        && *expected_source.kind() == VectorMaintenanceSourceKind::CreateIntent)
-                        || (kind == VectorMaintenanceKind::DeleteRecovery
-                            && *expected_source.kind() == VectorMaintenanceSourceKind::DeleteIntent
-                            && snapshot.state() == VectorMaintenanceResourceState::Deleted)
-                    {
+                    if create_intent || deleted_intent {
                         let check_budget = VectorMaintenanceDiscoveryBudget::new(
                             control.stop_new_work.clone(),
                             control
@@ -161,6 +160,31 @@ impl MaintenanceExecutor {
             }
         }
         .boxed()
+    }
+
+    async fn copy_pending_create_source(
+        catalog: &Catalog,
+        snapshot: &VectorMaintenanceResourceSnapshot,
+        expected: &CatalogMetadataRef,
+    ) -> TableCatalogStoreResult<CatalogMetadataRef> {
+        let matches = |current: &VectorMaintenanceResourceSnapshot| {
+            current.state() == VectorMaintenanceResourceState::Pending && current.source_intent() == Some(expected)
+        };
+        let changed = || TableCatalogStoreError::Conflict("create recovery source changed before preparation".into());
+        if !matches(snapshot) {
+            return Err(changed());
+        }
+        match catalog.copy_vector_maintenance_source(snapshot.resource(), expected).await {
+            // The exact read is bounded by the discovered length. A concurrent
+            // publication can grow the intent before the copy reads it.
+            Err(error @ (TableCatalogStoreError::Invalid(_) | TableCatalogStoreError::NotFound(_))) => {
+                let current = catalog
+                    .read_vector_maintenance_resource(snapshot.resource(), snapshot.namespace(), snapshot.name())
+                    .await?;
+                Err(if matches(&current) { error } else { changed() })
+            }
+            result => result,
+        }
     }
 
     fn create_job<'a>(

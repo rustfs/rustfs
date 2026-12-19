@@ -632,12 +632,24 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             Ok(result)
         })
     }
-    fn maintenance_resource_under_protection<'a>(
+    async fn maintenance_resource_under_protection(
+        &self,
+        resource: &CatalogResourceIdentity,
+        namespace: &Namespace,
+        name: &CatalogName,
+    ) -> TableCatalogStoreResult<VectorMaintenanceResourceSnapshot> {
+        let (snapshot, _) = self.maintenance_record_under_protection(resource, namespace, name).await?;
+        Ok(snapshot)
+    }
+
+    // A concurrent retirement can revise the intent even under a shared GC
+    // guard. Bind authorization to the same read as the observed object.
+    fn maintenance_record_under_protection<'a>(
         &'a self,
         resource: &'a CatalogResourceIdentity,
         namespace: &'a Namespace,
         name: &'a CatalogName,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenanceResourceSnapshot>> {
+    ) -> BoxFuture<'a, TableCatalogStoreResult<(VectorMaintenanceResourceSnapshot, Option<VectorIndexDefinitionV1>)>> {
         Box::pin(async move {
             self.backend
                 .revalidate_bucket_handle(self.maintenance_bucket(resource)?)
@@ -663,7 +675,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     }
                     if entry.state == TableCatalogEntryState::Active {
                         let observed_object = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path)?, &object)?;
-                        return Ok(VectorMaintenanceResourceSnapshot {
+                        let snapshot = VectorMaintenanceResourceSnapshot {
                             resource: resource.clone(),
                             namespace: namespace.clone(),
                             name: name.clone(),
@@ -672,7 +684,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             source_intent: None,
                             maintenance: entry.vector_maintenance_binding,
                             observed_object,
-                        });
+                        };
+                        return Ok((snapshot, entry.vector_index_definition));
                     }
                 }
             }
@@ -684,7 +697,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .read_object_limited(self.catalog_bucket(), &path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
                 .await?
             {
-                let intent: VectorIndexDeleteIntent =
+                let mut intent: VectorIndexDeleteIntent =
                     serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&format!("decode delete intent: {e}")))?;
                 intent.validate()?;
                 if intent.bucket.to_handle()? != *self.maintenance_bucket(resource)?
@@ -700,7 +713,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 } else {
                     VectorMaintenanceResourceState::Deleted
                 };
-                return Ok(VectorMaintenanceResourceSnapshot {
+                let snapshot = VectorMaintenanceResourceSnapshot {
                     resource: resource.clone(),
                     namespace: namespace.clone(),
                     name: name.clone(),
@@ -709,7 +722,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     source_intent: Some(observed_object.clone()),
                     maintenance: intent.maintenance_binding().cloned(),
                     observed_object,
-                });
+                };
+                return Ok((snapshot, intent.expected_entry.vector_index_definition.take()));
             }
             let path = self
                 .paths
@@ -730,7 +744,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     return Err(TableCatalogStoreError::Conflict("maintenance create intent identity changed".into()));
                 }
                 let observed_object = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path)?, &object)?;
-                return Ok(VectorMaintenanceResourceSnapshot {
+                let snapshot = VectorMaintenanceResourceSnapshot {
                     resource: resource.clone(),
                     namespace: namespace.clone(),
                     name: name.clone(),
@@ -739,7 +753,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     source_intent: Some(observed_object.clone()),
                     maintenance: None,
                     observed_object,
-                });
+                };
+                return Ok((snapshot, Some(intent.definition)));
             }
             Err(TableCatalogStoreError::NotFound("maintenance resource identity".into()))
         })
@@ -2361,36 +2376,9 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         name: &'a CatalogName,
     ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenanceAuthorizationSnapshot>> {
         Box::pin(async move {
-            let snapshot = self.maintenance_resource_under_protection(resource, namespace, name).await?;
-            let object = self.maintenance_read_ref(&snapshot.observed_object).await?;
-            let definition = match snapshot.state {
-                VectorMaintenanceResourceState::Active => {
-                    let entry: TableEntry =
-                        serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
-                    if CatalogHead::from_vector_entry(&entry)?.resource_identity() != resource {
-                        return Err(TableCatalogStoreError::Conflict("maintenance authorization resource changed".into()));
-                    }
-                    entry
-                        .vector_index_definition
-                        .ok_or_else(|| maintenance_error("maintenance authorization requires an Index definition"))?
-                }
-                VectorMaintenanceResourceState::Pending => {
-                    let intent: VectorIndexCreateIntentV1 =
-                        serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
-                    intent.validate()?;
-                    intent.definition
-                }
-                VectorMaintenanceResourceState::Deleting | VectorMaintenanceResourceState::Deleted => {
-                    let intent: VectorIndexDeleteIntent =
-                        serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
-                    intent.validate()?;
-                    intent
-                        .expected_entry
-                        .vector_index_definition
-                        .clone()
-                        .ok_or_else(|| maintenance_error("deletion authorization requires the original Index definition"))?
-                }
-            };
+            let (snapshot, definition) = self.maintenance_record_under_protection(resource, namespace, name).await?;
+            let definition =
+                definition.ok_or_else(|| maintenance_error("maintenance authorization requires an Index definition"))?;
             definition.validate()?;
             Ok(VectorMaintenanceAuthorizationSnapshot {
                 resource: snapshot,

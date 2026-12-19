@@ -661,6 +661,56 @@ fn fresh_control() -> VectorMaintenanceControl {
 
 #[test]
 #[serial_test::serial]
+fn vector_create_recovery_skips_a_published_intent() {
+    use crate::app::storage_api::test::RUSTFS_META_BUCKET;
+
+    run_large_stack_test("vector-create-recovery-superseded", || async {
+        let (_fixture, executor, catalog, entry, control) = fixture().await;
+        let head = entry.head();
+        let identity = head.resource_identity();
+        let key = format!(
+            "{}{}/create-intent.json",
+            catalog
+                .paths()
+                .table_entries_prefix(identity.storage_bucket_id(), head.namespace()),
+            head.name().as_str()
+        );
+        let mut intent = executor
+            .source
+            .backend
+            .read_object(RUSTFS_META_BUCKET, &key)
+            .await
+            .unwrap()
+            .expect("published create intent");
+        // Discovery saw a shorter revision before the entry became active.
+        assert!(intent.data.pop().is_some());
+        let stale = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(key).unwrap(), &intent).unwrap();
+        let result = execute_vector_maintenance_action(
+            catalog.as_ref().clone(),
+            VectorMaintenancePreparationAction::PrepareRecovery {
+                resource: VectorMaintenanceResourceV1::try_new(identity, head.namespace(), head.name()).unwrap(),
+                kind: VectorMaintenanceKind::CreateRecovery,
+                expected_source: VectorMaintenanceSourceV1::try_new(VectorMaintenanceSourceKind::CreateIntent, (&stale).into())
+                    .unwrap(),
+            },
+            VectorMaintenanceExecutionContext {
+                identity: executor.source.identity.clone(),
+                source: executor.source.clone(),
+                executor: Arc::new(executor),
+            },
+            control,
+        )
+        .await
+        .expect("stale discovery must not poison the scheduler");
+        assert!(matches!(
+            result,
+            VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)
+        ));
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn vector_maintenance_deleted_gc_reuses_complete_proof_after_first_batch() {
     use crate::app::storage_api::object_usecase::StorageObjectOptions;
     use crate::app::storage_api::object_usecase::contract::object::ObjectOperations;
