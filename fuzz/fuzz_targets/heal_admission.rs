@@ -165,6 +165,28 @@ fn check_replacement_rearm(input: &[u8]) {
     state.error_message = Some("Heal task timeout".into());
 
     if let Some((&mutation, input)) = input.split_first() {
+        let mut mounted = state.replacement_target_identities.clone();
+        mounted[0].filesystem_identity = "9:2:3".into();
+        assert!(state.timeout_remount_matches_for_test(&mounted));
+        match mutation % 7 {
+            0 => mounted[0].endpoint.push('b'),
+            1 => mounted[0].canonical_path.push('b'),
+            2 => mounted[0].physical_device_ids.clear(),
+            3 => mounted.clear(),
+            4 => mounted.push(mounted[0].clone()),
+            5 => mounted[0].filesystem_identity = "9:2:4".into(),
+            _ => {
+                let raw = String::from_utf8_lossy(&input[..input.len().min(80)]);
+                mounted[0].filesystem_identity = raw.into_owned();
+                let valid = mounted[0]
+                    .filesystem_identity
+                    .strip_suffix(":2:3")
+                    .is_some_and(|prefix| prefix.parse::<u64>().is_ok_and(|id| id != 0 && id.to_string() == prefix));
+                assert_eq!(state.timeout_remount_matches_for_test(&mounted), valid);
+                mounted[0].filesystem_identity.push(':');
+            }
+        }
+        assert!(!state.timeout_remount_matches_for_test(&mounted));
         match mutation % 11 {
             0 => {
                 let text = String::from_utf8_lossy(&input[..input.len().min(256)]);
