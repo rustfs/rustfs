@@ -296,7 +296,8 @@ fn native_pagination_rechecks_iam_and_retires_only_expired_sessions() {
 #[test]
 #[serial_test::serial]
 fn cross_node_pagination_survives_continuous_overwrites_and_deletes_then_reclaims_after_retention() {
-    use crate::app::storage_api::test::{RUSTFS_META_BUCKET, contract::list::ListOperations as _};
+    use crate::app::storage_api::test::RUSTFS_META_BUCKET;
+    use crate::app::storage_api::test::contract::list::ListOperations as _;
     use tokio::time::{Duration as TokioDuration, Instant, timeout};
 
     temp_env::with_vars(
