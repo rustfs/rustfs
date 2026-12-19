@@ -6279,7 +6279,7 @@ async fn scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted
         "usage_assertion: {}",
         serde_json::json!({
             "case_id": "USAGE-25",
-            "assertion_id": "USAGE-25-A01",
+            "assertion_id": "USAGE-25-A02",
             "status": "PASS",
             "evidence": {"cases": evidence_cases}
         })
@@ -6288,6 +6288,70 @@ async fn scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted
         "usage_cleanup: {}",
         serde_json::json!({"case_id": "USAGE-25", "status": "PASS", "scope": "process-local"})
     );
+}
+
+#[tokio::test]
+async fn scanner_usage_state_reset_fences_epoch_above_identityless_companion_slot() {
+    let (_temp_dir, store) = setup_scanner_cycle_store().await;
+    let cycle = CurrentCycle {
+        current: 41,
+        next: 42,
+        cycle_completed: vec![Timestamp::now()],
+        started: Timestamp::now(),
+    };
+    save_config(
+        store.clone(),
+        DATA_USAGE_BLOOM_NAME_PATH.as_str(),
+        encode_scanner_cycle_state(&cycle, 7).expect("cycle state should encode"),
+    )
+    .await
+    .expect("cycle state should persist");
+    let marker = DataUsageInfo {
+        last_update: Some(std::time::SystemTime::UNIX_EPOCH),
+        scanner_epoch: Some(7),
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_bootstrap_pending: true,
+        ..Default::default()
+    };
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&marker).expect("bootstrap marker should encode"),
+    )
+    .await
+    .expect("bootstrap marker should persist");
+    let observed_path = DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str();
+    let observed = DataUsageInfo {
+        last_update: Some(std::time::SystemTime::UNIX_EPOCH),
+        scanner_epoch: Some(10),
+        scanner_cycle: Some(41),
+        usage_snapshot_complete: false,
+        usage_snapshot_converged: Some(false),
+        ..Default::default()
+    };
+    save_config(
+        store.clone(),
+        observed_path,
+        serde_json::to_vec(&observed).expect("observed slot should encode"),
+    )
+    .await
+    .expect("observed slot should persist");
+
+    let result = reset_scanner_usage_state_for_full_rebuild(CancellationToken::new(), store.clone())
+        .await
+        .expect("usage state reset should fence above an identity-less companion slot");
+    assert_eq!(result.leader_epoch, 11);
+    assert_eq!(result.next_cycle, 42);
+    assert!(result.reset_paths.contains(&observed_path.to_string()));
+    assert!(matches!(
+        read_config(store.clone(), observed_path).await,
+        Err(EcstoreError::ConfigNotFound)
+    ));
+    let (floor, state) = persisted_usage_floor_for_startup(store.clone(), true)
+        .await
+        .expect("reset marker should load cleanly");
+    assert_eq!(floor.leader_epoch, 11);
+    assert_eq!(state, PersistedUsageFloorStartup::BootstrapPending);
 }
 
 #[tokio::test]
