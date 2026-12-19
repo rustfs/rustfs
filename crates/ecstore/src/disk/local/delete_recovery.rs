@@ -3940,7 +3940,8 @@ impl LocalDisk {
             }
         };
         let xl_path = path_join(&[file_path.as_path(), Path::new(STORAGE_FORMAT_FILE)]);
-        let destination = file_path.join(transaction.to_string());
+        let tx_name = transaction.to_string();
+        let destination = file_path.join(&tx_name);
         let staging_root = if cfg!(target_os = "linux") {
             self.io_root().join(RUSTFS_META_TMP_BUCKET)
         } else {
@@ -3955,9 +3956,11 @@ impl LocalDisk {
 
         let recovery_scope = recovery_operation_scope();
         let reserve = self.delete_reserve.clone();
-        let delete_log = self.delete_log.clone().filter(|_| sync);
-        let log_root = self.io_root().to_path_buf();
-        let log_lock = metadata_lock.clone();
+        let delete_log = self
+            .delete_log
+            .as_ref()
+            .filter(|_| sync)
+            .map(|log| (Arc::clone(log), self.io_root().to_path_buf()));
         type FusedStage1Outcome = Option<(Option<Uuid>, PathBuf, PreparedDeleteReceiptEntry)>;
         let publication_root = self.publication_root.clone();
         let res = os::run_blocking_namespace_operation_with_sync(
@@ -4160,11 +4163,10 @@ impl LocalDisk {
                     Ok((staged, rollback_dir_fd, [backup_to_sync, prepared_to_sync]))
                 };
                 let private_stage = reserve.retry_after_enospc(&create_private_stage)?;
-                let tx_name = transaction.to_string();
                 // Occupied or unscanned transaction directories use the legacy protocol.
                 // Writes to private staging do not publish a transaction.
                 let logged = match delete_log.as_ref().filter(|_| destination_missing) {
-                    Some(log) => match (bucket_path.strip_prefix(&log_root), file_path.strip_prefix(&log_root)) {
+                    Some((log, log_root)) => match (bucket_path.strip_prefix(log_root), file_path.strip_prefix(log_root)) {
                         (Ok(bucket_dir), Ok(object_dir)) => {
                             let intent = delete_log::Intent {
                                 transaction,
@@ -4175,7 +4177,7 @@ impl LocalDisk {
                                 original: &buf,
                                 target: target.as_deref(),
                             };
-                            match log.log_intent(&intent, &log_lock)? {
+                            match log.log_intent(&intent, &metadata_lock)? {
                                 Some(lsn) => {
                                     log.wait(lsn)?;
                                     Some((log, object_dir))
@@ -4236,12 +4238,18 @@ impl LocalDisk {
                         return Err(err);
                     }
                     directory_published = true;
-                    let old_data_path = old_dir
-                        .map(|uuid| (uuid.to_string(), file_path.join(uuid.to_string())))
-                        .filter(|(_, p)| old_data_dir_state.unwrap_or_else(|| p.is_dir()));
-                    if barrier && let Err(err) = os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref()) {
-                        let _ = std::fs::remove_dir_all(&destination);
-                        return Err(err);
+                    let old_data_path = match (old_dir, old_data_dir_state) {
+                        (None, _) | (_, Some(false)) => None,
+                        (Some(uuid), exists) => {
+                            let name = uuid.to_string();
+                            let path = file_path.join(&name);
+                            exists.unwrap_or_else(|| path.is_dir()).then_some((name, path))
+                        }
+                    };
+                    if barrier {
+                        // The rename is visible even if its sync fails. Keep the
+                        // prepared journal and backup for rollback in that case.
+                        os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref())?;
                     }
                     #[cfg(all(test, unix))]
                     fused_prepare_checkpoint::run(&file_path);
@@ -12363,17 +12371,31 @@ mod tests {
         };
         let tx = Uuid::new_v4();
         let keys = ["batch/k0", "batch/k1", "batch/k2", "batch/k3"];
+        let mut groups = Vec::new();
         for key in keys {
             let root = disk.io_get_object_path("recovery", key).expect("object path");
             fs::create_dir_all(&root).await.expect("create object dir");
             fs::write(root.join(STORAGE_FORMAT_FILE), &bytes).await.expect("seed xl.meta");
-            assert_eq!(
-                disk.try_fused_recoverable_delete_version("recovery", key, &info, &opts, tx, None)
-                    .await
-                    .expect("prepare batch key"),
-                Some(())
-            );
+            groups.push(FileInfoVersions {
+                name: key.to_owned(),
+                versions: vec![FileInfo {
+                    name: key.to_owned(),
+                    ..request()
+                }],
+                ..Default::default()
+            });
         }
+        let errors = disk
+            .delete_versions_recoverable(
+                "recovery",
+                groups,
+                DeleteOptions {
+                    old_data_dir: Some(tx),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(errors, vec![None; keys.len()]);
 
         let pub_items: Vec<_> = keys
             .iter()
@@ -12389,6 +12411,7 @@ mod tests {
             .expect("batch publish");
         assert!(!pub_outcome.work_limit_exceeded);
         assert_eq!(pub_outcome.results.len(), keys.len());
+        assert_eq!(budget.remaining(), 1024, "prepared receipts must avoid rescanning every key");
 
         let mut finish_items = Vec::with_capacity(keys.len());
         let mut states = Vec::with_capacity(keys.len());
