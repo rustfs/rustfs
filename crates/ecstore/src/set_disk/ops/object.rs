@@ -11406,6 +11406,7 @@ fn batch_delete_source_inputs(
         version_suspended,
         object_lock_delete: opts.object_lock_delete.clone(),
         object_lock_config_snapshot: Some(Arc::clone(object_lock_config)),
+        bulk_delete_io_budget: opts.bulk_delete_io_budget.clone(),
         no_lock: true,
         suppress_read_repair: guarded,
         ..Default::default()
@@ -11766,37 +11767,14 @@ impl SetDisks {
                 }
             }
         }
-        let metadata_read = Self::read_metadata_observed(
-            disks,
-            "",
-            bucket,
-            object,
-            "",
-            false,
-            false,
-            incl_free_versions,
-            true,
-            self.default_parity_count,
-        );
+        let metadata_read = Self::probe_all_drives_missing(disks, bucket, object, incl_free_versions);
         #[cfg(feature = "diagnostic-read-version-caller")]
-        let metadata_read_result = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
+        let metadata_read = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
             rustfs_io_metrics::internode_metrics::ReadVersionRequestCaller::Object,
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::ObjectRead,
             metadata_read,
-        )
-        .await;
-        #[cfg(not(feature = "diagnostic-read-version-caller"))]
-        let metadata_read_result = metadata_read.await;
-
-        let Ok(metadata_read) = metadata_read_result else {
-            return None;
-        };
-        let metadata_fanout_complete = metadata_read.is_complete();
-        let (_parts_metadata, errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
-        let all_drives_clean_not_found = metadata_fanout_complete
-            && errs.len() == self.set_drive_count
-            && errs.iter().all(|err| matches!(err, Some(DiskError::FileNotFound)));
-        all_drives_clean_not_found.then_some(metadata_fanout_diagnostics)
+        );
+        metadata_read.await
     }
 
     /// The caller holds every object read lock. Only an explicit FileNotFound
@@ -11862,44 +11840,57 @@ impl SetDisks {
     ///    cannot be misclassified as clean absence.
     /// 4. Confirm the set's disk membership and caller's namespace lock fence
     ///    remained intact throughout the probe.
-    async fn probe_batch_delete_prelock_clean_absence(
+    async fn probe_batch_delete_prelock_clean_absence<'a>(
         &self,
         bucket: &str,
-        object: &str,
-        incl_free_versions: bool,
+        targets: &[(&'a str, &str, bool, bool)],
         recovery_work_budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
         outer_fence: Option<&NamespaceLockFence>,
-        repeated_in_batch: bool,
-    ) -> bool {
+    ) -> Vec<&'a str> {
         if outer_fence.is_some_and(NamespaceLockFence::is_lock_lost) {
-            return false;
+            return Vec::new();
         }
         let disks = self.get_disks_internal().await;
-        if self
-            .read_metadata_all_drives_clean_not_found(&disks, bucket, object, incl_free_versions)
-            .await
-            .is_none()
-        {
-            return false;
+        let first =
+            join_all(targets.iter().map(|(_, object, incl_free, _)| {
+                self.read_metadata_all_drives_clean_not_found(&disks, bucket, object, *incl_free)
+            }))
+            .await;
+        let missing = targets
+            .iter()
+            .zip(first)
+            .filter_map(|(target, read)| read.map(|_| target))
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            return Vec::new();
         }
-        if !self
-            .has_no_pending_delete_recovery_transactions_for_prelock(bucket, object, recovery_work_budget, repeated_in_batch)
-            .await
-        {
-            return false;
-        }
-        let Some(metadata_fanout_diagnostics) = self
-            .read_metadata_all_drives_clean_not_found(&disks, bucket, object, incl_free_versions)
-            .await
-        else {
-            return false;
-        };
+        let probes = missing
+            .iter()
+            .map(|(_, object, _, repeated)| (*object, *repeated))
+            .collect::<Vec<_>>();
+        let empty = Self::probe_prelock_empty_transactions(&disks, bucket, &probes, recovery_work_budget).await;
+        let confirmed = missing
+            .into_iter()
+            .zip(empty)
+            .filter_map(|(target, clean)| clean.then_some(target))
+            .collect::<Vec<_>>();
+        let second =
+            join_all(confirmed.iter().map(|(_, object, incl_free, _)| {
+                self.read_metadata_all_drives_clean_not_found(&disks, bucket, object, *incl_free)
+            }))
+            .await;
         if !self.disks_unchanged(&disks).await || outer_fence.is_some_and(NamespaceLockFence::is_lock_lost) {
-            return false;
+            return Vec::new();
         }
-        metadata_fanout_diagnostics.record(GET_OBJECT_PATH_LEGACY_DUPLEX);
-        rustfs_io_metrics::record_get_object_metadata_quorum_result(GET_OBJECT_PATH_LEGACY_DUPLEX, "not_found");
-        true
+        confirmed
+            .into_iter()
+            .zip(second)
+            .filter_map(|((key, ..), observation)| {
+                observation?.record(GET_OBJECT_PATH_LEGACY_DUPLEX);
+                rustfs_io_metrics::record_get_object_metadata_quorum_result(GET_OBJECT_PATH_LEGACY_DUPLEX, "not_found");
+                Some(*key)
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11940,7 +11931,7 @@ impl SetDisks {
     ) -> BatchDeletePrefetchRead {
         if recovery_prefetch == BatchDeleteRecoveryPrefetch::CleanAbsence {
             let disks = self.get_disks_internal().await;
-            let metadata_read = Self::read_metadata_observed(
+            let metadata_read = Self::read_metadata_inner(
                 &disks,
                 "",
                 bucket,
@@ -11950,7 +11941,10 @@ impl SetDisks {
                 false,
                 check_opts.incl_free_versions,
                 true,
+                true,
                 self.default_parity_count,
+                crate::set_disk::core::metadata_read::MetadataBatching::for_delete_source(check_opts),
+                false,
             );
             #[cfg(feature = "diagnostic-read-version-caller")]
             let metadata_read_result = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
@@ -12831,37 +12825,27 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         }
                     }
                 }
-                let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
-                let outer_fence_ref = outer_namespace_lock_fence.as_ref();
-                let mut candidates = candidates.into_iter();
-                let probes = futures::stream::iter(std::iter::from_fn(move || {
-                    loop {
-                        let (lock_name, target) = candidates.next()?;
-                        let Some((object_name, incl_free_versions, repeated_in_batch)) = target else {
-                            continue;
+                let probe_targets: Vec<_> = candidates
+                    .into_iter()
+                    .filter_map(|(lock_name, target)| {
+                        target.map(|(object_name, incl_free, repeated)| (lock_name, object_name, incl_free, repeated))
+                    })
+                    .collect();
+                if !probe_targets.is_empty() {
+                    let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
+                    let outer_fence_ref = outer_namespace_lock_fence.as_ref();
+                    for targets in probe_targets.chunks(BULK_DELETE_SOURCE_READS) {
+                        let Ok(permits) = u32::try_from(targets.len()) else {
+                            break;
                         };
-                        return Some(async move {
-                            let _permit = bulk_delete_io_permit(source_limit).await;
-                            let clean_absent = self
-                                .probe_batch_delete_prelock_clean_absence(
-                                    bucket,
-                                    object_name,
-                                    incl_free_versions,
-                                    recovery_work_budget,
-                                    outer_fence_ref,
-                                    repeated_in_batch,
-                                )
-                                .await;
-                            (lock_name, clean_absent)
-                        });
-                    }
-                }))
-                .buffer_unordered(BULK_DELETE_SOURCE_READS);
-                let mut probes = std::pin::pin!(probes);
-                while let Some((lock_name, clean_absent)) = probes.next().await {
-                    if clean_absent {
-                        locked_objects.remove(lock_name);
-                        prelock_clean_absent_keys.insert(lock_name);
+                        let _permits = bulk_delete_io_permits(source_limit, permits).await;
+                        for lock_name in self
+                            .probe_batch_delete_prelock_clean_absence(bucket, targets, recovery_work_budget, outer_fence_ref)
+                            .await
+                        {
+                            locked_objects.remove(lock_name);
+                            prelock_clean_absent_keys.insert(lock_name);
+                        }
                     }
                 }
             }
