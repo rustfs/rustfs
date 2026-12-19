@@ -1636,20 +1636,76 @@ fn ensure_multipart_bucket_lifecycle_lock_held(bucket: &str, object: &str, opts:
     Ok(())
 }
 
-fn empty_upload_fallback_possible(successful_responses: usize, errs: &[Option<DiskError>]) -> bool {
-    successful_responses == 0
-        && errs.iter().any(|err| matches!(err, Some(DiskError::FileNotFound)))
-        && errs.iter().all(|err| match err {
-            Some(DiskError::FileNotFound) => true,
-            Some(err) => OBJECT_OP_IGNORED_ERRS.contains(err),
-            None => false,
-        })
+fn has_part_directory_artifact(entries: &[String]) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.starts_with("part.") || (entry.starts_with(".part.") && entry.ends_with(".rustfs-txn")))
+}
+
+fn empty_upload_fallback_possible(
+    total_slots: usize,
+    pending: usize,
+    confirmed_absent: usize,
+    non_ignored_errors: usize,
+    read_quorum: usize,
+    policy: MissingPartDirectoryPolicy,
+) -> bool {
+    if total_slots == 0 || non_ignored_errors > 0 {
+        return false;
+    }
+    let max_possible_absent = confirmed_absent + pending;
+    if max_possible_absent < read_quorum {
+        return false;
+    }
+    match policy {
+        MissingPartDirectoryPolicy::RequireAllDisks => max_possible_absent == total_slots,
+        MissingPartDirectoryPolicy::QuorumAbsence => total_slots.saturating_sub(max_possible_absent) < read_quorum,
+    }
+}
+
+fn empty_part_listing_proven(
+    errs: &[Option<DiskError>],
+    object_parts: &[Vec<String>],
+    read_quorum: usize,
+    policy: MissingPartDirectoryPolicy,
+    all_online_reduced: bool,
+) -> bool {
+    if errs.is_empty() || errs.len() != object_parts.len() {
+        return false;
+    }
+    let mut confirmed_absent = 0usize;
+    let mut unavailable = 0usize;
+    for (err, entries) in errs.iter().zip(object_parts) {
+        match err {
+            Some(DiskError::FileNotFound) => confirmed_absent += 1,
+            None if !has_part_directory_artifact(entries) => confirmed_absent += 1,
+            None => {}
+            Some(err) if OBJECT_OP_IGNORED_ERRS.contains(err) => unavailable += 1,
+            Some(_) => return false,
+        }
+    }
+    if all_online_reduced && unavailable == 0 {
+        return match policy {
+            MissingPartDirectoryPolicy::RequireAllDisks | MissingPartDirectoryPolicy::QuorumAbsence => true,
+        };
+    }
+    if confirmed_absent < read_quorum {
+        return false;
+    }
+    match policy {
+        MissingPartDirectoryPolicy::RequireAllDisks => confirmed_absent == errs.len(),
+        // Once at least `read_quorum` disks confirm zero part/txn artifacts and
+        // strictly fewer than `read_quorum` slots remain unaccounted for (with no
+        // non-ignored errors), neither a write-quorum committed part (`W >= D`) nor
+        // a read-quorum readable part (`D`) can exist on the unavailable disks.
+        MissingPartDirectoryPolicy::QuorumAbsence => errs.len().saturating_sub(confirmed_absent) < read_quorum,
+    }
 }
 
 #[derive(Clone, Copy)]
 enum MissingPartDirectoryPolicy {
     RequireAllDisks,
-    StagingQuota,
+    QuorumAbsence,
 }
 
 async fn collect_list_parts_results<F>(
@@ -1660,10 +1716,13 @@ async fn collect_list_parts_results<F>(
 where
     F: Future<Output = disk::error::Result<Vec<String>>> + Send + 'static,
 {
-    let mut errs = vec![Some(DiskError::DiskNotFound); tasks.len()];
-    let mut object_parts = vec![Vec::new(); tasks.len()];
+    let total_slots = tasks.len();
+    let mut errs = vec![Some(DiskError::DiskNotFound); total_slots];
+    let mut object_parts = vec![Vec::new(); total_slots];
     let mut successful_responses = 0usize;
-    let mut pending = tasks.len();
+    let mut confirmed_absent = 0usize;
+    let mut non_ignored_errors = 0usize;
+    let mut pending = total_slots;
     let mut join_set = JoinSet::new();
 
     for (index, task) in tasks.into_iter().enumerate() {
@@ -1676,34 +1735,39 @@ where
         match join_result {
             Ok((index, Ok(parts))) => {
                 errs[index] = None;
+                if !has_part_directory_artifact(&parts) {
+                    confirmed_absent += 1;
+                }
                 object_parts[index] = parts;
                 successful_responses += 1;
             }
             Ok((index, Err(err))) => {
+                if err == DiskError::FileNotFound {
+                    confirmed_absent += 1;
+                } else if !OBJECT_OP_IGNORED_ERRS.contains(&err) {
+                    non_ignored_errors += 1;
+                }
                 errs[index] = Some(err);
             }
             Err(_) => {}
         }
 
-        if successful_responses + pending < read_quorum && !empty_upload_fallback_possible(successful_responses, &errs) {
+        if successful_responses + pending < read_quorum
+            && !empty_upload_fallback_possible(
+                total_slots,
+                pending,
+                confirmed_absent,
+                non_ignored_errors,
+                read_quorum,
+                missing_dir_policy,
+            )
+        {
             return Err(DiskError::ErasureReadQuorum);
         }
     }
 
     if successful_responses < read_quorum {
-        let file_not_found = errs.iter().filter(|err| matches!(err, Some(DiskError::FileNotFound))).count();
-        let all_absent = file_not_found == errs.len();
-        // The staging quota scan counts readable parts and must still admit a
-        // fresh upload on a degraded set. A client listing cannot take that
-        // shortcut: an unavailable disk may still hold a part to recover.
-        let quota_scan_absent = matches!(missing_dir_policy, MissingPartDirectoryPolicy::StagingQuota)
-            && errs.len().saturating_sub(file_not_found) < read_quorum
-            && errs.iter().all(|err| match err {
-                Some(DiskError::FileNotFound) => true,
-                Some(err) => OBJECT_OP_IGNORED_ERRS.contains(err),
-                None => false,
-            });
-        if file_not_found >= read_quorum && (all_absent || quota_scan_absent) {
+        if empty_part_listing_proven(&errs, &object_parts, read_quorum, missing_dir_policy, false) {
             return Err(DiskError::FileNotFound);
         }
 
@@ -2867,7 +2931,7 @@ impl SetDisks {
             ]),
             SLASH_SEPARATOR
         );
-        match Self::list_parts(&disks, &part_path, read_quorum, false, MissingPartDirectoryPolicy::StagingQuota).await {
+        match Self::list_parts(&disks, &part_path, read_quorum, false, MissingPartDirectoryPolicy::QuorumAbsence).await {
             Ok(part_numbers) if !part_numbers.is_empty() => {
                 let Ok(object_parts) = Self::read_parts(&disks, &part_path, &part_numbers, read_quorum).await else {
                     return false;
@@ -3122,11 +3186,9 @@ impl SetDisks {
             return Err(err);
         }
 
+        let confirmed_empty = empty_part_listing_proven(&errs, &object_parts, read_quorum, missing_dir_policy, true);
         let parts = reduce_quorum_part_numbers(object_parts, read_quorum);
-        if parts.is_empty()
-            && matches!(missing_dir_policy, MissingPartDirectoryPolicy::RequireAllDisks)
-            && errs.iter().flatten().any(|err| *err != DiskError::FileNotFound)
-        {
+        if parts.is_empty() && !confirmed_empty {
             return Err(DiskError::ErasureReadQuorum);
         }
         Ok(parts)
@@ -3927,7 +3989,7 @@ impl SetDisks {
                             &upload.upload_id,
                             (part_marker, STAGED_QUOTA_SCAN_PAGE_SIZE),
                             &no_lock_opts,
-                            MissingPartDirectoryPolicy::StagingQuota,
+                            MissingPartDirectoryPolicy::QuorumAbsence,
                         )
                         .await
                     {
@@ -5586,15 +5648,13 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         max_parts: usize,
         opts: &ObjectOptions,
     ) -> Result<ListPartsInfo> {
-        self.list_object_parts_with_policy(
-            bucket,
-            object,
-            upload_id,
-            (part_number_marker, max_parts),
-            opts,
-            MissingPartDirectoryPolicy::RequireAllDisks,
-        )
-        .await
+        let missing_dir_policy = if opts.strict_multipart_part_sizes {
+            MissingPartDirectoryPolicy::RequireAllDisks
+        } else {
+            MissingPartDirectoryPolicy::QuorumAbsence
+        };
+        self.list_object_parts_with_policy(bucket, object, upload_id, (part_number_marker, max_parts), opts, missing_dir_policy)
+            .await
     }
 
     #[tracing::instrument(level = "trace", skip(self))]
@@ -8106,6 +8166,45 @@ pub fn multipart_object_checksum_record(
     };
 
     Ok(checksum.to_bytes(combined))
+}
+
+#[cfg(feature = "fuzzing")]
+pub async fn fuzz_evaluate_list_parts_quorum(
+    outcomes: Vec<disk::error::Result<Vec<String>>>,
+    read_quorum: usize,
+    strict_size: bool,
+) -> disk::error::Result<Vec<usize>> {
+    let policy = if strict_size {
+        MissingPartDirectoryPolicy::RequireAllDisks
+    } else {
+        MissingPartDirectoryPolicy::QuorumAbsence
+    };
+    let tasks = outcomes
+        .into_iter()
+        .map(|outcome| async move {
+            match outcome {
+                Err(DiskError::FileNotFound) if strict_size => Ok(Vec::new()),
+                result => result,
+            }
+        })
+        .collect();
+    let (errs, object_parts) = match collect_list_parts_results(tasks, read_quorum, policy).await {
+        Ok(collected) => collected,
+        Err(DiskError::FileNotFound) => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    if strict_size {
+        return validate_part_size_observations(&errs, &object_parts, read_quorum);
+    }
+    if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum) {
+        return Err(err);
+    }
+    let confirmed_empty = empty_part_listing_proven(&errs, &object_parts, read_quorum, policy, true);
+    let parts = reduce_quorum_part_numbers(object_parts, read_quorum);
+    if parts.is_empty() && !confirmed_empty {
+        return Err(DiskError::ErasureReadQuorum);
+    }
+    Ok(parts)
 }
 
 #[cfg(test)]
