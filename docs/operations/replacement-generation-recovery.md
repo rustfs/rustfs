@@ -36,6 +36,8 @@ On upgrade, an exhausted rebuild whose recorded failure is exactly `Heal task ti
 
 A container restart can change the Linux mount ID. If only that ID changed and every endpoint, canonical path, physical device list, device number and root inode still matches, recovery reserves a fresh successor and the retry in the same durable update. The successor takes over the markers and scans from the beginning. It never resumes the predecessor's cursor. An unavailable target, a different root, a missing or conflicting marker, or a full 32-link lineage prevents this admission.
 
+If the successor exhausts its rebuild budget, another remount cannot grant a new retry. A readiness deferral on an exhausted pass requires the original target identities. Recovery checks readiness and available lineage space before it validates the old checkpoint or lists buckets for a remounted timeout.
+
 Keep the fixed version on the recovering node through verification and marker cleanup. Check `GET /rustfs/admin/v4/heal/replacement-recovery` for the successor's `completed` record with a `verifiedAt` timestamp on the expected slots. The predecessor can report `transferred` before the scan finishes. Leave `healing.bin` and `.rustfs-replacement.lock` in place.
 
 `max_retries` counts rebuild attempts only. A rebuild attempt starts after the

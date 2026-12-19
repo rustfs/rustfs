@@ -16,7 +16,7 @@ use super::*;
 use crate::heal::storage::ReplacementExecution;
 use rustfs_utils::hash::HashAlgorithm;
 
-const MAX_HANDOFF_LINEAGE: usize = 32;
+pub(super) const MAX_HANDOFF_LINEAGE: usize = 32;
 
 pub(super) enum HandoffAdmission {
     Active,
@@ -386,6 +386,8 @@ impl ResumeManager {
                 // The successor inherits this count unchanged and must have
                 // exactly one actual rebuild attempt under the same cap.
                 current.retry_count = current.max_retries - 1;
+                current.replacement_retry_waiting_for_target = false;
+                current.dangling_delete_retry_not_before = None;
             }
             current.replacement_handoff = Some(ReplacementHandoff {
                 phase: ReplacementHandoffPhase::Prepared,

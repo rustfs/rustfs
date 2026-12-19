@@ -1394,6 +1394,9 @@ impl ResumeManager {
     ) -> Result<bool> {
         let execution = storage.replacement_execution(&state.replacement_targets).await?;
         let remounted = execution.identities() != state.replacement_target_identities;
+        if remounted && state.replacement_lineage.len() >= handoff::MAX_HANDOFF_LINEAGE {
+            return Err(replacement_recovery_conflict("replacement handoff lineage is full"));
+        }
         if remounted && !state.timeout_remount_matches(execution.identities()) {
             return Err(Error::ReplacementTargetNotReady("timed-out replacement target root changed".to_string()));
         }
@@ -1414,13 +1417,6 @@ impl ResumeManager {
         {
             return Ok(false);
         }
-        let buckets = if remounted {
-            // Validate the old checkpoint without carrying it into the new generation.
-            CheckpointManager::is_resumable(&self.disk, &state.task_id).await?;
-            storage.list_buckets().await?.into_iter().map(|bucket| bucket.name).collect()
-        } else {
-            Vec::new()
-        };
         if !storage
             .replacement_targets_ready_for_retry(&state.set_disk_id, &state.replacement_targets, execution.identities())
             .await?
@@ -1430,6 +1426,15 @@ impl ResumeManager {
             ));
         }
         if remounted {
+            // Checkpoint validation can persist a blocked marker. Only do it
+            // for an admissible retry, then fence changes during discovery.
+            CheckpointManager::is_resumable(&self.disk, &state.task_id).await?;
+            let buckets = storage.list_buckets().await?.into_iter().map(|bucket| bucket.name).collect();
+            if storage.replacement_target_identities(&state.replacement_targets).await? != execution.identities() {
+                return Err(Error::ReplacementTargetNotReady(
+                    "target changed during replacement timeout recovery".to_string(),
+                ));
+            }
             current
                 .reserve_replacement_handoff(state, &execution, buckets, handoff::HandoffAdmission::LegacyTimeout(markers))
                 .await?;
@@ -1489,6 +1494,13 @@ impl ResumeManager {
             )
             .await?;
         if ready && !legacy_rearm {
+            return Ok(false);
+        }
+        // A failed readiness probe can also mean that the mount changed.
+        // Only the original targets may defer an exhausted pass. Hold the
+        // leases through both durable rewinds so a remount cannot grant credit.
+        let execution = storage.replacement_execution(&state.replacement_targets).await?;
+        if execution.identities() != state.replacement_target_identities {
             return Ok(false);
         }
         // Legacy exhausted passes may already have a checkpoint containing

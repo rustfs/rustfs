@@ -310,6 +310,13 @@ async fn legacy_replacement_timeout_keeps_corrupt_checkpoint_exhausted() {
 async fn legacy_replacement_timeout_hands_off_remounted_target_once() {
     for boundary in [None, Some("prepared"), Some("successor_published")] {
         let (_dirs, manager, mut storage) = legacy_timeout_fixture(2).await;
+        if boundary == Some("prepared") {
+            let mut state = manager.state.write().await;
+            state.replacement_retry_waiting_for_target = true;
+            state.dangling_delete_retry_not_before = Some(1);
+            drop(state);
+            manager.save_state_strict().await.expect("persist expired waits");
+        }
         let source = manager.get_state().await;
         let mut mounts = source.replacement_target_identities.clone();
         mounts[0].filesystem_identity = "8469:64770:2".into();
@@ -337,6 +344,8 @@ async fn legacy_replacement_timeout_hands_off_remounted_target_once() {
             .expect("reload after restart");
         let prepared = parent.get_state().await;
         assert_eq!(prepared.retry_count, source.max_retries - 1);
+        assert!(!prepared.replacement_retry_waiting_for_target);
+        assert_eq!(prepared.dangling_delete_retry_not_before, None);
         let link = prepared.replacement_handoff.expect("reserve exactly one successor").link;
         assert_eq!(link.expected_markers, original);
         assert_eq!(link.targets, mounts);
@@ -378,6 +387,119 @@ async fn legacy_replacement_timeout_hands_off_remounted_target_once() {
                 .await
                 .expect("no second grant")
         );
+        let exhausted = child.get_state().await;
+        let mut remounted = exhausted.replacement_target_identities.clone();
+        remounted[0].filesystem_identity = "8471:64770:2".into();
+        storage.execution = ReplacementExecution::for_test(storage.execution.test_disks().to_vec(), remounted);
+        let restarted = ResumeManager::load_replacement_intent(manager.disk.clone(), &next.task_id)
+            .await
+            .expect("reload exhausted successor after a remount");
+        assert!(
+            !restarted
+                .rearm_replacement_recovery_if_needed(&storage)
+                .await
+                .expect("no retry on remount")
+        );
+        let durable = ResumeManager::load_replacement_intent(manager.disk.clone(), &next.task_id)
+            .await
+            .expect("check that no successor or budget was published");
+        assert_eq!(durable.get_state().await, exhausted);
+        assert_eq!(storage.bucket_lists.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn exhausted_rebuilding_deferral_requires_the_original_mount() {
+    let (_dirs, manager, mut storage) = legacy_timeout_fixture(1).await;
+    let attempts = manager.get_state().await.max_retries;
+    manager
+        .record_replacement_failure(&Error::TaskTimeout, attempts)
+        .await
+        .expect("exhaust explicit deadline");
+    let source = manager.get_state().await;
+    let original = storage.execution.clone();
+    let mut changed = source.replacement_target_identities.clone();
+    changed[0].filesystem_identity = "8469:64770:2".into();
+    storage.execution = ReplacementExecution::for_test(original.test_disks().to_vec(), changed);
+    storage.ready_rebuilding_target = false;
+    assert!(
+        !manager
+            .rearm_replacement_recovery_if_needed(&storage)
+            .await
+            .expect("reject changed mount")
+    );
+    let checkpoint = CheckpointManager::load_from_disk(manager.disk.clone(), &source.task_id)
+        .await
+        .expect("original checkpoint");
+    assert_eq!(checkpoint.resume_position().await, (2, 3));
+    assert_eq!(manager.get_state().await, source);
+
+    storage.execution = original;
+    assert!(
+        manager
+            .rearm_replacement_recovery_if_needed(&storage)
+            .await
+            .expect("defer unformatted original target")
+    );
+    let deferred = manager.get_state().await;
+    assert_eq!(deferred.retry_count, attempts - 1);
+    assert!(deferred.replacement_retry_waiting_for_target);
+    assert!(deferred.replacement_handoff.is_none());
+}
+
+#[tokio::test]
+async fn legacy_replacement_timeout_checks_admission_before_checkpoint_or_listing() {
+    for capped in [false, true] {
+        let (_dirs, manager, mut storage) = legacy_timeout_fixture(1).await;
+        storage.ready_rebuilding_target = capped;
+        if capped {
+            let mut state = manager.state.write().await;
+            let mut successor = state.task_id.clone();
+            for _ in 0..MAX_HANDOFF_LINEAGE {
+                let predecessor = Uuid::new_v4().to_string();
+                let link = ReplacementHandoffLink {
+                    transaction_id: Uuid::new_v4().to_string(),
+                    predecessor: predecessor.clone(),
+                    successor,
+                    set_disk_id: state.set_disk_id.clone(),
+                    source_sha256: vec![1; 32],
+                    targets: state.replacement_target_identities.clone(),
+                    expected_markers: vec![None],
+                    buckets: state.replacement_buckets.clone(),
+                };
+                state.replacement_lineage.push(link);
+                successor = predecessor;
+            }
+            state.replacement_lineage.reverse();
+            state.replacement_predecessor = state.replacement_lineage.last().map(|link| link.predecessor.clone());
+            drop(state);
+            manager.save_state_strict().await.expect("persist full lineage");
+        }
+        let source = manager.get_state().await;
+        let mut mounted = source.replacement_target_identities.clone();
+        mounted[0].filesystem_identity = "8469:64770:2".into();
+        storage.execution = ReplacementExecution::for_test(storage.execution.test_disks().to_vec(), mounted);
+        for corrupt in [false, true] {
+            if corrupt {
+                manager
+                    .disk
+                    .write_all(
+                        RUSTFS_META_BUCKET,
+                        &format!("{BUCKET_META_PREFIX}/{}_{RESUME_CHECKPOINT_FILE}", source.task_id),
+                        "corrupt".into(),
+                    )
+                    .await
+                    .expect("corrupt the checkpoint behind the gate");
+            }
+            let result = manager.rearm_replacement_recovery_if_needed(&storage).await;
+            assert!(!matches!(result, Ok(true)));
+            assert_eq!(storage.bucket_lists.load(Ordering::SeqCst), 0);
+            assert!(!CheckpointManager::is_blocked(&manager.disk, &source.task_id).await);
+            let durable = ResumeManager::load_replacement_intent(manager.disk.clone(), &source.task_id)
+                .await
+                .expect("no change to exhausted intent");
+            assert_eq!(durable.get_state().await, source);
+        }
     }
 }
 
@@ -392,6 +514,7 @@ async fn legacy_replacement_timeout_rejects_unsafe_remounts() {
         "missing",
         "foreign",
         "unready",
+        "during_listing",
         "proof",
         "checkpoint",
     ] {
@@ -415,6 +538,7 @@ async fn legacy_replacement_timeout_rejects_unsafe_remounts() {
                 .await
                 .expect("replace owner"),
             "unready" => storage.ready_rebuilding_target = false,
+            "during_listing" => storage.change_identity_on_call = 0,
             "proof" => {
                 let proof = super::super::replacement::ReplacementCompletionProof::from_state(&source, 1).expect("prior proof");
                 manager
