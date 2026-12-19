@@ -2446,31 +2446,30 @@ impl RemoteDisk {
     pub(crate) async fn try_finish_and_finalize_prepared_delete_batch(
         &self,
         volume: &str,
-        items: &[crate::disk::FinishPreparedDeleteBatchItem],
+        items: Vec<crate::disk::FinishPreparedDeleteBatchItem>,
         work_budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
     ) -> Result<(Vec<bool>, bool)> {
         if items.is_empty() {
             return Ok((Vec::new(), false));
         }
-        let mut results = Vec::with_capacity(items.len());
+        let total = items.len();
+        let mut results = Vec::with_capacity(total);
         let mut any_work_limit_exceeded = false;
-        let mut offset = 0usize;
-        while offset < items.len() {
+        let mut pending = items.into_iter();
+        while !pending.as_slice().is_empty() {
             let max_entries =
                 work_budget.map(|budget| budget.remaining().min(crate::disk::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES));
-            let remaining_slice = &items[offset..];
-            let Some(chunk_len) = next_finish_prepared_delete_chunk_len(remaining_slice, max_entries) else {
+            let Some(chunk_len) = next_finish_prepared_delete_chunk_len(pending.as_slice(), max_entries) else {
                 // Single item exceeds RPC payload budget; fall back to inspect/settle for it.
                 results.push(false);
-                offset += 1;
+                pending.next();
                 continue;
             };
-            let chunk = &remaining_slice[..chunk_len];
             match self
                 .recover_delete_transaction(
                     volume,
                     DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch {
-                        items: chunk.to_vec(),
+                        items: pending.by_ref().take(chunk_len).collect(),
                         max_entries,
                     },
                 )
@@ -2482,21 +2481,20 @@ impl RemoteDisk {
                     work_limit_exceeded,
                 }) => {
                     let chunk_results =
-                        validate_and_charge_prepared_batch_reply(chunk_results, chunk.len(), visited, max_entries, work_budget)?;
+                        validate_and_charge_prepared_batch_reply(chunk_results, chunk_len, visited, max_entries, work_budget)?;
                     any_work_limit_exceeded |= work_limit_exceeded;
                     results.extend(chunk_results);
-                    offset += chunk_len;
                 }
                 Ok(_) => return Err(Error::FileCorrupt),
                 Err(error) if is_prepared_delete_batch_fallback_error(&error) => {
-                    results.resize(items.len(), false);
+                    results.resize(total, false);
                     return Ok((results, any_work_limit_exceeded));
                 }
                 Err(error) => {
                     if results.is_empty() {
                         return Err(error);
                     }
-                    results.resize(items.len(), false);
+                    results.resize(total, false);
                     return Ok((results, any_work_limit_exceeded));
                 }
             }
@@ -2580,9 +2578,11 @@ impl RemoteDisk {
                     protocol_version,
                     operation: payload.into(),
                 });
-                let canonical_body = rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref())
-                    .map_err(|_| Error::other("recover_delete_transaction request length cannot be represented"))?;
-                crate::cluster::rpc::set_tonic_canonical_body_digest(&mut request, &canonical_body).map_err(Error::other)?;
+                let sha256 = crate::cluster::rpc::hash_canonical_body(|sink| {
+                    rustfs_protos::write_canonical_recover_delete_transaction_request_body(request.get_ref(), sink)
+                })
+                .map_err(|_| Error::other("recover_delete_transaction request length cannot be represented"))?;
+                crate::cluster::rpc::set_tonic_canonical_body_sha256(&mut request, sha256).map_err(Error::other)?;
                 // UNIMPLEMENTED is deliberately propagated: older peers cannot settle transactions.
                 let response = client
                     .recover_delete_transaction(request)
@@ -18643,8 +18643,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prepared_delete_batch_reply_validation_budget_charging_and_rolling_upgrade_fallback() {
+    #[tokio::test]
+    async fn prepared_delete_batch_reply_validation_budget_charging_and_rolling_upgrade_fallback() {
         use crate::object_api::DeleteRecoveryWorkBudget;
 
         // 1. Happy-path reply charges exact `visited` count and preserves 0-visit fast path.
@@ -18713,6 +18713,25 @@ mod tests {
             Some(PREPARED_DELETE_BATCH_MAX_ITEMS)
         );
         assert_eq!(next_finish_prepared_delete_chunk_len(&many[..5], Some(1024)), Some(5));
+
+        // An old peer rejects the first chunk after its journals have moved.
+        // All input slots, including the unsent tail, still require fallback.
+        runtime_sources::ensure_test_rpc_secret();
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new())
+            .await
+            .expect("old peer must bind");
+        let remote = remote_disk_for_addr(&peer.addr).await;
+        let (results, exhausted) = remote
+            .try_finish_and_finalize_prepared_delete_batch("bucket", many, None)
+            .await
+            .expect("unsupported batch should fall back");
+        assert_eq!(results, vec![false; 40]);
+        assert!(!exhausted);
+        assert_eq!(
+            *peer.peer.unsupported_methods.lock().expect("observed methods"),
+            vec!["/node_service.NodeService/RecoverDeleteTransaction"]
+        );
+        peer.stop().await;
     }
 
     #[tokio::test]

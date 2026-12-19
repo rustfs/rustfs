@@ -7136,6 +7136,22 @@ mod tests {
     }
 
     #[test]
+    fn delete_recovery_streaming_digest_matches_buffered_body() {
+        let request = rustfs_protos::proto_gen::node_service::RecoverDeleteTransactionRequest {
+            disk: "/data/1".into(),
+            volume: "bucket".into(),
+            protocol_version: 2,
+            operation: vec![0x81; 256 * 1024].into(),
+        };
+        let bytes = rustfs_protos::canonical_recover_delete_transaction_request_body(&request).expect("canonical body");
+        let expected: [u8; 32] = Sha256::digest(&bytes).into();
+        let streaming =
+            hash_canonical_body(|sink| rustfs_protos::write_canonical_recover_delete_transaction_request_body(&request, sink))
+                .expect("streaming digest");
+        assert_eq!(streaming, expected);
+    }
+
+    #[test]
     fn hash_canonical_body_matches_vec_builder_sha256() {
         let req = rustfs_protos::proto_gen::node_service::RenameDataRequest {
             disk: "/data/1".to_string(),
