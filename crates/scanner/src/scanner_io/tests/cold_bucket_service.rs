@@ -419,10 +419,15 @@ fn cold_bucket_service_current_cycle_observation_adds_no_debt_while_stale_observ
 
     // bucket-02 produced a fresh complete observation in the current (EPOCH, cycle=7) turn.
     let fresh_cache = build_observed_cache("bucket-02", EPOCH, 7);
+    assert!(
+        fresh_cache.info.scan_observation_recorded_this_turn,
+        "recording a fresh observation must set scan_observation_recorded_this_turn"
+    );
     let mut fresh_work = work();
     fresh_work.claim_service(round.clone(), "bucket-02", ctx.clone(), budget.clone());
     if super::super::io_cache::current_cycle_observation_excuses_failure_debt(
         fresh_cache.completed_bucket_observation(),
+        fresh_cache.info.scan_observation_recorded_this_turn,
         EPOCH,
         7,
     ) {
@@ -434,9 +439,10 @@ fn cold_bucket_service_current_cycle_observation_adds_no_debt_while_stale_observ
     let mut stale_cache = build_observed_cache("bucket-03", EPOCH, 6);
     stale_cache.prepare_bucket_checkpoint("bucket-03", 7, EPOCH, source, plan, identity);
     let mut stale_work = work();
-    stale_work.claim_service(round.clone(), "bucket-03", ctx, budget);
+    stale_work.claim_service(round.clone(), "bucket-03", ctx.clone(), budget.clone());
     if super::super::io_cache::current_cycle_observation_excuses_failure_debt(
         stale_cache.completed_bucket_observation(),
+        stale_cache.info.scan_observation_recorded_this_turn,
         EPOCH,
         7,
     ) {
@@ -444,10 +450,34 @@ fn cold_bucket_service_current_cycle_observation_adds_no_debt_while_stale_observ
     }
     drop(stale_work);
 
-    let partial = HashSet::from(["bucket-02".to_string(), "bucket-03".to_string()]);
+    // bucket-04 produced a Turn-1 observation in (EPOCH, cycle=7), persisted it, and then
+    // failed in Turn-2 of the SAME (EPOCH, cycle=7) without recording a fresh observation.
+    let turn1_cache = build_observed_cache("bucket-04", EPOCH, 7);
+    let turn2_reloaded = DataUsageCache::unmarshal(&turn1_cache.marshal_msg().expect("serialize")).expect("reload");
+    assert!(
+        !turn2_reloaded.info.scan_observation_recorded_this_turn,
+        "reloading a persisted cache for Turn-2 must clear scan_observation_recorded_this_turn"
+    );
+    assert!(
+        turn2_reloaded.completed_bucket_observation().is_some(),
+        "Turn-1 observation remains readable on disk across turns"
+    );
+    let mut turn2_work = work();
+    turn2_work.claim_service(round.clone(), "bucket-04", ctx, budget);
+    if super::super::io_cache::current_cycle_observation_excuses_failure_debt(
+        turn2_reloaded.completed_bucket_observation(),
+        turn2_reloaded.info.scan_observation_recorded_this_turn,
+        EPOCH,
+        7,
+    ) {
+        turn2_work.mark_service_interrupted();
+    }
+    drop(turn2_work);
+
+    let partial = HashSet::from(["bucket-02".to_string(), "bucket-03".to_string(), "bucket-04".to_string()]);
     let ledger = round
         .settle(&HashSet::new(), &HashSet::new(), &partial)
-        .expect("two buckets were served");
+        .expect("three buckets were served");
     assert_eq!(
         ledger.buckets["bucket-02"].failure_debt, 0,
         "a fresh current-cycle mixed observation must not accrue bucket_failure_debt"
@@ -457,5 +487,9 @@ fn cold_bucket_service_current_cycle_observation_adds_no_debt_while_stale_observ
     assert_eq!(
         ledger.buckets["bucket-03"].failure_debt, 1,
         "an incomplete turn carrying only an older observation must still record debt"
+    );
+    assert_eq!(
+        ledger.buckets["bucket-04"].failure_debt, 1,
+        "a Turn-2 failure in the same cycle must not be excused by a reloaded Turn-1 observation"
     );
 }

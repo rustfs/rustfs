@@ -1366,7 +1366,12 @@ impl FolderScanner {
             .info
             .scan_progress
             .is_some_and(|progress| progress.started_plan != progress.requested_plan);
-        if self.prefix_scan_scope.is_some() || self.resume_frontier.is_some() || self.coverage_gap || mixed_coverage {
+        if self.prefix_scan_scope.is_some()
+            || self.resume_frontier.is_some()
+            || self.coverage_gap
+            || self.live_directory_mutated
+            || mixed_coverage
+        {
             return;
         }
 
@@ -1391,6 +1396,7 @@ impl FolderScanner {
             || self.resume_frontier.is_some()
             || self.old_cache.has_scan_position()
             || self.coverage_gap
+            || self.live_directory_mutated
             || mixed_coverage
             || has_failed_objects
         {
@@ -3005,8 +3011,7 @@ impl FolderScanner {
         // A directory with queued children keeps its index until they end:
         // a restart replays this listing to reach the unfinished child.
         if (indexed && dir_reader.as_ref().is_some_and(|reader| !reader.finished_listing())) || forced_unfinished {
-            return Err(ScannerError::Io(std::io::Error::new(
-                ErrorKind::Interrupted,
+            return Err(ScannerError::Io(directory_cursor::directory_changed_io_error(
                 "scanner directory changed before listing completed",
             )));
         }
@@ -3169,7 +3174,7 @@ impl FolderScanner {
             .await??
             {
                 Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::Interrupted => {
+                Err(err) if directory_cursor::is_directory_changed_io_error(&err) => {
                     debug!(
                         target: "rustfs::scanner::folder",
                         event = EVENT_SCANNER_FOLDER_STATE,
@@ -3180,6 +3185,7 @@ impl FolderScanner {
                         "Scanner observed live directory mutation during traversal; downgrading sweep to uncertified observation"
                     );
                     self.live_directory_mutated = true;
+                    self.new_cache.info.scan_live_directory_mutated = true;
                     listing.abandoned_children.clear();
                     return Ok(false);
                 }
@@ -3424,11 +3430,14 @@ pub(crate) async fn scan_data_folder_scoped(
     }
     let next_cycle = cache.info.next_cycle;
     let resume_position_on_entry = cache.has_scan_position();
+    let resumed_live_directory_mutated = cache.info.scan_live_directory_mutated && resume_position_on_entry;
     let had_scan_checkpoint = cache.info.scan_checkpoint.is_some();
-    let new_cache = DataUsageCache {
+    let mut new_cache = DataUsageCache {
         info: clone_cache_value(&cache.info),
         ..Default::default()
     };
+    new_cache.info.scan_live_directory_mutated = resumed_live_directory_mutated;
+    new_cache.info.scan_observation_recorded_this_turn = false;
     let usage_updates = updates.map(|sender| ScannerUsageUpdates::new(sender, bucket_name.clone()));
     let resume_failed_paths = if resume_frontier.is_some() {
         failed_scan_paths(&cache)
@@ -3491,7 +3500,7 @@ pub(crate) async fn scan_data_folder_scoped(
         resume_frontier,
         resume_failed_paths,
         coverage_gap: false,
-        live_directory_mutated: false,
+        live_directory_mutated: resumed_live_directory_mutated,
         raw_enumeration_progress: Vec::new(),
         directory_checkpoints,
         pending_size_reconciliation_keys: HashSet::new(),
@@ -3615,6 +3624,7 @@ pub(crate) async fn scan_data_folder_scoped(
             new_cache.info.scan_source_trees.clear();
             new_cache.info.scan_coverage_receipt = None;
             new_cache.info.scan_coverage_measured_at = None;
+            new_cache.info.scan_live_directory_mutated = false;
             if had_scan_checkpoint {
                 global_metrics().record_scanner_checkpoint_cleared();
             }
@@ -3657,7 +3667,8 @@ pub(crate) async fn scan_data_folder_scoped(
                 let root_hash = hash_path(&bucket_name);
                 let root_has_progress = data_usage_root_has_progress(&root);
                 let pending_heals_changed = scanner.pending_heals_changed;
-                let legacy_coverage_gap = scanner.coverage_gap && scanner.old_cache.info.scan_progress.is_none();
+                let legacy_coverage_gap =
+                    (scanner.coverage_gap || scanner.live_directory_mutated) && scanner.old_cache.info.scan_progress.is_none();
                 let raw_enumeration_path_page_indexes = scanner.raw_enumeration_path_page_indexes();
                 let (raw_enumeration_cursor, raw_enumeration_page_index) = scanner.take_raw_enumeration_resume_state();
                 let carry_forward_cache = ((raw_enumeration_cursor.is_some() || raw_enumeration_page_index.is_some())
@@ -3746,7 +3757,7 @@ pub(crate) async fn scan_data_folder_scoped(
                 close_disk_guard.close().await;
                 return Err(ScannerError::NamespaceNotFoundCache(Box::new(partial_cache)));
             }
-            if matches!(&e, ScannerError::Io(io) if io.kind() == ErrorKind::Interrupted) {
+            if matches!(&e, ScannerError::Io(io) if directory_cursor::is_directory_changed_io_error(io)) {
                 directory_cursor::forget_bucket(&scanner.local_disk, &scanner.old_cache.info);
                 let mut partial_cache = scanner.old_cache;
                 if partial_cache.cache.is_empty() {
@@ -3768,6 +3779,8 @@ pub(crate) async fn scan_data_folder_scoped(
                 partial_cache.info.scan_source_trees.clear();
                 partial_cache.info.scan_coverage_receipt = None;
                 partial_cache.info.scan_coverage_measured_at = None;
+                partial_cache.info.scan_live_directory_mutated = false;
+                partial_cache.info.scan_observation_recorded_this_turn = false;
                 close_disk_guard.close().await;
                 return Err(ScannerError::PartialCache(Box::new(partial_cache)));
             }
