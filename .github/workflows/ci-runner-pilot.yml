@@ -19,7 +19,7 @@ on:
         description: "Exact 40-character merged main SHA; required for builds"
         type: string
       toolchain:
-        description: "Exact Rust version such as 1.92.0; required for builds"
+        description: "Exact Rust version such as 1.100.1; required for builds"
         type: string
       scratch_root:
         description: "Existing absolute scratch directory; empty uses runner.temp"
