@@ -624,6 +624,57 @@ class WorkflowContractTests(unittest.TestCase):
                 for step in job.get("steps", []):
                     self.assertNotIn("continue-on-error", step)
 
+    def test_image_signing_and_github_attestations_precede_finalization(self):
+        publish_workflow = workflow("release-publish.yml")
+        jobs = publish_workflow["jobs"]
+        self.assertNotIn("id-token", jobs["verify"].get("permissions") or {})
+        self.assertNotIn("attestations", jobs["verify"].get("permissions") or {})
+        version = jobs["version"]
+        self.assertEqual(version["permissions"]["id-token"], "write")
+        self.assertEqual(version["permissions"]["attestations"], "write")
+        self.assertEqual(jobs["channels"]["permissions"]["attestations"], "read")
+        self.assertNotIn("id-token", jobs["channels"]["permissions"])
+
+        steps = version["steps"]
+        names = [step.get("name") for step in steps]
+        promote = names.index("Promote verified version")
+        finalize = names.index("Finalize verified publication")
+        self.assertEqual(steps[promote]["id"], "promote")
+        self.assertIn("publish.py version", steps[promote]["run"])
+        self.assertIn("publish.py finalize", steps[finalize]["run"])
+        attestations = [index for index, step in enumerate(steps) if step.get("uses", "").startswith("actions/attest@")]
+        self.assertEqual(len(attestations), 4)
+        self.assertLess(promote, min(attestations))
+        self.assertLess(max(attestations), finalize)
+        for index in attestations:
+            step = steps[index]
+            self.assertEqual(step["uses"], "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6")
+            self.assertTrue(step["if"].startswith("steps.promote.outputs."))
+            self.assertIs(step["with"]["create-storage-record"], False)
+            self.assertNotIn("push-to-registry", step["with"])
+        self.assertEqual({steps[index]["if"] for index in attestations}, {
+            f"steps.promote.outputs.{label}_{variant}_needed == 'true'"
+            for label in ("provenance", "sbom") for variant in ("musl", "gnu")
+        })
+        provenance = [steps[index]["with"] for index in attestations if "predicate-type" in steps[index]["with"]]
+        sbom = [steps[index]["with"] for index in attestations if "sbom-path" in steps[index]["with"]]
+        self.assertEqual(len(provenance), 2)
+        self.assertEqual(len(sbom), 2)
+        for item in provenance:
+            self.assertEqual(item["predicate-type"], "https://slsa.dev/provenance/v1")
+            self.assertEqual(item["predicate-path"], "attestation/provenance-predicate.json")
+        for item in sbom:
+            self.assertEqual(item["sbom-path"], "sealed/rustfs-${{ needs.verify.outputs.version }}.sbom.cdx.json")
+        self.assertEqual({item["subject-checksums"] for item in provenance + sbom},
+                         {"attestation/subject-musl.txt", "attestation/subject-gnu.txt"})
+
+        seal = workflow("release-complete.yml")["jobs"]["seal"]
+        self.assertEqual(seal["permissions"], {"contents": "read", "actions": "read", "id-token": "write"})
+        self.assertNotIn("secrets", seal)
+        for job in (seal, version, jobs["channels"]):
+            runs = [step.get("run", "") for step in job["steps"]]
+            self.assertTrue(any("scripts/release/install_cosign.sh" in run for run in runs))
+
 
 class ImageWorkflowTests(unittest.TestCase):
     def test_substituting_a_single_platform_scan_archive_is_rejected(self):

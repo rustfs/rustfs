@@ -7,10 +7,10 @@ RustFS builds the final product version before publication. A candidate is ident
 | Workflow | Input | Result | Public writes |
 |---|---|---|---|
 | `release-candidate.yml` | Exact final version and full source SHA | Four Linux archives, native checks, upgrade results, Linux manifest | None |
-| `release-complete.yml` | Successful candidate run, accepted Linux manifest SHA-256, backlog acceptance report | Desktop archives for stable releases, DEB/RPM, OCI images, Helm chart, full certification and sealed manifest | None |
-| `release-publish.yml` | Successful completion run and approved final manifest SHA-256 | Annotated tag, GitHub Release, R2 files, registry images, stable pointers and Helm index | Explicit publication |
+| `release-complete.yml` | Successful candidate run, accepted Linux manifest SHA-256, backlog acceptance report | Desktop archives for stable releases, DEB/RPM, OCI images, Helm chart, full certification, signed release assets and sealed manifest | None |
+| `release-publish.yml` | Successful completion run and approved final manifest SHA-256 | Annotated tag, GitHub Release, R2 files, signed and attested registry images, stable pointers and Helm index | Explicit publication |
 
-The builder workflows (`build.yml`, `package.yml`, `docker.yml`, `helm-package.yml`) are reusable stages. Only `release-publish.yml` has release write credentials. Development builds retain their artifact names and download channel. The daily schedule selects Linux only. The Sunday 16:17 UTC schedule selects macOS and Windows. Manual dispatch can still select any platform list, and both desktop targets remain mandatory for a stable release. Tag pushes no longer start a second compilation.
+The builder workflows (`build.yml`, `package.yml`, `docker.yml`, `helm-package.yml`) are reusable stages. Only `release-publish.yml` writes public release destinations; `release-complete.yml` uses GitHub OIDC only to sign the sealed asset bundles. Development builds retain their artifact names and download channel. The daily schedule selects Linux only. The Sunday 16:17 UTC schedule selects macOS and Windows. Manual dispatch can still select any platform list, and both desktop targets remain mandatory for a stable release. Tag pushes no longer start a second compilation.
 
 ## Freeze and build
 
@@ -42,7 +42,7 @@ The frozen public version determines the archive set. Alpha, beta, RC and previe
 
 Packages and images wrap the accepted Linux binaries. DEB/RPM extraction must reproduce the recorded binary digest. Both OCI variants are checked on amd64 and arm64 and scanned before sealing. Vulnerability scans retain the repository's report-only policy; scanner execution errors still fail the stage. Image OS packages are resolved during packaging, then the actual resulting OCI bytes are accepted and preserved; this is not a promise of reproducible package-manager output.
 
-The Helm chart is tested and packaged before sealing, with chart and application versions equal to the final product version. Full certification requires every platform and upgrade case in the frozen plan for the public version. The initial Linux manifest cannot authorize publication, even for a prerelease. The seal includes artifact hashes, raw evidence, source/input identities, acceptance report, checksums, SBOM and provenance. Successful Linux receipts remain valid while desktop results are added because each receipt binds its own exact archive and executable, the frozen plan, candidate identity and trusted producer.
+The Helm chart is tested and packaged before sealing, with chart and application versions equal to the final product version. Full certification requires every platform and upgrade case in the frozen plan for the public version. The initial Linux manifest cannot authorize publication, even for a prerelease. The seal includes artifact hashes, raw evidence, source/input identities, acceptance report, checksums, SBOM and provenance. The seal job keylessly signs `SHA256SUMS`, the provenance file and the SBOM file with Cosign using GitHub Actions OIDC, verifies each signature, and seals the resulting `.sigstore.json` bundles with the release. The seal job requests `id-token: write` only for this signing step and writes no release destination; the signatures are recorded in the public Sigstore transparency log, and signing occurs before the manifest is finalized so retries reuse the exact approved bundles. Successful Linux receipts remain valid while desktop results are added because each receipt binds its own exact archive and executable, the frozen plan, candidate identity and trusted producer.
 
 Native smoke checks are not a substitute for Console UI and rc acceptance. Complete the release skill's UI/client checks against these exact artifacts, including desktop checks applicable to the release, before asking for final publication approval.
 
@@ -58,7 +58,35 @@ gh workflow run release-publish.yml --ref main \
 
 The publisher downloads the artifact from the exact successful main workflow run, checks GitHub's artifact digest, recomputes file hashes and reruns complete certification. It creates an annotated tag whose message binds the source and manifest. An existing tag or asset with different bytes is a hard failure; tags are never moved and uploads never clobber assets.
 
-Versioned GitHub assets, R2 objects and Docker Hub/GHCR/Quay manifests are uploaded and read back before the Release becomes public. OCI promotion uses `--preserve-digests`; registry conversion fails rather than silently accepting a new image. R2 creation uses atomic `If-None-Match: *`. The small evidence bundle persists with the public Release after Actions artifacts expire. Provenance is descriptive, not a claim of cryptographic attestation.
+Versioned GitHub assets, R2 objects and Docker Hub/GHCR/Quay manifests are uploaded and read back before the Release becomes public. OCI promotion uses `--preserve-digests`; registry conversion fails rather than silently accepting a new image. R2 creation uses atomic `If-None-Match: *`. The small evidence bundle persists with the public Release after Actions artifacts expire. The publisher verifies the sealed release asset signatures, signs each accepted musl and glibc image index digest in all three registries with Cosign keyless signing, attaches SLSA v1 provenance and CycloneDX SBOM attestations to those digests, and creates matching GitHub artifact attestations for both digests. This dual attestation path makes the same sealed provenance and SBOM predicates verifiable with both `cosign verify-attestation` (registry referrers) and `gh attestation verify` (GitHub attestations API). Every signature and attestation is verified before the draft Release is made public. The annotated tag is created through the GitHub Git API and is not GPG/SSH-signed; the signed assets and image attestations authenticate the sealed bytes.
+
+Publication retries reuse matching signatures and attestations and run full verification again before finalization. Missing signatures, failed verification, or mismatched sealed bytes stop the job while the Release remains a draft.
+
+## Verify a published release
+
+Official releases published with this pipeline are signed by digest and carry SLSA v1 provenance and CycloneDX SBOM attestations. Verification needs Cosign v3 and network access to the Sigstore public-good infrastructure; releases published before this pipeline change do not have these signatures or attestations.
+
+Find the image index digest in the GitHub Release notes or in `image-musl.json` and `image-gnu.json` inside `release-evidence.zip`. The musl (`<version>`) and glibc (`<version>-glibc`) tags use the same digest on Docker Hub, GHCR and Quay; replace `docker.io` with `ghcr.io` or `quay.io` to verify the other registries. Verify the exact digest rather than a mutable tag:
+
+```bash
+IMAGE="docker.io/rustfs/rustfs@sha256:<index-digest>"
+IMAGE_IDENTITY="https://github.com/rustfs/rustfs/.github/workflows/release-publish.yml@refs/heads/main"
+cosign verify --certificate-identity "$IMAGE_IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"
+cosign verify-attestation --type slsaprovenance1 --certificate-identity "$IMAGE_IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"
+cosign verify-attestation --type cyclonedx --certificate-identity "$IMAGE_IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"
+gh attestation verify "oci://$IMAGE" --repo rustfs/rustfs --cert-identity "$IMAGE_IDENTITY"
+gh attestation verify "oci://$IMAGE" --repo rustfs/rustfs --cert-identity "$IMAGE_IDENTITY" --predicate-type https://cyclonedx.org/bom
+```
+
+Release asset signatures are produced by the sealing workflow, so verify them with the sealing workflow identity. Download `SHA256SUMS.sigstore.json`, `rustfs-<version>.provenance.json.sigstore.json` and `rustfs-<version>.sbom.cdx.json.sigstore.json` next to the signed release assets:
+
+```bash
+ASSET_IDENTITY="https://github.com/rustfs/rustfs/.github/workflows/release-complete.yml@refs/heads/main"
+cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity "$ASSET_IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+cosign verify-blob --bundle rustfs-<version>.provenance.json.sigstore.json --certificate-identity "$ASSET_IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com rustfs-<version>.provenance.json
+cosign verify-blob --bundle rustfs-<version>.sbom.cdx.json.sigstore.json --certificate-identity "$ASSET_IDENTITY" --certificate-oidc-issuer https://token.actions.githubusercontent.com rustfs-<version>.sbom.cdx.json
+sha256sum --check SHA256SUMS
+```
 
 Publication uses a per-version lock and a shared channel lock, both without cancelling an active run. Stable channels advance only after versioned delivery succeeds. GitHub Latest acts as a monotonic marker during partial channel updates, so an older retry cannot downgrade Docker tags, R2 aliases or installer pointers. Prereleases do not advance stable channels. Helm publishes the already accepted chart after versioned images exist. GitHub's legacy `*-latest.zip` download names remain aliases of the accepted bytes; they become default downloads only when GitHub Latest advances.
 
@@ -66,7 +94,7 @@ Cross-registry publication is not atomic. A channel job can fail after some veri
 
 ## Failure and retention
 
-- Infrastructure failure: rerun failed jobs in the same run. Frozen inputs, successful platform/package/image artifacts and completed seals are reused. Missing or expired artifacts fail closed.
+- Infrastructure failure: rerun failed jobs in the same run. Frozen inputs, successful platform/package/image artifacts, completed seals, and matching verified signatures or attestations are reused. Missing or expired artifacts fail closed.
 - Product or build-input change before tagging: create a new candidate run and repeat affected acceptance. Do not mutate the old candidate.
 - Failure after tagging: resume publication of exactly that seal. A code fix requires a new patch version; never move the tag.
 - New main commits: retain evidence for unchanged source, recipe and inputs. Recheck only affected boundaries; do not restart the entire matrix because an unrelated PR merged.
