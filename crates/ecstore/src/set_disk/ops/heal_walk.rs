@@ -923,12 +923,14 @@ mod tests {
         info.version_id = None;
         info.size = 0;
         info.mod_time = Some(OffsetDateTime::from_unix_timestamp(1).expect("fixture timestamp"));
-        let mut metadata = FileMeta::new();
-        metadata
-            .add_version(info)
-            .expect("fixture metadata should accept the version");
-        let bytes = metadata.marshal_msg().expect("fixture metadata should serialize");
         for &index in holders {
+            info.erasure.index = info.erasure.distribution[index];
+            assert!(info.has_valid_erasure_geometry());
+            let mut metadata = FileMeta::new();
+            metadata
+                .add_version(info.clone())
+                .expect("fixture metadata should accept the version");
+            let bytes = metadata.marshal_msg().expect("fixture metadata should serialize");
             let object_dir = temp_dirs[index]
                 .path()
                 .join(crate::disk::RUSTFS_META_BUCKET)
