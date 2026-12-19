@@ -511,7 +511,7 @@ class FunctionalWorkflowTests(unittest.TestCase):
                     rendered = render(shell_body(lines))
                     # GitHub injects step-level `env:` into the shell. Injected
                     # input values (e.g. INPUTS_PACKAGE_URL) are exposed there after
-                    # arbitre moved `${{ inputs.* }}` out of inline shell strings,
+                    # the workflow moved `${{ inputs.* }}` out of inline shell strings,
                     # so mirror that behavior instead of leaving them unbound.
                     step_env = {}
                     for line in yaml_block(lines, "env", 8) or []:
