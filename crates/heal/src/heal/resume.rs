@@ -1387,6 +1387,17 @@ impl ResumeManager {
         self.save_state_strict().await
     }
 
+    // The target leases serialize executors, but discovery may have loaded
+    // the intent before a newer executor completed a pass. Check its revision
+    // before touching the separately persisted checkpoint, not just at CAS.
+    async fn reload_for_replacement_retry(&self, expected: &ResumeState) -> Result<Self> {
+        let current = Self::load_from_disk_at(self.disk.clone(), &expected.task_id, ResumeStateFile::ReplacementIntent).await?;
+        if *current.state.read().await != *expected {
+            return Err(replacement_recovery_conflict("replacement changed before retry admission"));
+        }
+        Ok(current)
+    }
+
     async fn rearm_legacy_replacement_timeout(
         &self,
         storage: &dyn crate::heal::storage::HealStorageAPI,
@@ -1400,10 +1411,7 @@ impl ResumeManager {
         if remounted && !state.timeout_remount_matches(execution.identities()) {
             return Err(Error::ReplacementTargetNotReady("timed-out replacement target root changed".to_string()));
         }
-        let current = Self::load_from_disk_at(self.disk.clone(), &state.task_id, ResumeStateFile::ReplacementIntent).await?;
-        if *current.state.read().await != *state {
-            return Err(replacement_recovery_conflict("timed-out replacement changed before retry admission"));
-        }
+        let current = self.reload_for_replacement_retry(state).await?;
         let owner = format!("{}:{}", state.set_disk_id, state.task_id);
         let markers = execution.markers().await?;
         if markers.iter().any(|marker| marker.as_deref() != Some(owner.as_str())) {
@@ -1503,17 +1511,16 @@ impl ResumeManager {
         if execution.identities() != state.replacement_target_identities {
             return Ok(false);
         }
+        let current = self.reload_for_replacement_retry(&state).await?;
         // Legacy exhausted passes may already have a checkpoint containing
         // the skipped object ledger.  Rewinding only the resume summary would
         // make the next executor suppress those objects again, so clear the
         // companion checkpoint before publishing the re-armed state.
-        if CheckpointManager::has_checkpoint(&self.disk, &state.task_id).await {
-            CheckpointManager::load_from_disk(self.disk.clone(), &state.task_id)
-                .await?
-                .reset_for_retry()
-                .await?;
+        if let Some(checkpoint) = CheckpointManager::load_resumable(&self.disk, &state.task_id).await? {
+            checkpoint.reset_for_retry().await?;
         }
-        self.defer_retry_until_target_ready_with_rearm(legacy_rearm).await?;
+        current.defer_retry_until_target_ready_with_rearm(legacy_rearm).await?;
+        *self.state.write().await = current.get_state().await;
         Ok(true)
     }
 

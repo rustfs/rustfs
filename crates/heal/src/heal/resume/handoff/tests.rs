@@ -448,6 +448,41 @@ async fn exhausted_rebuilding_deferral_requires_the_original_mount() {
 }
 
 #[tokio::test]
+async fn exhausted_readiness_deferral_preserves_a_newer_checkpoint() {
+    let (_dirs, stale, mut storage) = legacy_timeout_fixture(1).await;
+    let attempts = stale.get_state().await.max_retries;
+    stale
+        .record_replacement_failure(&Error::TaskTimeout, attempts)
+        .await
+        .expect("exhaust the original pass");
+    let initial = stale.get_state().await;
+    storage.ready_rebuilding_target = false;
+    let current = ResumeManager::load_replacement_intent(stale.disk.clone(), &initial.task_id)
+        .await
+        .expect("second observer");
+    assert!(
+        current
+            .rearm_replacement_recovery_if_needed(&storage)
+            .await
+            .expect("admit the original mount")
+    );
+    let checkpoint = CheckpointManager::load_from_disk(stale.disk.clone(), &initial.task_id)
+        .await
+        .expect("load after admission");
+    checkpoint
+        .update_position(4, 7)
+        .await
+        .expect("persist progress of the new pass");
+
+    assert!(stale.rearm_replacement_recovery_if_needed(&storage).await.is_err());
+    let reloaded = CheckpointManager::load_from_disk(stale.disk.clone(), &initial.task_id)
+        .await
+        .expect("reload after stale deferral");
+    assert_eq!(reloaded.resume_position().await, (4, 7), "a stale scanner must not rewind a newer pass");
+    assert_eq!(stale.get_state().await, initial);
+}
+
+#[tokio::test]
 async fn legacy_replacement_timeout_checks_admission_before_checkpoint_or_listing() {
     for capped in [false, true] {
         let (_dirs, manager, mut storage) = legacy_timeout_fixture(1).await;
