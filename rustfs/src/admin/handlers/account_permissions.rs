@@ -1354,4 +1354,90 @@ mod tests {
         .expect("result serializes");
         assert_eq!(value, serde_json::json!({"id":"x","decision":"unknown","potential":true}));
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn console_bucket_settings_batch_allows_owner_and_scoped_cors_callers() {
+        crate::app::gating_test_env::run_large_stack_test("permission-query-console-bucket-settings-10673", || async {
+            let (_directory, store, iam, envelope, cred) = fixture().await;
+            let bucket = format!("permission-bucket-settings-{}", uuid::Uuid::new_v4().simple());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket-settings fixture bucket");
+
+            for cors_action in ["s3:PutBucketCORS", "s3:PutBucketCors"] {
+                let request = parse(serde_json::json!({
+                    "checks": [
+                        {"id": "0", "action": "s3:PutBucketPolicy", "bucket": bucket, "authType": "REST-HEADER"},
+                        {"id": "1", "action": "s3:DeleteBucketPolicy", "bucket": bucket, "authType": "REST-HEADER"},
+                        {"id": "2", "action": "s3:PutBucketEncryption", "bucket": bucket, "authType": "REST-HEADER"},
+                        {"id": "3", "action": cors_action, "bucket": bucket, "authType": "REST-HEADER"},
+                        {"id": "4", "action": "s3:PutBucketTagging", "bucket": bucket, "authType": "REST-HEADER"},
+                        {"id": "5", "action": "s3:PutBucketVersioning", "bucket": bucket, "authType": "REST-HEADER"},
+                        {"id": "6", "action": "admin:SetBucketQuota"},
+                        {"id": "7", "action": "s3:PutBucketObjectLockConfiguration", "bucket": bucket, "authType": "REST-HEADER"}
+                    ]
+                }));
+                let actions = request
+                    .validate()
+                    .unwrap_or_else(|err| panic!("Console Bucket Settings batch with {cors_action} must validate: {err:?}"));
+                assert_eq!(actions[3], Action::S3Action(S3Action::PutBucketCorsAction));
+
+                for (check, action) in request.checks.iter().zip(actions.iter().copied()) {
+                    let owner_result = evaluate_check(&envelope, &cred, true, check, action)
+                        .await
+                        .expect("owner bucket-settings check");
+                    assert_eq!(
+                        owner_result.decision,
+                        Decision::Allowed,
+                        "owner must be allowed check {} ({})",
+                        check.id,
+                        check.action
+                    );
+                }
+            }
+
+            let scoped = rustfs_policy::policy::Policy::parse_config(
+                serde_json::to_vec(&serde_json::json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Action": ["s3:PutBucketCORS"],
+                        "Resource": [format!("arn:aws:s3:::{bucket}")]
+                    }]
+                }))
+                .expect("scoped CORS policy JSON")
+                .as_slice(),
+            )
+            .expect("scoped CORS policy");
+            iam.set_policy("scoped-bucket-cors", scoped)
+                .await
+                .expect("store scoped CORS policy");
+            iam.policy_db_set(&cred.access_key, UserType::Reg, false, "scoped-bucket-cors")
+                .await
+                .expect("attach scoped CORS policy");
+
+            let request = parse(serde_json::json!({
+                "checks": [
+                    {"id": "0", "action": "s3:PutBucketPolicy", "bucket": bucket, "authType": "REST-HEADER"},
+                    {"id": "1", "action": "s3:DeleteBucketPolicy", "bucket": bucket, "authType": "REST-HEADER"},
+                    {"id": "2", "action": "s3:PutBucketEncryption", "bucket": bucket, "authType": "REST-HEADER"},
+                    {"id": "3", "action": "s3:PutBucketCORS", "bucket": bucket, "authType": "REST-HEADER"},
+                    {"id": "4", "action": "s3:PutBucketTagging", "bucket": bucket, "authType": "REST-HEADER"},
+                    {"id": "5", "action": "s3:PutBucketVersioning", "bucket": bucket, "authType": "REST-HEADER"},
+                    {"id": "6", "action": "admin:SetBucketQuota"},
+                    {"id": "7", "action": "s3:PutBucketObjectLockConfiguration", "bucket": bucket, "authType": "REST-HEADER"}
+                ]
+            }));
+            let actions = request.validate().expect("Console Bucket Settings batch validates");
+            for (index, (check, action)) in request.checks.iter().zip(actions).enumerate() {
+                let result = evaluate_check(&envelope, &cred, false, check, action)
+                    .await
+                    .expect("scoped caller bucket-settings check");
+                let expected = if index == 3 { Decision::Allowed } else { Decision::Denied };
+                assert_eq!(result.decision, expected, "scoped caller check {} ({})", check.id, check.action);
+            }
+        });
+    }
 }

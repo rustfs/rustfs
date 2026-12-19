@@ -1,0 +1,1 @@
+{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetBucketCORS","s3:PutBucketCORS","s3:DeleteBucketCORS"],"Resource":["arn:aws:s3:::prod-bkt"]},{"Effect":"Deny","Action":["s3:PutBucketCors"],"Resource":["arn:aws:s3:::prod-bkt"]}]}
