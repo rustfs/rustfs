@@ -2864,6 +2864,47 @@ fn spawn_resync_object_workers<S: ReplicationStorage>(
     worker_txs
 }
 
+/// The targets a heal of a delete marker or a version purge names.
+///
+/// The per-target status in xl.meta is the only durable record of where a
+/// delete was admitted. The decision string is not persisted, so a heal
+/// rebuilds the decision from that record and the configuration as it is now.
+///
+/// A version purge that recorded its targets is owed to the ones still
+/// PENDING or FAILED, and to no other. The record is the complete list of
+/// targets the purge was admitted for, so:
+///
+/// - An owed target is named whatever the configuration says now. The version
+///   stays in xl.meta, hidden from listings, until every such target is
+///   settled: the delete worker delivers the purge while the bucket still
+///   replicates to the target and finishes it locally as abandoned once it
+///   does not. Deciding from the configuration alone would strand a purge
+///   owed to a removed target, and the hidden version would block
+///   `DeleteBucket`.
+/// - A target the configuration names but the record does not was never
+///   admitted for this version. It is not driven: a target that assigns its
+///   own version ids resolves an unknown version by content, and a purge sent
+///   there could remove an unrelated version with the same content; an
+///   unreachable one would pin the hidden version on the source.
+///
+/// `configured`, what the bucket replicates this delete to today, decides
+/// only when no purge target was recorded: a delete marker, which has no
+/// purge state, and a purge from before targets were recorded.
+fn heal_delete_decision(
+    configured: ReplicateDecision,
+    purge_targets: &HashMap<String, VersionPurgeStatusType>,
+) -> ReplicateDecision {
+    if purge_targets.is_empty() {
+        return configured;
+    }
+    let owed: Vec<String> = purge_targets
+        .iter()
+        .filter(|(_, status)| matches!(status, VersionPurgeStatusType::Pending | VersionPurgeStatusType::Failed))
+        .map(|(arn, _)| arn.clone())
+        .collect();
+    replicate_decision_for_admitted_targets(&owed)
+}
+
 pub fn get_heal_replicate_object_info<'a>(
     oi: &'a ObjectInfo,
     rcfg: &'a ReplicationConfig,
@@ -2871,12 +2912,6 @@ pub fn get_heal_replicate_object_info<'a>(
     Box::pin(async move {
         let mut oi = Cow::Borrowed(oi);
         let delete_path = heal_uses_delete_replication_path(oi.delete_marker, &oi.version_purge_status);
-        let stored_delete_decision = if delete_path && !oi.replication_decision.is_empty() {
-            Some(parse_replicate_decision(&oi.bucket, &oi.replication_decision)?)
-        } else {
-            None
-        };
-        let has_stored_delete_decision = stored_delete_decision.is_some();
 
         if let Some(rc) = rcfg.config.as_ref()
             && let Some(role) = effective_role_target_arn(rc)
@@ -2890,15 +2925,15 @@ pub fn get_heal_replicate_object_info<'a>(
             }
         }
 
-        let delete_state = if delete_path && !has_stored_delete_decision {
+        let delete_state = if delete_path {
             ReplicationVersioningStore::prefix_state(&oi.bucket, &oi.name).await?
         } else {
             (false, false)
         };
-        let dsc = if let Some(decision) = stored_delete_decision {
-            decision
-        } else if delete_path {
-            if !delete_state.0 && !delete_state.1 {
+        let delete_unversioned = delete_path && !delete_state.0 && !delete_state.1;
+        let mut replication_state = oi.replication_state();
+        let dsc = if delete_path {
+            let configured = if delete_unversioned {
                 ReplicateDecision::default()
             } else {
                 rcfg.check_delete_for_heal(
@@ -2914,7 +2949,8 @@ pub fn get_heal_replicate_object_info<'a>(
                         ..Default::default()
                     },
                 )
-            }
+            };
+            heal_delete_decision(configured, &replication_state.purge_targets)
         } else {
             must_replicate(
                 oi.bucket.as_str(),
@@ -2924,29 +2960,7 @@ pub fn get_heal_replicate_object_info<'a>(
             .await
         };
 
-        let mut replication_state = oi.replication_state();
-        // A version purge is owed to the targets its purge state names, whatever
-        // the configuration says now: the decision string is not persisted, so a
-        // heal after restart (or after the configuration was removed or edited)
-        // would otherwise never revisit the purge and the hidden version would
-        // block DeleteBucket forever (rustfs/backlog#2340). The delete worker
-        // settles a target the configuration no longer names as abandoned.
-        let dsc = if delete_path && !dsc.replicate_any() {
-            let owed: Vec<String> = replication_state
-                .purge_targets
-                .iter()
-                .filter(|(_, status)| matches!(status, VersionPurgeStatusType::Pending | VersionPurgeStatusType::Failed))
-                .map(|(arn, _)| arn.clone())
-                .collect();
-            if owed.is_empty() {
-                dsc
-            } else {
-                replicate_decision_for_admitted_targets(&owed)
-            }
-        } else {
-            dsc
-        };
-        let existing_obj_resync = if delete_path && !has_stored_delete_decision && !delete_state.0 && !delete_state.1 {
+        let existing_obj_resync = if delete_unversioned {
             Default::default()
         } else {
             rcfg.resync(oi.as_ref(), &dsc, &replication_state.targets).await
@@ -8623,7 +8637,7 @@ mod tests {
     use rustfs_gateway_types::dto::Status;
     use rustfs_gateway_types::persistence::PersistedVersioningConfiguration as VersioningConfiguration;
     use rustfs_gateway_types::persistence::{
-        PersistedReplicationDestination, PersistedReplicationRule, PersistedReplicationStatus,
+        PersistedOptionalReplicationStatus, PersistedReplicationDestination, PersistedReplicationRule, PersistedReplicationStatus,
     };
     use std::collections::HashMap;
     use time::OffsetDateTime;
@@ -12068,14 +12082,21 @@ mod tests {
     #[tokio::test]
     async fn test_get_heal_replicate_object_info_maps_version_purge_status_for_role() {
         let role = "arn:rustfs:replication::target:bucket";
+        let bucket = format!("heal-role-purge-{}", Uuid::new_v4());
+        ReplicationVersioningStore::install_prefix_state_test_config(
+            &bucket,
+            VersioningConfiguration {
+                status: Some("Enabled".to_owned()),
+                ..Default::default()
+            },
+        );
         let oi = ObjectInfo {
-            bucket: "test-bucket".to_string(),
+            bucket,
             name: "key".to_string(),
             delete_marker: false,
             version_purge_status: VersionPurgeStatusType::Pending,
             version_id: Some(Uuid::nil()),
             mod_time: Some(OffsetDateTime::now_utc()),
-            replication_decision: format!("{role}=true;false;{role};"),
             ..Default::default()
         };
         let rcfg = ReplicationConfig::new(
@@ -12087,11 +12108,12 @@ mod tests {
         );
         let roi = get_heal_replicate_object_info(&oi, &rcfg)
             .await
-            .expect("stored purge admission should classify without a live versioning lookup");
+            .expect("a legacy purge status should classify against the role target");
 
         assert_eq!(roi.replication_status_internal, None);
         assert_eq!(roi.version_purge_status_internal.as_deref(), Some(format!("{role}=PENDING;").as_str()));
         assert_eq!(roi.target_purge_statuses.get(role), Some(&VersionPurgeStatusType::Pending));
+        assert_eq!(roi.dsc.replicate_target_arns(), vec![role.to_string()]);
     }
 
     /// The decision string is not persisted: after a restart, or once the
@@ -12192,10 +12214,21 @@ mod tests {
         );
     }
 
+    /// A purge admitted to a target stays owed to it after the rule stops
+    /// replicating version deletes: the persisted purge status is the
+    /// admission, and the rule as it is now does not withdraw it.
     #[tokio::test]
-    async fn heal_pending_purge_preserves_the_persisted_admission_decision() {
+    async fn heal_pending_purge_preserves_the_persisted_admission() {
         let admitted_arn = "arn:rustfs:replication:us-east-1:target:admitted";
         let current_role = "arn:rustfs:replication:us-east-1:target:current";
+        let bucket = format!("heal-persisted-delete-admission-{}", Uuid::new_v4());
+        ReplicationVersioningStore::install_prefix_state_test_config(
+            &bucket,
+            VersioningConfiguration {
+                status: Some("Enabled".to_owned()),
+                ..Default::default()
+            },
+        );
         let rcfg = ReplicationConfig::new(
             Some(PersistedReplicationConfiguration {
                 role: current_role.to_string(),
@@ -12231,12 +12264,11 @@ mod tests {
             }),
         );
         let oi = ObjectInfo {
-            bucket: "heal-persisted-delete-decision".to_string(),
+            bucket,
             name: "object".to_string(),
             version_id: Some(Uuid::new_v4()),
             version_purge_status: VersionPurgeStatusType::Pending,
             version_purge_status_internal: Some(format!("{admitted_arn}=PENDING;")),
-            replication_decision: format!("{admitted_arn}=true;false;{admitted_arn};"),
             ..Default::default()
         };
 
@@ -12248,8 +12280,7 @@ mod tests {
             roi.version_purge_status_internal.as_deref(),
             Some(format!("{admitted_arn}=PENDING;").as_str())
         );
-        assert!(roi.dsc.targets_map.get(admitted_arn).is_some_and(|target| target.replicate));
-        assert!(!roi.dsc.targets_map.contains_key(current_role));
+        assert_eq!(roi.dsc.replicate_target_arns(), vec![admitted_arn.to_string()]);
         assert!(
             roi.existing_obj_resync
                 .targets
@@ -12257,6 +12288,313 @@ mod tests {
                 .is_some_and(|target| target.replicate)
         );
         assert!(!roi.existing_obj_resync.targets.contains_key(current_role));
+    }
+
+    #[derive(Clone, Copy)]
+    enum HealDeleteKind {
+        Marker,
+        Purge,
+        MarkerPurge,
+    }
+
+    struct HealDeleteCase {
+        name: &'static str,
+        kind: HealDeleteKind,
+        /// `(target, status)` as persisted per target in xl.meta.
+        statuses: &'static [(&'static str, &'static str)],
+        /// `(target, replicates deletes)` per rule; `None` is no configuration.
+        rules: Option<&'static [(&'static str, bool)]>,
+        /// A decision string on the in-memory object info. It never reaches
+        /// xl.meta, so it must not decide anything.
+        stale_decision: Option<&'static str>,
+        driven: &'static [&'static str],
+        queued: bool,
+    }
+
+    fn heal_delete_config(rules: Option<&[(&str, bool)]>) -> ReplicationConfig {
+        let Some(rules) = rules else {
+            return ReplicationConfig::new(None, None);
+        };
+        let status = |enabled: bool| if enabled { Status::ENABLED } else { Status::DISABLED }.to_string();
+        ReplicationConfig::new(
+            Some(PersistedReplicationConfiguration {
+                role: String::new(),
+                rules: rules
+                    .iter()
+                    .zip(1..)
+                    .map(|((arn, deletes), priority)| PersistedReplicationRule {
+                        delete_marker_replication: Some(PersistedOptionalReplicationStatus {
+                            status: Some(status(*deletes)),
+                        }),
+                        delete_replication: Some(PersistedReplicationStatus {
+                            status: status(*deletes),
+                        }),
+                        destination: PersistedReplicationDestination {
+                            bucket: (*arn).to_string(),
+                            ..Default::default()
+                        },
+                        existing_object_replication: None,
+                        filter: None,
+                        id: Some(format!("rule-{priority}")),
+                        prefix: Some(String::new()),
+                        priority: Some(priority),
+                        source_selection_criteria: None,
+                        status: Status::ENABLED.to_string(),
+                    })
+                    .collect(),
+            }),
+            Some(BucketTargets {
+                targets: rules
+                    .iter()
+                    .map(|(arn, _)| BucketTarget {
+                        arn: (*arn).to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            }),
+        )
+    }
+
+    /// The whole rule for healing a delete, per kind and per way the
+    /// configuration can drift away from the persisted per-target status.
+    #[tokio::test]
+    async fn heal_drives_a_marker_to_configured_targets_and_a_purge_to_owed_ones() {
+        use super::super::replication_queue_boundary::{ReplicationHealQueueAction, replication_heal_queue_action};
+        use HealDeleteKind::{Marker, MarkerPurge, Purge};
+
+        const OLD: &str = "arn:rustfs:replication:us-east-1:old:bucket";
+        const NEW: &str = "arn:rustfs:replication:us-east-1:new:bucket";
+        const KEPT: &str = "arn:rustfs:replication:us-east-1:kept:bucket";
+        let cases = [
+            HealDeleteCase {
+                name: "marker: its target is still configured",
+                kind: Marker,
+                statuses: &[(OLD, "FAILED")],
+                rules: Some(&[(OLD, true)]),
+                stale_decision: None,
+                driven: &[OLD],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "marker: its target was removed and nothing replicates deletes",
+                kind: Marker,
+                statuses: &[(OLD, "FAILED")],
+                rules: Some(&[(NEW, false)]),
+                stale_decision: None,
+                driven: &[],
+                queued: false,
+            },
+            HealDeleteCase {
+                name: "marker: its target was replaced",
+                kind: Marker,
+                statuses: &[(OLD, "FAILED")],
+                rules: Some(&[(NEW, true)]),
+                stale_decision: None,
+                driven: &[NEW],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "marker: one of its two targets was removed",
+                kind: Marker,
+                statuses: &[(OLD, "FAILED"), (KEPT, "COMPLETED")],
+                rules: Some(&[(KEPT, true)]),
+                stale_decision: None,
+                driven: &[KEPT],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "marker: the configuration was removed",
+                kind: Marker,
+                statuses: &[(OLD, "FAILED")],
+                rules: None,
+                stale_decision: None,
+                driven: &[],
+                queued: false,
+            },
+            HealDeleteCase {
+                name: "marker: no target recorded",
+                kind: Marker,
+                statuses: &[],
+                rules: Some(&[(NEW, true)]),
+                stale_decision: None,
+                driven: &[NEW],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "marker: a stale in-memory decision names only the removed target",
+                kind: Marker,
+                statuses: &[(OLD, "FAILED")],
+                rules: Some(&[(NEW, true)]),
+                stale_decision: Some(OLD),
+                driven: &[NEW],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "purge: its target is still configured",
+                kind: Purge,
+                statuses: &[(OLD, "FAILED")],
+                rules: Some(&[(OLD, true)]),
+                stale_decision: None,
+                driven: &[OLD],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "purge: its target was removed and nothing replicates deletes",
+                kind: Purge,
+                statuses: &[(OLD, "FAILED")],
+                rules: Some(&[(NEW, false)]),
+                stale_decision: None,
+                driven: &[OLD],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "purge: its target was replaced",
+                kind: Purge,
+                statuses: &[(OLD, "FAILED")],
+                rules: Some(&[(NEW, true)]),
+                stale_decision: None,
+                driven: &[OLD],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "purge: a target was added beside its recorded one",
+                kind: Purge,
+                statuses: &[(OLD, "FAILED")],
+                rules: Some(&[(OLD, true), (NEW, true)]),
+                stale_decision: None,
+                driven: &[OLD],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "purge: one of its two targets was removed",
+                kind: Purge,
+                statuses: &[(OLD, "PENDING"), (KEPT, "COMPLETE")],
+                rules: Some(&[(KEPT, true)]),
+                stale_decision: None,
+                driven: &[OLD],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "purge: the configuration was removed",
+                kind: Purge,
+                statuses: &[(OLD, "PENDING")],
+                rules: None,
+                stale_decision: None,
+                driven: &[OLD],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "purge: no target recorded",
+                kind: Purge,
+                statuses: &[],
+                rules: Some(&[(NEW, true)]),
+                stale_decision: None,
+                driven: &[NEW],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "purge: a settled target is not owed again",
+                kind: Purge,
+                statuses: &[(OLD, "COMPLETE"), (KEPT, "FAILED")],
+                rules: Some(&[(NEW, false)]),
+                stale_decision: None,
+                driven: &[KEPT],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "purge: a stale in-memory decision names only the replacement",
+                kind: Purge,
+                statuses: &[(OLD, "FAILED")],
+                rules: None,
+                stale_decision: Some(NEW),
+                driven: &[OLD],
+                queued: true,
+            },
+            HealDeleteCase {
+                name: "purge of a delete marker: its target was replaced",
+                kind: MarkerPurge,
+                statuses: &[(OLD, "FAILED")],
+                rules: Some(&[(NEW, true)]),
+                stale_decision: None,
+                driven: &[OLD],
+                queued: true,
+            },
+        ];
+
+        let mut failures = Vec::new();
+        for case in cases {
+            let bucket = format!("heal-delete-rule-{}", Uuid::new_v4());
+            ReplicationVersioningStore::install_prefix_state_test_config(
+                &bucket,
+                VersioningConfiguration {
+                    status: Some("Enabled".to_owned()),
+                    ..Default::default()
+                },
+            );
+            let statuses = (!case.statuses.is_empty()).then(|| {
+                case.statuses
+                    .iter()
+                    .map(|(arn, status)| format!("{arn}={status};"))
+                    .collect::<String>()
+            });
+            let mut oi = ObjectInfo {
+                bucket,
+                name: "deleted/object".to_string(),
+                version_id: Some(Uuid::new_v4()),
+                mod_time: Some(OffsetDateTime::now_utc()),
+                replication_decision: case
+                    .stale_decision
+                    .map(|arn| format!("{arn}=true;false;{arn};"))
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
+            match case.kind {
+                Marker => {
+                    oi.delete_marker = true;
+                    oi.replication_status = ReplicationStatusType::Failed;
+                    oi.replication_status_internal = statuses;
+                }
+                Purge | MarkerPurge => {
+                    oi.delete_marker = matches!(case.kind, MarkerPurge);
+                    oi.version_purge_status = VersionPurgeStatusType::Failed;
+                    oi.version_purge_status_internal = statuses;
+                }
+            }
+
+            let mut roi = get_heal_replicate_object_info(&oi, &heal_delete_config(case.rules))
+                .await
+                .unwrap_or_else(|err| panic!("{}: classification failed: {err}", case.name));
+
+            let mut driven: Vec<String> = case.driven.iter().map(|arn| (*arn).to_string()).collect();
+            driven.sort();
+            let decided = roi.dsc.replicate_target_arns();
+            if decided != driven {
+                failures.push(format!("{}: drives {decided:?}, expected {driven:?}", case.name));
+            }
+            // The delete worker reads the decision from the state.
+            let handed_over = roi
+                .replication_state
+                .as_ref()
+                .map(|state| state.replicate_decision_str.clone());
+            if handed_over != Some(roi.dsc.to_string()) {
+                failures.push(format!("{}: the state carries {handed_over:?}, not the decision", case.name));
+            }
+            let queued = match replication_heal_queue_action(&mut roi) {
+                ReplicationHealQueueAction::QueueDelete(delete) => {
+                    // The worker limits an attempt to the work item's targets.
+                    let worked = delete.admitted_target_arns();
+                    if worked != driven {
+                        failures.push(format!("{}: the worker is handed {worked:?}, expected {driven:?}", case.name));
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if queued != case.queued {
+                failures.push(format!("{}: queued={queued}, expected {}", case.name, case.queued));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]

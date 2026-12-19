@@ -30,7 +30,7 @@ use std::sync::Arc;
 pub const MAX_BODY_BYTES: u64 = super::MAX_REQUEST_BODY_BYTES as u64;
 const SERVICE: SigService = SigService::S3Vectors;
 const EVIDENCE: &[&str] = &[
-    "https://github.com/boto/botocore/blob/d28159a14c35553d13ce1009327e382eea981cf2/botocore/data/s3vectors/2025-07-15/service-2.json",
+    "https://github.com/boto/botocore/blob/d35cf0069c50e5234db964ba441221409cfa79f9/botocore/data/s3vectors/2025-07-15/service-2.json",
 ];
 
 /// The application must implement both methods using its real IAM and Vector Service.

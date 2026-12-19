@@ -3633,7 +3633,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             };
             Ok(VectorMaintenanceStageResultV1::try_new(
                 stage.to_owned(),
-                vector_maintenance_stage_commit_id(*work.snapshot().job().job_id(), *work.snapshot().job().attempt(), stage)?,
+                work.snapshot().job().stage_commit_id(stage)?,
                 Some(expected),
                 Some((&published.reference).into()),
                 VectorMaintenanceStageOutcome::Committed,
@@ -4065,7 +4065,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 namespace: self.inner.namespace.clone(),
                 name: self.inner.name.clone(),
                 expected_head,
-                commit_id: vector_maintenance_stage_commit_id(*job.job_id(), *job.attempt(), stage)?,
+                commit_id: job.stage_commit_id(stage)?,
                 operation: stage.to_owned(),
                 idempotency_key: None,
                 writer: Some("vector-maintenance".into()),

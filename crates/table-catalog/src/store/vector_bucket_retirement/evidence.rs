@@ -910,7 +910,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             .ok_or_else(|| evidence_error("completed job has no original result"))?;
         let object = index.read_exact_ref(reference, fence)?;
         let result = decode_vector_maintenance_record::<VectorMaintenanceResultV1>(&object.data)?;
-        if result.job_id != job.job_id || result.attempt != job.attempt || result.resource != job.resource {
+        if result.job_id != job.job_id
+            || result.attempt != job.attempt
+            || result.text_retry_generation != job.text_retry_generation
+            || result.resource != job.resource
+        {
             return Err(evidence_error("job result does not bind the exact attempt and resource"));
         }
         let identity = job.resource.identity()?;
@@ -944,6 +948,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             if original.job_id != job.job_id
                 || original.resource != job.resource
                 || original.attempt != job.attempt
+                || original.text_retry_generation != job.text_retry_generation
                 || original.lease != job.lease
                 || original.execution_identity != job.execution_identity
                 || original.input != job.input

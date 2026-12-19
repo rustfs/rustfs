@@ -601,6 +601,30 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::{Notify, oneshot};
 
+    // Some fixtures publish process-wide state that cannot be reset by serializing tests.
+    // Run the same test in a fresh process and fail if the exact filter matches nothing.
+    pub(super) fn run_isolated(module: &str, name: &str) -> bool {
+        const CHILD: &str = "RUSTFS_HEAL_ISOLATED_TEST";
+        let (_, module) = module.split_once("::").expect("test module includes the crate name");
+        let test = format!("{module}::{name}");
+        if let Ok(current) = std::env::var(CHILD) {
+            assert_eq!(current, test, "only the selected test may run in the child");
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([&test, "--exact", "--test-threads=1"])
+            .env(CHILD, &test)
+            .output()
+            .expect("run isolated heal test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "heal child must execute exactly once: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     struct MockStorage;
 
     #[async_trait::async_trait]

@@ -118,6 +118,7 @@ http = { workspace = true }
 temp-env = { workspace = true, features = ["async_closure"] }
 tokio = { workspace = true, features = ["test-util", "fs", "rt-multi-thread"] }
 jiff = { workspace = true }
+proptest = { workspace = true }
 
 [lib]
 doctest = false

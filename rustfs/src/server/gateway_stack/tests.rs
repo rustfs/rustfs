@@ -1771,6 +1771,7 @@ fn early_auth_handoff_enforces_exact_binding_and_one_shot_consumption() {
         info,
         EarlyEnvelopeParts {
             headers: Some(sample_headers),
+            multipart_sse_conditions: None,
             request_context: Some(expected_req_ctx),
             region: Some("us-east-1".to_owned()),
             service: Some("s3".to_owned()),

@@ -419,6 +419,60 @@ pub(in crate::set_disk) fn is_metadata_fanout_ignored_error(err: &DiskError) -> 
     OBJECT_OP_IGNORED_ERRS.iter().any(|ignored| ignored == err)
 }
 
+/// Number of identical absence replies at which `evaluate_object_quorum`
+/// answers that absence whatever the unanswered drives would return.
+///
+/// The reducer votes per error variant and needs `reply_quorum` matching
+/// replies (`total / 2`, or every drive for a parity-0 set). A strict majority
+/// outvotes every other variant and every success combined, and leaves at most
+/// `total - (total / 2 + 1)` drives, fewer than the `total / 2` replies the
+/// smallest readable layout needs (a delete marker, a transitioned version or
+/// a `data == parity` layout). The object's own parity cannot lower this: a
+/// parity-plus-one count is enough only once every drive has answered.
+pub(in crate::set_disk) fn decided_absence_quorum(total_disks: usize, default_parity_count: usize) -> usize {
+    let reply_quorum = if default_parity_count == 0 {
+        total_disks
+    } else {
+        total_disks / 2
+    };
+    reply_quorum.max(total_disks / 2 + 1)
+}
+
+/// Absence replies of one metadata fan-out, tallied per variant as the reducer
+/// votes them.
+///
+/// `VolumeNotFound` is never tallied: once every drive answered an absence the
+/// reducer reports `FileNotFound`, while a `VolumeNotFound` majority beside a
+/// timeout reports `VolumeNotFound`. A `FileNotFound` majority decides only a
+/// latest-version read: an exact-version read can still collect
+/// `FileVersionNotFound` from drives that hold other versions, and a fan-out of
+/// absences only reports `FileVersionNotFound` if any drive returned it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::set_disk) struct MetadataAbsenceTally {
+    file_not_found: usize,
+    version_not_found: usize,
+}
+
+impl MetadataAbsenceTally {
+    pub(in crate::set_disk) fn observe(&mut self, err: &DiskError) {
+        match err {
+            DiskError::FileNotFound => self.file_not_found = self.file_not_found.saturating_add(1),
+            DiskError::FileVersionNotFound => self.version_not_found = self.version_not_found.saturating_add(1),
+            _ => {}
+        }
+    }
+
+    /// True once the fan-out's not-found answer cannot change whatever the
+    /// drives that have not answered return, so the caller may stop waiting.
+    pub(in crate::set_disk) fn is_decided(&self, total_disks: usize, default_parity_count: usize, exact_version: bool) -> bool {
+        if total_disks == 0 {
+            return false;
+        }
+        let quorum = decided_absence_quorum(total_disks, default_parity_count);
+        self.version_not_found >= quorum || (!exact_version && self.file_not_found >= quorum)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,6 +806,286 @@ mod tests {
                 super::metadata_quorum_verification::assert_quorum_intersection(total_disks, default_parity_count);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod absence_cutoff_tests {
+    use super::*;
+    use crate::set_disk::SetDisks;
+    use crate::set_disk::metadata::MetadataQuorumFailure;
+    use rustfs_filemeta::TRANSITION_COMPLETE;
+    use time::OffsetDateTime;
+
+    /// One drive's answer to a metadata read, or `Pending` for a slot the
+    /// legacy adapter leaves as a default `FileInfo` with no error. After a
+    /// cutoff the adapter reports unanswered slots as `Timeout`; the corpus
+    /// also keeps the no-error encoding, which the reducer counts as a reply.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Reply {
+        NotFound,
+        VersionNotFound,
+        VolumeNotFound,
+        Offline,
+        Faulty,
+        Timeout,
+        Corrupt,
+        /// A live version written with the set's default parity.
+        Object,
+        /// A live version with `data == parity`, the largest parity a layout
+        /// can carry and the smallest read quorum (`total / 2`).
+        HalfParityObject,
+        DeleteMarker,
+        /// A transitioned version, whose metadata quorum is a simple majority.
+        Transitioned,
+        Pending,
+    }
+
+    const ALL: [Reply; 12] = [
+        Reply::NotFound,
+        Reply::VersionNotFound,
+        Reply::VolumeNotFound,
+        Reply::Offline,
+        Reply::Faulty,
+        Reply::Timeout,
+        Reply::Corrupt,
+        Reply::Object,
+        Reply::HalfParityObject,
+        Reply::DeleteMarker,
+        Reply::Transitioned,
+        Reply::Pending,
+    ];
+
+    /// Geometries covering the production 10+2 sets, other parities on 12
+    /// drives, wider and narrower sets, odd sets and parity-0 sets.
+    const GEOMETRIES: [(usize, usize); 11] = [
+        (12, 2),
+        (12, 3),
+        (12, 4),
+        (12, 6),
+        (16, 4),
+        (4, 2),
+        (5, 2),
+        (6, 3),
+        (2, 1),
+        (1, 0),
+        (3, 0),
+    ];
+
+    fn object(disk_index: usize, total: usize, parity: usize) -> FileInfo {
+        let mut metadata = FileInfo::new("object", total - parity, parity);
+        metadata.volume = "bucket".to_string();
+        metadata.name = "object".to_string();
+        metadata.version_id = Some(Uuid::from_u128(7));
+        metadata.size = 1;
+        metadata.mod_time = Some(OffsetDateTime::UNIX_EPOCH);
+        metadata.data_dir = Some(Uuid::from_u128(1));
+        metadata.erasure.index = metadata.erasure.distribution[disk_index];
+        metadata.metadata.insert("etag".to_string(), "etag".to_string());
+        metadata.add_object_part(1, "etag".to_string(), 1, None, 1, None, None);
+        assert!(file_info_is_valid_for_metadata(&metadata), "the corpus needs a valid payload");
+        metadata
+    }
+
+    fn build(replies: &[Reply], default_parity: usize) -> (Vec<FileInfo>, Vec<Option<DiskError>>) {
+        let total = replies.len();
+        let (parts, errs): (Vec<FileInfo>, Vec<Option<DiskError>>) = replies
+            .iter()
+            .enumerate()
+            .map(|(index, reply)| match reply {
+                Reply::NotFound => (FileInfo::default(), Some(DiskError::FileNotFound)),
+                Reply::VersionNotFound => (FileInfo::default(), Some(DiskError::FileVersionNotFound)),
+                Reply::VolumeNotFound => (FileInfo::default(), Some(DiskError::VolumeNotFound)),
+                Reply::Offline => (FileInfo::default(), Some(DiskError::DiskNotFound)),
+                Reply::Faulty => (FileInfo::default(), Some(DiskError::FaultyDisk)),
+                Reply::Timeout => (FileInfo::default(), Some(DiskError::Timeout)),
+                Reply::Corrupt => (FileInfo::default(), Some(DiskError::FileCorrupt)),
+                Reply::Object => (object(index, total, default_parity), None),
+                Reply::HalfParityObject => (object(index, total, total / 2), None),
+                Reply::DeleteMarker => (
+                    FileInfo {
+                        volume: "bucket".to_string(),
+                        name: "object".to_string(),
+                        version_id: Some(Uuid::from_u128(8)),
+                        deleted: true,
+                        mod_time: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1)),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                Reply::Transitioned => {
+                    let mut metadata = object(index, total, default_parity);
+                    metadata.transition_status = TRANSITION_COMPLETE.to_string();
+                    metadata.transition_tier = "tier".to_string();
+                    metadata.transitioned_objname = "remote".to_string();
+                    (metadata, None)
+                }
+                Reply::Pending => (FileInfo::default(), None),
+            })
+            .unzip();
+        for (reply, part) in replies.iter().zip(&parts) {
+            match reply {
+                Reply::DeleteMarker => assert!(part.is_canonical_delete_marker(), "the corpus needs a canonical marker"),
+                Reply::Object | Reply::HalfParityObject | Reply::Transitioned => {
+                    assert!(file_info_is_valid_for_metadata(part), "the corpus needs a valid version")
+                }
+                _ => {}
+            }
+        }
+        (parts, errs)
+    }
+
+    /// Every multiset of `len` replies drawn from `choices`. The reducer only
+    /// counts replies, so one ordering per multiset covers every arrival order.
+    fn multisets(choices: &[Reply], len: usize) -> Vec<Vec<Reply>> {
+        if len == 0 {
+            return vec![Vec::new()];
+        }
+        let Some((&first, rest)) = choices.split_first() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for count in (0..=len).rev() {
+            for mut tail in multisets(rest, len - count) {
+                let mut head = vec![first; count];
+                head.append(&mut tail);
+                out.push(head);
+            }
+        }
+        out
+    }
+
+    fn reduced_absence(replies: &[Reply], default_parity: usize) -> Option<DiskError> {
+        let (parts, errs) = build(replies, default_parity);
+        match SetDisks::evaluate_object_quorum(&parts, &errs, default_parity) {
+            Err(MetadataQuorumFailure::Absent(error) | MetadataQuorumFailure::DiskReplies(error))
+                if matches!(error, DiskError::FileNotFound | DiskError::FileVersionNotFound) =>
+            {
+                Some(error)
+            }
+            _ => None,
+        }
+    }
+
+    fn tally(replies: &[Reply]) -> MetadataAbsenceTally {
+        let mut tally = MetadataAbsenceTally::default();
+        for (_, errs) in replies.iter().map(|reply| build(std::slice::from_ref(reply), 0)) {
+            if let Some(Some(error)) = errs.first() {
+                tally.observe(error);
+            }
+        }
+        tally
+    }
+
+    #[test]
+    fn decided_absence_quorum_is_a_strict_majority_or_every_drive_without_parity() {
+        let expected = [7, 7, 7, 7, 9, 3, 3, 4, 2, 1, 3];
+        for (&(total, parity), expected) in GEOMETRIES.iter().zip(expected) {
+            assert_eq!(decided_absence_quorum(total, parity), expected, "total={total} parity={parity}");
+        }
+        assert!(!MetadataAbsenceTally::default().is_decided(0, 0, false));
+    }
+
+    /// The early answer equals the full-wait answer: once the tally is decided,
+    /// the reducer returns the same absence for every combination of replies
+    /// from the drives still outstanding (including drives that never answer,
+    /// time out, error, or hold a live version, delete marker or transitioned
+    /// version), and for the state the fan-out actually returns with those
+    /// drives left pending. A latest-version read never sees
+    /// `FileVersionNotFound`: `xl.meta` decoding returns it only for a
+    /// requested version.
+    #[test]
+    fn decided_absence_matches_the_full_reduction_for_every_outstanding_reply() {
+        let mut checked = 0usize;
+        for (total, parity) in GEOMETRIES {
+            let quorum = decided_absence_quorum(total, parity);
+            for exact_version in [false, true] {
+                let choices: Vec<Reply> = ALL
+                    .into_iter()
+                    .filter(|reply| exact_version || *reply != Reply::VersionNotFound)
+                    .collect();
+                for (dominant, expected) in [
+                    (Reply::NotFound, DiskError::FileNotFound),
+                    (Reply::VersionNotFound, DiskError::FileVersionNotFound),
+                ] {
+                    if !exact_version && dominant == Reply::VersionNotFound {
+                        continue;
+                    }
+                    let seen = vec![dominant; quorum];
+                    assert!(
+                        !tally(&seen[1..]).is_decided(total, parity, exact_version),
+                        "one reply short of the quorum must not decide: total={total} parity={parity}"
+                    );
+                    let decided = tally(&seen).is_decided(total, parity, exact_version);
+                    if exact_version && dominant == Reply::NotFound {
+                        assert!(!decided, "an exact-version read can still collect FileVersionNotFound");
+                        continue;
+                    }
+                    assert!(decided, "total={total} parity={parity} exact_version={exact_version}");
+                    for rest in multisets(&choices, total - quorum) {
+                        let mut replies = seen.clone();
+                        replies.extend_from_slice(&rest);
+                        assert_eq!(
+                            reduced_absence(&replies, parity),
+                            Some(expected.clone()),
+                            "total={total} parity={parity} exact_version={exact_version} replies={replies:?}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "the corpus must cover the outstanding replies, checked {checked}");
+    }
+
+    /// The quorum cannot be lowered: one absence short of it, some combination
+    /// of outstanding replies changes today's answer.
+    #[test]
+    fn one_absence_below_the_decided_quorum_leaves_the_answer_open() {
+        for (total, parity) in GEOMETRIES {
+            let quorum = decided_absence_quorum(total, parity);
+            let choices: Vec<Reply> = ALL.into_iter().filter(|reply| *reply != Reply::VersionNotFound).collect();
+            let counterexample = multisets(&choices, total - (quorum - 1)).into_iter().find(|rest| {
+                let mut replies = vec![Reply::NotFound; quorum - 1];
+                replies.extend_from_slice(rest);
+                reduced_absence(&replies, parity) != Some(DiskError::FileNotFound)
+            });
+            assert!(counterexample.is_some(), "total={total} parity={parity}");
+        }
+    }
+
+    /// Parity + 1 absences (3 of 12 at EC 10+2) prove only that a default-parity
+    /// live version cannot be read; today's reducer still answers otherwise.
+    #[test]
+    fn parity_plus_one_absences_do_not_decide_a_ten_plus_two_set() {
+        let with = |others: Reply, absent: usize| {
+            let mut replies = vec![Reply::NotFound; absent];
+            replies.resize(12, others);
+            let (parts, errs) = build(&replies, 2);
+            SetDisks::evaluate_object_quorum(&parts, &errs, 2)
+        };
+        // Nine drives that time out make the lookup fail rather than miss.
+        assert!(matches!(
+            with(Reply::Timeout, 3),
+            Err(MetadataQuorumFailure::DiskReplies(DiskError::Timeout))
+        ));
+        // A transitioned version needs only a metadata majority.
+        assert!(with(Reply::Transitioned, 3).is_ok());
+        // A delete marker needs half the set.
+        assert!(with(Reply::DeleteMarker, 6).is_ok());
+        assert!(with(Reply::HalfParityObject, 6).is_ok());
+    }
+
+    #[test]
+    fn volume_not_found_never_decides() {
+        let mut tally = MetadataAbsenceTally::default();
+        for _ in 0..12 {
+            tally.observe(&DiskError::VolumeNotFound);
+            tally.observe(&DiskError::Timeout);
+            tally.observe(&DiskError::DiskNotFound);
+        }
+        assert!(!tally.is_decided(12, 2, false));
+        assert!(!tally.is_decided(12, 2, true));
     }
 }
 

@@ -460,6 +460,7 @@ mod init;
 pub(crate) mod init_format;
 pub(crate) mod list_objects;
 mod multipart;
+pub use multipart::{ActiveMultipartPart, CompletedMultipartObject};
 mod object;
 #[cfg(any(test, feature = "test-util"))]
 pub use object::DeleteAfterObjectLockSnapshotBarrier;

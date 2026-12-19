@@ -396,7 +396,6 @@ pub enum VectorMaintenanceJobState {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum VectorMaintenanceOrigin {
     MetadataUpdate,
-    MetadataRetry(Uuid),
     Periodic,
     Recovery,
 }
@@ -432,7 +431,7 @@ maintenance_record! { VectorMaintenanceJobV1 {
     job_id: Uuid => job_id,
     resource: VectorMaintenanceResourceV1 => resource,
     kind: VectorMaintenanceKind => kind,
-    origin: VectorMaintenanceOrigin => origin,
+    origin: VectorMaintenanceOrigin,
     request_id: Uuid,
     spec_sha256: String,
     revision: Uuid => revision,
@@ -444,6 +443,7 @@ maintenance_record! { VectorMaintenanceJobV1 {
     initiator_ref: Option<String> => initiator_ref,
     policy: VectorMaintenancePolicyV1 => policy,
     attempt: u16 => attempt,
+    text_retry_generation: u64,
     lease: Option<VectorMaintenanceLeaseV1> => lease,
     created_at: String,
     updated_at: String,
@@ -495,6 +495,7 @@ maintenance_record! { VectorMaintenanceResultV1 {
     job_id: Uuid,
     recorded_by_job_id: Uuid,
     attempt: u16,
+    text_retry_generation: u64,
     resource: VectorMaintenanceResourceV1,
     finished_at: String,
     effect: VectorMaintenanceResultEffect,
@@ -985,8 +986,7 @@ impl VectorMaintenanceSemanticSpec {
         use VectorMaintenanceSourceKind as S;
         let valid = match self.kind {
             K::TextBuild => {
-                (self.origin == VectorMaintenanceOrigin::MetadataUpdate
-                    || matches!(self.origin, VectorMaintenanceOrigin::MetadataRetry(id) if !id.is_nil()))
+                self.origin == VectorMaintenanceOrigin::MetadataUpdate
                     && head.is_some_and(|h| matches!(h.entry_version, 3 | 4) && h.state == TableCatalogEntryState::Active)
                     && source.is_none()
                     && self.input.plan_ref.is_none()
@@ -1031,12 +1031,25 @@ pub fn vector_maintenance_job_ids(spec: &VectorMaintenanceSemanticSpec) -> Table
     ))
 }
 pub fn vector_maintenance_stage_commit_id(job_id: Uuid, attempt: u16, stage: &str) -> TableCatalogStoreResult<CatalogCommitId> {
+    stage_commit_id_for_generation(job_id, attempt, stage, 0)
+}
+fn stage_commit_id_for_generation(
+    job_id: Uuid,
+    attempt: u16,
+    stage: &str,
+    generation: u64,
+) -> TableCatalogStoreResult<CatalogCommitId> {
     nonnil(job_id)?;
+    ensure(generation == 0 || stage == "text-build", "unexpected text retry generation")?;
     ensure(
         (1..=10).contains(&attempt) && matches!(stage, "text-build" | "ann-build" | "reserve-fragments" | "rewrite"),
         "invalid maintenance stage identity",
     )?;
-    let bytes = maintenance_canonical_bytes(&serde_json::json!({"job_id":job_id,"attempt":attempt,"stage":stage}))?;
+    let mut identity = serde_json::json!({"job_id":job_id,"attempt":attempt,"stage":stage});
+    if stage == "text-build" {
+        identity["text_retry_generation"] = generation.into();
+    }
+    let bytes = maintenance_canonical_bytes(&identity)?;
     CatalogCommitId::try_new(maintenance_uuid("rustfs-vector-maintenance-stage-v1", &bytes).to_string())
 }
 impl VectorMaintenanceJobSpec {
@@ -1062,6 +1075,37 @@ impl VectorMaintenanceJobSpec {
     }
 }
 impl VectorMaintenanceJobV1 {
+    /// Returns the commit identity of this execution, including the text retry generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unclaimed job or a stage outside the job's execution plan.
+    pub fn stage_commit_id(&self, stage: &str) -> TableCatalogStoreResult<CatalogCommitId> {
+        ensure(self.kind.engine_stages().contains(&stage), "stage does not belong to maintenance job")?;
+        stage_commit_id_for_generation(self.job_id, self.attempt, stage, self.text_retry_generation)
+    }
+
+    pub(crate) fn is_retry_attempt(&self) -> bool {
+        // Text builds restart the attempt counter when they exhaust a retry budget.
+        self.attempt > 1 || self.text_retry_generation > 0
+    }
+
+    pub(crate) fn text_retry_at(&self) -> TableCatalogStoreResult<OffsetDateTime> {
+        let exponent = self
+            .text_retry_generation
+            .saturating_mul(u64::from(self.policy.max_attempts))
+            .saturating_add(u64::from(self.attempt.saturating_sub(1)));
+        let delay = self
+            .policy
+            .retry_initial_backoff_seconds
+            .saturating_mul(1_u64 << exponent.min(63))
+            .min(self.policy.retry_max_backoff_seconds);
+        let seconds = i64::try_from(delay).map_err(|_| invalid("invalid text retry delay"))?;
+        vector_maintenance_timestamp(&self.updated_at)?
+            .checked_add(Duration::seconds(seconds))
+            .ok_or_else(|| invalid("invalid text retry deadline"))
+    }
+
     pub fn semantic_spec(&self) -> VectorMaintenanceSemanticSpec {
         VectorMaintenanceSemanticSpec {
             resource: self.resource.clone(),
@@ -1115,9 +1159,11 @@ impl VectorMaintenanceRecord for VectorMaintenanceJobV1 {
             created <= updated && self.attempt <= self.policy.max_attempts,
             "invalid maintenance job time or attempt",
         )?;
-        if let Some(value) = &self.next_retry_at {
-            vector_maintenance_timestamp(value)?;
-        }
+        ensure(
+            self.text_retry_generation == 0 || (self.kind == VectorMaintenanceKind::TextBuild && self.attempt > 0),
+            "unexpected text retry generation",
+        )?;
+        let due = self.next_retry_at.as_deref().map(vector_maintenance_timestamp).transpose()?;
         if let Some(value) = &self.finished_at {
             ensure(vector_maintenance_timestamp(value)? >= created, "invalid maintenance finish time")?;
         }
@@ -1160,7 +1206,10 @@ impl VectorMaintenanceRecord for VectorMaintenanceJobV1 {
                     && self.attempt < self.policy.max_attempts
             }
             S::RecoveryRequired => {
-                self.failure.is_some() && self.next_retry_at.is_none() && self.finished_at.is_none() && self.result_ref.is_none()
+                let expected = (self.kind == VectorMaintenanceKind::TextBuild)
+                    .then(|| self.text_retry_at())
+                    .transpose()?;
+                self.failure.is_some() && due == expected && self.finished_at.is_none() && self.result_ref.is_none()
             }
             S::ManualReview | S::Failed => {
                 self.failure.is_some() && self.next_retry_at.is_none() && self.finished_at.is_some() && self.result_ref.is_none()
@@ -1232,7 +1281,9 @@ impl VectorMaintenanceRecord for VectorMaintenanceResultV1 {
         for stage in &self.stages {
             stage.validate()?;
             ensure(
-                stage.commit_id == vector_maintenance_stage_commit_id(self.job_id, self.attempt, &stage.stage)?.as_str()
+                stage.commit_id
+                    == stage_commit_id_for_generation(self.job_id, self.attempt, &stage.stage, self.text_retry_generation)?
+                        .as_str()
                     && stage.outcome != VectorMaintenanceStageOutcome::Unknown,
                 "maintenance result has unknown or unrelated stage",
             )?;

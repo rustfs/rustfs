@@ -498,6 +498,7 @@ pub(super) struct PartialWrites {
     unresolved_generation_candidate: Option<PartialWriteKey>,
     pub(super) pending_lifecycle_transition: Option<PendingLifecycleTransition>,
     pub(super) pending_checkpoint: Option<super::PendingCheckpoint>,
+    pub(super) admission_log: super::admission_log::AdmissionLogState,
     cost: ResponsibilityCost,
     pub(super) runtime: HealRuntime,
 }
@@ -638,6 +639,32 @@ impl PartialWrites {
         self.entries.insert(key, entry);
         self.cost = next_cost;
         Ok(())
+    }
+
+    pub(super) fn active_admission(
+        &self,
+        intent: &MrfIntent,
+        source_bucket_incarnation_id: Option<Uuid>,
+    ) -> Option<super::admission_log::AdmissionRecord> {
+        let key = PartialWriteKey::new(intent, source_bucket_incarnation_id);
+        let entry = self.entries.get(&key)?;
+        matches!(entry.state, ResponsibilityState::Active {}).then(|| super::admission_log::AdmissionRecord {
+            intent: entry.intent.clone(),
+            responsibility_id: entry.responsibility_id,
+            source_bucket_incarnation_id: entry.source_bucket_incarnation_id,
+        })
+    }
+
+    pub(super) fn mark_admissions_persisted(&mut self, records: &[super::admission_log::AdmissionRecord]) {
+        let ids: HashSet<Uuid> = records.iter().map(|record| record.responsibility_id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        for entry in self.entries.values_mut() {
+            if ids.contains(&entry.responsibility_id) {
+                entry.persisted = true;
+            }
+        }
     }
 
     pub(super) fn depth(&self) -> usize {

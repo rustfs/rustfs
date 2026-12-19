@@ -603,6 +603,12 @@ where
 
 #[derive(Debug)]
 pub enum VectorMaintenanceWorkerResult {
+    TextRetry {
+        resource: Box<VectorMaintenanceResourceV1>,
+        checkpoint: (Uuid, u64),
+        not_before: OffsetDateTime,
+        diagnostic: Option<Box<VectorMaintenanceExecutionError>>,
+    },
     Finished(VectorMaintenanceJobState),
     Replay(VectorMaintenanceJobState),
     Skipped(VectorMaintenanceNotEligible),
@@ -720,6 +726,12 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
         let worker_boot_id = Some(worker.worker_boot_id());
         let diag_resource =
             VectorDiagnosticResourceRef::from_maintenance_resource(control.diagnostics().instance_id(), &resource);
+        let retry = |not_before, diagnostic| VectorMaintenanceWorkerResult::TextRetry {
+            resource: Box::new(resource.clone()),
+            checkpoint,
+            not_before,
+            diagnostic,
+        };
         let setup: Result<_, Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError>> = async {
             control
                 .check_admission()
@@ -779,17 +791,25 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
             control
                 .check_admission()
                 .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            let spec =
+                VectorMaintenanceJobSpec::from_semantic(semantic).map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
             let job = store
-                .create_vector_text_job(semantic)
+                .create_vector_maintenance_job(spec)
                 .await
                 .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
-            Ok((batch, fence, *job.job().job_id()))
+            if let Some(due) = text_build_retry_deadline(job.job()).map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?
+                && due > OffsetDateTime::now_utc()
+            {
+                return Err(Ok(retry(due, None)));
+            }
+            Ok((identity, batch, fence, *job.job().job_id()))
         }
         .await;
-        let (batch, fence, job_id) = match setup {
+        let (identity, batch, fence, job_id) = match setup {
             Ok(ready) => ready,
             Err(early_result) => {
                 let (outcome, failure_code) = match &early_result {
+                    Ok(VectorMaintenanceWorkerResult::TextRetry { .. }) => (VectorMaintenanceTaskOutcome::RetryScheduled, None),
                     Ok(_) => (VectorMaintenanceTaskOutcome::Skipped, None),
                     Err(error) => {
                         let (out, code) = classify_unfinished_failure(error.category(), true);
@@ -811,14 +831,32 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
             }
         };
         control.text_batch_fence = Some(fence.clone());
-        let result = execute_vector_maintenance_job(store, resource, job_id, worker, context, control).await;
+        let result = execute_vector_maintenance_job(store.clone(), resource.clone(), job_id, worker, context, control).await;
         if result.as_ref().is_err_and(VectorMaintenanceExecutionError::is_admission_stop) {
             // A lost batch lock also stops admission. Report it before releasing ownership.
             fence.ensure_held()?;
         }
+        // A failed response may follow a durable update. Only an observed
+        // deadline on this job may rearm the checkpoint's timer.
+        if !matches!(&result, Ok(VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)))
+            && let Ok(Some(latest)) = store.read_vector_maintenance_job(&identity, job_id).await
+            && let Ok(Some(due)) = text_build_retry_deadline(latest.job())
+            && due > OffsetDateTime::now_utc()
+        {
+            return Ok(retry(due, result.err().map(Box::new)));
+        }
         drop(batch);
         result
     })
+}
+
+fn text_build_retry_deadline(job: &VectorMaintenanceJobV1) -> TableCatalogStoreResult<Option<OffsetDateTime>> {
+    let timestamp = match job.state() {
+        VectorMaintenanceJobState::Running => job.lease().as_ref().map(|lease| lease.expires_at()),
+        VectorMaintenanceJobState::RecoveryRequired => job.next_retry_at().as_ref(),
+        _ => None,
+    };
+    timestamp.map(|value| vector_maintenance_timestamp(value)).transpose()
 }
 
 pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
@@ -912,8 +950,7 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
                 VectorMaintenanceClaimOutcome::NotEligible(reason) => return Ok(VectorMaintenanceWorkerResult::Skipped(reason)),
             };
             can_retry = work.lease().attempt() < work.snapshot().job().policy().max_attempts;
-            let is_retry =
-                work.lease().attempt() > 1 || matches!(work.snapshot().job().origin(), VectorMaintenanceOrigin::MetadataRetry(_));
+            let is_retry = work.snapshot().job().is_retry_attempt();
             if is_retry {
                 crate::vector_observability::record_vector_maintenance_retry(task_kind);
             }
@@ -1052,6 +1089,7 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
             {
                 Ok(finished) => {
                     durable_state = Some(*finished.job().state());
+                    can_retry |= finished.job().next_retry_at().is_some();
                     #[cfg(any(test, feature = "test-support"))]
                     fault_observation::durable_job(&finished);
                     match diagnostic {
@@ -1139,6 +1177,7 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
                     }
                 }
             }
+            Ok(VectorMaintenanceWorkerResult::TextRetry { .. }) => (VectorMaintenanceTaskOutcome::RetryScheduled, None),
             Ok(VectorMaintenanceWorkerResult::Replay(_) | VectorMaintenanceWorkerResult::Skipped(_)) => {
                 (VectorMaintenanceTaskOutcome::Skipped, None)
             }

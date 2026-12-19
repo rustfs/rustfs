@@ -381,6 +381,7 @@ fn s3_object_target(action: S3Action) -> bool {
             | S3Action::ForceDeleteObjectAction
             | S3Action::DeleteObjectAction
             | S3Action::GetObjectAction
+            | S3Action::GetIncompleteUploadAction
             | S3Action::GetObjectAclAction
             | S3Action::GetObjectAttributesAction
             | S3Action::ListMultipartUploadPartsAction
