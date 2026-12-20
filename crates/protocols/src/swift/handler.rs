@@ -69,6 +69,45 @@ fn query_param_value<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> 
     })
 }
 
+/// Parsed query parameters for a Swift container object listing.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ContainerListParams {
+    limit: Option<i32>,
+    marker: Option<String>,
+    end_marker: Option<String>,
+    prefix: Option<String>,
+    delimiter: Option<String>,
+}
+
+fn decode_query_value(value: &str) -> String {
+    urlencoding::decode(value)
+        .map(|decoded| decoded.into_owned())
+        .unwrap_or_else(|_| value.to_string())
+}
+
+fn parse_container_list_params(query: Option<&str>) -> ContainerListParams {
+    let mut params = ContainerListParams::default();
+    let Some(query) = query else {
+        return params;
+    };
+
+    for param in query.split('&') {
+        let Some((name, value)) = param.split_once('=') else {
+            continue;
+        };
+        match name {
+            "limit" => params.limit = decode_query_value(value).parse().ok(),
+            "marker" => params.marker = Some(decode_query_value(value)),
+            "end_marker" => params.end_marker = Some(decode_query_value(value)),
+            "prefix" => params.prefix = Some(decode_query_value(value)),
+            "delimiter" => params.delimiter = Some(decode_query_value(value)),
+            _ => {}
+        }
+    }
+
+    params
+}
+
 /// The request body as the Swift handlers read it: the body the server hands
 /// over, boxed without a `Sync` bound because the handlers only consume it and
 /// never pass it on.
@@ -468,39 +507,24 @@ async fn handle_authenticated_request(
                     // Check read ACL
                     check_container_acl(&account, &container, &credentials, false, &headers).await?;
 
-                    // Parse query parameters for listing
-                    let mut limit: Option<i32> = None;
-                    let mut marker: Option<String> = None;
-                    let mut end_marker: Option<String> = None;
-                    let mut prefix: Option<String> = None;
-                    let mut delimiter: Option<String> = None;
-
-                    if let Some(query) = uri_query {
-                        for param in query.split('&') {
-                            let parts: Vec<&str> = param.split('=').collect();
-                            if parts.len() == 2 {
-                                match parts[0] {
-                                    "limit" => limit = parts[1].parse().ok(),
-                                    "marker" => marker = Some(urlencoding::decode(parts[1]).unwrap_or_default().to_string()),
-                                    "end_marker" => {
-                                        end_marker = Some(urlencoding::decode(parts[1]).unwrap_or_default().to_string())
-                                    }
-                                    "prefix" => prefix = Some(urlencoding::decode(parts[1]).unwrap_or_default().to_string()),
-                                    "delimiter" => {
-                                        delimiter = Some(urlencoding::decode(parts[1]).unwrap_or_default().to_string())
-                                    }
-                                    _ => {} // Ignore unknown parameters
-                                }
-                            }
-                        }
-                    }
+                    // Parse query parameters for listing. Use split_once so
+                    // values may contain '=' (e.g. prefix=a=b or delimiter==).
+                    let params = parse_container_list_params(uri_query);
 
                     // List objects in container
-                    let mut objects =
-                        container::list_objects(&account, &container, &credentials, limit, marker, prefix, delimiter).await?;
+                    let mut objects = container::list_objects(
+                        &account,
+                        &container,
+                        &credentials,
+                        params.limit,
+                        params.marker,
+                        params.prefix,
+                        params.delimiter,
+                    )
+                    .await?;
 
                     // Apply end_marker filtering if provided
-                    if let Some(end) = end_marker {
+                    if let Some(end) = params.end_marker {
                         objects.retain(|obj| obj.name < end);
                     }
 
@@ -1875,6 +1899,30 @@ mod tests {
             "stream must stop promptly at the limit, yielded {} chunks",
             yielded.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn container_list_query_parses_values_containing_equals_and_percent_encoding() {
+        use super::{ContainerListParams, parse_container_list_params};
+
+        let params = parse_container_list_params(Some("limit=10&marker=foo=bar&end_marker=z=9&prefix=a=b&delimiter==&unknown=x"));
+        assert_eq!(
+            params,
+            ContainerListParams {
+                limit: Some(10),
+                marker: Some("foo=bar".to_string()),
+                end_marker: Some("z=9".to_string()),
+                prefix: Some("a=b".to_string()),
+                delimiter: Some("=".to_string()),
+            }
+        );
+
+        let encoded = parse_container_list_params(Some("prefix=a%3Db%20c&marker=foo%3Dbar&end_marker="));
+        assert_eq!(encoded.prefix.as_deref(), Some("a=b c"));
+        assert_eq!(encoded.marker.as_deref(), Some("foo=bar"));
+        assert_eq!(encoded.end_marker.as_deref(), Some(""));
+        assert_eq!(encoded.delimiter, None);
+        assert_eq!(parse_container_list_params(None), ContainerListParams::default());
     }
 
     #[test]
