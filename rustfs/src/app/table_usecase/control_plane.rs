@@ -87,12 +87,9 @@ pub(crate) async fn create_table_bucket(
                 }
                 error => TableBucketError::Internal(format!("failed to create table bucket {name_owned}: {error}")),
             })?;
-        let enabled = enable_table_bucket_response(&store, &publication, object_store.as_ref(), &name_owned).await;
-        if let Ok(response) = &enabled
-            && response.enablement_pending
-        {
-            spawn_table_bucket_enablement_completer(std::sync::Arc::new(store), name_owned.clone());
-        }
+        // A pending enablement already has a background completer; the bucket is created.
+        let enablement = TableBucketEnablementContext::for_request(object_store.clone(), app_context.as_deref());
+        let enabled = enable_table_bucket_response(&enablement, &store, &publication, &name_owned).await;
         if let Err(error) = enabled {
             let _ = object_store.delete_bucket(&name_owned, &DeleteBucketOptions::default()).await;
             crate::app::bucket_usecase::notify_table_bucket_metadata_reload(

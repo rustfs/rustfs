@@ -89,20 +89,23 @@ impl NodeService {
 
             match reload_bucket_metadata(store.clone(), &bucket).await {
                 Ok(()) => {
-                    // A reload that shows a table bucket may come from its enablement, which
-                    // activates the bucket's catalog only after this node's ordinary-bucket
-                    // writes admitted before the marker have finished.
-                    if let Err(err) =
-                        crate::storage::authorization::drain_ordinary_bucket_writers_after_reload(&store, &bucket).await
+                    if scanner_maintenance_change {
+                        rustfs_scanner::record_scanner_maintenance_change(&bucket);
+                    }
+                    // A table bucket's enablement activates its catalog only after every node
+                    // has finished the ordinary-bucket writes it admitted before the marker.
+                    if let Err(err) = crate::storage::authorization::drain_ordinary_bucket_writers_after_reload(
+                        &store,
+                        &bucket,
+                        crate::storage::storage_api::get_lock_acquire_timeout(),
+                    )
+                    .await
                     {
                         return Ok(Response::new(LoadBucketMetadataResponse {
                             error_code: None,
                             success: false,
                             error_info: Some(err.to_string()),
                         }));
-                    }
-                    if scanner_maintenance_change {
-                        rustfs_scanner::record_scanner_maintenance_change(&bucket);
                     }
                     Ok(Response::new(LoadBucketMetadataResponse {
                         error_code: None,

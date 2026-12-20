@@ -79,32 +79,33 @@ where
         match store.get_table_bucket(bucket).await.map_err(catalog_store_error)? {
             Some(entry) if entry.state == crate::table_catalog::TableCatalogEntryState::Active => return Ok(()),
             Some(entry) if entry.state == crate::table_catalog::TableCatalogEntryState::Enabling => {}
-            Some(_) => {
-                return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::NotFound(format!(
-                    "table bucket {bucket}"
-                ))));
-            }
-            // A marker without an entry was published without an `Enabling` entry in front of
-            // it, so it gets the same drain before its catalog becomes usable.
+            Some(_) => return Err(table_bucket_not_found(bucket)),
+            // A marker without an entry gets the drain of an enablement before its catalog is
+            // usable. `NotFound` means a concurrent request stored the entry first.
             None => match store.ensure_table_bucket(enabling_table_bucket_entry(bucket)).await {
-                // `NotFound` means a concurrent request stored the entry first.
                 Ok(()) | Err(crate::table_catalog::TableCatalogStoreError::NotFound(_)) => {}
                 Err(err) => return Err(catalog_store_error(err)),
             },
         }
-        match complete_table_bucket_enablement(store, bucket).await? {
+        let context = TableBucketEnablementContext::current();
+        match complete_table_bucket_enablement(&context, store, bucket).await {
             TableBucketEnablement::Active => Ok(()),
-            TableBucketEnablement::Pending(reason) => Err(s3_error!(
-                ServiceUnavailable,
-                "table bucket {} is still being enabled: {}",
-                bucket,
-                reason
-            )),
-            TableBucketEnablement::Inactive => Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::NotFound(
-                format!("table bucket {bucket}"),
-            ))),
+            TableBucketEnablement::Inactive => Err(table_bucket_not_found(bucket)),
+            TableBucketEnablement::Pending(_) => {
+                spawn_table_bucket_enablement_completer(context, bucket.to_string());
+                Err(s3_error!(
+                    ServiceUnavailable,
+                    "table bucket {} is still being enabled: {}",
+                    bucket,
+                    TABLE_BUCKET_ENABLEMENT_PENDING
+                ))
+            }
         }
     })
+}
+
+fn table_bucket_not_found(bucket: &str) -> S3Error {
+    catalog_store_error(crate::table_catalog::TableCatalogStoreError::NotFound(format!("table bucket {bucket}")))
 }
 
 fn enabling_table_bucket_entry(bucket: &str) -> crate::table_catalog::TableBucketEntry {
@@ -114,60 +115,179 @@ fn enabling_table_bucket_entry(bucket: &str) -> crate::table_catalog::TableBucke
     }
 }
 
+/// What table-bucket enablement needs from the server it runs in.
+#[derive(Clone)]
+pub(crate) struct TableBucketEnablementContext {
+    /// `None` only outside a server, where this process holds every ordinary-bucket admission.
+    object_store: Option<std::sync::Arc<ECStore>>,
+    peers: Option<std::sync::Arc<crate::storage::storage_api::NotificationSys>>,
+    /// A server whose application context, once installed, supplies the peers.
+    server: Option<std::sync::Arc<crate::runtime_sources::ServerContextSlot>>,
+    multi_node: bool,
+    drain_timeout: std::time::Duration,
+}
+
+impl TableBucketEnablementContext {
+    /// The server that owns `object_store`, with the request's application context if it has one.
+    pub(crate) fn for_request(
+        object_store: std::sync::Arc<ECStore>,
+        app_context: Option<&crate::app::runtime_sources::AppContext>,
+    ) -> Self {
+        Self {
+            peers: app_context.and_then(|context| context.notification_system().handle()),
+            server: None,
+            multi_node: multi_node(&object_store),
+            object_store: Some(object_store),
+            drain_timeout: crate::storage::storage_api::get_lock_acquire_timeout(),
+        }
+    }
+
+    /// For a startup task, which can run before the server installs its application context.
+    pub(crate) fn for_server(
+        object_store: std::sync::Arc<ECStore>,
+        server: std::sync::Arc<crate::runtime_sources::ServerContextSlot>,
+    ) -> Self {
+        Self {
+            server: Some(server),
+            ..Self::for_request(object_store, None)
+        }
+    }
+
+    fn current() -> Self {
+        #[cfg(test)]
+        if let Some(context) = TABLE_BUCKET_ENABLEMENT_TEST_CONTEXT.lock().clone() {
+            return context;
+        }
+        match crate::app::runtime_sources::current_app_context() {
+            Some(context) => Self::for_request(context.object_store(), Some(&context)),
+            // Without an application context the peers are unknown, so on a multi-node store they
+            // count as unconfirmed.
+            None => Self {
+                object_store: None,
+                peers: None,
+                server: None,
+                multi_node: crate::app::runtime_sources::current_object_store_handle().is_some_and(|store| multi_node(&store)),
+                drain_timeout: crate::storage::storage_api::get_lock_acquire_timeout(),
+            },
+        }
+    }
+
+    /// A context with a short drain timeout, whose peers are unreachable when `multi_node`.
+    #[cfg(test)]
+    pub(crate) fn for_test(object_store: std::sync::Arc<ECStore>, multi_node: bool) -> Self {
+        Self {
+            multi_node,
+            drain_timeout: std::time::Duration::from_millis(100),
+            ..Self::for_request(object_store, None)
+        }
+    }
+}
+
+fn multi_node(object_store: &ECStore) -> bool {
+    !object_store
+        .endpoints()
+        .as_ref()
+        .iter()
+        .all(|pool| pool.endpoints.as_ref().iter().all(|endpoint| endpoint.is_local))
+}
+
+#[cfg(test)]
+static TABLE_BUCKET_ENABLEMENT_TEST_CONTEXT: parking_lot::Mutex<Option<TableBucketEnablementContext>> =
+    parking_lot::Mutex::new(None);
+
+/// Makes catalog requests in this test process enable through `context` until the guard drops.
+#[cfg(test)]
+pub(crate) fn use_table_bucket_enablement_context_for_test(context: TableBucketEnablementContext) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *TABLE_BUCKET_ENABLEMENT_TEST_CONTEXT.lock() = None;
+        }
+    }
+    *TABLE_BUCKET_ENABLEMENT_TEST_CONTEXT.lock() = Some(context);
+    Reset
+}
+
 /// Where table-bucket enablement stands after [`complete_table_bucket_enablement`].
 pub(crate) enum TableBucketEnablement {
     /// The catalog is usable.
     Active,
-    /// Writes admitted as ordinary-bucket writes before the marker are still in flight on some
-    /// node, or a node did not confirm that it finished them.
+    /// Some node may still run writes admitted as ordinary-bucket writes before the marker. The
+    /// detail can name peers, so it belongs in the server log only.
     Pending(String),
     /// The entry is missing or retired, for example by a disablement that cancelled enablement.
     Inactive,
 }
 
-/// Completes the enablement of a bucket whose entry is `Enabling`: waits until every node has
-/// finished the writes it admitted as ordinary-bucket writes before the marker, then activates
-/// the entry. Call it only where this node's cached metadata already shows the marker; the
-/// peers reload theirs here.
-///
-/// Every node that shows the marker admits new writes as table-bucket writes, so the wait is
-/// bounded by writes already in flight, and a later call makes progress even while new writes
-/// keep arriving.
-pub(crate) async fn complete_table_bucket_enablement<S>(store: &S, bucket: &str) -> S3Result<TableBucketEnablement>
+/// The reason clients see for a pending enablement.
+const TABLE_BUCKET_ENABLEMENT_PENDING: &str = "some node may still be finishing writes admitted before the table marker";
+
+/// Completes the enablement of a bucket whose entry is `Enabling`: drains this node and then
+/// every peer, and activates the entry only if it is still the version read before the drain.
+/// Enablement publishes the marker before it writes an `Enabling` version, so every write
+/// admitted after that version is a table-bucket write. Any failure leaves enablement pending.
+pub(crate) async fn complete_table_bucket_enablement<S>(
+    context: &TableBucketEnablementContext,
+    store: &S,
+    bucket: &str,
+) -> TableBucketEnablement
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    match store
-        .get_table_bucket(bucket)
-        .await
-        .map_err(catalog_store_error)?
-        .map(|entry| entry.state)
-    {
-        Some(crate::table_catalog::TableCatalogEntryState::Active) => return Ok(TableBucketEnablement::Active),
-        Some(crate::table_catalog::TableCatalogEntryState::Enabling) => {}
-        _ => return Ok(TableBucketEnablement::Inactive),
+    use crate::table_catalog::TableCatalogEntryState::{Active, Enabling};
+    let version = match store.get_table_bucket_versioned(bucket).await {
+        Ok(Some((entry, version))) if entry.state == Enabling => version,
+        Ok(Some((entry, _))) if entry.state == Active => return TableBucketEnablement::Active,
+        Ok(_) => return TableBucketEnablement::Inactive,
+        Err(err) => return TableBucketEnablement::Pending(err.to_string()),
+    };
+    if let Err(err) = drain_local_ordinary_bucket_writers(context, bucket).await {
+        return TableBucketEnablement::Pending(err.to_string());
     }
-    let drained = async {
-        crate::storage::authorization::drain_ordinary_bucket_writers(bucket).await?;
-        crate::app::bucket_usecase::reload_enabled_table_bucket_on_peers(bucket).await
+    let peers = context.peers.clone().or_else(|| {
+        context
+            .server
+            .as_ref()
+            .and_then(|server| server.installed_app_context())
+            .and_then(|app| app.notification_system().handle())
+    });
+    match peers {
+        Some(peers) => {
+            if let Err(err) = peers.load_bucket_metadata(bucket).await {
+                return TableBucketEnablement::Pending(err.to_string());
+            }
+        }
+        None if context.multi_node => {
+            return TableBucketEnablement::Pending("the peer notification system is not available".to_string());
+        }
+        None => {}
     }
-    .await;
-    if let Err(err) = drained {
-        return Ok(TableBucketEnablement::Pending(
-            err.message().unwrap_or("ordinary-bucket writes are in flight").to_string(),
-        ));
-    }
-    Ok(
-        if store
-            .activate_enabling_table_bucket(bucket)
-            .await
-            .map_err(catalog_store_error)?
-        {
-            TableBucketEnablement::Active
-        } else {
-            TableBucketEnablement::Inactive
+    match store.activate_enabling_table_bucket(bucket, version.as_deref()).await {
+        Ok(true) => TableBucketEnablement::Active,
+        // Another enablement wrote the entry during the drain: it completes on its own drain.
+        Ok(false) => match store.get_table_bucket(bucket).await {
+            Ok(Some(entry)) if entry.state == Active => TableBucketEnablement::Active,
+            Ok(Some(entry)) if entry.state == Enabling => {
+                TableBucketEnablement::Pending("enablement restarted during the drain".to_string())
+            }
+            Ok(_) => TableBucketEnablement::Inactive,
+            Err(err) => TableBucketEnablement::Pending(err.to_string()),
         },
-    )
+        Err(err) => TableBucketEnablement::Pending(err.to_string()),
+    }
+}
+
+/// Reloads this node's metadata for `bucket` and drains its gate when the metadata shows the
+/// marker. After a cancellation it does not drain, so new ordinary-bucket admissions wait at
+/// most for a drain that was already queued.
+async fn drain_local_ordinary_bucket_writers(context: &TableBucketEnablementContext, bucket: &str) -> S3Result<()> {
+    let Some(object_store) = context.object_store.as_ref() else {
+        return crate::storage::authorization::drain_ordinary_bucket_writers(bucket, context.drain_timeout).await;
+    };
+    crate::storage::storage_api::reload_bucket_metadata(std::sync::Arc::clone(object_store), bucket)
+        .await
+        .map_err(|err| s3_error!(ServiceUnavailable, "failed to reload the metadata of {}: {}", bucket, err))?;
+    crate::storage::authorization::drain_ordinary_bucket_writers_after_reload(object_store, bucket, context.drain_timeout).await
 }
 
 /// A create's initial metadata file sits under a root no table owns until its
@@ -223,10 +343,11 @@ where
 {
     Box::pin(async move {
         let entry = store.get_table_bucket(bucket).await.map_err(catalog_store_error)?;
+        // A marker without an entry is an enablement whose entry write has not happened yet.
         let enablement_pending = enabled
             && entry
                 .as_ref()
-                .is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Enabling);
+                .is_none_or(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Enabling);
         let (catalog_type, warehouse_location, properties, catalog_entry_present) = match entry {
             Some(entry) => (entry.catalog_type, entry.warehouse_root, entry.properties, true),
             None => (
@@ -256,182 +377,130 @@ where
     })
 }
 
-const TABLE_BUCKET_ENABLEMENT_RETRY_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
-const TABLE_BUCKET_ENABLEMENT_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// Buckets with a running enablement completer on this node.
 static TABLE_BUCKET_ENABLEMENT_COMPLETERS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-struct TableBucketEnablementCompleterRegistration(String);
+/// Pending attempts between warnings for one enablement.
+const TABLE_BUCKET_ENABLEMENT_WARN_EVERY: u32 = 10;
 
-impl Drop for TableBucketEnablementCompleterRegistration {
-    fn drop(&mut self) {
-        TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&self.0);
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn table_bucket_enablement_completer_running(bucket: &str) -> bool {
-    TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().contains(bucket)
-}
-
-async fn table_bucket_still_enabling<S>(store: &S, bucket: &str) -> bool
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    // Keep trying through a catalog read failure; completion re-reads the entry anyway.
-    store.get_table_bucket(bucket).await.map_or(true, |entry| {
-        entry.is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Enabling)
-    })
-}
-
-/// Finishes a pending enablement of `bucket` in the background, so it does not wait for another
-/// request. Returns `false` when a completer for `bucket` already runs on this node.
-///
-/// It first waits until the writes this node admitted as ordinary-bucket writes before the
-/// marker have finished or failed: each wait returns as soon as they do, and a wait that times
-/// out lets queued admissions through before the next one. It then asks every peer to drain,
-/// retrying with backoff while a peer is busy or unreachable, and stops once the entry is active
-/// or no longer enabling, for example after a disablement cancelled it. Call it only where this
-/// node's cached metadata shows the marker.
-pub(crate) fn spawn_table_bucket_enablement_completer<S>(store: std::sync::Arc<S>, bucket: String) -> bool
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized + 'static,
-{
+/// Finishes a pending enablement of `bucket` in the background, unless a completer for it already
+/// runs on this node. Each attempt completes as [`complete_table_bucket_enablement`] does, whose
+/// local drain returns as soon as the earlier writes end; a pending attempt is retried with
+/// backoff from 1 s to 30 s and a warning every ten attempts. The completer stops once no
+/// `Enabling` entry is left, and checks again after deregistering, so an enablement that starts
+/// while it stops is never left without a completer.
+pub(crate) fn spawn_table_bucket_enablement_completer(context: TableBucketEnablementContext, bucket: String) {
+    let Some(object_store) = context.object_store.clone() else {
+        return;
+    };
     if !TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().insert(bucket.clone()) {
-        return false;
+        return;
     }
-    let registration = TableBucketEnablementCompleterRegistration(bucket.clone());
     tokio::spawn(async move {
-        let _registration = registration;
-        let mut delay = TABLE_BUCKET_ENABLEMENT_RETRY_INITIAL_DELAY;
+        let store = crate::table_catalog::ObjectTableCatalogStore::new(
+            crate::table_catalog::EcStoreTableCatalogObjectBackend::new(object_store),
+        );
+        let mut delay = std::time::Duration::from_secs(1);
+        let mut attempts = 0u32;
         loop {
-            while crate::storage::authorization::drain_ordinary_bucket_writers(&bucket)
-                .await
-                .is_err()
-            {
-                if !table_bucket_still_enabling(store.as_ref(), &bucket).await {
-                    return;
-                }
-            }
-            match complete_table_bucket_enablement(store.as_ref(), &bucket).await {
-                Ok(TableBucketEnablement::Active) => {
-                    tracing::info!(
-                        event = "table_bucket_enablement",
-                        component = "table_catalog",
-                        result = "completed",
-                        bucket = %bucket,
-                        "table bucket enablement completed in the background"
-                    );
-                    return;
-                }
-                Ok(TableBucketEnablement::Inactive) => return,
-                Ok(TableBucketEnablement::Pending(reason)) => {
-                    tracing::debug!(
-                        event = "table_bucket_enablement",
-                        component = "table_catalog",
-                        result = "pending",
-                        bucket = %bucket,
-                        reason = %reason,
-                        "table bucket enablement still pending"
-                    );
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        event = "table_bucket_enablement",
-                        component = "table_catalog",
-                        result = "error",
-                        bucket = %bucket,
-                        error = %err,
-                        "table bucket enablement attempt failed"
-                    );
-                }
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(TABLE_BUCKET_ENABLEMENT_RETRY_MAX_DELAY);
-        }
-    });
-    true
-}
-
-const TABLE_BUCKET_ENABLEMENT_RESUME_ATTEMPTS: u32 = 10;
-const TABLE_BUCKET_ENABLEMENT_RESUME_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Restarts a completer for every table bucket whose enablement was still pending when this
-/// node last stopped.
-///
-/// It walks the table-bucket catalog entries rather than every bucket, so its cost follows the
-/// number of table buckets. The walk moves past an entry before decoding it, so one unreadable
-/// entry is skipped; a listing failure, for example before the catalog is readable during
-/// startup, is retried with backoff.
-pub(crate) fn spawn_pending_table_bucket_enablement_resume(object_store: std::sync::Arc<ECStore>) {
-    tokio::spawn(async move {
-        let store = std::sync::Arc::new(crate::table_catalog::ObjectTableCatalogStore::new(
-            crate::table_catalog::EcStoreTableCatalogObjectBackend::new(std::sync::Arc::clone(&object_store)),
-        ));
-        let mut cursor = None;
-        let mut failures = 0;
-        let mut delay = TABLE_BUCKET_ENABLEMENT_RETRY_INITIAL_DELAY;
-        loop {
-            let before = cursor.clone();
-            match store.next_table_bucket_for_rename_recovery(&mut cursor).await {
-                Ok(Some(entry)) => {
-                    if entry.state == crate::table_catalog::TableCatalogEntryState::Enabling
-                        && object_store.table_bucket_enabled(&entry.table_bucket).await.unwrap_or(false)
-                    {
-                        spawn_table_bucket_enablement_completer(std::sync::Arc::clone(&store), entry.table_bucket);
-                    }
-                }
-                Ok(None) => return,
-                Err(_) if cursor != before => {}
-                Err(err) => {
-                    failures += 1;
-                    if failures >= TABLE_BUCKET_ENABLEMENT_RESUME_ATTEMPTS {
+            match complete_table_bucket_enablement(&context, &store, &bucket).await {
+                TableBucketEnablement::Pending(detail) => {
+                    attempts += 1;
+                    if attempts.is_multiple_of(TABLE_BUCKET_ENABLEMENT_WARN_EVERY) {
                         tracing::warn!(
                             event = "table_bucket_enablement",
                             component = "table_catalog",
-                            result = "failed",
-                            error = %err,
-                            "could not scan for pending table bucket enablements"
+                            result = "pending",
+                            bucket = %bucket,
+                            attempts,
+                            detail = %detail,
+                            "table bucket enablement is still pending"
                         );
-                        return;
                     }
                     tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(TABLE_BUCKET_ENABLEMENT_RESUME_MAX_DELAY);
+                    delay = (delay * 2).min(std::time::Duration::from_secs(30));
+                }
+                TableBucketEnablement::Active | TableBucketEnablement::Inactive => {
+                    TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&bucket);
+                    // A read failure counts as still enabling, so the completer keeps trying.
+                    let enabling = store.get_table_bucket(&bucket).await.map_or(true, |entry| {
+                        entry.is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Enabling)
+                    });
+                    if !enabling || !TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().insert(bucket.clone()) {
+                        return;
+                    }
                 }
             }
         }
     });
 }
 
-/// Enables `bucket` as a table bucket.
-///
-/// Under the publication fence it stores an `Enabling` entry and then publishes the marker, so
-/// every write admitted after the marker is a table-bucket write. It then tries once to finish
-/// enablement (see [`complete_table_bucket_enablement`]). When writes admitted before the
-/// marker are still in flight, the response reports the enablement as pending: the bucket is
-/// already protected, and [`spawn_table_bucket_enablement_completer`], a later enable request
-/// or a catalog operation finishes it.
+/// Starts a completer for every table bucket whose enablement was pending when this node
+/// stopped. One unreadable entry is skipped; if the catalog cannot be listed, the next catalog
+/// request into a pending bucket starts its completer instead.
+pub(crate) fn spawn_pending_table_bucket_enablement_resume(context: TableBucketEnablementContext) {
+    let Some(object_store) = context.object_store.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let store = crate::table_catalog::ObjectTableCatalogStore::new(
+            crate::table_catalog::EcStoreTableCatalogObjectBackend::new(object_store),
+        );
+        let mut cursor = None;
+        loop {
+            let before = cursor.clone();
+            match store.next_table_bucket_for_rename_recovery(&mut cursor).await {
+                Ok(Some(entry)) if entry.state == crate::table_catalog::TableCatalogEntryState::Enabling => {
+                    spawn_table_bucket_enablement_completer(context.clone(), entry.table_bucket);
+                }
+                Ok(Some(_)) => {}
+                Err(_) if cursor != before => {}
+                Ok(None) => return,
+                Err(_) => {
+                    tracing::warn!(
+                        event = "table_bucket_enablement",
+                        component = "table_catalog",
+                        result = "failed",
+                        "could not scan for pending table bucket enablements; catalog requests resume them"
+                    );
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// Enables `bucket` as a table bucket: publishes the marker and an `Enabling` entry under the
+/// publication fence, then tries once to complete. A pending enablement is finished by a
+/// background completer; the bucket is protected from the marker on.
 pub(crate) fn enable_table_bucket_response<'a, S>(
+    context: &'a TableBucketEnablementContext,
     store: &'a S,
     publication: &'a impl crate::table_catalog::TableCatalogObjectBackend,
-    object_store: &'a ECStore,
     bucket: &'a str,
 ) -> BoxFuture<'a, S3Result<TableBucketResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
     Box::pin(async move {
+        let object_store = context
+            .object_store
+            .as_deref()
+            .ok_or_else(|| s3_error!(InternalError, "table bucket enablement requires an object store"))?;
         begin_table_bucket_enablement(store, publication, object_store, bucket).await?;
-        complete_table_bucket_enablement(store, bucket).await?;
+        if let TableBucketEnablement::Pending(_) = complete_table_bucket_enablement(context, store, bucket).await {
+            spawn_table_bucket_enablement_completer(context.clone(), bucket.to_string());
+        }
         table_bucket_response(store, bucket, true).await
     })
 }
 
-/// Stores the `Enabling` entry and publishes the marker under the publication fence, which
-/// orders them against disablement and table-bucket writes. The fence is released before the
-/// drain, so writes admitted after the marker never wait for writes admitted before it.
+/// Publishes the marker and then stores the `Enabling` entry, both under the publication fence,
+/// which orders them against disablement and table-bucket writes. An `Enabling` version thus
+/// always has a published marker. An `Active` entry keeps its marker, because disablement
+/// retires the entry before it clears the marker, so it only gets the marker again. The fence is
+/// released before the drain, so writes admitted after the marker never wait for earlier ones.
 async fn begin_table_bucket_enablement<S>(
     store: &S,
     publication: &impl crate::table_catalog::TableCatalogObjectBackend,
@@ -441,6 +510,7 @@ async fn begin_table_bucket_enablement<S>(
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
+    use crate::table_catalog::TableCatalogEntryState::{Active, Deleted, Enabling};
     crate::table_catalog::TableCommitPublication::begin_table_bucket(publication, bucket)
         .await
         .map_err(catalog_store_error)?;
@@ -448,37 +518,31 @@ where
         return Err(s3_error!(InternalError, "table bucket enablement requires a publication fence"));
     }
     let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(publication);
-    match store.get_table_bucket(bucket).await.map_err(catalog_store_error)? {
-        Some(entry) if entry.state == crate::table_catalog::TableCatalogEntryState::Enabling => {}
-        Some(entry)
-            if entry.state == crate::table_catalog::TableCatalogEntryState::Active
-                && object_store
-                    .table_bucket_enabled(bucket)
-                    .await
-                    .map_err(|err| s3_error!(InternalError, "failed to read the table marker of {}: {}", bucket, err))? =>
-        {
-            return Ok(());
-        }
-        Some(mut entry)
-            if matches!(
-                entry.state,
-                crate::table_catalog::TableCatalogEntryState::Active | crate::table_catalog::TableCatalogEntryState::Deleted
-            ) =>
-        {
-            entry.state = crate::table_catalog::TableCatalogEntryState::Enabling;
-            store.put_table_bucket(entry).await.map_err(catalog_store_error)?;
-        }
-        Some(_) => {
-            return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Conflict(format!(
-                "table bucket {bucket} has an operation in progress"
-            ))));
-        }
-        None => store
-            .ensure_table_bucket(enabling_table_bucket_entry(bucket))
-            .await
-            .map_err(catalog_store_error)?,
+    let entry = store.get_table_bucket(bucket).await.map_err(catalog_store_error)?;
+    if entry
+        .as_ref()
+        .is_some_and(|entry| !matches!(entry.state, Active | Deleted | Enabling))
+    {
+        return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Conflict(format!(
+            "table bucket {bucket} has an operation in progress"
+        ))));
     }
-    enable_table_bucket_marker(object_store, bucket).await
+    enable_table_bucket_marker(object_store, bucket).await?;
+    match entry {
+        Some(entry) if matches!(entry.state, Active | Enabling) => Ok(()),
+        Some(entry) => store
+            .put_table_bucket(crate::table_catalog::TableBucketEntry {
+                state: Enabling,
+                ..entry
+            })
+            .await
+            .map_err(catalog_store_error),
+        // `NotFound` means a concurrent catalog request stored the enabling entry first.
+        None => match store.ensure_table_bucket(enabling_table_bucket_entry(bucket)).await {
+            Ok(()) | Err(crate::table_catalog::TableCatalogStoreError::NotFound(_)) => Ok(()),
+            Err(err) => Err(catalog_store_error(err)),
+        },
+    }
 }
 
 /// Reactivates the catalog entry of a table bucket whose delete failed after retiring it.

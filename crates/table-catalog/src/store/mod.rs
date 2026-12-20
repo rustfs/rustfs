@@ -187,21 +187,34 @@ pub trait TableCatalogStore: Send + Sync {
         ))
     }
 
-    /// Turns an `Enabling` table-bucket entry `Active`. Returns whether the entry is now active:
-    /// `false` when it is missing or was retired in the meantime.
-    async fn activate_enabling_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<bool> {
-        let Some(mut entry) = self.get_table_bucket(table_bucket).await? else {
+    /// Reads a table-bucket entry with an opaque version that changes on every write of the
+    /// entry. Stores without versions return `None`.
+    async fn get_table_bucket_versioned(
+        &self,
+        table_bucket: &str,
+    ) -> TableCatalogStoreResult<Option<(TableBucketEntry, Option<String>)>> {
+        Ok(self.get_table_bucket(table_bucket).await?.map(|entry| (entry, None)))
+    }
+
+    /// Turns an `Enabling` table-bucket entry `Active`, only while it is still the entry version
+    /// `expected_version` read before the drain. Returns whether this call activated it: `false`
+    /// when the entry is missing, retired, already active, or was written again in the meantime.
+    async fn activate_enabling_table_bucket(
+        &self,
+        table_bucket: &str,
+        expected_version: Option<&str>,
+    ) -> TableCatalogStoreResult<bool> {
+        let Some((mut entry, version)) = self.get_table_bucket_versioned(table_bucket).await? else {
             return Ok(false);
         };
-        match entry.state {
-            TableCatalogEntryState::Active => Ok(true),
-            TableCatalogEntryState::Enabling => {
-                entry.state = TableCatalogEntryState::Active;
-                self.put_table_bucket(entry).await?;
-                Ok(true)
-            }
-            _ => Ok(false),
+        if entry.state != TableCatalogEntryState::Enabling
+            || (expected_version.is_some() && version.as_deref() != expected_version)
+        {
+            return Ok(false);
         }
+        entry.state = TableCatalogEntryState::Active;
+        self.put_table_bucket(entry).await?;
+        Ok(true)
     }
 
     /// Persists an inactive entry only when no namespace or retained resource exists,
@@ -1895,9 +1908,22 @@ where
         }
     }
 
-    async fn activate_enabling_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<bool> {
+    async fn get_table_bucket_versioned(
+        &self,
+        table_bucket: &str,
+    ) -> TableCatalogStoreResult<Option<(TableBucketEntry, Option<String>)>> {
         match self {
-            Self::ObjectBacked(store) => store.activate_enabling_table_bucket(table_bucket).await,
+            Self::ObjectBacked(store) => store.get_table_bucket_versioned(table_bucket).await,
+        }
+    }
+
+    async fn activate_enabling_table_bucket(
+        &self,
+        table_bucket: &str,
+        expected_version: Option<&str>,
+    ) -> TableCatalogStoreResult<bool> {
+        match self {
+            Self::ObjectBacked(store) => store.activate_enabling_table_bucket(table_bucket, expected_version).await,
         }
     }
 

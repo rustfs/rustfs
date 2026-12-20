@@ -28,6 +28,7 @@ use super::{AuthorizationRequest, object_store_not_initialized_error, request_ia
 use super::{audit_request_denial, iam_authorization_error};
 use crate::error::ApiError;
 use crate::storage::denial_audit::DenialAuditor;
+use crate::storage::storage_api::ecstore_bucket::lockless_cache::is_lockless_cache_bucket;
 use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
 use crate::storage::{ECStore, ObjectOptions, is_err_bucket_not_found};
 use chacha20poly1305::{
@@ -512,6 +513,36 @@ async fn table_data_plane_resource_for_authorization<R: AuthorizationRequest + ?
     table_data_plane_resource_for_request(req, bucket, object, table_bucket_enabled).await
 }
 
+#[cfg(test)]
+static ORDINARY_BUCKET_WRITE_GATE_DISABLED_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes this test process admit ordinary-bucket writes through the write gate (`true`, the
+/// default in tests) or the table-bucket publication fence, until the guard drops.
+#[cfg(test)]
+pub(crate) fn ordinary_bucket_write_gate_for_test(enabled: bool) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ORDINARY_BUCKET_WRITE_GATE_DISABLED_FOR_TEST.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    ORDINARY_BUCKET_WRITE_GATE_DISABLED_FOR_TEST.store(!enabled, std::sync::atomic::Ordering::SeqCst);
+    Reset
+}
+
+/// Whether ordinary-bucket writes skip the table-bucket publication fence for the node-local
+/// write gate; see `ENV_TABLE_BUCKET_WRITE_GATE_FLEET_CONFIRMED`.
+fn ordinary_bucket_write_gate_enabled() -> bool {
+    #[cfg(test)]
+    return !ORDINARY_BUCKET_WRITE_GATE_DISABLED_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    {
+        static CONFIRMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CONFIRMED
+            .get_or_init(|| rustfs_utils::get_env_bool(crate::table_catalog::ENV_TABLE_BUCKET_WRITE_GATE_FLEET_CONFIRMED, false))
+    }
+}
+
 /// Lock-object name under which a request records that it holds the ordinary-bucket write gate.
 /// The NUL byte keeps it apart from every catalog lock path.
 pub(crate) const ORDINARY_BUCKET_WRITE_GATE_KEY: &str = "\0ordinary-bucket-write-gate";
@@ -520,13 +551,9 @@ pub(crate) const ORDINARY_BUCKET_WRITE_GATE_KEY: &str = "\0ordinary-bucket-write
 /// doubles past the entries still live, so pruning stays amortized constant per admission.
 const ORDINARY_BUCKET_WRITE_GATE_MIN_PRUNE_LEN: usize = 1024;
 
-/// Node-local gates that content mutations admitted into an ordinary bucket hold until they publish.
-///
-/// A bucket becomes a table bucket only through `enable_table_bucket_response`, which writes the
-/// marker behind an `Enabling` catalog entry and activates the entry only after
-/// [`drain_ordinary_bucket_writers`] has returned on every node. Admission reads the cached
-/// marker while holding a read guard on this gate, so once a node's drain returns, every write
-/// that node admitted as ordinary has published and every later admission sees the marker.
+/// Node-local gates that content mutations admitted into an ordinary bucket hold until they
+/// publish. Admission reads the cached marker under a read guard, so once table-bucket
+/// enablement has drained the gate on every node, no write admitted as ordinary is in flight.
 static ORDINARY_BUCKET_WRITE_GATES: std::sync::LazyLock<parking_lot::Mutex<OrdinaryBucketWriteGates>> =
     std::sync::LazyLock::new(|| {
         parking_lot::Mutex::new(OrdinaryBucketWriteGates {
@@ -564,38 +591,18 @@ fn live_ordinary_bucket_write_gate(bucket: &str) -> Option<Arc<tokio::sync::RwLo
 }
 
 /// Waits until every content mutation this node admitted into `bucket` as an ordinary-bucket
-/// write has released its admission, which it holds until its write publishes.
-///
-/// Call it only after this node's cached metadata shows `bucket` as a table bucket: admissions
-/// that start after the cache changed see the marker and take the table publication fence
-/// instead, without queueing behind this drain, so the wait is bounded by writes already in
-/// flight.
+/// write has published. Call it only once this node's cached metadata shows the marker: later
+/// admissions then take the table-bucket path without queueing behind the drain.
 ///
 /// # Errors
 ///
-/// Returns `ServiceUnavailable` when those writes do not finish within the object lock acquire
-/// timeout. Table-bucket enablement then stays pending and a later attempt drains again.
-pub(crate) async fn drain_ordinary_bucket_writers(bucket: &str) -> S3Result<()> {
-    drain_ordinary_bucket_writers_within(bucket, crate::storage::storage_api::get_lock_acquire_timeout()).await
-}
-
-pub(crate) async fn drain_ordinary_bucket_writers_within(bucket: &str, timeout: std::time::Duration) -> S3Result<()> {
+/// Returns `ServiceUnavailable` when those writes do not finish within `timeout`.
+pub(crate) async fn drain_ordinary_bucket_writers(bucket: &str, timeout: std::time::Duration) -> S3Result<()> {
     let Some(gate) = live_ordinary_bucket_write_gate(bucket) else {
         return Ok(());
     };
-    drain_ordinary_bucket_write_gate(bucket, &gate, timeout).await
-}
-
-async fn drain_ordinary_bucket_write_gate(
-    bucket: &str,
-    gate: &tokio::sync::RwLock<()>,
-    timeout: std::time::Duration,
-) -> S3Result<()> {
     match tokio::time::timeout(timeout, gate.write()).await {
-        Ok(drained) => {
-            drop(drained);
-            Ok(())
-        }
+        Ok(_drained) => Ok(()),
         Err(_) => Err(S3Error::with_message(
             S3ErrorCode::ServiceUnavailable,
             format!("ordinary-bucket writes into {bucket} did not finish within {timeout:?}"),
@@ -603,33 +610,23 @@ async fn drain_ordinary_bucket_write_gate(
     }
 }
 
-/// Whether a drain of `bucket`'s gate is queued behind an admission: the gate is fair, so a
-/// queued drain makes every new read attempt fail.
-#[cfg(test)]
-pub(crate) fn ordinary_bucket_writer_drain_is_queued(bucket: &str) -> bool {
-    live_ordinary_bucket_write_gate(bucket).is_some_and(|gate| gate.try_read().is_err())
-}
-
-/// Finishes a peer's part of table-bucket enablement after it reloaded `bucket`'s metadata:
-/// when the reloaded metadata shows a table bucket, waits for the ordinary-bucket writes this
-/// node admitted before the reload.
-///
-/// It reads the marker only while an admission holds or is taking the gate. An admission that
-/// creates the gate after this check reads the marker after the reload, so it already sees the
-/// table bucket; without a live gate there is nothing to drain, and the reload broadcast keeps
-/// its cost for every other bucket.
+/// Drains `bucket`'s gate after this node reloaded its metadata, when the metadata shows the
+/// marker. Without a live gate nothing is read, so other buckets' reloads keep their cost, and
+/// without the marker, for example after a disablement, nothing waits.
 ///
 /// # Errors
 ///
 /// Returns `ServiceUnavailable` when the marker cannot be read or the drain times out.
-pub(crate) async fn drain_ordinary_bucket_writers_after_reload(store: &ECStore, bucket: &str) -> S3Result<()> {
-    let Some(gate) = live_ordinary_bucket_write_gate(bucket) else {
+pub(crate) async fn drain_ordinary_bucket_writers_after_reload(
+    store: &ECStore,
+    bucket: &str,
+    timeout: std::time::Duration,
+) -> S3Result<()> {
+    if live_ordinary_bucket_write_gate(bucket).is_none() {
         return Ok(());
-    };
+    }
     match store.table_bucket_enabled(bucket).await {
-        Ok(true) => {
-            drain_ordinary_bucket_write_gate(bucket, &gate, crate::storage::storage_api::get_lock_acquire_timeout()).await
-        }
+        Ok(true) => drain_ordinary_bucket_writers(bucket, timeout).await,
         Ok(false) => Ok(()),
         Err(err) => Err(S3Error::with_message(
             S3ErrorCode::ServiceUnavailable,
@@ -638,15 +635,18 @@ pub(crate) async fn drain_ordinary_bucket_writers_after_reload(store: &ECStore, 
     }
 }
 
-/// Reads the bucket's table marker and retains the fence a content mutation needs until it
-/// publishes.
+/// Holds `bucket`'s gate as an ordinary-bucket admission does, until the guard drops.
+#[cfg(test)]
+pub(crate) async fn hold_ordinary_bucket_write_gate_for_test(bucket: &str) -> tokio::sync::OwnedRwLockReadGuard<()> {
+    ordinary_bucket_write_gate(bucket).read_owned().await
+}
+
+/// Reads the bucket's table marker and retains what a content mutation holds until it publishes.
 ///
-/// A content mutation reads the cached marker under the node-local ordinary-bucket write gate.
-/// An ordinary bucket keeps only that gate, so writes into it no longer meet on one
-/// cluster-wide lock key; table-bucket enablement drains the gate on every node instead (see
-/// [`drain_ordinary_bucket_writers`]). A table bucket releases the gate, takes the table-bucket
-/// publication fence and re-reads the marker under it, so a concurrent disablement cannot turn
-/// the decision into an ordinary-bucket write.
+/// Once `ENV_TABLE_BUCKET_WRITE_GATE_FLEET_CONFIRMED` is set, a write into an ordinary bucket
+/// holds only this node's write gate (see [`drain_ordinary_bucket_writers`]). Every other write
+/// takes the table-bucket publication fence and re-reads the marker under it, so neither an
+/// enablement nor a disablement can change the decision.
 async fn table_bucket_enabled_with_publication_fence<R: AuthorizationRequest + ?Sized>(
     req: &mut R,
     action: Action,
@@ -655,43 +655,54 @@ async fn table_bucket_enabled_with_publication_fence<R: AuthorizationRequest + ?
     if !table_data_plane_publication_fence_required(req, action) || bucket.is_empty() {
         return table_bucket_enabled_for_data_plane(req, bucket).await;
     }
-    let retained = req.publication_guards().cloned().unwrap_or_default();
-    let gate_key = (bucket.to_string(), ORDINARY_BUCKET_WRITE_GATE_KEY.to_string());
-    let bucket_fence_key = (bucket.to_string(), crate::table_catalog::default_table_bucket_publication_lock_path());
-    let (admitted_as_ordinary, table_fence_held) = {
-        let state = retained.state.lock();
-        (state.keys.contains(&gate_key), state.keys.contains(&bucket_fence_key))
-    };
-    // A request that already admitted a write into this bucket keeps that decision: rereading
-    // the marker could find a table bucket whose enablement drains the gate this request holds,
-    // and the drain must see this write finish as the ordinary write it was admitted as.
-    if admitted_as_ordinary {
-        return Ok(false);
-    }
-    if !table_fence_held {
-        let gate = ordinary_bucket_write_gate(bucket);
-        let admission = match gate.clone().try_read_owned() {
-            Ok(admission) => Some(admission),
-            // The gate is fair, so a read fails while a drain is queued, and a drain starts only
-            // once this node shows the marker: take the table-bucket path at once instead of
-            // waiting for the writes that the drain waits for.
-            Err(_) if table_bucket_enabled_for_data_plane(req, bucket).await? => None,
-            Err(_) => Some(gate.read_owned().await),
-        };
-        if let Some(admission) = admission
-            && !table_bucket_enabled_for_data_plane(req, bucket).await?
-        {
-            {
-                let mut state = retained.state.lock();
-                state.keys.insert(gate_key);
-                state.guards.push(Box::new(admission));
-            }
-            req.install_publication_guards(retained);
+    if ordinary_bucket_write_gate_enabled() {
+        if admit_through_ordinary_bucket_write_gate(req, bucket).await? {
             return Ok(false);
         }
+    } else if is_lockless_cache_bucket(bucket) && !table_bucket_enabled_for_data_plane(req, bucket).await? {
+        // RUSTFS_COMPAT_TODO(table-bucket-write-gate): older nodes' enablement waits only for writes holding the table-bucket publication fence. Remove after the minimum supported direct-upgrade release drains ordinary-bucket write gates during enablement.
+        // A lockless cache bucket skips the fence until its cached marker shows a table bucket.
+        return Ok(false);
     }
     retain_table_bucket_publication_guard(req, bucket).await?;
     table_bucket_enabled_for_data_plane(req, bucket).await
+}
+
+/// Admits a write into an ordinary bucket under the node-local gate. Returns `false` for a
+/// table bucket, whose write must take the publication fence instead.
+async fn admit_through_ordinary_bucket_write_gate<R: AuthorizationRequest + ?Sized>(req: &mut R, bucket: &str) -> S3Result<bool> {
+    let retained = req.publication_guards().cloned().unwrap_or_default();
+    let gate_key = (bucket.to_string(), ORDINARY_BUCKET_WRITE_GATE_KEY.to_string());
+    let fence_key = (bucket.to_string(), crate::table_catalog::default_table_bucket_publication_lock_path());
+    {
+        let state = retained.state.lock();
+        // A request that already holds the gate keeps its decision, so a drain waiting for it
+        // sees it finish as the ordinary write it was admitted as.
+        if state.keys.contains(&gate_key) {
+            return Ok(true);
+        }
+        if state.keys.contains(&fence_key) {
+            return Ok(false);
+        }
+    }
+    let gate = ordinary_bucket_write_gate(bucket);
+    let admission = match gate.clone().try_read_owned() {
+        Ok(admission) => admission,
+        // A read fails while a drain is queued, and a drain starts only once this node shows
+        // the marker: take the table-bucket path rather than wait for the drained writes.
+        Err(_) if table_bucket_enabled_for_data_plane(req, bucket).await? => return Ok(false),
+        Err(_) => gate.read_owned().await,
+    };
+    if table_bucket_enabled_for_data_plane(req, bucket).await? {
+        return Ok(false);
+    }
+    {
+        let mut state = retained.state.lock();
+        state.keys.insert(gate_key);
+        state.guards.push(Box::new(admission));
+    }
+    req.install_publication_guards(retained);
+    Ok(true)
 }
 
 /// Probe analysis retains trusted known-fact markers; real IAM and OPA evaluation use clean facts.
@@ -792,16 +803,8 @@ pub(crate) async fn deny_anonymous_table_data_plane_if_needed<R: AuthorizationRe
 #[cfg(test)]
 mod tests {
     #[test]
-    fn table_data_plane_mutations_read_the_marker_under_a_fence() {
+    fn table_data_plane_mutations_read_the_marker_through_the_fenced_admission() {
         let source = include_str!("table_data_plane.rs");
-        let block_of = |function: &str, end_marker: &str| {
-            let start = source.find(function).expect("authorization helper should exist");
-            let end = source[start..]
-                .find(end_marker)
-                .map(|offset| start + offset)
-                .expect("authorization helper boundary should exist");
-            &source[start..end]
-        };
         for (function, end_marker) in [
             (
                 "async fn authorize_table_data_plane_if_needed",
@@ -809,30 +812,17 @@ mod tests {
             ),
             ("async fn deny_anonymous_table_data_plane_if_needed", "\n}\n"),
         ] {
-            let block = block_of(function, end_marker);
+            let start = source.find(function).expect("authorization helper should exist");
+            let end = source[start..]
+                .find(end_marker)
+                .map(|offset| start + offset)
+                .expect("authorization helper boundary should exist");
+            let block = &source[start..end];
             assert!(
-                block.contains("table_bucket_enabled_with_publication_fence(req, action, bucket).await?"),
-                "{function} must read the table marker through the fenced admission"
-            );
-            assert!(
-                !block.contains("table_bucket_enabled_for_data_plane("),
-                "{function} must not read the table marker outside the fenced admission"
+                block.contains("table_bucket_enabled_with_publication_fence(req, action, bucket).await?")
+                    && !block.contains("table_bucket_enabled_for_data_plane("),
+                "{function} must read the table marker only through the fenced admission"
             );
         }
-
-        let admission = block_of("async fn table_bucket_enabled_with_publication_fence", "/// Probe analysis retains");
-        let gate = admission
-            .find("Err(_) => Some(gate.read_owned().await)")
-            .expect("admission should hold the ordinary-bucket write gate");
-        let marker = admission[gate..]
-            .find("&& !table_bucket_enabled_for_data_plane(req, bucket).await?")
-            .expect("admission should read the marker under the gate before admitting an ordinary write");
-        let fence = admission[gate + marker..]
-            .find("retain_table_bucket_publication_guard(req, bucket).await?;")
-            .expect("a table bucket should retain the publication fence");
-        assert!(
-            admission[gate + marker + fence..].contains("table_bucket_enabled_for_data_plane(req, bucket).await"),
-            "a table bucket must re-read the marker under the publication fence"
-        );
     }
 }

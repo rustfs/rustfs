@@ -328,11 +328,13 @@ async fn owned_authorization_reloads_tags_when_version_changes() {
 
 #[tokio::test]
 #[serial]
-async fn table_publication_guard_timeout_blocks_table_bucket_writes_only() {
+async fn table_publication_guard_timeout_blocks_put_delete_and_multipart_authorization() {
     use crate::storage::storage_api::contract::namespace::NamespaceLocking as _;
     use http_body_util::BodyExt as _;
     use std::time::Duration;
 
+    // Until the fleet is confirmed, every content mutation takes the table-bucket fence.
+    let _fleet = crate::storage::authorization::ordinary_bucket_write_gate_for_test(false);
     let store = crate::app::gating_test_env::shared_gating_ecstore().await;
     let server_ctx = ServerContextSlot::new();
     assert!(server_ctx.install(Arc::new(AppContext::new(Arc::clone(&store), Arc::new(UnreadyIam), Arc::new(TestKms)))));
@@ -372,38 +374,6 @@ async fn table_publication_guard_timeout_blocks_table_bucket_writes_only() {
         extensions.insert(ctx);
         root_envelope(method, extensions)
     };
-
-    // An ordinary bucket's writes do not meet the table-bucket publication fence; they hold
-    // only this node's ordinary-bucket write gate.
-    let gate_key = (bucket.clone(), crate::storage::authorization::ORDINARY_BUCKET_WRITE_GATE_KEY.to_string());
-    for (method, action) in [
-        (Method::PUT, S3Action::PutObjectAction),
-        (Method::DELETE, S3Action::DeleteObjectAction),
-        (Method::POST, S3Action::PutObjectAction),
-    ] {
-        let mut ordinary = publication_envelope(method, Arc::clone(&server_ctx));
-        tokio::time::timeout(
-            Duration::from_millis(500),
-            crate::app::authorize_owned_request(&mut ordinary, Action::S3Action(action), None),
-        )
-        .await
-        .expect("an ordinary-bucket write must not wait for the table-bucket publication writer")
-        .expect("an ordinary-bucket write should be authorized");
-        let retained = ordinary
-            .table_publication_guards()
-            .expect("an ordinary-bucket write retains its gate");
-        assert_eq!(support::publication_guard_holds(retained, &gate_key), (true, 1));
-        assert!(!support::publication_guard_holds(retained, &(bucket.clone(), lock_object.clone())).0);
-    }
-
-    let mut metadata = (*crate::storage::get_bucket_metadata(&bucket)
-        .await
-        .expect("test bucket metadata should be cached"))
-    .clone();
-    metadata.table_bucket_config_json = crate::table_catalog::table_bucket_marker_json().expect("table marker");
-    crate::storage::storage_api::set_bucket_metadata(bucket.clone(), metadata)
-        .await
-        .expect("table marker should be published");
     let mut owned_put = publication_envelope(Method::PUT, Arc::clone(&server_ctx));
     let mut owned_delete = publication_envelope(Method::DELETE, Arc::clone(&server_ctx));
     let mut owned_multipart = publication_envelope(Method::POST, server_ctx);
@@ -451,19 +421,15 @@ async fn table_publication_guard_timeout_blocks_table_bucket_writes_only() {
     assert!(owned_multipart.table_publication_guards().is_none());
 
     assert!(writer.release());
-    // Once publication finishes, a retry gets past the fence to the table bucket's own decision,
-    // which denies these anonymous writes.
     for _ in 0..2 {
         for req in [&mut owned_put, &mut owned_multipart] {
-            let err = crate::app::authorize_owned_request(req, Action::S3Action(S3Action::PutObjectAction), None)
+            crate::app::authorize_owned_request(req, Action::S3Action(S3Action::PutObjectAction), None)
                 .await
-                .expect_err("a table bucket denies anonymous PUT");
-            assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
+                .expect("owned PUT may retry after publication finishes");
         }
-        let err = crate::app::authorize_owned_request(&mut owned_delete, Action::S3Action(S3Action::DeleteObjectAction), None)
+        crate::app::authorize_owned_request(&mut owned_delete, Action::S3Action(S3Action::DeleteObjectAction), None)
             .await
-            .expect_err("a table bucket denies anonymous DELETE");
-        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
+            .expect("owned DELETE may retry after publication finishes");
         for req in [&owned_put, &owned_delete, &owned_multipart] {
             let retained = req
                 .table_publication_guards()

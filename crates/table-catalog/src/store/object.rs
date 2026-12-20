@@ -5553,20 +5553,35 @@ where
         .await
     }
 
-    async fn activate_enabling_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<bool> {
+    async fn get_table_bucket_versioned(
+        &self,
+        table_bucket: &str,
+    ) -> TableCatalogStoreResult<Option<(TableBucketEntry, Option<String>)>> {
+        self.with_catalog_restore_read(table_bucket, async {
+            Ok(self
+                .read_table_bucket_with_etag_unlocked(table_bucket)
+                .await?
+                .map(|(entry, etag)| (entry, Some(etag))))
+        })
+        .await
+    }
+
+    async fn activate_enabling_table_bucket(
+        &self,
+        table_bucket: &str,
+        expected_version: Option<&str>,
+    ) -> TableCatalogStoreResult<bool> {
         let _registry_guard = self.acquire_table_bucket_registry_write_permit().await?;
         let _migration_guard = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
         let object = self.paths.table_bucket_entry_path(table_bucket);
-        // Disablement retires the entry under this same lock, so a cancelled enablement stays
-        // retired.
+        // Enablement, disablement and a re-enablement write the entry under this same lock, so
+        // an entry written again after `expected_version` was read stays as it is.
         let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?;
         let Some((mut entry, etag)) = self.read_table_bucket_with_etag_unlocked(table_bucket).await? else {
             return Ok(false);
         };
-        match entry.state {
-            TableCatalogEntryState::Active => return Ok(true),
-            TableCatalogEntryState::Enabling => {}
-            _ => return Ok(false),
+        if entry.state != TableCatalogEntryState::Enabling || expected_version.is_some_and(|expected| expected != etag) {
+            return Ok(false);
         }
         entry.state = TableCatalogEntryState::Active;
         entry.updated_at = Some(next_table_catalog_update_time(entry.updated_at.as_deref()));

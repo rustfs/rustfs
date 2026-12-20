@@ -90,8 +90,8 @@ pub(crate) use request::{
 };
 #[cfg(test)]
 pub(crate) use table_data_plane::{
-    ORDINARY_BUCKET_WRITE_GATE_KEY, TABLE_DATA_PLANE_LIST_CURSOR_MAX_ENCODED_LEN, drain_ordinary_bucket_writers_within,
-    ordinary_bucket_writer_drain_is_queued, require_owned_reserved_table_object, table_catalog_backend_for_data_plane,
+    ORDINARY_BUCKET_WRITE_GATE_KEY, TABLE_DATA_PLANE_LIST_CURSOR_MAX_ENCODED_LEN, hold_ordinary_bucket_write_gate_for_test,
+    ordinary_bucket_write_gate_for_test, require_owned_reserved_table_object, table_catalog_backend_for_data_plane,
     table_data_plane_admin_action, table_data_plane_resource_for_request, table_publication_guard_error,
 };
 pub(crate) use table_data_plane::{

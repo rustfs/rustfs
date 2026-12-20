@@ -1368,6 +1368,28 @@ fn standard_rest_handlers_wire_strict_response_guards() {
 }
 
 #[test]
+fn enable_table_bucket_answers_accepted_while_enablement_is_pending() {
+    let src = table_catalog_handler_source();
+    let enable = operation_block(&src, "EnableTableBucketHandler");
+    let context = enable
+        .find("TableBucketEnablementContext::for_request(")
+        .expect("enable should run with the server's enablement context");
+    let response = enable
+        .find("enable_table_bucket_response(&enablement, &store, &publication, &warehouse).await?;")
+        .expect("enable should call the enablement use case");
+    let pending = enable
+        .find("let status = if response.enablement_pending {")
+        .expect("enable should branch on a pending enablement");
+    let accepted = enable[pending..]
+        .find("StatusCode::ACCEPTED")
+        .expect("a pending enablement answers 202");
+    let ok = enable[pending..]
+        .find("StatusCode::OK")
+        .expect("a finished enablement answers 200");
+    assert!(context < response && response < pending && accepted < ok);
+}
+
+#[test]
 fn table_bucket_handlers_resolve_state_from_the_request_context() {
     let src = table_catalog_handler_source();
     let enable = operation_block(&src, "EnableTableBucketHandler");
@@ -2826,8 +2848,7 @@ async fn cleanup_empty_table_bucket_handler_enforces_request_object_permissions(
                 backend.clone(),
                 crate::table_catalog::TableCatalogBackingMode::ObjectBacked,
             );
-            let metadata_objects =
-                create_dropped_empty_tables_for_cleanup(&catalog, &backend, object_store.as_ref(), &bucket, 2).await;
+            let metadata_objects = create_dropped_empty_tables_for_cleanup(&catalog, &backend, &object_store, &bucket, 2).await;
             let request = |prefix: &str| {
                 table_catalog_request_builder(
                     context.clone(),
