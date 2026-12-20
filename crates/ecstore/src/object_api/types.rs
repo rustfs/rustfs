@@ -418,6 +418,10 @@ impl SwiftExpirationTarget {
         self.etag.as_deref()
     }
 
+    pub fn version_id(&self) -> Option<Uuid> {
+        self.version_id
+    }
+
     pub fn expires_at(&self) -> u64 {
         self.expires_at
     }

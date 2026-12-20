@@ -18,6 +18,9 @@
 
 #![cfg(feature = "swift")]
 
+mod ecstore_test_compat;
+
+use ecstore_test_compat::{ObjectIO as _, ObjectOperations as _, ObjectOptions, PutObjReader};
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -136,4 +139,83 @@ fn fresh_worker_discovers_and_deletes_persisted_expired_object() {
     runtime
         .block_on(handle)
         .expect("expiration discovery integration task panicked");
+}
+
+#[test]
+fn fresh_worker_deletes_expired_s3_versioned_object() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("build multi-thread versioned test runtime");
+
+    let handle = runtime.spawn(Box::pin(async {
+        let env = TestECStoreEnv::builder().prefix("swift_expiry_versioned").build().await;
+        let project_id = "expiryversionedproj";
+        let container = "versioned-expiring-container";
+        let bucket = ContainerMapper::default().swift_to_s3_bucket(container, project_id);
+        env.make_bucket(&bucket, true).await;
+
+        let object_key = "ephemeral-versioned.txt";
+        let delete_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs()
+            + 3;
+        let put_opts = ObjectOptions {
+            versioned: true,
+            user_defined: HashMap::from([("x-delete-at".to_string(), delete_at.to_string())]),
+            ..Default::default()
+        };
+        let mut reader = PutObjReader::from_vec(b"expiring-version".to_vec());
+        let seeded = env
+            .ecstore
+            .put_object(&bucket, object_key, &mut reader, &put_opts)
+            .await
+            .expect("seed S3-versioned expiring object");
+        let version_id = seeded
+            .version_id
+            .filter(|version_id| !version_id.is_nil())
+            .expect("versioned object must carry a non-nil version id");
+        let lookup_opts = ObjectOptions {
+            versioned: true,
+            version_id: Some(version_id.to_string()),
+            ..Default::default()
+        };
+        env.ecstore
+            .get_object_info(&bucket, object_key, &lookup_opts)
+            .await
+            .expect("seeded version must be readable before expiration");
+
+        let worker = ExpirationWorker::new(ExpirationWorkerConfig {
+            scan_interval_secs: 1,
+            batch_size: 10,
+            ..Default::default()
+        });
+        worker.start().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut removed = false;
+        loop {
+            let still_present = env.ecstore.get_object_info(&bucket, object_key, &lookup_opts).await.is_ok();
+            let metrics = worker.get_metrics().await;
+            if !still_present && metrics.objects_deleted >= 1 && metrics.scan_iterations >= 1 {
+                removed = true;
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(
+            removed,
+            "worker did not delete the discovered expired S3-versioned object version before deadline"
+        );
+        worker.stop().await;
+    }));
+    runtime
+        .block_on(handle)
+        .expect("versioned expiration discovery integration task panicked");
 }

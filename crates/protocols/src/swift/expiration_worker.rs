@@ -51,6 +51,7 @@
 use super::container::ContainerMapper;
 use super::object::ObjectKeyMapper;
 use super::storage_api::container::ListOperations as _;
+use super::storage_api::error::{SwiftStorageError, is_swift_object_not_found, is_swift_version_not_found};
 use super::storage_api::object::{
     BucketOperations as _, BucketOptions, HTTPPreconditions, ObjectOperations as _, SwiftExpirationTarget,
 };
@@ -188,9 +189,21 @@ pub struct GlobalExpirationWorkerHandle {
 }
 
 impl GlobalExpirationWorkerHandle {
+    fn inactive(runtime_id: tokio::runtime::Id) -> Self {
+        Self {
+            runtime_id,
+            generation: 0,
+            owner_id: 0,
+            active: false,
+        }
+    }
+
     /// Release this owner's reference and join the runtime's worker only when
     /// this was the last active owner.
     pub async fn stop(mut self) {
+        if !self.active {
+            return;
+        }
         self.active = false;
         let completion = {
             let Some(global) = GLOBAL_EXPIRATION_WORKER.get() else {
@@ -266,25 +279,67 @@ impl Drop for RuntimeExpirationWorkerCleanup {
     }
 }
 
-fn create_runtime_expiration_worker(
+struct PendingRuntimeExpirationWorker {
+    runtime_id: tokio::runtime::Id,
+    generation: u64,
+    cancel: CancellationToken,
+    done: watch::Sender<bool>,
+}
+
+fn register_runtime_expiration_worker(
     global: &Arc<GlobalExpirationWorker>,
     runtime_id: tokio::runtime::Id,
     shutdown: &CancellationToken,
     workers: &mut HashMap<tokio::runtime::Id, RuntimeExpirationWorker>,
-) -> GlobalExpirationWorkerHandle {
+) -> (GlobalExpirationWorkerHandle, PendingRuntimeExpirationWorker) {
     let generation = global.next_generation.fetch_add(1, Ordering::Relaxed).saturating_add(1);
     let owner_id = global.next_owner.fetch_add(1, Ordering::Relaxed).saturating_add(1);
     // The shared worker has an independent cancellation token; owner shutdown
     // tokens are watched per owner and only cancel this token when no owners remain.
     let cancel = CancellationToken::new();
-    let task_cancel = cancel.clone();
     let (done_tx, done_rx) = watch::channel(false);
+    let watcher = spawn_owner_cancellation_watcher(Arc::clone(global), runtime_id, generation, owner_id, shutdown.child_token());
+    workers.insert(
+        runtime_id,
+        RuntimeExpirationWorker {
+            owners: HashMap::from([(owner_id, RuntimeExpirationOwner { watcher: Some(watcher) })]),
+            generation,
+            cancel: cancel.clone(),
+            completion: done_rx,
+        },
+    );
+    (
+        GlobalExpirationWorkerHandle {
+            runtime_id,
+            generation,
+            owner_id,
+            active: true,
+        },
+        PendingRuntimeExpirationWorker {
+            runtime_id,
+            generation,
+            cancel,
+            done: done_tx,
+        },
+    )
+}
+
+fn spawn_runtime_expiration_worker(global: &Arc<GlobalExpirationWorker>, pending: PendingRuntimeExpirationWorker) {
+    let PendingRuntimeExpirationWorker {
+        runtime_id,
+        generation,
+        cancel,
+        done,
+    } = pending;
     let cleanup = RuntimeExpirationWorkerCleanup {
         runtime_id,
         generation,
-        done: Some(done_tx),
+        done: Some(done),
     };
     let worker = Arc::clone(&global.worker);
+    // Spawn only after the runtime registry lock is released: on a closing
+    // runtime, spawn drops the future synchronously and the cleanup guard
+    // re-locks the registry.
     drop(tokio::spawn(async move {
         let _cleanup = cleanup;
         ExpirationWorker::run_loop(
@@ -293,26 +348,16 @@ fn create_runtime_expiration_worker(
             Arc::clone(&worker.tracked),
             Arc::clone(&worker.metrics),
             Arc::clone(&worker.discovery_cursor),
-            task_cancel,
+            cancel,
         )
         .await;
     }));
-    let watcher = spawn_owner_cancellation_watcher(Arc::clone(global), runtime_id, generation, owner_id, shutdown.child_token());
-    workers.insert(
-        runtime_id,
-        RuntimeExpirationWorker {
-            owners: HashMap::from([(owner_id, RuntimeExpirationOwner { watcher: Some(watcher) })]),
-            generation,
-            cancel,
-            completion: done_rx,
-        },
-    );
-    GlobalExpirationWorkerHandle {
-        runtime_id,
-        generation,
-        owner_id,
-        active: true,
-    }
+}
+
+enum GlobalWorkerStartAction {
+    Attach(GlobalExpirationWorkerHandle),
+    Create(GlobalExpirationWorkerHandle, PendingRuntimeExpirationWorker),
+    Wait(watch::Receiver<bool>),
 }
 
 /// Start this runtime's process-wide Swift expiration worker without waiting
@@ -326,15 +371,28 @@ fn create_runtime_expiration_worker(
 /// `shutdown` token cancels only that owner; the shared worker is cancelled
 /// once all active owners have stopped, dropped, or been cancelled.
 pub async fn start_global_expiration_worker(shutdown: CancellationToken) -> GlobalExpirationWorkerHandle {
-    let global = global_expiration_worker_state();
     let runtime_id = tokio::runtime::Handle::current().id();
+    if shutdown.is_cancelled() {
+        return GlobalExpirationWorkerHandle::inactive(runtime_id);
+    }
+    let global = global_expiration_worker_state();
     loop {
-        let wait_completion = {
+        if shutdown.is_cancelled() {
+            return GlobalExpirationWorkerHandle::inactive(runtime_id);
+        }
+        let action = {
             let mut workers = global.runtime_workers.lock().unwrap_or_else(|error| error.into_inner());
-            let mut remove_stale = false;
-            let mut wait_completion = None;
-            if let Some(entry) = workers.get_mut(&runtime_id) {
-                if !entry.cancel.is_cancelled() && !entry.owners.is_empty() && !worker_completion_finished(&entry.completion) {
+            let stale_entry = workers
+                .get(&runtime_id)
+                .is_some_and(|entry| worker_completion_finished(&entry.completion));
+            if stale_entry {
+                // A finished worker is stale even when it still has owners;
+                // waiting for its already-completed completion signal would spin.
+                workers.remove(&runtime_id);
+                let (handle, pending) = register_runtime_expiration_worker(&global, runtime_id, &shutdown, &mut workers);
+                GlobalWorkerStartAction::Create(handle, pending)
+            } else if let Some(entry) = workers.get_mut(&runtime_id) {
+                if !entry.cancel.is_cancelled() && !entry.owners.is_empty() {
                     let owner_id = global.next_owner.fetch_add(1, Ordering::Relaxed).saturating_add(1);
                     let generation = entry.generation;
                     let watcher = spawn_owner_cancellation_watcher(
@@ -347,38 +405,40 @@ pub async fn start_global_expiration_worker(shutdown: CancellationToken) -> Glob
                     entry
                         .owners
                         .insert(owner_id, RuntimeExpirationOwner { watcher: Some(watcher) });
-                    return GlobalExpirationWorkerHandle {
+                    GlobalWorkerStartAction::Attach(GlobalExpirationWorkerHandle {
                         runtime_id,
                         generation,
                         owner_id,
                         active: true,
-                    };
-                }
-                if entry.owners.is_empty() && worker_completion_finished(&entry.completion) {
-                    remove_stale = true;
+                    })
                 } else {
                     // Cancel while holding the registry lock so no concurrent start
                     // can attach to an emptying entry before cancellation is visible.
                     entry.cancel.cancel();
-                    wait_completion = Some(entry.completion.clone());
+                    GlobalWorkerStartAction::Wait(entry.completion.clone())
                 }
-            }
-            if remove_stale {
-                workers.remove(&runtime_id);
-                return create_runtime_expiration_worker(&global, runtime_id, &shutdown, &mut workers);
-            }
-            if let Some(completion) = wait_completion {
-                Some(completion)
-            } else if !workers.contains_key(&runtime_id) {
-                return create_runtime_expiration_worker(&global, runtime_id, &shutdown, &mut workers);
             } else {
-                None
+                let (handle, pending) = register_runtime_expiration_worker(&global, runtime_id, &shutdown, &mut workers);
+                GlobalWorkerStartAction::Create(handle, pending)
             }
         };
-        let Some(completion) = wait_completion else {
-            continue;
-        };
-        wait_for_worker_completion(completion).await;
+        match action {
+            GlobalWorkerStartAction::Attach(handle) => return handle,
+            GlobalWorkerStartAction::Create(handle, pending) => {
+                spawn_runtime_expiration_worker(&global, pending);
+                let registered = {
+                    let workers = global.runtime_workers.lock().unwrap_or_else(|error| error.into_inner());
+                    workers.get(&runtime_id).is_some_and(|entry| {
+                        entry.generation == handle.generation && !worker_completion_finished(&entry.completion)
+                    })
+                };
+                if registered {
+                    return handle;
+                }
+                return GlobalExpirationWorkerHandle::inactive(runtime_id);
+            }
+            GlobalWorkerStartAction::Wait(completion) => wait_for_worker_completion(completion).await,
+        }
     }
 }
 
@@ -723,14 +783,8 @@ impl ExpirationObjectBackend for SwiftStorageExpirationBackend {
                 data_dir: info.data_dir,
                 mod_time: info.mod_time,
             })),
-            Err(err) => {
-                let err_msg = err.to_string();
-                if storage_error_is_not_found(&err_msg) {
-                    Ok(None)
-                } else {
-                    Err(storage_error("Object expiration metadata retrieval", err_msg))
-                }
-            }
+            Err(err) if storage_error_is_not_found(&err) => Ok(None),
+            Err(err) => Err(storage_error("Object expiration metadata retrieval", err)),
         }
     }
 
@@ -744,12 +798,15 @@ impl ExpirationObjectBackend for SwiftStorageExpirationBackend {
         // is acquired so same-ETag overwrites and metadata updates invalidate
         // stale expiration deletions instead of deleting the renewed object.
         let expected_etag = target.etag().unwrap_or_default();
+        let target_version_id = target.version_id();
         let opts = SwiftObjectOptions {
             http_preconditions: (!expected_etag.is_empty()).then(|| HTTPPreconditions {
                 if_match: Some(expected_etag.to_string()),
                 ..Default::default()
             }),
             swift_expiration_target: Some(Arc::new(target.clone())),
+            versioned: target_version_id.is_some(),
+            version_id: target_version_id.map(|version_id| version_id.to_string()),
             ..Default::default()
         };
 
@@ -759,31 +816,26 @@ impl ExpirationObjectBackend for SwiftStorageExpirationBackend {
                 record_swift_bucket_object_delete_memory(bucket, deleted_size, !deleted_info.delete_marker).await;
                 Ok(true)
             }
-            Err(err) => {
-                let message = err.to_string();
-                let normalized = message.to_ascii_lowercase();
-                if normalized.contains("precondition failed")
-                    || normalized.contains("not modified")
-                    || storage_error_is_not_found(&message)
-                {
-                    debug!(
-                        event = EVENT_SWIFT_EXPIRATION_DELETE_STATE,
-                        component = LOG_COMPONENT_PROTOCOLS,
-                        subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
-                        result = "not_deleted",
-                        reason = "precondition_or_missing",
-                        bucket = %bucket,
-                        object_key = %object_key,
-                        expected_etag = %expected_etag,
-                        expected_expires_at = target.expires_at(),
-                        error = %message,
-                        "swift expiration delete skipped changed or missing object"
-                    );
-                    Ok(false)
-                } else {
-                    Err(storage_error("Object expiration deletion", message))
-                }
+            Err(err)
+                if matches!(&err, SwiftStorageError::PreconditionFailed | SwiftStorageError::NotModified)
+                    || storage_error_is_not_found(&err) =>
+            {
+                debug!(
+                    event = EVENT_SWIFT_EXPIRATION_DELETE_STATE,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                    result = "not_deleted",
+                    reason = "precondition_or_missing",
+                    bucket = %bucket,
+                    object_key = %object_key,
+                    expected_etag = %expected_etag,
+                    expected_expires_at = target.expires_at(),
+                    error = %err,
+                    "swift expiration delete skipped changed or missing object"
+                );
+                Ok(false)
             }
+            Err(err) => Err(storage_error("Object expiration deletion", err)),
         }
     }
 }
@@ -797,9 +849,8 @@ fn swift_storage_location(account: &str, container: &str, object: &str) -> Swift
     Ok((bucket, object_key))
 }
 
-fn storage_error_is_not_found(message: &str) -> bool {
-    let normalized = message.to_ascii_lowercase();
-    normalized.contains("does not exist") || normalized.contains("not found")
+fn storage_error_is_not_found(err: &SwiftStorageError) -> bool {
+    is_swift_object_not_found(err) || is_swift_version_not_found(err)
 }
 
 fn storage_error<E: std::fmt::Display>(operation: &str, error: E) -> SwiftError {
@@ -2372,6 +2423,85 @@ mod tests {
             );
             stop_global_expiration_worker(handle2).await;
             assert!(!global_worker_running_for_current_runtime());
+        });
+    }
+
+    #[test]
+    fn test_global_worker_skips_cancelled_shutdown_token() {
+        let _serial = GLOBAL_WORKER_TEST_LOCK.lock().expect("global worker test lock");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build cancelled owner runtime");
+        runtime.block_on(async {
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let inactive = start_global_expiration_worker(cancelled).await;
+            assert!(
+                !global_worker_running_for_current_runtime(),
+                "an already-cancelled shutdown token must not start a worker"
+            );
+            stop_global_expiration_worker(inactive).await;
+
+            let sibling = start_global_expiration_worker(CancellationToken::new()).await;
+            assert!(global_worker_running_for_current_runtime());
+            let cancelled_second = CancellationToken::new();
+            cancelled_second.cancel();
+            let second = start_global_expiration_worker(cancelled_second).await;
+            stop_global_expiration_worker(sibling).await;
+            assert!(
+                !global_worker_running_for_current_runtime(),
+                "a cancelled second owner must not prevent the live sibling's stop from joining"
+            );
+            stop_global_expiration_worker(second).await;
+            assert!(!global_worker_running_for_current_runtime());
+        });
+    }
+
+    #[test]
+    fn test_global_worker_replaces_finished_entry_with_owners() {
+        let _serial = GLOBAL_WORKER_TEST_LOCK.lock().expect("global worker test lock");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build stale entry runtime");
+        runtime.block_on(async {
+            let runtime_id = tokio::runtime::Handle::current().id();
+            let global = global_expiration_worker_state();
+            let (_done_tx, done_rx) = watch::channel(true);
+            {
+                let mut workers = global.runtime_workers.lock().expect("runtime workers lock");
+                workers.insert(
+                    runtime_id,
+                    RuntimeExpirationWorker {
+                        owners: HashMap::from([(u64::MAX, RuntimeExpirationOwner { watcher: None })]),
+                        generation: u64::MAX,
+                        cancel: CancellationToken::new(),
+                        completion: done_rx,
+                    },
+                );
+            }
+
+            let started =
+                tokio::time::timeout(Duration::from_secs(1), start_global_expiration_worker(CancellationToken::new())).await;
+            match started {
+                Ok(handle) => {
+                    assert!(
+                        global_worker_running_for_current_runtime(),
+                        "a finished stale entry must be replaced by a live worker"
+                    );
+                    stop_global_expiration_worker(handle).await;
+                    assert!(!global_worker_running_for_current_runtime());
+                }
+                Err(_) => {
+                    global
+                        .runtime_workers
+                        .lock()
+                        .expect("runtime workers lock")
+                        .remove(&runtime_id);
+                    panic!("finished stale entry with owners caused start_global_expiration_worker to spin");
+                }
+            }
         });
     }
 
