@@ -161,6 +161,33 @@ fn versioned_delete_restores_the_previous_version() {
             object::head_object(&account, "ver-live", "obj.txt", &creds).await.is_err(),
             "DELETE with no archived version removes the object"
         );
+
+        // Idempotent versioned DELETE on an absent live object with no archived versions.
+        let status = send_swift_http(Method::DELETE, &live_path, &[], Vec::new(), creds.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "DELETE on absent versioned object is idempotent");
+
+        // Seed a live object, then remove the empty archive container so the next
+        // overwrite cannot archive. The typed archive NotFound must surface as 404
+        // rather than being wrapped as 500, and the live object must stay intact.
+        let status = send_swift_http(Method::PUT, &live_path, &[("content-length", "2")], b"v2".to_vec(), creds.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "seed live object without archived version");
+        assert_eq!(read_object(&account, "ver-live", "obj.txt", &creds).await, b"v2");
+
+        let archive_path = format!("/v1/{account}/ver-archive");
+        let status = send_swift_http(Method::DELETE, &archive_path, &[], Vec::new(), creds.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "empty archive container delete succeeds");
+
+        let status = send_swift_http(Method::PUT, &live_path, &[("content-length", "2")], b"v3".to_vec(), creds.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "archive destination NotFound must propagate as 404 instead of 500"
+        );
+        assert_eq!(
+            read_object(&account, "ver-live", "obj.txt", &creds).await,
+            b"v2",
+            "failed archive must not overwrite the live object"
+        );
     }));
     runtime.block_on(handle).expect("versioned DELETE integration task panicked");
 }

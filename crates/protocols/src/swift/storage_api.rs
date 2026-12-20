@@ -23,8 +23,9 @@ use rustfs_ecstore::api::bucket::metadata_sys::{
     get as get_swift_bucket_metadata_from_backend, get_sse_config as get_swift_bucket_sse_config_from_backend, update_config_with,
 };
 use rustfs_ecstore::api::bucket::utils::serialize as serialize_bucket_config;
-pub(crate) use rustfs_ecstore::api::error::Error as SwiftStorageError;
-pub(crate) use rustfs_ecstore::api::error::Result as SwiftStorageResult;
+pub(crate) use rustfs_ecstore::api::error::{
+    Error as SwiftStorageError, Result as SwiftStorageResult, is_err_object_not_found as is_swift_object_not_found,
+};
 use rustfs_ecstore::api::notification::get_global_notification_sys;
 pub(crate) use rustfs_ecstore::api::object::{
     PreparedGetObjectReader as SwiftPreparedGetObjectReader, WriteCommitGuard as SwiftWriteCommitGuard,
@@ -49,12 +50,18 @@ pub(crate) mod container {
     };
 }
 
+pub(crate) mod error {
+    pub(crate) use super::{SwiftStorageError, is_swift_object_not_found};
+}
+
 pub(crate) mod large_object {
     pub(crate) use super::storage_contracts::HTTPRangeSpec;
 }
 
 pub(crate) mod object {
-    pub(crate) use super::storage_contracts::{BucketOperations, BucketOptions, HTTPRangeSpec, ObjectIO, ObjectOperations};
+    pub(crate) use super::storage_contracts::{
+        BucketOperations, BucketOptions, HTTPPreconditions, HTTPRangeSpec, ObjectIO, ObjectOperations,
+    };
 }
 
 pub(crate) mod public_api {

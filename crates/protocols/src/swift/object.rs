@@ -54,7 +54,10 @@ use super::container::ContainerMapper;
 use super::expiration_worker::{track_object_expiration, untrack_object_expiration};
 use super::quota::QuotaReservationGuard;
 use super::sse;
-use super::storage_api::object::{BucketOperations, BucketOptions, HTTPRangeSpec, ObjectIO as _, ObjectOperations as _};
+use super::storage_api::error::{SwiftStorageError, is_swift_object_not_found};
+use super::storage_api::object::{
+    BucketOperations, BucketOptions, HTTPPreconditions, HTTPRangeSpec, ObjectIO as _, ObjectOperations as _,
+};
 use super::{
     SwiftError, SwiftResult, SwiftWriteCommitGuard, SwiftWriteCompletion, SwiftWritePlan, acquire_swift_self_copy_lock,
     prepare_swift_get_object_reader, record_swift_bucket_object_delete_memory, record_swift_bucket_object_write_memory,
@@ -411,6 +414,19 @@ fn sanitize_storage_error<E: std::fmt::Display>(operation: &str, error: E) -> Sw
     SwiftError::InternalServerError(format!("{} operation failed", operation))
 }
 
+/// Classify a destination lookup for server-side copy. Only genuine object
+/// absence removes the overwrite discount; transient storage failures must
+/// propagate instead of being treated as a missing destination (which would
+/// turn them into bogus quota rejections).
+fn map_copy_destination_lookup(lookup: Result<SwiftObjectInfo, SwiftStorageError>) -> SwiftResult<Option<(u64, Option<String>)>> {
+    match lookup {
+        Ok(info) if !info.delete_marker => Ok(Some((logical_object_size_u64(&info), info.etag))),
+        Ok(_) => Ok(None),
+        Err(err) if is_swift_object_not_found(&err) => Ok(None),
+        Err(err) => Err(sanitize_storage_error("Destination object lookup", err)),
+    }
+}
+
 /// Upload an object to Swift storage (PUT)
 ///
 /// Maps Swift container/object to S3 bucket/key and stores the object.
@@ -632,6 +648,8 @@ where
         .map_err(|e| {
             if size_exceeded.load(Ordering::Acquire) {
                 SwiftError::RequestEntityTooLarge(format!("Object size exceeds maximum of {} bytes", stream_limit))
+            } else if matches!(&e, SwiftStorageError::PreconditionFailed) {
+                SwiftError::PreconditionFailed("Destination object changed during overwrite".to_string())
             } else {
                 sanitize_storage_error("Object upload", e)
             }
@@ -694,6 +712,7 @@ where
         known_size,
         existing_reservation,
         None,
+        None,
     )
     .await
 }
@@ -710,6 +729,7 @@ async fn put_object_with_metadata_and_options<R>(
     metadata: &HashMap<String, String>,
     known_size: Option<u64>,
     existing_reservation: Option<QuotaReservationGuard>,
+    overwrite_etag: Option<String>,
     self_copy_guard: Option<&SwiftWriteCommitGuard>,
 ) -> SwiftResult<String>
 where
@@ -799,6 +819,12 @@ where
         no_lock: self_copy_guard.is_some(),
         ..Default::default()
     };
+    if let Some(expected_etag) = overwrite_etag {
+        opts.http_preconditions = Some(HTTPPreconditions {
+            if_match: Some(expected_etag),
+            ..Default::default()
+        });
+    }
     if let Some(guard) = self_copy_guard {
         opts.add_write_commit_guard(guard);
         opts.write_completion = SwiftWriteCompletion::TailDrained;
@@ -826,6 +852,8 @@ where
         .map_err(|e| {
             if size_exceeded.load(Ordering::Acquire) {
                 SwiftError::RequestEntityTooLarge(format!("Object size exceeds maximum of {} bytes", stream_limit))
+            } else if matches!(&e, SwiftStorageError::PreconditionFailed) {
+                SwiftError::PreconditionFailed("Destination object changed during overwrite".to_string())
             } else {
                 sanitize_storage_error("Object upload", e)
             }
@@ -1287,16 +1315,14 @@ pub async fn copy_object(
     // 13. Atomically reserve destination container quota. Overwriting an
     // existing destination does not add an object and only needs the positive
     // byte delta, so quota admission matches the post-write usage overlay.
-    let existing_destination_size = if is_self_copy {
-        Some(src_plaintext_size)
+    let (existing_destination_size, existing_destination_etag) = if is_self_copy {
+        (Some(src_plaintext_size), locked_info.etag.clone())
     } else {
         let lookup_opts = SwiftObjectOptions::default();
-        store
-            .get_object_info(&dst_bucket, &dst_s3_key, &lookup_opts)
-            .await
-            .ok()
-            .filter(|info| !info.delete_marker)
-            .map(|info| logical_object_size_u64(&info))
+        match map_copy_destination_lookup(store.get_object_info(&dst_bucket, &dst_s3_key, &lookup_opts).await)? {
+            Some((size, etag)) => (Some(size), etag),
+            None => (None, None),
+        }
     };
     let (reserve_bytes, reserve_objects) = match existing_destination_size {
         Some(previous_size) => (src_plaintext_size.saturating_sub(previous_size), 0),
@@ -1304,6 +1330,16 @@ pub async fn copy_object(
     };
     let quota_guard =
         super::quota::reserve_upload_quota(dst_account, dst_container, Some(reserve_bytes), reserve_objects, credentials).await?;
+    // Fence the overwrite discount under an active quota with the destination
+    // ETag observed above. Without it a concurrent DELETE + PUT between lookup
+    // and commit could let the copy bypass both quota-count and quota-bytes.
+    let overwrite_etag = if quota_guard.is_active() && existing_destination_size.is_some() {
+        Some(existing_destination_etag.ok_or_else(|| {
+            SwiftError::InternalServerError("Destination object is missing an ETag required to fence quota overwrite".to_string())
+        })?)
+    } else {
+        None
+    };
 
     // 14. Open the authorized source stream and write through the unified write path
     // so plaintext, SSE decrypt, destination default SSE re-encryption, size bounds,
@@ -1323,6 +1359,7 @@ pub async fn copy_object(
         &new_metadata,
         Some(src_plaintext_size),
         Some(quota_guard),
+        overwrite_etag,
         self_copy_guard.as_ref(),
     ))
     .await
@@ -1503,6 +1540,21 @@ pub fn format_content_range(start: i64, end: i64, total: i64) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn copy_destination_lookup_propagates_non_not_found_errors() {
+        let missing = map_copy_destination_lookup(Err(SwiftStorageError::FileNotFound))
+            .expect("not-found lookup is classified as no existing destination");
+        assert!(missing.is_none());
+
+        let failed = map_copy_destination_lookup(Err(SwiftStorageError::other(std::io::Error::other(
+            "injected transient lookup failure",
+        ))));
+        assert!(
+            matches!(failed, Err(SwiftError::InternalServerError(_))),
+            "transient destination lookup errors must propagate instead of becoming quota rejections"
+        );
+    }
 
     #[test]
     fn test_validate_object_name_valid() {

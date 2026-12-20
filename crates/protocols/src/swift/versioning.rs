@@ -251,7 +251,7 @@ pub async fn archive_current_version(
             error = %e,
             "swift versioning archive state changed"
         );
-        SwiftError::InternalServerError(format!("Failed to archive version: {}", e))
+        e
     })?;
 
     debug!(
@@ -364,7 +364,7 @@ pub async fn restore_previous_version(
             error = %e,
             "swift versioning restore state changed"
         );
-        SwiftError::InternalServerError(format!("Failed to restore version: {}", e))
+        e
     })?;
 
     // Delete the restored archive entry through the Swift object delete path so
