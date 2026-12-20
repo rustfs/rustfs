@@ -67,8 +67,8 @@ pub const NIXL_BUFFERS_QUERY: &str = "nixl_buffers";
 pub const NIXL_OFFSET_QUERY: &str = "nixl_offset";
 /// One-time nonce of a NIXL shard write (signed; recorded to refuse replays).
 pub const NIXL_NONCE_QUERY: &str = "nixl_nonce";
-/// Cap private staging per remote shard even when registered chunks are large.
-const MAX_WRITE_SEGMENT_BYTES: usize = 1024 * 1024;
+/// Limit the signed descriptor list and the number of chunks per segment.
+const WRITE_SEGMENT_BUFFERS: usize = 4;
 /// The route the URL builder emits, replaced by [`READ_FILE_NIXL_PATH`].
 const READ_FILE_STREAM_PATH: &str = "/rustfs/rpc/read_file_stream";
 /// Query parameters of a NIXL chunk read (signed with the URL).
@@ -108,21 +108,26 @@ pub trait NixlRecvBuffer: Send + Sync + 'static {
     fn descriptor(&self) -> String;
     /// The same for the first `len` bytes.
     fn descriptor_for(&self, len: usize) -> String;
+    /// Retain the first `at` bytes and give a writer the disjoint suffix.
+    /// Both ranges must keep the underlying registration and permit alive.
+    fn split_off(&mut self, _at: usize) -> Option<Box<dyn NixlRecvBuffer>> {
+        None
+    }
     /// The whole buffer, writable.
     fn spare_mut(&mut self) -> &mut [u8];
     /// The first `len` bytes as an owned, zero-copy `Bytes`.
     fn into_bytes(self: Box<Self>, len: usize) -> io::Result<Bytes>;
 }
 
-static RECV_POOL: OnceLock<Arc<dyn NixlRecvPool>> = OnceLock::new();
+static RECV_POOL: OnceLock<Arc<WritePool>> = OnceLock::new();
 
 /// Installs this node's receive pool; only the first installation wins.
 pub fn install_nixl_recv_pool(pool: Arc<dyn NixlRecvPool>) -> bool {
-    RECV_POOL.set(pool).is_ok()
+    RECV_POOL.set(WritePool::new(pool)).is_ok()
 }
 
 fn recv_pool() -> Option<Arc<dyn NixlRecvPool>> {
-    RECV_POOL.get().cloned()
+    RECV_POOL.get().map(|pool| Arc::clone(&pool.registered))
 }
 
 /// Internode transport for NIXL shard data and TCP/HTTP control requests.
@@ -168,8 +173,10 @@ impl InternodeDataTransport for NixlInternodeDataTransport {
     }
 
     async fn open_write(&self, request: WriteStreamRequest) -> Result<FileWriter> {
-        let pool = recv_pool().ok_or_else(|| io::Error::other("NIXL receive pool unavailable"))?;
-        Ok(Box::new(NixlFileWriter::new(pool, request)))
+        let pool = RECV_POOL
+            .get()
+            .ok_or_else(|| io::Error::other("NIXL receive pool unavailable"))?;
+        Ok(Box::new(NixlFileWriter::new(Arc::clone(pool), request)))
     }
 
     async fn open_walk_dir(&self, request: WalkDirStreamRequest) -> Result<FileReader> {
@@ -421,28 +428,150 @@ impl AsyncRead for NixlChunkReader {
     }
 }
 
-/// Borrow at most one registered chunk, and only while driving its transfer.
-/// The peer can still read the chunk after an interrupted HTTP request.
-async fn send_segment(
-    pool: Arc<dyn NixlRecvPool>,
-    request: WriteStreamRequest,
-    mut staged: Vec<u8>,
+/// Writers park partial segments here between stripes. A blocked reservation
+/// can dispatch a sibling's segment without waiting for the next EC stripe.
+struct WritePool {
+    registered: Arc<dyn NixlRecvPool>,
+    pending: parking_lot::Mutex<PendingWrites>,
+}
+
+#[derive(Default)]
+struct PendingWrites {
+    slots: slab::Slab<Parked>,
+    waiters: usize,
+}
+
+type Transfer = tokio_util::task::AbortOnDropHandle<io::Result<bool>>;
+type Chunk = Box<dyn NixlRecvBuffer>;
+type Chunks = smallvec::SmallVec<[(Chunk, usize); WRITE_SEGMENT_BUFFERS]>;
+
+enum Parked {
+    Buffered(Segment),
+    Sending(Transfer),
+}
+
+struct Segment {
+    request: Arc<WriteStreamRequest>,
     start: u64,
-    last: bool,
-) -> io::Result<Vec<u8>> {
-    let total = staged.len();
-    let (buffer, descriptor) = if staged.is_empty() {
-        (None, String::new())
+    chunks: Chunks,
+}
+
+impl Segment {
+    fn file_size(&self) -> Option<usize> {
+        if self.request.append || self.start != 0 {
+            return None;
+        }
+        usize::try_from(self.request.size).ok().filter(|size| *size > 0)
+    }
+
+    fn dispatch(self, pool: &Arc<dyn NixlRecvPool>) -> Transfer {
+        Transfer::new(tokio::spawn(send_segment(Arc::clone(pool), self, false)))
+    }
+}
+
+impl WritePool {
+    fn new(registered: Arc<dyn NixlRecvPool>) -> Arc<Self> {
+        Arc::new(Self {
+            registered,
+            pending: parking_lot::Mutex::new(PendingWrites::default()),
+        })
+    }
+
+    fn park(&self, segment: Segment) -> usize {
+        let mut pending = self.pending.lock();
+        // Covers a waiter arriving while a writer has its segment checked out.
+        let slot = if pending.waiters == 0 {
+            Parked::Buffered(segment)
+        } else {
+            Parked::Sending(segment.dispatch(&self.registered))
+        };
+        pending.slots.insert(slot)
+    }
+
+    fn take(&self, key: usize) -> Parked {
+        self.pending.lock().slots.remove(key)
+    }
+
+    /// Reserve the whole declared file before sharing a chunk. Neither writer
+    /// can ever grow into the other's range, even across stripe boundaries.
+    fn share_chunk(&self, segment: &Segment) -> Option<Chunk> {
+        let needed = segment.file_size()?;
+        if needed >= self.registered.chunk_bytes() {
+            return None;
+        }
+        let mut pending = self.pending.lock();
+        if pending.waiters > 0 {
+            return None;
+        }
+        for (_, slot) in pending.slots.iter_mut().rev() {
+            let Parked::Buffered(other) = slot else { continue };
+            let Some(prefix) = other.file_size() else { continue };
+            let [(buffer, used)] = other.chunks.as_mut_slice() else { continue };
+            if *used <= prefix
+                && buffer.spare_mut().len().saturating_sub(prefix) >= needed
+                && let Some(tail) = buffer.split_off(prefix)
+            {
+                return Some(tail);
+            }
+        }
+        None
+    }
+
+    fn wait_for_chunk(self: &Arc<Self>) -> WaitingWriter {
+        let mut pending = self.pending.lock();
+        pending.waiters += 1;
+        if pending.waiters > 1 {
+            return WaitingWriter(Arc::clone(self));
+        }
+        // A permit may be shared by several windows. Drain every parked
+        // window so that a waiter can acquire a complete physical chunk.
+        for (_, slot) in &mut pending.slots {
+            if let Parked::Buffered(segment) = slot {
+                let to_send = Segment {
+                    request: Arc::clone(&segment.request),
+                    start: segment.start,
+                    chunks: std::mem::take(&mut segment.chunks),
+                };
+                *slot = Parked::Sending(to_send.dispatch(&self.registered));
+            }
+        }
+        WaitingWriter(Arc::clone(self))
+    }
+}
+
+struct WaitingWriter(Arc<WritePool>);
+
+impl Drop for WaitingWriter {
+    fn drop(&mut self) {
+        self.0.pending.lock().waiters -= 1;
+    }
+}
+
+/// Returns whether the acknowledged segment closes this file, including
+/// when a sibling initiated the transfer before shutdown.
+async fn send_segment(pool: Arc<dyn NixlRecvPool>, segment: Segment, shutdown: bool) -> io::Result<bool> {
+    let Segment { request, start, chunks } = segment;
+    let mut descriptor = String::new();
+    let mut total = 0usize;
+    for (buffer, len) in &chunks {
+        if !descriptor.is_empty() {
+            descriptor.push(',');
+        }
+        descriptor.push_str(&buffer.descriptor_for(*len));
+        total += len;
+    }
+    let end = start
+        .checked_add(total as u64)
+        .ok_or_else(|| io::Error::other("nixl internode write offset overflow"))?;
+    let expected = if request.append {
+        None
     } else {
-        let mut buffer = pool.reserve().await?;
-        let dest = buffer
-            .spare_mut()
-            .get_mut(..total)
-            .ok_or_else(|| io::Error::other("NIXL write exceeds registered chunk capacity"))?;
-        dest.copy_from_slice(&staged);
-        let descriptor = buffer.descriptor_for(total);
-        (Some(buffer), descriptor)
+        u64::try_from(request.size).ok()
     };
+    if expected.is_some_and(|size| end > size) {
+        return Err(io::Error::other("nixl internode write length does not match declared size"));
+    }
+    let last = shutdown || expected == Some(end);
     let append = request.append || start > 0;
     let offset = (!request.append).then_some(start);
     let mut url = format!(
@@ -467,7 +596,11 @@ async fn send_segment(
             .map_err(|_| io::Error::other("nixl agent metadata is not a header value"))?,
     );
     build_auth_headers(&url, &Method::PUT, &mut headers)?;
-    let lent = LentBuffer { buffer };
+    // Only published descriptors require the abandoned-transfer hold.
+    let lent = chunks
+        .into_iter()
+        .map(|(buffer, _)| LentBuffer { buffer: Some(buffer) })
+        .collect::<smallvec::SmallVec<[_; WRITE_SEGMENT_BUFFERS]>>();
     let request_started = rustfs_io_metrics::put_stage_timer();
     let (status, response_headers, body) =
         rustfs_rio::internode_http_request(&url, Method::PUT, headers, Some(DEFAULT_CHUNK_TIMEOUT)).await?;
@@ -498,64 +631,92 @@ async fn send_segment(
         );
         return Err(io::Error::other("nixl internode write stored a different byte count"));
     }
-    lent.release();
-    staged.clear();
-    Ok(staged)
+    for buffer in lent {
+        buffer.release();
+    }
+    Ok(last)
 }
 
 enum WritePhase {
     Open,
-    Sending {
-        transfer: BoxFuture<'static, io::Result<Vec<u8>>>,
-        end: u64,
-        last: bool,
+    Parked(usize),
+    Reserving {
+        reservation: BoxFuture<'static, io::Result<Chunk>>,
+        _waiting: WaitingWriter,
     },
+    Sending(BoxFuture<'static, io::Result<bool>>),
     Closed,
     Failed,
 }
 
 struct WriterState {
-    pool: Arc<dyn NixlRecvPool>,
-    base: WriteStreamRequest,
-    limit: usize,
-    staged: Vec<u8>,
-    bytes_sent: u64,
+    pool: Arc<WritePool>,
+    base: Arc<WriteStreamRequest>,
+    accepted: u64,
     phase: WritePhase,
 }
 
+impl Drop for WriterState {
+    fn drop(&mut self) {
+        if let WritePhase::Parked(key) = self.phase {
+            drop(self.pool.take(key));
+        }
+    }
+}
+
 impl WriterState {
-    fn poll_sending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.phase {
-            WritePhase::Open | WritePhase::Closed => Poll::Ready(Ok(())),
-            WritePhase::Failed => Poll::Ready(Err(io::Error::other("nixl internode writer failed"))),
-            WritePhase::Sending { transfer, end, last } => match futures::ready!(transfer.as_mut().poll(cx)) {
-                Ok(staged) => {
-                    self.bytes_sent = *end;
-                    if *last {
-                        self.phase = WritePhase::Closed;
-                    } else {
-                        self.staged = staged;
+    fn poll_segment(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Segment>>> {
+        loop {
+            match &mut self.phase {
+                WritePhase::Open => {
+                    return Poll::Ready(Ok(Some(Segment {
+                        request: Arc::clone(&self.base),
+                        start: self.accepted,
+                        chunks: Chunks::new(),
+                    })));
+                }
+                WritePhase::Closed => return Poll::Ready(Ok(None)),
+                WritePhase::Failed => return Poll::Ready(Err(io::Error::other("nixl internode writer failed"))),
+                WritePhase::Parked(key) => match self.pool.take(*key) {
+                    Parked::Buffered(segment) => {
                         self.phase = WritePhase::Open;
+                        return Poll::Ready(Ok(Some(segment)));
                     }
-                    Poll::Ready(Ok(()))
-                }
-                Err(error) => {
+                    Parked::Sending(task) => {
+                        self.phase = WritePhase::Sending(Box::pin(async move { task.await.map_err(io::Error::other)? }));
+                    }
+                },
+                WritePhase::Sending(transfer) => {
+                    let result = futures::ready!(transfer.as_mut().poll(cx));
                     self.phase = WritePhase::Failed;
-                    Poll::Ready(Err(error))
+                    self.phase = if result? { WritePhase::Closed } else { WritePhase::Open };
                 }
-            },
+                WritePhase::Reserving { reservation, .. } => {
+                    let result = futures::ready!(reservation.as_mut().poll(cx));
+                    self.phase = WritePhase::Failed;
+                    let buffer = result?;
+                    self.phase = WritePhase::Open;
+                    return Poll::Ready(Ok(Some(Segment {
+                        request: Arc::clone(&self.base),
+                        start: self.accepted,
+                        chunks: smallvec::smallvec![(buffer, 0)],
+                    })));
+                }
+            }
         }
     }
 
-    fn poll_drain(&mut self, cx: &mut Context<'_>, shutdown: bool) -> Poll<io::Result<()>> {
-        futures::ready!(self.poll_sending(cx))?;
-        if matches!(self.phase, WritePhase::Closed) || (self.staged.is_empty() && !shutdown) {
-            return Poll::Ready(Ok(()));
-        }
+    fn start_segment(&mut self, segment: Segment, shutdown: bool) {
+        self.phase = WritePhase::Sending(Box::pin(send_segment(Arc::clone(&self.pool.registered), segment, shutdown)));
+    }
 
-        let Some(end) = self.bytes_sent.checked_add(self.staged.len() as u64) else {
-            self.phase = WritePhase::Failed;
-            return Poll::Ready(Err(io::Error::other("nixl internode write offset overflow")));
+    fn poll_drain(&mut self, cx: &mut Context<'_>, shutdown: bool) -> Poll<io::Result<()>> {
+        if matches!(self.phase, WritePhase::Reserving { .. }) {
+            // A cancelled write consumed no input while waiting for a chunk.
+            self.phase = WritePhase::Open;
+        }
+        let Some(segment) = futures::ready!(self.poll_segment(cx))? else {
+            return Poll::Ready(Ok(()));
         };
         let expected = if self.base.append {
             None
@@ -563,79 +724,116 @@ impl WriterState {
             u64::try_from(self.base.size).ok()
         };
         if let Some(expected) = expected
-            && (end > expected || (shutdown && end != expected))
+            && (self.accepted > expected || (shutdown && self.accepted != expected))
         {
             debug!(
                 component = LOG_COMPONENT_INTERNODE,
                 subsystem = LOG_SUBSYSTEM_NIXL,
                 result = "failed",
-                total_bytes = end,
+                total_bytes = self.accepted,
                 expected,
                 "nixl internode write length does not match declared size"
             );
             self.phase = WritePhase::Failed;
             return Poll::Ready(Err(io::Error::other("nixl internode write length does not match declared size")));
         }
-        if self.staged.is_empty() && self.bytes_sent > 0 {
-            // A prior flush already finished the peer's file writer.
-            self.phase = WritePhase::Closed;
+        if segment.chunks.is_empty() && (!shutdown || self.accepted > 0) {
+            if shutdown {
+                self.phase = WritePhase::Closed;
+            }
             return Poll::Ready(Ok(()));
         }
-        let last = shutdown || expected == Some(end);
-        self.phase = WritePhase::Sending {
-            transfer: Box::pin(send_segment(
-                Arc::clone(&self.pool),
-                self.base.clone(),
-                std::mem::take(&mut self.staged),
-                self.bytes_sent,
-                last,
-            )),
-            end,
-            last,
-        };
-        self.poll_sending(cx)
+        self.start_segment(segment, shutdown);
+        self.poll_segment(cx).map_ok(|_| ())
     }
 
-    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-        // EC waits for sibling writers after each stripe. A completed write may
-        // keep private bytes, but must leave no registered chunk or pending send.
-        futures::ready!(self.poll_sending(cx))?;
-        if data.is_empty() {
+    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        if data.iter().all(|slice| slice.is_empty()) {
             return Poll::Ready(Ok(0));
         }
-        if self.staged.len() == self.limit {
-            futures::ready!(self.poll_drain(cx, false))?;
+        loop {
+            let Some(mut segment) = futures::ready!(self.poll_segment(cx))? else {
+                return Poll::Ready(Err(io::Error::other("nixl internode writer is shut down")));
+            };
+            if segment.chunks.is_empty()
+                && let Some(buffer) = self.pool.share_chunk(&segment)
+            {
+                segment.chunks.push((buffer, 0));
+            }
+            if segment
+                .chunks
+                .last()
+                .is_none_or(|(_, len)| *len == self.pool.registered.chunk_bytes())
+            {
+                if segment.chunks.len() == WRITE_SEGMENT_BUFFERS {
+                    self.start_segment(segment, false);
+                    continue;
+                }
+                let mut reservation = self.pool.registered.reserve();
+                match reservation.as_mut().poll(cx) {
+                    Poll::Ready(Ok(buffer)) => segment.chunks.push((buffer, 0)),
+                    Poll::Ready(Err(error)) => {
+                        self.phase = WritePhase::Failed;
+                        return Poll::Ready(Err(error));
+                    }
+                    Poll::Pending if !segment.chunks.is_empty() => {
+                        drop(reservation);
+                        self.start_segment(segment, false);
+                        continue;
+                    }
+                    Poll::Pending => {
+                        self.phase = WritePhase::Reserving {
+                            reservation,
+                            _waiting: self.pool.wait_for_chunk(),
+                        };
+                        return Poll::Pending;
+                    }
+                }
+            }
+            let Some((buffer, len)) = segment.chunks.last_mut() else {
+                self.phase = WritePhase::Failed;
+                return Poll::Ready(Err(io::Error::other("missing NIXL write buffer")));
+            };
+            let bytes = buffer.spare_mut();
+            if bytes.len() > self.pool.registered.chunk_bytes() || *len >= bytes.len() {
+                self.phase = WritePhase::Failed;
+                return Poll::Ready(Err(io::Error::other("invalid NIXL write buffer capacity")));
+            }
+            let before = *len;
+            for slice in data {
+                let n = slice.len().min(bytes.len() - *len);
+                bytes[*len..*len + n].copy_from_slice(&slice[..n]);
+                *len += n;
+                if *len == bytes.len() {
+                    break;
+                }
+            }
+            let written = *len - before;
+            let Some(end) = self.accepted.checked_add(written as u64) else {
+                self.phase = WritePhase::Failed;
+                return Poll::Ready(Err(io::Error::other("nixl internode write offset overflow")));
+            };
+            self.accepted = end;
+            self.phase = WritePhase::Parked(self.pool.park(segment));
+            return Poll::Ready(Ok(written));
         }
-        if matches!(self.phase, WritePhase::Closed) {
-            return Poll::Ready(Err(io::Error::other("nixl internode writer is shut down")));
-        }
-        let n = data.len().min(self.limit - self.staged.len());
-        if self.staged.capacity() == 0 {
-            let size = usize::try_from(self.base.size).unwrap_or(self.limit);
-            self.staged.reserve_exact(size.clamp(n, self.limit));
-        }
-        self.staged.extend_from_slice(&data[..n]);
-        Poll::Ready(Ok(n))
     }
 }
 
-/// A remote shard writer with bounded, private staging between EC stripes.
-/// Each segment reuses its allocation after the peer acknowledges the write.
+/// A shard writer stages directly into registered chunks. The pool can
+/// dispatch its segment while EC waits for other writers in the stripe.
 pub struct NixlFileWriter {
     // The mutex only makes the writer `Sync`; every access goes through `&mut self`.
     state: std::sync::Mutex<WriterState>,
 }
 
 impl NixlFileWriter {
-    fn new(pool: Arc<dyn NixlRecvPool>, request: WriteStreamRequest) -> Self {
-        let limit = pool.chunk_bytes().clamp(1, MAX_WRITE_SEGMENT_BYTES);
+    fn new(pool: Arc<WritePool>, request: WriteStreamRequest) -> Self {
         Self {
             state: std::sync::Mutex::new(WriterState {
                 pool,
-                base: request,
-                limit,
-                staged: Vec::new(),
-                bytes_sent: 0,
+                base: Arc::new(request),
+                accepted: 0,
                 phase: WritePhase::Open,
             }),
         }
@@ -648,7 +846,15 @@ impl NixlFileWriter {
 
 impl tokio::io::AsyncWrite for NixlFileWriter {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        self.get_mut().state_mut().poll_write(cx, &[io::IoSlice::new(data)])
+    }
+
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
         self.get_mut().state_mut().poll_write(cx, data)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -774,42 +980,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_and_partial_stripes_remain_private_until_transfer() {
+    async fn vectored_stripes_fill_registered_chunks_in_order() {
         use tokio::io::AsyncWriteExt;
 
-        let pool = LimitedPool::new(1, 20);
+        let pool = LimitedPool::new(4, 8);
+        let shared = WritePool::new(pool.clone());
         let request = write_request("http://127.0.0.1:1".to_owned(), 20);
-        let mut writer = NixlFileWriter::new(pool.clone(), request);
+        let mut writer = NixlFileWriter::new(shared.clone(), request);
+        assert!(tokio::io::AsyncWrite::is_write_vectored(&writer));
         let data: Vec<u8> = (0u8..20).collect();
         for stripe in data.chunks(4) {
-            writer.write_all(stripe).await.expect("stage a stripe");
-            assert_eq!(pool.permits.available_permits(), 1);
+            let slices = [io::IoSlice::new(&stripe[..1]), io::IoSlice::new(&stripe[1..])];
+            assert_eq!(writer.write_vectored(&slices).await.expect("stage stripe"), 4);
         }
-        assert_eq!(writer.state_mut().staged, data);
+        assert_eq!(pool.permits.available_permits(), 1);
+        {
+            let mut pending = shared.pending.lock();
+            let Parked::Buffered(segment) = &mut pending.slots[0] else {
+                panic!("expected a single buffered segment");
+            };
+            assert_eq!(segment.chunks.len(), 3);
+            for ((buffer, len), expected) in segment.chunks.iter_mut().zip(data.chunks(8)) {
+                assert_eq!(&buffer.spare_mut()[..*len], expected);
+            }
+        }
         drop(writer);
-        assert_eq!(pool.permits.available_permits(), 1, "unsent bytes need no quarantine");
+        assert_eq!(pool.permits.available_permits(), 4, "unpublished chunks return immediately");
     }
 
     struct LimitedBuffer {
-        bytes: VecBuffer,
-        _permit: tokio::sync::OwnedSemaphorePermit,
+        bytes: bytes::BytesMut,
+        _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     }
 
     impl NixlRecvBuffer for LimitedBuffer {
         fn descriptor(&self) -> String {
-            self.bytes.descriptor()
+            self.descriptor_for(self.bytes.len())
         }
 
         fn descriptor_for(&self, len: usize) -> String {
-            self.bytes.descriptor_for(len)
+            format!("dram:0:{:#x}:{len}", self.bytes.as_ptr() as usize)
+        }
+
+        fn split_off(&mut self, at: usize) -> Option<Box<dyn NixlRecvBuffer>> {
+            Some(Box::new(Self {
+                bytes: self.bytes.split_off(at),
+                _permit: Arc::clone(&self._permit),
+            }))
         }
 
         fn spare_mut(&mut self) -> &mut [u8] {
-            self.bytes.spare_mut()
+            &mut self.bytes
         }
 
         fn into_bytes(self: Box<Self>, len: usize) -> io::Result<Bytes> {
-            Ok(Bytes::copy_from_slice(&self.bytes.0[..len]))
+            Ok(self.bytes.freeze().slice(..len))
         }
     }
 
@@ -850,11 +1075,45 @@ mod tests {
             Box::pin(async move {
                 let permit = permits.acquire_owned().await.map_err(io::Error::other)?;
                 Ok(Box::new(LimitedBuffer {
-                    bytes: VecBuffer(vec![0; chunk_bytes]),
-                    _permit: permit,
+                    bytes: bytes::BytesMut::zeroed(chunk_bytes),
+                    _permit: Arc::new(permit),
                 }) as Box<dyn NixlRecvBuffer>)
             })
         }
+    }
+
+    #[tokio::test]
+    async fn writers_share_disjoint_ranges_and_release_the_chunk_together() {
+        use tokio::io::AsyncWriteExt;
+
+        let pool = LimitedPool::new(1, 8);
+        let shared = WritePool::new(pool.clone());
+        let request = write_request("http://127.0.0.1:1".to_owned(), 4);
+        let mut first = NixlFileWriter::new(shared.clone(), request.clone());
+        let mut second = NixlFileWriter::new(shared.clone(), request);
+        first.write_all(b"ab").await.expect("first prefix");
+        second.write_all(b"1234").await.expect("second file");
+        first.write_all(b"cd").await.expect("first suffix");
+        {
+            let mut pending = shared.pending.lock();
+            let mut ranges = pending.slots.iter_mut().map(|(_, slot)| {
+                let Parked::Buffered(segment) = slot else {
+                    panic!("both files fit in one chunk");
+                };
+                let (buffer, len) = &mut segment.chunks[0];
+                let bytes = buffer.spare_mut();
+                (bytes.as_ptr() as usize, &bytes[..*len])
+            });
+            let (start, left) = ranges.next().expect("left range");
+            let (next, right) = ranges.next().expect("right range");
+            assert_eq!(left, b"abcd");
+            assert_eq!(right, b"1234");
+            assert_eq!(next, start + left.len());
+        }
+        drop(second);
+        assert_eq!(pool.permits.available_permits(), 0);
+        drop(first);
+        assert_eq!(pool.permits.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -865,10 +1124,12 @@ mod tests {
         let pool = LimitedPool::new(1, 8);
         let held = pool.reserve().await.expect("occupy the pool");
         let request = write_request("http://127.0.0.1:1".to_owned(), 8);
-        let mut writer = NixlFileWriter::new(pool.clone(), request);
-        assert!(matches!(writer.write(b"12345678").now_or_never(), Some(Ok(8))));
-        assert!(writer.shutdown().now_or_never().is_none());
+        let shared = WritePool::new(pool.clone());
+        let mut writer = NixlFileWriter::new(shared.clone(), request);
+        assert!(writer.write(b"12345678").now_or_never().is_none());
+        assert_eq!(shared.pending.lock().waiters, 1);
         drop(writer);
+        assert_eq!(shared.pending.lock().waiters, 0);
         drop(held);
         assert_eq!(pool.permits.available_permits(), 1);
     }
@@ -879,7 +1140,7 @@ mod tests {
 
         let response = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\nx-rustfs-nixl-bytes: 0\r\n\r\n";
         let (endpoint, peer) = read_test_support::read_peer(response.to_vec()).await;
-        let mut writer = NixlFileWriter::new(LimitedPool::new(0, 8), write_request(endpoint.grid_host(), 0));
+        let mut writer = NixlFileWriter::new(WritePool::new(LimitedPool::new(0, 8)), write_request(endpoint.grid_host(), 0));
         tokio::time::timeout(Duration::from_secs(5), writer.shutdown())
             .await
             .expect("empty write stalled")
@@ -902,7 +1163,7 @@ mod tests {
         let pool = LimitedPool::new(1, 8);
         let mut request = write_request(endpoint.grid_host(), 0);
         request.append = true;
-        let mut writer = NixlFileWriter::new(pool.clone(), request);
+        let mut writer = NixlFileWriter::new(WritePool::new(pool.clone()), request);
         writer.write_all(b"data").await.expect("stage append");
         writer.flush().await.expect("flush append");
         let url = peer.await.expect("peer received append");
@@ -918,32 +1179,98 @@ mod tests {
 
         let response = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\nx-rustfs-nixl-bytes: 3\r\n\r\n";
         let (endpoint, peer) = read_test_support::read_peer(response.to_vec()).await;
-        let pool = LimitedPool::new(1, 8);
-        let mut writer = NixlFileWriter::new(pool.clone(), write_request(endpoint.grid_host(), 4));
+        let pool = LimitedPool::new(1, 4);
+        let shared = WritePool::new(pool.clone());
+        let mut writer = NixlFileWriter::new(shared.clone(), write_request(endpoint.grid_host(), 4));
         writer.write_all(b"abcd").await.expect("stage bytes");
+        // A sibling dispatches the first writer's bytes and is then cancelled.
+        let mut sibling = NixlFileWriter::new(shared, write_request(endpoint.grid_host(), 1));
+        assert!(futures::FutureExt::now_or_never(sibling.write(b"x")).is_none());
+        drop(sibling);
         let error = writer.shutdown().await.expect_err("short acknowledgement");
         assert!(error.to_string().contains("different byte count"));
         peer.await.expect("peer received the request");
-        assert_eq!(writer.state_mut().bytes_sent, 0);
+        assert!(matches!(writer.state_mut().phase, WritePhase::Failed));
         assert!(writer.shutdown().await.is_err());
         assert!(writer.write_all(b"more").await.is_err());
         assert_eq!(pool.permits.available_permits(), 0);
     }
 
+    /// Check per-shard ordering and acknowledge only the advertised lengths.
+    async fn serve_shards(listener: tokio::net::TcpListener, count: usize, size: usize, max_segment: usize) -> usize {
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut offsets = HashMap::new();
+        let mut completed = 0;
+        let mut requests = 0;
+        while completed < count {
+            let (mut socket, _) = listener.accept().await.expect("segment connection");
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut bytes = [0; 1024];
+                let n = socket.read(&mut bytes).await.expect("segment request");
+                assert!(n > 0 && request.len() < 16384, "bounded request headers");
+                request.extend_from_slice(&bytes[..n]);
+            }
+            let request = std::str::from_utf8(&request).expect("request text");
+            let target = request.split_whitespace().nth(1).expect("request target");
+            let url = url::Url::parse(&format!("http://localhost{target}")).expect("segment URL");
+            let query = url.query_pairs().collect::<HashMap<_, _>>();
+            let key = (query["path"].to_string(), query["disk"].to_string());
+            let received = offsets.entry(key).or_insert(0);
+            assert_eq!(query[NIXL_OFFSET_QUERY], received.to_string());
+            assert_eq!(query["append"], (*received > 0).to_string());
+            let bytes: usize = query[NIXL_BUFFERS_QUERY]
+                .split(',')
+                .map(|descriptor| {
+                    descriptor
+                        .rsplit(':')
+                        .next()
+                        .expect("buffer length")
+                        .parse::<usize>()
+                        .expect("numeric length")
+                })
+                .sum();
+            assert!((1..=max_segment).contains(&bytes));
+            *received += bytes;
+            assert!(*received <= size);
+            assert_eq!(query["last"], (*received == size).to_string());
+            completed += usize::from(*received == size);
+            requests += 1;
+            let response =
+                format!("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\nx-rustfs-nixl-bytes: {bytes}\r\n\r\n");
+            socket.write_all(response.as_bytes()).await.expect("segment acknowledgement");
+        }
+        assert_eq!(offsets.len(), count);
+        requests
+    }
+
     #[tokio::test]
     async fn concurrent_multipart_stripes_make_progress_with_three_registered_chunks() {
+        let requests = write_multipart_stripes(3, 1024 * 1024).await;
+        assert!(requests > 24, "the test must exhaust the pool");
+        assert!(requests <= 24 * 5, "checksums must travel with their payloads");
+    }
+
+    #[tokio::test]
+    async fn three_standard_chunks_coalesce_five_stripes_into_one_request_per_shard() {
+        assert_eq!(write_multipart_stripes(3, 16 * 1024 * 1024).await, 24);
+    }
+
+    async fn write_multipart_stripes(chunks: usize, chunk_bytes: usize) -> usize {
         use crate::erasure::coding::encode::{MultiWriter, ShardWritePolicy};
         use crate::erasure::coding::{BitrotWriterWrapper, CustomWriter, calc_shard_size};
         use rustfs_utils::HashAlgorithm;
 
-        let pool = LimitedPool::new(3, 1024 * 1024);
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("segment listener");
+        let address = listener.local_addr().expect("segment address");
+        let pool = LimitedPool::new(chunks, chunk_bytes);
+        let shared = WritePool::new(pool.clone());
         let shard_size = calc_shard_size(1024 * 1024, 12);
         let frame_size = shard_size + HashAlgorithm::HighwayHash256S.size();
         let shard_file_size = 5 * frame_size;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\nx-rustfs-nixl-bytes: {shard_file_size}\r\n\r\n"
-        );
-        let mut peers = Vec::new();
         let mut parts = Vec::new();
         for part in 0..2 {
             let mut writers = Vec::new();
@@ -951,25 +1278,22 @@ mod tests {
                 let inner = if disk < 4 {
                     CustomWriter::new_tokio_writer(tokio::io::sink())
                 } else {
-                    let (endpoint, peer) = read_test_support::read_peer(response.as_bytes().to_vec()).await;
-                    peers.push(peer);
                     let request = WriteStreamRequest {
-                        endpoint: endpoint.grid_host(),
+                        endpoint: format!("http://{address}"),
                         disk: disk.to_string(),
                         volume: "volume".to_owned(),
                         path: format!("part.{part}"),
                         append: false,
                         size: i64::try_from(shard_file_size).expect("shard file size fits"),
                     };
-                    CustomWriter::new_tokio_writer(NixlFileWriter::new(pool.clone(), request))
+                    CustomWriter::new_tokio_writer(NixlFileWriter::new(shared.clone(), request))
                 };
                 writers.push(Some(BitrotWriterWrapper::new(inner, shard_size, HashAlgorithm::HighwayHash256S)));
             }
             parts.push(writers);
         }
-
         let data = Bytes::from(vec![7; shard_size]);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let client = async {
             let mut encoders = parts
                 .iter_mut()
                 .map(|writers| MultiWriter::new(writers, ShardWritePolicy::multipart(12)))
@@ -978,96 +1302,42 @@ mod tests {
                 futures::future::try_join_all(encoders.iter_mut().map(|encoder| encoder.write(vec![data.clone(); 16])))
                     .await
                     .expect("each multipart stripe must finish before the next stripe starts");
-                assert_eq!(pool.permits.available_permits(), 3, "idle writers must not pin registered memory");
             }
             futures::future::try_join_all(encoders.iter_mut().map(MultiWriter::shutdown))
                 .await
                 .expect("both parts must reach quorum");
-            for peer in peers {
-                let url = peer.await.expect("peer acknowledged its shard");
-                assert!(url.query_pairs().any(|(key, value)| key == "last" && value == "true"));
-            }
-        })
-        .await
-        .expect("multipart writers stalled waiting for registered chunks");
+        };
+        let server = serve_shards(listener, 24, shard_file_size, shard_file_size);
+        let ((), requests) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(client, server) })
+            .await
+            .expect("multipart writers stalled waiting for registered chunks");
         assert!(parts.iter().flatten().all(Option::is_some), "all disks must finish");
-        assert_eq!(pool.permits.available_permits(), 3);
+        assert_eq!(pool.permits.available_permits(), chunks);
+        assert!(shared.pending.lock().slots.is_empty());
+        requests
     }
 
     #[tokio::test]
-    async fn the_writer_sends_staged_bytes_when_the_pool_is_full() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn the_writer_batches_up_to_four_chunks_without_waiting_for_another_permit() {
+        use tokio::io::AsyncWriteExt;
 
         crate::runtime::sources::ensure_test_rpc_secret();
-        for chunks in 1..=3 {
+        for chunks in 1..=5 {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("segment listener");
             let address = listener.local_addr().expect("segment address");
-            let server = tokio::spawn(async move {
-                let mut received = 0;
-                while received < 40 {
-                    let (mut socket, _) = listener.accept().await.expect("segment connection");
-                    let mut request = Vec::new();
-                    while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                        let mut bytes = [0; 1024];
-                        let n = socket.read(&mut bytes).await.expect("segment request");
-                        assert!(n > 0 && request.len() < 16384, "bounded request headers");
-                        request.extend_from_slice(&bytes[..n]);
-                    }
-                    let request = std::str::from_utf8(&request).expect("request text");
-                    let target = request.split_whitespace().nth(1).expect("request target");
-                    let url = url::Url::parse(&format!("http://{address}{target}")).expect("segment URL");
-                    let offset = url
-                        .query_pairs()
-                        .find(|(name, _)| name == NIXL_OFFSET_QUERY)
-                        .expect("signed segment offset")
-                        .1
-                        .parse::<usize>()
-                        .expect("numeric offset");
-                    assert_eq!(offset, received, "each segment carries its starting file offset");
-                    let descriptors = url
-                        .query_pairs()
-                        .find(|(name, _)| name == NIXL_BUFFERS_QUERY)
-                        .expect("buffers")
-                        .1;
-                    let bytes: usize = descriptors
-                        .split(',')
-                        .map(|descriptor| {
-                            descriptor
-                                .rsplit(':')
-                                .next()
-                                .expect("buffer length")
-                                .parse::<usize>()
-                                .expect("numeric length")
-                        })
-                        .sum();
-                    assert_eq!(bytes, 8, "a segment occupies one registered chunk");
-                    let append = if received == 0 { "false" } else { "true" };
-                    assert!(url.query_pairs().any(|(key, value)| key == "append" && value == append));
-                    received += bytes;
-                    let last = if received == 40 { "true" } else { "false" };
-                    assert!(url.query_pairs().any(|(key, value)| key == "last" && value == last));
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\nx-rustfs-nixl-bytes: {bytes}\r\n\r\n"
-                    );
-                    socket.write_all(response.as_bytes()).await.expect("segment acknowledgement");
-                }
-                received
-            });
             let pool = LimitedPool::new(chunks, 8);
             let request = write_request(format!("http://{address}"), 40);
-            let mut writer = NixlFileWriter::new(pool.clone(), request);
-            let result = tokio::time::timeout(Duration::from_secs(5), async {
-                writer.write_all(&[7; 40]).await?;
-                writer.shutdown().await
-            })
-            .await;
-            if result.is_err() {
-                server.abort();
-            }
-            result
-                .expect("a writer must dispatch before exhausting its pool")
-                .expect("shard write");
-            assert_eq!(server.await.expect("segment server"), 40);
+            let mut writer = NixlFileWriter::new(WritePool::new(pool.clone()), request);
+            let client = async {
+                writer.write_all(&[7; 40]).await.expect("write shard");
+                writer.shutdown().await.expect("finish shard");
+            };
+            let batch = chunks.min(4) * 8;
+            let server = serve_shards(listener, 1, 40, batch);
+            let ((), requests) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(client, server) })
+                .await
+                .expect("a writer must dispatch before exhausting its pool");
+            assert_eq!(requests, 40_usize.div_ceil(batch));
             assert_eq!(pool.permits.available_permits(), chunks, "acknowledged buffers return to the pool");
         }
     }
@@ -1138,7 +1408,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         for (declared, written) in [(20, 12usize), (12, 20usize), (0, 4usize)] {
             let request = write_request("http://127.0.0.1:1".to_owned(), declared);
-            let mut writer = NixlFileWriter::new(LimitedPool::new(1, 32), request);
+            let mut writer = NixlFileWriter::new(WritePool::new(LimitedPool::new(1, 32)), request);
             writer.write_all(&vec![3u8; written]).await.expect("stage bytes");
             let error = writer.shutdown().await.expect_err("mismatched declared size must fail");
             assert!(error.to_string().contains("does not match declared size"));
