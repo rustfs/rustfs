@@ -238,10 +238,14 @@ pub async fn handle_dlo_get(
     let total_size: u64 = segments.iter().map(segment_size_u64).sum();
 
     // 4. Parse range header if present
-    let range = headers
-        .get("range")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|r| parse_range_header(r, total_size).ok());
+    let range = if let Some(value) = headers.get("range") {
+        match value.to_str().ok().and_then(|r| parse_range_header(r, total_size).ok()) {
+            Some(range) => Some(range),
+            None => return super::handler::range_not_satisfiable_response(total_size),
+        }
+    } else {
+        None
+    };
 
     // 5. Create streaming body for segments
     let segment_stream = create_dlo_stream(account, &segment_container, &segments, credentials, range).await?;

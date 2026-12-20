@@ -396,10 +396,18 @@ pub async fn handle_slo_get(
     let manifest = SLOManifest::from_json(&manifest_bytes)?;
 
     // 2. Parse Range header if present
-    let range = headers
-        .get("range")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|r| parse_range_header(r, manifest.total_size()).ok());
+    let range = if let Some(value) = headers.get("range") {
+        match value
+            .to_str()
+            .ok()
+            .and_then(|r| parse_range_header(r, manifest.total_size()).ok())
+        {
+            Some(range) => Some(range),
+            None => return super::handler::range_not_satisfiable_response(manifest.total_size()),
+        }
+    } else {
+        None
+    };
 
     // 3. Create streaming body for segments
     let segment_stream = create_slo_stream(account, &manifest, credentials, range).await?;

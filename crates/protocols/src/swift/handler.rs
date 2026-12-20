@@ -812,11 +812,15 @@ async fn handle_authenticated_request(
                     let info = object::head_object(&account, &container, &object, &credentials).await?;
                     let object_size = info.get_actual_size().unwrap_or(info.size);
 
-                    // Parse and validate Range header, returning 416 for invalid ranges
-                    let parsed_range = if let Some(rh) = range_header {
-                        match object::parse_range_header(rh) {
-                            Ok(r) => Some(r),
-                            Err(_) => {
+                    // Parse and validate Range header against the object size,
+                    // returning 416 for malformed or unsatisfiable ranges.
+                    let (parsed_range, resolved_range) = if let Some(rh) = range_header {
+                        let resolved = object::parse_range_header(rh).ok().and_then(|spec| {
+                            parse_range_header(rh, u64::try_from(object_size).unwrap_or(0)).map(|bounds| (spec, bounds))
+                        });
+                        match resolved {
+                            Some((spec, bounds)) => (Some(spec), Some(bounds)),
+                            None => {
                                 // Invalid range - return 416 Range Not Satisfiable
                                 let trans_id = generate_trans_id();
                                 let mut response = Response::builder()
@@ -846,11 +850,11 @@ async fn handle_authenticated_request(
                             }
                         }
                     } else {
-                        None
+                        (None, None)
                     };
 
                     // Determine status code based on range presence
-                    let status = if parsed_range.is_some() {
+                    let status = if resolved_range.is_some() {
                         StatusCode::PARTIAL_CONTENT
                     } else {
                         StatusCode::OK
@@ -867,28 +871,12 @@ async fn handle_authenticated_request(
                         .header("x-openstack-request-id", trans_id);
 
                     // Set Content-Length and range-specific headers
-                    if status == StatusCode::PARTIAL_CONTENT {
-                        // For partial content, we need to calculate the actual byte range
-                        // and set proper Content-Range and Content-Length headers
-                        response = response.header("accept-ranges", "bytes");
-                        if let Some(rh) = range_header {
-                            // Parse Range header and calculate actual byte range
-                            if let Some((start, end)) = parse_range_header(rh, u64::try_from(object_size).unwrap_or(0)) {
-                                let length = end - start + 1;
-                                response = response
-                                    .header("content-range", format!("bytes {}-{}/{}", start, end, object_size))
-                                    .header("content-length", length.to_string());
-                            } else {
-                                // Invalid range - return full object with 200 OK
-                                response = response
-                                    .status(StatusCode::OK)
-                                    .header("content-length", object_size.to_string());
-                            }
-                        } else {
-                            // No valid range - should not happen since we set is_range_request
-                            // But be defensive
-                            response = response.header("content-length", object_size.to_string());
-                        }
+                    if let Some((start, end)) = resolved_range {
+                        let length = end - start + 1;
+                        response = response
+                            .header("accept-ranges", "bytes")
+                            .header("content-range", format!("bytes {}-{}/{}", start, end, object_size))
+                            .header("content-length", length.to_string());
                     } else {
                         // For full responses, set full length and advertise range support
                         response = response
@@ -1428,6 +1416,22 @@ async fn handle_object_put(
         .header("content-type", "text/html; charset=utf-8")
         .header("content-length", "0")
         .header("etag", etag)
+        .header("x-trans-id", trans_id.clone())
+        .header("x-openstack-request-id", trans_id)
+        .body(Body::empty())
+        .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
+}
+
+/// Build a 416 Range Not Satisfiable response for a Range header that cannot
+/// be satisfied against an aggregate or regular object of `total_size` bytes.
+pub(super) fn range_not_satisfiable_response(total_size: u64) -> Result<Response<Body>, SwiftError> {
+    let trans_id = generate_trans_id();
+    Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("content-length", "0")
+        .header("accept-ranges", "bytes")
+        .header("content-range", format!("bytes */{}", total_size))
         .header("x-trans-id", trans_id.clone())
         .header("x-openstack-request-id", trans_id)
         .body(Body::empty())
