@@ -664,7 +664,8 @@ where
 
         // Create WebDAV driver with session context
         let driver = WebDavDriver::new(storage, Arc::new(session_context))
-            .with_request_context(policy_request_headers(req.headers()), secure_transport);
+            .with_request_context(policy_request_headers(req.headers()), secure_transport)
+            .with_max_body_size(max_body_size);
 
         // Build DAV handler with boxed filesystem
         let dav_handler = DavHandler::builder()
