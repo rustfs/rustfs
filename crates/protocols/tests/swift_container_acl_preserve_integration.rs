@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use axum::http::{Method, Request, Response, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use rustfs_credentials::Credentials;
@@ -44,7 +44,7 @@ fn keystone_credentials(project_id: &str) -> Credentials {
     }
 }
 
-async fn post_container(headers: &[(&str, &str)], path: &str, creds: Credentials) -> StatusCode {
+async fn post_container_with_headers(headers: HeaderMap, path: &str, creds: Credentials) -> StatusCode {
     let fallback = tower::service_fn(|_req: Request<TestHttpBody>| async {
         Ok::<_, std::convert::Infallible>(
             Response::builder()
@@ -56,7 +56,7 @@ async fn post_container(headers: &[(&str, &str)], path: &str, creds: Credentials
     let service = SwiftService::new(true, None, fallback);
 
     let mut builder = Request::builder().method(Method::POST).uri(path);
-    for &(name, value) in headers {
+    for (name, value) in headers.iter() {
         builder = builder.header(name, value);
     }
     let body: TestHttpBody =
@@ -69,6 +69,19 @@ async fn post_container(headers: &[(&str, &str)], path: &str, creds: Credentials
     let status = response.status();
     let _ = response.into_body().collect().await.expect("collect response body");
     status
+}
+
+async fn post_container(headers: &[(&str, &str)], path: &str, creds: Credentials) -> StatusCode {
+    let header_map = headers
+        .iter()
+        .map(|&(name, value)| {
+            (
+                HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                HeaderValue::from_str(value).expect("header value"),
+            )
+        })
+        .collect::<HeaderMap>();
+    post_container_with_headers(header_map, path, creds).await
 }
 
 #[test]
@@ -146,6 +159,57 @@ fn posting_one_container_acl_header_preserves_the_other_grant() {
             Some("AUTH_writertwo"),
             "clearing read must preserve the stored write grant"
         );
+
+        // Explicit remove wins over a set header on the other side.
+        let status = post_container(
+            &[("x-container-read", ".r:*"), ("x-container-write", "AUTH_writerone")],
+            &path,
+            creds.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let status = post_container(
+            &[("x-container-write", "AUTH_writertwo"), ("x-remove-container-read", "")],
+            &path,
+            creds.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let acl = get_container_acl(&account, container, &creds)
+            .await
+            .expect("ACL after combined set and remove");
+        assert!(acl.read_to_header().is_none(), "explicit read removal must win over stored read");
+        assert_eq!(acl.write_to_header().as_deref(), Some("AUTH_writertwo"));
+
+        // Non-ASCII ACL header values must fail closed without clearing stored grants.
+        let status = post_container(&[("x-container-read", ".r:*")], &path, creds.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let mut invalid_headers = HeaderMap::new();
+        invalid_headers.insert(
+            HeaderName::from_static("x-container-read"),
+            HeaderValue::from_bytes(&[0x80]).expect("non-ASCII header value"),
+        );
+        invalid_headers.insert(HeaderName::from_static("x-container-write"), HeaderValue::from_static("AUTH_writertwo"));
+        let status = post_container_with_headers(invalid_headers, &path, creds.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let acl = get_container_acl(&account, container, &creds)
+            .await
+            .expect("ACL after rejected non-ASCII header");
+        assert_eq!(acl.read_to_header().as_deref(), Some(".r:*"));
+        assert_eq!(acl.write_to_header().as_deref(), Some("AUTH_writertwo"));
+
+        // Concurrent single-side updates must not lose either side's grant.
+        let (read_status, write_status) = tokio::join!(
+            post_container(&[("x-container-read", ".r:*,AUTH_racer")], &path, creds.clone()),
+            post_container(&[("x-container-write", "AUTH_racewriter")], &path, creds.clone()),
+        );
+        assert_eq!(read_status, StatusCode::NO_CONTENT);
+        assert_eq!(write_status, StatusCode::NO_CONTENT);
+        let acl = get_container_acl(&account, container, &creds)
+            .await
+            .expect("ACL after concurrent single-side updates");
+        assert_eq!(acl.read_to_header().as_deref(), Some(".r:*,AUTH_racer"));
+        assert_eq!(acl.write_to_header().as_deref(), Some("AUTH_racewriter"));
     }));
     runtime.block_on(handle).expect("container ACL integration task panicked");
 }
