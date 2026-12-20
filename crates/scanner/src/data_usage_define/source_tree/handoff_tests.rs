@@ -118,3 +118,57 @@ fn dormant_source_rejects_changed_bucket_scope() {
         assert!(!cache.has_validated_directory_position());
     }
 }
+
+#[test]
+fn dormant_source_downgrade_after_mutation_rebinds_valid_receipt_and_drops_corrupt_tree() {
+    for v2_receipt in [false, true] {
+        let (mut cache, endpoints) = two_source_checkpoint(v2_receipt);
+        let before = cache.durable_scan_progress();
+        assert_eq!(before.dormant.get("disk-a|a").map(String::as_str), Some("bucket/object"));
+        let old_info = cache.info.clone();
+        let old_progress = old_info.scan_progress.expect("active progress");
+        let downgraded = old_progress.downgrade_after_mutation(old_info.scan_mutation_origin);
+        cache.info.scan_progress = Some(downgraded);
+        cache.info.scan_mutation_origin = Some(old_progress.started_plan);
+        cache.info.scan_source_trees = std::mem::take(&mut cache.info.scan_source_trees)
+            .into_iter()
+            .filter_map(|(source, tree)| {
+                Arc::unwrap_or_clone(tree)
+                    .downgrade_after_mutation(&old_info)
+                    .map(|tree| (source, Arc::new(tree)))
+            })
+            .collect();
+        assert_eq!(
+            cache.durable_scan_progress().dormant.get("disk-a|a").map(String::as_str),
+            Some("bucket/object"),
+            "downgraded dormant tree must remain visible to DataUsageDurableProgress"
+        );
+        cache.activate_directory_source("disk-a|a".into(), &endpoints);
+        assert_eq!(cache.validated_scan_frontier(), Some("bucket/object"));
+        let measured = cache.checked_flatten("bucket").expect("restored downgraded source tree");
+        assert_eq!((measured.objects, measured.versions, measured.size), (1, 2, 7));
+        assert!(!cache.info.snapshot_complete);
+    }
+
+    for field in 0..4 {
+        let (mut cache, _) = two_source_checkpoint(false);
+        let old_info = cache.info.clone();
+        let mut tree = Arc::unwrap_or_clone(cache.info.scan_source_trees.remove("disk-a|a").expect("dormant source"));
+        match field {
+            0 => tree.coverage.as_mut().expect("source receipt").digest[0] ^= 1,
+            1 => {
+                tree.entries
+                    .get_mut(&hash_path("bucket/object").0)
+                    .expect("covered entry")
+                    .size += 1
+            }
+            2 => tree.checkpoint.as_mut().expect("source checkpoint").resume_after = "bucket/another".into(),
+            3 => tree.entries.get_mut(&hash_path("bucket").0).expect("root entry").compacted = true,
+            _ => unreachable!(),
+        }
+        assert!(
+            tree.downgrade_after_mutation(&old_info).is_none(),
+            "corrupt dormant tree field {field} must be rejected instead of re-signed"
+        );
+    }
+}

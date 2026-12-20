@@ -139,6 +139,10 @@ async fn display_progress_measurement_metadata_keeps_version_one_checkpoint_comp
     assert!(matches!(damaged.scheduling_progress(&info), (None, None)));
     assert!(!damaged.covers_bound_path(&info, covered));
     assert!(damaged.display_usage(&info).is_none());
+    assert!(
+        damaged.downgrade_after_mutation(&info).is_none(),
+        "a mutation must not re-sign a damaged receipt"
+    );
 }
 
 #[tokio::test]

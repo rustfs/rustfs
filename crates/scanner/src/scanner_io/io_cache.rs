@@ -25,6 +25,19 @@ pub(super) const MAX_CHECKPOINT_RELOAD_ATTEMPTS: u32 = 3;
 
 pub(super) use crate::workload_admission::pace_scanner_cache_save_for_foreground;
 
+/// Returns `true` when `observation` was produced by THIS turn's complete EOF walk
+/// in the current `(leader_epoch, want_cycle)` and downgraded only due to live
+/// concurrent mutations. Requiring `recorded_this_turn` ensures a same-cycle Turn-2
+/// failure cannot be excused by a stale Turn-1 observation (`rustfs/rustfs#10641`).
+pub(super) fn current_cycle_observation_excuses_failure_debt(
+    observation: Option<&crate::data_usage_define::DataUsageBucketObservation>,
+    recorded_this_turn: bool,
+    leader_epoch: u64,
+    want_cycle: u64,
+) -> bool {
+    recorded_this_turn && observation.is_some_and(|obs| obs.completed_epoch == leader_epoch && obs.completed_cycle == want_cycle)
+}
+
 pub(super) async fn collect_completed_bucket_results(
     ctx: CancellationToken,
     mut cache: DataUsageCache,
@@ -1454,6 +1467,16 @@ impl ScannerIOCache for SetDisks {
                                     work_guard.mark_service_interrupted();
                                 }
                                 if let Some(observation) = observation {
+                                    // Remote workers emit `observation` in `DurableProgress` only when
+                                    // this exact turn recorded a fresh completed observation.
+                                    if current_cycle_observation_excuses_failure_debt(
+                                        Some(&observation),
+                                        true,
+                                        leader_epoch,
+                                        want_cycle,
+                                    ) {
+                                        work_guard.mark_service_interrupted();
+                                    }
                                     record_completed_usage_watch(&usage_watch_completions_clone, source, &bucket.name, bucket_usage_watch.as_ref()).await;
                                     bucket_observations_clone.lock().await.insert(bucket.name.clone(), *observation);
                                 }
@@ -2349,10 +2372,23 @@ impl ScannerIOCache for SetDisks {
                         if partial_saved {
                             log_saved_partial_bucket_cache(&cache, &cache_name);
                             if let Some(observation) = cache.completed_bucket_observation() {
-                                record_completed_usage_watch(
-                                    &usage_watch_completions_clone, source, &bucket.name,
-                                    cache.info.scan_usage_watch.as_ref().or(bucket_usage_watch.as_ref()),
-                                ).await;
+                                if current_cycle_observation_excuses_failure_debt(
+                                    Some(observation),
+                                    cache.info.scan_observation_recorded_this_turn,
+                                    leader_epoch,
+                                    want_cycle,
+                                ) {
+                                    work_guard.mark_service_interrupted();
+                                }
+                                if cache.info.scan_observation_recorded_this_turn {
+                                    record_completed_usage_watch(
+                                        &usage_watch_completions_clone,
+                                        source,
+                                        &bucket.name,
+                                        cache.info.scan_usage_watch.as_ref().or(bucket_usage_watch.as_ref()),
+                                    )
+                                    .await;
+                                }
                                 bucket_observations_clone.lock().await.insert(bucket.name.clone(), observation.clone());
                             }
                         }
