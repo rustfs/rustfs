@@ -12,13 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::admin::handlers::config_admin::{
-    commit_server_config_transaction, load_server_config_snapshot_from_store, preflight_config_intent,
-};
 use crate::admin::runtime_sources::{
     current_app_context, current_object_store_handle_for_context, current_server_config_for_context,
 };
-use crate::admin::service::config::{StorageClassMutationCheck, prepare_server_config_mutation};
+use crate::admin::service::config_transaction::{
+    ConfigConvergence, ConfigMutationFailure, ConfigTransactionError, ServerConfigTransactionClient,
+};
 use crate::admin::storage_api::config::read_admin_config_without_migrate;
 use crate::admin::storage_api::error::Error as StorageError;
 use rustfs_config::oidc::IDENTITY_OPENID_SUB_SYS;
@@ -29,7 +28,6 @@ use rustfs_iam::oidc::{
     persisted_provider_secret, upsert_persisted_provider_config, validate_mutable_provider_id,
     validate_oidc_provider_config_with_extra_root_ca,
 };
-use rustfs_s3_types::S3Error;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OidcAdminConfigError {
@@ -44,7 +42,7 @@ pub(crate) enum OidcAdminConfigError {
     #[error(transparent)]
     Config(#[from] OidcConfigError),
     #[error("{0}")]
-    Admin(#[from] S3Error),
+    Mutation(#[from] ConfigTransactionError),
 }
 
 type Result<T> = std::result::Result<T, OidcAdminConfigError>;
@@ -90,28 +88,21 @@ where
     F: FnOnce(&mut ServerConfig) -> Result<()> + Send + 'static,
 {
     // Preserve the service's StorageUnavailable error before entering the
-    // shared config-admin transaction path.
-    let _store = oidc_config_store()?;
+    // shared config transaction path. OIDC providers are loaded at startup,
+    // so persist the change and its history restore point without publishing
+    // a runtime snapshot or signaling peers.
+    let store = oidc_config_store()?;
+    let context = current_app_context();
+    let client = ServerConfigTransactionClient::new(store, context);
     tokio::spawn(async move {
-        preflight_config_intent(Some(IDENTITY_OPENID_SUB_SYS))
+        match client
+            .update_server_config_with_history(IDENTITY_OPENID_SUB_SYS, ConfigConvergence::PersistOnly, modifier)
             .await
-            .map_err(OidcAdminConfigError::Admin)?;
-        let snapshot = load_server_config_snapshot_from_store()
-            .await
-            .map_err(OidcAdminConfigError::Admin)?;
-        let mut config = snapshot.config.clone();
-        modifier(&mut config)?;
-        prepare_server_config_mutation(
-            &config,
-            Some(IDENTITY_OPENID_SUB_SYS),
-            StorageClassMutationCheck::new(&snapshot.config, false, false),
-        )
-        .await
-        .map_err(OidcAdminConfigError::Admin)?;
-        commit_server_config_transaction(config, snapshot, Some(IDENTITY_OPENID_SUB_SYS.to_string()))
-            .await
-            .map_err(OidcAdminConfigError::Admin)?;
-        Ok(())
+        {
+            Ok(_) => Ok(()),
+            Err(ConfigMutationFailure::Modifier(error)) => Err(error),
+            Err(ConfigMutationFailure::Transaction(error)) => Err(OidcAdminConfigError::Mutation(error)),
+        }
     })
     .await
     .map_err(|error| OidcAdminConfigError::Task(if error.is_cancelled() { "cancelled" } else { "panicked" }))?
@@ -151,95 +142,200 @@ pub(crate) async fn validate_config(input: OidcProviderValidationInput) -> Resul
 mod tests {
     use super::*;
 
+    struct TestIamInterface;
+
+    impl crate::admin::runtime_sources::IamInterface for TestIamInterface {
+        fn handle(&self) -> std::sync::Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+            unreachable!("OIDC config history test does not resolve IAM")
+        }
+
+        fn is_ready(&self) -> bool {
+            false
+        }
+    }
+
+    struct TestKmsInterface {
+        manager: std::sync::Arc<rustfs_kms::KmsServiceManager>,
+    }
+
+    impl crate::admin::runtime_sources::KmsInterface for TestKmsInterface {
+        fn handle(&self) -> std::sync::Arc<rustfs_kms::KmsServiceManager> {
+            self.manager.clone()
+        }
+    }
+
+    struct TestServerConfigInterface {
+        snapshot: std::sync::Arc<std::sync::Mutex<Option<ServerConfig>>>,
+        set_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::admin::runtime_sources::ServerConfigInterface for TestServerConfigInterface {
+        fn get(&self) -> Option<ServerConfig> {
+            self.snapshot.lock().expect("server config snapshot lock").clone()
+        }
+
+        fn set(&self, config: ServerConfig) {
+            self.set_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.snapshot.lock().expect("server config snapshot lock") = Some(config);
+        }
+    }
+
+    struct TestStorageClassInterface;
+
+    impl crate::admin::runtime_sources::StorageClassInterface for TestStorageClassInterface {
+        fn set(&self, _config: crate::admin::storage_api::config::storageclass::Config) {}
+    }
+
+    struct TestNotificationSystemInterface(std::sync::Arc<crate::admin::storage_api::runtime_sources::NotificationSys>);
+
+    impl crate::admin::runtime_sources::NotificationSystemInterface for TestNotificationSystemInterface {
+        fn handle(&self) -> Option<std::sync::Arc<crate::admin::storage_api::runtime_sources::NotificationSys>> {
+            Some(self.0.clone())
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn oidc_config_mutations_record_config_history_restore_points() {
-        use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
-        use crate::admin::storage_api::config::RUSTFS_META_BUCKET;
-        use crate::admin::storage_api::config::{init_admin_config_defaults, save_admin_server_config};
+        use crate::admin::handlers::config_admin::decode_config_history_snapshot;
+        use crate::admin::runtime_sources::AppContext;
+        use crate::admin::storage_api::config::{
+            RUSTFS_META_BUCKET, init_admin_config_defaults, read_admin_config, save_admin_server_config,
+        };
         use crate::admin::storage_api::contract::list::ListOperations as _;
-        use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let temp_dir = tempfile::TempDir::new().expect("oidc history temp dir");
         let env = rustfs_test_utils::TestECStoreEnv::builder()
-            .base_dir(temp_dir.path())
+            .prefix("oidc_history")
             .disk_count(1)
             .init_bucket_metadata(false)
             .build()
             .await;
-        let _ = rustfs_credentials::init_global_action_credentials(
-            Some("OIDCHISTORYROOT".into()),
-            Some("oidc-history-root-secret".into()),
-        );
         init_admin_config_defaults();
-        save_admin_server_config(env.ecstore.clone(), &ServerConfig::new())
+        let baseline = ServerConfig::new();
+        save_admin_server_config(env.ecstore.clone(), &baseline)
             .await
             .expect("persist baseline server config");
-        rustfs_iam::store::object::ObjectStore::new(Arc::clone(&env.ecstore))
-            .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
-            .await
-            .expect("save IAM format");
-        let iam = rustfs_iam::init_iam_sys(Arc::clone(&env.ecstore))
-            .await
-            .expect("init IAM sys");
-        publish_test_app_context(Arc::new(AppContext::with_default_interfaces(
-            Arc::clone(&env.ecstore),
-            iam,
-            Arc::new(rustfs_kms::KmsServiceManager::new()),
-        )));
 
-        upsert_config(
-            "default".to_string(),
-            OidcProviderConfigInput {
-                config_url: "https://example.com/.well-known/openid-configuration".to_string(),
-                client_id: "console".to_string(),
-                client_secret: Some("secret".to_string()),
-                redirect_uri: Some("https://console.example.com/rustfs/admin/v3/oidc/callback/default".to_string()),
-                ..Default::default()
-            },
+        let server_snapshot = Arc::new(std::sync::Mutex::new(Some(baseline.clone())));
+        let server_set_calls = Arc::new(AtomicUsize::new(0));
+        let mut notification_system = crate::admin::storage_api::runtime_sources::NotificationSys::new(
+            crate::storage_api::cluster::EndpointServerPools::default(),
         )
-        .await
-        .expect("OIDC upsert should commit through the config transaction");
-
-        let persisted = read_admin_config_without_migrate(env.ecstore.clone())
-            .await
-            .expect("read persisted server config");
-        assert!(
-            load_oidc_config_snapshot(Some(&persisted))
-                .into_providers()
-                .iter()
-                .any(|provider| provider.config.id == "default"),
-            "OIDC upsert must persist the provider"
+        .await;
+        notification_system.peer_clients.push(None);
+        let context = Arc::new(
+            AppContext::new(
+                env.ecstore.clone(),
+                Arc::new(TestIamInterface),
+                Arc::new(TestKmsInterface {
+                    manager: Arc::new(rustfs_kms::KmsServiceManager::new()),
+                }),
+            )
+            .with_test_runtime_config_interfaces(
+                Arc::new(TestServerConfigInterface {
+                    snapshot: server_snapshot.clone(),
+                    set_calls: server_set_calls.clone(),
+                }),
+                Arc::new(TestStorageClassInterface),
+            )
+            .with_test_notification_system_interface(Arc::new(TestNotificationSystemInterface(Arc::new(notification_system)))),
         );
-        let listed = env
-            .ecstore
-            .clone()
-            .list_objects_v2(RUSTFS_META_BUCKET, "config/history/", None, None, 1000, false, None, false)
-            .await
-            .expect("list config history");
-        assert!(!listed.objects.is_empty(), "OIDC upsert must leave a config history restore point");
 
-        delete_config("default".to_string())
-            .await
-            .expect("OIDC delete should commit through the config transaction");
-        let persisted = read_admin_config_without_migrate(env.ecstore.clone())
-            .await
-            .expect("read persisted server config after delete");
-        assert!(
-            !load_oidc_config_snapshot(Some(&persisted))
-                .into_providers()
-                .iter()
-                .any(|provider| provider.config.id == "default"),
-            "OIDC delete must remove the provider"
-        );
-        let listed = env
-            .ecstore
-            .clone()
-            .list_objects_v2(RUSTFS_META_BUCKET, "config/history/", None, None, 1000, false, None, false)
-            .await
-            .expect("list config history after delete");
-        assert!(listed.objects.len() >= 2, "OIDC delete must also leave a config history restore point");
+        temp_env::async_with_vars(
+            [
+                (rustfs_iam::keyring::ENV_IAM_MASTER_KEY, Some("oidc-history-test-master-key")),
+                (rustfs_iam::keyring::ENV_IAM_MASTER_KEY_OLD_KEYS, None::<&str>),
+            ],
+            crate::runtime_sources::with_test_global_app_context(context.clone(), async {
+                assert!(!list_config().await.expect("list baseline config").restart_required);
+
+                upsert_config(
+                    "default".to_string(),
+                    OidcProviderConfigInput {
+                        config_url: "https://example.com/.well-known/openid-configuration".to_string(),
+                        client_id: "console".to_string(),
+                        client_secret: Some("secret".to_string()),
+                        redirect_uri: Some("https://console.example.com/rustfs/admin/v3/oidc/callback/default".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("OIDC upsert should commit through the config transaction");
+
+                let persisted = read_admin_config_without_migrate(env.ecstore.clone())
+                    .await
+                    .expect("read persisted server config");
+                assert!(
+                    load_oidc_config_snapshot(Some(&persisted))
+                        .into_providers()
+                        .iter()
+                        .any(|provider| provider.config.id == "default"),
+                    "OIDC upsert must persist the provider"
+                );
+                assert!(
+                    list_config().await.expect("list config after upsert").restart_required,
+                    "persisting an OIDC change must continue reporting restart_required until restart"
+                );
+                assert_eq!(
+                    server_set_calls.load(Ordering::SeqCst),
+                    0,
+                    "OIDC persistence must not overwrite the active runtime server config snapshot"
+                );
+                assert_eq!(*server_snapshot.lock().expect("server config snapshot lock"), Some(baseline.clone()));
+
+                let listed = env
+                    .ecstore
+                    .clone()
+                    .list_objects_v2(RUSTFS_META_BUCKET, "config/history/", None, None, 1000, false, None, false)
+                    .await
+                    .expect("list config history");
+                assert!(!listed.objects.is_empty(), "OIDC upsert must leave a config history restore point");
+
+                delete_config("default".to_string())
+                    .await
+                    .expect("OIDC delete should commit through the config transaction");
+                let persisted = read_admin_config_without_migrate(env.ecstore.clone())
+                    .await
+                    .expect("read persisted server config after delete");
+                assert!(
+                    !load_oidc_config_snapshot(Some(&persisted))
+                        .into_providers()
+                        .iter()
+                        .any(|provider| provider.config.id == "default"),
+                    "OIDC delete must remove the provider"
+                );
+                let listed = env
+                    .ecstore
+                    .clone()
+                    .list_objects_v2(RUSTFS_META_BUCKET, "config/history/", None, None, 1000, false, None, false)
+                    .await
+                    .expect("list config history after delete");
+                assert!(listed.objects.len() >= 2, "OIDC delete must also leave a config history restore point");
+
+                let mut restored_oidc_provider = false;
+                for object in listed.objects.iter().filter(|object| !object.is_dir) {
+                    let history = read_admin_config(env.ecstore.clone(), &object.name)
+                        .await
+                        .expect("read config history restore point");
+                    let restored = decode_config_history_snapshot(&history)
+                        .expect("OIDC config history restore point must pass restore validation");
+                    if load_oidc_config_snapshot(Some(&restored))
+                        .into_providers()
+                        .iter()
+                        .any(|provider| provider.config.id == "default")
+                    {
+                        restored_oidc_provider = true;
+                    }
+                }
+                assert!(
+                    restored_oidc_provider,
+                    "a recorded OIDC history restore point must round-trip the provider configuration"
+                );
+            }),
+        )
+        .await;
     }
 
     #[test]

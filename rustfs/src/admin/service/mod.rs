@@ -14,6 +14,8 @@
 
 pub(crate) mod caller_identity;
 pub mod config;
+pub(crate) mod config_history;
+pub(crate) mod config_transaction;
 pub(crate) mod federated_identity;
 pub(crate) mod oidc_config;
 pub(crate) mod session_policy;

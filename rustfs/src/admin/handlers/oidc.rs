@@ -133,7 +133,7 @@ fn callback_federation_error(error: FederationError) -> S3Error {
 fn config_service_error(error: oidc_config::OidcAdminConfigError) -> S3Error {
     use oidc_config::OidcAdminConfigError;
     match error {
-        OidcAdminConfigError::Admin(error) => error,
+        OidcAdminConfigError::Mutation(error) => error.into_s3_error(),
         error => {
             let code = match &error {
                 OidcAdminConfigError::Config(rustfs_iam::oidc::OidcConfigError::EnvironmentManaged) => S3ErrorCode::AccessDenied,
@@ -141,7 +141,7 @@ fn config_service_error(error: oidc_config::OidcAdminConfigError) -> S3Error {
                 OidcAdminConfigError::StorageUnavailable | OidcAdminConfigError::Load(_) | OidcAdminConfigError::Task(_) => {
                     S3ErrorCode::InternalError
                 }
-                OidcAdminConfigError::Admin(_) => unreachable!("admin error is returned above"),
+                OidcAdminConfigError::Mutation(_) => unreachable!("mutation error is returned above"),
             };
             S3Error::with_message(code, error.to_string())
         }
