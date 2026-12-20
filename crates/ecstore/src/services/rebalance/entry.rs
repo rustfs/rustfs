@@ -318,6 +318,7 @@ impl ECStore {
                 .as_ref()
                 .and_then(|signal| attach_rebalance_run_signal_test_fence(rebalance_id.as_ref(), signal));
 
+            use crate::core::pools::MovementExpiry;
             let mut rebalanced: usize = 0;
             let mut expired: usize = 0;
             let mut cleanup_preflight_allowed_missing = Vec::new();
@@ -329,11 +330,11 @@ impl ECStore {
                 // A tier free version is not an object version: lifecycle rules and
                 // the delete-marker policy do not apply to it.
                 let tier_free_version = version.tier_free_version();
-                let expired_by_lifecycle = if tier_free_version {
-                    false
+                let expiry = if tier_free_version {
+                    MovementExpiry::Keep
                 } else {
                     run_guard.ensure_held("rebalance lifecycle mutation")?;
-                    let lifecycle_result = crate::core::pools::should_skip_lifecycle_for_data_movement(
+                    let lifecycle_result = crate::core::pools::evaluate_data_movement_expiry(
                         self.clone(),
                         &bucket,
                         version,
@@ -348,7 +349,7 @@ impl ECStore {
                     run_guard.ensure_held("rebalance lifecycle mutation")?;
                     lifecycle_result?
                 };
-                if expired_by_lifecycle {
+                if expiry == MovementExpiry::Expired {
                     expired += 1;
                     // The lifecycle expiry above physically deleted this version from the source set.
                     // Record its identity so the source-cleanup preflight tolerates its absence,
@@ -369,7 +370,9 @@ impl ECStore {
                 }
 
                 let remaining_versions = object_versions - expired;
+                // A deferred expiry is not a deletion. Even a lone marker must reach the target.
                 if !tier_free_version
+                    && expiry != MovementExpiry::DeferToTarget
                     && should_skip_rebalance_delete_marker(
                         version,
                         remaining_versions,
@@ -2270,6 +2273,181 @@ mod tests {
             }
             fixture.assert_moved_to(2).await;
         });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn real_rebalance_preserves_expiring_lone_marker() {
+        run_large_stack_async_test("rebalance-expired-marker", || run_expired_marker_case(false));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn real_rebalance_preserves_expiring_history() {
+        run_large_stack_async_test("rebalance-expired-history", || run_expired_marker_case(true));
+    }
+
+    async fn run_expired_marker_case(with_history: bool) {
+        const REBALANCE_ID: &str = "rebalance-expired-marker-expiry";
+        let (_temp_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+        let bucket = "rebalance-expired-marker";
+        let object = "expired.bin";
+        // An active run blocks the data-usage publication bucket creation needs.
+        Box::pin(store.make_bucket(
+            bucket,
+            &MakeBucketOptions {
+                versioning_enabled: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("create bucket");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("bucket incarnation");
+        let mut lifecycle = expired_delete_marker_lifecycle();
+        let mut history_rule = lifecycle.rules[0].clone();
+        history_rule.id = Some("expire-history".to_owned());
+        history_rule.expiration = None;
+        history_rule.noncurrent_version_expiration =
+            Some(rustfs_gateway_types::persistence::PersistedNoncurrentVersionExpiration {
+                noncurrent_days: Some(1),
+                newer_noncurrent_versions: None,
+            });
+        lifecycle.rules.push(history_rule);
+        crate::bucket::metadata_sys::update_in(
+            &store.ctx,
+            bucket,
+            crate::bucket::metadata::BUCKET_LIFECYCLE_CONFIG,
+            crate::bucket::utils::serialize(&lifecycle).unwrap(),
+        )
+        .await
+        .expect("persist marker expiry rule");
+        let source_set = store.pools[0].get_disks_by_key(object);
+        let history = if with_history {
+            Some(
+                Box::pin(source_set.put_object(
+                    bucket,
+                    object,
+                    &mut PutObjReader::from_vec(b"backup".to_vec()),
+                    &ObjectOptions {
+                        versioned: true,
+                        mod_time: Some(OffsetDateTime::now_utc() - time::Duration::days(10)),
+                        expected_bucket_incarnation_id: Some(incarnation),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .expect("seed noncurrent version"),
+            )
+        } else {
+            None
+        };
+        source_set
+            .delete_object(
+                bucket,
+                object,
+                ObjectOptions {
+                    versioned: true,
+                    mod_time: Some(OffsetDateTime::now_utc() - time::Duration::days(5)),
+                    expected_bucket_incarnation_id: Some(incarnation),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write delete marker");
+        let marker_id = source_set
+            .load_file_info_versions_exact(bucket, object)
+            .await
+            .unwrap()
+            .unwrap()
+            .versions
+            .into_iter()
+            .find(|v| v.deleted)
+            .unwrap()
+            .version_id;
+        assert!(marker_id.is_some());
+        // Suspending versioning retains the marker's explicit version ID.
+        crate::bucket::metadata_sys::update_in(
+            &store.ctx,
+            bucket,
+            crate::bucket::metadata::BUCKET_VERSIONING_CONFIG,
+            b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>".to_vec(),
+        )
+        .await
+        .expect("suspend versioning");
+        let rebalance_meta = active_rebalance_meta(REBALANCE_ID);
+        rebalance_meta
+            .save(Arc::clone(&store.pools[0]))
+            .await
+            .expect("persist the active rebalance run");
+        *store.rebalance_meta.write().await = Some(rebalance_meta);
+        let entry = metacache_entry_from_source(&source_set, bucket, object).await;
+
+        let lock_timeout = crate::set_disk::get_lock_acquire_timeout();
+        let outcome = tokio::time::timeout(
+            lock_timeout,
+            Box::pin(Arc::clone(&store).rebalance_entry(
+                RebalanceEntryTarget {
+                    bucket: bucket.to_string(),
+                    pool_index: 0,
+                },
+                entry,
+                Arc::clone(&source_set),
+                Arc::new(RebalanceBucketConfigs {
+                    bucket_incarnation_id: Some(incarnation),
+                    lifecycle_config: Some(lifecycle),
+                    ..Default::default()
+                }),
+                Arc::from(REBALANCE_ID),
+                CancellationToken::new(),
+            )),
+        )
+        .await
+        .expect("the entry must not wait out the bucket lifecycle lock timeout")
+        .expect("rebalance entry");
+        assert_eq!(outcome, RebalanceEntryOutcome::Completed);
+        assert!(
+            source_set
+                .load_file_info_versions_exact(bucket, object)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let target = store.pools[1].get_disks_by_key(object);
+        let moved = target
+            .load_file_info_versions_exact(bucket, object)
+            .await
+            .unwrap()
+            .expect("marker must move to target");
+        if let Some(original) = history {
+            let copy = moved
+                .versions
+                .iter()
+                .find(|v| v.version_id == original.version_id)
+                .expect("history must remain readable until expiry");
+            assert_eq!(copy.size, 6);
+            let mut reader = store.pools[1]
+                .get_object_reader(
+                    bucket,
+                    object,
+                    None,
+                    HeaderMap::new(),
+                    &ObjectOptions {
+                        versioned: true,
+                        version_id: original.version_id.map(|version| version.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("the moved version should be readable");
+            let mut body = Vec::new();
+            reader.stream.read_to_end(&mut body).await.expect("drain the moved version");
+            assert_eq!(body, b"backup");
+            assert_eq!(moved.versions.len(), 2);
+        } else {
+            assert_eq!(moved.versions.len(), 1);
+        }
+        assert!(moved.versions[0].deleted);
+        assert_eq!(moved.versions[0].version_id, marker_id);
     }
 
     /// An `ExpiredObjectAllVersions` expiry is a prefix delete that takes the

@@ -14358,8 +14358,15 @@ fn log_data_movement_lifecycle_expiry_deferred(bucket: &str, object: &str, actio
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MovementExpiry {
+    Keep,
+    Expired,
+    DeferToTarget,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn should_skip_lifecycle_for_data_movement(
+pub(crate) async fn evaluate_data_movement_expiry(
     store: Arc<ECStore>,
     bucket: &str,
     version: &rustfs_filemeta::FileInfo,
@@ -14368,9 +14375,9 @@ pub(crate) async fn should_skip_lifecycle_for_data_movement(
     apply_actions: bool,
     event_source: &LcEventSrc,
     lock_lost_signal: Option<Arc<rustfs_lock::distributed_lock::LockLostSignal>>,
-) -> Result<bool> {
+) -> Result<MovementExpiry> {
     let Some(lifecycle_config) = lifecycle_config else {
-        return Ok(false);
+        return Ok(MovementExpiry::Keep);
     };
 
     let versioned = match BucketVersioningSys::get_in(&store.ctx, bucket).await {
@@ -14395,7 +14402,7 @@ pub(crate) async fn should_skip_lifecycle_for_data_movement(
         IlmAction::DeleteRestoredAction | IlmAction::DeleteRestoredVersionAction => {
             if apply_actions && object_info.is_remote() {
                 let Ok(bucket_incarnation_id) = store.bucket_incarnation_id_from_disk(bucket).await else {
-                    return Ok(false);
+                    return Ok(MovementExpiry::Keep);
                 };
                 let _ = match lock_lost_signal {
                     Some(signal) => {
@@ -14407,13 +14414,19 @@ pub(crate) async fn should_skip_lifecycle_for_data_movement(
                     }
                 };
             }
-            Ok(false)
+            Ok(MovementExpiry::Keep)
         }
         action if lifecycle_action_removes_data_movement_version(action) => {
             #[cfg(test)]
             pause_lifecycle_data_movement_mutation(bucket, &version.name).await;
             if lifecycle_delete_all_versions_blocked_by_replication(store.clone(), bucket, &object_info.name, action).await? {
-                return Ok(false);
+                return Ok(MovementExpiry::Keep);
+            }
+            // Multi-pool GET rejects delete markers and an inline exact DELETE
+            // can be throttled while the source pool is rebalancing. Preserve
+            // the exact version through migration for lifecycle to revalidate.
+            if apply_actions && matches!(event_source, LcEventSrc::Rebal) && action == IlmAction::DeleteVersionAction {
+                return Ok(MovementExpiry::DeferToTarget);
             }
             let applied = !apply_actions
                 || match lock_lost_signal {
@@ -14430,7 +14443,7 @@ pub(crate) async fn should_skip_lifecycle_for_data_movement(
                             action,
                             DATA_MOVEMENT_DELETE_ALL_DEFERRED_REASON,
                         );
-                        return Ok(false);
+                        return Ok(MovementExpiry::Keep);
                     }
                     Some(signal) => {
                         apply_expiry_rule_for_data_movement(store, &event, event_source, &object_info, Some(signal)).await
@@ -14467,15 +14480,16 @@ pub(crate) async fn should_skip_lifecycle_for_data_movement(
                                     "not_applied"
                                 },
                             );
-                            return Ok(false);
+                            return Ok(MovementExpiry::Keep);
                         }
                         true
                     }
                     None => apply_expiry_rule_in(store, &event, event_source, &object_info).await,
                 };
-            resolve_data_movement_lifecycle_expiry_result(action, apply_actions, applied)
+            resolve_data_movement_lifecycle_expiry_result(action, apply_actions, applied)?;
+            Ok(MovementExpiry::Expired)
         }
-        _ => Ok(false),
+        _ => Ok(MovementExpiry::Keep),
     }
 }
 
@@ -20442,7 +20456,7 @@ impl ECStore {
 
             if self
                 .run_guarded_decommission_side_effect(&rx, &operation_gate, || async {
-                    should_skip_lifecycle_for_data_movement(
+                    evaluate_data_movement_expiry(
                         self.clone(),
                         &bucket,
                         version,
@@ -20453,6 +20467,7 @@ impl ECStore {
                         None,
                     )
                     .await
+                    .map(|outcome| outcome == MovementExpiry::Expired)
                 })
                 .await
                 .map_err(|err| with_decommission_entry_context("lifecycle_expiry", bucket.as_str(), version.name.as_str(), err))?
@@ -24306,7 +24321,7 @@ impl ECStore {
                                 );
                                 continue;
                             }
-                            let skip_lifecycle = match should_skip_lifecycle_for_data_movement(
+                            let skip_lifecycle = match evaluate_data_movement_expiry(
                                 Arc::clone(&store),
                                 &bucket_name,
                                 version,
@@ -24318,7 +24333,7 @@ impl ECStore {
                             )
                             .await
                             {
-                                Ok(skip_lifecycle) => skip_lifecycle,
+                                Ok(skip_lifecycle) => skip_lifecycle == MovementExpiry::Expired,
                                 Err(err) => {
                                     let mut first_err = entry_error.lock().await;
                                     if first_err.is_none() {
