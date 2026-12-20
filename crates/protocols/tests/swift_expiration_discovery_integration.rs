@@ -30,12 +30,15 @@ use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use rustfs_credentials::Credentials;
 use rustfs_keystone::KEYSTONE_CREDENTIALS;
 use rustfs_protocols::swift::container::ContainerMapper;
-use rustfs_protocols::swift::expiration_worker::{ExpirationWorker, ExpirationWorkerConfig};
+use rustfs_protocols::swift::expiration_worker::{
+    ExpirationWorker, ExpirationWorkerConfig, start_global_expiration_worker, stop_global_expiration_worker,
+};
 use rustfs_protocols::swift::handler::SwiftService;
-use rustfs_protocols::swift::{SwiftError, container, object};
+use rustfs_protocols::swift::{SwiftError, container, object, versioning};
 use rustfs_s3_types::Body as S3Body;
 use rustfs_test_utils::TestECStoreEnv;
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 type TestHttpBody = UnsyncBoxBody<Bytes, std::io::Error>;
@@ -307,4 +310,118 @@ fn fresh_worker_discovers_live_expirations_but_skips_version_archive_buckets() {
     runtime
         .block_on(handle)
         .expect("archive expiration discovery integration task panicked");
+}
+
+#[test]
+fn archived_versions_do_not_inherit_live_expiration() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("build multi-thread archived expiration test runtime");
+
+    let handle = runtime.spawn(Box::pin(async {
+        let env = TestECStoreEnv::builder().prefix("swift_archive_expiry").build().await;
+        let project_id = "archiveexpirytest";
+        let account = format!("AUTH_{project_id}");
+        let creds = keystone_credentials(project_id);
+        let mapper = ContainerMapper::default();
+        let live_container = "live-expiring";
+        let archive_container = "archive-expiring";
+        let live_bucket = mapper.swift_to_s3_bucket(live_container, project_id);
+        let archive_bucket = mapper.swift_to_s3_bucket(archive_container, project_id);
+        env.make_bucket(&live_bucket, false).await;
+        env.make_bucket(&archive_bucket, false).await;
+        container::enable_versioning(&account, live_container, archive_container, &creds)
+            .await
+            .expect("enable versioning for archived expiration test");
+
+        let first_worker = start_global_expiration_worker(CancellationToken::new()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let delete_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs()
+            + 2;
+        let delete_at_value = delete_at.to_string();
+        let live_path = format!("/v1/{account}/{live_container}/ephemeral.txt");
+        let status = put_swift_object(
+            &live_path,
+            &[("content-length", "8"), ("x-delete-at", delete_at_value.as_str())],
+            creds.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "seed expiring Swift object");
+        let status = put_swift_object(&live_path, &[("content-length", "8")], creds.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "overwrite expiring Swift object");
+
+        let versions = versioning::list_object_versions(&account, live_container, "ephemeral.txt", archive_container, &creds)
+            .await
+            .expect("list archived versions after overwrite");
+        assert_eq!(versions.len(), 1, "overwrite must archive the previous version");
+        let archived_version = versions[0].clone();
+        let archived_info = object::head_object(&account, archive_container, &archived_version, &creds)
+            .await
+            .expect("read archived version metadata");
+        assert!(
+            archived_info
+                .user_defined
+                .keys()
+                .all(|key| !key.eq_ignore_ascii_case("x-delete-at")),
+            "archived version must not inherit the live object's x-delete-at metadata"
+        );
+
+        while SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs()
+            <= delete_at + 1
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        stop_global_expiration_worker(first_worker).await;
+        let replacement_worker = start_global_expiration_worker(CancellationToken::new()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            object::head_object(&account, archive_container, &archived_version, &creds)
+                .await
+                .is_ok(),
+            "archived version must survive tracked expiration while versioning is enabled"
+        );
+
+        container::disable_versioning(&account, live_container, &creds)
+            .await
+            .expect("disable versioning after overwrite");
+        stop_global_expiration_worker(replacement_worker).await;
+        let observer = ExpirationWorker::new(ExpirationWorkerConfig {
+            scan_interval_secs: 1,
+            batch_size: 10,
+            ..Default::default()
+        });
+        observer.start().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let metrics = observer.get_metrics().await;
+            if metrics.scan_iterations >= 2 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("discovery worker did not scan after disabling versioning");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        observer.stop().await;
+        assert!(
+            object::head_object(&account, archive_container, &archived_version, &creds)
+                .await
+                .is_ok(),
+            "archived version must survive discovery after versioning is disabled"
+        );
+    }));
+    runtime
+        .block_on(handle)
+        .expect("archived expiration integration task panicked");
 }

@@ -230,8 +230,11 @@ pub async fn archive_current_version(
 
     // Copy through Swift's object copy path so the source snapshot is read with
     // its metadata/encryption state and written through the normal object writer.
-    // Propagate typed errors; only a concurrent source deletion is a no-op.
-    match super::object::copy_object(
+    // Archived versions must not retain the live object's x-delete-at metadata,
+    // which would otherwise expire version history (including after versioning
+    // is disabled). Propagate typed errors; only a concurrent source deletion
+    // is a no-op.
+    match super::object::copy_object_without_expiration(
         account,
         container,
         object,

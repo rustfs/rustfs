@@ -2192,6 +2192,19 @@ pub async fn get_tagging_config(bucket: &str) -> Result<(Tagging, OffsetDateTime
     bucket_meta_sys.get_tagging_config(bucket).await
 }
 
+/// Resolve a bucket's tagging config with authoritative lazy loading.
+///
+/// Returns `Ok(None)` only when authoritative bucket metadata proves the bucket
+/// has no tagging config. Missing/fabricated metadata and unreadable persisted
+/// tagging return an error so callers can fail closed instead of treating the
+/// bucket as untagged.
+pub async fn get_authoritative_tagging_config(bucket: &str) -> Result<Option<Tagging>> {
+    let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
+    let bucket_meta_sys = bucket_meta_sys_lock.read().await;
+
+    bucket_meta_sys.get_authoritative_tagging_config(bucket).await
+}
+
 pub async fn get_public_access_block_config(bucket: &str) -> Result<(PublicAccessBlockConfiguration, OffsetDateTime)> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
     let bucket_meta_sys = bucket_meta_sys_lock.read().await;
@@ -4242,6 +4255,21 @@ impl BucketMetadataSys {
         match ConfigState::of(&bm.tagging_config_xml, &bm.tagging_config).require(bucket, BUCKET_TAGGING_CONFIG)? {
             Some(config) => Ok((config.clone(), bm.tagging_config_updated_at)),
             None => Err(Error::ConfigNotFound),
+        }
+    }
+
+    pub async fn get_authoritative_tagging_config(&self, bucket: &str) -> Result<Option<Tagging>> {
+        let bm = match self.get_metadata_authority(bucket).await? {
+            BucketMetadataAuthority::Authoritative(bm) => bm,
+            BucketMetadataAuthority::Fabricated => {
+                return Err(Error::other(format!("bucket tagging metadata is not authoritative: {bucket}")));
+            }
+            BucketMetadataAuthority::MissingBucket => return Err(Error::ConfigNotFound),
+        };
+
+        match ConfigState::of(&bm.tagging_config_xml, &bm.tagging_config).require(bucket, BUCKET_TAGGING_CONFIG)? {
+            Some(config) => Ok(Some(config.clone())),
+            None => Ok(None),
         }
     }
 
@@ -7419,6 +7447,63 @@ mod tests {
         let absent_bucket = "absent-tagging-read-control";
         persist_bucket_with_raw_config(&sys, &dirs, absent_bucket, BUCKET_TAGGING_CONFIG, b"").await;
         assert_eq!(sys.get_tagging_config(absent_bucket).await.expect_err("absent"), Error::ConfigNotFound);
+    }
+
+    #[tokio::test]
+    async fn authoritative_tagging_config_lazy_loads_and_fails_closed() {
+        use crate::bucket::metadata::BUCKET_TAGGING_CONFIG;
+
+        let (dirs, ecstore) = isolated_store_over_temp_disks().await;
+        let sys = BucketMetadataSys::new(ecstore);
+
+        let lazy_bucket = "authoritative-tagging-lazy";
+        let raw = br#"<Tagging><TagSet><Tag><Key>swift-versions-location</Key><Value>archive</Value></Tag></TagSet></Tagging>"#;
+        persist_bucket_with_raw_config(&sys, &dirs, lazy_bucket, BUCKET_TAGGING_CONFIG, raw).await;
+        sys.metadata_map.write().await.clear();
+        let tagging = sys
+            .get_authoritative_tagging_config(lazy_bucket)
+            .await
+            .expect("persisted tagging must lazy load")
+            .expect("tagging must be present");
+        assert!(
+            tagging
+                .tag_set
+                .iter()
+                .any(|tag| { tag.key.as_deref() == Some("swift-versions-location") && tag.value.as_deref() == Some("archive") })
+        );
+
+        let corrupt_bucket = "authoritative-tagging-unreadable";
+        persist_bucket_with_raw_config(&sys, &dirs, corrupt_bucket, BUCKET_TAGGING_CONFIG, b"<Tagging><TagSet>").await;
+        sys.metadata_map.write().await.clear();
+        let err = sys
+            .get_authoritative_tagging_config(corrupt_bucket)
+            .await
+            .expect_err("unreadable tagging must be rejected");
+        assert_ne!(err, Error::ConfigNotFound, "unreadable tagging must not read as absent");
+
+        let absent_bucket = "authoritative-tagging-absent";
+        persist_bucket_with_raw_config(&sys, &dirs, absent_bucket, BUCKET_TAGGING_CONFIG, b"").await;
+        sys.metadata_map.write().await.clear();
+        assert!(
+            sys.get_authoritative_tagging_config(absent_bucket)
+                .await
+                .expect("authoritative absent tagging must resolve")
+                .is_none()
+        );
+
+        let fabricated_bucket = "authoritative-tagging-fabricated";
+        for dir in &dirs {
+            std::fs::create_dir_all(dir.path().join(fabricated_bucket)).expect("bucket volume should be created");
+        }
+        let _ = sys
+            .get_config(fabricated_bucket)
+            .await
+            .expect("lazy fabricated default should be returned");
+        let err = sys
+            .get_authoritative_tagging_config(fabricated_bucket)
+            .await
+            .expect_err("fabricated metadata must be rejected");
+        assert_ne!(err, Error::ConfigNotFound, "fabricated metadata must not read as authoritative absence");
     }
 
     /// rustfs/backlog#1734: the configs that gate object writes and deletes

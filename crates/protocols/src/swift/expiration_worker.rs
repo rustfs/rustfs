@@ -56,8 +56,8 @@ use super::storage_api::object::{
     BucketOperations as _, BucketOptions, HTTPPreconditions, ObjectOperations as _, SwiftExpirationTarget,
 };
 use super::{
-    SwiftError, SwiftObjectOptions, SwiftResult, get_swift_bucket_metadata, record_swift_bucket_object_delete_memory,
-    resolve_swift_object_store_handle,
+    SwiftError, SwiftObjectOptions, SwiftResult, get_authoritative_swift_bucket_tagging,
+    record_swift_bucket_object_delete_memory, resolve_swift_object_store_handle,
 };
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -587,16 +587,32 @@ impl SwiftStorageExpirationBackend {
             .collect();
         swift_buckets.sort_by(|left, right| left.name.cmp(&right.name));
         let mut archive_buckets = HashSet::new();
+        let mut unresolved_prefixes = HashSet::new();
         for bucket_info in &swift_buckets {
-            let bucket_metadata = tokio::select! {
+            let tagging = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(discovery_cancelled_error()),
-                result = get_swift_bucket_metadata(&bucket_info.name) => result,
+                result = get_authoritative_swift_bucket_tagging(&bucket_info.name) => result,
             };
-            let Ok(bucket_metadata) = bucket_metadata else {
-                continue;
+            let tagging = match tagging {
+                Ok(tagging) => tagging,
+                Err(err) => {
+                    if let Some((prefix, _)) = bucket_info.name.split_once('-') {
+                        unresolved_prefixes.insert(prefix.to_string());
+                    }
+                    warn!(
+                        event = EVENT_SWIFT_EXPIRATION_SCAN_STATE,
+                        component = LOG_COMPONENT_PROTOCOLS,
+                        subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+                        result = "tagging_unresolved",
+                        bucket = %bucket_info.name,
+                        error = %err,
+                        "swift expiration discovery skipped tenant prefix with unresolved bucket tagging"
+                    );
+                    continue;
+                }
             };
-            let Some(tagging) = bucket_metadata.tagging_config.as_ref() else {
+            let Some(tagging) = tagging else {
                 continue;
             };
             for tag in &tagging.tag_set {
@@ -608,10 +624,18 @@ impl SwiftStorageExpirationBackend {
                 }
             }
         }
-        if !archive_buckets.is_empty() {
+        if !archive_buckets.is_empty() || !unresolved_prefixes.is_empty() {
             // Archived versions inherit object metadata including x-delete-at;
-            // they are version history, not live containers to expire.
-            swift_buckets.retain(|bucket| !archive_buckets.contains(&bucket.name));
+            // they are version history, not live containers to expire. A bucket
+            // whose tagging cannot be authoritatively resolved skips its whole
+            // tenant prefix for this pass instead of risking an archive scan.
+            swift_buckets.retain(|bucket| {
+                !archive_buckets.contains(&bucket.name)
+                    && bucket
+                        .name
+                        .split_once('-')
+                        .is_none_or(|(prefix, _)| !unresolved_prefixes.contains(prefix))
+            });
         }
         let swift_bucket_count = swift_buckets.len();
 
