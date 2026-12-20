@@ -6805,6 +6805,28 @@ mod tests {
         use crate::disk::os::prepared_publication_test_hooks as hooks;
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        // Publication history outlives the disk. A reused /proc/self/fd alias
+        // can make a fresh temporary disk ineligible for a creation witness.
+        const CHILD: &str = "RUSTFS_TEST_ACTIVATION_HISTORY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "disk::local::delete_recovery::tests::delete_recovery_existing_activation_records_native_publication_before_rename",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run activation test with a fresh publication history");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+                "activation child must run exactly once: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let _mode = durability_mode_override::set(DurabilityMode::Strict);
         let (_temp, disk, _, original) = fixture().await;
         let bucket = format!("activation-history-{}", Uuid::new_v4());
