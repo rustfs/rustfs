@@ -1823,6 +1823,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn content_range_put_is_rejected_without_overwriting_object() {
+        let backend = crate::common::dummy_storage::DummyBackend::new();
+        let driver = WebDavDriver::new(
+            backend.clone(),
+            Arc::new(crate::common::session::test_session(crate::common::session::Protocol::WebDav)),
+        );
+        let dav_handler = DavHandler::builder()
+            .filesystem(Box::new(driver))
+            .locksystem(FakeLs::new())
+            .build_handler();
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/bucket/file.bin")
+            .header("content-range", "bytes 10-14/100")
+            .header("content-length", "5")
+            .body(Full::new(Bytes::from_static(b"patch")))
+            .expect("build partial PUT request");
+        let resp = crate::common::gateway::with_test_auth_override(
+            |_, _, _| true,
+            dispatch_dav(req, dav_handler, TEST_IP, 1024, Duration::from_secs(30)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        assert!(
+            backend.put_object_calls().is_empty(),
+            "partial Content-Range PUT must not upload the patch slice as the whole object"
+        );
+    }
+
+    #[tokio::test]
     async fn chunked_upload_within_max_body_size_is_accepted() {
         let handler = memfs_handler();
 

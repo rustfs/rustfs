@@ -151,12 +151,16 @@ where
     key: String,
     /// Current position in file (using RwLock for interior mutability in async)
     position: Arc<RwLock<u64>>,
-    /// File size (known after metadata fetch)
-    size: Option<u64>,
+    /// File size (known after metadata or head fetch)
+    size: Arc<RwLock<Option<u64>>>,
     /// Write buffer for accumulating data before upload
     write_buffer: Arc<RwLock<Vec<u8>>>,
     /// Whether we're in write mode
     is_write: bool,
+    /// Whether this handle must reject partial/append writes (Content-Range
+    /// or PATCH), which S3 whole-object PUT cannot implement safely by
+    /// buffering only the patch bytes.
+    reject_partial_writes: bool,
     /// Maximum body size for chunked transfers
     max_body_size: u64,
 }
@@ -186,11 +190,17 @@ where
             bucket,
             key,
             position: Arc::new(RwLock::new(0)),
-            size: None,
+            size: Arc::new(RwLock::new(None)),
             write_buffer: Arc::new(RwLock::new(Vec::new())),
             is_write,
+            reject_partial_writes: false,
             max_body_size,
         }
+    }
+
+    pub(crate) fn with_rejected_partial_writes(mut self, reject: bool) -> Self {
+        self.reject_partial_writes = reject;
+        self
     }
 }
 
@@ -216,11 +226,13 @@ where
         let session_context = self.session_context.clone();
         let bucket = self.bucket.clone();
         let key = self.key.clone();
+        let size_state = self.size.clone();
 
         async move {
             match storage.head_object(&bucket, &key, session_context.credentials()).await {
                 Ok(output) => {
-                    let size = output.content_length.unwrap_or(0) as u64;
+                    let size = output.content_length.unwrap_or(0).max(0) as u64;
+                    *size_state.write().await = Some(size);
                     let modified = output
                         .last_modified
                         .map(timestamp_to_system_time)
@@ -255,7 +267,11 @@ where
     fn write_buf(&mut self, mut buf: Box<dyn bytes::Buf + Send>) -> FsFuture<'_, ()> {
         let write_buffer = self.write_buffer.clone();
         let max_body_size = self.max_body_size;
+        let reject_partial_writes = self.reject_partial_writes;
         async move {
+            if reject_partial_writes {
+                return Err(FsError::NotImplemented);
+            }
             let mut buffer = write_buffer.write().await;
             // Consume all chunks from the buffer, not just the first one
             while buf.has_remaining() {
@@ -275,7 +291,11 @@ where
     fn write_bytes(&mut self, buf: Bytes) -> FsFuture<'_, ()> {
         let write_buffer = self.write_buffer.clone();
         let max_body_size = self.max_body_size;
+        let reject_partial_writes = self.reject_partial_writes;
         async move {
+            if reject_partial_writes {
+                return Err(FsError::NotImplemented);
+            }
             let mut buffer = write_buffer.write().await;
             // Check size limit before extending
             if buffer.len() as u64 + buf.len() as u64 > max_body_size {
@@ -350,26 +370,46 @@ where
     }
 
     fn seek(&mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
+        let storage = self.storage.clone();
+        let session_context = self.session_context.clone();
+        let bucket = self.bucket.clone();
+        let key = self.key.clone();
         let position = self.position.clone();
-        let size = self.size;
+        let size_state = self.size.clone();
 
         async move {
             let current_pos = *position.read().await;
+            let file_size = if matches!(pos, SeekFrom::End(_)) {
+                let cached = *size_state.read().await;
+                match cached {
+                    Some(size) => size,
+                    None => {
+                        let output = storage
+                            .head_object(&bucket, &key, session_context.credentials())
+                            .await
+                            .map_err(|_| FsError::NotFound)?;
+                        let size = output.content_length.unwrap_or(0).max(0) as u64;
+                        *size_state.write().await = Some(size);
+                        size
+                    }
+                }
+            } else {
+                0
+            };
             let new_pos = match pos {
                 SeekFrom::Start(offset) => offset,
                 SeekFrom::End(offset) => {
-                    let file_size = size.unwrap_or(0);
                     if offset < 0 {
-                        file_size.saturating_sub((-offset) as u64)
+                        file_size.saturating_sub(offset.unsigned_abs())
                     } else {
-                        file_size + offset as u64
+                        file_size.saturating_add(offset as u64)
                     }
                 }
                 SeekFrom::Current(offset) => {
                     if offset < 0 {
-                        current_pos.saturating_sub((-offset) as u64)
+                        current_pos.saturating_sub(offset.unsigned_abs())
                     } else {
-                        current_pos + offset as u64
+                        current_pos.saturating_add(offset as u64)
                     }
                 }
             };
@@ -387,10 +427,15 @@ where
         let key = self.key.clone();
         let write_buffer = self.write_buffer.clone();
         let is_write = self.is_write;
+        let reject_partial_writes = self.reject_partial_writes;
+        let size_state = self.size.clone();
 
         async move {
             if !is_write {
                 return Ok(());
+            }
+            if reject_partial_writes {
+                return Err(FsError::NotImplemented);
             }
 
             // Use write lock and std::mem::take to avoid cloning the buffer
@@ -421,6 +466,7 @@ where
                         "WebDAV object flush completed"
                     );
                     // Buffer already cleared by std::mem::take above
+                    *size_state.write().await = Some(file_size as u64);
                     Ok(())
                 }
                 Err(e) => {
@@ -1120,7 +1166,13 @@ where
             }
 
             let is_write = options.write || options.create || options.create_new || options.append;
-            let file = WebDavFile::new(storage, session_context, bucket, key, is_write);
+            // A WebDAV partial PUT (Content-Range) or PATCH opens with
+            // truncate=false and expects a seek/overwrite; S3 stores whole
+            // objects, so reject the write path explicitly rather than
+            // uploading only the patch slice as the complete object.
+            let reject_partial_writes = options.write && (!options.truncate || options.append);
+            let file = WebDavFile::new(storage, session_context, bucket, key, is_write)
+                .with_rejected_partial_writes(reject_partial_writes);
 
             Ok(Box::new(file) as Box<dyn DavFile>)
         }
@@ -1697,7 +1749,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{WebDavDriver, aggregate_session_capacity, copy_content_length};
+    use super::{WebDavDriver, WebDavFile, aggregate_session_capacity, copy_content_length};
     use crate::common::client::s3::{BucketCapacity, MultipartRequest, SessionCapacityView, StorageBackend as S3StorageBackend};
     use crate::common::dummy_storage::DummyBackend;
     use crate::common::gateway::{S3Action, with_test_auth_override, with_test_iam_unavailable};
@@ -1705,7 +1757,7 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use dav_server::davpath::DavPath;
-    use dav_server::fs::{DavFileSystem, FsError};
+    use dav_server::fs::{DavFile, DavFileSystem, FsError, OpenOptions};
     use futures_util::future::poll_fn;
     use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
     use rustfs_credentials::Credentials;
@@ -1715,6 +1767,7 @@ mod tests {
     use rustfs_policy::auth::UserIdentity;
     use std::collections::{HashMap, HashSet};
     use std::fmt::{Debug, Formatter};
+    use std::io::SeekFrom;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::{Arc, Mutex};
 
@@ -1723,6 +1776,51 @@ mod tests {
         assert_eq!(copy_content_length(None, None), -1);
         assert_eq!(copy_content_length(None, Some(12)), 12);
         assert_eq!(copy_content_length(Some(8), Some(12)), 8);
+    }
+
+    #[tokio::test]
+    async fn partial_put_handle_rejects_writes_and_flush() {
+        let path = DavPath::new("/bucket/file.txt").expect("object path");
+        let driver = driver();
+        let options = OpenOptions {
+            read: false,
+            write: true,
+            append: false,
+            truncate: false,
+            create: true,
+            create_new: false,
+            size: Some(5),
+            checksum: None,
+        };
+        let mut file = with_test_auth_override(|_, _, _| true, driver.open(&path, options))
+            .await
+            .expect("partial open should hand back a rejecting handle");
+
+        assert_eq!(file.seek(SeekFrom::Start(10)).await.expect("seek position"), 10);
+        assert!(matches!(
+            file.write_bytes(Bytes::from_static(b"patch")).await,
+            Err(FsError::NotImplemented)
+        ));
+        assert!(matches!(file.flush().await, Err(FsError::NotImplemented)));
+    }
+
+    #[tokio::test]
+    async fn seek_from_end_uses_and_caches_object_size() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(100, None);
+        let mut file = WebDavFile::new(
+            backend.clone(),
+            Arc::new(test_session(Protocol::WebDav)),
+            "bucket".to_string(),
+            "file.bin".to_string(),
+            false,
+        );
+
+        assert_eq!(file.seek(SeekFrom::End(-4)).await.expect("seek from end"), 96);
+        assert_eq!(backend.head_object_calls().len(), 1, "seek from end fetches object metadata");
+        assert_eq!(file.seek(SeekFrom::End(-1)).await.expect("cached seek from end"), 99);
+        assert_eq!(backend.head_object_calls().len(), 1, "cached size avoids another head_object call");
+        assert_eq!(file.seek(SeekFrom::Current(-9)).await.expect("seek current"), 90);
     }
 
     #[tokio::test]
