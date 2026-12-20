@@ -598,14 +598,14 @@ fn gateway_lifecycle_put_preserves_responses_and_storage() {
 
 #[test]
 fn gateway_lifecycle_put_accepts_owned_configuration() {
-    const NO_SCOPE: &str = concat!(
-        "<LifecycleConfiguration><Rule><ID>missing</ID><Status>Enabled</Status>",
+    const EMPTY_FILTER: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>all</ID><Status>Enabled</Status><Filter/>",
         "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
     );
     const MIXED: &str = concat!(
         "<LifecycleConfiguration><Rule><ID>first</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter>",
         "<Expiration><Date>2099-01-01T00:00:00+08:00</Date></Expiration></Rule>",
-        "<Rule><ID>second</ID><Status>Disabled</Status>",
+        "<Rule><ID>second</ID><Status>Disabled</Status><Filter/>",
         "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
     );
 
@@ -614,14 +614,14 @@ fn gateway_lifecycle_put_accepts_owned_configuration() {
         let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
         assert_eq!(put_lifecycle(&client, WRITER_BUCKET, VALID_DAY).await, Ok(()));
         let empty_filter = aws_sdk_s3::types::LifecycleRuleFilter::builder().build();
-        for (document, id, count) in [(NO_SCOPE, "missing", 1), (MIXED, "second", 2)] {
+        for (document, id, count) in [(EMPTY_FILTER, "all", 1), (MIXED, "second", 2)] {
             assert_eq!(put_lifecycle(&client, WRITER_BUCKET, document).await, Ok(()));
             let saved = client
                 .get_bucket_lifecycle_configuration()
                 .bucket(WRITER_BUCKET)
                 .send()
                 .await
-                .expect("read back the normalized scope");
+                .expect("read back the explicit filter");
             let rules = saved.rules();
             assert_eq!(rules.len(), count);
             let rule = rules.last().expect("a bucket-wide rule");
@@ -666,6 +666,17 @@ async fn lifecycle_xml_on_disk(bucket: &str) -> Vec<u8> {
 
 #[test]
 fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() {
+    const NO_SCOPE: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>missing</ID><Status>Enabled</Status>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const MISSING_SECOND_SCOPE: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>first</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter>",
+        "<Expiration><Date>2099-01-01T00:00:00+08:00</Date></Expiration></Rule>",
+        "<Rule><ID>second</ID><Status>Disabled</Status>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+
     const INVALID_SECOND_FILTER: &str = concat!(
         "<LifecycleConfiguration><Rule><ID>first</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter>",
         "<Expiration><Days>7</Days></Expiration></Rule>",
@@ -689,7 +700,13 @@ fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() 
         assert_eq!(put_lifecycle(&client, WRITER_BUCKET, VALID_DAY).await, Ok(()));
         let previous = lifecycle_xml_on_disk(WRITER_BUCKET).await;
         assert!(!previous.is_empty());
-        for document in [TWO_PREDICATES, INVALID_SECOND_FILTER, CONFLICT] {
+        for document in [
+            NO_SCOPE,
+            MISSING_SECOND_SCOPE,
+            TWO_PREDICATES,
+            INVALID_SECOND_FILTER,
+            CONFLICT,
+        ] {
             let result = put_lifecycle(&client, WRITER_BUCKET, document).await;
             assert_eq!(answer(result), refused("MalformedXML", 400));
             assert_eq!(lifecycle_xml_on_disk(WRITER_BUCKET).await, previous);
