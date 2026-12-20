@@ -1623,14 +1623,18 @@ mod import_persist_tests {
     #[test]
     fn imported_cors_policy_uses_the_same_actions_for_storage_and_replication() {
         let metadata = BucketMetadata::new("restored-bucket");
-        let mut data = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","NotAction":["S3:GETBUCKETCORS","s3:PutBucketCORS"],"Resource":"arn:aws:s3:::restored-bucket"}]}"#.to_vec();
+        let mut data = br#"{"Version":"2012-10-17","Statement":[{
+            "Effect":"Deny","Principal":"*","Resource":"arn:aws:s3:::restored-bucket",
+            "NotAction":["S3:GETBUCKETCORS","s3:PutBucketCORS","S3:deletebucketcors"]
+        }]}"#
+            .to_vec();
         let item = prepare_imported_config("restored-bucket", &metadata, BUCKET_POLICY_CONFIG, &mut data)
             .expect("prepare policy")
             .expect("policy replication");
         let stored: serde_json::Value = serde_json::from_slice(&data).expect("stored JSON");
         assert_eq!(
             stored["Statement"][0]["NotAction"],
-            serde_json::json!(["s3:GetBucketCors", "s3:PutBucketCors"])
+            serde_json::json!(["s3:GetBucketCors", "s3:PutBucketCors", "s3:DeleteBucketCors"])
         );
         assert_eq!(item.policy, Some(stored));
     }

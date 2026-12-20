@@ -29,7 +29,7 @@ fn replicated_cors_policy_uses_compatible_action_names() {
         let policy = serde_json::json!({
             "Version": "2012-10-17",
             "Statement": [{
-                "Effect": "Deny", "Principal": "*", "Action": ["s3:GETBUCKETCORS", "s3:PutBucketCORS"],
+                "Effect": "Deny", "Principal": "*", "Action": ["s3:GETBUCKETCORS", "s3:PutBucketCORS", "s3:DeleteBucketCORS"],
                 "Resource": format!("arn:aws:s3:::{bucket}")
             }]
         });
@@ -45,7 +45,7 @@ fn replicated_cors_policy_uses_compatible_action_names() {
         let stored: Value = serde_json::from_slice(&metadata.policy_config_json).expect("stored policy");
         assert_eq!(
             stored["Statement"][0]["Action"],
-            serde_json::json!(["s3:GetBucketCors", "s3:PutBucketCors"])
+            serde_json::json!(["s3:GetBucketCors", "s3:PutBucketCors", "s3:DeleteBucketCors"])
         );
     });
 }

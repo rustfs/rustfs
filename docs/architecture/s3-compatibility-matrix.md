@@ -41,7 +41,11 @@ Counts ignore blank lines and comments; compute them from the files. The lifecyc
 
 ### Bucket policy CORS action names
 
-RustFS accepts any ASCII letter case for `s3:GetBucketCORS` and `s3:PutBucketCORS` in IAM policies, bucket policies, and Console permission checks. Bucket policy writes, metadata imports, and site replication use `s3:GetBucketCors` and `s3:PutBucketCors` in `Action` and `NotAction` so RustFS 1.1.0 can read them during a rolling upgrade or rollback. `GetBucketPolicy` returns the stored document. When a name changes, JSON formatting may also change. A direct policy write that needs no conversion preserves the submitted bytes.
+RustFS accepts any ASCII letter case for `s3:GetBucketCors`, `s3:PutBucketCors` and `s3:DeleteBucketCors` in IAM policies, bucket policies and Console permission checks. These three spellings are the storage and replication format that RustFS 1.1.0 can read. The conversion applies to individual names and arrays in `Action` and `NotAction`.
+
+`PutBucketPolicy`, `PutVectorBucketPolicy`, metadata imports and incoming site replication store the compatible names. `GetBucketPolicy` and `GetVectorBucketPolicy` return the stored document. Changing a name may change JSON formatting. Direct policy writes preserve the submitted bytes when no conversion is needed.
+
+Site replication uses the same names for live updates, initial synchronization, repair and retries. Sending an existing policy leaves its local bytes and update time unchanged. Before rolling a node back to 1.1.0, rewrite any previously stored policies that still use incompatible spellings.
 
 ### Client metadata expectations
 

@@ -239,7 +239,7 @@ impl BucketPolicy {
     /// Use the action names understood by older RustFS readers in a bucket policy document.
     /// Returns true only if storage and replication need the rewritten JSON.
     pub fn normalize_cors_actions(document: &mut Value) -> bool {
-        use super::action::S3Action;
+        use super::action::S3Action::{self, DeleteBucketCorsAction, GetBucketCorsAction, PutBucketCorsAction};
 
         let Some(statements) = document.get_mut("Statement").and_then(Value::as_array_mut) else {
             return false;
@@ -258,7 +258,7 @@ impl BucketPolicy {
                     let Value::String(name) = action else {
                         continue;
                     };
-                    if let Ok(cors @ (S3Action::GetBucketCorsAction | S3Action::PutBucketCorsAction)) =
+                    if let Ok(cors @ (GetBucketCorsAction | PutBucketCorsAction | DeleteBucketCorsAction)) =
                         S3Action::try_from(name.as_str())
                     {
                         let canonical: &str = cors.into();
@@ -4832,16 +4832,25 @@ mod test {
             "Version": "2012-10-17",
             "Statement": [
                 {"Action": "S3:gEtBucketCORS", "Resource": "arn:aws:s3:::bucket/s3:GetBucketCORS"},
-                {"NotAction": ["s3:putbucketcors", "s3:GetObject"], "Condition": {"StringEquals": {"s3:prefix": "s3:PutBucketCORS"}}},
-                {"Action": ["s3:GetBucketCORS", "s3:PutBucketCors", "s3:PutBucketCORSRules"]},
-                {"NotAction": "S3:PUTBUCKETCORS"}
+                {
+                    "NotAction": ["s3:putbucketcors", "s3:GetObject", "s3:DeleteBucketCORS"],
+                    "Condition": {"StringEquals": {"s3:prefix": "s3:PutBucketCORS"}}
+                },
+                {"Action": ["s3:GetBucketCORS", "s3:PutBucketCors", "s3:PutBucketCORSRules", "S3:deletebucketcors"]},
+                {"NotAction": "S3:PUTBUCKETCORS"},
+                {"Action": "s3:DeleteBucketCORS"},
+                {"NotAction": "S3:dEleteBucketCOrS"}
             ]
         });
         let mut expected = policy.clone();
         expected["Statement"][0]["Action"] = "s3:GetBucketCors".into();
         expected["Statement"][1]["NotAction"][0] = "s3:PutBucketCors".into();
+        expected["Statement"][1]["NotAction"][2] = "s3:DeleteBucketCors".into();
         expected["Statement"][2]["Action"][0] = "s3:GetBucketCors".into();
+        expected["Statement"][2]["Action"][3] = "s3:DeleteBucketCors".into();
         expected["Statement"][3]["NotAction"] = "s3:PutBucketCors".into();
+        expected["Statement"][4]["Action"] = "s3:DeleteBucketCors".into();
+        expected["Statement"][5]["NotAction"] = "s3:DeleteBucketCors".into();
         assert!(BucketPolicy::normalize_cors_actions(&mut policy));
         assert_eq!(policy, expected);
         assert!(!BucketPolicy::normalize_cors_actions(&mut policy));
@@ -4901,6 +4910,15 @@ mod test {
         assert!(mixed_deny.is_allowed(&get).await);
         assert!(!mixed_deny.is_allowed(&put).await);
         assert!(mixed_deny.is_allowed(&delete).await);
+
+        let delete_deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:DeleteBucketCors","Resource":"arn:aws:s3:::bucket"},
+                {"Effect":"Deny","Action":"S3:deletebucketcors","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("mixed-case CORS delete policy");
+        assert!(!delete_deny.is_allowed(&delete).await);
 
         let bucket_policy: BucketPolicy = serde_json::from_slice(
             br#"{"Version":"2012-10-17","Statement":[

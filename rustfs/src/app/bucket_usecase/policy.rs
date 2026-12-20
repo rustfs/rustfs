@@ -543,15 +543,17 @@ mod tests {
                 .await
                 .expect("create bucket");
             let usecase = DefaultBucketUsecase::with_context(Some(context));
+            let resource = format!("arn:aws:s3:::{name}");
             let policy = serde_json::json!({
                 "Version": "2012-10-17",
-                "Statement": [{
-                    "Effect": "Deny", "Principal": "*", "Action": "S3:pUtBucketCORS",
-                    "Resource": format!("arn:aws:s3:::{name}")
-                }]
+                "Statement": [
+                    {"Effect": "Deny", "Principal": "*", "Action": "S3:pUtBucketCORS", "Resource": resource},
+                    {"Effect": "Deny", "Principal": "*", "Action": "s3:DeleteBucketCORS", "Resource": resource}
+                ]
             });
             let mut expected = policy.clone();
             expected["Statement"][0]["Action"] = serde_json::json!("s3:PutBucketCors");
+            expected["Statement"][1]["Action"] = serde_json::json!("s3:DeleteBucketCors");
             let canonical = serde_json::to_string_pretty(&expected).expect("formatted policy");
             for input in [policy.to_string(), canonical.clone()] {
                 usecase

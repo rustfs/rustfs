@@ -1219,11 +1219,13 @@ mod tests {
     fn cors_probes_use_the_parsed_action_for_request_facts_and_method() {
         let request = parse(serde_json::json!({"checks": [
             {"id":"read", "action":"S3:getbucketcors", "bucket":"bucket", "authType":"REST-HEADER"},
-            {"id":"write", "action":"s3:pUtBuCkEtCoRs", "bucket":"bucket", "authType":"REST-HEADER"}
+            {"id":"write", "action":"s3:pUtBuCkEtCoRs", "bucket":"bucket", "authType":"REST-HEADER"},
+            {"id":"delete", "action":"S3:deletebucketcors", "bucket":"bucket", "authType":"REST-HEADER"}
         ]}));
         let actions = request.validate().expect("mixed-case CORS checks");
         assert_eq!(probe_method(actions[0]), Method::GET);
         assert_eq!(probe_method(actions[1]), Method::PUT);
+        assert_eq!(probe_method(actions[2]), Method::DELETE);
     }
 
     #[test]

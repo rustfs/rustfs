@@ -373,7 +373,7 @@ pub enum S3Action {
     DeleteBucketPolicyAction,
     #[strum(serialize = "s3:DeleteBucketPublicAccessBlock")]
     DeleteBucketPublicAccessBlockAction,
-    #[strum(to_string = "s3:DeleteBucketCors", serialize = "s3:DeleteBucketCORS")]
+    #[strum(serialize = "s3:DeleteBucketCors", ascii_case_insensitive)]
     DeleteBucketCorsAction,
     #[strum(serialize = "s3:DeleteObject")]
     DeleteObjectAction,
@@ -951,17 +951,35 @@ mod tests {
 
     #[test]
     fn bucket_cors_actions_accept_mixed_case_and_serialize_for_older_readers() {
-        for (input, canonical) in [
-            ("S3:gEtBucketCOrS", "s3:GetBucketCors"),
-            ("s3:putbucketcors", "s3:PutBucketCors"),
-            ("S3:PUTBUCKETCORS", "s3:PutBucketCors"),
+        for (canonical, expected) in [
+            ("s3:GetBucketCors", S3Action::GetBucketCorsAction),
+            ("s3:PutBucketCors", S3Action::PutBucketCorsAction),
+            ("s3:DeleteBucketCors", S3Action::DeleteBucketCorsAction),
         ] {
-            let action = Action::try_from(input).expect("CORS action should parse");
-            assert_eq!(action, Action::try_from(canonical).expect("canonical action"));
-            assert_eq!(serde_json::to_value(action).expect("serialize action"), canonical);
+            let mut input = canonical.as_bytes().to_vec();
+            let letters = input.iter().filter(|byte| byte.is_ascii_alphabetic()).count();
+            // One bit per letter, including the service prefix.
+            for mask in 0..(1usize << letters) {
+                for (bit, byte) in input.iter_mut().filter(|byte| byte.is_ascii_alphabetic()).enumerate() {
+                    if mask & (1 << bit) == 0 {
+                        byte.make_ascii_lowercase();
+                    } else {
+                        byte.make_ascii_uppercase();
+                    }
+                }
+                let spelling = std::str::from_utf8(&input).expect("ASCII action name");
+                let action = Action::try_from(spelling).unwrap_or_else(|err| panic!("invalid CORS spelling {spelling}: {err}"));
+                assert_eq!(action, Action::S3Action(expected), "{spelling}");
+                assert_eq!(serde_json::to_value(action).expect("serialize action"), canonical);
+            }
         }
+    }
+
+    #[test]
+    fn bucket_cors_aliases_keep_unrelated_actions_strict() {
         for invalid in [
             "s3:putbucketcorsRules",
+            "s3:DeleteBucketCORSRules",
             "s3:GetBucketCors ",
             "iam:PutBucketCors",
             "S3:PUTOBJECT",
