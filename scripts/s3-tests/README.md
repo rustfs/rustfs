@@ -271,6 +271,16 @@ CompleteMultipartUpload. The patched tests assert rejection without replacing
 object contents, successful creation after a delete marker, and the existing
 `If-Match` checks. No conditional-write tests are excluded.
 
+### Composite multipart checksum completion
+
+AWS S3 requires `CompleteMultipartUpload` to echo each part's checksum for
+`COMPOSITE` checksummed multipart uploads. The upstream `_multipart_upload_checksum`
+helper uploads each part with `ChecksumAlgorithm='SHA256'` but omits the returned
+`ChecksumSHA256` from the completion part list. The patch adds the returned part
+checksum to each completion entry so the gated
+`test_get_multipart_checksum_object_attributes` exercises the AWS completion
+contract.
+
 ### Bucket policy status
 
 The three policy status cases distinguish a missing policy from a private one.
