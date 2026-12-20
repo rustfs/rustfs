@@ -14318,7 +14318,7 @@ impl Drop for LifecycleDataMovementMutationBarrier {
 }
 
 #[cfg(test)]
-async fn pause_lifecycle_data_movement_mutation(bucket: &str, object: &str) {
+pub(crate) async fn pause_lifecycle_data_movement_mutation(bucket: &str, object: &str) {
     let barrier = LIFECYCLE_DATA_MOVEMENT_MUTATION_BARRIER
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
@@ -14381,6 +14381,9 @@ pub(crate) async fn evaluate_data_movement_expiry(
     };
 
     let versioned = match BucketVersioningSys::get_in(&store.ctx, bucket).await {
+        // Match lifecycle listing semantics for suspended buckets and excluded
+        // prefixes so a null version has an explicit identity during rebalance.
+        Ok(config) if matches!(event_source, LcEventSrc::Rebal) => config.versioned(&version.name),
         Ok(config) => config.prefix_enabled(&version.name),
         Err(err) => {
             warn!(
@@ -14417,34 +14420,19 @@ pub(crate) async fn evaluate_data_movement_expiry(
             Ok(MovementExpiry::Keep)
         }
         action if lifecycle_action_removes_data_movement_version(action) => {
+            // Rebalance owns the source entry until migration and cleanup finish.
+            // An inline delete can conflict with its locks, and enqueueing a
+            // delete is not proof of expiry. Fast local guards have no signal.
+            if apply_actions && matches!(event_source, LcEventSrc::Rebal) {
+                return Ok(MovementExpiry::DeferToTarget);
+            }
             #[cfg(test)]
             pause_lifecycle_data_movement_mutation(bucket, &version.name).await;
             if lifecycle_delete_all_versions_blocked_by_replication(store.clone(), bucket, &object_info.name, action).await? {
                 return Ok(MovementExpiry::Keep);
             }
-            // Multi-pool GET rejects delete markers and an inline exact DELETE
-            // can be throttled while the source pool is rebalancing. Preserve
-            // the exact version through migration for lifecycle to revalidate.
-            if apply_actions && matches!(event_source, LcEventSrc::Rebal) && action == IlmAction::DeleteVersionAction {
-                return Ok(MovementExpiry::DeferToTarget);
-            }
             let applied = !apply_actions
                 || match lock_lost_signal {
-                    // A delete-all is a prefix delete that takes the bucket
-                    // lifecycle write lock, which the lifecycle read locks held
-                    // by the inline apply and by the rebalance entry's bucket
-                    // incarnation fence would block until timeout. The version
-                    // is still live, so it moves like any other version and
-                    // lifecycle expires it on the target.
-                    Some(_) if action.delete_all() => {
-                        log_data_movement_lifecycle_expiry_deferred(
-                            bucket,
-                            &version.name,
-                            action,
-                            DATA_MOVEMENT_DELETE_ALL_DEFERRED_REASON,
-                        );
-                        return Ok(MovementExpiry::Keep);
-                    }
                     Some(signal) => {
                         apply_expiry_rule_for_data_movement(store, &event, event_source, &object_info, Some(signal)).await
                     }

@@ -333,7 +333,7 @@ impl ECStore {
                 let expiry = if tier_free_version {
                     MovementExpiry::Keep
                 } else {
-                    run_guard.ensure_held("rebalance lifecycle mutation")?;
+                    run_guard.ensure_held("rebalance lifecycle evaluation")?;
                     let lifecycle_result = crate::core::pools::evaluate_data_movement_expiry(
                         self.clone(),
                         &bucket,
@@ -345,8 +345,12 @@ impl ECStore {
                         lock_lost_signal.clone(),
                     )
                     .await;
+                    #[cfg(test)]
+                    if matches!(lifecycle_result, Ok(MovementExpiry::DeferToTarget)) {
+                        crate::core::pools::pause_lifecycle_data_movement_mutation(&bucket, &version.name).await;
+                    }
                     ensure_rebalance_entry_active(&cancel)?;
-                    run_guard.ensure_held("rebalance lifecycle mutation")?;
+                    run_guard.ensure_held("rebalance lifecycle evaluation")?;
                     lifecycle_result?
                 };
                 if expiry == MovementExpiry::Expired {
@@ -2278,16 +2282,64 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn real_rebalance_preserves_expiring_lone_marker() {
-        run_large_stack_async_test("rebalance-expired-marker", || run_expired_marker_case(false));
+        run_large_stack_async_test("rebalance-expired-marker", || run_expired_marker_case(MarkerCase::Lone));
     }
 
     #[test]
     #[serial_test::serial]
     fn real_rebalance_preserves_expiring_history() {
-        run_large_stack_async_test("rebalance-expired-history", || run_expired_marker_case(true));
+        run_large_stack_async_test("rebalance-expired-history", || run_expired_marker_case(MarkerCase::History));
     }
 
-    async fn run_expired_marker_case(with_history: bool) {
+    #[test]
+    #[serial_test::serial]
+    fn real_rebalance_preserves_expiring_null_marker() {
+        run_large_stack_async_test("rebalance-null-marker", || run_expired_marker_case(MarkerCase::Suspended));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn real_rebalance_preserves_expiring_delete_all_marker() {
+        run_large_stack_async_test("rebalance-delete-all-marker", || run_expired_marker_case(MarkerCase::DeleteAll));
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MarkerCase {
+        Lone,
+        History,
+        Suspended,
+        DeleteAll,
+    }
+
+    // A single-node erasure deployment has no distributed lock-loss signal.
+    async fn assert_deferred_without_signal(
+        store: &Arc<ECStore>,
+        bucket: &str,
+        object: &str,
+        lifecycle: &PersistedLifecycleConfiguration,
+    ) {
+        let source_set = store.pools[0].get_disks_by_key(object);
+        let versions = source_set
+            .load_file_info_versions_exact(bucket, object)
+            .await
+            .unwrap()
+            .unwrap();
+        let decision = crate::core::pools::evaluate_data_movement_expiry(
+            Arc::clone(store),
+            bucket,
+            &versions.versions[0],
+            Some(lifecycle),
+            None,
+            true,
+            &crate::bucket::lifecycle::bucket_lifecycle_audit::LcEventSrc::Rebal,
+            None,
+        )
+        .await
+        .expect("evaluate without a distributed signal");
+        assert!(decision == crate::core::pools::MovementExpiry::DeferToTarget);
+    }
+
+    async fn run_expired_marker_case(case: MarkerCase) {
         const REBALANCE_ID: &str = "rebalance-expired-marker-expiry";
         let (_temp_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
         let bucket = "rebalance-expired-marker";
@@ -2304,6 +2356,11 @@ mod tests {
         .expect("create bucket");
         let incarnation = store.bucket_incarnation_id(bucket).await.expect("bucket incarnation");
         let mut lifecycle = expired_delete_marker_lifecycle();
+        if case == MarkerCase::DeleteAll {
+            lifecycle.rules[0].expiration = None;
+            lifecycle.rules[0].del_marker_expiration =
+                Some(rustfs_gateway_types::persistence::PersistedDelMarkerExpiration { days: Some(1) });
+        }
         let mut history_rule = lifecycle.rules[0].clone();
         history_rule.id = Some("expire-history".to_owned());
         history_rule.expiration = None;
@@ -2322,7 +2379,7 @@ mod tests {
         .await
         .expect("persist marker expiry rule");
         let source_set = store.pools[0].get_disks_by_key(object);
-        let history = if with_history {
+        let history = if case == MarkerCase::History {
             Some(
                 Box::pin(source_set.put_object(
                     bucket,
@@ -2341,12 +2398,27 @@ mod tests {
         } else {
             None
         };
+        let suspended = case == MarkerCase::Suspended;
+        let suspend = || async {
+            crate::bucket::metadata_sys::update_in(
+                &store.ctx,
+                bucket,
+                crate::bucket::metadata::BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .expect("suspend versioning");
+        };
+        if suspended {
+            suspend().await;
+        }
         source_set
             .delete_object(
                 bucket,
                 object,
                 ObjectOptions {
-                    versioned: true,
+                    versioned: !suspended,
+                    version_suspended: suspended,
                     mod_time: Some(OffsetDateTime::now_utc() - time::Duration::days(5)),
                     expected_bucket_incarnation_id: Some(incarnation),
                     ..Default::default()
@@ -2364,22 +2436,19 @@ mod tests {
             .find(|v| v.deleted)
             .unwrap()
             .version_id;
-        assert!(marker_id.is_some());
-        // Suspending versioning retains the marker's explicit version ID.
-        crate::bucket::metadata_sys::update_in(
-            &store.ctx,
-            bucket,
-            crate::bucket::metadata::BUCKET_VERSIONING_CONFIG,
-            b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>".to_vec(),
-        )
-        .await
-        .expect("suspend versioning");
+        assert_eq!(marker_id.is_none(), suspended);
+        if !suspended {
+            suspend().await;
+        }
         let rebalance_meta = active_rebalance_meta(REBALANCE_ID);
         rebalance_meta
             .save(Arc::clone(&store.pools[0]))
             .await
             .expect("persist the active rebalance run");
         *store.rebalance_meta.write().await = Some(rebalance_meta);
+        if case == MarkerCase::DeleteAll {
+            assert_deferred_without_signal(&store, bucket, object, &lifecycle).await;
+        }
         let entry = metacache_entry_from_source(&source_set, bucket, object).await;
 
         let lock_timeout = crate::set_disk::get_lock_acquire_timeout();
@@ -2519,6 +2588,7 @@ mod tests {
                 transitions: None,
             }],
         };
+        assert_deferred_without_signal(&store, bucket, object, &lifecycle).await;
         let entry = metacache_entry_from_source(&source_set, bucket, object).await;
 
         let lock_timeout = crate::set_disk::get_lock_acquire_timeout();
@@ -4149,10 +4219,10 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn real_rebalance_run_fence_loss_blocks_lifecycle_mutation_dispatch() {
-        const REBALANCE_ID: &str = "rebalance-lifecycle-mutation-fence";
+    async fn real_rebalance_run_fence_loss_after_expiry_deferral_blocks_marker_move() {
+        const REBALANCE_ID: &str = "rebalance-expiry-deferral-fence";
         let bucket = crate::disk::RUSTFS_META_BUCKET;
-        let object = "rebalance-lifecycle-mutation-fence-object";
+        let object = "rebalance-expiry-deferral-fence-object";
         let (_temp_dirs, store, _unused_store) =
             crate::services::rebalance::test_two_pool_stores(Some(active_rebalance_meta(REBALANCE_ID))).await;
         prepare_rebalance_test_volumes(store.as_ref()).await;
@@ -4194,7 +4264,16 @@ mod tests {
                 .await
                 .expect("source metadata lookup should succeed")
                 .is_some(),
-            "lost run fence must preserve the source before lifecycle mutation"
+            "lost run fence must preserve the deferred source marker"
+        );
+        assert!(
+            store.pools[1]
+                .get_disks_by_key(object)
+                .load_file_info_versions_exact(bucket, object)
+                .await
+                .expect("target metadata lookup should succeed")
+                .is_none(),
+            "a stale run must not publish the deferred marker"
         );
     }
 
