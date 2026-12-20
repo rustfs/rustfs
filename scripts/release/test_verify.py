@@ -366,10 +366,19 @@ class ConsoleApiContractTests(unittest.TestCase):
         ])
         post_headers, post_body = seen[2][2], seen[2][3]
         self.assertEqual(post_headers.get("Content-Type"), "application/json")
-        self.assertEqual(
-            json.loads(post_body.decode()),
-            {"checks": verify.console_permissions_checks()},
-        )
+        bucket = {"bucket": "console-contract-probe", "authType": "REST-HEADER"}
+        self.assertEqual(json.loads(post_body.decode()), {"checks": [
+            {"id": "console-smoke", "action": "s3:ListAllMyBuckets"},
+            {"id": "bucket-policy-put", "action": "s3:PutBucketPolicy", **bucket},
+            {"id": "bucket-policy-delete", "action": "s3:DeleteBucketPolicy", **bucket},
+            {"id": "bucket-encryption", "action": "s3:PutBucketEncryption", **bucket},
+            {"id": "bucket-cors-aws", "action": "s3:PutBucketCORS", **bucket},
+            {"id": "bucket-cors", "action": "s3:PutBucketCors", **bucket},
+            {"id": "bucket-tagging", "action": "s3:PutBucketTagging", **bucket},
+            {"id": "bucket-versioning", "action": "s3:PutBucketVersioning", **bucket},
+            {"id": "bucket-quota", "action": "admin:SetBucketQuota"},
+            {"id": "bucket-object-lock", "action": "s3:PutBucketObjectLockConfiguration", **bucket},
+        ]})
 
     def test_rejects_426_upgrade_required_and_route_skew_on_account_permissions(self):
         for status in (400, 426, 404, 405, 403, 500, 501):

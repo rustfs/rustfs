@@ -4134,6 +4134,49 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn managed_bucket_cors_policy_preserves_compatible_bytes_on_disk() {
+        use crate::storage_api_contracts::bucket::ManagedBucketConfigMutation;
+
+        let (_dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let identity = managed_bucket_identity();
+        store
+            .make_managed_bucket(&identity, &[], &[], &MakeBucketOptions::default())
+            .await
+            .expect("create managed bucket");
+        let policy = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Deny", "Principal": "*", "Resource": "*",
+                "NotAction": ["s3:GetBucketCORS", "S3:putbucketcors", "s3:DeleteBucketCORS"]
+            }]
+        });
+        let mut expected = policy.clone();
+        expected["Statement"][0]["NotAction"] =
+            serde_json::json!(["s3:GetBucketCors", "s3:PutBucketCors", "s3:DeleteBucketCors"]);
+        let formatted = serde_json::to_vec_pretty(&expected).expect("formatted policy");
+        for policy_json in [serde_json::to_vec(&policy).expect("input policy"), formatted.clone()] {
+            let unchanged = policy_json == formatted;
+            store
+                .mutate_managed_bucket_config(&identity, ManagedBucketConfigMutation::PutPolicy { policy_json })
+                .await
+                .expect("write managed bucket policy");
+            let stored = store
+                .get_bucket_metadata_from_disk(identity.storage_bucket_id().as_str())
+                .await
+                .expect("reload managed bucket metadata");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&stored.policy_config_json).expect("stored policy"),
+                expected
+            );
+            if unchanged {
+                assert_eq!(stored.policy_config_json, formatted);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn managed_bucket_config_mutation_serializes_policy_and_tag_merges() {
         use crate::storage_api_contracts::bucket::ManagedBucketConfigMutation;
         let (_dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
