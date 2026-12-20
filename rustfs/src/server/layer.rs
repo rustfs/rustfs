@@ -933,7 +933,7 @@ impl InflightWatchdogGuard {
             let mut entries = shard.entries.lock();
             let id = NEXT_WATCHDOG_ID.fetch_add(1, Ordering::Relaxed);
             let deadline = tokio::time::Instant::now() + HTTP_REQUEST_INFLIGHT_WARN_THRESHOLD;
-            let wake = entries.first_key_value().is_none_or(|(&(head, _), _)| deadline < head);
+            let wake = entries.is_empty();
             let key = (deadline, id);
             entries.insert(key, entry);
             (key, wake)
@@ -1007,13 +1007,9 @@ async fn run_inflight_watchdog(shard: Arc<WatchdogShard>) {
         let (due, next_deadline) = pop_due_watchdog_entries(&shard, tokio::time::Instant::now());
         emit_due_watchdog_entries(due);
         match next_deadline {
-            Some(deadline) => {
-                tokio::select! {
-                    biased;
-                    _ = shard.notify.notified() => {},
-                    _ = tokio::time::sleep_until(deadline) => {},
-                }
-            }
+            // Registration adds a fixed threshold to the monotonic clock under the shard lock.
+            // Even if the head is cancelled, a later request cannot be due before this timer.
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
             None => shard.notify.notified().await,
         }
     }
@@ -4254,6 +4250,59 @@ pub(in crate::server) mod tests {
         assert_eq!(output.matches(HTTP_REQUEST_INFLIGHT_SLOW_EVENT).count(), 2, "{output}");
         assert!(output.contains("/second"), "{output}");
         drop(second);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_logging_watchdog_keeps_the_earliest_sleep_after_cancellation() {
+        #[derive(Default)]
+        struct Woken(AtomicBool);
+
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let shard = Arc::new(WatchdogShard::default());
+        let insert = |id| {
+            let context = Arc::new(RequestLogContext::from_request(&HttpRequest::new(())));
+            let key = (tokio::time::Instant::now() + HTTP_REQUEST_INFLIGHT_WARN_THRESHOLD, id);
+            shard.entries.lock().insert(
+                key,
+                WatchdogEntry {
+                    context: Arc::clone(&context),
+                    dispatch: tracing::dispatcher::get_default(Clone::clone),
+                    span: tracing::Span::current(),
+                },
+            );
+            InflightWatchdogGuard {
+                shard: Arc::clone(&shard),
+                context,
+                key,
+            }
+        };
+        let first = insert(1);
+        let mut watchdog = Box::pin(run_inflight_watchdog(Arc::clone(&shard)));
+        let woken = Arc::new(Woken::default());
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        assert!(watchdog.as_mut().poll(&mut cx).is_pending());
+        drop(first);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let second = insert(2);
+        shard.notify.notify_one();
+        assert!(!woken.0.load(Ordering::Relaxed), "a later entry interrupted the armed timer");
+
+        tokio::time::advance(HTTP_REQUEST_INFLIGHT_WARN_THRESHOLD - Duration::from_secs(1)).await;
+        assert!(woken.0.swap(false, Ordering::Relaxed));
+        assert!(watchdog.as_mut().poll(&mut cx).is_pending());
+        assert!(shard.entries.lock().contains_key(&second.key));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(woken.0.load(Ordering::Relaxed));
+        assert!(watchdog.as_mut().poll(&mut cx).is_pending());
+        assert!(shard.entries.lock().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
