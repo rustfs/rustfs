@@ -92,6 +92,8 @@ impl DefaultObjectUsecase {
             sse_customer_key_md5,
         } = input;
 
+        validate_object_attributes(&object_attributes)?;
+
         let Some(store) = self.object_store() else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
         };
@@ -149,12 +151,17 @@ impl DefaultObjectUsecase {
         };
         let checksum = if requested(CHECKSUM) {
             let (checksums, is_multipart) = info.decrypt_checksums(0, headers).map_err(ApiError::from)?;
-            Some(classify_response_checksums(checksums, is_multipart))
+            let mut checksum = classify_response_checksums(checksums, is_multipart);
+            if checksum.checksum_type.as_deref() == Some("COMPOSITE") {
+                strip_composite_suffix(&mut checksum);
+            }
+            Some(checksum)
         } else {
             None
         };
         let object_parts = if requested(OBJECT_PARTS) && info.is_multipart() {
-            Some(read_parts(&info, headers, part_number_marker.as_deref(), max_parts)?)
+            let has_checksums = info.checksum.is_some() || info.parts.iter().any(|part| part.checksums.is_some());
+            Some(read_parts(&info, headers, part_number_marker.as_deref(), max_parts, has_checksums)?)
         } else {
             None
         };
@@ -178,6 +185,7 @@ fn read_parts(
     headers: &HeaderMap,
     part_number_marker: Option<&str>,
     max_parts: Option<i32>,
+    include_parts: bool,
 ) -> S3Result<AttributesPartsFacts> {
     // Legacy headers have already decoded this as an i32. Native marker text is
     // only parsed when a stored multipart object actually needs a page.
@@ -185,7 +193,11 @@ fn read_parts(
         .map(str::parse::<i32>)
         .transpose()
         .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid part-number-marker"))?;
+    let requested_marker = part_number_marker.unwrap_or(0);
     let params = parse_list_parts_params(part_number_marker, max_parts)?;
+    if !include_parts {
+        return parts_count_only(info);
+    }
     let mut parts = Vec::new();
     // A marker is an exclusive lower bound, even between nonconsecutive parts.
     let marker = params.part_number_marker.filter(|&value| value != 0);
@@ -215,12 +227,58 @@ fn read_parts(
     Ok(AttributesPartsFacts {
         is_truncated: end < info.parts.len(),
         max_parts,
-        next_part_number_marker: parts.last().and_then(|part| part.part_number),
-        part_number_marker: marker.and_then(|value| i32::try_from(value).ok()),
+        next_part_number_marker: Some(parts.last().and_then(|part| part.part_number).unwrap_or(0)),
+        part_number_marker: Some(requested_marker),
         parts,
         total_parts_count: i32::try_from(info.parts.len())
             .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Part count is out of range"))?,
     })
+}
+
+fn parts_count_only(info: &ObjectInfo) -> S3Result<AttributesPartsFacts> {
+    Ok(AttributesPartsFacts {
+        is_truncated: false,
+        max_parts: 0,
+        next_part_number_marker: None,
+        part_number_marker: None,
+        parts: Vec::new(),
+        total_parts_count: i32::try_from(info.parts.len())
+            .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Part count is out of range"))?,
+    })
+}
+
+fn strip_composite_suffix(checksums: &mut super::shared::ResponseChecksums) {
+    fn strip(value: &mut Option<String>) {
+        if let Some(text) = value.as_deref()
+            && let Some((digest, count)) = text.rsplit_once('-')
+            && !count.is_empty()
+            && count.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            *value = Some(digest.to_owned());
+        }
+    }
+    for value in [
+        &mut checksums.crc32,
+        &mut checksums.crc32c,
+        &mut checksums.sha1,
+        &mut checksums.sha256,
+        &mut checksums.crc64nvme,
+    ] {
+        strip(value);
+    }
+}
+
+fn validate_object_attributes(object_attributes: &[String]) -> S3Result<()> {
+    const NAMES: [&str; 5] = [ETAG, CHECKSUM, OBJECT_PARTS, STORAGE_CLASS, OBJECT_SIZE];
+    for value in object_attributes {
+        for part in value.split(',') {
+            let name = part.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+            if !NAMES.iter().any(|&known| name.eq_ignore_ascii_case(known)) {
+                return Err(S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid attribute name specified."));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn object_attributes_requested(object_attributes: &[String], name: &str) -> bool {
@@ -265,6 +323,29 @@ mod tests {
             .err()
             .expect("uninitialized store");
         assert_eq!(error.code(), &S3ErrorCode::InternalError);
+    }
+
+    #[test]
+    fn object_attributes_reject_unknown_names() {
+        validate_object_attributes(&[" 'eTAG' , \"oBJECTsIZE\" ".to_owned()]).expect("known names stay accepted");
+        for selection in [vec!["Unknown".to_owned()], vec!["ETag,Bogus".to_owned()], vec!["".to_owned()]] {
+            let error = validate_object_attributes(&selection).expect_err("unknown attribute must be rejected");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidArgument);
+            assert_eq!(error.message(), Some("Invalid attribute name specified."));
+        }
+    }
+
+    #[test]
+    fn composite_attribute_checksums_drop_the_part_count_suffix() {
+        let mut checksum = crate::app::object::shared::ResponseChecksums {
+            crc32: Some("4fn9rQ==-2".to_owned()),
+            sha256: Some("c2hhMjU2".to_owned()),
+            checksum_type: Some("COMPOSITE".to_owned()),
+            ..Default::default()
+        };
+        strip_composite_suffix(&mut checksum);
+        assert_eq!(checksum.crc32.as_deref(), Some("4fn9rQ=="));
+        assert_eq!(checksum.sha256.as_deref(), Some("c2hhMjU2"));
     }
 
     #[test]

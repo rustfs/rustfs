@@ -192,11 +192,18 @@ async fn attributes_wire(server: RustFSServer) {
         ("empty-selection", BUCKET, "tag-1", None, vec![(ATTRIBUTES, "")]),
         ("unknown-selection", BUCKET, "tag-1", None, vec![(ATTRIBUTES, "Unknown")]),
         (
-            "normalized-selection",
+            "mixed-unknown-selection",
             BUCKET,
             "tag-1",
             None,
             vec![(ATTRIBUTES, " 'eTAG' , \"oBJECTsIZE\" , Unknown ")],
+        ),
+        (
+            "normalized-selection",
+            BUCKET,
+            "tag-1",
+            None,
+            vec![(ATTRIBUTES, " 'eTAG' , \"oBJECTsIZE\" ")],
         ),
         ("etag-only", BUCKET, "tag-1", None, vec![(ATTRIBUTES, "ETag")]),
         (
@@ -282,7 +289,9 @@ async fn attributes_wire(server: RustFSServer) {
             let (status, count, code) = match label {
                 _ if refused_first => (400, 0, "InvalidRequest"),
                 "absent-selection" => (400, 0, "InvalidRequest"),
-                "bad-version-before-lookup" | "empty-version" => (400, 1, "InvalidArgument"),
+                "bad-version-before-lookup" | "empty-version" | "unknown-selection" | "mixed-unknown-selection" => {
+                    (400, 1, "InvalidArgument")
+                }
                 "preserved-short-tag-parts" => (400, 1, "InvalidArgument"),
                 "absent-real-version"
                 | "missing-bucket"
@@ -299,6 +308,9 @@ async fn attributes_wire(server: RustFSServer) {
             }
         }
         match label {
+            "unknown-selection" | "mixed-unknown-selection" => {
+                observed.contains("Message", "Invalid attribute name specified.", label);
+            }
             "normalized-selection" | "etag-only" => observed.contains("ETag", "abc", label),
             "size-only" => {
                 observed.contains("ObjectSize", "7", label);
@@ -373,6 +385,67 @@ async fn attributes_wire(server: RustFSServer) {
         .await
         .unwrap();
 
+    let plain_upload = sdk
+        .create_multipart_upload()
+        .bucket(BUCKET)
+        .key("plain-multipart")
+        .send()
+        .await
+        .unwrap()
+        .upload_id
+        .unwrap();
+    let mut plain_parts = Vec::new();
+    for (number, data) in [(1, vec![2; 5 * 1024 * 1024]), (2, b"plain-tail".to_vec())] {
+        let part = sdk
+            .upload_part()
+            .bucket(BUCKET)
+            .key("plain-multipart")
+            .upload_id(&plain_upload)
+            .part_number(number)
+            .body(ByteStream::from(data))
+            .send()
+            .await
+            .unwrap();
+        plain_parts.push(CompletedPart::builder().part_number(number).set_e_tag(part.e_tag).build());
+    }
+    sdk.complete_multipart_upload()
+        .bucket(BUCKET)
+        .key("plain-multipart")
+        .upload_id(plain_upload)
+        .multipart_upload(CompletedMultipartUpload::builder().set_parts(Some(plain_parts)).build())
+        .send()
+        .await
+        .unwrap();
+    let plain_parts = observe(
+        &server,
+        &format!("/{BUCKET}/plain-multipart?attributes"),
+        &[(ATTRIBUTES, "ObjectParts")],
+        None,
+    )
+    .await;
+    assert_eq!((plain_parts.status, plain_parts.count), (200, 1), "plain multipart parts");
+    plain_parts.contains("PartsCount", "2", "plain multipart parts");
+    assert_eq!(
+        plain_parts.xml().matches("<Part>").count(),
+        0,
+        "plain multipart without a checksum must not list parts: {}",
+        plain_parts.xml()
+    );
+
+    let composite = observe(&server, &format!("/{BUCKET}/multipart?attributes"), &[(ATTRIBUTES, "Checksum")], None).await;
+    assert_eq!((composite.status, composite.count), (200, 1), "composite checksum");
+    composite.contains("ChecksumType", "COMPOSITE", "composite checksum");
+    let composite_xml = composite.xml();
+    let digest_start = composite_xml.find("<ChecksumSHA256>").expect("composite checksum value") + "<ChecksumSHA256>".len();
+    let digest_end = composite_xml[digest_start..]
+        .find("</ChecksumSHA256>")
+        .map(|offset| digest_start + offset)
+        .expect("composite checksum closing tag");
+    assert!(
+        !composite_xml[digest_start..digest_end].contains('-'),
+        "composite checksum must not carry the part-count suffix: {composite_xml}"
+    );
+
     for (label, marker, max) in [
         ("parts-default", None, None),
         ("parts-first", None, Some("1")),
@@ -393,12 +466,12 @@ async fn attributes_wire(server: RustFSServer) {
         headers.extend(max.map(|value| (MAX, value)));
         let observed = observe(&server, &format!("/{BUCKET}/multipart?attributes"), &headers, None).await;
         let (parts, echoed_marker, next, truncated): (&[&str], Option<&str>, Option<&str>, &str) = match label {
-            "parts-default" | "parts-zero-marker" => (&["1", "3"], None, Some("3"), "false"),
-            "parts-first" => (&["1"], None, Some("1"), "true"),
+            "parts-default" | "parts-zero-marker" => (&["1", "3"], Some("0"), Some("3"), "false"),
+            "parts-first" => (&["1"], Some("0"), Some("1"), "true"),
             "parts-missing-marker" => (&["3"], Some("2"), Some("3"), "false"),
-            "parts-after-last" => (&[], Some("4"), None, "false"),
+            "parts-after-last" => (&[], Some("4"), Some("0"), "false"),
             "parts-terminal" => (&["3"], Some("1"), Some("3"), "false"),
-            "parts-empty" => (&[], Some("3"), None, "false"),
+            "parts-empty" => (&[], Some("3"), Some("0"), "false"),
             _ => {
                 assert_eq!(observed.status, 400, "{label}: {}", observed.xml());
                 observed.contains("Code", "InvalidArgument", label);
