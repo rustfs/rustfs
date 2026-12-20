@@ -7624,6 +7624,29 @@ mod tests {
         assert!(health.offline_duration().is_none());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn batch_delete_head_precheck_io_failure_cannot_recover_a_suspect_disk() {
+        let dir = tempfile::tempdir_in("/tmp").expect("short path for the Unix socket");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("drive path")).expect("local endpoint");
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local drive"));
+        let wrapper = LocalDiskWrapper::new(disk, false);
+        let object = dir.path().join("bucket/broken");
+        std::fs::create_dir_all(&object).expect("create object directory");
+        // A socket reliably fails a regular file open even when tests run as root.
+        let _socket = std::os::unix::net::UnixListener::bind(object.join("xl.meta")).expect("bind unreadable head");
+        assert!(!wrapper.health.mark_failure(&endpoint, "timeout"));
+        assert_eq!(wrapper.runtime_state(), RuntimeDriveHealthState::Suspect);
+        let before = wrapper.health.completed_ops();
+        let error = wrapper
+            .precheck_delete_heads("bucket", &["missing", "broken"])
+            .await
+            .expect_err("a failed open must fail the entire probe");
+        assert!(matches!(error, DiskError::Io(_)), "unexpected probe error: {error:?}");
+        assert_eq!(wrapper.health.completed_ops(), before);
+        assert_eq!(wrapper.runtime_state(), RuntimeDriveHealthState::Suspect);
+    }
+
     #[tokio::test]
     async fn scoped_operation_timeout_is_per_disk_and_preserves_caller_policy() {
         let directories = [

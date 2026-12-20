@@ -13250,15 +13250,40 @@ impl LocalDisk {
             paths
                 .into_iter()
                 .map(|path| {
-                    !cancelled()
-                        && root
-                            .open_readonly(&path)
-                            .and_then(|file| file.metadata())
-                            .is_ok_and(|meta| meta.is_file())
+                    if cancelled() {
+                        return Err(DiskError::Timeout);
+                    }
+                    match root.open_readonly(&path).and_then(|file| file.metadata()) {
+                        Ok(meta) => Ok(meta.is_file()),
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                ErrorKind::NotFound
+                                    | ErrorKind::NotADirectory
+                                    | ErrorKind::IsADirectory
+                                    | ErrorKind::InvalidInput
+                            ) =>
+                        {
+                            Ok(false)
+                        }
+                        #[cfg(unix)]
+                        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Ok(false),
+                        #[cfg(windows)]
+                        Err(err)
+                            if err.kind() == ErrorKind::PermissionDenied
+                                && std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) =>
+                        {
+                            Ok(false)
+                        }
+                        Err(err) => match DiskError::from(to_file_error(err)) {
+                            DiskError::InvalidPath => Ok(false),
+                            error => Err(error),
+                        },
+                    }
                 })
-                .collect()
+                .collect::<Result<Vec<_>>>()
         })
-        .await
+        .await?
     }
 
     async fn read_version_payload(
