@@ -74,6 +74,7 @@ use super::replication_target_boundary::{
 use super::replication_target_config_bridge::ReplicationTargetConfigBridge;
 use super::replication_versioning_boundary::ReplicationVersioningStore;
 use super::runtime_boundary as runtime_sources;
+use crate::bucket::endpoint_upload_slots::UploadSlot;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
 use aws_sdk_s3::primitives::ByteStream;
@@ -8230,7 +8231,7 @@ async fn open_upload_source<S: ReplicationObjectIO>(
     bucket: &str,
     object: &str,
     opts: &ObjectOptions,
-) -> (Option<OwnedSemaphorePermit>, Result<GetObjectReader>) {
+) -> (Option<UploadSlot>, Result<GetObjectReader>) {
     let slot = tgt_client.acquire_upload_slot().await;
     let reader = storage.get_object_reader(bucket, object, None, HeaderMap::new(), opts).await;
     (slot, reader)

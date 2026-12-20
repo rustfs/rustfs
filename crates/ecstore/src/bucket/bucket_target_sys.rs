@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::bucket::endpoint_upload_slots::EndpointUploadSlots;
+use crate::bucket::endpoint_upload_slots::{EndpointUploadSlots, UploadMeter, UploadSlot};
 use crate::bucket::metadata::BucketMetadata;
 use crate::bucket::metadata_sys::get_bucket_targets_config;
 use crate::bucket::metadata_sys::get_object_lock_config;
@@ -23,7 +23,7 @@ use crate::bucket::remote_s3_client::{
     UploadResponseDeadline, build_remote_s3_client,
 };
 use crate::bucket::replication::{ObjectLockIntegrity, object_lock_put_integrity, replication_etags_match};
-use crate::bucket::replication::{ReplicationStatusType, ReplicationTargetConfigBridge};
+use crate::bucket::replication::{ReplicationStatusType, ReplicationTargetConfigBridge, WORKER_MAX_LIMIT};
 use crate::bucket::target::ARN;
 use crate::bucket::target::BucketTargetType;
 use crate::bucket::target::{self, BucketTarget, BucketTargets, Credentials};
@@ -86,7 +86,6 @@ use time::{
     macros::format_description,
 };
 use tokio::sync::Mutex;
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::RwLock;
 use tracing::error;
 use tracing::warn;
@@ -100,10 +99,12 @@ pub type PutObjectLegalHoldSdkError = Box<SdkError<PutObjectLegalHoldError>>;
 const MAX_CONCURRENT_TARGET_HEALTH_CHECKS: usize = 16;
 const ENV_REPLICATION_MAX_UPLOADS_PER_ENDPOINT: &str = "RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT";
 
-/// `RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT`; 0 (no cap) when unset or
-/// not a non-negative integer.
-fn replication_upload_slot_limit() -> usize {
-    rustfs_utils::get_env_usize(ENV_REPLICATION_MAX_UPLOADS_PER_ENDPOINT, 0)
+/// The most uploads to one endpoint at once, below which their number follows
+/// the link, from `RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT`. `None` for 0,
+/// which leaves uploads bounded only by the replication workers.
+fn replication_upload_ceiling() -> Option<usize> {
+    let ceiling = rustfs_utils::get_env_usize(ENV_REPLICATION_MAX_UPLOADS_PER_ENDPOINT, WORKER_MAX_LIMIT);
+    (ceiling > 0).then_some(ceiling)
 }
 const REDACTED_CREDENTIAL: &str = "<redacted>";
 
@@ -729,21 +730,23 @@ impl BucketTargetSys {
         })
     }
 
-    /// The upload cap shared by every client of `endpoint` on this node, or
-    /// `None` when `limit` is 0. Endpoints that differ only in host case, a
+    /// The upload slots shared by every client of `endpoint` on this node, or
+    /// `None` without a `ceiling`. Endpoints that differ only in host case, a
     /// default port, or a path share one cap, as they share one health entry.
-    fn endpoint_upload_slots<'a>(&'a self, endpoint: &'a Url, limit: usize) -> BoxFuture<'a, Option<Arc<EndpointUploadSlots>>> {
+    fn endpoint_upload_slots<'a>(
+        &'a self,
+        endpoint: &'a Url,
+        ceiling: Option<usize>,
+    ) -> BoxFuture<'a, Option<Arc<EndpointUploadSlots>>> {
         Box::pin(async move {
-            if limit == 0 {
-                return None;
-            }
+            let ceiling = ceiling?;
             let key = format!("{}://{}", endpoint.scheme(), endpoint_health_key(endpoint));
             let mut slots = self.endpoint_upload_slots.lock().await;
             slots.retain(|_, slot| slot.strong_count() > 0);
             if let Some(slot) = slots.get(&key).and_then(Weak::upgrade) {
                 return Some(slot);
             }
-            let slot = Arc::new(EndpointUploadSlots::new(key.clone(), limit));
+            let slot = Arc::new(EndpointUploadSlots::new(key.clone(), ceiling));
             slots.insert(key, Arc::downgrade(&slot));
             Some(slot)
         })
@@ -1488,7 +1491,7 @@ impl BucketTargetSys {
             let endpoint = spec.endpoint_url();
             // The client build above already rejected an endpoint that does not parse.
             let upload_slots = match Url::parse(&endpoint) {
-                Ok(url) => self.endpoint_upload_slots(&url, replication_upload_slot_limit()).await,
+                Ok(url) => self.endpoint_upload_slots(&url, replication_upload_ceiling()).await,
                 Err(_) => None,
             };
 
@@ -2383,11 +2386,24 @@ impl TargetRequestTimeouts {
     }
 }
 
+/// Tell the endpoint when an upload ran out of its budget, or the SDK gave up a
+/// body that the connection stopped taking.
+fn report_slow_upload<T, E>(meter: Option<&UploadMeter>, result: &Result<T, SdkError<E>>) {
+    let slow = match result {
+        Err(SdkError::TimeoutError(_)) => true,
+        Err(SdkError::DispatchFailure(failure)) => failure.is_timeout(),
+        _ => false,
+    };
+    if slow && let Some(meter) = meter {
+        meter.gave_up();
+    }
+}
+
 #[derive(Debug)]
 pub struct TargetClient {
     pub(crate) source_bucket: String,
     pub(crate) capabilities: TargetCapabilities,
-    /// Caps concurrent object uploads to this client's endpoint; `None` leaves
+    /// Limits concurrent object uploads to this client's endpoint; `None` leaves
     /// them bounded only by the replication worker pools.
     pub(crate) upload_slots: Option<Arc<EndpointUploadSlots>>,
     pub endpoint: String,
@@ -2412,8 +2428,24 @@ impl TargetClient {
     /// client's endpoint. Hold it until the upload is finished; take it before
     /// any request is sent, so time spent queued is not charged to a request's
     /// operation deadline.
-    pub(crate) async fn acquire_upload_slot(&self) -> Option<OwnedSemaphorePermit> {
+    pub(crate) async fn acquire_upload_slot(&self) -> Option<UploadSlot> {
         self.upload_slots.as_ref()?.acquire().await
+    }
+
+    /// Follow an upload request of `size` bytes, so that the endpoint's limit can
+    /// adapt to its rate. A target with a bandwidth limit is left out: its
+    /// uploads are slow by request, whatever their number.
+    fn meter_upload(&self, size: i64, body: ByteStream) -> Result<(Option<UploadMeter>, ByteStream), S3ClientError> {
+        let Some(slots) = self.upload_slots.as_ref() else {
+            return Ok((None, body));
+        };
+        if runtime_sources::bucket_monitor().is_some_and(|monitor| monitor.is_throttled(&self.source_bucket, &self.arn)) {
+            return Ok((None, body));
+        }
+        let budget = self.timeouts.upload_timeout(size)?;
+        let meter = slots.start_upload(u64::try_from(size).unwrap_or_default(), budget);
+        let body = meter.body(body);
+        Ok((Some(meter), body))
     }
 
     pub(crate) async fn head_replica_checksum(
@@ -3409,6 +3441,7 @@ impl TargetClient {
             // this request to WhenRequired so nothing is sent beside the source's
             // own checksum.
             let forwards_source_checksum = headers.keys().any(|name| name.as_str().starts_with("x-amz-checksum-"));
+            let (meter, body) = self.meter_upload(size, body)?;
             let mut operation = builder
                 .bucket(bucket)
                 .key(object)
@@ -3435,7 +3468,9 @@ impl TargetClient {
                 config = config.request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired);
             }
             operation = operation.config_override(config);
-            match operation.send().await {
+            let result = operation.send().await;
+            report_slow_upload(meter.as_ref(), &result);
+            match result {
                 Ok(output) => {
                     // Under SSE-KMS/DSSE or SSE-C the target's ETag is not the MD5
                     // of the stored plaintext, so it cannot be compared against the
@@ -3587,7 +3622,8 @@ impl TargetClient {
             // so the SDK computes one while streaming the part.
             let checksum_algorithm = (opts.sdk_crc32 && !forwards_source_checksum).then_some(ChecksumAlgorithm::Crc32);
 
-            match self
+            let (meter, body) = self.meter_upload(size, body)?;
+            let result = self
                 .client
                 .upload_part()
                 .set_checksum_algorithm(checksum_algorithm)
@@ -3609,8 +3645,9 @@ impl TargetClient {
                 })
                 .config_override(config)
                 .send()
-                .await
-            {
+                .await;
+            report_slow_upload(meter.as_ref(), &result);
+            match result {
                 Ok(res) => Ok(res),
                 Err(e) => {
                     if let SdkError::ServiceError(service_err) = &e {
@@ -4315,6 +4352,56 @@ mod tests {
             );
             assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1, "transport body released");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uploads_report_their_progress_and_timeouts_to_the_endpoint_slots() {
+        let body = vec![b'x'; 2 * 1024 * 1024];
+        let size = i64::try_from(body.len()).expect("size");
+        for operation in ["put", "part"] {
+            // A prompt upload, and one that outlasts any budget.
+            for (upload_delay, gives_up) in [(4, false), (3600, true)] {
+                let (mut target, _, _) =
+                    timed_response_target(Duration::from_secs(upload_delay), Duration::from_millis(100), 5, b"");
+                let slots = Arc::new(EndpointUploadSlots::new("http://target".to_string(), 500));
+                target.upload_slots = Some(Arc::clone(&slots));
+                let body = ByteStream::from(body.clone());
+                let succeeded = if operation == "part" {
+                    let opts = PutObjectPartOptions::default();
+                    target
+                        .put_object_part("bucket", "key", "upload", 1, size, body, &opts)
+                        .await
+                        .is_ok()
+                } else {
+                    target
+                        .put_object("bucket", "key", size, body, &PutObjectOptions::default())
+                        .await
+                        .is_ok()
+                };
+                assert_eq!(succeeded, !gives_up, "{operation}");
+                let (counted, given_up) = slots.window_report();
+                assert!(counted > 0, "{operation}: the body is counted as it leaves");
+                assert_eq!(given_up, gives_up, "{operation}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bandwidth_limited_target_tells_nothing_about_its_endpoint() {
+        // Ignored when another test of the process got there first.
+        crate::runtime::global::init_global_bucket_monitor(1);
+        let monitor = runtime_sources::bucket_monitor().expect("the monitor is installed");
+        let (mut target, _, _) = timed_response_target(Duration::ZERO, Duration::ZERO, 0, b"");
+        target.source_bucket = "bandwidth-limited-source".to_string();
+        target.upload_slots = Some(Arc::new(EndpointUploadSlots::new("http://target".to_string(), 500)));
+
+        let metered = |target: &TargetClient| {
+            let (meter, _) = target.meter_upload(1024, ByteStream::from_static(b"")).expect("valid size");
+            meter.is_some()
+        };
+        assert!(metered(&target));
+        monitor.set_bandwidth_limit(&target.source_bucket, &target.arn, 1024 * 1024);
+        assert!(!metered(&target), "its uploads are slow by request");
     }
 
     #[tokio::test(start_paused = true)]
@@ -6428,7 +6515,7 @@ mod tests {
                 .await
                 .expect("client of another endpoint");
             let slots = Arc::clone(first.upload_slots.as_ref().expect("uploads are capped"));
-            assert_eq!(slots.available(), 2);
+            assert_eq!(slots.available(), 2, "the endpoint never gets more than its 2 slots");
             assert!(Arc::ptr_eq(&slots, second.upload_slots.as_ref().expect("capped")));
             assert!(!Arc::ptr_eq(&slots, elsewhere.upload_slots.as_ref().expect("capped")));
 
@@ -6444,13 +6531,19 @@ mod tests {
         })
         .await;
 
-        for value in [None, Some("0"), Some("abc"), Some("-1")] {
+        for (value, ceiling) in [
+            (None, Some(500)),
+            (Some("abc"), Some(500)),
+            (Some("-1"), Some(500)),
+            (Some("7"), Some(7)),
+            (Some("0"), None),
+        ] {
             temp_env::async_with_vars([(ENV_REPLICATION_MAX_UPLOADS_PER_ENDPOINT, value)], async {
                 let client = sys
                     .get_remote_target_client_internal(&target("192.168.1.10:9000", "a"))
                     .await
                     .expect("client");
-                assert!(client.upload_slots.is_none(), "{value:?} leaves uploads uncapped");
+                assert_eq!(client.upload_slots.as_ref().map(|slots| slots.ceiling()), ceiling, "{value:?}");
             })
             .await;
         }
@@ -6461,25 +6554,29 @@ mod tests {
         let sys = BucketTargetSys::default();
         let url = |endpoint: &str| Url::parse(endpoint).expect("test endpoint parses");
         let base = sys
-            .endpoint_upload_slots(&url("https://s3.example.com"), 2)
+            .endpoint_upload_slots(&url("https://s3.example.com"), Some(2))
             .await
             .expect("uploads are capped");
         let same = sys
-            .endpoint_upload_slots(&url("https://S3.example.com:443/"), 2)
+            .endpoint_upload_slots(&url("https://S3.example.com:443/"), Some(2))
             .await
             .expect("uploads are capped");
         let other_port = sys
-            .endpoint_upload_slots(&url("https://s3.example.com:9000"), 2)
+            .endpoint_upload_slots(&url("https://s3.example.com:9000"), Some(2))
             .await
             .expect("uploads are capped");
         let other_scheme = sys
-            .endpoint_upload_slots(&url("http://s3.example.com"), 2)
+            .endpoint_upload_slots(&url("http://s3.example.com"), Some(2))
             .await
             .expect("uploads are capped");
         assert!(Arc::ptr_eq(&base, &same));
         assert!(!Arc::ptr_eq(&base, &other_port));
         assert!(!Arc::ptr_eq(&base, &other_scheme));
-        assert!(sys.endpoint_upload_slots(&url("https://s3.example.com"), 0).await.is_none());
+        assert!(
+            sys.endpoint_upload_slots(&url("https://s3.example.com"), None)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
