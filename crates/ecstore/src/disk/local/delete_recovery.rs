@@ -6799,31 +6799,37 @@ mod tests {
         }
     }
 
+    // Native publication history and pending delete failpoints outlive individual fixtures.
+    // Run tests that need an empty registry without resetting the state of other tests.
+    #[cfg(unix)]
+    fn ran_in_fresh_process(test: &str) -> bool {
+        const CHILD: &str = "RUSTFS_TEST_DELETE_RECOVERY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--exact")
+            .arg(format!("disk::local::delete_recovery::tests::{test}"))
+            .arg("--test-threads=1")
+            .env(CHILD, "1")
+            .output()
+            .expect("run delete recovery test in a fresh process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{test} must run exactly once: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn delete_recovery_existing_activation_records_native_publication_before_rename() {
         use crate::disk::os::prepared_publication_test_hooks as hooks;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        // Publication history outlives the disk. A reused /proc/self/fd alias
-        // can make a fresh temporary disk ineligible for a creation witness.
-        const CHILD: &str = "RUSTFS_TEST_ACTIVATION_HISTORY_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-                .args([
-                    "--exact",
-                    "disk::local::delete_recovery::tests::delete_recovery_existing_activation_records_native_publication_before_rename",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .expect("run activation test with a fresh publication history");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
-                "activation child must run exactly once: {stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if ran_in_fresh_process("delete_recovery_existing_activation_records_native_publication_before_rename") {
             return;
         }
 
@@ -11151,6 +11157,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn delete_log_prepare_failure_leaves_only_owned_recovery_evidence() {
+        if ran_in_fresh_process("delete_log_prepare_failure_leaves_only_owned_recovery_evidence") {
+            return;
+        }
+
         let _mode = durability_mode_override::set(DurabilityMode::Strict);
         for fail_after_publication in [false, true] {
             let (temp, disk, info, root, data_dir, original) = logged_delete_fixture(true).await;
