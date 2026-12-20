@@ -11081,6 +11081,11 @@ mod decommission_lock_order_tests {
         });
         barrier.wait_until_owner_paused().await;
 
+        // The external worker checks the pause once, immediately after
+        // signalling the commit phase. Arm it before spawning that worker.
+        if pause_restore_tail {
+            barrier.pause_external_object_commit_phase();
+        }
         let ordinary_launched_at = std::time::Instant::now();
         let mut ordinary_mutation = tokio::spawn({
             let ordinary_store = Arc::clone(&other_store);
@@ -11201,9 +11206,6 @@ mod decommission_lock_order_tests {
                 | ExternalObjectMutation::CompleteMultipart
                 | ExternalObjectMutation::Copy
         ) {
-            if pause_restore_tail {
-                barrier.pause_external_object_commit_phase();
-            }
             barrier.wait_until_external_object_commit_phase_started().await;
         } else {
             barrier.wait_until_external_capacity_released().await;
