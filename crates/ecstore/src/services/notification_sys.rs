@@ -472,10 +472,15 @@ pub fn replace_remote_version_state_probe_topology(topology_fingerprint: String)
     }
     crate::cluster::rpc::client::clear_all_peer_fleet_capabilities();
     NOTIFICATION_SYS_PUBLISHED.notify_one();
+    DIRECTORY_WRITER_PROBE_WAKE.notify_one();
 }
 /// Signalled once `GLOBAL_NOTIFICATION_SYS` is published so the fleet probe can
 /// run its first real pass without waiting for the bootstrap poll.
 static NOTIFICATION_SYS_PUBLISHED: Notify = Notify::const_new();
+/// Independent wakeup signal for the S3 Express directory-writer probe so
+/// startup publication and hot pool reloads wake both probe loops without
+/// competing for a single `Notify::notify_one` permit.
+static DIRECTORY_WRITER_PROBE_WAKE: Notify = Notify::const_new();
 static ILM_RECOVERY_EXPORT_LOCAL_PROCESS_EPOCH: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4);
 
 fn cross_pool_fence_fleet_proof_slot() -> &'static std::sync::RwLock<FleetCapabilityProofState> {
@@ -2317,6 +2322,7 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
 /// have committed a live pool topology hot-reload).
 pub fn trigger_fleet_capability_probe_refresh() {
     NOTIFICATION_SYS_PUBLISHED.notify_one();
+    DIRECTORY_WRITER_PROBE_WAKE.notify_one();
 }
 
 /// Returns whether this node currently holds a valid fleet capability proof for
@@ -2332,6 +2338,7 @@ pub fn new_global_notification_sys(eps: EndpointServerPools) -> BoxFuture<'stati
             // `notify_one` stores a permit, so a probe that checks availability
             // just before this publication still wakes without losing the signal.
             NOTIFICATION_SYS_PUBLISHED.notify_one();
+            DIRECTORY_WRITER_PROBE_WAKE.notify_one();
         }
         Ok(())
     })
@@ -2351,6 +2358,7 @@ pub fn replace_global_notification_sys(
             replace_remote_version_state_probe_topology(fingerprint);
         } else {
             NOTIFICATION_SYS_PUBLISHED.notify_one();
+            DIRECTORY_WRITER_PROBE_WAKE.notify_one();
         }
         next
     })
@@ -2381,15 +2389,16 @@ impl NotificationSys {
     /// response or delay proof publication for normal S3 operations.
     pub async fn run_directory_writer_probe(local_zones: impl Fn() -> Option<[u8; 32]> + Send + Sync) {
         let mut staggered = false;
+        let mut consecutive_degraded: u32 = 0;
         loop {
             let (Some(topology), Some(sys)) = (current_probe_topology(), get_global_notification_sys()) else {
-                sleep(REMOTE_VERSION_STATE_PROBE_BOOTSTRAP_INTERVAL).await;
+                let _ = timeout(REMOTE_VERSION_STATE_PROBE_BOOTSTRAP_INTERVAL, DIRECTORY_WRITER_PROBE_WAKE.notified()).await;
                 continue;
             };
             let n = sys.peer_clients.len();
             if n >= LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD && !staggered {
                 staggered = true;
-                sleep(large_fleet_probe_jitter(15_000)).await;
+                let _ = timeout(large_fleet_probe_jitter(15_000), DIRECTORY_WRITER_PROBE_WAKE.notified()).await;
                 continue;
             }
             let result = if let Some(zones) = local_zones() {
@@ -2413,11 +2422,16 @@ impl NotificationSys {
             if recovered {
                 crate::runtime::directory_recovery::HINTS.signal();
             }
-            if let Some(err) = error {
-                debug!(error = %err, "S3 Express directory writer capability unavailable");
-            }
+            let delay = if let Some(err) = error {
+                consecutive_degraded = consecutive_degraded.saturating_add(1);
+                debug!(error = %err, consecutive_degraded, "S3 Express directory writer capability unavailable");
+                fleet_capability_degraded_retry_delay(n, consecutive_degraded)
+            } else {
+                consecutive_degraded = 0;
+                fleet_capability_probe_interval(n)
+            };
             drop(sys);
-            sleep(fleet_capability_probe_interval(n)).await;
+            let _ = timeout(delay, DIRECTORY_WRITER_PROBE_WAKE.notified()).await;
         }
     }
 
@@ -5524,6 +5538,19 @@ mod tests {
                 writable
             );
         }
+    }
+
+    #[tokio::test]
+    async fn directory_writer_probe_wakes_on_refresh_and_uses_fast_degraded_retry() {
+        // Consume any pre-existing permit first, then confirm trigger_fleet_capability_probe_refresh
+        // wakes DIRECTORY_WRITER_PROBE_WAKE immediately instead of waiting a full 10s-60s interval.
+        let _ = timeout(Duration::from_millis(1), DIRECTORY_WRITER_PROBE_WAKE.notified()).await;
+        trigger_fleet_capability_probe_refresh();
+        timeout(Duration::from_millis(50), DIRECTORY_WRITER_PROBE_WAKE.notified())
+            .await
+            .expect("directory writer probe wake signal must be delivered");
+        assert_eq!(fleet_capability_degraded_retry_delay(7, 1), Duration::from_millis(250));
+        assert_eq!(fleet_capability_degraded_retry_delay(16, 1), Duration::from_secs(2));
     }
 
     #[test]
