@@ -30,12 +30,13 @@ pub(crate) mod request_body {
     pub(crate) use rustfs_s3_types::StdError;
 }
 
-#[cfg(feature = "diagnostic-read-version-caller")]
 pub(crate) mod diagnostic {
+    pub(crate) use crate::storage::storage_api::ecstore_diagnostic::DELETE_TIMING_TARGET;
+    #[cfg(feature = "diagnostic-read-version-caller")]
     pub(crate) use crate::storage::storage_api::ecstore_diagnostic::{
         ReadVersionContextBoundary, ReadVersionEntrySource, with_captured_read_version_context, with_read_version_spawn_context,
     };
-    #[cfg(test)]
+    #[cfg(all(test, feature = "diagnostic-read-version-caller"))]
     pub(crate) use crate::storage::storage_api::ecstore_diagnostic::{
         current_read_version_entry_source, with_read_version_entry,
     };

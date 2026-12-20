@@ -36,6 +36,7 @@ use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{Instrument as _, debug, warn};
 
+const EVENT_LOCK_REFRESH: &str = "lock_refresh";
 const EVENT_DISTRIBUTED_LOCK_CLEANUP: &str = "distributed_lock_cleanup";
 const EVENT_NAMESPACE_LOCK_ACQUIRE: &str = "namespace_lock_acquire";
 const LOG_COMPONENT_LOCK: &str = "lock";
@@ -643,6 +644,7 @@ struct LockHeartbeatConfig {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct LockRefreshStats {
+    started: Option<LockInstant>,
     refreshed: usize,
     not_found: usize,
     refresh_errors: usize,
@@ -732,8 +734,18 @@ impl HeartbeatContext {
 
     fn signal_refresh_quorum_lost(&self, entries: &[HeldLockEntry], absent: &[bool], stats: LockRefreshStats) {
         warn!(
-            resource = %self.config.resource,
-            owner = self.config.owner,
+            event = EVENT_LOCK_REFRESH,
+            component = LOG_COMPONENT_LOCK,
+            subsystem = LOG_SUBSYSTEM_NAMESPACE,
+            state = "quorum_lost",
+            result = "failed",
+            phase = if stats.started.is_some() { "refresh" } else { "lease_check" },
+            ttl_ms = u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX),
+            refresh_elapsed_ms = stats.started.map(|start| u64::try_from(
+                self.runtime.now_instant().saturating_duration_since(start).as_millis()
+            )
+            .unwrap_or(u64::MAX)),
+            absent_votes = absent.iter().filter(|lost| **lost).count(),
             refreshed = stats.refreshed,
             not_found = stats.not_found,
             refresh_errors = stats.refresh_errors,
@@ -901,7 +913,7 @@ impl DistributedLockGuard {
                     track_write_votes,
                     runtime: runtime.clone(),
                 };
-                handle.spawn(Self::run_heartbeat(entries, ctx))
+                handle.spawn(tracing::Instrument::in_current_span(Self::run_heartbeat(entries, ctx)))
             })
         });
         Self {
@@ -1381,7 +1393,10 @@ impl DistributedLockGuard {
                     }
                 }
                 HeartbeatEvent::RefreshTick => {
-                    let mut stats = LockRefreshStats::default();
+                    let mut stats = LockRefreshStats {
+                        started: Some(ctx.runtime.now_instant()),
+                        ..Default::default()
+                    };
                     let mut state_changed = false;
                     let mut pending = FuturesUnordered::new();
                     for (idx, entry) in entries.iter().enumerate() {
