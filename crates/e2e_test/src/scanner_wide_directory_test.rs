@@ -267,7 +267,9 @@ async fn completes_wide_directory_across_multiple_deadlines_under_live_writes() 
         ("RUSTFS_SCANNER_CYCLE", "1"),
         ("RUSTFS_SCANNER_CYCLE_MAX_DURATION_SECS", "2"),
         ("RUSTFS_SCANNER_SPEED", "fastest"),
-        ("RUSTFS_SCANNER_DISK_IO_BUDGET_IOPS", "96"),
+        // Even a full one-second burst plus two seconds of work cannot admit all 512 entries.
+        // Leave room to publish the last checkpoint before the cycle deadline.
+        ("RUSTFS_SCANNER_DISK_IO_BUDGET_IOPS", "160"),
         ("RUSTFS_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC", "off"),
     ];
 
@@ -343,6 +345,9 @@ async fn completes_wide_directory_across_multiple_deadlines_under_live_writes() 
                 snapshot["buckets_usage"].get(LIVE_BUCKET).is_none(),
                 "a sweep bridged by live writes must stay observed, never falsely certified: {snapshot}"
             );
+            assert_eq!(status.metrics.cycle_max_duration_seconds, 2.0, "effective cycle budget");
+            assert!(!status.disk_io_budget.is_empty(), "scanner never admitted disk I/O");
+            assert!(status.disk_io_budget.iter().all(|disk| disk.iops == Some(160)), "effective disk budget");
             break status.metrics.partial_cycles_runtime;
         }
         assert!(
