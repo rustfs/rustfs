@@ -83,8 +83,20 @@ const MAX_DISCOVERY_OBJECTS: usize = 10_000;
 const MAX_DISCOVERY_PAGES: usize = 1024;
 const DISCOVERY_PAGE_SIZE: i32 = 1000;
 
+struct RuntimeExpirationOwner {
+    watcher: Option<JoinHandle<()>>,
+}
+
+impl Drop for RuntimeExpirationOwner {
+    fn drop(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+    }
+}
+
 struct RuntimeExpirationWorker {
-    owners: usize,
+    owners: HashMap<u64, RuntimeExpirationOwner>,
     generation: u64,
     cancel: CancellationToken,
     handle: JoinHandle<()>,
@@ -94,6 +106,7 @@ struct GlobalExpirationWorker {
     worker: Arc<ExpirationWorker>,
     runtime_workers: std::sync::Mutex<HashMap<tokio::runtime::Id, RuntimeExpirationWorker>>,
     next_generation: AtomicU64,
+    next_owner: AtomicU64,
 }
 
 static GLOBAL_EXPIRATION_WORKER: OnceLock<Arc<GlobalExpirationWorker>> = OnceLock::new();
@@ -104,6 +117,7 @@ fn global_expiration_worker_state() -> Arc<GlobalExpirationWorker> {
             worker: Arc::new(ExpirationWorker::new(ExpirationWorkerConfig::default())),
             runtime_workers: std::sync::Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(0),
+            next_owner: AtomicU64::new(0),
         })
     }))
 }
@@ -112,20 +126,85 @@ fn global_expiration_worker() -> Arc<ExpirationWorker> {
     Arc::clone(&global_expiration_worker_state().worker)
 }
 
+fn remove_runtime_owner(entry: &mut RuntimeExpirationWorker, owner_id: u64, abort_watcher: bool) -> bool {
+    let Some(mut owner) = entry.owners.remove(&owner_id) else {
+        return false;
+    };
+    if let Some(watcher) = owner.watcher.take()
+        && abort_watcher
+    {
+        watcher.abort();
+    }
+    true
+}
+
+async fn join_runtime_expiration_worker(handle: JoinHandle<()>) {
+    if let Err(err) = handle.await
+        && !err.is_cancelled()
+    {
+        warn!(
+            event = EVENT_SWIFT_EXPIRATION_WORKER_STATE,
+            component = LOG_COMPONENT_PROTOCOLS,
+            subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
+            result = "join_failed",
+            error = %err,
+            "swift expiration worker state changed"
+        );
+    }
+}
+
+fn spawn_owner_cancellation_watcher(
+    global: Arc<GlobalExpirationWorker>,
+    runtime_id: tokio::runtime::Id,
+    generation: u64,
+    owner_id: u64,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        shutdown.cancelled().await;
+        remove_cancelled_owner(global, runtime_id, generation, owner_id).await;
+    })
+}
+
+async fn remove_cancelled_owner(
+    global: Arc<GlobalExpirationWorker>,
+    runtime_id: tokio::runtime::Id,
+    generation: u64,
+    owner_id: u64,
+) {
+    let cancel = {
+        let mut workers = global.runtime_workers.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(entry) = workers.get_mut(&runtime_id) else {
+            return;
+        };
+        if entry.generation != generation {
+            return;
+        }
+        if !remove_runtime_owner(entry, owner_id, false) || !entry.owners.is_empty() {
+            return;
+        }
+        // Keep the entry until the worker exits (or an explicit stop removes and
+        // joins it) so a concurrent stop can still join the cancelled task.
+        entry.cancel.clone()
+    };
+    cancel.cancel();
+}
+
 /// Per-runtime ownership handle for the process-wide Swift expiration worker.
 ///
-/// Each runtime owns its own worker task. Dropping the handle releases this
-/// runtime's ownership and cancels the task when no owner remains; runtime
-/// teardown also removes the entry through the task's RAII cleanup guard.
+/// Each runtime owns its own worker task. Dropping a handle releases only that
+/// owner's reference and cancels the shared task when no live owner remains;
+/// runtime teardown also removes the entry through the task's RAII cleanup guard.
 pub struct GlobalExpirationWorkerHandle {
     runtime_id: tokio::runtime::Id,
     generation: u64,
+    owner_id: u64,
     active: bool,
 }
 
 impl GlobalExpirationWorkerHandle {
-    /// Release this runtime's ownership and join its worker when this was the
-    /// last owner.
+    /// Release this owner's reference and join the runtime's worker only when
+    /// this was the last active owner.
     pub async fn stop(mut self) {
         self.active = false;
         let task = {
@@ -139,26 +218,15 @@ impl GlobalExpirationWorkerHandle {
             if entry.generation != self.generation {
                 return;
             }
-            entry.owners = entry.owners.saturating_sub(1);
-            if entry.owners > 0 {
+            remove_runtime_owner(entry, self.owner_id, true);
+            if !entry.owners.is_empty() {
                 return;
             }
             workers.remove(&self.runtime_id).map(|entry| (entry.cancel, entry.handle))
         };
         if let Some((cancel, handle)) = task {
             cancel.cancel();
-            if let Err(err) = handle.await
-                && !err.is_cancelled()
-            {
-                warn!(
-                    event = EVENT_SWIFT_EXPIRATION_WORKER_STATE,
-                    component = LOG_COMPONENT_PROTOCOLS,
-                    subsystem = LOG_SUBSYSTEM_SWIFT_EXPIRATION,
-                    result = "join_failed",
-                    error = %err,
-                    "swift expiration worker state changed"
-                );
-            }
+            join_runtime_expiration_worker(handle).await;
         }
     }
 }
@@ -179,8 +247,8 @@ impl Drop for GlobalExpirationWorkerHandle {
         if entry.generation != self.generation {
             return;
         }
-        entry.owners = entry.owners.saturating_sub(1);
-        if entry.owners == 0
+        remove_runtime_owner(entry, self.owner_id, true);
+        if entry.owners.is_empty()
             && let Some(entry) = workers.remove(&self.runtime_id)
         {
             entry.cancel.cancel();
@@ -215,21 +283,28 @@ impl Drop for RuntimeExpirationWorkerCleanup {
 /// objects that already carry `X-Delete-At` after a restart or from another
 /// node.
 ///
-/// The returned RAII handle owns this runtime's reference. Dropping a runtime
-/// tears down its task and clears the registry slot even if the handle was
-/// never stopped, and runtimes do not share a task handle. The task's
-/// cancellation token is a child of `shutdown`, so cancelling the server
-/// context stops cleanup immediately even before shutdown joins the handle.
+/// The returned RAII handle owns one reference for this runtime. Dropping a
+/// runtime tears down its task and clears the registry slot even if the handle
+/// was never stopped, and runtimes do not share a task handle. Each owner's
+/// `shutdown` token cancels only that owner; the shared worker is cancelled
+/// once all active owners have stopped, dropped, or been cancelled.
 pub async fn start_global_expiration_worker(shutdown: CancellationToken) -> GlobalExpirationWorkerHandle {
     let global = global_expiration_worker_state();
     let runtime_id = tokio::runtime::Handle::current().id();
     let mut workers = global.runtime_workers.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(entry) = workers.get_mut(&runtime_id) {
-        if !entry.handle.is_finished() {
-            entry.owners = entry.owners.saturating_add(1);
+        if !entry.cancel.is_cancelled() && !entry.handle.is_finished() {
+            let owner_id = global.next_owner.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            let generation = entry.generation;
+            let watcher =
+                spawn_owner_cancellation_watcher(Arc::clone(&global), runtime_id, generation, owner_id, shutdown.child_token());
+            entry
+                .owners
+                .insert(owner_id, RuntimeExpirationOwner { watcher: Some(watcher) });
             return GlobalExpirationWorkerHandle {
                 runtime_id,
-                generation: entry.generation,
+                generation,
+                owner_id,
                 active: true,
             };
         }
@@ -237,7 +312,10 @@ pub async fn start_global_expiration_worker(shutdown: CancellationToken) -> Glob
     }
 
     let generation = global.next_generation.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-    let cancel = shutdown.child_token();
+    let owner_id = global.next_owner.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    // The shared worker has an independent cancellation token; owner shutdown
+    // tokens are watched per owner and only cancel this token when no owners remain.
+    let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let cleanup = RuntimeExpirationWorkerCleanup { runtime_id, generation };
     let worker = Arc::clone(&global.worker);
@@ -253,10 +331,11 @@ pub async fn start_global_expiration_worker(shutdown: CancellationToken) -> Glob
         )
         .await;
     });
+    let watcher = spawn_owner_cancellation_watcher(Arc::clone(&global), runtime_id, generation, owner_id, shutdown.child_token());
     workers.insert(
         runtime_id,
         RuntimeExpirationWorker {
-            owners: 1,
+            owners: HashMap::from([(owner_id, RuntimeExpirationOwner { watcher: Some(watcher) })]),
             generation,
             cancel,
             handle,
@@ -265,6 +344,7 @@ pub async fn start_global_expiration_worker(shutdown: CancellationToken) -> Glob
     GlobalExpirationWorkerHandle {
         runtime_id,
         generation,
+        owner_id,
         active: true,
     }
 }
@@ -291,15 +371,10 @@ pub async fn untrack_object_expiration(account: &str, container: &str, object: &
 fn global_worker_running_for_current_runtime() -> bool {
     let global = global_expiration_worker_state();
     let runtime_id = tokio::runtime::Handle::current().id();
-    let mut workers = global.runtime_workers.lock().unwrap_or_else(|error| error.into_inner());
-    match workers.get(&runtime_id) {
-        Some(entry) if !entry.handle.is_finished() => true,
-        Some(_) => {
-            workers.remove(&runtime_id);
-            false
-        }
-        None => false,
-    }
+    let workers = global.runtime_workers.lock().unwrap_or_else(|error| error.into_inner());
+    workers
+        .get(&runtime_id)
+        .is_some_and(|entry| !entry.cancel.is_cancelled() && !entry.handle.is_finished())
 }
 
 /// Canonical expiration identity shared by live write tracking and persisted
@@ -2193,6 +2268,47 @@ mod tests {
             );
             stop_global_expiration_worker(second).await;
             assert!(!global_worker_running_for_current_runtime(), "the last owner stops and joins the worker");
+        });
+    }
+
+    #[test]
+    fn test_global_worker_same_runtime_owners_cancel_independently() {
+        let _serial = GLOBAL_WORKER_TEST_LOCK.lock().expect("global worker test lock");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build shared owner runtime");
+        runtime.block_on(async {
+            let ctx1 = CancellationToken::new();
+            let ctx2 = CancellationToken::new();
+            let first = start_global_expiration_worker(ctx1.clone()).await;
+            let second = start_global_expiration_worker(ctx2.clone()).await;
+            assert!(global_worker_running_for_current_runtime());
+
+            ctx1.cancel();
+            stop_global_expiration_worker(first).await;
+            assert!(
+                global_worker_running_for_current_runtime(),
+                "cancelling and stopping one owner must not stop a sibling owner's worker"
+            );
+
+            ctx2.cancel();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while global_worker_running_for_current_runtime() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the last owner's context cancellation must stop the worker");
+
+            let replacement = start_global_expiration_worker(CancellationToken::new()).await;
+            assert!(
+                global_worker_running_for_current_runtime(),
+                "a new owner must start a fresh worker instead of reusing a cancelled entry"
+            );
+            stop_global_expiration_worker(replacement).await;
+            stop_global_expiration_worker(second).await;
+            assert!(!global_worker_running_for_current_runtime());
         });
     }
 
