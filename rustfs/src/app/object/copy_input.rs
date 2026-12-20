@@ -48,10 +48,11 @@ impl CopySourceCondition {
             .transpose()
     }
 
-    pub(crate) fn strong(&self) -> Option<&str> {
+    fn matches(&self, etag: Option<&str>) -> bool {
         match self {
-            Self::Strong(value) => Some(value),
-            Self::Any | Self::Weak => None,
+            Self::Any => true,
+            Self::Strong(value) => etag == Some(value.as_str()),
+            Self::Weak => false,
         }
     }
 }
@@ -110,14 +111,19 @@ impl CopySourceDates {
         etag: Option<&str>,
         last_modified: Option<OffsetDateTime>,
     ) -> bool {
-        let matches = |condition: &CopySourceCondition| condition.strong().is_some_and(|tag| Some(tag) == etag);
-        if if_match.is_some_and(|condition| !matches(condition)) || if_none_match.is_some_and(matches) {
+        if if_match.is_some_and(|condition| !condition.matches(etag))
+            || if_none_match.is_some_and(|condition| condition.matches(etag))
+        {
             return false;
         }
         let Some(last_modified) = last_modified else { return true };
         // HTTP dates have one-second precision. Each ETag condition takes precedence over its paired date.
         let seconds = last_modified.unix_timestamp();
-        (if_none_match.is_some() || self.modified_since.is_none_or(|date| seconds > date))
+        // AWS ignores a future If-Modified-Since date, as it does on reads.
+        let modified_since = self
+            .modified_since
+            .filter(|&date| date <= OffsetDateTime::now_utc().unix_timestamp());
+        (if_none_match.is_some() || modified_since.is_none_or(|date| seconds > date))
             && (if_match.is_some() || self.unmodified_since.is_none_or(|date| seconds <= date))
     }
 }
@@ -204,6 +210,22 @@ mod source_condition_tests {
             let dates = CopySourceDates::new(modified.map(Timestamp::from_secs), unmodified.map(Timestamp::from_secs));
             assert_eq!(dates.permits_copy(None, None, None, Some(stored)), expected);
         }
+    }
+
+    #[test]
+    fn copy_source_wildcard_conditions_match_the_existing_source() {
+        let any = CopySourceCondition::parse("*").expect("wildcard condition");
+        let stored = Some(OffsetDateTime::UNIX_EPOCH);
+        assert!(CopySourceDates::default().permits_copy(Some(&any), None, Some("etag"), stored));
+        assert!(!CopySourceDates::default().permits_copy(None, Some(&any), Some("etag"), stored));
+    }
+
+    #[test]
+    fn copy_source_future_modified_since_is_ignored() {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let future = CopySourceDates::new(Some(Timestamp::from_secs(now + 3600)), None);
+        let stored = Some(OffsetDateTime::from_unix_timestamp(now).expect("current time"));
+        assert!(future.permits_copy(None, None, Some("etag"), stored));
     }
 
     #[test]
