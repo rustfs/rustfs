@@ -38,8 +38,8 @@ impl Scope {
             && self.mode == current.mode
             && self.prefixes == current.prefixes
             && self.progress.started_plan == current.progress.started_plan
-            && ((self.progress == current.progress && self.watch == current.watch)
-                || current.progress.started_plan != current.progress.requested_plan)
+            && self.watch == current.watch
+            && (self.progress == current.progress || current.progress.started_plan != current.progress.requested_plan)
     }
     pub(super) fn new(owner: &DirectoryScope) -> Self {
         let mode = match owner.mode {

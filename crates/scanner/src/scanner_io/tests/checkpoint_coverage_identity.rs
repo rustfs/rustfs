@@ -255,6 +255,411 @@ fn completed_checkpoint_floor_accepts_leader_fenced_and_expanded_baselines() {
     );
 }
 
+#[test]
+fn completed_checkpoint_floor_rejects_omitted_sets_and_pins_downstream_gates() {
+    use rustfs_scanner_metrics::usage_candidate::ScannerUsageCandidateOutcome;
+
+    let plan = DataUsageScanPlanDigest([5; 32]);
+    let coverage = DataUsageScanPlanDigest([6; 32]);
+    let set_0_0 = DataUsageCacheSource::new(0, 0);
+    let set_0_1 = DataUsageCacheSource::new(0, 1);
+    let set_1_0 = DataUsageCacheSource::new(1, 0);
+    let set_1_1 = DataUsageCacheSource::new(1, 1);
+
+    let make_snapshot = |sources: &[DataUsageCacheSource]| -> DataUsageInfo {
+        let mut usage: DataUsageInfo =
+            serde_json::from_slice(&complete_usage_baseline(sources[0], plan, 7, 11)).expect("complete baseline");
+        usage.usage_snapshot_set_states = sources
+            .iter()
+            .map(|source| rustfs_data_usage::DataUsageSnapshotSetState {
+                pool_index: u64::try_from(source.pool_index).expect("pool index"),
+                set_index: u64::try_from(source.set_index).expect("set index"),
+                scanner_cycle: Some(7),
+                scanner_epoch: Some(11),
+                scan_plan_digest: Some(plan.0),
+                complete: true,
+                tombstone: false,
+                observation_only: false,
+                segment_invalidation_proof: None,
+            })
+            .collect();
+        usage
+    };
+
+    // Unchanged 1-pool, 2-set topology: removing either set record from a
+    // previously complete two-set snapshot violates the complete-pool prefix
+    // invariant and must fail closed.
+    let two_set_pool = HashSet::from([set_0_0, set_0_1]);
+    let complete_two_set = make_snapshot(&[set_0_0, set_0_1]);
+    let complete_two_set_bytes = serde_json::to_vec(&complete_two_set).expect("two-set snapshot");
+    assert_eq!(
+        completed_checkpoint_cycle_floor(Some(&complete_two_set_bytes), &two_set_pool, 9, 12),
+        Some(ScannerPublicationFloor::Published(7))
+    );
+    for (label, remaining) in [("missing (0, 1)", set_0_0), ("missing (0, 0)", set_0_1)] {
+        let mut stripped = complete_two_set.clone();
+        stripped.usage_snapshot_set_states.retain(|state| {
+            (state.pool_index, state.set_index)
+                == (
+                    u64::try_from(remaining.pool_index).expect("pool"),
+                    u64::try_from(remaining.set_index).expect("set"),
+                )
+        });
+        let stripped_bytes = serde_json::to_vec(&stripped).expect("stripped two-set snapshot");
+        assert_eq!(
+            completed_checkpoint_cycle_floor(Some(&stripped_bytes), &two_set_pool, 9, 12),
+            None,
+            "unchanged two-set pool snapshot {label} must fail closed"
+        );
+    }
+
+    // 2-pool, 2-set-per-pool topology: a complete pool-0 baseline is accepted,
+    // whereas omitting any set within pool 0 or pool 1 (or omitting pool 0) fails closed.
+    let four_sets = HashSet::from([set_0_0, set_0_1, set_1_0, set_1_1]);
+    assert_eq!(
+        completed_checkpoint_cycle_floor(Some(&complete_two_set_bytes), &four_sets, 9, 12),
+        Some(ScannerPublicationFloor::Published(7)),
+        "complete pre-expansion pool-0 baseline must remain valid after adding pool 1"
+    );
+    for (label, subset) in [
+        ("missing (0, 1) in pre-expansion pool 0", &[set_0_0][..]),
+        ("missing (1, 1) in expanded pool 1", &[set_0_0, set_0_1, set_1_0][..]),
+        ("missing leading pool 0", &[set_1_0, set_1_1][..]),
+    ] {
+        let bytes = serde_json::to_vec(&make_snapshot(subset)).expect("subset snapshot");
+        assert_eq!(
+            completed_checkpoint_cycle_floor(Some(&bytes), &four_sets, 9, 12),
+            None,
+            "{label} must fail closed"
+        );
+    }
+
+    // 2-pool, 1-set-per-pool topology `{(0, 0), (1, 0)}`:
+    // - Removing leading `(0, 0)` fails closed (`None`).
+    // - A valid 1-pool pre-expansion baseline `[(0, 0)]` and a 2-pool snapshot
+    //   with trailing `(1, 0)` removed share the same `DataUsageInfo` set-state
+    //   shape and yield only a numeric cycle floor (`Published(7)`). Pin every
+    //   downstream gate to prove `(1, 0)` can never be skipped or certified
+    //   from that subset baseline.
+    let two_pools = HashSet::from([set_0_0, set_1_0]);
+    let complete_two_pool = make_snapshot(&[set_0_0, set_1_0]);
+    let mut missing_leading = complete_two_pool.clone();
+    missing_leading
+        .usage_snapshot_set_states
+        .retain(|state| state.pool_index == 1);
+    let missing_leading_bytes = serde_json::to_vec(&missing_leading).expect("missing pool 0");
+    assert_eq!(
+        completed_checkpoint_cycle_floor(Some(&missing_leading_bytes), &two_pools, 9, 12),
+        None,
+        "2-pool snapshot with leading pool 0 removed must fail closed"
+    );
+
+    let pre_expansion_bytes = Bytes::from(serde_json::to_vec(&make_snapshot(&[set_0_0])).expect("pre-expansion baseline"));
+    let mut trailing_removed = complete_two_pool;
+    trailing_removed
+        .usage_snapshot_set_states
+        .retain(|state| state.pool_index == 0);
+    let trailing_removed_bytes =
+        Bytes::from(serde_json::to_vec(&trailing_removed).expect("2-pool snapshot missing trailing pool 1"));
+
+    for (label, subset_bytes) in [
+        ("pre-expansion 1-pool baseline", &pre_expansion_bytes),
+        ("2-pool snapshot with trailing pool 1 removed", &trailing_removed_bytes),
+    ] {
+        assert_eq!(
+            completed_checkpoint_cycle_floor(Some(subset_bytes.as_ref()), &two_pools, 9, 11),
+            Some(ScannerPublicationFloor::Published(7)),
+            "{label} provides only the numeric cycle floor"
+        );
+        let rejection = validate_scanner_cache_baseline_plan_digest(ScannerCacheBaselineProof {
+            authoritative_data: Some(subset_bytes),
+            observed_candidate_data: None,
+            expected_sources: &two_pools,
+            leader_epoch: 11,
+            want_cycle: 8,
+            scan_plan_digest: plan,
+        })
+        .expect_err("subset baseline must not authorize scoped-scan source skipping");
+        assert_eq!(rejection.authoritative, ScannerBaselineRejection::SourceCount, "{label}");
+    }
+
+    let bucket = "photos".to_string();
+    let buckets = vec![bucket.clone()];
+    let incarnation = Uuid::from_u128(0x10677);
+    let make_root = |source: DataUsageCacheSource, complete: bool| {
+        let mut root = DataUsageCache {
+            info: DataUsageCacheInfo {
+                name: DATA_USAGE_ROOT.to_string(),
+                next_cycle: 8,
+                leader_epoch: 11,
+                last_update: complete.then_some(SystemTime::UNIX_EPOCH + Duration::from_secs(20)),
+                source: Some(source),
+                snapshot_complete: complete,
+                scan_plan_digest: Some(plan),
+                scan_coverage_digest: Some(coverage),
+                scan_bucket_incarnations: HashMap::from([(bucket.clone(), incarnation)]),
+                scan_bucket_value_origins: if complete {
+                    HashMap::from([(
+                        bucket.clone(),
+                        crate::DataUsageBucketValueOrigin {
+                            epoch: 11,
+                            cycle: 8,
+                            completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
+                            carried: false,
+                        },
+                    )])
+                } else {
+                    HashMap::new()
+                },
+                cache_key_format: DATA_USAGE_CACHE_KEY_FORMAT,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if complete {
+            root.replace(
+                &bucket,
+                DATA_USAGE_ROOT,
+                DataUsageEntry {
+                    objects: 3,
+                    size: 30,
+                    tier_accounting_proof: Some(rustfs_data_usage::TierAccountingProof {
+                        logical_total: 30,
+                        logical_known: 30,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        root
+    };
+
+    let scope = ScannerSnapshotScope {
+        sources: &two_pools,
+        buckets: &buckets,
+        identity: ScannerSnapshotIdentity {
+            cycle: 8,
+            leader_epoch: 11,
+            plan_digest: plan,
+            coverage_digest: coverage,
+            tier_registry_generation: None,
+        },
+    };
+    let pool0_root = make_root(set_0_0, true);
+    assert_eq!(
+        cache::completed_usage_candidate(std::slice::from_ref(&pool0_root), &scope, &[], true, false).err(),
+        Some(ScannerUsageCandidateOutcome::IncompleteSets),
+        "authoritative snapshot aggregation must reject results missing a current source"
+    );
+
+    let baseline_info: DataUsageInfo = serde_json::from_slice(&trailing_removed_bytes).expect("subset baseline info");
+    let completions = HashMap::from([(set_0_0, HashMap::from([(bucket.clone(), incarnation)]))]);
+    let publication_sources = vec![
+        rustfs_data_usage::CertifiedBucketsSource {
+            pool_index: 0,
+            set_index: 0,
+            layout: [1; 32],
+        },
+        rustfs_data_usage::CertifiedBucketsSource {
+            pool_index: 1,
+            set_index: 0,
+            layout: [2; 32],
+        },
+    ];
+    assert!(
+        cache::certified_buckets_candidate(
+            std::slice::from_ref(&pool0_root),
+            &scope,
+            &completions,
+            &HashSet::new(),
+            &baseline_info,
+            cache::CertifiedBucketPublicationScope {
+                sources: publication_sources.clone(),
+                movement_generation: 0,
+            },
+            &[],
+        )
+        .is_none(),
+        "sidecar certification must fail closed when a current source result is missing"
+    );
+    let pool1_incomplete = make_root(set_1_0, false);
+    if let Some(sidecar) = cache::certified_buckets_candidate(
+        &[pool0_root, pool1_incomplete],
+        &scope,
+        &completions,
+        &HashSet::new(),
+        &baseline_info,
+        cache::CertifiedBucketPublicationScope {
+            sources: publication_sources,
+            movement_generation: 0,
+        },
+        &[],
+    ) {
+        assert!(
+            !sidecar.buckets_usage.contains_key(&bucket),
+            "bucket missing completion in source (1, 0) must never be emitted as certified"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn subset_cycle_floor_cannot_skip_or_certify_missing_current_source() {
+    let (_temp_dir, store) = setup_local_scanner_store(2, 1).await;
+    clear_dirty_usage_buckets_for_tests();
+    let cold_bucket = "subset-floor-cold";
+    let dirty_bucket = "subset-floor-dirty";
+    for bucket in [cold_bucket, dirty_bucket] {
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("fixture bucket");
+    }
+    for (pool_idx, key) in [(0, "cold-pool0"), (1, "cold-pool1")] {
+        let mut reader = ScannerPutObjReader::from_vec(vec![7; 16]);
+        store.pools[pool_idx].disk_set[0]
+            .put_object(cold_bucket, key, &mut reader, &ScannerObjectOptions::default())
+            .await
+            .expect("cold pool object");
+    }
+    let mut dirty_reader = ScannerPutObjReader::from_vec(vec![9; 16]);
+    store.pools[0].disk_set[0]
+        .put_object(dirty_bucket, "dirty-pool0", &mut dirty_reader, &ScannerObjectOptions::default())
+        .await
+        .expect("dirty pool0 object");
+    wait_for_namespace_commit_tails(store.as_ref()).await;
+
+    // Produce a genuine complete 2-pool snapshot so its `scan_plan_digest`
+    // matches the live 2-pool topology, then tamper it by stripping source
+    // `(1, 0)` and under-reporting `cold_bucket` without pool 1's object.
+    let (seed_result, seed_usage, _) = run_full_cycle_at_epoch(&store, 7, LEADER_EPOCH, None, None, true).await;
+    assert_eq!(seed_result.status, ScannerCycleStatus::Complete);
+    let mut tampered = seed_usage.expect("seed 2-pool snapshot");
+    assert_eq!(tampered.usage_snapshot_set_states.len(), 2);
+    tampered.usage_snapshot_set_states.retain(|state| state.pool_index == 0);
+    tampered.objects_total_count = 2;
+    tampered.objects_total_size = 32;
+    if let Some(cold_usage) = tampered.buckets_usage.get_mut(cold_bucket) {
+        cold_usage.objects_count = 1;
+        cold_usage.size = 16;
+    }
+    let tampered_bytes = Bytes::from(serde_json::to_vec(&tampered).expect("tampered subset baseline"));
+    let expected_sources = HashSet::from([DataUsageCacheSource::new(0, 0), DataUsageCacheSource::new(1, 0)]);
+    assert_eq!(
+        completed_checkpoint_cycle_floor(Some(tampered_bytes.as_ref()), &expected_sources, 8, LEADER_EPOCH + 1),
+        Some(ScannerPublicationFloor::Published(7)),
+        "trailing-pool omission shares the 1-pool pre-expansion shape for the numeric floor"
+    );
+
+    // Mark only `dirty_bucket` dirty and request a non-full (`requires_full_scan = false`)
+    // cycle under a new leader epoch with `max_objects = Some(1)` so only one
+    // source can walk one object: scoped skipping must be rejected and no
+    // bucket or snapshot may be certified while `(1, 0)` remains unfinished.
+    clear_dirty_usage_buckets_for_tests();
+    record_dirty_usage_bucket(dirty_bucket);
+    let run_with_tampered_baseline = |cycle: u64, leader_epoch: u64, max_objects: Option<u64>| {
+        let store = Arc::clone(&store);
+        let baseline_bytes = tampered_bytes.clone();
+        async move {
+            let ctx = CancellationToken::new();
+            let budget = ScannerCycleBudget::new_with_progress_tracking(
+                &ctx,
+                ScannerCycleBudgetConfig {
+                    max_objects,
+                    ..Default::default()
+                },
+            );
+            budget.use_production_drain_grace_for_tests();
+            let (updates, mut receiver) = mpsc::channel(1);
+            let (scope_tx, scope_rx) = tokio::sync::oneshot::channel();
+            let result = tokio::time::timeout(
+                Duration::from_secs(60),
+                nsscanner_with_storage_status_scoped(
+                    store.as_ref(),
+                    ScannerCycleRequest {
+                        owner_ctx: ctx.clone(),
+                        ctx: budget.token(),
+                        budget: Arc::clone(&budget),
+                        updates,
+                        want_cycle: cycle,
+                        leader_epoch,
+                        scan_mode: HealScanMode::Normal,
+                        scan_scope: ScannerBucketScanScope::default(),
+                        persisted_usage_baseline: Some(baseline_bytes.clone()),
+                        completed_bucket_baseline: Ok(Some(baseline_bytes)),
+                        observed_usage_candidate: None,
+                        requires_full_scan: false,
+                        service_cohort: None,
+                        resolved_scope_observer: Some(scope_tx),
+                        post_walk_hook: None,
+                        post_walk_gate: None,
+                        peer_observations: None,
+                    },
+                ),
+            )
+            .await
+            .expect("cycle within deadline")
+            .expect("cycle succeeds");
+            let resolved_scope = scope_rx.await.expect("resolved scan scope");
+            let snapshot = receiver.recv().await;
+            (result, resolved_scope, snapshot)
+        }
+    };
+
+    let (bounded_result, bounded_scope, bounded_snapshot) = run_with_tampered_baseline(8, LEADER_EPOCH + 1, Some(1)).await;
+    assert!(
+        bounded_scope.selected_buckets_for_tests().is_none(),
+        "subset baseline missing (1, 0) must fall back to a full all-bucket, all-source walk"
+    );
+    assert_eq!(bounded_result.scope_fallback, Some(ScannerScopeFallbackReason::BaselineUnavailable));
+    assert_eq!(bounded_result.status, ScannerCycleStatus::Incomplete);
+    assert!(
+        !bounded_result.certified_bucket_update,
+        "a bucket cannot be certified while current source (1, 0) has not completed"
+    );
+    if let Some(partial) = bounded_snapshot {
+        assert!(
+            !partial.is_complete_bucket_usage_snapshot()
+                || partial.usage_snapshot_partial
+                || partial.usage_snapshot_observational
+        );
+    }
+
+    // Running to completion without any new mutation must retain the dirty hint
+    // from the incomplete cycle, scan `(1, 0)`, recover `cold-pool1` even
+    // though `cold_bucket` was not dirty, and certify only with both sources present.
+    assert!(
+        dirty_usage_buckets_for_tests().contains_key(dirty_bucket),
+        "incomplete cycle must retain dirty responsibility without minting a new mutation"
+    );
+    let (full_result, full_scope, full_snapshot) = run_with_tampered_baseline(9, LEADER_EPOCH + 2, None).await;
+    assert!(full_scope.selected_buckets_for_tests().is_none());
+    assert_eq!(full_result.scope_fallback, Some(ScannerScopeFallbackReason::BaselineUnavailable));
+    assert_eq!(full_result.status, ScannerCycleStatus::Complete);
+    let certified = full_snapshot.expect("complete 2-pool snapshot");
+    let published_sources = certified
+        .usage_snapshot_set_states
+        .iter()
+        .map(|state| (state.pool_index, state.set_index))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(published_sources, BTreeSet::from([(0, 0), (1, 0)]));
+    assert_eq!(certified.objects_total_count, 3);
+    assert_eq!(
+        certified.buckets_usage[cold_bucket].objects_count, 2,
+        "missing source (1, 0) must be walked rather than skipped via the subset baseline"
+    );
+    assert_eq!(
+        certified.buckets_usage[cold_bucket].usage_value_state,
+        Some(rustfs_data_usage::BucketUsageValueState::Certified)
+    );
+    assert_eq!(
+        certified.buckets_usage[dirty_bucket].usage_value_state,
+        Some(rustfs_data_usage::BucketUsageValueState::Certified)
+    );
+    clear_dirty_usage_buckets_for_tests();
+}
+
 async fn put_fixture_object(store: &Arc<ECStore>, bucket: &str, object: &str) {
     let mut reader = ScannerPutObjReader::from_vec(vec![7; 16]);
     store

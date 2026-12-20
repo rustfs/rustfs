@@ -1488,6 +1488,57 @@ async fn parked_directory_listing_reuses_across_mixed_plan_and_refreshes_checkpo
     );
     drop(dir_wrong);
 
+    // Negative fence: a later mixed sweep under a different watch (e.g. after
+    // an earlier sweep parked on this disk and later completed on another disk
+    // without clearing this disk's PARKED entry) must never hijack the stale
+    // PARKED listing or skip its already-acked entries.
+    for (label, cross_watch) in [("different watch_2", Some(watch_2.clone())), ("unwatched None", None)] {
+        let mut repark_for_hijack = cache.clone();
+        repark_for_hijack.info.scan_directory_work.clear();
+        let repark_scope = DirectoryScope::new(&disk, &repark_for_hijack, FolderScanMode::Namespace, None).expect("repark scope");
+        let repark_parent = CancellationToken::new();
+        let repark_budget = ScannerCycleBudget::new_with_progress_tracking(&repark_parent, ScannerCycleBudgetConfig::default());
+        let mut repark_dir = ScannerDirectory::open(path_str, "bucket", Some(repark_scope), repark_budget.clone(), None)
+            .await
+            .expect("repark cycle 1");
+        for _ in 0..4 {
+            assert!(repark_dir.peek_entry().await.expect("peek repark").is_some());
+            repark_dir.accept_entry();
+        }
+        repark_budget.cancel_for_runtime();
+        drop(repark_dir);
+        assert!(is_parked(path_str), "stale watch_1 listing must be parked before {label}");
+
+        let mut cross_mixed = cache.clone();
+        cross_mixed.info.next_cycle = 2;
+        cross_mixed.info.scan_progress = Some(crate::DataUsageScanProgress {
+            started_plan: plan_1,
+            requested_plan: plan_2,
+        });
+        cross_mixed.info.scan_usage_watch = cross_watch;
+        cross_mixed.info.scan_directory_work.clear();
+        cross_mixed.info.scan_resume_after = Some("bucket/0003".to_string());
+        let cross_scope = DirectoryScope::new(&disk, &cross_mixed, FolderScanMode::Namespace, None).expect("cross mixed scope");
+        let cross_parent = CancellationToken::new();
+        let cross_budget = ScannerCycleBudget::new_with_progress_tracking(&cross_parent, ScannerCycleBudgetConfig::default());
+        let mut dir_cross = ScannerDirectory::open(path_str, "bucket", Some(cross_scope), cross_budget, None)
+            .await
+            .expect("open cross-watch mixed");
+        assert!(
+            !dir_cross.continues_stream(),
+            "mixed sweep with {label} must not adopt a stale parked listing from watch_1"
+        );
+        let mut full_entries = 0usize;
+        while dir_cross.peek_entry().await.expect("peek cross-watch mixed").is_some() {
+            dir_cross.accept_entry();
+            full_entries += 1;
+        }
+        assert_eq!(
+            full_entries, 16,
+            "cross-watch mixed sweep ({label}) must read all 16 entries without skipping"
+        );
+    }
+
     // Re-park cycle 1 cleanly before verifying clean -> mixed reuse + recorder scope refresh.
     let mut repark_cache = cache.clone();
     repark_cache.info.scan_directory_work.clear();
@@ -1506,15 +1557,16 @@ async fn parked_directory_listing_reuses_across_mixed_plan_and_refreshes_checkpo
     drop(dir_1b);
     let cp_1b = saved_1b.lock().expect("slot 1b").clone().expect("cycle 1b checkpoint");
 
-    // Cycle 2: mixed coverage (plan_1 -> plan_2, watch=None) must reuse PARKED listing
-    // and refresh recorder.scope so the saved checkpoint is signed with mixed scope.
+    // Cycle 2: mixed coverage (plan_1 -> plan_2, keeping starting watch_1 per
+    // io_cache.rs:1846-1848) must reuse PARKED listing and refresh recorder.scope
+    // so the saved checkpoint is signed with mixed scope under watch_1.
     let mut mixed_cache = cache.clone();
     mixed_cache.info.next_cycle = 2;
     mixed_cache.info.scan_progress = Some(crate::DataUsageScanProgress {
         started_plan: plan_1,
         requested_plan: plan_2,
     });
-    mixed_cache.info.scan_usage_watch = None;
+    mixed_cache.info.scan_usage_watch = Some(watch_1.clone());
     mixed_cache.info.scan_directory_work = vec![cp_1b.clone()];
     let scope_2 = DirectoryScope::new(&disk, &mixed_cache, FolderScanMode::Namespace, None).expect("scope 2");
     let parent_2 = CancellationToken::new();
@@ -1525,7 +1577,7 @@ async fn parked_directory_listing_reuses_across_mixed_plan_and_refreshes_checkpo
         .expect("open cycle 2");
     assert!(
         dir_2.continues_stream(),
-        "clean -> mixed transition with the same started_plan must reuse the parked listing"
+        "clean -> mixed transition with the same started_plan and starting watch must reuse the parked listing"
     );
     for _ in 0..4 {
         assert!(dir_2.peek_entry().await.expect("peek 2").is_some());
@@ -1553,11 +1605,39 @@ async fn parked_directory_listing_reuses_across_mixed_plan_and_refreshes_checkpo
     assert!(!dir_clean.continues_stream(), "a clean sweep must never adopt a parked mixed listing");
     drop(dir_clean);
 
-    // Cycle 3 (cold restore without PARKED): mixed sweep with refreshed watch_2 adopts cp_2
+    // Negative fence (cold restore without PARKED): a mixed sweep with a different
+    // watch_2 must not adopt cp_2 saved under watch_1.
+    let mut cross_cold_cache = mixed_cache.clone();
+    cross_cold_cache.info.next_cycle = 3;
+    cross_cold_cache.info.scan_usage_watch = Some(watch_2);
+    cross_cold_cache.info.scan_directory_work = vec![cp_2.clone()];
+    forget_bucket(&disk, &mixed_cache.info);
+    assert!(!is_parked(path_str));
+    let cross_cold_scope =
+        DirectoryScope::new(&disk, &cross_cold_cache, FolderScanMode::Namespace, None).expect("cross cold scope");
+    let cross_cold_parent = CancellationToken::new();
+    let cross_cold_budget =
+        ScannerCycleBudget::new_with_progress_tracking(&cross_cold_parent, ScannerCycleBudgetConfig::default());
+    let dir_cross_cold = ScannerDirectory::open(
+        path_str,
+        "bucket",
+        Some(cross_cold_scope),
+        cross_cold_budget,
+        Some(Arc::new(std::sync::Mutex::new(Some(cp_2.clone())))),
+    )
+    .await
+    .expect("cold open cross-watch mixed");
+    assert!(
+        !dir_cross_cold.continues_stream(),
+        "cold restore must reject a mixed checkpoint saved under a different usage watch"
+    );
+    drop(dir_cross_cold);
+
+    // Cycle 3 (cold restore without PARKED): mixed sweep keeping starting watch_1 adopts cp_2
     // saved by the reused recorder and finishes the remaining 8 entries without restarting.
     let mut cycle_3_cache = mixed_cache.clone();
     cycle_3_cache.info.next_cycle = 3;
-    cycle_3_cache.info.scan_usage_watch = Some(watch_2);
+    cycle_3_cache.info.scan_usage_watch = Some(watch_1);
     cycle_3_cache.info.scan_directory_work = vec![cp_2.clone()];
     forget_bucket(&disk, &cycle_3_cache.info);
     assert!(!is_parked(path_str));

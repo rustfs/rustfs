@@ -10618,7 +10618,7 @@ mod tests {
 
     #[tokio::test]
     async fn healthy_object_heal_and_empty_delete_recovery_do_not_advance_namespace_generation() {
-        use rustfs_storage_api::HealOperations as _;
+        use crate::storage_api_contracts::heal::HealOperations as _;
         let bucket = "healthy-heal-ns-gen";
         let (_dirs, store, disks) = fixture(bucket).await;
         let object = "fake/0001/chunk";

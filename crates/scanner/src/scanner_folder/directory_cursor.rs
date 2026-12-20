@@ -118,8 +118,8 @@ impl DirectoryScope {
             && self.mode == other.mode
             && self.prefix_scope == other.prefix_scope
             && self.progress.started_plan == other.progress.started_plan
-            && ((self.progress == other.progress && self.watch == other.watch)
-                || other.progress.started_plan != other.progress.requested_plan)
+            && self.watch == other.watch
+            && (self.progress == other.progress || other.progress.started_plan != other.progress.requested_plan)
             && (other.continuing || self.owner == other.owner)
     }
 }

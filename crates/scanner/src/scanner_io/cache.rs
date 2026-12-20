@@ -421,7 +421,15 @@ pub(crate) fn completed_checkpoint_cycle_floor(
             ))
         })
         .collect::<Option<HashSet<_>>>()?;
-    if baseline_sources.is_empty() || !baseline_sources.is_subset(expected_sources) {
+    // Hot pool expansion appends higher-numbered pools without adding or
+    // removing sets inside existing pools; reject baselines missing any set
+    // from `0..=max_baseline_pool`.
+    let max_baseline_pool = baseline_sources.iter().map(|source| source.pool_index).max()?;
+    if !baseline_sources.is_subset(expected_sources)
+        || expected_sources
+            .iter()
+            .any(|source| source.pool_index <= max_baseline_pool && !baseline_sources.contains(source))
+    {
         return None;
     }
     let first_state = usage.usage_snapshot_set_states.first()?;
