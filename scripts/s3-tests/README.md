@@ -279,6 +279,16 @@ lists `NoSuchBucketPolicy` as HTTP 404. The patch checks that response before
 the first PUT and after DELETE. It checks `IsPublic=false` on a stored deny-only
 policy and keeps the existing public and conditional policy checks.
 
+### Bypass-governance cleanup
+
+AWS S3 rejects `x-amz-bypass-governance-retention` on buckets without Object
+Lock, including `DeleteObjects` requests. The upstream `nuke_bucket` cleanup
+fixture sent `BypassGovernanceRetention=True` on its first `DeleteObjects` call
+for every bucket, so setup and teardown of unrelated tests failed once RustFS
+matched the AWS rejection. The patch removes that header from the first cleanup
+call; the existing retry after waiting out object-lock retention still uses it
+for locked objects.
+
 ### Custom Configuration Files
 
 ```bash
