@@ -458,10 +458,11 @@ async fn compare_degraded_legacy_list_parts(
         ] {
             original_files.push((path.clone(), std::fs::read(path)?));
         }
-        if index < 3 {
+        if index < 2 {
             held.push((dirs[0].clone(), dirs[0].with_extension("held-for-mixed-test")));
         }
     }
+    dist.cluster.stop_node(2)?;
     dist.cluster.stop_node(3)?;
     for (original, temporary) in &held {
         std::fs::rename(original, temporary)?;
@@ -491,11 +492,11 @@ async fn compare_degraded_legacy_list_parts(
     for (original, temporary) in &held {
         std::fs::rename(temporary, original)?;
     }
-    // Three online disks retain metadata quorum but have no part directory;
-    // the fourth disk is offline. A legacy empty response is not a proof that
-    // the unavailable participant has no part.
+    // Two online disks retain metadata quorum but have no part directory while
+    // two disks are offline, which could still hold a read quorum of parts.
+    // A legacy empty response is not a proof that the unavailable pair has no part.
     let mut quorum_errors =
-        vec![current.expect_err("current coordinator must not infer empty from missing directories and offline disks")];
+        vec![current.expect_err("current coordinator must not infer empty when two offline disks can hold read quorum")];
     if source.requires_list_parts_read_quorum {
         quorum_errors.push(legacy.expect_err("previous coordinator must require evidence from unavailable disks"));
     } else {
@@ -510,6 +511,43 @@ async fn compare_degraded_legacy_list_parts(
         assert_eq!(error.raw_response().expect("S3 response").status().as_u16(), 503);
         assert_eq!(error.as_service_error().and_then(|error| error.meta().code()), Some("ServiceUnavailable"));
     }
+
+    // With only one of four nodes offline (three disks answering), a fresh 0-part
+    // upload has enough answers to rule out any acknowledged or readable part (#10678).
+    dist.cluster.start_node_from_binary(2, previous).await?;
+    wait_for_upgrade_write_readiness(
+        &[clients[0].clone(), clients[1].clone(), clients[2].clone()],
+        &seed.history_bucket,
+        "mixed-one-node-down-write-ready",
+        CREDENTIAL_TIMEOUT,
+    )
+    .await?;
+    let empty_mpu = clients[1]
+        .create_multipart_upload()
+        .bucket(&seed.history_bucket)
+        .key("degraded-empty-listparts-10678.bin")
+        .send()
+        .await?;
+    let empty_upload_id = empty_mpu.upload_id().ok_or("degraded empty upload ID missing")?.to_owned();
+    let empty_listed = clients[0]
+        .list_parts()
+        .bucket(&seed.history_bucket)
+        .key("degraded-empty-listparts-10678.bin")
+        .upload_id(&empty_upload_id)
+        .send()
+        .await?;
+    assert!(
+        empty_listed.parts().is_empty(),
+        "current coordinator must return 200 empty ListParts with one of four nodes offline (#10678)"
+    );
+    clients[0]
+        .abort_multipart_upload()
+        .bucket(&seed.history_bucket)
+        .key("degraded-empty-listparts-10678.bin")
+        .upload_id(&empty_upload_id)
+        .send()
+        .await?;
+
     dist.cluster.start_node_from_binary(3, previous).await?;
     wait_for_upgrade_write_readiness(&clients, &seed.history_bucket, "mixed-list-restored", CREDENTIAL_TIMEOUT).await?;
     for (path, before) in original_files {
@@ -531,7 +569,7 @@ async fn compare_degraded_legacy_list_parts(
         assert_eq!(listed.parts()[0].e_tag(), Some(seed.multipart_etag.as_str()));
     }
     eprintln!(
-        "MPU mixed degraded: one offline disk, three missing part directories; checked each coordinator against its release contract; original part restored on both"
+        "MPU mixed degraded: two offline disks rejected with 503, single offline disk empty upload returned 200 (#10678); original part restored on both"
     );
     Ok(())
 }

@@ -927,3 +927,14 @@ fn smoke_fuzz_delete_legacy_ambiguous_issue_9669() {
         rustfs_fuzz::fuzz_delete_legacy_ambiguous(&input);
     }
 }
+
+#[test]
+fn smoke_fuzz_multipart_list_parts_quorum_issue_10678() {
+    let committed = committed_corpus("fuzz_multipart_list_parts_quorum");
+    for (_, input) in &committed {
+        rustfs_fuzz::fuzz_multipart_list_parts_quorum(input);
+    }
+    for input in synthetic_corpus(0x1067_8EC2_EC04, 128) {
+        rustfs_fuzz::fuzz_multipart_list_parts_quorum(&input);
+    }
+}
