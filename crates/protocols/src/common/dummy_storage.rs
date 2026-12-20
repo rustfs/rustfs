@@ -553,6 +553,11 @@ impl DummyBackend {
         self.inner.lock().expect("lock").complete_multipart_upload.push_back(Err(err));
     }
 
+    /// Queue an abort_multipart_upload error.
+    pub fn queue_abort_multipart_err(&self, err: DummyError) {
+        self.inner.lock().expect("lock").abort_multipart_upload.push_back(Err(err));
+    }
+
     /// Queue a list_objects_v2 Ok response with no contents and no
     /// common prefixes. The directory-empty validate path treats this
     /// as "directory is empty".
