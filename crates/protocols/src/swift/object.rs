@@ -536,6 +536,56 @@ where
     .await
 }
 
+fn extract_put_metadata(container: &str, headers: &HeaderMap) -> SwiftResult<(HashMap<String, String>, Option<u64>)> {
+    // Extract Swift metadata from X-Object-Meta-* headers
+    let mut user_metadata = swift_user_metadata(headers).unwrap_or_default();
+
+    if let Some(content_type) = headers.get("content-type")
+        && let Ok(ct_str) = content_type.to_str()
+    {
+        user_metadata.insert("content-type".to_string(), ct_str.to_string());
+    }
+
+    let delete_at = super::expiration::extract_expiration(headers)?;
+    if let Some(delete_at) = delete_at {
+        super::expiration::validate_expiration(delete_at)?;
+        user_metadata.insert(SWIFT_DELETE_AT_METADATA.to_string(), delete_at.to_string());
+    }
+
+    if let Some(symlink_target) = super::symlink::extract_symlink_target(headers)? {
+        let target_value = symlink_target.to_header_value(container);
+        user_metadata.insert("x-object-symlink-target".to_string(), target_value.clone());
+        debug!(
+            event = EVENT_SWIFT_OBJECT_STORAGE_STATE,
+            component = LOG_COMPONENT_PROTOCOLS,
+            subsystem = LOG_SUBSYSTEM_SWIFT_OBJECT,
+            state = "symlink_target_recorded",
+            target = %target_value,
+            "swift object storage state changed"
+        );
+    }
+
+    validate_metadata(&user_metadata)?;
+    Ok((user_metadata, delete_at))
+}
+
+/// Validate the request-level fields accepted by object PUT before version
+/// archiving or quota reservation so rejected requests cannot amplify archive
+/// copies. Returns the validated declared Content-Length, if present.
+pub(crate) fn validate_put_request(container: &str, headers: &HeaderMap) -> SwiftResult<Option<u64>> {
+    let _ = extract_put_metadata(container, headers)?;
+    let declared_size = parse_content_length(headers)?;
+    if let Some(size) = declared_size
+        && size > MAX_OBJECT_SIZE_U64
+    {
+        return Err(SwiftError::RequestEntityTooLarge(format!(
+            "Object size {} bytes exceeds maximum of {} bytes",
+            size, MAX_OBJECT_SIZE_U64
+        )));
+    }
+    Ok(declared_size)
+}
+
 /// Upload an object enforcing a custom maximum object size limit (also used by tests).
 #[allow(clippy::too_many_arguments)]
 pub async fn put_object_with_max_size<R>(
@@ -580,42 +630,10 @@ where
     let mapper = ContainerMapper::default();
     let bucket = mapper.swift_to_s3_bucket(container, &project_id);
 
-    // 5. Extract Swift metadata from X-Object-Meta-* headers
-    let mut user_metadata = swift_user_metadata(headers).unwrap_or_default();
+    // 5. Extract and validate Swift metadata, expiration, and symlink headers.
+    let (mut user_metadata, delete_at) = extract_put_metadata(container, headers)?;
 
-    // 6. Extract Content-Type if provided
-    if let Some(content_type) = headers.get("content-type")
-        && let Ok(ct_str) = content_type.to_str()
-    {
-        user_metadata.insert("content-type".to_string(), ct_str.to_string());
-    }
-
-    // 7. Extract and validate expiration headers (X-Delete-At / X-Delete-After)
-    let delete_at = super::expiration::extract_expiration(headers)?;
-    if let Some(delete_at) = delete_at {
-        super::expiration::validate_expiration(delete_at)?;
-        user_metadata.insert(SWIFT_DELETE_AT_METADATA.to_string(), delete_at.to_string());
-    }
-
-    // 8. Extract symlink target if creating a symlink
-    if let Some(symlink_target) = super::symlink::extract_symlink_target(headers)? {
-        // Store the fully qualified target (container/object)
-        let target_value = symlink_target.to_header_value(container);
-        user_metadata.insert("x-object-symlink-target".to_string(), target_value.clone());
-        debug!(
-            event = EVENT_SWIFT_OBJECT_STORAGE_STATE,
-            component = LOG_COMPONENT_PROTOCOLS,
-            subsystem = LOG_SUBSYSTEM_SWIFT_OBJECT,
-            state = "symlink_target_recorded",
-            target = %target_value,
-            "swift object storage state changed"
-        );
-    }
-
-    // 9. Validate metadata limits
-    validate_metadata(&user_metadata)?;
-
-    // 10. Strictly parse Content-Length (None if omitted; invalid/negative rejected)
+    // 6. Strictly parse Content-Length (None if omitted; invalid/negative rejected)
     let declared_size = parse_content_length(headers)?;
     let effective_max = max_object_size.min(MAX_OBJECT_SIZE_U64);
 

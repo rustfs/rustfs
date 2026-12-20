@@ -25,16 +25,20 @@ use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use rustfs_credentials::Credentials;
+use rustfs_data_usage::{BucketUsageInfo, DataUsageInfo};
 use rustfs_keystone::KEYSTONE_CREDENTIALS;
 use rustfs_protocols::swift::container::ContainerMapper;
 use rustfs_protocols::swift::handler::SwiftService;
 use rustfs_protocols::swift::tempurl::TempURL;
-use rustfs_protocols::swift::{MetadataUpdate, account, object, versioning};
+use rustfs_protocols::swift::{MetadataUpdate, account, container, object, versioning};
 use rustfs_s3_types::Body as S3Body;
 use rustfs_test_utils::TestECStoreEnv;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tower::ServiceExt;
+
+mod ecstore_test_compat;
+use ecstore_test_compat::{invalidate_data_usage_snapshot_cache, store_data_usage_in_backend};
 
 type TestHttpBody = UnsyncBoxBody<Bytes, std::io::Error>;
 
@@ -122,8 +126,39 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
         let creds = keystone_credentials(project_id);
         let container = "tempurl";
         let object = "hello.txt";
-        let bucket = ContainerMapper::default().swift_to_s3_bucket(container, project_id);
-        env.make_bucket(&bucket, false).await;
+        let scope_mapper = ContainerMapper::default();
+        let mut scope_buckets = Vec::new();
+        for scope_container in [
+            "tempurl",
+            "secret",
+            "ver-live",
+            "ver-archive",
+            "ver-meta-live",
+            "ver-meta-archive",
+            "ver-quota-live",
+            "ver-quota-archive",
+            "ver-typed-live",
+            "ver-typed-archive",
+        ] {
+            let bucket = scope_mapper.swift_to_s3_bucket(scope_container, project_id);
+            env.make_bucket(&bucket, false).await;
+            scope_buckets.push(bucket);
+        }
+        let mut usage = DataUsageInfo {
+            last_update: Some(SystemTime::now()),
+            usage_snapshot_complete: true,
+            buckets_count: scope_buckets.len() as u64,
+            ..Default::default()
+        };
+        for bucket in &scope_buckets {
+            usage.buckets_usage.insert(bucket.clone(), BucketUsageInfo::default());
+            usage.bucket_sizes.insert(bucket.clone(), 0);
+        }
+        usage.calculate_totals();
+        store_data_usage_in_backend(usage, env.ecstore.clone())
+            .await
+            .expect("seed empty data usage snapshot");
+        invalidate_data_usage_snapshot_cache().await;
 
         let key = "tempurl-secret";
         account::update_account_metadata(
@@ -237,11 +272,6 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "IP-bound TempURL rejects another client IP");
 
-        let scope_mapper = ContainerMapper::default();
-        for container in ["secret", "ver-live", "ver-archive"] {
-            env.make_bucket(&scope_mapper.swift_to_s3_bucket(container, project_id), false)
-                .await;
-        }
         // Seed a secret object in another container plus same-container objects.
         let secret_path = format!("/v1/{account_name}/secret/leak.txt");
         let (status, _, _) = send_swift_request(
@@ -422,6 +452,137 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
         let mut archived = Vec::new();
         reader.stream.read_to_end(&mut archived).await.expect("read archived body");
         assert_eq!(archived, b"v1");
+
+        // A rejected TempURL PUT must not copy the existing object into the
+        // version archive (invalid metadata or over-quota requests).
+        let (status, _, _) = send_swift_request(
+            Method::POST,
+            &format!("/v1/{account_name}/ver-meta-live"),
+            &[("x-versions-location", "ver-meta-archive")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let meta_live_path = format!("/v1/{account_name}/ver-meta-live/obj.txt");
+        let (status, _, _) =
+            send_swift_request(Method::PUT, &meta_live_path, &[("content-length", "2")], b"v1", Some(creds.clone()), None).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let big_metadata = "x".repeat(300);
+        let meta_live_uri = signed_uri(&meta_live_path, key, "PUT", future_expires);
+        let (status, _, _) = send_swift_request(
+            Method::PUT,
+            &meta_live_uri,
+            &[("content-length", "2"), ("x-object-meta-big", big_metadata.as_str())],
+            b"v2",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "oversize metadata must be rejected before archiving");
+        assert!(
+            versioning::list_object_versions(&account_name, "ver-meta-live", "obj.txt", "ver-meta-archive", &creds)
+                .await
+                .expect("list archived versions after rejected metadata PUT")
+                .is_empty(),
+            "rejected metadata PUT must not archive the current version"
+        );
+
+        let (status, _, _) = send_swift_request(
+            Method::POST,
+            &format!("/v1/{account_name}/ver-quota-live"),
+            &[("x-versions-location", "ver-quota-archive")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let quota_live_path = format!("/v1/{account_name}/ver-quota-live/obj.txt");
+        let (status, _, _) = send_swift_request(
+            Method::PUT,
+            &quota_live_path,
+            &[("content-length", "2")],
+            b"v1",
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        container::update_container_metadata(
+            &account_name,
+            "ver-quota-live",
+            &creds,
+            MetadataUpdate::default().set("quota-bytes", "2"),
+        )
+        .await
+        .expect("set quota on versioned live container");
+        let quota_meta = container::get_container_metadata(&account_name, "ver-quota-live", &creds)
+            .await
+            .expect("read quota container metadata");
+        assert_eq!(quota_meta.custom_metadata.get("quota-bytes").map(String::as_str), Some("2"));
+        assert_eq!(quota_meta.bytes_used, 2, "seeded object usage should be reflected");
+        let quota_live_uri = signed_uri(&quota_live_path, key, "PUT", future_expires);
+        let (status, _, _) =
+            send_swift_request(Method::PUT, &quota_live_uri, &[("content-length", "2")], b"v2", None, None).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "over-quota TempURL PUT must be rejected");
+        assert!(
+            versioning::list_object_versions(&account_name, "ver-quota-live", "obj.txt", "ver-quota-archive", &creds)
+                .await
+                .expect("list archived versions after over-quota PUT")
+                .is_empty(),
+            "over-quota TempURL PUT must not archive the current version"
+        );
+
+        // Typed archive errors (e.g. archive quota 413) must propagate instead of 500.
+        let (status, _, _) = send_swift_request(
+            Method::POST,
+            &format!("/v1/{account_name}/ver-typed-live"),
+            &[("x-versions-location", "ver-typed-archive")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let typed_live_path = format!("/v1/{account_name}/ver-typed-live/obj.txt");
+        let (status, _, _) = send_swift_request(
+            Method::PUT,
+            &typed_live_path,
+            &[("content-length", "2")],
+            b"v1",
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        container::update_container_metadata(
+            &account_name,
+            "ver-typed-archive",
+            &creds,
+            MetadataUpdate::default().set("quota-bytes", "1"),
+        )
+        .await
+        .expect("set tight quota on archive container");
+        let (status, _, body) = send_swift_request(
+            Method::PUT,
+            &typed_live_path,
+            &[("content-length", "2")],
+            b"v2",
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "archive quota rejection must remain typed 413: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let (status, _, body) = send_swift_request(Method::GET, &typed_live_path, &[], &[], Some(creds.clone()), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), b"v1", "failed archive must leave the live object unchanged");
     }));
     runtime.block_on(handle).expect("TempURL integration task panicked");
 }

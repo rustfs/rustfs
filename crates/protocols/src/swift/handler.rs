@@ -748,7 +748,7 @@ async fn handle_authenticated_request(
                             .await;
                     }
 
-                    let object_size = object::parse_content_length(&headers)?;
+                    let object_size = object::validate_put_request(&container, &headers)?;
                     let quota_guard =
                         super::quota::reserve_upload_quota(&account, &container, object_size, 1, &credentials).await?;
 
@@ -1461,12 +1461,21 @@ async fn handle_object_put(
         }
     }
 
+    // Validate request fields and reserve quota before archiving so rejected
+    // TempURL PUTs cannot repeatedly copy the existing object into the archive.
+    let object_size = object::validate_put_request(container, headers)?;
+    let quota_guard = super::quota::reserve_upload_quota(account, container, object_size, 1, credentials).await?;
+
     // Archive the current version before overwriting a versioned object, the
     // same way an authenticated object PUT does.
-    if let Some(archive_container) = super::container::get_versions_location(account, container, credentials).await?
-        && object::head_object(account, container, object, credentials).await.is_ok()
-    {
-        super::versioning::archive_current_version(account, container, object, &archive_container, credentials).await?;
+    if let Some(archive_container) = super::container::get_versions_location(account, container, credentials).await? {
+        match object::head_object(account, container, object, credentials).await {
+            Ok(_) => {
+                super::versioning::archive_current_version(account, container, object, &archive_container, credentials).await?;
+            }
+            Err(SwiftError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
     }
 
     // Convert HTTP body to AsyncRead stream using StreamReader
@@ -1485,7 +1494,9 @@ async fn handle_object_put(
     // Add buffering for optimal streaming performance (64KB buffer)
     let buffered_reader = tokio::io::BufReader::with_capacity(65536, reader);
 
-    let etag = object::put_object(account, container, object, credentials, buffered_reader, headers).await?;
+    let etag =
+        object::put_object_with_reservation(account, container, object, credentials, buffered_reader, headers, quota_guard)
+            .await?;
 
     let trans_id = generate_trans_id();
     Response::builder()
