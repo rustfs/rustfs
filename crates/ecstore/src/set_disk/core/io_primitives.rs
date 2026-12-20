@@ -755,6 +755,9 @@ pub(in crate::set_disk) struct BitrotReaderSetup {
     pub(in crate::set_disk) attempted_count: usize,
     pub(in crate::set_disk) ready_count: usize,
     pub(in crate::set_disk) failed_count: usize,
+    // Ok(None) has no source to open. Keep it in the quorum accounting,
+    // without inferring shard damage from a missing reader.
+    pub(in crate::set_disk) shard_open_failed: bool,
     pub(in crate::set_disk) deferred_count: usize,
     /// Every data reader holds its own batch pread permit in the Bytes owner.
     pub(in crate::set_disk) data_shards_budgeted: bool,
@@ -917,6 +920,7 @@ impl BitrotReaderSetup {
             attempted_count: 0,
             ready_count: 0,
             failed_count: 0,
+            shard_open_failed: false,
             deferred_count: 0,
             data_shards_budgeted: false,
         }
@@ -1028,6 +1032,7 @@ impl BitrotReaderSetup {
             }
             Err(e) => {
                 self.readers[idx] = None;
+                self.shard_open_failed |= !matches!(e, DiskError::DiskOngoingReq);
                 self.errors[idx] = Some(e);
                 self.ready[idx] = false;
                 self.failed_count = self.failed_count.saturating_add(1);
@@ -17307,6 +17312,21 @@ mod tests {
             ShardReadCost::Remote
         );
         assert!(local_endpoint_hosts_for_shard_costs().is_empty());
+    }
+
+    #[test]
+    fn bitrot_reader_setup_requires_an_open_error_for_repair() {
+        let mut setup = BitrotReaderSetup::new(4);
+        setup.apply_reader_result(0, Ok(None));
+        setup.apply_reader_result(1, Err(DiskError::DiskOngoingReq));
+        assert_eq!(setup.completed_failed_shards(), 2);
+        assert_eq!(setup.available_shards(), 0);
+        assert!(!setup.shard_open_failed);
+        setup.apply_reader_result(2, Err(DiskError::FileNotFound));
+        assert!(setup.shard_open_failed);
+        setup.apply_reader_result(3, Ok(None));
+        assert!(setup.shard_open_failed);
+        assert_eq!(setup.completed_failed_shards(), 4);
     }
 
     #[test]

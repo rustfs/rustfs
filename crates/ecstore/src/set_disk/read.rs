@@ -1463,7 +1463,9 @@ impl SetDisks {
             }
         };
         let metadata_fanout_complete = metadata_read.is_complete();
-        let metadata_read_needs_repair = !opts.suppress_read_repair && metadata_read.has_disk_error();
+        // Keep the original cache exclusion even when only admission failed.
+        let bypass_error_snapshot = !opts.suppress_read_repair && metadata_read.has_disk_error();
+        let metadata_read_needs_repair = bypass_error_snapshot && metadata_read.has_repair_evidence();
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
         let (mut parts_metadata, mut errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
@@ -1684,6 +1686,7 @@ impl SetDisks {
             snapshot.set_verified_inline_body(verified_inline_body);
             snapshot
         } else if use_metadata_cache
+            && !bypass_error_snapshot
             && (metadata_fanout_complete
                 || condition_stopped
                 || (read_data
@@ -2896,7 +2899,7 @@ impl SetDisks {
                 "Shard availability check"
             );
 
-            if !suppress_read_repair && missing_shards > 0 && available_shards >= erasure.data_shards {
+            if !suppress_read_repair && reader_setup.shard_open_failed && available_shards >= erasure.data_shards {
                 // We have missing shards but enough to read - trigger background heal
                 debug!(
                     bucket,
@@ -3350,8 +3353,7 @@ impl SetDisks {
                     quorum_window_bytes,
                 );
 
-                let missing_shards = reader_setup.completed_failed_shards();
-                if !suppress_read_repair && missing_shards > 0 && available_shards >= erasure.data_shards {
+                if !suppress_read_repair && reader_setup.shard_open_failed && available_shards >= erasure.data_shards {
                     let version_id = fi.version_id.as_ref().map(ToString::to_string);
                     submit_read_repair_heal(
                         bucket,
