@@ -600,6 +600,29 @@ where
         Ok(())
     }
 
+    /// Reject partial writes before dav-server can reinterpret them as a
+    /// whole-object truncated PUT (including `Content-Range: bytes */N`).
+    fn reject_unsupported_partial_write(method: &Method, headers: &HeaderMap) -> Option<Response<WebDavBody>> {
+        let partial_patch = method == Method::PATCH;
+        let ranged_put = method == Method::PUT && headers.contains_key(http::header::CONTENT_RANGE);
+        if !partial_patch && !ranged_put {
+            return None;
+        }
+        warn!(
+            event = EVENT_WEBDAV_REQUEST_VALIDATION_FAILED,
+            component = LOG_COMPONENT_PROTOCOLS,
+            subsystem = LOG_SUBSYSTEM_WEBDAV_SERVER,
+            result = "partial_write_not_supported",
+            method = %method,
+            has_content_range = headers.contains_key(http::header::CONTENT_RANGE),
+            "webdav request validation failed"
+        );
+        Some(error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "Partial and ranged WebDAV writes are not supported",
+        ))
+    }
+
     /// Handle a single WebDAV request
     async fn handle_request(
         req: Request<hyper::body::Incoming>,
@@ -661,6 +684,10 @@ where
             Ok(ctx) => ctx,
             Err(_) => return Ok(unauthorized_response()),
         };
+
+        if let Some(response) = Self::reject_unsupported_partial_write(req.method(), req.headers()) {
+            return Ok(response);
+        }
 
         // Create WebDAV driver with session context
         let driver = WebDavDriver::new(storage, Arc::new(session_context))
@@ -1821,6 +1848,37 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(resp.headers().get(CONNECTION), Some(&HeaderValue::from_static("close")));
         assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[test]
+    fn partial_writes_are_rejected_before_driver() {
+        assert!(
+            WebDavServer::<StubStorage>::reject_unsupported_partial_write(&Method::PUT, &HeaderMap::new()).is_none(),
+            "a whole-object PUT without Content-Range remains allowed"
+        );
+
+        let patch = WebDavServer::<StubStorage>::reject_unsupported_partial_write(&Method::PATCH, &HeaderMap::new());
+        assert_eq!(patch.map(|response| response.status()), Some(StatusCode::NOT_IMPLEMENTED));
+
+        for value in ["bytes 0-4/10", "bytes */10", "bytes */*"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_RANGE,
+                HeaderValue::from_str(value).expect("valid Content-Range test value"),
+            );
+            let response = WebDavServer::<StubStorage>::reject_unsupported_partial_write(&Method::PUT, &headers);
+            assert_eq!(
+                response.map(|response| response.status()),
+                Some(StatusCode::NOT_IMPLEMENTED),
+                "PUT with Content-Range '{value}' must be rejected"
+            );
+        }
+
+        let mut repeated = HeaderMap::new();
+        repeated.append(http::header::CONTENT_RANGE, HeaderValue::from_static("bytes 0-4/10"));
+        repeated.append(http::header::CONTENT_RANGE, HeaderValue::from_static("bytes */10"));
+        let response = WebDavServer::<StubStorage>::reject_unsupported_partial_write(&Method::PUT, &repeated);
+        assert_eq!(response.map(|response| response.status()), Some(StatusCode::NOT_IMPLEMENTED));
     }
 
     #[tokio::test]

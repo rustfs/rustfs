@@ -187,7 +187,7 @@ fn protocol_policy_denials_and_request_conditions() {
             .expect("load user")
             .0
             .expect("user exists");
-        let allow = json!({"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:ListBucket","s3:DeleteBucket","s3:DeleteBucket","s3:AbortMultipartUpload"],
+        let allow = json!({"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:ListBucket","s3:DeleteBucket","s3:DeleteBucket","s3:AbortMultipartUpload","s3:ListBucketMultipartUploads","s3:ListMultipartUploadParts"],
         "Resource":[format!("arn:aws:s3:::{bucket}"),format!("arn:aws:s3:::{bucket}/*")]});
         iam.set_policy(
             "protocol-policy",
@@ -218,6 +218,7 @@ fn protocol_policy_denials_and_request_conditions() {
             for action in [
                 S3Action::GetObject,
                 S3Action::CreateMultipartUpload,
+                S3Action::UploadPart,
                 S3Action::CompleteMultipartUpload,
                 S3Action::AbortMultipartUpload,
             ] {
@@ -225,6 +226,18 @@ fn protocol_policy_denials_and_request_conditions() {
                     .authorize_operation(session, &action, bucket, Some("secret.txt"))
                     .await
                     .expect("IAM allow works, including WebDAV streamed multipart PUT");
+            }
+            for action in [S3Action::ListMultipartUploads, S3Action::ListParts] {
+                assert!(
+                    matches!(
+                        backend
+                            .authorize_operation(session, &action, bucket, Some("secret.txt"))
+                            .await,
+                        Err(AuthorizationError::AccessDenied)
+                    ),
+                    "unsupported multipart action {action:?} must be denied over {:?}",
+                    session.protocol
+                );
             }
             for action in [S3Action::HeadBucket, S3Action::DeleteBucket] {
                 backend
@@ -260,6 +273,7 @@ fn protocol_policy_denials_and_request_conditions() {
                 S3Action::PutObject,
                 S3Action::DeleteObject,
                 S3Action::CreateMultipartUpload,
+                S3Action::UploadPart,
                 S3Action::CompleteMultipartUpload,
                 S3Action::AbortMultipartUpload,
                 S3Action::HeadBucket,
@@ -637,7 +651,7 @@ fn protocol_object_creation_operation_preserves_multipart_staging() {
             .expect("load writer")
             .0
             .expect("writer exists");
-        let sessions: Vec<_> = [Protocol::Ftps, Protocol::Sftp]
+        let sessions: Vec<_> = [Protocol::Ftps, Protocol::WebDav, Protocol::Sftp]
             .into_iter()
             .map(|protocol| {
                 SessionContext::new(
@@ -694,7 +708,7 @@ fn protocol_object_creation_operation_preserves_multipart_staging() {
                         (S3Action::PutObject, true),
                         (S3Action::CopyObject, true),
                     ] {
-                        if session.protocol == Protocol::Ftps && action == S3Action::CopyObject {
+                        if matches!(session.protocol, Protocol::Ftps | Protocol::WebDav) && action == S3Action::CopyObject {
                             continue;
                         }
                         let result = backend.authorize_operation(session, &action, bucket, Some("key")).await;
