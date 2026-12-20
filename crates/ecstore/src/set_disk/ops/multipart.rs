@@ -6586,6 +6586,7 @@ impl SetDisks {
                 }));
             }
         }
+        require_composite_part_checksums(checksum_type, &uploaded_parts)?;
 
         for (i, part) in object_parts.iter().enumerate() {
             if let Some(err) = &part.error {
@@ -7960,6 +7961,32 @@ fn initial_multipart_source_observations(selected: &FileInfo, observations: &[Fi
 
 /// Check the selected publication, never the current head or a minority replica.
 /// Part digests are packed by manifest position, not by the original part number.
+fn require_composite_part_checksums(checksum_type: rustfs_rio::ChecksumType, parts: &[CompletePart]) -> Result<()> {
+    let base = checksum_type.base();
+    if !matches!(
+        base,
+        rustfs_rio::ChecksumType::CRC32
+            | rustfs_rio::ChecksumType::CRC32C
+            | rustfs_rio::ChecksumType::SHA1
+            | rustfs_rio::ChecksumType::SHA256
+    ) || checksum_type.full_object_requested()
+    {
+        return Ok(());
+    }
+    let missing = parts.iter().find(|part| match complete_part_checksum(part, checksum_type) {
+        Some(Some(value)) => value.trim().is_empty(),
+        Some(None) => true,
+        None => false,
+    });
+    if let Some(part) = missing {
+        return Err(Error::other(crate::error::MultipartCompletionPartChecksumMissing {
+            algorithm: base.to_string().to_ascii_lowercase(),
+            part: part.part_num,
+        }));
+    }
+    Ok(())
+}
+
 fn check_replayed_checksums(info: &ObjectInfo, parts: &[CompletePart], opts: &ObjectOptions) -> Result<()> {
     let Some(record) = info.checksum.as_deref() else {
         return Ok(());
@@ -7976,6 +8003,12 @@ fn check_replayed_checksums(info: &ObjectInfo, parts: &[CompletePart], opts: &Ob
         .is_some_and(|requested| requested != kind)
     {
         return Err(Error::MultipartCompletionMismatch("x-amz-checksum-type"));
+    }
+    if kind == "COMPOSITE" {
+        for algorithm in sums.keys() {
+            let checksum_type = rustfs_rio::ChecksumType::from_string_with_obj_type(algorithm, kind);
+            require_composite_part_checksums(checksum_type, parts)?;
+        }
     }
     if let Some(want) = opts.want_checksum.as_ref().filter(|sum| !sum.encoded.is_empty()) {
         let algorithm = want.checksum_type.to_string();

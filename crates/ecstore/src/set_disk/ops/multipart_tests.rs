@@ -14050,3 +14050,30 @@ async fn complete_multipart_upload_returns_checksum_mismatch_for_full_object_and
         .expect("unconfigured upload with empty-buffer CRC32 should preserve legacy compatibility");
     assert_eq!(completed_plain.size, i64::try_from(payload.len()).expect("test payload length fits i64"));
 }
+
+#[test]
+fn composite_completion_requires_each_part_checksum_but_full_object_does_not() {
+    let parts = [
+        CompletePart {
+            part_num: 1,
+            checksum_crc32: Some("AAAAAA==".to_owned()),
+            ..Default::default()
+        },
+        CompletePart {
+            part_num: 2,
+            ..Default::default()
+        },
+    ];
+    let err = require_composite_part_checksums(rustfs_rio::ChecksumType::CRC32, &parts)
+        .expect_err("composite completion with a missing part checksum must fail");
+    assert!(
+        err.to_string().contains("It was missing for part 2 in the request."),
+        "unexpected error: {err}"
+    );
+
+    let full_object = rustfs_rio::ChecksumType::from_string_with_obj_type("CRC32", "FULL_OBJECT");
+    require_composite_part_checksums(full_object, &parts)
+        .expect("FULL_OBJECT uploads do not require per-part completion checksums");
+    require_composite_part_checksums(rustfs_rio::ChecksumType::CRC64_NVME, &parts)
+        .expect("CRC64NVME uploads are full-object and do not require per-part completion checksums");
+}

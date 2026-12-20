@@ -644,6 +644,19 @@ fn gateway_completion_requires_declared_part_checksums() {
             )
         );
         complete(Some(crc)).await.expect("per-part checksum completes the upload");
+        let err = complete(None)
+            .await
+            .expect_err("replayed completion without part checksums must fail");
+        assert_eq!(err.code(), Some("InvalidRequest"));
+        assert_eq!(
+            err.message(),
+            Some(
+                "The upload was created using a crc32 checksum. The complete request must include the checksum for each part. It was missing for part 1 in the request."
+            )
+        );
+        complete(Some(crc))
+            .await
+            .expect("replayed completion with per-part checksum succeeds");
     });
 }
 

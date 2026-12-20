@@ -279,6 +279,16 @@ lists `NoSuchBucketPolicy` as HTTP 404. The patch checks that response before
 the first PUT and after DELETE. It checks `IsPublic=false` on a stored deny-only
 policy and keeps the existing public and conditional policy checks.
 
+### Composite multipart checksum completion
+
+AWS S3 requires `CompleteMultipartUpload` to echo each part's checksum for
+`COMPOSITE` checksummed multipart uploads. The upstream `_multipart_upload_checksum`
+helper uploads each part with `ChecksumAlgorithm='SHA256'` but omits the returned
+`ChecksumSHA256` from the completion part list. The patch adds the returned part
+checksum to each completion entry so the gated
+`test_get_multipart_checksum_object_attributes` exercises the AWS completion
+contract.
+
 ### Custom Configuration Files
 
 ```bash
