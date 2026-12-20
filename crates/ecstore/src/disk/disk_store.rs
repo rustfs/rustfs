@@ -3230,7 +3230,14 @@ impl LocalDiskWrapper {
             || {
                 async {
                     self.disk
-                        .try_publish_prepared_delete_local_with_budget(volume, object, transaction, namespace_owner, work_budget)
+                        .try_publish_prepared_delete_local_with_budget(
+                            volume,
+                            object,
+                            transaction,
+                            namespace_owner,
+                            work_budget,
+                            1,
+                        )
                         .await
                 }
                 .boxed()

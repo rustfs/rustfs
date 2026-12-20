@@ -1869,12 +1869,24 @@ pub fn decode_delete_recovery_payload<T: serde::de::DeserializeOwned>(payload: &
 pub fn canonical_recover_delete_transaction_request_body(
     request: &proto_gen::node_service::RecoverDeleteTransactionRequest,
 ) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-recover-delete-transaction-request-v1\0");
+    let mut out = Vec::with_capacity(request.operation.len().saturating_add(128));
+    write_canonical_recover_delete_transaction_request_body(request, &mut out)?;
+    Ok(out)
+}
+
+/// Streams the v1 delete-recovery authentication body without copying the operation.
+///
+/// # Errors
+/// Returns an error if a field length cannot be represented as a u64.
+pub fn write_canonical_recover_delete_transaction_request_body<S: CanonicalBodySink>(
+    request: &proto_gen::node_service::RecoverDeleteTransactionRequest,
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-recover-delete-transaction-request-v1\0", sink);
     body.push_str(&request.disk)?;
     body.push_str(&request.volume)?;
     body.push_u32(request.protocol_version);
-    body.push_bytes(&request.operation)?;
-    Ok(body.finish())
+    body.push_bytes(&request.operation)
 }
 
 pub fn canonical_settle_part_transaction_request_body(
@@ -1993,6 +2005,12 @@ mod disk_mutation_canonical_tests {
             operation: vec![0x80].into(),
         };
         let mut bodies = vec![canonical_recover_delete_transaction_request_body(&request).expect("canonical body")];
+        let expected = b"rustfs-recover-delete-transaction-request-v1\0\
+            \x00\x00\x00\x00\x00\x00\x00\x04disk\
+            \x00\x00\x00\x00\x00\x00\x00\x06volume\
+            \x00\x00\x00\x01\
+            \x00\x00\x00\x00\x00\x00\x00\x01\x80";
+        assert_eq!(bodies[0].as_slice(), expected);
         for mutate in [
             |r: &mut proto_gen::node_service::RecoverDeleteTransactionRequest| r.disk = "other".into(),
             |r: &mut proto_gen::node_service::RecoverDeleteTransactionRequest| r.volume = "other".into(),

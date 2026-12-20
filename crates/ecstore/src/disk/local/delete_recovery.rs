@@ -3912,7 +3912,7 @@ impl LocalDisk {
         transaction: Uuid,
         owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Option<()>> {
-        self.try_fused_recoverable_delete_version_with_paths(volume, object, fi, opts, transaction, owner, None)
+        self.try_fused_recoverable_delete_version_with_paths(volume, object, fi, opts, transaction, owner, None, 1)
             .await
     }
 
@@ -3926,6 +3926,7 @@ impl LocalDisk {
         transaction: Uuid,
         owner: Option<Arc<dyn Send + Sync>>,
         prevalidated_paths: Option<PrevalidatedDeleteContext>,
+        batch_width: usize,
     ) -> Result<Option<()>> {
         if !opts.recoverable_delete
             || (fi.data_dir.is_some()
@@ -4200,7 +4201,9 @@ impl LocalDisk {
                             };
                             match log.log_intent(&intent, &metadata_lock)? {
                                 Some(lsn) => {
-                                    log.wait(lsn)?;
+                                    // Independent preparations may share the sync. Each key still
+                                    // waits for its own durable INTENT before changing the namespace.
+                                    log.wait_for_batch(lsn, batch_width)?;
                                     Some((log, object_dir))
                                 }
                                 None => None,
@@ -4452,7 +4455,7 @@ impl LocalDisk {
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Option<(DeleteRecoveryJournal, bool, bool)>> {
         Ok(self
-            .try_publish_prepared_delete_local_with_budget(volume, object, transaction, namespace_owner, None)
+            .try_publish_prepared_delete_local_with_budget(volume, object, transaction, namespace_owner, None, 1)
             .await?
             .map(|(journal, sole, satisfied, _state)| (journal, sole, satisfied)))
     }
@@ -4464,15 +4467,15 @@ impl LocalDisk {
         transaction: Uuid,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
         work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+        batch_width: usize,
     ) -> Result<Option<(DeleteRecoveryJournal, bool, bool, Option<LocalPublishedDeleteState>)>> {
         let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
         if transaction.is_nil() {
             return Err(DiskError::InvalidPath);
         }
+        let tx_name = transaction.to_string();
         let rollback_open_path = if volume != RUSTFS_META_MULTIPART_BUCKET {
-            self.io_get_object_open_path(volume, object)
-                .ok()
-                .map(|p| p.join(transaction.to_string()))
+            self.io_get_object_open_path(volume, object).ok().map(|p| p.join(&tx_name))
         } else {
             None
         };
@@ -4523,7 +4526,7 @@ impl LocalDisk {
         .await?;
         let volume_guard = volume_lock.clone().read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
-        let rollback = root.join(transaction.to_string());
+        let rollback = root.join(tx_name);
         let receipt_path = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
         let sync = effective_durability(volume).syncs_recovery_protocol_state();
         let receipt_namespace_lock = os::lookup_namespace_mutation_lock(&receipt_path);
@@ -4624,7 +4627,7 @@ impl LocalDisk {
                         // The receipt's barrier: COMMIT is durable before the
                         // disk reports the receipt as published.
                         match log.log_commit(transaction, &relative)? {
-                            Some(lsn) => log.wait(lsn)?,
+                            Some(lsn) => log.wait_for_batch(lsn, batch_width)?,
                             None => os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref())?,
                         }
                     }
@@ -4778,14 +4781,13 @@ impl LocalDisk {
         if transaction.is_nil() {
             return Err(DiskError::InvalidPath);
         }
+        let tx_name = transaction.to_string();
         let direct_entry = published_state.as_mut().and_then(|s| s.entry.take());
         let cached_published = match direct_entry {
             Some(entry) => Some(entry),
             None => {
                 let rollback_open_path = if volume != RUSTFS_META_MULTIPART_BUCKET {
-                    self.io_get_object_open_path(volume, object)
-                        .ok()
-                        .map(|p| p.join(transaction.to_string()))
+                    self.io_get_object_open_path(volume, object).ok().map(|p| p.join(&tx_name))
                 } else {
                     None
                 };
@@ -4851,7 +4853,7 @@ impl LocalDisk {
                 .await?;
         let volume_guard = volume_lock.read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
-        let rollback = root.join(transaction.to_string());
+        let rollback = root.join(&tx_name);
         let receipt_path = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
         let sync = effective_durability(volume).syncs_recovery_protocol_state();
         // A committed logged delete needs no cleanup barriers: until the
@@ -4882,7 +4884,11 @@ impl LocalDisk {
             claims.push(claim);
         }
 
-        let data_dirs = journal.data_dirs.clone();
+        let data_dirs = if cached_had_old_data_dir == Some(false) {
+            Vec::new()
+        } else {
+            journal.data_dirs.clone()
+        };
         let has_original = journal.original_digest.is_some();
         let has_target = journal.target_digest.is_some();
         let journal_for_receipt = cached_journal_raw.is_none().then(|| journal.clone());
@@ -4891,16 +4897,6 @@ impl LocalDisk {
         let lease =
             os::acquire_namespace_mutation_lease_with_lock_and_queue(&receipt_namespace_lock, self.blocking_queue.clone(), owner)
                 .await;
-        let prune_paths: Vec<_> = if has_target {
-            vec![rollback.clone()]
-        } else {
-            rollback
-                .ancestors()
-                .take_while(|dir| *dir != bucket_path.as_path() && dir.starts_with(&bucket_path))
-                .map(Path::to_path_buf)
-                .collect()
-        };
-
         let reserve = self.delete_reserve.clone();
         let publication_root = self.publication_root.clone();
         let res = os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<()> {
@@ -4929,7 +4925,7 @@ impl LocalDisk {
             };
             let mut had_physical_data_dirs = false;
             let fast_cleanup = cached_journal_raw.is_some();
-            if cached_had_old_data_dir != Some(false) {
+            if !data_dirs.is_empty() {
                 let committed = format!("{DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
                 let recovery_committed = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
                 let reserved = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
@@ -5080,11 +5076,14 @@ impl LocalDisk {
                 }
                 return Err(err);
             }
-            let tx_name = transaction.to_string();
-            for (idx, dir_path) in prune_paths.iter().enumerate() {
+            // Walk borrowed paths only as far as the first nonempty prefix.
+            for dir_path in rollback
+                .ancestors()
+                .take_while(|dir| *dir != bucket_path.as_path() && dir.starts_with(&bucket_path))
+            {
                 #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                 os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, dir_path);
-                let rmdir_res = if idx == 0 && *dir_path == rollback {
+                let rmdir_res = if dir_path == rollback {
                     let r = rmdir_child_dir(file_path_dir.as_deref(), &tx_name, dir_path);
                     drop(file_path_dir.take());
                     r
@@ -5098,10 +5097,13 @@ impl LocalDisk {
                     }
                     if !is_benign_object_rmdir_error(&err) {
                         return Err(std::io::Error::other(FileAccessDeniedWithContext {
-                            path: dir_path.clone(),
+                            path: dir_path.to_path_buf(),
                             source: err,
                         }));
                     }
+                }
+                if has_target {
+                    break;
                 }
             }
             // A cancelled async waiter cannot strand the completed cleanup
@@ -5156,6 +5158,7 @@ impl LocalDisk {
                             item.transaction,
                             namespace_owner,
                             work_budget,
+                            concurrency.min(items.len()),
                         )
                         .await;
                     (idx, res)
@@ -5174,6 +5177,7 @@ impl LocalDisk {
                         item.transaction,
                         namespace_owner.clone(),
                         work_budget.clone(),
+                        1,
                     )
                     .await;
                 sequential.push((idx, res));
@@ -10936,6 +10940,55 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn delete_log_independent_batch_prepares_both_keys_in_one_durable_extent() {
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        let (temp, mut disk, _, original) = fixture().await;
+        // The test deadline is shorter than the collection timeout. Only the
+        // actual two-key width can close this group without waiting for a timer.
+        disk.delete_log =
+            super::super::delete_log::DeleteLog::open_with(disk.io_root(), true, 1 << 20, Duration::from_secs(10), None)
+                .expect("open delete log");
+        let second = temp.path().join("recovery/second");
+        fs::create_dir(&second).await.expect("second key");
+        fs::write(second.join(STORAGE_FORMAT_FILE), original)
+            .await
+            .expect("second metadata");
+        let transaction = Uuid::new_v4();
+        let keys = ["object", "second"];
+        let groups = keys
+            .into_iter()
+            .map(|name| FileInfoVersions {
+                name: name.to_owned(),
+                versions: vec![FileInfo {
+                    name: name.to_owned(),
+                    ..request()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let options = DeleteOptions {
+            recoverable_delete: true,
+            old_data_dir: Some(transaction),
+            ..Default::default()
+        };
+        let errors = tokio::time::timeout(
+            Duration::from_secs(5),
+            disk.delete_versions_with_namespace_owner("recovery", groups, options, None),
+        )
+        .await
+        .expect("both intents close the group");
+        assert_eq!(errors, vec![None, None]);
+        let log = disk.delete_log.as_ref().expect("enabled log");
+        assert_eq!(log.syncs_for_test(), 2, "one record and one extent sync");
+        for key in keys {
+            let relative = Path::new("recovery").join(key);
+            assert_eq!(log.state(transaction, &relative), Some(false));
+            assert!(!temp.path().join(relative).join(STORAGE_FORMAT_FILE).exists());
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn delete_log_replay_waits_for_disk_slot_validation() {
@@ -12310,7 +12363,7 @@ mod tests {
             Some(())
         );
         let (journal1, sole1, satisfied1, state1) = disk
-            .try_publish_prepared_delete_local_with_budget("recovery", "object", tx1, None, None)
+            .try_publish_prepared_delete_local_with_budget("recovery", "object", tx1, None, None, 1)
             .await
             .expect("publish tx1")
             .expect("tx1 satisfied");
@@ -12349,7 +12402,7 @@ mod tests {
             Some(())
         );
         let (journal2, sole2, satisfied2, state2) = disk
-            .try_publish_prepared_delete_local_with_budget("recovery", "object", tx2, None, None)
+            .try_publish_prepared_delete_local_with_budget("recovery", "object", tx2, None, None, 1)
             .await
             .expect("publish tx2")
             .expect("tx2 satisfied");
@@ -12391,7 +12444,12 @@ mod tests {
             ..Default::default()
         };
         let tx = Uuid::new_v4();
-        let keys = ["batch/k0", "batch/k1", "batch/k2", "batch/k3"];
+        let keys = ["batch/empty/k0", "batch/keep/k1", "batch/keep/k2", "batch/empty/k3"];
+        let sibling = disk.io_get_object_path("recovery", "batch/keep/live").expect("live sibling");
+        fs::create_dir_all(&sibling).await.expect("create live sibling");
+        fs::write(sibling.join(STORAGE_FORMAT_FILE), &bytes)
+            .await
+            .expect("seed live sibling");
         let mut groups = Vec::new();
         for key in keys {
             let root = disk.io_get_object_path("recovery", key).expect("object path");
@@ -12458,6 +12516,9 @@ mod tests {
             .expect("batch finalize");
         assert!(!fin_outcome.work_limit_exceeded);
         assert_eq!(fin_outcome.results, vec![true; keys.len()]);
+        let empty_prefix = disk.io_get_object_path("recovery", "batch/empty").expect("pruned prefix");
+        assert!(!fs::try_exists(empty_prefix).await.expect("inspect empty prefix"));
+        assert_eq!(fs::read(sibling.join(STORAGE_FORMAT_FILE)).await.expect("read live sibling"), bytes);
 
         // Verify uncached directory scan enforces DeleteRecoveryWorkBudget and sets work_limit_exceeded.
         let uncached_key = "batch/uncached";
