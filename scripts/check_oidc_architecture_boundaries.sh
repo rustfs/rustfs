@@ -34,6 +34,7 @@ removed_modules = (
     "crates/iam/src/federation/oidc",
 )
 admin_config_service = "rustfs/src/admin/service/oidc_config.rs"
+admin_config_transaction = "rustfs/src/admin/service/config_transaction.rs"
 site_replication_handler = "rustfs/src/admin/handlers/site_replication.rs"
 admin_oidc_handler = "rustfs/src/admin/handlers/oidc.rs"
 admin_idp_compat_handler = "rustfs/src/admin/handlers/idp_compat.rs"
@@ -256,9 +257,16 @@ def source_findings(path, source):
         for operation in ("list_config", "upsert_config", "delete_config", "validate_config"):
             if not re.search(rf"pub\(crate\)\s+async\s+fn\s+{operation}\s*\(", code):
                 findings.append(("oidc-admin-config-owner", path, 1))
+        if not re.search(r"\bupdate_server_config_with_history\s*\(", code):
+            findings.append(("oidc-admin-config-owner", path, 1))
+    if path == admin_config_transaction:
         for storage_operation in ("read_admin_server_config_snapshot", "save_admin_server_config_snapshot"):
             if not re.search(rf"\b{storage_operation}\s*\(", code):
                 findings.append(("oidc-admin-config-owner", path, 1))
+        findings += find_matches(
+            "oidc-admin-service-layer", path, code,
+            r"\badmin::handlers\b|\buse\s+super::handlers\b",
+        )
     if path == site_replication_handler:
         findings += find_matches(
             "oidc-site-replication-consumer", path, code,
