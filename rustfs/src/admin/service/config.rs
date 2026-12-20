@@ -788,16 +788,17 @@ where
     })?
 }
 
-pub(crate) fn publish_latest_runtime_config_snapshot(sub_system: &str) -> BoxFuture<'static, S3Result<()>> {
+pub(crate) fn publish_latest_runtime_config_snapshot_for_context(
+    context: Option<&AppContext>,
+    sub_system: &str,
+) -> BoxFuture<'static, S3Result<()>> {
+    let context = context.cloned();
     let sub_system = sub_system.to_owned();
     async move {
-        let context = current_app_context();
         with_runtime_config_reload_lock(async move {
-            publish_latest_runtime_config_snapshot_under_reload_lock_for_context(
-                context.as_deref(),
-                Some(&sub_system),
-                |_| async { Ok(()) },
-            )
+            publish_latest_runtime_config_snapshot_under_reload_lock_for_context(context.as_ref(), Some(&sub_system), |_| async {
+                Ok(())
+            })
             .await
         })
         .await

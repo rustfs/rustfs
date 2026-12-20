@@ -49,7 +49,9 @@ pub(crate) fn save_server_config_history<'a>(
 }
 
 pub(crate) fn encode_config_history_recovery(config: &ServerConfig) -> Vec<u8> {
-    let rendered = render_full_config(config, false);
+    // Recovery snapshots must reproduce the exact enabled state; the display
+    // renderer omits enable="on", which would leave restored providers disabled.
+    let rendered = render_full_config_with_enable_on(config, false, true);
     let mut snapshot = Vec::with_capacity(CONFIG_HISTORY_SNAPSHOT_HEADER.len() + 1 + rendered.len());
     snapshot.extend_from_slice(CONFIG_HISTORY_SNAPSHOT_HEADER.as_bytes());
     snapshot.push(b'\n');
@@ -238,11 +240,12 @@ pub(crate) fn render_entry_value(entry: &KV, redact_secrets: bool) -> String {
     }
 }
 
-fn should_render_config_entry(entry: &KV) -> bool {
+fn should_render_config_entry(entry: &KV, include_enable_on: bool) -> bool {
     if entry.hidden_if_empty && entry.value.trim().is_empty() {
         return false;
     }
-    if entry.key == ENABLE_KEY
+    if !include_enable_on
+        && entry.key == ENABLE_KEY
         && entry
             .value
             .parse::<EnableState>()
@@ -261,9 +264,19 @@ pub(crate) fn sorted_kv_entries(kvs: &KVS) -> Vec<&KV> {
 }
 
 pub(crate) fn render_scope_line(sub_system: &str, target: &str, kvs: &KVS, redact_secrets: bool) -> Option<String> {
+    render_scope_line_with_options(sub_system, target, kvs, redact_secrets, false)
+}
+
+fn render_scope_line_with_options(
+    sub_system: &str,
+    target: &str,
+    kvs: &KVS,
+    redact_secrets: bool,
+    include_enable_on: bool,
+) -> Option<String> {
     let entries = sorted_kv_entries(kvs)
         .into_iter()
-        .filter(|entry| should_render_config_entry(entry))
+        .filter(|entry| should_render_config_entry(entry, include_enable_on))
         .collect::<Vec<_>>();
     if entries.is_empty() {
         return None;
@@ -278,6 +291,10 @@ pub(crate) fn render_scope_line(sub_system: &str, target: &str, kvs: &KVS, redac
 }
 
 pub(crate) fn render_full_config(config: &ServerConfig, redact_secrets: bool) -> Vec<u8> {
+    render_full_config_with_enable_on(config, redact_secrets, false)
+}
+
+fn render_full_config_with_enable_on(config: &ServerConfig, redact_secrets: bool, include_enable_on: bool) -> Vec<u8> {
     let mut subsystems = config.0.iter().collect::<Vec<_>>();
     subsystems.sort_by_key(|(lhs, _)| *lhs);
 
@@ -287,7 +304,7 @@ pub(crate) fn render_full_config(config: &ServerConfig, redact_secrets: bool) ->
         sorted_targets.sort_by_key(|(lhs, _)| *lhs);
 
         for (target, kvs) in sorted_targets {
-            if let Some(line) = render_scope_line(sub_system, target, kvs, redact_secrets) {
+            if let Some(line) = render_scope_line_with_options(sub_system, target, kvs, redact_secrets, include_enable_on) {
                 lines.push(line);
             }
         }

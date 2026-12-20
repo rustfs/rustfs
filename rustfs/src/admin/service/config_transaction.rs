@@ -16,8 +16,9 @@ use crate::admin::runtime_sources::{AppContext, current_app_context, current_obj
 use crate::admin::service::config::{
     FULL_CONFIG_WORKER_SUBSYSTEMS, StorageClassMutationCheck, is_dynamic_config_subsystem,
     preflight_dynamic_config_reload_for_context, prepare_server_config_mutation_for_context,
-    publish_latest_runtime_config_snapshot, reload_dynamic_config_runtime_state, reload_runtime_config_snapshot,
-    signal_config_snapshot_reload, signal_config_snapshot_reload_checked, signal_dynamic_config_reload_checked,
+    publish_latest_runtime_config_snapshot_for_context, reload_dynamic_config_runtime_state_for_context,
+    reload_runtime_config_snapshot_for_context, signal_config_snapshot_reload_checked_for_context,
+    signal_config_snapshot_reload_for_context, signal_dynamic_config_reload_checked_for_context,
 };
 use crate::admin::service::config_history::{cleanup_config_history_snapshot, save_server_config_history_snapshot};
 use crate::admin::storage_api::config::{
@@ -182,7 +183,8 @@ impl ServerConfigTransactionClient {
             let history_restore_id = save_server_config_history_snapshot(client.store.clone(), &previous_config).await?;
             if snapshot.is_lock_lost() {
                 cleanup_config_history_snapshot(client.store.clone(), &history_restore_id).await;
-                return reject_lost_config_transaction(snapshot, "before persistence", convergence).await;
+                return reject_lost_config_transaction(client.context.as_deref(), snapshot, "before persistence", convergence)
+                    .await;
             }
 
             let save_result = match client.save_snapshot(&config, &snapshot).await {
@@ -223,7 +225,7 @@ impl ServerConfigTransactionClient {
             if convergence == ConfigConvergence::PersistOnly {
                 return Ok(false);
             }
-            let result = reconcile_committed_config(sub_system, transaction.persisted).await;
+            let result = client.reconcile_committed_config(sub_system, transaction.persisted).await;
             match (result, transaction.history_restore_id.as_deref()) {
                 (Err(err), Some(restore_id)) => Err(ConfigTransactionError::internal(format!(
                     "{}; recovery snapshot restoreId={}",
@@ -232,6 +234,14 @@ impl ServerConfigTransactionClient {
                 (result, _) => result,
             }
         })
+    }
+
+    pub(crate) fn reconcile_committed_config(
+        &self,
+        sub_system: Option<String>,
+        persisted: bool,
+    ) -> BoxFuture<'static, Result<bool, ConfigTransactionError>> {
+        reconcile_committed_config(self.context.as_deref(), sub_system, persisted)
     }
 
     pub(crate) fn update_server_config_with_history<E, F>(
@@ -272,15 +282,19 @@ pub(crate) struct PersistedConfigTransaction {
 }
 
 fn reject_lost_config_transaction<T>(
+    context: Option<&AppContext>,
     snapshot: AdminServerConfigSnapshot,
     phase: &'static str,
     convergence: ConfigConvergence,
 ) -> BoxFuture<'static, Result<T, ConfigTransactionError>> {
+    let context = context.cloned();
     Box::pin(async move {
         drop(snapshot);
         if convergence == ConfigConvergence::Converge {
-            reload_runtime_config_snapshot().await.map_err(ConfigTransactionError::from)?;
-            signal_config_snapshot_reload().await;
+            reload_runtime_config_snapshot_for_context(context.as_ref())
+                .await
+                .map_err(ConfigTransactionError::from)?;
+            signal_config_snapshot_reload_for_context(context.as_ref()).await;
             return Err(ConfigTransactionError::internal(format!(
                 "server config transaction lock was lost {phase}; runtime state was reloaded from durable config"
             )));
@@ -339,16 +353,18 @@ pub(crate) fn finish_config_reconciliation(errors: Vec<String>, persisted: bool)
 }
 
 fn reconcile_targeted_config(
+    context: Option<&AppContext>,
     sub_system: Option<String>,
     persisted: bool,
     errors: Vec<String>,
 ) -> BoxFuture<'static, Result<bool, ConfigTransactionError>> {
+    let context = context.cloned();
     Box::pin(async move {
         let mut errors = errors;
         let config_applied = if let Some(sub_system) = sub_system.as_deref()
             && is_dynamic_config_subsystem(sub_system)
         {
-            let config_applied = match reload_dynamic_config_runtime_state(sub_system).await {
+            let config_applied = match reload_dynamic_config_runtime_state_for_context(context.as_ref(), sub_system).await {
                 Ok(()) => true,
                 Err(_) => {
                     warn!(config_subsystem = sub_system, reason = "apply_failed", "Local config reload failed");
@@ -356,13 +372,13 @@ fn reconcile_targeted_config(
                     false
                 }
             };
-            if let Err(err) = signal_dynamic_config_reload_checked(sub_system).await {
+            if let Err(err) = signal_dynamic_config_reload_checked_for_context(context.as_ref(), sub_system).await {
                 warn!(config_subsystem = sub_system, error = %err, "Peer config reload failed");
                 errors.push(format!("peer {sub_system}"));
             }
             config_applied
         } else {
-            if let Err(err) = signal_config_snapshot_reload_checked().await {
+            if let Err(err) = signal_config_snapshot_reload_checked_for_context(context.as_ref()).await {
                 warn!(error = %err, "Peer config snapshot reload failed");
                 errors.push("peer config snapshot".to_string());
             }
@@ -374,22 +390,27 @@ fn reconcile_targeted_config(
     })
 }
 
-fn reconcile_full_config(persisted: bool, errors: Vec<String>) -> BoxFuture<'static, Result<(), ConfigTransactionError>> {
+fn reconcile_full_config(
+    context: Option<&AppContext>,
+    persisted: bool,
+    errors: Vec<String>,
+) -> BoxFuture<'static, Result<(), ConfigTransactionError>> {
+    let context = context.cloned();
     Box::pin(async move {
         let mut errors = errors;
-        if let Err(err) = reload_dynamic_config_runtime_state(NOTIFY_WEBHOOK_SUB_SYS).await {
+        if let Err(err) = reload_dynamic_config_runtime_state_for_context(context.as_ref(), NOTIFY_WEBHOOK_SUB_SYS).await {
             warn!(error = %err, "Local notification config failed to converge from durable config");
             errors.push("local notify".to_string());
         }
-        if let Err(err) = signal_dynamic_config_reload_checked(STORAGE_CLASS_SUB_SYS).await {
+        if let Err(err) = signal_dynamic_config_reload_checked_for_context(context.as_ref(), STORAGE_CLASS_SUB_SYS).await {
             warn!(error = %err, "Peer storage-class reload failed");
             errors.push(format!("peer {STORAGE_CLASS_SUB_SYS}"));
         }
-        if let Err(err) = signal_dynamic_config_reload_checked(NOTIFY_WEBHOOK_SUB_SYS).await {
+        if let Err(err) = signal_dynamic_config_reload_checked_for_context(context.as_ref(), NOTIFY_WEBHOOK_SUB_SYS).await {
             warn!(error = %err, "Peer notification config reload failed");
             errors.push("peer notify".to_string());
         }
-        if let Err(err) = signal_config_snapshot_reload_checked().await {
+        if let Err(err) = signal_config_snapshot_reload_checked_for_context(context.as_ref()).await {
             warn!(error = %err, "Peer config snapshot reload failed");
             errors.push("peer config snapshot".to_string());
         }
@@ -398,14 +419,16 @@ fn reconcile_full_config(persisted: bool, errors: Vec<String>) -> BoxFuture<'sta
 }
 
 pub(crate) fn reconcile_committed_config(
+    context: Option<&AppContext>,
     sub_system: Option<String>,
     persisted: bool,
 ) -> BoxFuture<'static, Result<bool, ConfigTransactionError>> {
+    let context = context.cloned();
     Box::pin(async move {
         let mut errors = Vec::new();
         let publication_result = match sub_system.as_deref() {
-            Some(sub_system) => publish_latest_runtime_config_snapshot(sub_system).await,
-            None => reload_runtime_config_snapshot().await,
+            Some(sub_system) => publish_latest_runtime_config_snapshot_for_context(context.as_ref(), sub_system).await,
+            None => reload_runtime_config_snapshot_for_context(context.as_ref()).await,
         };
         if let Err(err) = publication_result {
             warn!(error = %err, "Failed to publish the latest durable server config");
@@ -413,10 +436,10 @@ pub(crate) fn reconcile_committed_config(
         }
 
         if sub_system.is_none() {
-            reconcile_full_config(persisted, errors).await?;
+            reconcile_full_config(context.as_ref(), persisted, errors).await?;
             return Ok(false);
         }
 
-        reconcile_targeted_config(sub_system, persisted, errors).await
+        reconcile_targeted_config(context.as_ref(), sub_system, persisted, errors).await
     })
 }

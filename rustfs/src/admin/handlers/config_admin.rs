@@ -32,9 +32,7 @@ use crate::admin::service::config_history::{
     is_sensitive_key_name, open_config_history_data, render_full_config, render_scope_line, sorted_kv_entries,
     split_config_history_snapshot,
 };
-use crate::admin::service::config_transaction::{
-    ConfigConvergence, ConfigTransactionError, ServerConfigTransactionClient, reconcile_committed_config,
-};
+use crate::admin::service::config_transaction::{ConfigConvergence, ConfigTransactionError, ServerConfigTransactionClient};
 #[cfg(test)]
 use crate::admin::service::config_transaction::{config_preflight_subsystems, finish_config_reconciliation};
 use crate::admin::storage_api::config::storageclass::{
@@ -1857,7 +1855,7 @@ impl Operation for RestoreConfigHistoryKVHandler {
                 .persist_mutation(config, snapshot, ConfigConvergence::Converge)
                 .await
                 .map_err(ConfigTransactionError::into_s3_error)?;
-            let Err(restore_error) = reconcile_committed_config(None, transaction.persisted).await else {
+            let Err(restore_error) = client.reconcile_committed_config(None, transaction.persisted).await else {
                 return Ok(());
             };
             let restore_error = restore_error.into_s3_error();
@@ -1936,7 +1934,7 @@ impl Operation for RestoreConfigHistoryKVHandler {
             };
             drop(rollback_snapshot);
 
-            if let Err(rollback_error) = reconcile_committed_config(None, rollback_persisted).await {
+            if let Err(rollback_error) = client.reconcile_committed_config(None, rollback_persisted).await {
                 return Err(s3_error!(
                     InternalError,
                     "config restore failed: {}; automatic rollback convergence failed: {}; recovery snapshot restoreId={}",

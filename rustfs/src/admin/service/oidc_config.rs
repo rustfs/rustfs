@@ -256,27 +256,48 @@ mod tests {
                     OidcProviderConfigInput {
                         config_url: "https://example.com/.well-known/openid-configuration".to_string(),
                         client_id: "console".to_string(),
-                        client_secret: Some("secret".to_string()),
+                        client_secret: Some("secret-default".to_string()),
                         redirect_uri: Some("https://console.example.com/rustfs/admin/v3/oidc/callback/default".to_string()),
                         ..Default::default()
                     },
                 )
                 .await
-                .expect("OIDC upsert should commit through the config transaction");
+                .expect("default OIDC upsert should commit through the config transaction");
+                upsert_config(
+                    "team".to_string(),
+                    OidcProviderConfigInput {
+                        config_url: "https://team.example.com/.well-known/openid-configuration".to_string(),
+                        client_id: "team-client".to_string(),
+                        client_secret: Some("secret-team".to_string()),
+                        redirect_uri: Some("https://console.example.com/rustfs/admin/v3/oidc/callback/team".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("named OIDC upsert should commit through the config transaction");
 
                 let persisted = read_admin_config_without_migrate(env.ecstore.clone())
                     .await
                     .expect("read persisted server config");
+                let expected_snapshot = load_oidc_config_snapshot(Some(&persisted));
+                assert_eq!(expected_snapshot.providers().len(), 2, "both OIDC providers must persist");
+                let default_provider = expected_snapshot
+                    .providers()
+                    .iter()
+                    .find(|provider| provider.config.id == "default")
+                    .expect("default provider must persist");
+                assert!(default_provider.config.enabled, "default provider must persist enabled");
+                assert_eq!(default_provider.config.client_secret.as_deref(), Some("secret-default"));
+                let team_provider = expected_snapshot
+                    .providers()
+                    .iter()
+                    .find(|provider| provider.config.id == "team")
+                    .expect("named provider must persist");
+                assert!(team_provider.config.enabled, "named provider must persist enabled");
+                assert_eq!(team_provider.config.client_secret.as_deref(), Some("secret-team"));
                 assert!(
-                    load_oidc_config_snapshot(Some(&persisted))
-                        .into_providers()
-                        .iter()
-                        .any(|provider| provider.config.id == "default"),
-                    "OIDC upsert must persist the provider"
-                );
-                assert!(
-                    list_config().await.expect("list config after upsert").restart_required,
-                    "persisting an OIDC change must continue reporting restart_required until restart"
+                    list_config().await.expect("list config after upserts").restart_required,
+                    "persisting OIDC changes must continue reporting restart_required until restart"
                 );
                 assert_eq!(
                     server_set_calls.load(Ordering::SeqCst),
@@ -291,7 +312,7 @@ mod tests {
                     .list_objects_v2(RUSTFS_META_BUCKET, "config/history/", None, None, 1000, false, None, false)
                     .await
                     .expect("list config history");
-                assert!(!listed.objects.is_empty(), "OIDC upsert must leave a config history restore point");
+                assert!(listed.objects.len() >= 2, "each OIDC upsert must leave a config history restore point");
 
                 delete_config("default".to_string())
                     .await
@@ -299,12 +320,20 @@ mod tests {
                 let persisted = read_admin_config_without_migrate(env.ecstore.clone())
                     .await
                     .expect("read persisted server config after delete");
+                let remaining_snapshot = load_oidc_config_snapshot(Some(&persisted));
                 assert!(
-                    !load_oidc_config_snapshot(Some(&persisted))
-                        .into_providers()
+                    remaining_snapshot
+                        .providers()
                         .iter()
-                        .any(|provider| provider.config.id == "default"),
-                    "OIDC delete must remove the provider"
+                        .all(|provider| provider.config.id != "default"),
+                    "OIDC delete must remove the default provider"
+                );
+                assert!(
+                    remaining_snapshot
+                        .providers()
+                        .iter()
+                        .any(|provider| provider.config.id == "team"),
+                    "OIDC delete must keep the named provider"
                 );
                 let listed = env
                     .ecstore
@@ -312,26 +341,22 @@ mod tests {
                     .list_objects_v2(RUSTFS_META_BUCKET, "config/history/", None, None, 1000, false, None, false)
                     .await
                     .expect("list config history after delete");
-                assert!(listed.objects.len() >= 2, "OIDC delete must also leave a config history restore point");
+                assert!(listed.objects.len() >= 3, "OIDC delete must also leave a config history restore point");
 
-                let mut restored_oidc_provider = false;
+                let mut restored_both_providers = false;
                 for object in listed.objects.iter().filter(|object| !object.is_dir) {
                     let history = read_admin_config(env.ecstore.clone(), &object.name)
                         .await
                         .expect("read config history restore point");
                     let restored = decode_config_history_snapshot(&history)
                         .expect("OIDC config history restore point must pass restore validation");
-                    if load_oidc_config_snapshot(Some(&restored))
-                        .into_providers()
-                        .iter()
-                        .any(|provider| provider.config.id == "default")
-                    {
-                        restored_oidc_provider = true;
+                    if load_oidc_config_snapshot(Some(&restored)) == expected_snapshot {
+                        restored_both_providers = true;
                     }
                 }
                 assert!(
-                    restored_oidc_provider,
-                    "a recorded OIDC history restore point must round-trip the provider configuration"
+                    restored_both_providers,
+                    "a recorded OIDC history restore point must round-trip enabled default and named providers with secrets"
                 );
             }),
         )
