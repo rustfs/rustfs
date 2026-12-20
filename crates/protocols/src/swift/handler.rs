@@ -984,27 +984,15 @@ async fn handle_authenticated_request(
                     // Check if versioning is enabled
                     if let Some(archive_container) = container::get_versions_location(&account, &container, &credentials).await? {
                         // Versioning enabled - follow Swift versioning DELETE flow:
-                        // 1. Archive current version (if it exists)
-                        // 2. Restore previous version from archive
-                        // 3. If no previous version exists, delete the object
-
-                        // Step 1: Archive current version before doing anything else
-                        // This preserves the current object in version history
+                        // 1. Restore the newest archived (previous) version over the current one
+                        // 2. If no previous version exists, delete the current object
+                        //
+                        // The current version is removed by the DELETE itself, so archiving it
+                        // first would make it the newest archived version and restore it right
+                        // back instead of the real previous version.
                         let object_exists = object::head_object(&account, &container, &object, &credentials).await.is_ok();
 
-                        if object_exists {
-                            // Archive current version to preserve it
-                            super::versioning::archive_current_version(
-                                &account,
-                                &container,
-                                &object,
-                                &archive_container,
-                                &credentials,
-                            )
-                            .await?;
-                        }
-
-                        // Step 2: Try to restore previous version from archive
+                        // Step 1: Try to restore previous version from archive
                         let restored = super::versioning::restore_previous_version(
                             &account,
                             &container,
@@ -1026,7 +1014,7 @@ async fn handle_authenticated_request(
                             false
                         });
 
-                        // Step 3: If no version was restored, delete the object
+                        // Step 2: If no version was restored, delete the object
                         // (This handles the case where object exists but has no archived versions)
                         if !restored && object_exists {
                             object::delete_object(&account, &container, &object, &credentials).await?;
