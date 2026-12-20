@@ -190,9 +190,27 @@ fn is_reserved_swift_user_metadata_key(key: &str) -> bool {
     // sub-prefixes: outbound replication forwards bare stored `x-rustfs-*` /
     // `x-minio-*` keys verbatim as request headers, and storage paths inspect
     // bare vendor keys in `user_defined`.
-    rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-amz-")
+    if rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-amz-")
         || rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-rustfs-")
         || rustfs_utils::http::starts_with_ignore_ascii_case(key, "x-minio-")
+    {
+        return true;
+    }
+    // Swift control metadata is read from bare keys in `user_defined`. Escaping
+    // them under the user-metadata prefix prevents X-Object-Meta-* headers from
+    // materializing expiration, symlink, manifest, or SLO state.
+    [
+        "x-delete-at",
+        "x-delete-after",
+        "x-object-symlink-target",
+        "x-object-manifest",
+        "x-swift-slo",
+        "x-slo-etag",
+        "x-slo-size",
+        "x-static-large-object",
+    ]
+    .iter()
+    .any(|reserved| key.eq_ignore_ascii_case(reserved))
 }
 
 fn stored_swift_user_metadata_key(key: &str) -> String {
@@ -488,11 +506,12 @@ pub async fn put_object<R>(
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
 {
-    put_object_internal(account, container, object, credentials, reader, headers, MAX_OBJECT_SIZE_U64, None).await
+    put_object_internal(account, container, object, credentials, reader, headers, MAX_OBJECT_SIZE_U64, None, None).await
 }
 
 /// Upload an object using a caller-held [`QuotaReservationGuard`] (used when the
 /// handler reserves quota before versioning archival to avoid double-reserving).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn put_object_with_reservation<R>(
     account: &str,
     container: &str,
@@ -501,6 +520,7 @@ pub(super) async fn put_object_with_reservation<R>(
     reader: R,
     headers: &HeaderMap,
     reservation: QuotaReservationGuard,
+    prepared_sse: Option<sse::PreparedSwiftWriteEncryption>,
 ) -> SwiftResult<String>
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
@@ -514,8 +534,78 @@ where
         headers,
         MAX_OBJECT_SIZE_U64,
         Some(reservation),
+        Some(prepared_sse),
     )
     .await
+}
+
+/// Validate the object identity and apply bucket default SSE before a
+/// versioned PUT archives the current object. Callers pass the result to
+/// `put_object_with_reservation` so rejected requests (411/403) cannot
+/// repeatedly copy the live object into the version archive.
+pub(crate) async fn prepare_write_encryption_for_put(
+    account: &str,
+    container: &str,
+    object: &str,
+    credentials: &Credentials,
+    declared_size: Option<u64>,
+) -> SwiftResult<Option<sse::PreparedSwiftWriteEncryption>> {
+    let project_id = validate_account_access(account, credentials)?;
+    ObjectKeyMapper::validate_object_name(object)?;
+    let s3_key = ObjectKeyMapper::swift_to_s3_key(object)?;
+    let mapper = ContainerMapper::default();
+    let bucket = mapper.swift_to_s3_bucket(container, &project_id);
+    sse::prepare_write_encryption(&bucket, &s3_key, declared_size, Some(credentials)).await
+}
+
+fn extract_put_metadata(container: &str, headers: &HeaderMap) -> SwiftResult<(HashMap<String, String>, Option<u64>)> {
+    // Extract Swift metadata from X-Object-Meta-* headers
+    let mut user_metadata = swift_user_metadata(headers).unwrap_or_default();
+
+    if let Some(content_type) = headers.get("content-type")
+        && let Ok(ct_str) = content_type.to_str()
+    {
+        user_metadata.insert("content-type".to_string(), ct_str.to_string());
+    }
+
+    let delete_at = super::expiration::extract_expiration(headers)?;
+    if let Some(delete_at) = delete_at {
+        super::expiration::validate_expiration(delete_at)?;
+        user_metadata.insert(SWIFT_DELETE_AT_METADATA.to_string(), delete_at.to_string());
+    }
+
+    if let Some(symlink_target) = super::symlink::extract_symlink_target(headers)? {
+        let target_value = symlink_target.to_header_value(container);
+        user_metadata.insert("x-object-symlink-target".to_string(), target_value.clone());
+        debug!(
+            event = EVENT_SWIFT_OBJECT_STORAGE_STATE,
+            component = LOG_COMPONENT_PROTOCOLS,
+            subsystem = LOG_SUBSYSTEM_SWIFT_OBJECT,
+            state = "symlink_target_recorded",
+            target = %target_value,
+            "swift object storage state changed"
+        );
+    }
+
+    validate_metadata(&user_metadata)?;
+    Ok((user_metadata, delete_at))
+}
+
+/// Validate the request-level fields accepted by object PUT before version
+/// archiving or quota reservation so rejected requests cannot amplify archive
+/// copies. Returns the validated declared Content-Length, if present.
+pub(crate) fn validate_put_request(container: &str, headers: &HeaderMap) -> SwiftResult<Option<u64>> {
+    let _ = extract_put_metadata(container, headers)?;
+    let declared_size = parse_content_length(headers)?;
+    if let Some(size) = declared_size
+        && size > MAX_OBJECT_SIZE_U64
+    {
+        return Err(SwiftError::RequestEntityTooLarge(format!(
+            "Object size {} bytes exceeds maximum of {} bytes",
+            size, MAX_OBJECT_SIZE_U64
+        )));
+    }
+    Ok(declared_size)
 }
 
 /// Upload an object enforcing a custom maximum object size limit (also used by tests).
@@ -532,7 +622,7 @@ pub async fn put_object_with_max_size<R>(
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
 {
-    put_object_internal(account, container, object, credentials, reader, headers, max_object_size, None).await
+    put_object_internal(account, container, object, credentials, reader, headers, max_object_size, None, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -545,6 +635,7 @@ async fn put_object_internal<R>(
     headers: &HeaderMap,
     max_object_size: u64,
     existing_reservation: Option<QuotaReservationGuard>,
+    prepared_sse: Option<Option<sse::PreparedSwiftWriteEncryption>>,
 ) -> SwiftResult<String>
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
@@ -562,42 +653,10 @@ where
     let mapper = ContainerMapper::default();
     let bucket = mapper.swift_to_s3_bucket(container, &project_id);
 
-    // 5. Extract Swift metadata from X-Object-Meta-* headers
-    let mut user_metadata = swift_user_metadata(headers).unwrap_or_default();
+    // 5. Extract and validate Swift metadata, expiration, and symlink headers.
+    let (mut user_metadata, delete_at) = extract_put_metadata(container, headers)?;
 
-    // 6. Extract Content-Type if provided
-    if let Some(content_type) = headers.get("content-type")
-        && let Ok(ct_str) = content_type.to_str()
-    {
-        user_metadata.insert("content-type".to_string(), ct_str.to_string());
-    }
-
-    // 7. Extract and validate expiration headers (X-Delete-At / X-Delete-After)
-    let delete_at = super::expiration::extract_expiration(headers)?;
-    if let Some(delete_at) = delete_at {
-        super::expiration::validate_expiration(delete_at)?;
-        user_metadata.insert(SWIFT_DELETE_AT_METADATA.to_string(), delete_at.to_string());
-    }
-
-    // 8. Extract symlink target if creating a symlink
-    if let Some(symlink_target) = super::symlink::extract_symlink_target(headers)? {
-        // Store the fully qualified target (container/object)
-        let target_value = symlink_target.to_header_value(container);
-        user_metadata.insert("x-object-symlink-target".to_string(), target_value.clone());
-        debug!(
-            event = EVENT_SWIFT_OBJECT_STORAGE_STATE,
-            component = LOG_COMPONENT_PROTOCOLS,
-            subsystem = LOG_SUBSYSTEM_SWIFT_OBJECT,
-            state = "symlink_target_recorded",
-            target = %target_value,
-            "swift object storage state changed"
-        );
-    }
-
-    // 9. Validate metadata limits
-    validate_metadata(&user_metadata)?;
-
-    // 10. Strictly parse Content-Length (None if omitted; invalid/negative rejected)
+    // 6. Strictly parse Content-Length (None if omitted; invalid/negative rejected)
     let declared_size = parse_content_length(headers)?;
     let effective_max = max_object_size.min(MAX_OBJECT_SIZE_U64);
 
@@ -646,8 +705,12 @@ where
         .map(|info| logical_object_size_u64(&info));
 
     // 15. Resolve and apply bucket default server-side encryption (SSE-S3 / SSE-KMS)
+    let prepared_sse = match prepared_sse {
+        Some(prepared_sse) => prepared_sse,
+        None => sse::prepare_write_encryption(&bucket, &s3_key, declared_size, Some(credentials)).await?,
+    };
     let mut write_plan = SwiftWritePlan::new();
-    if let Some(prepared_sse) = sse::prepare_write_encryption(&bucket, &s3_key, declared_size, Some(credentials)).await? {
+    if let Some(prepared_sse) = prepared_sse {
         write_plan = write_plan.with_encryption(prepared_sse.write_encryption);
         user_metadata.extend(prepared_sse.metadata);
     }
@@ -1227,6 +1290,30 @@ pub async fn update_object_metadata(
 /// to support COPY method and X-Copy-From header detection. See handler.rs for details.
 #[allow(clippy::too_many_arguments)] // Necessary for full copy functionality
 pub async fn copy_object(
+    src_account: &str,
+    src_container: &str,
+    src_object: &str,
+    dst_account: &str,
+    dst_container: &str,
+    dst_object: &str,
+    credentials: &Credentials,
+    headers: &HeaderMap,
+) -> SwiftResult<String> {
+    copy_object_with_quota(
+        src_account,
+        src_container,
+        src_object,
+        dst_account,
+        dst_container,
+        dst_object,
+        credentials,
+        headers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_object_with_quota(
     src_account: &str,
     src_container: &str,
     src_object: &str,
@@ -1886,6 +1973,13 @@ mod tests {
             "zstd".parse().expect("valid metadata value"),
         );
         headers.insert("x-object-meta-description", "safe".parse().expect("valid metadata value"));
+        headers.insert("x-object-meta-x-delete-at", "1".parse().expect("valid metadata value"));
+        headers.insert(
+            "x-object-meta-x-object-symlink-target",
+            "other/object".parse().expect("valid metadata value"),
+        );
+        headers.insert("x-object-meta-x-object-manifest", "other/prefix".parse().expect("valid metadata value"));
+        headers.insert("x-object-meta-x-swift-slo", "true".parse().expect("valid metadata value"));
         let metadata = swift_user_metadata(&headers).expect("custom metadata should be detected");
 
         assert_eq!(metadata.get("x-amz-meta-x-rustfs-internal-actual-size").map(String::as_str), Some("1"));
@@ -1906,11 +2000,22 @@ mod tests {
             Some("zstd")
         );
         assert_eq!(metadata.get("description").map(String::as_str), Some("safe"));
+        assert_eq!(metadata.get("x-amz-meta-x-delete-at").map(String::as_str), Some("1"));
+        assert_eq!(
+            metadata.get("x-amz-meta-x-object-symlink-target").map(String::as_str),
+            Some("other/object")
+        );
+        assert_eq!(metadata.get("x-amz-meta-x-object-manifest").map(String::as_str), Some("other/prefix"));
+        assert_eq!(metadata.get("x-amz-meta-x-swift-slo").map(String::as_str), Some("true"));
         for bare in [
             "x-rustfs-internal-actual-size",
             "x-rustfs-replication-ssec-crc",
             "x-rustfs-replication-ssec-original-size",
             "x-rustfs-replication-compression",
+            "x-delete-at",
+            "x-object-symlink-target",
+            "x-object-manifest",
+            "x-swift-slo",
         ] {
             assert!(!metadata.contains_key(bare), "{bare} must not be stored bare");
         }
@@ -1950,6 +2055,16 @@ mod tests {
         );
         assert_eq!(swift_response_user_metadata_key("x-amz-meta-x-amz-checksum"), Some("x-amz-checksum"));
         assert_eq!(swift_response_user_metadata_key("x-amz-meta-description"), Some("x-amz-meta-description"));
+        assert_eq!(swift_response_user_metadata_key("x-amz-meta-x-delete-at"), Some("x-delete-at"));
+        assert_eq!(
+            swift_response_user_metadata_key("x-amz-meta-x-object-symlink-target"),
+            Some("x-object-symlink-target")
+        );
+        assert_eq!(
+            swift_response_user_metadata_key("x-amz-meta-x-object-manifest"),
+            Some("x-object-manifest")
+        );
+        assert_eq!(swift_response_user_metadata_key("x-amz-meta-x-swift-slo"), Some("x-swift-slo"));
         assert_eq!(swift_response_user_metadata_key("description"), Some("description"));
         assert_eq!(swift_response_user_metadata_key("x-rustfs-internal-actual-size"), None);
         assert_eq!(swift_response_user_metadata_key("x-minio-internal-actual-size"), None);

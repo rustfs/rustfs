@@ -30,25 +30,29 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use base64_simd::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use rustfs_config::ENV_RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY;
 use rustfs_credentials::Credentials;
 use rustfs_iam::store::UserType;
+use rustfs_keystone::KEYSTONE_CREDENTIALS;
 use rustfs_kms::{KmsConfig, KmsServiceManager, init_global_kms_service_manager, service::ObjectEncryptionService};
 use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
 use rustfs_policy::policy::Policy;
 use rustfs_policy::policy::action::KmsAction;
 use rustfs_protocols::swift::SwiftError;
 use rustfs_protocols::swift::bulk::{ArchiveFormat, BulkExtractResponse, handle_bulk_extract};
-use rustfs_protocols::swift::container::ContainerMapper;
+use rustfs_protocols::swift::container::{self, ContainerMapper};
 use rustfs_protocols::swift::dlo::{handle_dlo_get, handle_dlo_register};
 use rustfs_protocols::swift::formpost::{generate_signature, handle_formpost};
-use rustfs_protocols::swift::handler::SwiftRequestBody;
+use rustfs_protocols::swift::handler::{SwiftRequestBody, SwiftService};
 use rustfs_protocols::swift::object::{copy_object, get_object, head_object, put_object};
 use rustfs_protocols::swift::slo::{handle_slo_get, handle_slo_put};
+use rustfs_protocols::swift::tempurl::TempURL;
+use rustfs_protocols::swift::{MetadataUpdate, account, versioning};
+use rustfs_s3_types::Body as S3Body;
 use rustfs_sse::{
     BucketEncryption, DecryptionRequest, EncryptionKeyKind, KmsKeyAuthorizer, SseError, SseHost, SseKmsPrincipal,
     contains_managed_encryption_metadata, sse_decryption,
@@ -56,6 +60,7 @@ use rustfs_sse::{
 use rustfs_test_utils::TestECStoreEnv;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
+use tower::ServiceExt;
 
 mod ecstore_test_compat;
 use ecstore_test_compat::{
@@ -167,6 +172,45 @@ fn headers_with_len(len: usize) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert("content-length", len.to_string().parse().expect("valid header"));
     headers
+}
+
+type TestHttpBody = UnsyncBoxBody<Bytes, std::io::Error>;
+
+async fn send_swift_http(
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body_bytes: Vec<u8>,
+    creds: Option<Credentials>,
+) -> (StatusCode, Vec<u8>) {
+    let fallback = tower::service_fn(|_req: Request<TestHttpBody>| async {
+        Ok::<_, std::convert::Infallible>(
+            Response::builder()
+                .status(StatusCode::IM_A_TEAPOT)
+                .body(S3Body::empty())
+                .expect("fallback response"),
+        )
+    });
+    let service = SwiftService::new(true, None, fallback);
+    let mut builder = Request::builder().method(method).uri(uri);
+    for &(name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    let body: TestHttpBody =
+        UnsyncBoxBody::new(Full::new(Bytes::from(body_bytes)).map_err(|never: std::convert::Infallible| match never {}));
+    let req = builder.body(body).expect("build Swift HTTP request");
+    let resp = KEYSTONE_CREDENTIALS
+        .scope(creds, async move { service.oneshot(req).await.expect("SwiftService call") })
+        .await;
+    let status = resp.status();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect Swift HTTP body")
+        .to_bytes()
+        .to_vec();
+    (status, body)
 }
 
 async fn set_bucket_default_sse_s3(bucket: &str) {
@@ -324,8 +368,21 @@ async fn run_swift_default_bucket_sse_and_pre_unwrap_kms_decrypt_authz() {
     let sse_s3_bucket = mapper.swift_to_s3_bucket("default-sse-s3", project_id);
     let sse_kms_bucket = mapper.swift_to_s3_bucket("default-sse-kms", project_id);
     let copy_dst_bucket = mapper.swift_to_s3_bucket("copy-dst", project_id);
+    let ver_sse_bucket = mapper.swift_to_s3_bucket("ver-sse-live", project_id);
+    let ver_sse_archive_bucket = mapper.swift_to_s3_bucket("ver-sse-archive", project_id);
+    let ver_kms_bucket = mapper.swift_to_s3_bucket("ver-kms-live", project_id);
+    let ver_kms_archive_bucket = mapper.swift_to_s3_bucket("ver-kms-archive", project_id);
 
-    for bucket in [&plain_bucket, &sse_s3_bucket, &sse_kms_bucket, &copy_dst_bucket] {
+    for bucket in [
+        &plain_bucket,
+        &sse_s3_bucket,
+        &sse_kms_bucket,
+        &copy_dst_bucket,
+        &ver_sse_bucket,
+        &ver_sse_archive_bucket,
+        &ver_kms_bucket,
+        &ver_kms_archive_bucket,
+    ] {
         env.make_bucket(bucket, false).await;
     }
     set_bucket_default_sse_s3(&sse_s3_bucket).await;
@@ -812,6 +869,88 @@ async fn run_swift_default_bucket_sse_and_pre_unwrap_kms_decrypt_authz() {
         .expect("collect DLO range")
         .to_bytes();
     assert_eq!(dlo_range_bytes.as_ref(), &expected_dlo[10..=20]);
+
+    // Rejected versioned PUTs must not archive the current object before SSE
+    // validation rejects the request (411 missing length / 403 KMS policy).
+    let tempurl_key = "sse-tempurl-key";
+    account::update_account_metadata(
+        &account,
+        &MetadataUpdate::default().set("temp-url-key", tempurl_key),
+        &Some(creds_full.clone()),
+    )
+    .await
+    .expect("configure TempURL key");
+
+    let ver_sse_path = format!("/v1/{account}/ver-sse-live/obj.txt");
+    container::enable_versioning(&account, "ver-sse-live", "ver-sse-archive", &creds_full)
+        .await
+        .expect("enable versioning on SSE-S3 container");
+    put_object(
+        &account,
+        "ver-sse-live",
+        "obj.txt",
+        &creds_full,
+        Cursor::new(b"v1".to_vec()),
+        &headers_with_len(2),
+    )
+    .await
+    .expect("seed plaintext versioned object before enabling default SSE-S3");
+    set_bucket_default_sse_s3(&ver_sse_bucket).await;
+    let (status, _) = send_swift_http(Method::PUT, &ver_sse_path, &[], b"v2".to_vec(), Some(creds_full.clone())).await;
+    assert_eq!(
+        status,
+        StatusCode::LENGTH_REQUIRED,
+        "missing Content-Length on default-SSE versioned container must return 411"
+    );
+    assert!(
+        versioning::list_object_versions(&account, "ver-sse-live", "obj.txt", "ver-sse-archive", &creds_full)
+            .await
+            .expect("list versioned SSE-S3 archive")
+            .is_empty(),
+        "411 SSE rejection must not archive the current version"
+    );
+    let live_sse = head_object(&account, "ver-sse-live", "obj.txt", &creds_full)
+        .await
+        .expect("head live object after rejected SSE-S3 versioned PUT");
+    assert_eq!(live_sse.size, 2, "rejected versioned PUT must leave the live object intact");
+
+    let ver_kms_path = format!("/v1/{account}/ver-kms-live/obj.txt");
+    container::enable_versioning(&account, "ver-kms-live", "ver-kms-archive", &creds_full)
+        .await
+        .expect("enable versioning on SSE-KMS container");
+    put_object(
+        &account,
+        "ver-kms-live",
+        "obj.txt",
+        &creds_full,
+        Cursor::new(b"v1".to_vec()),
+        &headers_with_len(2),
+    )
+    .await
+    .expect("seed plaintext versioned object before enabling default SSE-KMS");
+    set_bucket_default_sse_kms(&ver_kms_bucket, TEST_KMS_KEY_ID).await;
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs()
+        + 300;
+    let signature = TempURL::new(tempurl_key.to_string())
+        .generate_signature("PUT", expires, &ver_kms_path)
+        .expect("generate TempURL PUT signature");
+    let ver_kms_tempurl = format!("{ver_kms_path}?temp_url_sig={signature}&temp_url_expires={expires}");
+    let (status, _) = send_swift_http(Method::PUT, &ver_kms_tempurl, &[("content-length", "2")], b"v2".to_vec(), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "TempURL PUT under enforced SSE-KMS policy must return 403");
+    assert!(
+        versioning::list_object_versions(&account, "ver-kms-live", "obj.txt", "ver-kms-archive", &creds_full)
+            .await
+            .expect("list versioned SSE-KMS archive")
+            .is_empty(),
+        "403 SSE-KMS rejection must not archive the current version"
+    );
+    let live_kms = head_object(&account, "ver-kms-live", "obj.txt", &creds_full)
+        .await
+        .expect("head live object after rejected SSE-KMS versioned TempURL PUT");
+    assert_eq!(live_kms.size, 2, "rejected versioned TempURL PUT must leave the live object intact");
 
     kms_manager.stop().await.expect("stop static KMS");
 }

@@ -122,13 +122,16 @@ impl KmsKeyAuthorizer for SwiftIamKmsKeyAuthorizer {
 /// account so enforced KMS key policies fail closed with 403 Forbidden.
 pub(crate) fn swift_sse_principal(credentials: Option<&Credentials>) -> SseKmsPrincipal {
     match credentials {
-        Some(creds) => {
+        Some(creds) if !super::account::is_tempurl_credentials(creds) => {
             let is_owner = rustfs_iam::is_root_access_key(&creds.access_key);
             let mut claims = creds.claims.clone().unwrap_or_default();
             claims.insert("principal".to_string(), serde_json::Value::String(creds.access_key.clone()));
             SseKmsPrincipal::new(creds.access_key.clone(), creds.groups.clone(), is_owner, claims, HashMap::new())
         }
-        None => SseKmsPrincipal::new(String::new(), None, false, HashMap::new(), HashMap::new()),
+        // TempURL requests carry only a synthetic tenant-scoped identity. They
+        // are not an authenticated principal, so they must never reach the
+        // KMS authorizer as an owner/system-exempt identity.
+        _ => SseKmsPrincipal::new(String::new(), None, false, HashMap::new(), HashMap::new()),
     }
 }
 
@@ -437,6 +440,12 @@ mod tests {
         let user = swift_sse_principal(Some(&creds));
         assert_eq!(user.account(), "keystone:alice");
         assert_eq!(user.claims().get("principal").and_then(|v| v.as_str()), Some("keystone:alice"));
+
+        let tempurl = super::super::account::tempurl_account_credentials("AUTH_project").expect("tempurl creds");
+        let tempurl_principal = swift_sse_principal(Some(&tempurl));
+        assert_eq!(tempurl_principal.account(), "");
+        assert!(!tempurl_principal.is_owner());
+        assert!(tempurl_principal.claims().is_empty());
     }
 
     #[test]

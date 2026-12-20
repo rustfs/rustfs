@@ -230,8 +230,8 @@ pub async fn archive_current_version(
 
     // Copy through Swift's object copy path so the source snapshot is read with
     // its metadata/encryption state and written through the normal object writer.
-    // The storage-level copy_object path requires a caller-supplied PutObjReader.
-    super::object::copy_object(
+    // Propagate typed errors; only a concurrent source deletion is a no-op.
+    match super::object::copy_object(
         account,
         container,
         object,
@@ -242,19 +242,38 @@ pub async fn archive_current_version(
         &http::HeaderMap::new(),
     )
     .await
-    .map_err(|e| {
-        error!(
-            event = EVENT_SWIFT_VERSIONING_ARCHIVE_STATE,
-            component = LOG_COMPONENT_PROTOCOLS,
-            subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
-            result = "copy_failed",
-            archive_container = %archive_container,
-            version_name = %version_name,
-            error = %e,
-            "swift versioning archive state changed"
-        );
-        e
-    })?;
+    {
+        Ok(_) => {}
+        Err(SwiftError::NotFound(message)) if message.starts_with("Source object") => {
+            debug!(
+                event = EVENT_SWIFT_VERSIONING_ARCHIVE_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
+                result = "skipped",
+                reason = "source_missing_during_archive",
+                account = %account,
+                container = %container,
+                object = %object,
+                archive_container = %archive_container,
+                version_name = %version_name,
+                "swift versioning archive state changed"
+            );
+            return Ok(());
+        }
+        Err(e) => {
+            error!(
+                event = EVENT_SWIFT_VERSIONING_ARCHIVE_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
+                result = "copy_failed",
+                archive_container = %archive_container,
+                version_name = %version_name,
+                error = %e,
+                "swift versioning archive state changed"
+            );
+            return Err(e);
+        }
+    }
 
     debug!(
         event = EVENT_SWIFT_VERSIONING_ARCHIVE_STATE,
@@ -343,7 +362,8 @@ pub async fn restore_previous_version(
     );
 
     // Restore through Swift's object copy path so the archived snapshot is read
-    // with its metadata/encryption state and written through the normal object writer.
+    // with its metadata/encryption state and written through the normal object writer,
+    // preserving typed Swift errors instead of flattening them to 500.
     super::object::copy_object(
         account,
         archive_container,
