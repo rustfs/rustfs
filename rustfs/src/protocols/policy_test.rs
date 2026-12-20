@@ -221,17 +221,10 @@ fn protocol_policy_denials_and_request_conditions() {
                 S3Action::CompleteMultipartUpload,
                 S3Action::AbortMultipartUpload,
             ] {
-                let result = backend
+                backend
                     .authorize_operation(session, &action, bucket, Some("secret.txt"))
-                    .await;
-                if session.protocol == Protocol::WebDav && action != S3Action::GetObject {
-                    assert!(
-                        matches!(result, Err(AuthorizationError::AccessDenied)),
-                        "WebDAV does not expose multipart operations"
-                    );
-                } else {
-                    result.expect("IAM allow works");
-                }
+                    .await
+                    .expect("IAM allow works, including WebDAV streamed multipart PUT");
             }
             for action in [S3Action::HeadBucket, S3Action::DeleteBucket] {
                 backend
