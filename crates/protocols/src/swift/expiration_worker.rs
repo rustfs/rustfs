@@ -51,11 +51,10 @@
 use super::container::ContainerMapper;
 use super::object::ObjectKeyMapper;
 use super::storage_api::container::ListOperations as _;
-use super::storage_api::object::{BucketOperations as _, BucketOptions, ObjectOperations as _};
+use super::storage_api::object::{BucketOperations as _, BucketOptions, HTTPPreconditions, ObjectOperations as _};
 use super::{
     SwiftError, SwiftObjectOptions, SwiftResult, record_swift_bucket_object_delete_memory, resolve_swift_object_store_handle,
 };
-use rustfs_storage_api::object::HTTPPreconditions;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
