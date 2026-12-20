@@ -139,7 +139,7 @@ thread_local! {
 }
 
 #[cfg(feature = "core")]
-fn check_replacement_timeout_rearm(input: &[u8]) {
+fn check_replacement_rearm(input: &[u8]) {
     use rustfs_heal::heal::resume::{ReplacementPhase, ReplacementTargetIdentity, ResumeState};
 
     let id = Uuid::from_u128(1).to_string();
@@ -158,6 +158,11 @@ fn check_replacement_timeout_rearm(input: &[u8]) {
     state.retry_count = 3;
     state.error_message = Some("Heal task timeout".into());
     assert!(state.legacy_replacement_timeout_can_rearm_for_test());
+    assert!(state.exhausted_rebuild_can_rearm_for_test());
+    state.error_message = Some("replacement recovery retry budget exhausted".into());
+    assert!(!state.legacy_replacement_timeout_can_rearm_for_test());
+    assert!(state.exhausted_rebuild_can_rearm_for_test());
+    state.error_message = Some("Heal task timeout".into());
 
     if let Some((&mutation, input)) = input.split_first() {
         let mut mounted = state.replacement_target_identities.clone();
@@ -207,12 +212,14 @@ fn check_replacement_timeout_rearm(input: &[u8]) {
             _ => state.set_disk_id = "malformed-set".into(),
         }
         assert!(!state.legacy_replacement_timeout_can_rearm_for_test());
+        // Only the error text can vary for an administrator's explicit retry.
+        assert_eq!(state.exhausted_rebuild_can_rearm_for_test(), mutation % 11 == 0);
     }
 }
 
 fuzz_target!(|input: &[u8]| {
     #[cfg(feature = "core")]
-    check_replacement_timeout_rearm(input);
+    check_replacement_rearm(input);
     check_durable_receipts(input, MrfVerifiedRepairDisposition::AuthoritativelyAbsent, None);
     check_durable_receipts(
         input,

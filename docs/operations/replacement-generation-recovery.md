@@ -56,6 +56,18 @@ consumes one attempt when the target is ready. Nothing else consumes it:
 Each of those keeps the durable error message for status reporting. Only the
 handoff lineage bound (32 links) limits repeated interruptions.
 
+### Retry an exhausted rebuild
+
+After correcting the cause, use a signed `GET /rustfs/admin/v4/heal/replacement-recovery`. Check that `cluster.definitive` is true and identify the `unrecoverable` record for the replaced drive in `cluster.records`. Confirm the reason is retry exhaustion. Send a signed `POST /rustfs/admin/v3/heal/?retryReplacement=true` to the upgraded node mounting all of the listed `targetSlots`. Both calls require `admin:Heal`. Copy only the record's exact `setDiskId` and `generation` into the JSON body, as in the following example. Do not combine this selector with ordinary heal options.
+
+```json
+{"setDiskId":"pool_0_set_0","generation":"00000000-0000-4000-8000-000000000001"}
+```
+
+All drives in the set must be available and formatted. A retry requires a single surviving intent with no duplicate, unmigrated copy or completion proof. Leave recovery records in place if the check fails.
+
+HTTP 202 means the retry was persisted. The next discovery pass can schedule one full rescan under the same generation, with its checkpoint rewound and ownership markers retained. Poll the GET endpoint for completion. A repeated request while the retry is pending, an ineligible generation or a target ownership mismatch returns HTTP 409. If the response is lost or the service reports an error, check status before requesting another retry. A new failure can exhaust that pass again. Automatic discovery and ordinary heal requests do not grant additional retries for this case.
+
 ## Retired generations and blocked entries
 
 A generation that is `abandoned` with a committed handoff, or that was retired

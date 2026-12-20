@@ -1679,7 +1679,7 @@ impl SetDisks {
                             };
                             disk.try_finish_and_finalize_prepared_delete_batch(
                                 bucket,
-                                &finish_items,
+                                finish_items,
                                 batch_owner,
                                 work_budget,
                                 states,
@@ -3208,6 +3208,7 @@ fn prepared_marker_rollback(
             // restored generation against the other decisions.
             if (multiple
                 || restore_first
+                || witnessed_marker_batch(purge, purged)
                 || purge
                     .iter()
                     .filter_map(|c| c.journal.as_ref())
@@ -3256,6 +3257,32 @@ fn prepared_marker_rollback(
                 .then(|| (transaction, creation_id, removed.clone()))
         })
     })
+}
+
+// A disjoint, committed purge may already have removed the payload and
+// older markers. Allow the sibling checks above to consider an undecided
+// marker-only batch when an untouched drive still has the exact history.
+// rollback_pair verifies the preparation, rollback bytes and generation.
+fn witnessed_marker_batch(copies: &[DeleteRecoveryInspection], prepared: &DeleteRecoveryJournal) -> bool {
+    let original = &prepared.original_versions;
+    original.len() > 1
+        && original.len() == prepared.deleted_versions.len()
+        && original.iter().all(|v| {
+            v.deleted
+                && v.version_id
+                    .is_some_and(|id| !id.is_nil() && prepared.deleted_versions.contains(&id))
+        })
+        && copies.iter().any(|c| c.state == DeleteRecoveryState::Absent)
+        && copies.iter().all(|c| match c.state {
+            DeleteRecoveryState::NewPrepared => c.journal.as_ref().is_some_and(|j| {
+                j.original_versions == *original
+                    && j.data_dirs.is_empty()
+                    && j.target_digest.is_none()
+                    && (c.current_digest.is_none() || c.current_digest == j.original_digest)
+            }),
+            DeleteRecoveryState::Absent => c.current_versions == *original,
+            _ => false,
+        })
 }
 
 fn rollback_pair<'a>(
@@ -6225,6 +6252,166 @@ mod tests {
             }
             assert_eq!(report.conflicting_transaction, Some(transaction), "{shape}");
             assert_eq!(tokio::fs::read(&path).await.unwrap(), suffix);
+        }
+    }
+
+    async fn publish_versioned_marker(disks: &[DiskStore], bucket: &str, incarnation: Uuid, skip: Option<usize>) -> Uuid {
+        let marker = Uuid::new_v4();
+        let tx = Uuid::new_v4();
+        let request = FileInfo {
+            name: "object".into(),
+            version_id: Some(marker),
+            mod_time: Some(time::OffsetDateTime::now_utc()),
+            deleted: true,
+            mark_deleted: true,
+            ..Default::default()
+        };
+        for (i, disk) in disks.iter().enumerate() {
+            if Some(i) == skip {
+                continue;
+            }
+            disk.delete_version_recoverable(
+                bucket,
+                "object",
+                request.clone(),
+                false,
+                DeleteOptions {
+                    old_data_dir: Some(tx),
+                    delete_recovery_bucket_incarnation: Some(incarnation),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("prepare creation");
+            publish(disk, bucket, tx).await;
+        }
+        marker
+    }
+
+    async fn stage_version_batch(disks: &[DiskStore], bucket: &str, incarnation: Uuid, ids: &[Uuid], commit: bool) -> Uuid {
+        let tx = Uuid::new_v4();
+        for disk in disks {
+            let versions = ids
+                .iter()
+                .map(|id| FileInfo {
+                    name: "object".into(),
+                    version_id: Some(*id),
+                    ..Default::default()
+                })
+                .collect();
+            let results = disk
+                .delete_versions_recoverable_with_namespace_owner(
+                    bucket,
+                    vec![crate::disk::FileInfoVersions {
+                        name: "object".into(),
+                        versions,
+                        ..Default::default()
+                    }],
+                    DeleteOptions {
+                        old_data_dir: Some(tx),
+                        recoverable_delete: true,
+                        delete_recovery_bucket_incarnation: Some(incarnation),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await;
+            assert_eq!(results, vec![None]);
+            if commit {
+                publish(disk, bucket, tx).await;
+            }
+        }
+        tx
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_rolls_back_witnessed_marker_batch_after_disjoint_purge() {
+        let bucket = "witnessed-markers";
+        let (_dirs, store, disks) = fixture_with_drive_count(bucket, 6).await;
+        let data = put(&store, bucket, &[42; 4096], true).await.unwrap();
+        let inc = store.bucket_incarnation_id_from_disk(bucket).await.unwrap();
+        let mut pending = Vec::new();
+        for _ in 0..16 {
+            pending.push(publish_versioned_marker(&disks, bucket, inc, None).await);
+        }
+        // Some earlier creations missed the drive that will witness the rollback.
+        let mut committed = vec![data];
+        for i in 0..6 {
+            committed.push(publish_versioned_marker(&disks, bucket, inc, (i < 4).then_some(0)).await);
+        }
+        stage_version_batch(&disks, bucket, inc, &committed, true).await;
+        let prepared = stage_version_batch(&disks[1..], bucket, inc, &pending, false).await;
+        let witness = disks[0]
+            .inspect_delete_transaction(bucket, "object", prepared)
+            .await
+            .unwrap()
+            .current_versions;
+        assert_eq!(witness.len(), pending.len());
+        assert!(
+            witness
+                .iter()
+                .all(|v| v.deleted && v.version_id.is_some_and(|id| pending.contains(&id)))
+        );
+        let set = &store.pools[0].disk_set[0];
+        for dry_run in [true, false, false] {
+            let mut context = DeleteRecoveryContext::new(Some(inc), &|| true);
+            context.classify_generation_conflicts = true;
+            context.dry_run = dry_run;
+            let report = set.recover_delete_object(bucket, "object", context).await.unwrap();
+            assert_eq!((report.blocked, report.pending, report.conflicting_transaction), (0, 0, None));
+            if dry_run {
+                assert_eq!(report.rolled_back, 1);
+            }
+            for (index, disk) in disks.iter().enumerate() {
+                let state = disk.inspect_delete_transaction(bucket, "object", prepared).await.unwrap();
+                if dry_run && index != 0 {
+                    assert!(state.current_versions.is_empty());
+                    assert_eq!(state.state, DeleteRecoveryState::NewPrepared);
+                } else {
+                    assert_eq!(state.current_versions, witness);
+                    assert_eq!(state.state, DeleteRecoveryState::Absent);
+                }
+            }
+        }
+        let report = set
+            .recover_delete_object(bucket, "object", DeleteRecoveryContext::new(Some(inc), &|| true))
+            .await
+            .unwrap();
+        assert_eq!(report.discovered, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_does_not_restore_payload_after_successor_purge() {
+        let bucket = "successor-purge";
+        let (_dirs, store, disks) = fixture_with_drive_count(bucket, 6).await;
+        let data = put(&store, bucket, &[42; 4096], true).await.unwrap();
+        let inc = store.bucket_incarnation_id_from_disk(bucket).await.unwrap();
+        let mut pending = Vec::new();
+        // Only three of six drives attest to the first marker. The later
+        // payload purge has quorum, but cannot certify this marker's creation.
+        pending.push(publish_versioned_marker(&disks[3..], bucket, inc, None).await);
+        for i in 1..16 {
+            pending.push(publish_versioned_marker(&disks, bucket, inc, (i == 1).then_some(0)).await);
+        }
+        let mut committed = vec![data];
+        for i in 0..3 {
+            committed.push(publish_versioned_marker(&disks, bucket, inc, (i == 0).then_some(1)).await);
+        }
+        let prepared = stage_version_batch(&disks, bucket, inc, &pending, false).await;
+        committed.push(publish_versioned_marker(&disks[2..], bucket, inc, None).await);
+        stage_version_batch(&disks[2..], bucket, inc, &committed, true).await;
+        let mut context = DeleteRecoveryContext::new(Some(inc), &|| true);
+        context.classify_generation_conflicts = true;
+        let report = store.pools[0].disk_set[0]
+            .recover_delete_object(bucket, "object", context)
+            .await
+            .unwrap();
+        assert!(report.conflicting_transaction.is_some());
+        assert_eq!(report.rolled_back, 0);
+        for disk in &disks[2..] {
+            let state = disk.inspect_delete_transaction(bucket, "object", prepared).await.unwrap();
+            assert!(state.current_versions.is_empty());
+            assert_eq!(state.state, DeleteRecoveryState::NewPrepared);
         }
     }
 

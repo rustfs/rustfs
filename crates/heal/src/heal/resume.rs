@@ -476,8 +476,11 @@ pub struct ResumeState {
 impl ResumeState {
     // RUSTFS_COMPAT_TODO(rustfs-10282-replacement-timeout): re-arm a legacy generic-deadline failure. Remove after the minimum supported direct upgrade bypasses the generic deadline and retained timeout intents are resolved.
     fn legacy_replacement_timeout_can_rearm(&self) -> bool {
-        self.error_message.as_deref() == Some("Heal task timeout")
-            && self.schema_version == CURRENT_RESUME_SCHEMA
+        self.error_message.as_deref() == Some("Heal task timeout") && self.exhausted_rebuild_can_rearm()
+    }
+
+    fn exhausted_rebuild_can_rearm(&self) -> bool {
+        self.schema_version == CURRENT_RESUME_SCHEMA
             && self.task_type == "erasure_set"
             && self.replacement_phase == ReplacementPhase::Rebuilding
             && !self.completed
@@ -495,6 +498,12 @@ impl ResumeState {
     #[doc(hidden)]
     pub fn legacy_replacement_timeout_can_rearm_for_test(&self) -> bool {
         self.legacy_replacement_timeout_can_rearm()
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn exhausted_rebuild_can_rearm_for_test(&self) -> bool {
+        self.exhausted_rebuild_can_rearm()
     }
 
     fn timeout_remount_matches(&self, targets: &[ReplacementTargetIdentity]) -> bool {
@@ -1387,6 +1396,77 @@ impl ResumeManager {
         self.save_state_strict().await
     }
 
+    pub(crate) async fn retry_exhausted_replacement(
+        storage: &dyn crate::heal::storage::HealStorageAPI,
+        set_disk_id: &str,
+        task_id: &str,
+    ) -> Result<bool> {
+        // Discovery can omit drives. Use it only to locate the execution locks.
+        for disk in storage.replacement_intent_disks(set_disk_id, None).await? {
+            let mut manager = match Self::load_from_disk_at(disk, task_id, ResumeStateFile::ReplacementIntent).await {
+                Ok(manager) => manager,
+                Err(Error::Disk(DiskError::FileNotFound)) => continue,
+                Err(error) => return Err(error),
+            };
+            let state = manager.get_state().await;
+            if state.set_disk_id != set_disk_id || !state.exhausted_rebuild_can_rearm() {
+                return Ok(false);
+            }
+            let execution = storage.replacement_execution(&state.replacement_targets).await?;
+            // An explicit retry addresses the exact generation. Only automatic
+            // legacy timeout recovery may hand it off across a remount.
+            if execution.identities() != state.replacement_target_identities {
+                return Err(Error::ReplacementTargetNotReady("replacement target mount changed".to_string()));
+            }
+            let disks = storage.replacement_retry_disks(set_disk_id).await?;
+            let Some(anchor) = manager.unique_retry_anchor(disks, &state).await? else {
+                return Ok(false);
+            };
+            manager.disk = anchor;
+            return manager.rearm_exhausted_rebuild(storage, &state, &execution).await;
+        }
+        Ok(false)
+    }
+
+    // Called under the target leases. The common retry path reloads the anchor
+    // and its proof. Any other copy would diverge after a single-file CAS.
+    async fn unique_retry_anchor(&self, disks: Vec<DiskStore>, state: &ResumeState) -> Result<Option<DiskStore>> {
+        let anchor = self.disk.endpoint().to_string();
+        if state.replacement_targets.contains(&anchor) {
+            return Ok(None);
+        }
+        let mut found = None;
+        for disk in disks {
+            let is_anchor = disk.endpoint().to_string() == anchor;
+            if is_anchor {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(disk.clone());
+            } else if Self::replacement_completion_proof_if_present(disk.clone(), &state.task_id)
+                .await?
+                .is_some()
+            {
+                return Ok(None);
+            }
+            for file in [
+                ResumeStateFile::LegacyReplacementIntent,
+                ResumeStateFile::Ordinary,
+                ResumeStateFile::ReplacementIntent,
+            ] {
+                if is_anchor && file == ResumeStateFile::ReplacementIntent {
+                    continue;
+                }
+                match Self::read_state_file(&disk, &state.task_id, file).await {
+                    Ok(_) => return Ok(None),
+                    Err(Error::Disk(DiskError::FileNotFound)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(found)
+    }
+
     // The target leases serialize executors, but discovery may have loaded
     // the intent before a newer executor completed a pass. Check its revision
     // before touching the separately persisted checkpoint, not just at CAS.
@@ -1398,12 +1478,12 @@ impl ResumeManager {
         Ok(current)
     }
 
-    async fn rearm_legacy_replacement_timeout(
+    async fn rearm_exhausted_rebuild(
         &self,
         storage: &dyn crate::heal::storage::HealStorageAPI,
         state: &ResumeState,
+        execution: &super::storage::ReplacementExecution,
     ) -> Result<bool> {
-        let execution = storage.replacement_execution(&state.replacement_targets).await?;
         let remounted = execution.identities() != state.replacement_target_identities;
         if remounted && state.replacement_lineage.len() >= handoff::MAX_HANDOFF_LINEAGE {
             return Err(replacement_recovery_conflict("replacement handoff lineage is full"));
@@ -1416,7 +1496,7 @@ impl ResumeManager {
         let markers = execution.markers().await?;
         if markers.iter().any(|marker| marker.as_deref() != Some(owner.as_str())) {
             return Err(Error::ReplacementOwnershipConflict(
-                "timed-out replacement no longer owns every target marker".to_string(),
+                "replacement no longer owns every target marker".to_string(),
             ));
         }
         if Self::replacement_completion_proof_if_present(self.disk.clone(), &state.task_id)
@@ -1429,9 +1509,7 @@ impl ResumeManager {
             .replacement_targets_ready_for_retry(&state.set_disk_id, &state.replacement_targets, execution.identities())
             .await?
         {
-            return Err(Error::ReplacementTargetNotReady(
-                "timed-out replacement targets are not ready".to_string(),
-            ));
+            return Err(Error::ReplacementTargetNotReady("replacement targets are not ready".to_string()));
         }
         if remounted {
             // Checkpoint validation can persist a blocked marker. Only do it
@@ -1444,7 +1522,7 @@ impl ResumeManager {
                 ));
             }
             current
-                .reserve_replacement_handoff(state, &execution, buckets, handoff::HandoffAdmission::LegacyTimeout(markers))
+                .reserve_replacement_handoff(state, execution, buckets, handoff::HandoffAdmission::LegacyTimeout(markers))
                 .await?;
             *self.state.write().await = current.get_state().await;
             return Ok(true);
@@ -1467,7 +1545,7 @@ impl ResumeManager {
             };
             next.reset_for_retry();
             // Admit one pass and consume the old reason in the same revision.
-            next.error_message = Some("Replacement heal interrupted by a legacy task deadline; retry pending".to_string());
+            next.error_message = Some("Replacement rebuild retry pending".to_string());
         }
         current.save_state_strict().await?;
         *self.state.write().await = current.get_state().await;
@@ -1482,7 +1560,8 @@ impl ResumeManager {
     ) -> Result<bool> {
         let state = self.get_state().await;
         if state.legacy_replacement_timeout_can_rearm() {
-            return self.rearm_legacy_replacement_timeout(storage, &state).await;
+            let execution = storage.replacement_execution(&state.replacement_targets).await?;
+            return self.rearm_exhausted_rebuild(storage, &state, &execution).await;
         }
         if !replacement_retry_is_exhausted_active(&state) {
             return Ok(false);

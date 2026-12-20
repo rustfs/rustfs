@@ -26,6 +26,28 @@ use crate::scanner_budget::ScannerCycleBudget;
 
 pub(super) const PARKED_DIRECTORIES_PER_DISK: usize = 32;
 
+/// Typed marker attached to `io::ErrorKind::Interrupted` errors raised when a
+/// directory's `DirectoryStamp` changes during traversal (`rustfs/rustfs#10641`),
+/// distinguishing live namespace mutations from unrelated OS `EINTR` or cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectoryChangedError(&'static str);
+
+impl std::fmt::Display for DirectoryChangedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for DirectoryChangedError {}
+
+pub(crate) fn directory_changed_io_error(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, DirectoryChangedError(message))
+}
+
+pub(crate) fn is_directory_changed_io_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Interrupted && err.get_ref().is_some_and(|inner| inner.is::<DirectoryChangedError>())
+}
+
 /// Only a positively identified disk can re-adopt a linked tree. A missing
 /// format on an otherwise visible local drive uses its directory generation;
 /// genuine format I/O errors propagate before any cached subtotals are used.
@@ -580,7 +602,7 @@ impl ScannerDirectory {
         if let Some(listing) = &mut self.listing {
             listing.failed = true;
         }
-        Err(io::Error::new(io::ErrorKind::Interrupted, "scanner directory changed during traversal"))
+        Err(directory_changed_io_error("scanner directory changed during traversal"))
     }
 
     pub(super) fn folder_count(&self) -> Option<usize> {

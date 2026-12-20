@@ -368,11 +368,11 @@ class ConsoleApiContractTests(unittest.TestCase):
         self.assertEqual(post_headers.get("Content-Type"), "application/json")
         self.assertEqual(
             json.loads(post_body.decode()),
-            {"checks": [{"id": "console-smoke", "action": "s3:ListAllMyBuckets"}]},
+            {"checks": verify.console_permissions_checks()},
         )
 
     def test_rejects_426_upgrade_required_and_route_skew_on_account_permissions(self):
-        for status in (426, 404, 405, 403, 500, 501):
+        for status in (400, 426, 404, 405, 403, 500, 501):
             with self.subTest(status=status):
                 routes = self._valid_routes()
                 routes[("POST", "/rustfs/admin/v4/account/permissions")] = lambda h, b, a, s, code=status: (code, "text/plain", b"", {})

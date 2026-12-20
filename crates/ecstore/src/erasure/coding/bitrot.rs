@@ -70,6 +70,12 @@ pub trait ShardSource: AsyncRead + Send + Sync + Unpin {
         None
     }
 
+    /// Borrow and consume exactly `n` contiguous bytes for synchronous verification.
+    /// A short or streaming source must return `None` without advancing.
+    fn try_borrow_block(&mut self, _n: usize) -> Option<&[u8]> {
+        None
+    }
+
     /// Like `try_take_block`, but a deferred reader can first finish opening its source.
     /// A short or streaming source must return `None` without consuming bytes.
     fn poll_take_block(&mut self, _cx: &mut Context<'_>, n: usize) -> Poll<std::io::Result<Option<bytes::Bytes>>> {
@@ -83,11 +89,27 @@ pub trait ShardSource: AsyncRead + Send + Sync + Unpin {
     }
 }
 
-/// Borrowed and owned byte slices are ordinary streaming sources: they carry no
-/// `Bytes` to hand out, so they take the default and keep the old copy path.
-impl ShardSource for std::io::Cursor<Vec<u8>> {}
+fn borrow_cursor_block<T: AsRef<[u8]>>(cursor: &mut std::io::Cursor<T>, n: usize) -> Option<&[u8]> {
+    let start = usize::try_from(cursor.position()).ok()?;
+    let end = start.checked_add(n)?;
+    if end > cursor.get_ref().as_ref().len() {
+        return None;
+    }
+    cursor.set_position(u64::try_from(end).ok()?);
+    Some(&cursor.get_ref().as_ref()[start..end])
+}
 
-impl ShardSource for std::io::Cursor<&[u8]> {}
+impl ShardSource for std::io::Cursor<Vec<u8>> {
+    fn try_borrow_block(&mut self, n: usize) -> Option<&[u8]> {
+        borrow_cursor_block(self, n)
+    }
+}
+
+impl ShardSource for std::io::Cursor<&[u8]> {
+    fn try_borrow_block(&mut self, n: usize) -> Option<&[u8]> {
+        borrow_cursor_block(self, n)
+    }
+}
 
 impl ShardSource for Box<dyn AsyncRead + Send + Sync + Unpin> {}
 
@@ -747,8 +769,25 @@ where
             return self.read_quantized_appending(out, want).await;
         }
 
-        let need = hash_size + want;
+        let need = hash_size
+            .checked_add(want)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bitrot frame length overflows"))?;
         self.last_frame_count = 1;
+
+        // Verify in place before copying to the caller. Offloaded verification
+        // requires owned storage, and budgeted readers retain scratch accounting.
+        if self.memory_budget.is_none()
+            && !should_offload_verify(self.skip_verify, need)
+            && let Some(frame) = self.inner.try_borrow_block(need)
+        {
+            if frame.len() != need {
+                return Err(short_shard_read(frame.len().saturating_sub(hash_size), want));
+            }
+            let (data, verify) = split_and_verify(&self.hash_algo, self.skip_verify, frame)?;
+            out.extend_from_slice(data);
+            self.last_verify_duration = verify;
+            return Ok(want);
+        }
 
         if let Some(block) = self.inner.try_take_block(need) {
             if rustfs_io_metrics::get_stage_metrics_enabled() {
@@ -1605,7 +1644,9 @@ impl BitrotWriterWrapper {
         if self.bitrot_writer.shard_size == 0 || buf.len() > self.bitrot_writer.shard_size {
             // The owned single-frame fast path cannot write a quantized shard.
             // No precomputed digest is available for this fallback.
-            self.write_framed_shard(&buf).await.map(|written| (written, None))
+            // Keep the multi-frame hash and IoSlice arrays out of every
+            // single-frame shard future in the concurrent writer set.
+            Box::pin(self.write_framed_shard(&buf)).await.map(|written| (written, None))
         } else {
             self.bitrot_writer.write_shard_bytes(buf, integrity_spec).await
         }
@@ -3849,9 +3890,8 @@ mod tests {
     /// `[hash][data]` block instead of copying it into the scratch buffer; if that
     /// ever diverged, GET would return different bytes.
     ///
-    /// The first assertion is the non-vacuity gate: it proves `try_take_block`
-    /// actually fires for `Cursor<Bytes>` (and does not for `Cursor<Vec<u8>>`), so
-    /// the equivalence below is really comparing two different code paths.
+    /// A counting reader ensures the streaming comparison exercises an actual
+    /// read even when both types of in-memory cursor can avoid scratch.
     #[tokio::test]
     async fn in_memory_fast_path_fires_and_matches_the_streaming_path() {
         use bytes::Bytes;
@@ -3866,17 +3906,20 @@ mod tests {
             .await
             .expect("write shard");
 
-        // Non-vacuity: the fast path exists for Bytes and not for Vec.
         let mut mem = Cursor::new(Bytes::from(encoded.clone()));
         assert!(
             ShardSource::try_take_block(&mut mem, 8).is_some(),
             "Cursor<Bytes> must be able to hand out a block, otherwise the fast path is dead code"
         );
         assert_eq!(mem.position(), 8, "taking a block must advance like a read of the same length");
-        let mut streamed = std::io::Cursor::new(encoded.clone());
+        let mut streamed = CountingReader {
+            data: Cursor::new(encoded.clone()),
+            reads: Arc::new(AtomicUsize::new(0)),
+            chunk: SHARD + algo.size(),
+        };
         assert!(
             ShardSource::try_take_block(&mut streamed, 8).is_none(),
-            "a non-Bytes source must stay on the streaming path"
+            "a streaming source must decline block handoff"
         );
         // A block larger than what is left must decline rather than truncate.
         let mut short = Cursor::new(Bytes::from_static(b"1234"));
@@ -3900,14 +3943,67 @@ mod tests {
             "the synchronous fast path must not allocate scratch storage"
         );
 
+        let mut borrowed = BitrotReader::new(Cursor::new(encoded), SHARD, algo.clone(), false);
+        let mut via_borrow = Vec::new();
+        borrowed.read_appending(&mut via_borrow, SHARD).await.expect("borrowed read");
+        assert_eq!(borrowed.buf.capacity(), 0);
+        assert_eq!(via_borrow, data);
+
         let mut via_stream: Vec<u8> = Vec::with_capacity(SHARD);
-        BitrotReader::new(std::io::Cursor::new(encoded), SHARD, algo, false)
-            .read_appending(&mut via_stream, SHARD)
-            .await
-            .expect("streaming read");
+        let mut reader = BitrotReader::new(streamed, SHARD, algo, false);
+        reader.read_appending(&mut via_stream, SHARD).await.expect("streaming read");
+        assert_eq!(reader.inner.reads.load(Ordering::SeqCst), 1);
 
         assert_eq!(via_mem, via_stream, "the two paths must return identical bytes");
         assert_eq!(via_mem, data);
+    }
+
+    #[tokio::test]
+    async fn borrowed_frames_advance_once_and_never_append_unverified_bytes() {
+        let algo = HashAlgorithm::HighwayHash256;
+        let mut wire = Vec::new();
+        for data in [b"good", b"bad!", b"tail"] {
+            wire.extend_from_slice(algo.hash_encode(data).as_ref());
+            wire.extend_from_slice(data);
+        }
+        let frame = algo.size() + 4;
+        wire[frame] ^= 1;
+        wire.pop();
+        let mut reader = BitrotReader::new(Cursor::new(wire.as_slice()), 4, algo, false);
+        let mut out = b"prefix".to_vec();
+        assert_eq!(reader.read_appending(&mut out, 4).await.expect("first frame"), 4);
+        assert_eq!(out, b"prefixgood");
+        assert_eq!(reader.buf.capacity(), 0);
+        assert_eq!(reader.last_read_dispatch_count(), 0);
+        assert_eq!(
+            reader.read_appending(&mut out, 4).await.expect_err("bad digest").kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(reader.inner.position(), u64::try_from(2 * frame).expect("two frames"));
+        assert_eq!(
+            reader.read_appending(&mut out, 4).await.expect_err("short tail").kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(reader.inner.position(), u64::try_from(wire.len()).expect("wire length"));
+        assert_eq!(out, b"prefixgood");
+    }
+
+    #[tokio::test]
+    async fn owned_shard_writes_match_single_and_multiple_frame_wire_bytes() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        for len in [7, 8, 9, 64, 65] {
+            let data = Bytes::from((0..len).collect::<Vec<u8>>());
+            let mut expected = Vec::new();
+            for frame in data.chunks(8) {
+                expected.extend_from_slice(algo.hash_encode(frame).as_ref());
+                expected.extend_from_slice(frame);
+            }
+            let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), 8, algo.clone());
+            let result = writer.write_shard_bytes(data, None).await.expect("write owned shard");
+            assert_eq!(result, (usize::from(len), None));
+            writer.shutdown().await.expect("flush frames");
+            assert_eq!(writer.into_inline_data().expect("inline data"), expected);
+        }
     }
 
     /// A corrupt shard must fail on the fast path too — the slice is verified

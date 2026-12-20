@@ -24,13 +24,15 @@
 //! ```bash
 //! RUSTFLAGS="--cfg tokio_unstable" \
 //! RUSTFS_RUNTIME_DIAL9_ENABLED=true \
-//! RUSTFS_RUNTIME_DIAL9_OUTPUT_DIR=/tmp/rustfs-dial9-smoke \
+//! RUSTFS_RUNTIME_DIAL9_OUTPUT_DIR="$(mktemp -d)" \
 //! RUSTFS_RUNTIME_DIAL9_MAX_FILE_SIZE=65536 \
 //! RUSTFS_RUNTIME_DIAL9_ROTATION_COUNT=4 \
 //!   cargo run -p rustfs-obs --features dial9 --example dial9_smoke
 //! ```
 
 use rustfs_obs::dial9::{Dial9Config, build_traced_runtime};
+use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 
 const USAGE: &str = "\
@@ -43,27 +45,35 @@ before running this example (see the module docs for a full command line)";
 /// recorded, even though the file exists and the guard looks healthy.
 const MIN_EXPECTED_TRACE_BYTES: u64 = 2048;
 
-fn segment_bytes(dir: &Path, prefix: &str) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(prefix)))
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.len())
-        .sum()
+fn sealed_segments(dir: &Path) -> io::Result<HashMap<u64, u64>> {
+    let mut segments = HashMap::new();
+    if !dir.try_exists()? {
+        return Ok(segments);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(index) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("trace.")?.strip_suffix(".bin")?.parse().ok())
+            && entry.file_type()?.is_file()
+        {
+            segments.insert(index, entry.metadata()?.len());
+        }
+    }
+    Ok(segments)
 }
 
-fn main() {
+fn main() -> io::Result<()> {
     let config = Dial9Config::from_env();
     if !config.enabled {
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
 
-    let output_dir = std::path::PathBuf::from(&config.output_dir);
-    println!("output_dir      = {}", config.output_dir);
+    let output_dir = config.base_path();
+    let before = sealed_segments(&output_dir)?;
+    println!("trace directory = {}", output_dir.display());
     println!("disk budget     = {} bytes", config.total_disk_budget());
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -97,14 +107,38 @@ fn main() {
     drop(guard);
     drop(runtime);
 
-    let bytes = segment_bytes(&output_dir, &config.file_prefix);
+    // A previous run's segments must not turn a failed recording into a pass.
+    let bytes: u64 = sealed_segments(&output_dir)?
+        .into_iter()
+        .filter(|(index, _)| !before.contains_key(index))
+        .map(|(_, size)| size)
+        .sum();
     println!("trace bytes     = {bytes}");
 
     assert!(
         bytes >= MIN_EXPECTED_TRACE_BYTES,
-        "dial9 wrote only {bytes} bytes to {} (expected >= {MIN_EXPECTED_TRACE_BYTES}); \
-         the segment holds a header but no events, so recording never started",
+        "dial9 sealed only {bytes} new trace bytes in {} (expected >= {MIN_EXPECTED_TRACE_BYTES})",
         output_dir.display()
     );
     println!("\nOK: dial9 recorded {bytes} bytes of trace data.");
+    Ok(())
+}
+
+#[test]
+fn smoke_counts_only_sealed_trace_files_in_the_configured_family() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = Dial9Config {
+        output_dir: root.path().to_string_lossy().into_owned(),
+        file_prefix: "custom".to_owned(),
+        ..Default::default()
+    };
+    let family = config.base_path();
+    assert!(sealed_segments(&family)?.is_empty());
+    std::fs::create_dir_all(family.join("trace.2.bin"))?;
+    std::fs::write(root.path().join("custom.0.bin"), [1; 4096])?;
+    std::fs::write(family.join("trace.0.bin"), [1; 128])?;
+    std::fs::write(family.join("trace.1.bin.active"), [1; 4096])?;
+    std::fs::write(family.join("trace.unrelated.bin"), [1; 4096])?;
+    assert_eq!(sealed_segments(&family)?, HashMap::from([(0, 128)]));
+    Ok(())
 }

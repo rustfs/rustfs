@@ -694,7 +694,7 @@ impl Disk {
                     journal: journal.clone(),
                 };
                 let (mut results, work_limit_exceeded) = disk
-                    .try_finish_and_finalize_prepared_delete_batch(volume, &[item], work_budget.as_deref())
+                    .try_finish_and_finalize_prepared_delete_batch(volume, vec![item], work_budget.as_deref())
                     .await?;
                 if work_limit_exceeded && !results.first().copied().unwrap_or(false) {
                     return Err(DiskError::DeleteRecoveryWorkLimit);
@@ -744,14 +744,14 @@ impl Disk {
     pub(crate) async fn try_finish_and_finalize_prepared_delete_batch(
         &self,
         volume: &str,
-        items: &[FinishPreparedDeleteBatchItem],
+        items: Vec<FinishPreparedDeleteBatchItem>,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
         work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
         published_states: Vec<Option<local::delete_recovery::LocalPublishedDeleteState>>,
     ) -> Result<local::delete_recovery::PreparedDeleteBatchFinalizeOutcome> {
         match self {
             Self::Local(disk) => {
-                disk.try_finish_and_finalize_prepared_delete_batch(volume, items, namespace_owner, work_budget, published_states)
+                disk.try_finish_and_finalize_prepared_delete_batch(volume, &items, namespace_owner, work_budget, published_states)
                     .await
             }
             Self::Remote(disk) => {
@@ -858,7 +858,7 @@ impl Disk {
         let local_budget = max_entries.map(|limit| Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(limit)));
         let states = (0..items.len()).map(|_| None).collect();
         let outcome = self
-            .try_finish_and_finalize_prepared_delete_batch(volume, &items, None, local_budget.clone(), states)
+            .try_finish_and_finalize_prepared_delete_batch(volume, items, None, local_budget.clone(), states)
             .await?;
         let visited = match (max_entries, local_budget) {
             (Some(limit), Some(budget)) => limit.saturating_sub(budget.remaining()),
