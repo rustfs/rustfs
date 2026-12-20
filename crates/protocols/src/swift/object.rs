@@ -1284,9 +1284,24 @@ pub async fn copy_object(
     sse::strip_source_encryption_metadata(&mut new_metadata);
     validate_metadata(&new_metadata)?;
 
-    // 13. Atomically reserve destination container quota (self-copy overwrites in place
-    // with zero net size/count delta while still failing if already over quota).
-    let (reserve_bytes, reserve_objects) = if is_self_copy { (0, 0) } else { (src_plaintext_size, 1) };
+    // 13. Atomically reserve destination container quota. Overwriting an
+    // existing destination does not add an object and only needs the positive
+    // byte delta, so quota admission matches the post-write usage overlay.
+    let existing_destination_size = if is_self_copy {
+        Some(src_plaintext_size)
+    } else {
+        let lookup_opts = SwiftObjectOptions::default();
+        store
+            .get_object_info(&dst_bucket, &dst_s3_key, &lookup_opts)
+            .await
+            .ok()
+            .filter(|info| !info.delete_marker)
+            .map(|info| logical_object_size_u64(&info))
+    };
+    let (reserve_bytes, reserve_objects) = match existing_destination_size {
+        Some(previous_size) => (src_plaintext_size.saturating_sub(previous_size), 0),
+        None => (src_plaintext_size, 1),
+    };
     let quota_guard =
         super::quota::reserve_upload_quota(dst_account, dst_container, Some(reserve_bytes), reserve_objects, credentials).await?;
 

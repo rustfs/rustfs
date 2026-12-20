@@ -74,7 +74,7 @@ pub(crate) mod tagging {
 }
 
 pub(crate) mod versioning {
-    pub(crate) use super::storage_contracts::{ListOperations, ObjectOperations};
+    pub(crate) use super::storage_contracts::ListOperations;
 }
 
 const LOG_COMPONENT_PROTOCOLS: &str = "protocols";

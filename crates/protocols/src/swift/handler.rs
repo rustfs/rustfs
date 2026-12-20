@@ -992,7 +992,9 @@ async fn handle_authenticated_request(
                         // back instead of the real previous version.
                         let object_exists = object::head_object(&account, &container, &object, &credentials).await.is_ok();
 
-                        // Step 1: Try to restore previous version from archive
+                        // Step 1: Try to restore previous version from archive.
+                        // Propagate restore failures: falling through to delete_object
+                        // would destroy the live object (or a freshly restored copy).
                         let restored = super::versioning::restore_previous_version(
                             &account,
                             &container,
@@ -1000,19 +1002,7 @@ async fn handle_authenticated_request(
                             &archive_container,
                             &credentials,
                         )
-                        .await
-                        .unwrap_or_else(|e| {
-                            // Log restore error but don't fail the DELETE
-                            tracing::warn!(
-                                event = EVENT_SWIFT_TEMPURL_STATE,
-                                component = LOG_COMPONENT_PROTOCOLS,
-                                subsystem = LOG_SUBSYSTEM_SWIFT_HANDLER,
-                                result = "restore_after_delete_failed",
-                                error = %e,
-                                "swift tempurl state changed"
-                            );
-                            false
-                        });
+                        .await?;
 
                         // Step 2: If no version was restored, delete the object
                         // (This handles the case where object exists but has no archived versions)

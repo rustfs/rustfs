@@ -53,16 +53,16 @@
 
 use super::account::validate_account_access;
 use super::container::ContainerMapper;
-use super::object::{ObjectKeyMapper, SwiftObjectOptions as ObjectOptions, head_object};
+use super::object::{ObjectKeyMapper, head_object};
 use super::resolve_swift_object_store_handle;
-use super::storage_api::versioning::{ListOperations as _, ObjectOperations as _};
+use super::storage_api::versioning::ListOperations as _;
 use super::{SwiftError, SwiftResult};
 use rustfs_credentials::Credentials;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 const LOG_COMPONENT_PROTOCOLS: &str = "protocols";
 const LOG_SUBSYSTEM_SWIFT_VERSIONING: &str = "swift_versioning";
@@ -340,19 +340,6 @@ pub async fn restore_previous_version(
         "swift versioning restore state changed"
     );
 
-    // Validate account and get project_id for archive cleanup.
-    let project_id = validate_account_access(account, credentials)?;
-
-    // Map archive container to S3 bucket and object name to key for cleanup.
-    let mapper = ContainerMapper::default();
-    let archive_bucket = mapper.swift_to_s3_bucket(archive_container, &project_id);
-    let version_key = ObjectKeyMapper::swift_to_s3_key(newest_version)?;
-
-    // Get storage layer for archive cleanup.
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
-
     // Restore through Swift's object copy path so the archived snapshot is read
     // with its metadata/encryption state and written through the normal object writer.
     super::object::copy_object(
@@ -380,23 +367,22 @@ pub async fn restore_previous_version(
         SwiftError::InternalServerError(format!("Failed to restore version: {}", e))
     })?;
 
-    let opts = ObjectOptions::default();
-
-    // Delete the version from archive after successful restore
-    store.delete_object(&archive_bucket, &version_key, opts).await.map_err(|e| {
-        error!(
+    // Delete the restored archive entry through the Swift object delete path so
+    // archive usage overlay and expiration tracking are updated consistently.
+    // The live object is already restored, so a cleanup failure is logged but
+    // must not make the caller treat the restore as failed.
+    if let Err(e) = super::object::delete_object(account, archive_container, newest_version, credentials).await {
+        warn!(
             event = EVENT_SWIFT_VERSIONING_RESTORE_STATE,
             component = LOG_COMPONENT_PROTOCOLS,
             subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
             result = "archive_cleanup_failed",
-            archive_bucket = %archive_bucket,
-            version_key = %version_key,
+            archive_container = %archive_container,
+            version_name = %newest_version,
             error = %e,
             "swift versioning restore state changed"
         );
-        // Don't fail the restore if deletion fails - object is restored
-        SwiftError::InternalServerError(format!("Version restored but cleanup failed: {}", e))
-    })?;
+    }
 
     debug!(
         event = EVENT_SWIFT_VERSIONING_RESTORE_STATE,
