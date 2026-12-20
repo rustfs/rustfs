@@ -47,7 +47,7 @@ The server rejects zero values for `RUSTFS_RUNTIME_WORKER_THREADS`, `RUSTFS_RUNT
 
 `RUSTFS_RUNTIME_MAX_IO_EVENTS_PER_TICK` sets the event buffer capacity (default 1024, range 1 through 2147483647). Optional `RUSTFS_RUNTIME_MAX_IO_EVENTS_PER_BUSY_TICK` limits zero-wait polls to a smaller batch when workers have runnable tasks. It must be positive and no larger than the regular capacity. An unset or equal value reuses the regular buffer. A smaller value allocates a second event buffer and leaves excess events for subsequent polls. Waiting polls retain the full capacity. As with other numeric runtime settings, values that fail unsigned integer parsing fall back to the default.
 
-When bursts of ready sockets coincide with growing queues, compare a smaller busy limit against the unset baseline under the same load. Check request latency, throughput and CPU usage together. Smaller batches can require more polls to drain a burst. Remove the override and restart to restore the shared buffer.
+Leave `RUSTFS_RUNTIME_MAX_IO_EVENTS_PER_BUSY_TICK` unset in normal deployments. A smaller batch can require more polls to drain a burst. Before applying an override, compare the same binary with the setting unset and set under representative load. Record GET and PUT p99, throughput, CPU and RSS. The global queue gauge omits runnable tasks on worker-local queues, so a low reading alone cannot establish that the runtime has spare capacity. Remove the override and restart to restore the shared buffer.
 
 ### Linux transparent huge pages
 
@@ -57,7 +57,9 @@ Linux RustFS binaries disable transparent huge pages for mimalloc by default. Th
 
 With `RUSTFS_ALLOCATOR_RECLAIM_ENABLED=true` (the default), the first sample runs after one full `RUSTFS_ALLOCATOR_RECLAIM_INTERVAL_SECS` period. Each sample checks request, delete-tail, scanner, heal, EC and GET-buffer activity. An active sample clears the idle streak. The default of three consecutive idle samples (`RUSTFS_ALLOCATOR_RECLAIM_IDLE_INTERVALS=3`) at 30 seconds each allows the first collection after about 90 seconds. A delayed sample counts once. The next period starts after sampling or collection finishes. Check the activity gauges, skipped reasons and idle streak when interpreting a capture.
 
-On the multi-threaded server runtime, Tokio can hand off scheduling to another thread while mimalloc collects the calling thread's heap and checks shared arenas. The reclaim success counter does not establish that every worker heap was collected or that RSS decreased. Cancellation stops future samples. A collection already in progress runs to completion.
+On the multi-threaded server runtime, Tokio can hand off scheduling while mimalloc collects the calling thread's heap and checks shared arenas. The handoff needs available blocking capacity. If all blocking threads are occupied, collection still runs on the calling worker. Other tasks on that worker may have to wait until it returns. The reclaim success counter does not establish that every worker heap was collected or that RSS decreased. Cancellation stops future samples. A collection already in progress runs to completion.
+
+To assess the effect of an upgrade, keep the busy limit unset on both versions. Reproduce a burst after a quiet interval with the same blocking-pool load on each version. Record when collection actually ran relative to the first request, and compare the first second of the burst separately from the whole run. Use the [ABBA drift check](hotpath-warp-ab-runbook.md#gate) before attributing a difference to the upgrade.
 
 ## Isolate the retaining path
 

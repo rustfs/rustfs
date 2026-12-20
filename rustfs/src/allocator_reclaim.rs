@@ -500,8 +500,8 @@ async fn allocator_reclaim_loop(
         }
 
         // mi_collect visits the calling thread's heap as well as shared arenas.
-        // Hand off scheduling, not the collection, and never queue stale idle
-        // decisions on the blocking pool. Current-thread runtimes cannot hand off.
+        // block_in_place lets Tokio hand off scheduling if the blocking pool has
+        // room. Collection stays on this thread even when that pool is full.
         if tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
             tokio::task::block_in_place(&mut reclaim);
         } else {
@@ -584,7 +584,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn reclaim_keeps_the_worker_heap_and_allows_other_tasks_to_run() {
+    async fn reclaim_allows_other_tasks_to_run_with_spare_blocking_capacity() {
         let ctx = CancellationToken::new();
         let worker = tokio::spawn(async move {
             let owner = std::thread::current().id();
@@ -602,6 +602,52 @@ mod tests {
             .await
             .expect("worker deadline")
             .expect("collector task");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn mimalloc_reclaim_and_worker_resume_do_not_require_a_free_blocking_thread() {
+        use std::sync::mpsc;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .on_thread_start(rustfs_mimalloc::set_current_thread_in_threadpool)
+            .enable_time()
+            .build()
+            .expect("single-worker runtime");
+        let (started, occupied) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let blocker = runtime.spawn_blocking(move || {
+            started.send(()).expect("notify test");
+            wait.recv_timeout(Duration::from_secs(15)).expect("release blocking thread");
+        });
+        occupied.recv_timeout(Duration::from_secs(5)).expect("blocking pool occupied");
+
+        // A runtime timer cannot enforce this deadline if the sole worker stalls.
+        let (resumed, progress) = mpsc::channel();
+        let worker = runtime.spawn(async move {
+            let owner = std::thread::current().id();
+            let ctx = CancellationToken::new();
+            allocator_reclaim_loop(ctx.clone(), Duration::from_millis(1), 1, ReclaimableWorkSnapshot::default, || {
+                assert_eq!(std::thread::current().id(), owner);
+                super::collect_allocator_memory(true).expect("collect the worker heap");
+                ctx.cancel();
+            })
+            .await;
+            assert!(ctx.is_cancelled(), "collection must have run");
+            tokio::spawn(async move {
+                assert_eq!(std::thread::current().id(), owner);
+                resumed.send(()).expect("report worker progress");
+            })
+            .await
+            .expect("post-collection task");
+        });
+        let result = progress.recv_timeout(Duration::from_secs(5));
+        release.send(()).expect("blocking thread stayed occupied");
+        result.expect("worker must resume before the blocking thread is released");
+        runtime.block_on(blocker).expect("blocker completed");
+        runtime.block_on(worker).expect("reclaim worker completed");
     }
 
     #[test]
