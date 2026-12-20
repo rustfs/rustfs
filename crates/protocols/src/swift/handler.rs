@@ -307,7 +307,10 @@ async fn handle_swift_request(
 
             tempurl.validate_request(method.as_str(), path, &tempurl_params, client_ip)?;
 
-            // TempURL is valid - proceed with request (no credentials needed)
+            // TempURL is valid. The signature is already bound to the request
+            // method, path, expiry and optional IP range, so scope the object
+            // handler to this account without requiring a user token.
+            let credentials = super::account::tempurl_account_credentials(account)?;
             debug!(
                 event = EVENT_SWIFT_TEMPURL_STATE,
                 component = LOG_COMPONENT_PROTOCOLS,
@@ -321,7 +324,7 @@ async fn handle_swift_request(
 
             // Reconstruct request for object operation
             let req = Request::from_parts(parts, body);
-            handle_tempurl_object_request(req, route).await
+            handle_tempurl_object_request(req, route, credentials).await
         } else {
             // No TempURL key configured for this account
             Err(SwiftError::Unauthorized("TempURL key not configured for this account".to_string()))
@@ -365,7 +368,11 @@ async fn handle_swift_request(
 }
 
 /// Handle TempURL-authenticated object requests
-async fn handle_tempurl_object_request(req: Request<SwiftRequestBody>, route: SwiftRoute) -> Result<Response<Body>, SwiftError> {
+async fn handle_tempurl_object_request(
+    req: Request<SwiftRequestBody>,
+    route: SwiftRoute,
+    credentials: Credentials,
+) -> Result<Response<Body>, SwiftError> {
     let SwiftRoute::Object {
         account,
         container,
@@ -382,15 +389,15 @@ async fn handle_tempurl_object_request(req: Request<SwiftRequestBody>, route: Sw
     match method {
         Method::GET => {
             // TempURL GET request
-            handle_object_get(&account, &container, &object, &headers, &None).await
+            handle_object_get(&account, &container, &object, &headers, &credentials).await
         }
         Method::HEAD => {
             // TempURL HEAD request
-            handle_object_head(&account, &container, &object, &None).await
+            handle_object_head(&account, &container, &object, &credentials).await
         }
         Method::PUT => {
             // TempURL PUT request (upload via TempURL)
-            handle_object_put(&account, &container, &object, body, &headers, &None).await
+            handle_object_put(&account, &container, &object, body, &headers, &credentials).await
         }
         _ => Err(SwiftError::BadRequest(format!("Method {} not allowed via TempURL", method))),
     }
@@ -1146,7 +1153,7 @@ fn resolve_symlink_chain<'a>(
     account: &'a str,
     container: &'a str,
     object: &'a str,
-    credentials: &'a Option<Credentials>,
+    credentials: &'a Credentials,
     depth: u8,
     visited: std::collections::HashSet<crate::swift::symlink::SymlinkPath>,
 ) -> SymlinkResolutionFuture<'a> {
@@ -1161,12 +1168,7 @@ fn resolve_symlink_chain<'a>(
         new_visited.insert(symlink::SymlinkPath::new(account, container, object));
 
         // Get object metadata
-        let info = if let Some(creds) = credentials {
-            object::head_object(account, container, object, creds).await?
-        } else {
-            // TempURL without credentials - return as-is
-            return Ok((account.to_string(), container.to_string(), object.to_string(), None));
-        };
+        let info = object::head_object(account, container, object, credentials).await?;
 
         // Check if this object is a symlink
         if let Some(target) = symlink::get_symlink_target(&info.user_defined)? {
@@ -1194,50 +1196,43 @@ fn resolve_symlink_chain_wrapper<'a>(
     account: &'a str,
     container: &'a str,
     object: &'a str,
-    credentials: &'a Option<Credentials>,
+    credentials: &'a Credentials,
 ) -> SymlinkResolutionFuture<'a> {
     Box::pin(
         async move { resolve_symlink_chain(account, container, object, credentials, 0, std::collections::HashSet::new()).await },
     )
 }
 
-/// Helper function for object GET operations (used by both authenticated and TempURL requests)
+/// Helper function for object GET operations
 async fn handle_object_get(
     account: &str,
     container: &str,
     object: &str,
     headers: &http::HeaderMap,
-    credentials: &Option<Credentials>,
+    credentials: &Credentials,
 ) -> Result<Response<Body>, SwiftError> {
-    // For TempURL requests, credentials will be None
-    // Operations that require credentials will fail appropriately
-
     // Resolve symlinks first (with loop detection)
     let (final_account, final_container, final_object, symlink_target) =
         resolve_symlink_chain_wrapper(account, container, object, credentials).await?;
 
+    let credentials_opt = Some(credentials.clone());
+
     // Check if object is SLO (via metadata)
-    if slo::is_slo_object(&final_account, &final_container, &final_object, credentials).await? {
-        return slo::handle_slo_get(&final_account, &final_container, &final_object, headers, credentials).await;
+    if slo::is_slo_object(&final_account, &final_container, &final_object, &credentials_opt).await? {
+        return slo::handle_slo_get(&final_account, &final_container, &final_object, headers, &credentials_opt).await;
     }
 
     // Check if object is DLO (via x-object-manifest metadata)
-    if let Some(manifest_value) = dlo::is_dlo_object(&final_account, &final_container, &final_object, credentials).await? {
-        return dlo::handle_dlo_get(&final_account, &final_container, &final_object, headers, credentials, manifest_value).await;
+    if let Some(manifest_value) = dlo::is_dlo_object(&final_account, &final_container, &final_object, &credentials_opt).await? {
+        return dlo::handle_dlo_get(&final_account, &final_container, &final_object, headers, &credentials_opt, manifest_value)
+            .await;
     }
 
     // Regular object download - parse Range header if present
     let range_header = headers.get("range").and_then(|v| v.to_str().ok());
 
     // Get object metadata first (needed for Range validation)
-    let info = if let Some(creds) = credentials {
-        object::head_object(&final_account, &final_container, &final_object, creds).await?
-    } else {
-        // TempURL access - try without credentials
-        // Note: This will fail if the object requires authentication
-        // In production, we'd need a special path for TempURL access
-        return Err(SwiftError::InternalServerError("TempURL object access not fully implemented".to_string()));
-    };
+    let info = object::head_object(&final_account, &final_container, &final_object, credentials).await?;
     let object_size = info.get_actual_size().unwrap_or(info.size);
 
     // Parse and validate Range header against the object size.
@@ -1285,11 +1280,7 @@ async fn handle_object_get(
         StatusCode::OK
     };
 
-    let reader = if let Some(creds) = credentials {
-        object::get_object(&final_account, &final_container, &final_object, creds, parsed_range).await?
-    } else {
-        return Err(SwiftError::InternalServerError("TempURL object access not fully implemented".to_string()));
-    };
+    let reader = object::get_object(&final_account, &final_container, &final_object, credentials, parsed_range).await?;
 
     let trans_id = generate_trans_id();
 
@@ -1345,17 +1336,13 @@ async fn handle_object_head(
     account: &str,
     container: &str,
     object: &str,
-    credentials: &Option<Credentials>,
+    credentials: &Credentials,
 ) -> Result<Response<Body>, SwiftError> {
     // Resolve symlinks first (with loop detection)
     let (final_account, final_container, final_object, symlink_target) =
         resolve_symlink_chain_wrapper(account, container, object, credentials).await?;
 
-    let info = if let Some(creds) = credentials {
-        object::head_object(&final_account, &final_container, &final_object, creds).await?
-    } else {
-        return Err(SwiftError::InternalServerError("TempURL object access not fully implemented".to_string()));
-    };
+    let info = object::head_object(&final_account, &final_container, &final_object, credentials).await?;
     let object_size = info.get_actual_size().unwrap_or(info.size);
 
     let trans_id = generate_trans_id();
@@ -1399,12 +1386,8 @@ async fn handle_object_put(
     object: &str,
     body: SwiftRequestBody,
     headers: &http::HeaderMap,
-    credentials: &Option<Credentials>,
+    credentials: &Credentials,
 ) -> Result<Response<Body>, SwiftError> {
-    let creds = credentials
-        .as_ref()
-        .ok_or_else(|| SwiftError::InternalServerError("TempURL object upload not fully implemented".to_string()))?;
-
     // Convert HTTP body to AsyncRead stream using StreamReader
     use futures::StreamExt;
     use http_body_util::BodyExt;
@@ -1421,7 +1404,7 @@ async fn handle_object_put(
     // Add buffering for optimal streaming performance (64KB buffer)
     let buffered_reader = tokio::io::BufReader::with_capacity(65536, reader);
 
-    let etag = object::put_object(account, container, object, creds, buffered_reader, headers).await?;
+    let etag = object::put_object(account, container, object, credentials, buffered_reader, headers).await?;
 
     let trans_id = generate_trans_id();
     Response::builder()

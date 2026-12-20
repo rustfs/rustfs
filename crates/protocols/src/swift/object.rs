@@ -1641,6 +1641,36 @@ pub fn parse_range_header(range_str: &str) -> SwiftResult<HTTPRangeSpec> {
     }
 }
 
+/// Resolve a parsed Range spec against the object size for response headers.
+///
+/// `parse_range_header` represents open-ended ranges with `end = -1` and suffix
+/// ranges with a negative `start` plus `end = -1`; callers must resolve those
+/// sentinel values before computing `Content-Length` and `Content-Range`.
+pub(crate) fn resolve_range_bounds(range: &HTTPRangeSpec, object_size: i64) -> Option<(i64, i64)> {
+    if object_size <= 0 {
+        return None;
+    }
+
+    if range.is_suffix_length {
+        let length = range.start.checked_neg()?;
+        if length <= 0 {
+            return None;
+        }
+        let length = length.min(object_size);
+        return Some((object_size - length, object_size - 1));
+    }
+
+    if range.start < 0 || range.start >= object_size {
+        return None;
+    }
+    let end = if range.end < 0 {
+        object_size - 1
+    } else {
+        range.end.min(object_size - 1)
+    };
+    (end >= range.start).then_some((range.start, end))
+}
+
 /// Format Content-Range header for Swift responses
 ///
 /// Creates a Content-Range header value for partial content responses.
