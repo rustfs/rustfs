@@ -716,6 +716,9 @@ async fn handle_authenticated_request(
 
                     // Check if versioning is enabled for this container
                     if let Some(archive_container) = container::get_versions_location(&account, &container, &credentials).await? {
+                        // Archiving writes to the archive container, which carries
+                        // its own ACLs independent of the live container ACL checked above.
+                        check_container_acl(&account, &archive_container, &credentials, true, &headers).await?;
                         // Archive the current version before overwriting. The archive
                         // helper is a no-op when no live object exists and propagates
                         // transient lookup/archive failures instead of silently
@@ -987,6 +990,13 @@ async fn handle_authenticated_request(
                         // 1. Restore the newest archived (previous) version over the current one
                         // 2. If no previous version exists, delete the current object
                         //
+                        // Restore lists and reads from the archive container, and
+                        // successful restores delete the archive entry, so require
+                        // both archive read and write ACLs in addition to the live
+                        // container write ACL checked above.
+                        check_container_acl(&account, &archive_container, &credentials, false, &headers).await?;
+                        check_container_acl(&account, &archive_container, &credentials, true, &headers).await?;
+
                         // The current version is removed by the DELETE itself, so archiving it
                         // first would make it the newest archived version and restore it right
                         // back instead of the real previous version.

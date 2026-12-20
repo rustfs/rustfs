@@ -55,6 +55,8 @@ use super::account::validate_account_access;
 use super::container::ContainerMapper;
 use super::object::{ObjectKeyMapper, head_object};
 use super::resolve_swift_object_store_handle;
+use super::storage_api::container::{BucketOperations as _, BucketOptions};
+use super::storage_api::error::is_swift_bucket_not_found;
 use super::storage_api::versioning::ListOperations as _;
 use super::{SwiftError, SwiftResult};
 use rustfs_credentials::Credentials;
@@ -454,6 +456,29 @@ pub async fn list_object_versions(
         return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
     };
 
+    // Verify the archive container exists before listing. List backends may
+    // collapse an absent bucket into an empty page, which would make restore
+    // report "no versions" and let versioned DELETE remove the live object.
+    store
+        .get_bucket_info(&archive_bucket, &BucketOptions::default())
+        .await
+        .map_err(|e| {
+            error!(
+                event = EVENT_SWIFT_VERSIONING_LIST_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_SWIFT_VERSIONING,
+                result = "archive_check_failed",
+                archive_bucket = %archive_bucket,
+                error = %e,
+                "swift versioning list state changed"
+            );
+            if is_swift_bucket_not_found(&e) {
+                SwiftError::NotFound("Archive container not found".to_string())
+            } else {
+                SwiftError::InternalServerError("Failed to list versions".to_string())
+            }
+        })?;
+
     // Versions are stored as {timestamp}/{container}/{object}, so the archive
     // cannot be listed with a prefix. Page through the archive and match the
     // stored path exactly after the timestamp component.
@@ -475,7 +500,11 @@ pub async fn list_object_versions(
                     error = %e,
                     "swift versioning list state changed"
                 );
-                SwiftError::InternalServerError(format!("Failed to list versions: {}", e))
+                if is_swift_bucket_not_found(&e) {
+                    SwiftError::NotFound("Archive container not found".to_string())
+                } else {
+                    SwiftError::InternalServerError("Failed to list versions".to_string())
+                }
             })?;
 
         for obj_info in list_result.objects {

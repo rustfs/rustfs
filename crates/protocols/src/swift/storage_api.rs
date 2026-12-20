@@ -24,7 +24,8 @@ use rustfs_ecstore::api::bucket::metadata_sys::{
 };
 use rustfs_ecstore::api::bucket::utils::serialize as serialize_bucket_config;
 pub(crate) use rustfs_ecstore::api::error::{
-    Error as SwiftStorageError, Result as SwiftStorageResult, is_err_object_not_found as is_swift_object_not_found,
+    Error as SwiftStorageError, Result as SwiftStorageResult, is_err_bucket_not_found as is_swift_bucket_not_found,
+    is_err_object_not_found as is_swift_object_not_found,
 };
 use rustfs_ecstore::api::notification::get_global_notification_sys;
 pub(crate) use rustfs_ecstore::api::object::{
@@ -51,7 +52,7 @@ pub(crate) mod container {
 }
 
 pub(crate) mod error {
-    pub(crate) use super::{SwiftStorageError, is_swift_object_not_found};
+    pub(crate) use super::{SwiftStorageError, is_swift_bucket_not_found, is_swift_object_not_found};
 }
 
 pub(crate) mod large_object {
