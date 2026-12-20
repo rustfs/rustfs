@@ -1,0 +1,139 @@
+// Copyright 2024 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A fresh expiration worker instance must discover persisted `X-Delete-At`
+//! metadata from storage and delete the expired object without prior in-memory
+//! tracking.
+
+#![cfg(feature = "swift")]
+
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::http::{Method, Request, Response, StatusCode};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
+use rustfs_credentials::Credentials;
+use rustfs_keystone::KEYSTONE_CREDENTIALS;
+use rustfs_protocols::swift::container::ContainerMapper;
+use rustfs_protocols::swift::expiration_worker::{ExpirationWorker, ExpirationWorkerConfig};
+use rustfs_protocols::swift::handler::SwiftService;
+use rustfs_protocols::swift::{SwiftError, object};
+use rustfs_s3_types::Body as S3Body;
+use rustfs_test_utils::TestECStoreEnv;
+use serde_json::json;
+use tower::ServiceExt;
+
+type TestHttpBody = UnsyncBoxBody<Bytes, std::io::Error>;
+
+fn keystone_credentials(project_id: &str) -> Credentials {
+    let mut claims = HashMap::new();
+    claims.insert("keystone_project_id".to_string(), json!(project_id));
+    claims.insert("keystone_roles".to_string(), json!(["member"]));
+
+    Credentials {
+        access_key: format!("keystone:{project_id}"),
+        claims: Some(claims),
+        ..Default::default()
+    }
+}
+
+async fn put_swift_object(path: &str, headers: &[(&str, &str)], creds: Credentials) -> StatusCode {
+    let fallback = tower::service_fn(|_req: Request<TestHttpBody>| async {
+        Ok::<_, std::convert::Infallible>(
+            Response::builder()
+                .status(StatusCode::IM_A_TEAPOT)
+                .body(S3Body::empty())
+                .expect("fallback response"),
+        )
+    });
+    let service = SwiftService::new(true, None, fallback);
+    let mut builder = Request::builder().method(Method::PUT).uri(path);
+    for &(name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    let body: TestHttpBody =
+        UnsyncBoxBody::new(Full::new(Bytes::from_static(b"expiring")).map_err(|never: std::convert::Infallible| match never {}));
+    let req = builder.body(body).expect("build Swift PUT request");
+    let response = KEYSTONE_CREDENTIALS
+        .scope(Some(creds), async move { service.oneshot(req).await.expect("SwiftService call") })
+        .await;
+    let status = response.status();
+    let _ = response.into_body().collect().await.expect("collect response body");
+    status
+}
+
+#[test]
+fn fresh_worker_discovers_and_deletes_persisted_expired_object() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("build multi-thread test runtime");
+
+    let handle = runtime.spawn(Box::pin(async {
+        let env = TestECStoreEnv::builder().prefix("swift_expiry_discovery").build().await;
+        let project_id = "expirydiscoveryproj";
+        let account = format!("AUTH_{project_id}");
+        let creds = keystone_credentials(project_id);
+        let container = "expiring-container";
+        let bucket = ContainerMapper::default().swift_to_s3_bucket(container, project_id);
+        env.make_bucket(&bucket, false).await;
+
+        let delete_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs()
+            + 3;
+        let delete_at_header = delete_at.to_string();
+        let path = format!("/v1/{account}/{container}/ephemeral.txt");
+        let status = put_swift_object(
+            &path,
+            &[("content-length", "8"), ("x-delete-at", delete_at_header.as_str())],
+            creds.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "seed expiring Swift object");
+
+        // A fresh worker has no in-memory tracking for the object; its periodic
+        // cleanup must discover the persisted metadata and delete it.
+        let worker = ExpirationWorker::new(ExpirationWorkerConfig {
+            scan_interval_secs: 1,
+            batch_size: 10,
+            ..Default::default()
+        });
+        worker.start().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match object::head_object(&account, container, "ephemeral.txt", &creds).await {
+                Err(SwiftError::NotFound(_)) => break,
+                Ok(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Ok(_) => panic!("persisted expired object was not deleted before deadline"),
+                Err(err) => panic!("unexpected head error while waiting for expiration: {err}"),
+            }
+        }
+
+        let metrics = worker.get_metrics().await;
+        assert!(metrics.scan_iterations >= 1, "worker ran discovery cleanup iterations");
+        assert!(metrics.objects_deleted >= 1, "worker deleted the discovered expired object");
+        worker.stop().await;
+    }));
+    runtime
+        .block_on(handle)
+        .expect("expiration discovery integration task panicked");
+}

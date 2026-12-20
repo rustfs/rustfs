@@ -2797,6 +2797,10 @@ async fn start_http_server_inner(
     };
 
     let is_console = config.console_enable;
+    #[cfg(feature = "swift")]
+    if !is_console {
+        rustfs_protocols::swift::expiration_worker::start_global_expiration_worker().await;
+    }
     let task_handle = tokio::spawn(async move {
         // Note: CORS layer is removed from global middleware stack
         // - S3 API CORS is handled by bucket-level CORS configuration in apply_cors_headers()
