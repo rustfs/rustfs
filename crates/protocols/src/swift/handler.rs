@@ -614,13 +614,27 @@ async fn handle_authenticated_request(
                         container::disable_versioning(&account, &container, &credentials).await?;
                     }
 
-                    // Check for ACL headers
+                    // Check for ACL headers. Swift container POST is additive:
+                    // a request carrying only one ACL header must leave the
+                    // other side's stored grant intact, while an empty value
+                    // still clears the side it names.
+                    let has_read_acl = headers.contains_key("x-container-read");
+                    let has_write_acl = headers.contains_key("x-container-write");
                     let read_acl = headers.get("x-container-read").and_then(|h| h.to_str().ok());
                     let write_acl = headers.get("x-container-write").and_then(|h| h.to_str().ok());
 
-                    if read_acl.is_some() || write_acl.is_some() {
-                        // Set or update ACLs
-                        container::set_container_acl(&account, &container, read_acl, write_acl, &credentials).await?;
+                    if has_read_acl || has_write_acl {
+                        let current_acl = if has_read_acl && has_write_acl {
+                            None
+                        } else {
+                            Some(container::get_container_acl(&account, &container, &credentials).await?)
+                        };
+                        let current_read = current_acl.as_ref().and_then(|acl| acl.read_to_header());
+                        let current_write = current_acl.as_ref().and_then(|acl| acl.write_to_header());
+                        let effective_read = if has_read_acl { read_acl } else { current_read.as_deref() };
+                        let effective_write = if has_write_acl { write_acl } else { current_write.as_deref() };
+
+                        container::set_container_acl(&account, &container, effective_read, effective_write, &credentials).await?;
                     } else if headers.contains_key("x-remove-container-read") || headers.contains_key("x-remove-container-write")
                     {
                         // Remove ACLs
