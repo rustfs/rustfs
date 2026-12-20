@@ -289,3 +289,13 @@ target/bench/internode-transport/
 ## Rollback
 
 Every stage rolls back by restoring the baseline column and restarting. P2 rollback and its wire-format guarantees are in the [convergence runbook's rollback matrix](internode-msgpack-json-convergence-runbook.md#rollback-matrix); do not remove or reuse JSON proto fields as part of any benchmark stage.
+
+## Bidirectional GET experiment
+
+Use the [stream contract](../architecture/internode-bidirectional-rpc-streaming.md) and keep the historical transport tuning presets separate. Use isolated TLS peers with identical binaries, topology, cache warmup, inline policy, codec, HTTP/2 windows, drive budgets and load generators. Record effective settings after each restart. Leave both GET switches unset for A. Compare A against B with only `RUSTFS_GET_METADATA_READ_VERSION_COALESCE=auto`, then separately against C with only `RUSTFS_GET_READ_VERSION_STREAM=on`. Test `auto` against unsupported peers separately. Verify actual method coverage from counters and reject a candidate that only exercised fallback.
+
+Use `rustfs_read_version_stream_total` with events `opened`, `request`, `response`, `cancelled`, `late`, `protocol_error` and `closed`. Compare `rustfs_read_version_stream_fallback_total` by reason, `rustfs_read_version_stream_active`, `rustfs_read_version_stream_queue_seconds`, `rustfs_read_version_stream_queue_depth` and `rustfs_read_version_stream_inflight`. Queue and in-flight distributions sample admission and dispatch. The stream timer includes connection establishment and queue time. Split out fallback because it can add a separate unary sample.
+
+Start with four nodes and four drives each. Measure random and hot GET, PUT and mixed traffic at 4 KiB, 32 KiB, 128 KiB and 1 MiB, concurrency 1, 16, 64 and 128. Include concurrency 256 for small objects and 4 MiB and 16 MiB controls. Capture inline hits, fanout, queue wait, stream requests, cancellations, fallback, disk read, rename and quorum times, CPU per success, memory, errors, throughput and p99 including control calls. Check versioned, encrypted, range and external-body reads, slow drives, reconnect, TLS rotation and shutdown separately from steady state.
+
+Qualify repeated baselines before A1/B1/B2/A2 and A1/C1/C2/A2. Discard attribution if A2 throughput differs from A1 by more than 5% or maintenance or resource isolation changes. For promotion seek at least 10% higher 32 KiB GET throughput at high concurrency, target 5% lower CPU per success, and reject more than 3% regression in GET p99, low-concurrency latency, PUT or large-object throughput. Require no new errors, control-plane starvation, integrity failures or unbounded resource growth. Compare directly against batching before considering a default change.

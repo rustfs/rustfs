@@ -196,22 +196,51 @@ pub(crate) async fn staged_shard_verification_client(
     Ok(node_client_on_channel(channel, interceptor))
 }
 
+pub(super) async fn read_stream_client(
+    addr: &str,
+) -> crate::disk::error::Result<(
+    rustfs_protos::proto_gen::node_service::read_version_service_client::ReadVersionServiceClient<
+        InterceptedService<AuthenticatedChannel, TonicInterceptor>,
+    >,
+    GrpcConnectionState,
+)> {
+    refresh_revoked_peer_replay_capability(addr).await;
+    let interceptor = TonicInterceptor::Signature(gen_tonic_signature_interceptor()).with_rpc_audience(addr)?;
+    let channel = get_internode_channel_for_class(addr, ChannelClass::Control)
+        .await
+        .map_err(|err| DiskErrorType::RemoteClientUnavailable(err.to_string()))?;
+    let state = channel.connection_state().ok_or(DiskErrorType::UnsupportedDisk)?;
+    let (channel, interceptor) = authenticated_channel(channel, interceptor);
+    let limit = rustfs_protos::internode_rpc_max_message_size();
+    let client = rustfs_protos::proto_gen::node_service::read_version_service_client::ReadVersionServiceClient::with_interceptor(
+        channel,
+        interceptor,
+    )
+    .max_encoding_message_size(rustfs_protos::READ_STREAM_REQUEST_LIMIT.min(limit))
+    .max_decoding_message_size(rustfs_protos::READ_STREAM_RESPONSE_LIMIT.min(limit));
+    Ok((client, state))
+}
+
 fn node_client_on_channel(
     channel: rustfs_protos::InternodeChannel,
     interceptor: TonicInterceptor,
 ) -> NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>> {
+    let (channel, interceptor) = authenticated_channel(channel, interceptor);
+    let max_message_size = rustfs_protos::internode_rpc_max_message_size();
+    NodeServiceClient::with_interceptor(channel, interceptor)
+        .max_decoding_message_size(max_message_size)
+        .max_encoding_message_size(max_message_size)
+}
+
+fn authenticated_channel(channel: InternodeChannel, interceptor: TonicInterceptor) -> (AuthenticatedChannel, TonicInterceptor) {
     let connection_state = channel.connection_state();
     let interceptor = interceptor.with_connection_state(connection_state.clone());
-
-    let max_message_size = rustfs_protos::internode_rpc_max_message_size();
     let channel = ReplayScopeChannel::new(
         ConnectionGenerationChannel::new(BatchLockDeadlineChannel::new(channel), connection_state.clone()),
         interceptor.replay_scope_audience(),
         connection_state,
     );
-    NodeServiceClient::with_interceptor(channel, interceptor)
-        .max_decoding_message_size(max_message_size)
-        .max_encoding_message_size(max_message_size)
+    (channel, interceptor)
 }
 
 /// Build an eligible request client and capture its peer capability exactly once for this RPC.

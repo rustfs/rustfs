@@ -361,6 +361,17 @@ async fn read_version_via_coalescer(
     batching: MetadataBatching,
 ) -> disk::error::Result<FileInfo> {
     if !batching.enabled() {
+        if batching == MetadataBatching::Get
+            && opts.read_data
+            && !opts.healing
+            && matches!(disk.as_ref(), Disk::Remote(_))
+            && let Ok(mode @ (rustfs_protos::ReadStreamMode::Auto | rustfs_protos::ReadStreamMode::On)) =
+                rustfs_protos::ReadStreamMode::configured()
+        {
+            return crate::cluster::rpc::read_version_stream::GET_MODE
+                .scope(mode, disk.read_version(org_bucket, bucket, object, version_id, opts))
+                .await;
+        }
         #[cfg(feature = "diagnostic-read-version-caller")]
         return crate::cluster::rpc::runtime_sources::with_read_version_request_caller_if_absent(
             rustfs_io_metrics::internode_metrics::ReadVersionRequestCaller::MetadataRead,

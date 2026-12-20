@@ -2499,6 +2499,7 @@ async fn start_http_server_inner(
     } else {
         None
     };
+    rustfs_protos::ReadStreamMode::configured()?;
     let tls_enabled = tls_acceptor.is_some();
     let protocol = if tls_enabled { "https" } else { "http" };
 
@@ -3552,16 +3553,25 @@ fn process_connection(
                 .max_encoding_message_size(tier_mutation_control_max_message_size),
                 check_auth,
             );
-            let rpc_service = RpcRequestPathService::new(
-                Routes::new(node_service)
-                    .add_service(InterceptedService::new(
-                        storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
-                        check_auth,
-                    ))
-                    .add_service(heal_control_service)
-                    .add_service(tier_mutation_control_service)
-                    .prepare(),
-            );
+            let mut routes = Routes::new(node_service)
+                .add_service(InterceptedService::new(
+                    storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
+                    check_auth,
+                ))
+                .add_service(heal_control_service)
+                .add_service(tier_mutation_control_service);
+            if connection_is_tls
+                && matches!(
+                    rustfs_protos::ReadStreamMode::configured(),
+                    Ok(rustfs_protos::ReadStreamMode::Auto | rustfs_protos::ReadStreamMode::On)
+                )
+            {
+                routes = routes.add_service(InterceptedService::new(
+                    make_server_for_slot(Arc::clone(&server_ctx)).into_read_version_service(internode_rpc_shutdown.clone()),
+                    check_auth,
+                ));
+            }
+            let rpc_service = RpcRequestPathService::new(routes.prepare());
 
             #[cfg(feature = "swift")]
             let s3_service = SwiftService::new(!is_console, None, s3_service);
@@ -3947,6 +3957,7 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
         .path()
         .strip_prefix(TONIC_RPC_PREFIX)
         .and_then(|suffix| suffix.strip_prefix('/'))
+        .or_else(|| (target.uri.path() == "/node_service.ReadVersionService/ReadVersionStream").then_some("ReadVersionStream"))
         .or_else(|| (target.uri.path() == HEAL_CONTROL_TONIC_RPC_PATH).then_some("HealControl"))
         .or_else(|| (target.uri.path() == SCANNER_SCOPED_DIRTY_USAGE_ACK_TONIC_RPC_PATH).then_some("ScannerScopedDirtyUsageAck"))
         .or_else(|| (target.uri.path() == SCANNER_USAGE_WATCH_TONIC_RPC_PATH).then_some("ScannerUsageWatch"))
@@ -4066,6 +4077,9 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
     })?;
     mark_rpc_signature_verified(&req, &audience);
 
+    if rpc_method == "ReadVersionStream" && storage::rpc_background_admission(req.metadata().as_ref()).unwrap_or(true) {
+        return Err(Status::permission_denied("foreground read stream required"));
+    }
     if storage::rpc_background_admission(req.metadata().as_ref())
         .map_err(|_| Status::unauthenticated("Invalid background admission request"))?
         && req.extensions().get::<RpcBackgroundAdmissionReady>().is_none()
@@ -10037,6 +10051,73 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::Unauthenticated);
         assert_eq!(error.message(), "Invalid RPC request method");
         rustfs_common::set_global_local_node_name(&previous_node_name).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn read_version_stream_signed_handshake_and_shutdown() {
+        use rustfs_protos::proto_gen::node_service::{
+            ReadVersionRequest, ReadVersionStreamRequest, read_version_service_client::ReadVersionServiceClient,
+            read_version_stream_response::Result as Outcome,
+        };
+        use tokio_stream::wrappers::ReceiverStream;
+        let _ = rustfs_credentials::set_global_rpc_secret(uuid::Uuid::new_v4().to_string());
+        let old = rustfs_common::get_global_local_node_name().await;
+        let audience = "127.0.0.1:9000";
+        rustfs_common::set_global_local_node_name(audience).await;
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let service = InterceptedService::new(make_server().into_read_version_service(shutdown.clone()), check_auth);
+        let routes = RpcRequestPathService::new(Routes::new(service).prepare());
+        let mut client = ReadVersionServiceClient::with_origin(routes, format!("https://{audience}").parse().expect("origin"));
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let mut request = Request::new(ReceiverStream::new(rx));
+        let challenge = uuid::Uuid::new_v4();
+        let proof = storage::tonic_boot_epoch_response_headers(audience, challenge).expect("signed epoch");
+        let epoch = storage::verify_tonic_boot_epoch_response(audience, challenge, &proof).expect("epoch");
+        let mut headers =
+            storage::gen_tonic_signature_headers(audience, "node_service.ReadVersionService", "ReadVersionStream", None)
+                .expect("signature");
+        let replay = storage::gen_tonic_replay_scope_headers(
+            audience,
+            "/node_service.ReadVersionService/ReadVersionStream",
+            headers["x-rustfs-timestamp"].to_str().expect("timestamp"),
+            headers["x-rustfs-content-sha256"].to_str().expect("digest"),
+            epoch,
+        )
+        .expect("scope");
+        headers.extend(replay);
+        request.metadata_mut().as_mut().extend(headers);
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            let unsigned = client.read_version_stream(tokio_stream::empty()).await.expect_err("unsigned");
+            assert_eq!(unsigned.code(), tonic::Code::Unauthenticated);
+            let mut inbound = client.read_version_stream(request).await.expect("open stream").into_inner();
+            let first = inbound.message().await.expect("handshake").expect("frame");
+            assert_eq!(first.request_id, 0);
+            assert_eq!(first.result, Some(Outcome::ReadyVersion(rustfs_protos::READ_STREAM_VERSION)));
+            for id in 1..=2 {
+                tx.send(ReadVersionStreamRequest {
+                    request_id: id,
+                    timeout_ms: 1000,
+                    request: Some(ReadVersionRequest {
+                        disk: "missing-drive".into(),
+                        volume: "bucket".into(),
+                        path: "object".into(),
+                        opts_bin: Bytes::from_static(&[0x93, 0xc2, 0xc3, 0xc2]),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .expect("send item");
+                let frame = inbound.message().await.expect("item status").expect("item");
+                assert_eq!(frame.request_id, id);
+                assert!(matches!(frame.result,Some(Outcome::Response(r)) if !r.success && r.error.is_some()));
+            }
+            shutdown.cancel();
+            assert!(inbound.message().await.expect("clean shutdown").is_none());
+        })
+        .await;
+        rustfs_common::set_global_local_node_name(&old).await;
+        result.expect("bounded stream test");
     }
 
     #[tokio::test]
