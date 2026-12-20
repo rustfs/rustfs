@@ -2465,6 +2465,17 @@ impl LocalDiskWrapper {
         self.disk.metadata_path_too_long(bucket, key)
     }
 
+    pub(crate) async fn precheck_delete_heads(&self, bucket: &str, objects: &[&str]) -> Result<Vec<bool>> {
+        self.track_disk_health_with_op_timeout_action_and_mutation_with_io_permit(
+            "precheck_delete_heads",
+            |permit| self.disk.precheck_delete_heads(bucket, objects, permit),
+            get_drive_metadata_timeout(),
+            TimeoutHealthAction::MarkFailure,
+            DiskMetricMutation::None,
+        )
+        .await
+    }
+
     pub fn get_object_path_if_local(&self, volume: &str, path: &str) -> crate::disk::error::Result<std::path::PathBuf> {
         self.disk.get_object_path(volume, path)
     }
@@ -3072,10 +3083,15 @@ impl LocalDiskWrapper {
         let started = Instant::now();
 
         // Execute the operation
-        let result = self
+        let prepare = opts.recoverable_delete && !opts.undo_write;
+        let work = self
             .disk
-            .delete_versions_with_namespace_owner(volume, versions, opts, namespace_owner)
-            .await;
+            .delete_versions_with_namespace_owner(volume, versions, opts, namespace_owner);
+        let result = if prepare {
+            self.disk.observe_delete_batch("prepare", version_count, work).await
+        } else {
+            work.await
+        };
         self.metrics.record_operation_latency("delete_versions", started.elapsed());
         self.record_batch_delete_error_metrics(&result);
 
@@ -3294,9 +3310,13 @@ impl LocalDiskWrapper {
             DiskMetricMutation::Delete,
             || {
                 async {
-                    self.disk
-                        .try_publish_prepared_delete_batch_local_with_budget(volume, items, namespace_owner, work_budget)
-                        .await
+                    let work = self.disk.try_publish_prepared_delete_batch_local_with_budget(
+                        volume,
+                        items,
+                        namespace_owner,
+                        work_budget,
+                    );
+                    self.disk.observe_delete_batch("publish", items.len(), work).await
                 }
                 .boxed()
             },

@@ -30,6 +30,7 @@ pub(super) mod delete_recovery;
 pub(crate) use delete_log::force_enable_for_test as force_delete_log_for_test;
 pub(crate) use delete_recovery::DiscoverySession;
 mod delete_reserve;
+mod delete_timing;
 #[cfg(all(unix, test))]
 #[path = "fd_cache_tests.rs"]
 mod fd_cache_tests;
@@ -13230,6 +13231,36 @@ impl LocalDisk {
             .map_err(|err| DiskError::other(err.to_string()))
     }
 
+    /// A regular head rules out the clean-miss shortcut. Anything else still
+    /// needs the normal all-drive version probes, including an xl.meta directory.
+    pub(super) async fn precheck_delete_heads(
+        &self,
+        bucket: &str,
+        objects: &[&str],
+        io_permit: Option<DiskIoPermit>,
+    ) -> Result<Vec<bool>> {
+        let paths = objects
+            .iter()
+            .map(|object| {
+                self.io_get_object_open_path(bucket, object)
+                    .map(|path| path.join(STORAGE_FORMAT_FILE))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.run_metadata_job(io_permit, move |root, cancelled| {
+            paths
+                .into_iter()
+                .map(|path| {
+                    !cancelled()
+                        && root
+                            .open_readonly(&path)
+                            .and_then(|file| file.metadata())
+                            .is_ok_and(|meta| meta.is_file())
+                })
+                .collect()
+        })
+        .await
+    }
+
     async fn read_version_payload(
         &self,
         (volume_dir, file_path): (&Path, &Path),
@@ -13638,10 +13669,15 @@ impl LocalDisk {
     ) -> Result<()> {
         pool_meta_native::reject_noncanonical_object(&self.root, volume, path)?;
         let object_path = self.get_object_path(volume, path)?;
+        // Keep the exact handles acquired in metadata -> volume -> namespace
+        // order for the prepare receipt, just as in the single-key path.
+        let metadata_lock = os::lookup_metadata_mutation_lock(&object_path);
         let mut namespace_owner: Option<Arc<dyn Send + Sync>> =
-            Some(os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await?);
-        if opts.recoverable_delete || (opts.undo_write && opts.undo_delete) {
-            let volume_guard = os::disk_volume_mutation_lock(&self.root, volume).read_owned().await;
+            Some(os::acquire_metadata_mutation_lease_with_lock(&metadata_lock, namespace_owner).await?);
+        let volume_lock = (opts.recoverable_delete || (opts.undo_write && opts.undo_delete))
+            .then(|| os::disk_volume_mutation_lock(&self.root, volume));
+        if let Some(lock) = &volume_lock {
+            let volume_guard = Arc::clone(lock).read_owned().await;
             namespace_owner = Some(Arc::new((namespace_owner, volume_guard)));
         }
         let (volume_dir, xlpath) =
@@ -13696,9 +13732,31 @@ impl LocalDisk {
             None => (None, 1),
         };
         if expected_current.is_none()
+            && opts.recoverable_delete
             && let [fi] = fis
             && let Some(rollback_dir) = opts.old_data_dir
-            && let Some(()) = self
+        {
+            // For canonical keys the checked xl.meta parent is the object
+            // directory. Keep the original normalization path for aliases.
+            #[cfg(unix)]
+            let paths = if is_clean_relative_segment(volume) && is_clean_relative_segment(path) {
+                check_path_length(object_dir.to_string_lossy().as_ref())?;
+                Some(delete_recovery::PrevalidatedDeleteContext {
+                    bucket_path: volume_dir.clone(),
+                    file_path: object_dir.to_owned(),
+                    #[cfg(target_os = "linux")]
+                    preopened_dir: validate_and_open_local_disk_object_dir_at(self.io_root(), &self.mount_lease, object_dir)?,
+                    #[cfg(not(target_os = "linux"))]
+                    preopened_dir: delete_recovery::PreopenedDeleteDir::Unopened,
+                    metadata_lock,
+                    volume_lock,
+                })
+            } else {
+                None
+            };
+            #[cfg(not(unix))]
+            let paths = None;
+            if self
                 .try_fused_recoverable_delete_version_with_paths(
                     volume,
                     path,
@@ -13706,12 +13764,14 @@ impl LocalDisk {
                     opts,
                     rollback_dir,
                     namespace_owner.clone(),
-                    None,
+                    paths,
                     batch_width,
                 )
                 .await?
-        {
-            return Ok(());
+                .is_some()
+            {
+                return Ok(());
+            }
         }
 
         let (data, _) = match self
