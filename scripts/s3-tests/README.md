@@ -289,6 +289,14 @@ matched the AWS rejection. The patch removes that header from the first cleanup
 call; the existing retry after waiting out object-lock retention still uses it
 for locked objects.
 
+### GetObjectAttributes contract
+
+AWS S3 returns only `PartsCount` in `ObjectParts` for a multipart object that
+never declared a checksum algorithm, and returns the bare composite digest
+without the `-N` part-count suffix from `GetObjectAttributes`. The patch aligns
+the multipart object-attribute tests with those responses while keeping the
+checksummed-part assertions and the `PartsCount` check intact.
+
 ### Custom Configuration Files
 
 ```bash

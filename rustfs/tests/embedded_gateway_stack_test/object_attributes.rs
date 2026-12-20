@@ -190,6 +190,8 @@ async fn attributes_wire(server: RustFSServer) {
     for (label, bucket, key, version, headers) in [
         ("absent-selection", BUCKET, "tag-1", None, vec![]),
         ("empty-selection", BUCKET, "tag-1", None, vec![(ATTRIBUTES, "")]),
+        ("whitespace-selection", BUCKET, "tag-1", None, vec![(ATTRIBUTES, "   ")]),
+        ("commas-selection", BUCKET, "tag-1", None, vec![(ATTRIBUTES, ",,,")]),
         ("unknown-selection", BUCKET, "tag-1", None, vec![(ATTRIBUTES, "Unknown")]),
         (
             "mixed-unknown-selection",
@@ -283,15 +285,20 @@ async fn attributes_wire(server: RustFSServer) {
         }
         let observed = observe(&server, &path, &headers, None).await;
         {
-            // The gateway refuses an empty selection, and a malformed SSE-C header on a missing
-            // object or a delete marker, before the object is looked up; the legacy stack looks up first.
-            let refused_first = matches!(label, "empty-selection" | "missing-object" | "current-marker" | "explicit-marker");
+            // The gateway refuses an empty selection and a malformed SSE-C header on a missing
+            // object or a delete marker before the object is looked up; the legacy stack looks up first.
+            let refused_first = matches!(
+                label,
+                "empty-selection" | "whitespace-selection" | "missing-object" | "current-marker" | "explicit-marker"
+            );
             let (status, count, code) = match label {
                 _ if refused_first => (400, 0, "InvalidRequest"),
                 "absent-selection" => (400, 0, "InvalidRequest"),
-                "bad-version-before-lookup" | "empty-version" | "unknown-selection" | "mixed-unknown-selection" => {
-                    (400, 1, "InvalidArgument")
-                }
+                "bad-version-before-lookup"
+                | "empty-version"
+                | "commas-selection"
+                | "unknown-selection"
+                | "mixed-unknown-selection" => (400, 1, "InvalidArgument"),
                 "preserved-short-tag-parts" => (400, 1, "InvalidArgument"),
                 "absent-real-version"
                 | "missing-bucket"
@@ -308,7 +315,7 @@ async fn attributes_wire(server: RustFSServer) {
             }
         }
         match label {
-            "unknown-selection" | "mixed-unknown-selection" => {
+            "commas-selection" | "unknown-selection" | "mixed-unknown-selection" => {
                 observed.contains("Message", "Invalid attribute name specified.", label);
             }
             "normalized-selection" | "etag-only" => observed.contains("ETag", "abc", label),

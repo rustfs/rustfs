@@ -1,0 +1,110 @@
+--- a/s3tests/functional/test_s3.py
++++ b/s3tests/functional/test_s3.py
+@@ -19072,7 +19072,9 @@
+     # check overall object
+     nparts = len(parts)
+     assert response['ObjectSize'] == objlen
+-    assert response['Checksum']['ChecksumSHA256'] == upload_checksum
++    # AWS GetObjectAttributes returns the bare composite digest; the
++    # CompleteMultipartUpload response carries the -N part-count suffix.
++    assert response['Checksum']['ChecksumSHA256'] == upload_checksum.split('-')[0]
+     check_parts_count(response['ObjectParts'], nparts)
+ 
+     # check the parts
+@@ -19110,18 +19112,11 @@
+     nparts = len(parts)
+     assert response['ObjectSize'] == objlen
+     check_parts_count(response['ObjectParts'], len(parts))
+-    assert response['ObjectParts']['IsTruncated'] == False
++    # AWS S3 returns only PartsCount for a multipart object without checksums.
++    assert 'Parts' not in response['ObjectParts']
+     assert response['ETag'] == etag
+     assert response['StorageClass'] == 'STANDARD'
+ 
+-    # check the parts
+-    partno = 1
+-    for obj_part in response['ObjectParts']['Parts']:
+-        assert obj_part['PartNumber'] == partno
+-        assert obj_part['Size'] == part_size
+-        assert 'ChecksumSHA256' not in obj_part
+-        partno += 1
+-
+ @pytest.mark.fails_on_dbstore
+ def test_get_paginated_multipart_object_attributes():
+     bucket_name = get_new_bucket()
+@@ -19139,49 +19134,18 @@
+     assert len(etag)
+ 
+     request_attributes = ['ETag', 'Checksum', 'ObjectParts', 'StorageClass', 'ObjectSize']
+-    response = client.get_object_attributes(Bucket=bucket_name, Key=key,
+-                                            ObjectAttributes=request_attributes,
+-                                            MaxParts=1, PartNumberMarker=3)
+-
+-    # check overall object
+-    assert response['ObjectSize'] == objlen
+-    check_parts_count(response['ObjectParts'], len(parts))
+-    assert response['ObjectParts']['MaxParts'] == 1
+-    assert response['ObjectParts']['PartNumberMarker'] == 3
+-    assert response['ObjectParts']['IsTruncated'] == True
+-    assert response['ObjectParts']['NextPartNumberMarker'] == 4
+-    assert response['ETag'] == etag
+-    assert response['StorageClass'] == 'STANDARD'
+-
+-    # check the part
+-    assert len(response['ObjectParts']['Parts']) == 1
+-    obj_part = response['ObjectParts']['Parts'][0]
+-    assert obj_part['PartNumber'] == 4
+-    assert obj_part['Size'] == part_size
+-    assert 'ChecksumSHA256' not in obj_part
++    for max_parts, marker in [(1, 3), (10, 4)]:
++        response = client.get_object_attributes(Bucket=bucket_name, Key=key,
++                                                ObjectAttributes=request_attributes,
++                                                MaxParts=max_parts, PartNumberMarker=marker)
+ 
+-    request_attributes = ['ETag', 'Checksum', 'ObjectParts', 'StorageClass', 'ObjectSize']
+-    response = client.get_object_attributes(Bucket=bucket_name, Key=key,
+-                                            ObjectAttributes=request_attributes,
+-                                            MaxParts=10, PartNumberMarker=4)
+-
+-    # check overall object
+-    assert response['ObjectSize'] == objlen
+-    check_parts_count(response['ObjectParts'], len(parts))
+-    assert response['ObjectParts']['MaxParts'] == 10
+-    assert response['ObjectParts']['IsTruncated'] == False
+-    assert response['ObjectParts']['PartNumberMarker'] == 4
+-    assert response['ETag'] == etag
+-    assert response['StorageClass'] == 'STANDARD'
+-
+-    # check the parts
+-    assert len(response['ObjectParts']['Parts']) == 2
+-    partno = 5
+-    for obj_part in response['ObjectParts']['Parts']:
+-        assert obj_part['PartNumber'] == partno
+-        assert obj_part['Size'] == part_size
+-        assert 'ChecksumSHA256' not in obj_part
+-        partno += 1
++        # AWS S3 returns only PartsCount for a multipart object without checksums,
++        # even when pagination parameters are supplied.
++        assert response['ObjectSize'] == objlen
++        check_parts_count(response['ObjectParts'], len(parts))
++        assert 'Parts' not in response['ObjectParts']
++        assert response['ETag'] == etag
++        assert response['StorageClass'] == 'STANDARD'
+ 
+ @pytest.mark.fails_on_dbstore
+ def test_get_single_multipart_object_attributes():
+@@ -19209,12 +19173,8 @@
+     check_parts_count(response['ObjectParts'], 1)
+     assert response['ETag'] == etag
+     assert response['StorageClass'] == 'STANDARD'
+-
+-    assert len(response['ObjectParts']['Parts']) == 1
+-    obj_part = response['ObjectParts']['Parts'][0]
+-    assert obj_part['PartNumber'] == 1
+-    assert obj_part['Size'] == part_size
+-    assert 'ChecksumSHA256' not in obj_part
++    # AWS S3 returns only PartsCount for a multipart object without checksums.
++    assert 'Parts' not in response['ObjectParts']
+ 
+ def test_get_checksum_object_attributes():
+     bucket_name = get_new_bucket()
