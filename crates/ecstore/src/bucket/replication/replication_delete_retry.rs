@@ -129,11 +129,17 @@ async fn read_record<S: ReplicationStorage>(storage: &Arc<S>, file: &str) -> Res
     Ok(record)
 }
 
+/// The targets the journal record of this delete holds, or `None` when the
+/// journal has no record for it.
+///
 /// Scanner and legacy fast retry may both see the same source PENDING state.
-/// Route an already journaled mutation back to its guarded owner.
-pub(crate) async fn owns<S: ReplicationStorage>(storage: &Arc<S>, delete: &DeletedObjectReplicationInfo) -> Result<bool> {
+/// They leave these targets to the guarded replay.
+pub(crate) async fn held_targets<S: ReplicationStorage>(
+    storage: &Arc<S>,
+    delete: &DeletedObjectReplicationInfo,
+) -> Result<Option<HashSet<String>>> {
     if delete.delete_object.force_delete || delete.op_type == ReplicationType::ExistingObject {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(version) = delete
         .delete_object
@@ -141,24 +147,24 @@ pub(crate) async fn owns<S: ReplicationStorage>(storage: &Arc<S>, delete: &Delet
         .or(delete.delete_object.delete_marker_version_id)
         .filter(|version| !version.is_nil())
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(nanos) = delete
         .delete_object
         .delete_marker_mtime
         .and_then(|mtime| i64::try_from(mtime.unix_timestamp_nanos()).ok())
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(store) = super::runtime_boundary::object_store_handle() else {
-        return Ok(false);
+        return Ok(None);
     };
     let incarnation = match delete.notification_bucket_incarnation {
         Some(id) => id,
         None => get_cached_bucket_incarnation_id_in(&store.ctx, &delete.bucket).await?,
     };
     if incarnation.is_nil() {
-        return Ok(false);
+        return Ok(None);
     }
     let file = record_path(
         incarnation,
@@ -169,10 +175,35 @@ pub(crate) async fn owns<S: ReplicationStorage>(storage: &Arc<S>, delete: &Delet
         delete_replication_creates_marker(&delete.delete_object),
     );
     match read_record(storage, &file).await {
-        Ok(_) => Ok(true),
-        Err(Error::ConfigNotFound) => Ok(false),
+        Ok(record) => Ok(Some(record.targets.into_keys().collect())),
+        Err(Error::ConfigNotFound) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// The targets this work item still has to reach itself while the journal
+/// holds `held` for the same delete; empty leaves the item to the journal.
+///
+/// A record names the targets the delete was admitted for, and its replay
+/// drives those alone. A delete marker is also owed to every target the
+/// configuration replicates it to now. One added since the delete is in no
+/// record, so only the heal pass reaches it: the heal keeps the targets of its
+/// decision that the record does not hold and that have not completed.
+///
+/// A version delete is owed to its recorded targets and to no other, so its
+/// heal keeps nothing.
+pub(crate) fn heal_targets_outside_journal(delete: &DeletedObjectReplicationInfo, held: &HashSet<String>) -> Vec<String> {
+    if delete.op_type != ReplicationType::Heal || !delete_replication_creates_marker(&delete.delete_object) {
+        return Vec::new();
+    }
+    let state = delete.delete_object.replication_state.as_ref();
+    let completed = |arn: &str| state.is_some_and(|state| state.targets.get(arn) == Some(&ReplicationStatusType::Completed));
+    delete
+        .heal_target_arns
+        .iter()
+        .filter(|arn| !held.contains(*arn) && !completed(arn))
+        .cloned()
+        .collect()
 }
 
 pub(crate) struct DeleteRetryFence {
@@ -752,5 +783,101 @@ mod tests {
             ..Default::default()
         });
         assert_ne!(original.fingerprint, redirected.fingerprint);
+    }
+
+    fn heal_delete(
+        marker: bool,
+        heal_targets: &[&str],
+        statuses: &[(&str, ReplicationStatusType)],
+    ) -> DeletedObjectReplicationInfo {
+        let mut delete = live_delete(Uuid::from_u128(9), marker, marker);
+        delete.op_type = ReplicationType::Heal;
+        delete.event_type = REPLICATE_HEAL_DELETE.to_owned();
+        delete.heal_target_arns = heal_targets.iter().map(|arn| (*arn).to_owned()).collect();
+        delete.delete_object.replication_state.get_or_insert_default().targets = statuses
+            .iter()
+            .map(|(arn, status)| ((*arn).to_owned(), status.clone()))
+            .collect();
+        delete
+    }
+
+    /// The journal holds the targets of its record, not the whole delete: a
+    /// delete-marker heal still reaches the targets outside the record.
+    #[test]
+    fn a_marker_heal_keeps_the_targets_the_journal_does_not_hold() {
+        use ReplicationStatusType::{Completed, Failed};
+        let held: HashSet<String> = HashSet::from(["arn:first".to_owned()]);
+
+        struct Case {
+            marker: bool,
+            decision: &'static [&'static str],
+            stored: &'static [(&'static str, ReplicationStatusType)],
+            left: &'static [&'static str],
+        }
+        let cases = [
+            // A target added after the delete has no status yet.
+            Case {
+                marker: true,
+                decision: &["arn:first", "arn:later"],
+                stored: &[("arn:first", Failed)],
+                left: &["arn:later"],
+            },
+            // It is retried by the heal while it fails.
+            Case {
+                marker: true,
+                decision: &["arn:first", "arn:later"],
+                stored: &[("arn:first", Failed), ("arn:later", Failed)],
+                left: &["arn:later"],
+            },
+            // Once it completed, nothing is left beside the journal.
+            Case {
+                marker: true,
+                decision: &["arn:first", "arn:later"],
+                stored: &[("arn:first", Failed), ("arn:later", Completed)],
+                left: &[],
+            },
+            // The record covers the whole decision.
+            Case {
+                marker: true,
+                decision: &["arn:first"],
+                stored: &[("arn:first", Failed)],
+                left: &[],
+            },
+            // A version delete is owed to its recorded targets only.
+            Case {
+                marker: false,
+                decision: &["arn:first", "arn:later"],
+                stored: &[],
+                left: &[],
+            },
+            // A heal that names no target is left to the journal.
+            Case {
+                marker: true,
+                decision: &[],
+                stored: &[("arn:first", Failed)],
+                left: &[],
+            },
+        ];
+        for Case {
+            marker,
+            decision,
+            stored,
+            left: expected,
+        } in cases
+        {
+            let delete = heal_delete(marker, decision, stored);
+            let left = heal_targets_outside_journal(&delete, &held);
+            assert_eq!(left, expected, "marker {marker} decision {decision:?} stored {stored:?}");
+
+            // The worker asks again about the item as it was queued.
+            let mut queued = delete;
+            queued.heal_target_arns = left;
+            assert_eq!(heal_targets_outside_journal(&queued, &held), expected);
+        }
+
+        // A live delete with a record is always the journal's.
+        let mut live = live_delete(Uuid::from_u128(9), true, true);
+        live.heal_target_arns = vec!["arn:later".to_owned()];
+        assert!(heal_targets_outside_journal(&live, &held).is_empty());
     }
 }

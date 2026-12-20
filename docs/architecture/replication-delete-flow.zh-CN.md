@@ -113,6 +113,8 @@ worker 汇总各目标的结果，用一次只更新复制状态的删除把结�
 - 全部目标完成：状态变为 `COMPLETED`，发出 `ObjectReplicationComplete`，删除日志记录。带版本号的删除在这一步才物理移除源端版本。
 - 有目标失败：状态变为 `FAILED`，发出 `ObjectReplicationFailed`，日志记录保留。
 
+对删除标记的一次尝试可能只覆盖其中部分目标，所以结果要并入源端此刻保存的各目标状态（`current_marker_state`），并且是在持有复制锁时读取的。日志重放则在围栏内读取。只靠工作项自带的副本不够：scanner 的快照可能已过时，`mrf.bin` 的条目则根本不带状态。
+
 ## 异常处理
 
 ```mermaid
@@ -139,7 +141,7 @@ flowchart TD
 
 没有销账的记录会继续重放。有新记录时循环在 `MRF_WAKE_REPLAY_DEBOUNCE` 之后被唤醒，有残留记录时退避至多到 `MRF_RETAINED_RETRY_MAX_INTERVAL`，空闲时按 `MRF_REPLAY_INTERVAL` 兜底。
 
-只要记录还在，scanner 看到 `FAILED` 状态也不会再排一次：`queue_replica_delete_task` 询问日志（`owns`），跳过该项并唤醒重放循环。被对象锁拒绝的版本删除有独立退避，不会每个 scanner 周期都重发。
+只要记录还在，scanner 看到 `FAILED` 状态也不会为记录持有的目标再排一次：`queue_replica_delete_task` 向日志查询这些目标（`held_targets`）并唤醒重放循环。版本删除整体留给日志。删除标记的修复则保留判定中记录未持有且尚未完成的目标（`heal_targets_outside_journal`），一个不剩时才跳过。删除之后才加入的目标就是这样收到删除标记的，即使日志仍在重试更早的目标。被对象锁拒绝的版本删除有独立退避，不会每个 scanner 周期都重发。
 
 ### 源端暂不可用
 
@@ -209,4 +211,4 @@ resync 针对某一个目标遍历全部版本并逐个重推，包括删除标�
 - 重放在全集群同一时刻只有一轮。大批量删除积压的追平速度受它限制。
 - 如果删除标记记录的唯一目标已经不在，且桶里没有任何规则再复制这次删除，它会一直保持 `FAILED`。删除标记如果被写回成不带任何复制状态，会从源端被移除，所以宁可保留这个过期状态。
 - 从 `mrf.bin` 重放删除时，按条目里记录的目标投递，不查「是否仍欠」这条规则。那里只有版本删除会被删除 worker 检查。
-- scanner 修复按当前配置判定。因此 `PENDING` 或 `FAILED` 的删除标记也会到达删除之后才加入的目标。
+- scanner 修复按当前配置判定。因此 `PENDING` 或 `FAILED` 的删除标记也会到达删除之后才加入的目标。在已记录目标上都已 `COMPLETED` 的删除标记不会被修复，要到达之后加入的目标需要 resync。

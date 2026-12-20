@@ -113,6 +113,8 @@ The worker merges the per-target results and writes them back to the source with
 - Every target completed: the status becomes `COMPLETED`, `ObjectReplicationComplete` is emitted, and the journal record is removed. For a version delete this is the step that physically removes the source version.
 - Any target failed: the status becomes `FAILED`, `ObjectReplicationFailed` is emitted, and the journal record is kept.
 
+An attempt on a delete marker may cover only some of its targets, so its results are merged into the per-target statuses the source holds at that moment (`current_marker_state`), read under the replication lock. A journal replay reads them under its fence. The copy a work item carries is not enough: a scanner snapshot may be outdated, and an entry from `mrf.bin` carries none.
+
 ## Failure handling
 
 ```mermaid
@@ -139,7 +141,7 @@ The target heartbeat (`heartbeat` in the bucket target system) probes on the int
 
 A record that was not retired is replayed again. The loop is woken by new records after `MRF_WAKE_REPLAY_DEBOUNCE`, backs off up to `MRF_RETAINED_RETRY_MAX_INTERVAL` while records remain, and falls back to `MRF_REPLAY_INTERVAL` when idle.
 
-While a record exists, the scanner sees the `FAILED` status but does not queue a second attempt: `queue_replica_delete_task` asks the journal (`owns`), skips the item, and wakes the replay loop. A version delete refused by object lock has its own backoff so it is not resent every scanner cycle.
+While a record exists, the scanner sees the `FAILED` status but does not queue a second attempt for the targets the record holds: `queue_replica_delete_task` asks the journal for them (`held_targets`) and wakes the replay loop. A version delete is left to the journal as a whole. A delete marker heal keeps the targets of its decision that the record does not hold and that have not completed (`heal_targets_outside_journal`), and is skipped when none is left. That is how a target added after the delete receives the marker while the journal is still retrying an earlier target. A version delete refused by object lock has its own backoff so it is not resent every scanner cycle.
 
 ### Source temporarily unavailable
 
@@ -209,4 +211,4 @@ A resync walks every version for one target and re-drives it for that target, in
 - Replay is a single pass at a time for the whole cluster. The catch-up rate of a large delete backlog is bounded by it.
 - A delete marker whose only recorded target is gone, in a bucket where no rule replicates that delete any more, keeps its `FAILED` status. A delete marker written back with no replication status is removed from the source, so the stale status is kept instead.
 - The replay of a delete from `mrf.bin` drives the targets recorded in the entry without consulting the owed-target rule. Only a version delete is checked there, by the delete worker.
-- Scanner heal uses the current configuration. A `PENDING` or `FAILED` delete marker therefore also reaches a target that was added after the delete.
+- Scanner heal uses the current configuration. A `PENDING` or `FAILED` delete marker therefore also reaches a target that was added after the delete. A delete marker that is already `COMPLETED` on its recorded targets is not healed, so reaching a later target takes a resync.

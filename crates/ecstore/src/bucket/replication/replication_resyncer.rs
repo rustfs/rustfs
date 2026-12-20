@@ -3532,7 +3532,41 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             }
 
             let is_version_purge = is_version_delete_replication(&dobj.delete_object);
-            let previous_state = dobj.delete_object.replication_state.clone().unwrap_or_default();
+            let mut previous_state = dobj.delete_object.replication_state.clone().unwrap_or_default();
+            // This attempt may cover only some of the marker's targets, and the
+            // item's copy of the state predates the replication lock: a scanner
+            // snapshot, or nothing at all for an MRF replay. Merging into that
+            // copy would undo what another attempt recorded for the others. A
+            // journal replay already carries the state read under its fence.
+            let mut source_state_unknown = false;
+            if scoped.is_none()
+                && delete_replication_creates_marker(&dobj.delete_object)
+                && let Some(marker_version) = dobj.delete_object.delete_marker_version_id
+            {
+                match read_source_delete_marker(&*storage, &bucket, &dobj.delete_object.object_name, marker_version).await {
+                    Ok(source) if source.delete_marker && source.version_id == Some(marker_version) => {
+                        previous_state = current_marker_state(source.replication_state(), previous_state);
+                    }
+                    // The marker changed or vanished while it was delivered: the
+                    // writeback below finds that out and reports it.
+                    Ok(_) => {}
+                    Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => {}
+                    Err(error) => {
+                        warn!(
+                            event = EVENT_REPLICATION_DELETE_SKIPPED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket = %bucket,
+                            object = %dobj.delete_object.object_name,
+                            version_id = %marker_version,
+                            error = %error,
+                            reason = "source_state_reload_failed",
+                            "Leaving the delete-marker replication result for a later attempt"
+                        );
+                        source_state_unknown = true;
+                    }
+                }
+            }
             // Version purge statuses are left to the delete worker, which
             // abandons a purge for a removed target on its own evidence.
             let gone_targets = if is_version_purge {
@@ -3553,14 +3587,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             let requires_delayed_purge = scoped.is_none() && should_retry_delete_marker_purge(&dobj.delete_object) && !is_version_purge;
 
             let (replication_status, prev_status) = if !is_version_purge {
-                (
-                    rinfos.replication_status(),
-                    dobj.delete_object
-                        .replication_state
-                        .as_ref()
-                        .map(|v| v.composite_replication_status())
-                        .unwrap_or(ReplicationStatusType::Empty),
-                )
+                (rinfos.replication_status(), previous_state.composite_replication_status())
             } else {
                 (
                     ReplicationStatusType::from(rinfos.version_purge_status()),
@@ -3602,7 +3629,10 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 });
                 delivery.version_id = drs.target_delete_marker_version_ids.get(&dobj.target_arn).cloned();
             }
-            let source_status = if scoped.is_some() {
+            // A delete-marker heal may drive only some of the marker's targets
+            // while the journal holds the others, so what it reports is the
+            // merged status, not the status of its own targets.
+            let source_status = if scoped.is_some() || (dobj.op_type == ReplicationType::Heal && !is_version_purge) {
                 if is_version_purge {
                     ReplicationStatusType::from(drs.composite_version_purge_status())
                 } else {
@@ -3631,6 +3661,12 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 tokio::spawn(async move {
                     watch_and_purge_source_delete_marker(bucket_clone, dobj_clone, dsc_clone, storage_clone).await;
                 });
+            }
+
+            if source_state_unknown {
+                // Writing the item's copy back could undo another target's
+                // status. The watcher above already has the ids assigned here.
+                return DeleteReplicationAttempt::SourceDeferred;
             }
 
             let event_name = if source_status == ReplicationStatusType::Completed {
@@ -3730,6 +3766,27 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
         .boxed()
         .await
     })
+}
+
+/// The state a delete-marker writeback merges into: the work item's, with the
+/// per-target records replaced by what the source holds now.
+///
+/// The item keeps its decision, its replica identity, and the marker version
+/// ids targets assigned that never reached the source. A source with no
+/// per-target status has nothing to preserve, so the item's state stands.
+fn current_marker_state(source: ReplicationState, item: ReplicationState) -> ReplicationState {
+    if source.targets.is_empty() {
+        return item;
+    }
+    let mut state = item;
+    state.targets = source.targets;
+    state.replication_status_internal = source.replication_status_internal;
+    state.reset_statuses_map.extend(source.reset_statuses_map);
+    state
+        .target_delete_marker_version_ids
+        .extend(source.target_delete_marker_version_ids);
+    state.target_delete_marker_version_ids_corrupt |= source.target_delete_marker_version_ids_corrupt;
+    state
 }
 
 /// Reads the source version addressed by `delete_marker_version_id` so a

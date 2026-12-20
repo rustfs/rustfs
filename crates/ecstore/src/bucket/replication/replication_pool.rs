@@ -2032,12 +2032,26 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
     }
 
     /// Queues a replica delete task
-    pub fn queue_replica_delete_task(&self, doi: DeletedObjectReplicationInfo) -> BoxFuture<'_, ReplicationQueueAdmission> {
+    pub fn queue_replica_delete_task(&self, mut doi: DeletedObjectReplicationInfo) -> BoxFuture<'_, ReplicationQueueAdmission> {
         Box::pin(async move {
             let guarded = if replication_delete_retry::is_live_client_delete(&doi) {
                 replication_delete_retry::admit(&self.storage, &doi).await
             } else if doi.op_type == ReplicationType::Heal {
-                replication_delete_retry::owns(&self.storage, &doi).await
+                replication_delete_retry::held_targets(&self.storage, &doi)
+                    .await
+                    .map(|held| match held {
+                        Some(held) => {
+                            // The journal holds its recorded targets, not the
+                            // whole delete: the heal keeps the rest.
+                            doi.heal_target_arns = replication_delete_retry::heal_targets_outside_journal(&doi, &held);
+                            let left_to_journal = doi.heal_target_arns.is_empty();
+                            if !left_to_journal {
+                                self.mrf_replay_notify.notify_one();
+                            }
+                            left_to_journal
+                        }
+                        None => false,
+                    })
             } else {
                 Ok(false)
             };
@@ -3387,24 +3401,29 @@ fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
             ReplicationOperation::Delete(del_info) => {
                 let backlog = ReplicationBacklogGuard::for_delete(stats.clone(), del_info.as_ref());
                 let in_flight_guard = ReplicationInFlightGuard::for_delete(in_flight.clone(), del_info.as_ref());
-                let retry_key = ReplicationInFlightKey::retry_key_for_delete(del_info.as_ref());
+                let mut retry_key = ReplicationInFlightKey::retry_key_for_delete(del_info.as_ref());
                 let is_version_purge =
                     super::replication_object_decision_boundary::is_version_delete_replication(&del_info.delete_object);
                 // The delete request already succeeded, so a source lock that is
                 // still held (a bulk delete keeps its key locks until the whole
                 // batch commits) must not cost the replication: retry briefly in
                 // memory when possible and journal it for MRF replay otherwise.
-                let retry_entry = del_info.to_mrf_entry();
-                let del_for_retry = *del_info;
-                if let Ok(true) = replication_delete_retry::owns(&storage, &del_for_retry).await {
-                    if let Some(pool) = runtime_sources::replication_pool() {
-                        pool.notify_mrf_replay();
+                let mut del_for_retry = *del_info;
+                if let Ok(Some(held)) = replication_delete_retry::held_targets(&storage, &del_for_retry).await {
+                    let remaining = replication_delete_retry::heal_targets_outside_journal(&del_for_retry, &held);
+                    if remaining.is_empty() {
+                        if let Some(pool) = runtime_sources::replication_pool() {
+                            pool.notify_mrf_replay();
+                        }
+                        if let Some(fast_retry) = fast_retry {
+                            fast_retry.clear_attempts(&retry_key);
+                        }
+                        return;
                     }
-                    if let Some(fast_retry) = fast_retry {
-                        fast_retry.clear_attempts(&retry_key);
-                    }
-                    return;
+                    del_for_retry.heal_target_arns = remaining;
+                    retry_key = ReplicationInFlightKey::retry_key_for_delete(&del_for_retry);
                 }
+                let retry_entry = del_for_retry.to_mrf_entry();
                 if replicate_delete_attempt(&del_for_retry, storage, true).await == DeleteReplicationAttempt::SourceDeferred {
                     if is_version_purge {
                         // Always journal version purges immediately for crash durability.
@@ -6855,6 +6874,123 @@ mod tests {
             assert_eq!(
                 replayed.notification_bucket_incarnation, None,
                 "MRF replay must not infer a bucket instance from a reused name"
+            );
+        }
+    }
+
+    /// An attempt that covers only some of a marker's targets leaves what the
+    /// source records for the others alone. The item's own copy of the state is
+    /// no base for that: an MRF replay starts from a blank one, and a heal from
+    /// a scanner snapshot taken before the replication lock. Losing the first
+    /// target's FAILED would retire its retry record undelivered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_partial_marker_attempt_keeps_the_other_targets_recorded_status() {
+        use super::super::replication_metadata_boundary::{
+            bucket_metadata_sys_of, init_bucket_metadata_sys, set_bucket_metadata_in,
+            test_support::isolated_store_over_temp_disks,
+        };
+        use super::super::replication_resyncer::read_source_delete_marker;
+        use super::super::replication_storage_boundary::{BucketOperations as _, MakeBucketOptions, ObjectOperations as _};
+        use ReplicationStatusType::{Completed, Failed};
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        runtime_sources::set_test_object_layer(store.clone()).await;
+        let bucket = "partial-marker-attempt";
+        let (first, later) = ("arn:rustfs:replication::first:dst", "arn:rustfs:replication::later:dst");
+        store
+            .make_bucket(
+                bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create source bucket");
+        let rule = |arn: &str, priority: u8| {
+            format!(
+                "<Rule><ID>rule-{priority}</ID><Priority>{priority}</Priority><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication><Destination><Bucket>{arn}</Bucket></Destination></Rule>"
+            )
+        };
+        let sys = bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
+        let mut metadata = (*sys.read().await.get(bucket).await.expect("bucket metadata")).clone();
+        metadata.replication_config_xml = format!(
+            "<ReplicationConfiguration><Role></Role>{}{}</ReplicationConfiguration>",
+            rule(first, 1),
+            rule(later, 2)
+        )
+        .into_bytes();
+        set_bucket_metadata_in(&store.ctx, metadata)
+            .await
+            .expect("install replication configuration");
+        assert_eq!(
+            owed_replication_arns(bucket).await,
+            Some(HashSet::from([first.to_owned(), later.to_owned()]))
+        );
+
+        // (object, the first target's status on the source, replayed from the MRF journal)
+        for (object, recorded, from_mrf) in [("replayed", Failed, true), ("healed", Completed, false)] {
+            let marker = store
+                .delete_object(
+                    bucket,
+                    object,
+                    ObjectOptions {
+                        versioned: true,
+                        delete_replication: Some(ReplicationState {
+                            replication_status_internal: Some(format!("{first}={};", recorded.as_str())),
+                            targets: HashMap::from([(first.to_owned(), recorded.clone())]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create source marker");
+            let version = marker.version_id.expect("marker version");
+            let mut heal = DeletedObjectReplicationInfo {
+                bucket: bucket.to_owned(),
+                delete_object: ReplicationDeletedObject {
+                    object_name: object.to_owned(),
+                    delete_marker: true,
+                    delete_marker_version_id: Some(version),
+                    delete_marker_mtime: marker.mod_time,
+                    // Read before the first target completed.
+                    replication_state: Some(ReplicationState {
+                        replicate_decision_str: test_replicate_decision(&[first, later]).to_string(),
+                        replication_status_internal: Some(format!("{first}=FAILED;")),
+                        targets: HashMap::from([(first.to_owned(), Failed)]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                op_type: ReplicationType::Heal,
+                ..Default::default()
+            };
+            heal.heal_target_arns = vec![later.to_owned()];
+
+            // The later target has no client, so the attempt records FAILED for it.
+            if from_mrf {
+                let entry = heal.to_mrf_entry();
+                assert_eq!(entry.target_arns, [later]);
+                let admission = replay_mrf_reconstructed_delete(&entry, &store, &mut Vec::new()).await;
+                assert_eq!(admission, Some(ReplicationQueueAdmission::Missed));
+            } else {
+                assert_eq!(
+                    replicate_delete_attempt(&heal, store.clone(), false).await,
+                    DeleteReplicationAttempt::Unfinished
+                );
+            }
+
+            let source = read_source_delete_marker(&*store, bucket, object, version)
+                .await
+                .expect("the source marker survives the writeback");
+            assert!(source.delete_marker);
+            assert_eq!(
+                source.replication_state().targets,
+                HashMap::from([(first.to_owned(), recorded), (later.to_owned(), Failed)]),
+                "{object}"
             );
         }
     }
