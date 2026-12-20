@@ -506,11 +506,12 @@ pub async fn put_object<R>(
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
 {
-    put_object_internal(account, container, object, credentials, reader, headers, MAX_OBJECT_SIZE_U64, None).await
+    put_object_internal(account, container, object, credentials, reader, headers, MAX_OBJECT_SIZE_U64, None, None).await
 }
 
 /// Upload an object using a caller-held [`QuotaReservationGuard`] (used when the
 /// handler reserves quota before versioning archival to avoid double-reserving).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn put_object_with_reservation<R>(
     account: &str,
     container: &str,
@@ -519,6 +520,7 @@ pub(super) async fn put_object_with_reservation<R>(
     reader: R,
     headers: &HeaderMap,
     reservation: QuotaReservationGuard,
+    prepared_sse: Option<sse::PreparedSwiftWriteEncryption>,
 ) -> SwiftResult<String>
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
@@ -532,8 +534,28 @@ where
         headers,
         MAX_OBJECT_SIZE_U64,
         Some(reservation),
+        Some(prepared_sse),
     )
     .await
+}
+
+/// Validate the object identity and apply bucket default SSE before a
+/// versioned PUT archives the current object. Callers pass the result to
+/// `put_object_with_reservation` so rejected requests (411/403) cannot
+/// repeatedly copy the live object into the version archive.
+pub(crate) async fn prepare_write_encryption_for_put(
+    account: &str,
+    container: &str,
+    object: &str,
+    credentials: &Credentials,
+    declared_size: Option<u64>,
+) -> SwiftResult<Option<sse::PreparedSwiftWriteEncryption>> {
+    let project_id = validate_account_access(account, credentials)?;
+    ObjectKeyMapper::validate_object_name(object)?;
+    let s3_key = ObjectKeyMapper::swift_to_s3_key(object)?;
+    let mapper = ContainerMapper::default();
+    let bucket = mapper.swift_to_s3_bucket(container, &project_id);
+    sse::prepare_write_encryption(&bucket, &s3_key, declared_size, Some(credentials)).await
 }
 
 fn extract_put_metadata(container: &str, headers: &HeaderMap) -> SwiftResult<(HashMap<String, String>, Option<u64>)> {
@@ -600,7 +622,7 @@ pub async fn put_object_with_max_size<R>(
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
 {
-    put_object_internal(account, container, object, credentials, reader, headers, max_object_size, None).await
+    put_object_internal(account, container, object, credentials, reader, headers, max_object_size, None, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -613,6 +635,7 @@ async fn put_object_internal<R>(
     headers: &HeaderMap,
     max_object_size: u64,
     existing_reservation: Option<QuotaReservationGuard>,
+    prepared_sse: Option<Option<sse::PreparedSwiftWriteEncryption>>,
 ) -> SwiftResult<String>
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
@@ -682,8 +705,12 @@ where
         .map(|info| logical_object_size_u64(&info));
 
     // 15. Resolve and apply bucket default server-side encryption (SSE-S3 / SSE-KMS)
+    let prepared_sse = match prepared_sse {
+        Some(prepared_sse) => prepared_sse,
+        None => sse::prepare_write_encryption(&bucket, &s3_key, declared_size, Some(credentials)).await?,
+    };
     let mut write_plan = SwiftWritePlan::new();
-    if let Some(prepared_sse) = sse::prepare_write_encryption(&bucket, &s3_key, declared_size, Some(credentials)).await? {
+    if let Some(prepared_sse) = prepared_sse {
         write_plan = write_plan.with_encryption(prepared_sse.write_encryption);
         user_metadata.extend(prepared_sse.metadata);
     }
@@ -1272,6 +1299,60 @@ pub async fn copy_object(
     credentials: &Credentials,
     headers: &HeaderMap,
 ) -> SwiftResult<String> {
+    copy_object_with_quota(
+        src_account,
+        src_container,
+        src_object,
+        dst_account,
+        dst_container,
+        dst_object,
+        credentials,
+        headers,
+        true,
+    )
+    .await
+}
+
+/// Restore copy used by Swift versioning. Version restoration replaces the
+/// live object rather than adding a new one, so it is exempt from additive
+/// upload quota admission while still updating the usage overlay.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn copy_object_for_restore(
+    src_account: &str,
+    src_container: &str,
+    src_object: &str,
+    dst_account: &str,
+    dst_container: &str,
+    dst_object: &str,
+    credentials: &Credentials,
+    headers: &HeaderMap,
+) -> SwiftResult<String> {
+    copy_object_with_quota(
+        src_account,
+        src_container,
+        src_object,
+        dst_account,
+        dst_container,
+        dst_object,
+        credentials,
+        headers,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_object_with_quota(
+    src_account: &str,
+    src_container: &str,
+    src_object: &str,
+    dst_account: &str,
+    dst_container: &str,
+    dst_object: &str,
+    credentials: &Credentials,
+    headers: &HeaderMap,
+    enforce_upload_quota: bool,
+) -> SwiftResult<String> {
     // 1. Validate source account access and get project_id
     let src_project_id = validate_account_access(src_account, credentials)?;
 
@@ -1376,32 +1457,40 @@ pub async fn copy_object(
     // 13. Atomically reserve destination container quota. Overwriting an
     // existing destination does not add an object and only needs the positive
     // byte delta, so quota admission matches the post-write usage overlay.
-    let (existing_destination_size, existing_destination_etag) = if is_self_copy {
-        (Some(src_plaintext_size), valid_overwrite_etag(locked_info.etag.as_deref()))
+    let (quota_guard, overwrite_etag) = if enforce_upload_quota {
+        let (existing_destination_size, existing_destination_etag) = if is_self_copy {
+            (Some(src_plaintext_size), valid_overwrite_etag(locked_info.etag.as_deref()))
+        } else {
+            let lookup_opts = SwiftObjectOptions::default();
+            match map_copy_destination_lookup(store.get_object_info(&dst_bucket, &dst_s3_key, &lookup_opts).await)? {
+                Some((size, etag)) => (Some(size), etag),
+                None => (None, None),
+            }
+        };
+        let (reserve_bytes, reserve_objects) = match existing_destination_size {
+            Some(previous_size) => (src_plaintext_size.saturating_sub(previous_size), 0),
+            None => (src_plaintext_size, 1),
+        };
+        let quota_guard =
+            super::quota::reserve_upload_quota(dst_account, dst_container, Some(reserve_bytes), reserve_objects, credentials)
+                .await?;
+        // Fence the overwrite discount under an active quota with the destination
+        // ETag observed above. Without it a concurrent DELETE + PUT between lookup
+        // and commit could let the copy bypass both quota-count and quota-bytes.
+        let overwrite_etag = if quota_guard.is_active() && existing_destination_size.is_some() {
+            Some(existing_destination_etag.ok_or_else(|| {
+                SwiftError::InternalServerError(
+                    "Destination object is missing a valid ETag required to fence quota overwrite".to_string(),
+                )
+            })?)
+        } else {
+            None
+        };
+        (quota_guard, overwrite_etag)
     } else {
-        let lookup_opts = SwiftObjectOptions::default();
-        match map_copy_destination_lookup(store.get_object_info(&dst_bucket, &dst_s3_key, &lookup_opts).await)? {
-            Some((size, etag)) => (Some(size), etag),
-            None => (None, None),
-        }
-    };
-    let (reserve_bytes, reserve_objects) = match existing_destination_size {
-        Some(previous_size) => (src_plaintext_size.saturating_sub(previous_size), 0),
-        None => (src_plaintext_size, 1),
-    };
-    let quota_guard =
-        super::quota::reserve_upload_quota(dst_account, dst_container, Some(reserve_bytes), reserve_objects, credentials).await?;
-    // Fence the overwrite discount under an active quota with the destination
-    // ETag observed above. Without it a concurrent DELETE + PUT between lookup
-    // and commit could let the copy bypass both quota-count and quota-bytes.
-    let overwrite_etag = if quota_guard.is_active() && existing_destination_size.is_some() {
-        Some(existing_destination_etag.ok_or_else(|| {
-            SwiftError::InternalServerError(
-                "Destination object is missing a valid ETag required to fence quota overwrite".to_string(),
-            )
-        })?)
-    } else {
-        None
+        // Version restoration replaces the live object and is exempt from additive
+        // upload quota admission.
+        (QuotaReservationGuard::noop(), None)
     };
 
     // 14. Open the authorized source stream and write through the unified write path
@@ -1675,36 +1764,6 @@ pub fn parse_range_header(range_str: &str) -> SwiftResult<HTTPRangeSpec> {
     } else {
         Err(SwiftError::BadRequest("Invalid range format: missing '-'".to_string()))
     }
-}
-
-/// Resolve a parsed Range spec against the object size for response headers.
-///
-/// `parse_range_header` represents open-ended ranges with `end = -1` and suffix
-/// ranges with a negative `start` plus `end = -1`; callers must resolve those
-/// sentinel values before computing `Content-Length` and `Content-Range`.
-pub(crate) fn resolve_range_bounds(range: &HTTPRangeSpec, object_size: i64) -> Option<(i64, i64)> {
-    if object_size <= 0 {
-        return None;
-    }
-
-    if range.is_suffix_length {
-        let length = range.start.checked_neg()?;
-        if length <= 0 {
-            return None;
-        }
-        let length = length.min(object_size);
-        return Some((object_size - length, object_size - 1));
-    }
-
-    if range.start < 0 || range.start >= object_size {
-        return None;
-    }
-    let end = if range.end < 0 {
-        object_size - 1
-    } else {
-        range.end.min(object_size - 1)
-    };
-    (end >= range.start).then_some((range.start, end))
 }
 
 /// Format Content-Range header for Swift responses

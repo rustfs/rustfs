@@ -139,6 +139,8 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
             "ver-quota-archive",
             "ver-typed-live",
             "ver-typed-archive",
+            "ver-restore-quota-live",
+            "ver-restore-quota-archive",
         ] {
             let bucket = scope_mapper.swift_to_s3_bucket(scope_container, project_id);
             env.make_bucket(&bucket, false).await;
@@ -583,6 +585,59 @@ fn tempurl_object_access_is_scoped_to_signed_request() {
         let (status, _, body) = send_swift_request(Method::GET, &typed_live_path, &[], &[], Some(creds.clone()), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.as_ref(), b"v1", "failed archive must leave the live object unchanged");
+
+        // Regression: a versioned DELETE restoring at quota-count/quota-bytes
+        // limits must not fail additive upload admission and delete the live
+        // object. Version restoration replaces the live object, so it is exempt
+        // from additive upload quota admission.
+        let (status, _, _) = send_swift_request(
+            Method::POST,
+            &format!("/v1/{account_name}/ver-restore-quota-live"),
+            &[("x-versions-location", "ver-restore-quota-archive")],
+            &[],
+            Some(creds.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let restore_quota_path = format!("/v1/{account_name}/ver-restore-quota-live/obj.txt");
+        for value in [b"v1".as_slice(), b"v2".as_slice()] {
+            let (status, _, _) = send_swift_request(
+                Method::PUT,
+                &restore_quota_path,
+                &[("content-length", "2")],
+                value,
+                Some(creds.clone()),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        container::update_container_metadata(
+            &account_name,
+            "ver-restore-quota-live",
+            &creds,
+            MetadataUpdate::default().set("quota-bytes", "2").set("quota-count", "1"),
+        )
+        .await
+        .expect("set live container at byte and count quota limits");
+        let restore_quota_meta = container::get_container_metadata(&account_name, "ver-restore-quota-live", &creds)
+            .await
+            .expect("read quota-limited live metadata");
+        assert_eq!(restore_quota_meta.bytes_used, 2);
+        assert_eq!(restore_quota_meta.custom_metadata.get("quota-count").map(String::as_str), Some("1"));
+
+        let (status, _, body) =
+            send_swift_request(Method::DELETE, &restore_quota_path, &[], &[], Some(creds.clone()), None).await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "versioned restore at quota limits must succeed: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let (status, _, body) = send_swift_request(Method::GET, &restore_quota_path, &[], &[], Some(creds.clone()), None).await;
+        assert_eq!(status, StatusCode::OK, "versioned restore must not delete the live object");
+        assert_eq!(body.as_ref(), b"v1", "versioned DELETE must restore the previous archived version");
     }));
     runtime.block_on(handle).expect("TempURL integration task panicked");
 }

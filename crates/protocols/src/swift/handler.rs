@@ -749,6 +749,9 @@ async fn handle_authenticated_request(
                     }
 
                     let object_size = object::validate_put_request(&container, &headers)?;
+                    let prepared_sse =
+                        object::prepare_write_encryption_for_put(&account, &container, &object, &credentials, object_size)
+                            .await?;
                     let quota_guard =
                         super::quota::reserve_upload_quota(&account, &container, object_size, 1, &credentials).await?;
 
@@ -797,6 +800,7 @@ async fn handle_authenticated_request(
                         buffered_reader,
                         &headers,
                         quota_guard,
+                        prepared_sse,
                     )
                     .await?;
 
@@ -1461,9 +1465,11 @@ async fn handle_object_put(
         }
     }
 
-    // Validate request fields and reserve quota before archiving so rejected
-    // TempURL PUTs cannot repeatedly copy the existing object into the archive.
+    // Validate request fields, prepare SSE, and reserve quota before archiving
+    // so rejected TempURL PUTs cannot repeatedly copy the existing object into
+    // the archive.
     let object_size = object::validate_put_request(container, headers)?;
+    let prepared_sse = object::prepare_write_encryption_for_put(account, container, object, credentials, object_size).await?;
     let quota_guard = super::quota::reserve_upload_quota(account, container, object_size, 1, credentials).await?;
 
     // Archive the current version before overwriting a versioned object, the
@@ -1494,9 +1500,17 @@ async fn handle_object_put(
     // Add buffering for optimal streaming performance (64KB buffer)
     let buffered_reader = tokio::io::BufReader::with_capacity(65536, reader);
 
-    let etag =
-        object::put_object_with_reservation(account, container, object, credentials, buffered_reader, headers, quota_guard)
-            .await?;
+    let etag = object::put_object_with_reservation(
+        account,
+        container,
+        object,
+        credentials,
+        buffered_reader,
+        headers,
+        quota_guard,
+        prepared_sse,
+    )
+    .await?;
 
     let trans_id = generate_trans_id();
     Response::builder()
