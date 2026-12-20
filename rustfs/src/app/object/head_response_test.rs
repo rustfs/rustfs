@@ -57,9 +57,18 @@ fn head_stored_etag_facts_preserve_spelling() {
         ("W/\"incomplete", "incomplete", true),
     ] {
         let fact = ResponseEtag::from_stored(raw);
+        assert_eq!(ResponseEtag::from_stored(raw.to_owned()), fact, "{raw:?}");
         assert_eq!(fact.opaque, opaque, "{raw:?}");
         assert_eq!(fact.weak, weak, "{raw:?}");
     }
+}
+
+#[test]
+fn unquoted_response_etag_keeps_the_owned_string() {
+    let stored = String::from("0123456789abcdef0123456789abcdef-2");
+    let allocation = stored.as_ptr();
+    let fact = ResponseEtag::from_stored(stored);
+    assert_eq!(fact.opaque.as_ptr(), allocation, "the read already owns the unquoted ETag");
 }
 
 #[test]

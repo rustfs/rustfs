@@ -71,9 +71,16 @@ impl ResponseEtag {
         }
     }
 
-    pub(super) fn from_stored(value: &str) -> Self {
+    pub(super) fn from_stored<'a>(value: impl Into<std::borrow::Cow<'a, str>>) -> Self {
+        let value = value.into();
         let weak = value.starts_with("W/\"");
-        let etag = stored_etag(value);
+        if !weak && !value.starts_with('"') {
+            return Self {
+                opaque: value.into_owned(),
+                weak: false,
+            };
+        }
+        let etag = stored_etag(&value);
         Self {
             opaque: etag.opaque_tag().to_owned(),
             weak,
@@ -821,7 +828,7 @@ impl DefaultObjectUsecase {
                 };
                 let output = HeadObjectOutputFacts {
                     dto,
-                    etag: response_etag.as_deref().map(ResponseEtag::from_stored),
+                    etag: response_etag.map(ResponseEtag::from_stored),
                 };
 
                 // NOTE ON CORS:

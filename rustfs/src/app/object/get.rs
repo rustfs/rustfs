@@ -5121,7 +5121,7 @@ impl DefaultObjectUsecase {
         let tag_count = readable_object_tag_count(envelope, &info.user_tags, version_requested, replication_check).await?;
         let mut output = GetObjectOutputFacts {
             body: Some(body),
-            etag: response_etag.as_deref().map(ResponseEtag::from_stored),
+            etag: response_etag.map(ResponseEtag::from_stored),
             dto: gateway_dto::GetObjectOutput {
                 tag_count,
                 content_length: Some(http_content_length),
