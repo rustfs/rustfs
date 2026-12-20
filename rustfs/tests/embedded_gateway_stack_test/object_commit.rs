@@ -742,6 +742,17 @@ async fn copy_contract(server: super::RustFSServer) {
 
     let etag = source.e_tag().unwrap();
     let weak = format!("W/{etag}");
+    let modified = client
+        .head_object()
+        .bucket(COPY_SOURCE_BUCKET)
+        .key(COPY_SOURCE_KEY)
+        .send()
+        .await
+        .unwrap()
+        .last_modified()
+        .unwrap()
+        .fmt(aws_sdk_s3::primitives::DateTimeFormat::HttpDate)
+        .unwrap();
     let missing_source = format!("{COPY_SOURCE_BUCKET}/absent");
     let versions = [
         format!("{COPY_SOURCE_PATH}?versionId="),
@@ -766,6 +777,11 @@ async fn copy_contract(server: super::RustFSServer) {
             "none-match-weak",
             COPY_SOURCE_PATH,
             Some(("x-amz-copy-source-if-none-match", weak.as_str())),
+        ),
+        (
+            "modified-equal",
+            COPY_SOURCE_PATH,
+            Some(("x-amz-copy-source-if-modified-since", modified.as_str())),
         ),
         (
             "modified-future",
@@ -818,20 +834,21 @@ async fn copy_contract(server: super::RustFSServer) {
             "missing" => Some(("NoSuchKey", 404)),
             "empty-version" => Some(("InvalidArgument", 400)),
             "malformed-version" => Some(("InternalError", 500)),
-            "match-wildcard" | "match-weak" | "modified-future" | "unmodified-past" | "destination-match-refusal" => {
+            "none-match-wildcard" | "match-weak" | "modified-equal" | "unmodified-past" | "destination-match-refusal" => {
                 Some(("PreconditionFailed", 412))
             }
             "modified-invalid" | "unmodified-invalid" => Some(("InvalidArgument", 400)),
             "destination-non-wildcard-none-match" | "access-point" => Some(("NotImplemented", 501)),
             "copy-with-tags" => Some(("InvalidRequest", 400)),
-            "null-version" | "match-quoted" | "match-bare" | "none-match-wildcard" | "none-match-weak" => None,
+            "null-version" | "match-quoted" | "match-bare" | "match-wildcard" | "none-match-weak" | "modified-future" => None,
             _ => panic!("missing expectation: {name}"),
         };
         if let Some((code, status)) = expected {
             let error = answer.expect_err(name);
             assert_eq!(super::refusal(&error), (Some(code.to_owned()), Some(status)), "{name}");
         } else {
-            answer.expect(name);
+            let output = answer.expect(name);
+            assert_eq!(output.copy_object_result().unwrap().e_tag(), Some(etag), "{name}");
         }
     }
     let reserved = client
