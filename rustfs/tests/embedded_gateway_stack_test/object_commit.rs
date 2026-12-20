@@ -592,6 +592,62 @@ fn gateway_completion_rechecks_checksum_claims_on_replay() {
 }
 
 #[test]
+fn gateway_completion_requires_declared_part_checksums() {
+    use aws_sdk_s3::types::ChecksumAlgorithm;
+    with_stack(super::GATEWAY, |server| async move {
+        let bucket = "completion-part-checksum-required";
+        let key = "object";
+        create_bucket_in_the_store(bucket).await;
+        let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        let upload = client
+            .create_multipart_upload()
+            .bucket(bucket)
+            .key(key)
+            .checksum_algorithm(ChecksumAlgorithm::Crc32)
+            .send()
+            .await
+            .expect("CreateMultipartUpload");
+        let id = upload.upload_id().expect("upload id");
+        let part = client
+            .upload_part()
+            .bucket(bucket)
+            .key(key)
+            .upload_id(id)
+            .part_number(1)
+            .checksum_algorithm(ChecksumAlgorithm::Crc32)
+            .body(ByteStream::from_static(b"part"))
+            .send()
+            .await
+            .expect("UploadPart");
+        let crc = part.checksum_crc32().expect("part CRC32");
+        let complete = |checksum: Option<&str>| {
+            let mut completed = CompletedPart::builder()
+                .part_number(1)
+                .e_tag(part.e_tag().expect("part ETag"));
+            if let Some(checksum) = checksum {
+                completed = completed.checksum_crc32(checksum);
+            }
+            client
+                .complete_multipart_upload()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(id)
+                .multipart_upload(CompletedMultipartUpload::builder().parts(completed.build()).build())
+                .send()
+        };
+        let err = complete(None).await.expect_err("missing part checksum must fail");
+        assert_eq!(err.code(), Some("InvalidRequest"));
+        assert_eq!(
+            err.message(),
+            Some(
+                "The upload was created using a crc32 checksum. The complete request must include the checksum for each part. It was missing for part 1 in the request."
+            )
+        );
+        complete(Some(crc)).await.expect("per-part checksum completes the upload");
+    });
+}
+
+#[test]
 fn gateway_completion_authorization_is_scoped_to_the_allowed_bucket() {
     super::with_stack(super::GATEWAY, |server| async move {
         const ALLOWED: &str = "e1-complete-allowed";
