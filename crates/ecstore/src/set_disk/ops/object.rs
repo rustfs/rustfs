@@ -71,10 +71,10 @@ use super::bitrot_self_verify::{
     BitrotSelfVerifyTarget, WrittenBitrotShards, drop_failed_writer_disks, verify_written_bitrot_shards,
 };
 use super::delete_recovery::{DeleteDriveTiming, DeleteRecoveryContext, join_delete_drives};
+use crate::api::diagnostic::DELETE_TIMING_TARGET;
 
 const EVENT_SET_DISK_DELETE_OBJECTS_STAGE: &str = "set_disk_delete_objects_stage";
 const DELETE_OBJECTS_STAGE_SLOW_MS: u128 = 1_000;
-const DELETE_TIMING_TARGET: &str = "rustfs_ecstore::delete_timing";
 
 /// One completed set window. Time parallel waves at their join, never by
 /// summing overlapping per-key or per-drive timers. No per-key identities.

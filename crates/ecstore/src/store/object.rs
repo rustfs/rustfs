@@ -7376,7 +7376,7 @@ impl ECStore {
         }
         use tracing::Instrument as _;
         static NEXT_BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let batch_id = tracing::enabled!(target: "rustfs_ecstore::delete_timing", tracing::Level::TRACE)
+        let batch_id = tracing::enabled!(target: crate::api::diagnostic::DELETE_TIMING_TARGET, tracing::Level::TRACE)
             .then(|| NEXT_BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let mut windows = futures::stream::iter(windows.into_iter().enumerate())
             .map(|(window_index, window)| {
@@ -7384,7 +7384,7 @@ impl ECStore {
                 async move {
                     let (indices, entries): (Vec<_>, Vec<_>) = window.into_iter().unzip();
                     let span =
-                        tracing::trace_span!(target: "rustfs_ecstore::delete_timing", "delete_window", batch_id, window_index);
+                        tracing::trace_span!(target: crate::api::diagnostic::DELETE_TIMING_TARGET, "delete_window", batch_id, window_index);
                     (
                         indices,
                         self.delete_batch_under_bucket_guards(bucket, entries, opts)
