@@ -700,7 +700,7 @@ fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) -> BoxFu
                     #[cfg(test)]
                     tests::pause_before_allocator_refill(&data.bucket, &data.reservation.object).await;
                     if !candidates.is_empty() {
-                        let guards = probe_sharded_orphans(&data, candidates).await?;
+                        let guards = probe_sharded_orphans(&store, &data.shard_object, candidates).await?;
                         orphan_probe = Some((guards, cursor));
                         continue;
                     }
@@ -2034,10 +2034,18 @@ impl ReconcileJob {
     // A denied refill already checked every funded shard. Recount off the request
     // path, taking no allocator, shard or metadata lock across the bucket walk.
     async fn recount_shards(&self, owner: &NamespaceLockGuard, plan: &ShardedRecount) -> Result<()> {
+        struct Probe {
+            index: u16,
+            guards: Vec<(Uuid, NamespaceLockGuard)>,
+            cursor: Option<Uuid>,
+        }
+
         let base = ledger_object(&self.bucket);
         let path = allocator_object(&base, self.bucket_incarnation, self.quota_revision);
         let mut seeds = [None; SHARDED_LEDGER_COUNT as usize];
-        let mut visit = async |usage: Option<&[u64]>| -> Result<()> {
+        let mut refunded = false;
+        let mut visit = async |usage: Option<&[u64]>, probe: Option<Probe>| -> Result<Vec<_>> {
+            let mut pending = Vec::new();
             // Reusing a waiting caller's read guard avoids queuing behind a
             // metadata writer. After cancellation verify the epoch from disk.
             let caller = plan.metadata_guard.upgrade();
@@ -2046,7 +2054,6 @@ impl ReconcileJob {
             } else {
                 None
             };
-            let mut refunded = false;
             let lock = self.store.new_ns_lock(RUSTFS_META_BUCKET, &path).await?;
             let allocator_guard = lock.get_read_lock(get_lock_acquire_timeout()).await?;
             let allocator = load_allocator_locked(Arc::clone(&self.store), &path).await?;
@@ -2054,6 +2061,9 @@ impl ReconcileJob {
                 return Err(StorageError::PreconditionFailed);
             }
             for index in 0..SHARDED_LEDGER_COUNT {
+                if probe.as_ref().is_some_and(|probe| probe.index != index) {
+                    continue;
+                }
                 let seed = &mut seeds[usize::from(index)];
                 let target = if let Some(usage) = usage {
                     let Some((revision, before)) = *seed else { continue };
@@ -2083,9 +2093,16 @@ impl ReconcileJob {
                     )
                 };
                 // Ordinary denials must not revoke leases on donors that need no change.
-                if target.is_none() {
+                if target.is_none() && probe.is_none() {
                     let (shard, _) = load().await?;
-                    if !shard.reservations.is_empty() || shard.accounted_usage == 0 {
+                    if !shard.reservations.is_empty() {
+                        let (candidates, cursor) = shard.reap_candidates(now_unix());
+                        if !candidates.is_empty() {
+                            pending.push((index, object, candidates, cursor));
+                        }
+                        continue;
+                    }
+                    if shard.accounted_usage == 0 {
                         continue;
                     }
                     if !shard.admission_revision.is_nil() {
@@ -2095,17 +2112,32 @@ impl ReconcileJob {
                 }
                 fence_namespace_mutations(&self.store, RUSTFS_META_BUCKET, &object, None).await?;
                 let (mut shard, _) = load().await?;
-                if owner.is_lock_lost()
-                    || allocator_guard.is_lock_lost()
-                    || guard.is_lock_lost()
-                    || caller.as_ref().is_some_and(|guard| guard.is_lock_lost())
-                    || configuration
-                        .as_ref()
-                        .is_some_and(|c| !c.is_valid_for_destructive_put(self.store.id, &self.bucket, self.bucket_incarnation))
-                {
-                    return Err(StorageError::SlowDown);
-                }
-                if !shard.reservations.is_empty() || shard.accounted_usage == 0 {
+                let check_guards = || {
+                    if owner.is_lock_lost()
+                        || allocator_guard.is_lock_lost()
+                        || guard.is_lock_lost()
+                        || caller.as_ref().is_some_and(|guard| guard.is_lock_lost())
+                        || configuration.as_ref().is_some_and(|c| {
+                            !c.is_valid_for_destructive_put(self.store.id, &self.bucket, self.bucket_incarnation)
+                        })
+                    {
+                        Err(StorageError::SlowDown)
+                    } else {
+                        Ok(())
+                    }
+                };
+                check_guards()?;
+                if let Some(probe) = &probe {
+                    let before = shard.accounted_usage;
+                    if !shard
+                        .reap_orphans(&self.store, &self.bucket, &probe.guards, probe.cursor)
+                        .await?
+                    {
+                        continue;
+                    }
+                    check_guards()?;
+                    refunded |= shard.accounted_usage < before;
+                } else if !shard.reservations.is_empty() || shard.accounted_usage == 0 {
                     continue;
                 }
                 if let Some((revision, live)) = target {
@@ -2114,27 +2146,37 @@ impl ReconcileJob {
                     }
                     shard.accounted_usage = live;
                     refunded = true;
-                } else {
-                    // A lazy bootstrap or a legacy writer has no admission token.
-                    // Establish one before scanning. An old writer drops it again.
+                } else if shard.reservations.is_empty() && shard.accounted_usage > 0 {
+                    // Establish a fresh revision after fencing a publication, or for a
+                    // lazy bootstrap or legacy writer. An old writer drops it again.
                     shard.admission_revision = Uuid::new_v4();
                     *seed = Some((shard.admission_revision, shard.accounted_usage));
                 }
                 save_shard_locked(Arc::clone(&self.store), &object, &shard, &guard, &allocator_guard).await?;
             }
-            if refunded {
-                let _ = plan.refunded.send(());
-            }
-            Ok(())
+            Ok(pending)
         };
-        visit(None).await?;
+        // A writer holds its operation lock before the allocator and shard. Probe
+        // only after dropping both ledger locks, then fence and reload the donor.
+        // A commit-started orphan stays charged until the walk below proves a refund.
+        for (index, object, candidates, cursor) in visit(None, None).await? {
+            let full_batch = candidates.len() == MAX_ORPHAN_PROBES_PER_WRITE;
+            let guards = probe_sharded_orphans(&self.store, &object, candidates).await?;
+            if !guards.is_empty() || full_batch {
+                visit(None, Some(Probe { index, guards, cursor })).await?;
+            }
+        }
         #[cfg(test)]
         tests::pause_reconciliation(&self.bucket, tests::ReconcilePauseStage::BeforeScan).await?;
         let mut usages = [0; SHARDED_LEDGER_COUNT as usize];
         exact_bucket_usage(&self.store, &self.bucket, Some(&mut usages)).await?;
         #[cfg(test)]
         tests::pause_reconciliation(&self.bucket, tests::ReconcilePauseStage::BeforePublish).await?;
-        visit(Some(&usages)).await
+        visit(Some(&usages), None).await?;
+        if refunded {
+            let _ = plan.refunded.send(());
+        }
+        Ok(())
     }
 
     fn scan_and_publish<'a>(&'a self, owner: &'a NamespaceLockGuard) -> BoxFuture<'a, Result<()>> {
@@ -3313,26 +3355,23 @@ fn refill_sharded_credit<'a>(
     })
 }
 
-fn probe_sharded_orphans(
-    data: &ShardedReservationData,
+fn probe_sharded_orphans<'a>(
+    store: &'a ECStore,
+    shard_object: &'a str,
     candidates: Vec<Uuid>,
-) -> BoxFuture<'_, Result<Vec<(Uuid, NamespaceLockGuard)>>> {
+) -> BoxFuture<'a, Result<Vec<(Uuid, NamespaceLockGuard)>>> {
     Box::pin(async move {
         let probe_results = stream::iter(candidates)
-            .map(|operation_id| {
-                let store = Arc::clone(&data.store);
-                let object = data.shard_object.clone();
-                async move {
-                    let lock_object = operation_lock_object(&object, operation_id);
-                    let operation_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &lock_object).await?;
-                    Ok::<_, StorageError>(
-                        operation_lock
-                            .get_write_lock_quiet(Duration::from_millis(50))
-                            .await
-                            .ok()
-                            .map(|guard| (operation_id, guard)),
-                    )
-                }
+            .map(|operation_id| async move {
+                let lock_object = operation_lock_object(shard_object, operation_id);
+                let operation_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &lock_object).await?;
+                Ok::<_, StorageError>(
+                    operation_lock
+                        .get_write_lock_quiet(Duration::from_millis(50))
+                        .await
+                        .ok()
+                        .map(|guard| (operation_id, guard)),
+                )
             })
             .buffer_unordered(ORPHAN_PROBE_CONCURRENCY)
             .collect::<Vec<_>>()
@@ -6327,6 +6366,79 @@ mod tests {
             .await
             .expect("read refilled allocator");
         assert_eq!(allocator.generation, initial_generation + 1, "both PUTs must share the same refill");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_recount_reclaims_orphan_credit_from_another_shard() {
+        assert_ne!(shard_index("orphan"), shard_index("writer"));
+        for commit_started in [false, true] {
+            let (_dirs, job) = sharded_reconciliation_fixture(16).await;
+            let opts = ObjectOptions::default();
+            let mut abandoned = begin(&job.store.ctx, &job.bucket, "orphan", &opts, 0, 0)
+                .await
+                .expect("begin")
+                .reserve(0, 6)
+                .await
+                .expect("reserve the six bytes left by the seed");
+            if commit_started {
+                abandoned.mark_commit_started().await.expect("start publication");
+            }
+            abandoned.defer_after_fence();
+
+            put_test_object(&job, "writer", 6, &opts)
+                .await
+                .expect("reclaim the abandoned reservation without another write to its shard");
+            assert!(matches!(
+                put_test_object(&job, "extra", 1, &opts).await,
+                Err(StorageError::QuotaExceeded { current: 16, limit: 16 })
+            ));
+            drain_reconciliation_scheduler(&job).await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_recount_keeps_live_and_published_growth_on_another_shard() {
+        let (_dirs, job) = sharded_reconciliation_fixture(16).await;
+        let opts = ObjectOptions::default();
+        let mut reservation = begin(&job.store.ctx, &job.bucket, "orphan", &opts, 0, 0)
+            .await
+            .expect("begin")
+            .reserve(0, 6)
+            .await
+            .expect("reserve");
+        reservation.mark_commit_started().await.expect("start publication");
+        assert!(matches!(
+            put_test_object(&job, "writer", 1, &opts).await,
+            Err(StorageError::QuotaExceeded { current: 16, limit: 16 })
+        ));
+        drain_reconciliation_scheduler(&job).await;
+
+        let path = shard_object(
+            &ledger_object(&job.bucket),
+            shard_index("orphan"),
+            job.bucket_incarnation,
+            job.quota_revision,
+        );
+        let live = load_shard_locked(Arc::clone(&job.store), &path).await.expect("active donor");
+        assert_eq!(live.reservations.len(), 1);
+        assert_eq!(live.accounted_usage, 6);
+
+        // Publish under the existing admission, then lose the settlement.
+        let mut admitted = ObjectOptions::default();
+        assert!(admitted.set_quota_admission(10, 16));
+        put_test_object(&job, "orphan", 6, &admitted).await.expect("publish");
+        reservation.defer_after_fence();
+        expire_reconciliation_backoff(&job).await;
+        assert!(matches!(
+            put_test_object(&job, "writer", 1, &opts).await,
+            Err(StorageError::QuotaExceeded { current: 16, limit: 16 })
+        ));
+        drain_reconciliation_scheduler(&job).await;
+        let shard = load_shard_locked(Arc::clone(&job.store), &path).await.expect("donor");
+        assert!(shard.reservations.is_empty());
+        assert_eq!(shard.accounted_usage, 6);
     }
 
     #[tokio::test]

@@ -139,7 +139,7 @@ thread_local! {
 }
 
 #[cfg(feature = "core")]
-fn check_replacement_timeout_rearm(input: &[u8]) {
+fn check_replacement_rearm(input: &[u8]) {
     use rustfs_heal::heal::resume::{ReplacementPhase, ReplacementTargetIdentity, ResumeState};
 
     let id = Uuid::from_u128(1).to_string();
@@ -158,8 +158,35 @@ fn check_replacement_timeout_rearm(input: &[u8]) {
     state.retry_count = 3;
     state.error_message = Some("Heal task timeout".into());
     assert!(state.legacy_replacement_timeout_can_rearm_for_test());
+    assert!(state.exhausted_rebuild_can_rearm_for_test());
+    state.error_message = Some("replacement recovery retry budget exhausted".into());
+    assert!(!state.legacy_replacement_timeout_can_rearm_for_test());
+    assert!(state.exhausted_rebuild_can_rearm_for_test());
+    state.error_message = Some("Heal task timeout".into());
 
     if let Some((&mutation, input)) = input.split_first() {
+        let mut mounted = state.replacement_target_identities.clone();
+        mounted[0].filesystem_identity = "9:2:3".into();
+        assert!(state.timeout_remount_matches_for_test(&mounted));
+        match mutation % 7 {
+            0 => mounted[0].endpoint.push('b'),
+            1 => mounted[0].canonical_path.push('b'),
+            2 => mounted[0].physical_device_ids.clear(),
+            3 => mounted.clear(),
+            4 => mounted.push(mounted[0].clone()),
+            5 => mounted[0].filesystem_identity = "9:2:4".into(),
+            _ => {
+                let raw = String::from_utf8_lossy(&input[..input.len().min(80)]);
+                mounted[0].filesystem_identity = raw.into_owned();
+                let valid = mounted[0]
+                    .filesystem_identity
+                    .strip_suffix(":2:3")
+                    .is_some_and(|prefix| prefix.parse::<u64>().is_ok_and(|id| id != 0 && id.to_string() == prefix));
+                assert_eq!(state.timeout_remount_matches_for_test(&mounted), valid);
+                mounted[0].filesystem_identity.push(':');
+            }
+        }
+        assert!(!state.timeout_remount_matches_for_test(&mounted));
         match mutation % 11 {
             0 => {
                 let text = String::from_utf8_lossy(&input[..input.len().min(256)]);
@@ -185,12 +212,14 @@ fn check_replacement_timeout_rearm(input: &[u8]) {
             _ => state.set_disk_id = "malformed-set".into(),
         }
         assert!(!state.legacy_replacement_timeout_can_rearm_for_test());
+        // Only the error text can vary for an administrator's explicit retry.
+        assert_eq!(state.exhausted_rebuild_can_rearm_for_test(), mutation % 11 == 0);
     }
 }
 
 fuzz_target!(|input: &[u8]| {
     #[cfg(feature = "core")]
-    check_replacement_timeout_rearm(input);
+    check_replacement_rearm(input);
     check_durable_receipts(input, MrfVerifiedRepairDisposition::AuthoritativelyAbsent, None);
     check_durable_receipts(
         input,

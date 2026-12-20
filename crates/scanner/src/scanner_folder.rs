@@ -616,6 +616,20 @@ fn force_compact_limit_for_sweep(interrupted: bool) -> usize {
     }
 }
 
+fn clear_sweep_position(info: &mut DataUsageCacheInfo) {
+    info.scan_mutation_origin = None;
+    info.scan_resume_after = None;
+    info.scan_checkpoint = None;
+    info.scan_raw_enumeration_cursor = None;
+    info.scan_raw_enumeration_page_index = None;
+    info.scan_raw_enumeration_path_page_indexes.clear();
+    info.scan_directory_work.clear();
+    info.scan_directory_source = None;
+    info.scan_source_trees.clear();
+    info.scan_coverage_receipt = None;
+    info.scan_coverage_measured_at = None;
+}
+
 fn set_scan_checkpoint(cache: &mut DataUsageCache, reason: DataUsageScanCheckpointReason) {
     let resume_after = clone_cache_value(&cache.info.scan_resume_after).or_else(|| {
         cache
@@ -1684,11 +1698,19 @@ impl FolderScanner {
     }
 
     fn saved_directories(&self) -> Vec<DirectoryCheckpoint> {
+        let downgraded = self.new_cache.info.scan_progress != self.old_cache.info.scan_progress;
         let mut snapshots: Vec<_> = self
             .directory_checkpoints
             .values()
             .flat_map(HashMap::values)
             .filter_map(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).clone())
+            .filter_map(|checkpoint| {
+                if downgraded {
+                    checkpoint.downgrade_after_mutation(&self.old_cache.info)
+                } else {
+                    Some(checkpoint)
+                }
+            })
             .collect();
         snapshots.sort_by(|left, right| (left.parent(), left.endpoint()).cmp(&(right.parent(), right.endpoint())));
         snapshots
@@ -2997,11 +3019,14 @@ impl FolderScanner {
             }
         }
         self.budget.record_entries_visited(pending_entry_progress);
+        #[cfg(test)]
+        let forced_unfinished = tests::fair_prefix_quantum::take_forced_unfinished_listing(&folder.name);
+        #[cfg(not(test))]
+        let forced_unfinished = false;
         // A directory with queued children keeps its index until they end:
         // a restart replays this listing to reach the unfinished child.
-        if indexed && dir_reader.as_ref().is_some_and(|reader| !reader.finished_listing()) {
-            return Err(ScannerError::Io(std::io::Error::new(
-                ErrorKind::Interrupted,
+        if (indexed && dir_reader.as_ref().is_some_and(|reader| !reader.finished_listing())) || forced_unfinished {
+            return Err(ScannerError::Io(directory_cursor::directory_changed_io_error(
                 "scanner directory changed before listing completed",
             )));
         }
@@ -3155,11 +3180,48 @@ impl FolderScanner {
     ) -> Result<bool, ScannerError> {
         let folder = &frame.folder;
         if let Some(reader) = &mut listing.dir_reader {
-            wait_for_scanner_io(
+            #[cfg(test)]
+            tests::fair_prefix_quantum::run_before_verify_current_hook(&folder.name);
+            match wait_for_scanner_io(
                 ctx,
                 run_scanner_node_operation(self.node_admission.as_ref(), ctx, reader.verify_current()),
             )
-            .await???;
+            .await??
+            {
+                Ok(()) => {}
+                Err(err) if directory_cursor::is_directory_changed_io_error(&err) => {
+                    debug!(
+                        target: "rustfs::scanner::folder",
+                        event = EVENT_SCANNER_FOLDER_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_FOLDER,
+                        state = "dir_changed_during_traversal_observed",
+                        folder = %folder.name,
+                        "Scanner directory changed after enumeration"
+                    );
+                    // Bind the downgrade to the existing plan before a parent acknowledges
+                    // this child. Older readers also reject a mixed sweep for certification.
+                    let Some(progress) = self.old_cache.info.scan_progress else {
+                        return Err(ScannerError::Io(err));
+                    };
+                    let downgraded = progress.downgrade_after_mutation(self.old_cache.info.scan_mutation_origin);
+                    if self.new_cache.info.scan_progress != Some(downgraded) {
+                        self.new_cache.info.scan_progress = Some(downgraded);
+                        self.new_cache.info.scan_mutation_origin = Some(progress.started_plan);
+                        self.new_cache.info.scan_source_trees = std::mem::take(&mut self.new_cache.info.scan_source_trees)
+                            .into_iter()
+                            .filter_map(|(source, tree)| {
+                                Arc::unwrap_or_clone(tree)
+                                    .downgrade_after_mutation(&self.old_cache.info)
+                                    .map(|tree| (source, Arc::new(tree)))
+                            })
+                            .collect();
+                    }
+                    listing.abandoned_children.clear();
+                    return Ok(false);
+                }
+                Err(err) => return Err(ScannerError::Io(err)),
+            }
         }
 
         // Scan for healing
@@ -3391,10 +3453,11 @@ pub(crate) async fn scan_data_folder_scoped(
     let next_cycle = cache.info.next_cycle;
     let resume_position_on_entry = cache.has_scan_position();
     let had_scan_checkpoint = cache.info.scan_checkpoint.is_some();
-    let new_cache = DataUsageCache {
+    let mut new_cache = DataUsageCache {
         info: clone_cache_value(&cache.info),
         ..Default::default()
     };
+    new_cache.info.scan_observation_recorded_this_turn = false;
     let usage_updates = updates.map(|sender| ScannerUsageUpdates::new(sender, bucket_name.clone()));
     let resume_failed_paths = if resume_frontier.is_some() {
         failed_scan_paths(&cache)
@@ -3551,16 +3614,7 @@ pub(crate) async fn scan_data_folder_scoped(
                 new_cache.info.scan_plan_digest = None;
             }
             let had_scan_checkpoint = had_scan_checkpoint || new_cache.info.scan_checkpoint.is_some();
-            new_cache.info.scan_resume_after = None;
-            new_cache.info.scan_checkpoint = None;
-            new_cache.info.scan_raw_enumeration_cursor = None;
-            new_cache.info.scan_raw_enumeration_page_index = None;
-            new_cache.info.scan_raw_enumeration_path_page_indexes.clear();
-            new_cache.info.scan_directory_work.clear();
-            new_cache.info.scan_directory_source = None;
-            new_cache.info.scan_source_trees.clear();
-            new_cache.info.scan_coverage_receipt = None;
-            new_cache.info.scan_coverage_measured_at = None;
+            clear_sweep_position(&mut new_cache.info);
             if had_scan_checkpoint {
                 global_metrics().record_scanner_checkpoint_cleared();
             }
@@ -3592,6 +3646,23 @@ pub(crate) async fn scan_data_folder_scoped(
             } else {
                 Ok(std::mem::take(new_cache))
             }
+        }
+        Err(ScannerError::Io(err)) if directory_cursor::is_directory_changed_io_error(&err) => {
+            directory_cursor::forget_bucket(&scanner.local_disk, &scanner.old_cache.info);
+            let mut partial_cache = scanner.old_cache;
+            if partial_cache.cache.is_empty() {
+                partial_cache
+                    .cache
+                    .insert(hash_path(&bucket_name).0, DataUsageEntry::default());
+            }
+            partial_cache.info.last_update = Some(SystemTime::now());
+            partial_cache.info.next_cycle = next_cycle;
+            partial_cache.info.snapshot_complete = false;
+            partial_cache.info.scan_plan_digest = None;
+            clear_sweep_position(&mut partial_cache.info);
+            partial_cache.info.scan_observation_recorded_this_turn = false;
+            close_disk_guard.close().await;
+            Err(ScannerError::PartialCache(Box::new(partial_cache)))
         }
         Err(e @ ScannerError::SourceUnavailable(_)) => {
             // A fault is not a budget interruption. Leave the last durable checkpoint untouched.

@@ -1316,8 +1316,19 @@ fn previous_baseline_writers(clients: &[Client], restarted_node: usize) -> &[Cli
     &clients[..ready_end]
 }
 
-fn needs_rollback_quiescence(revision: &str) -> bool {
-    matches!(revision, BETA11_COMMIT | RC5_COMMIT)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RollbackWait {
+    None,
+    IdleHeal,
+    ReconnectAndIdleHeal,
+}
+
+fn rollback_wait(revision: &str) -> RollbackWait {
+    match revision {
+        BETA11_COMMIT | RC5_COMMIT => RollbackWait::ReconnectAndIdleHeal,
+        STABLE_1_0_5_COMMIT => RollbackWait::IdleHeal,
+        _ => RollbackWait::None,
+    }
 }
 
 fn capture_rollback_reconnect_offsets(
@@ -1438,14 +1449,14 @@ async fn wait_for_rollback_quiescence(
 }
 
 async fn prepare_previous_release_baseline(cluster: &mut RustFSTestClusterEnvironment, previous_binary: &Path) -> TestResult {
-    prepare_release_baseline(cluster, previous_binary, "previous", false).await
+    prepare_release_baseline(cluster, previous_binary, "previous", RollbackWait::None).await
 }
 
 async fn prepare_release_baseline(
     cluster: &mut RustFSTestClusterEnvironment,
     previous_binary: &Path,
     prefix: &str,
-    wait_for_reconnect: bool,
+    wait: RollbackWait,
 ) -> TestResult {
     let clients: Vec<_> = cluster.create_all_clients()?.iter().map(upgrade_probe_client).collect();
     // rc.5 can latch a non-elected node's write fence while its first startup
@@ -1462,9 +1473,11 @@ async fn prepare_release_baseline(
     for node in [1, 2, 3, 0] {
         cluster.stop_node(node)?;
         // Node 0 is last. Check the baseline immediately after its RRS writes.
-        let reconnect = (wait_for_reconnect && node != 0)
-            .then(|| capture_rollback_reconnect_offsets(cluster, [node]))
-            .transpose()?;
+        let reconnect = if node != 0 && wait == RollbackWait::ReconnectAndIdleHeal {
+            capture_rollback_reconnect_offsets(cluster, [node])?
+        } else {
+            Vec::new()
+        };
         cluster.start_node_from_binary(node, previous_binary).await?;
         let context = format!("{prefix}-restart-{node}");
         wait_for_upgrade_write_readiness(
@@ -1481,8 +1494,8 @@ async fn prepare_release_baseline(
             DRIVE_READMISSION_TIMEOUT,
         )
         .await?;
-        if let Some(offsets) = reconnect {
-            wait_for_rollback_quiescence(cluster, &offsets, &context).await?;
+        if node != 0 && wait != RollbackWait::None {
+            wait_for_rollback_quiescence(cluster, &reconnect, &context).await?;
         }
     }
 
@@ -2800,23 +2813,25 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
     // callbacks and source controls settle before old binaries reopen volumes.
     cluster.stop();
     let previous_revision = binary_source_revision(&previous_binary).await?;
-    let wait_for_reconnect = needs_rollback_quiescence(&previous_revision);
+    let wait = rollback_wait(&previous_revision);
     // Both beta.11 and rc.5 predate #7189. A successful PUT can precede the
     // first reconnect sweep. Let it and background Heal settle before the next restart.
-    let reconnect = if wait_for_reconnect {
+    let reconnect = if wait == RollbackWait::ReconnectAndIdleHeal {
         cluster.set_env(
             "RUST_LOG",
             format!("rustfs=warn,rustfs_notify=warn,{LEGACY_SETS_TARGET}=info,{LEGACY_LOCKING_TARGET}=info"),
         );
-        Some(capture_rollback_reconnect_offsets(&mut cluster, 0..MIXED_NODE_COUNT)?)
+        capture_rollback_reconnect_offsets(&mut cluster, 0..MIXED_NODE_COUNT)?
     } else {
-        None
+        Vec::new()
     };
     cluster.start_with_binary(&previous_binary).await?;
-    if let Some(offsets) = reconnect {
-        wait_for_rollback_quiescence(&cluster, &offsets, "rollback-initial").await?;
+    // On 1.0.5 even a successful all-drive write can overlap startup Heal.
+    // Do not kill the next peer while a worker can still hold an object lock.
+    if wait != RollbackWait::None {
+        wait_for_rollback_quiescence(&cluster, &reconnect, "rollback-initial").await?;
     }
-    prepare_release_baseline(&mut cluster, &previous_binary, "rollback", wait_for_reconnect).await?;
+    prepare_release_baseline(&mut cluster, &previous_binary, "rollback", wait).await?;
     let old_clients = cluster.create_all_clients()?;
     assert_mixed_deletes_visible(&old_clients, &mixed_deleted_keys).await?;
     assert_resumed_multipart(&old_clients, &completed_pending).await?;
@@ -4835,10 +4850,17 @@ mod tests {
 
     #[test]
     fn rollback_quiescence_is_scoped_to_affected_releases() {
-        assert!(needs_rollback_quiescence(BETA11_COMMIT));
-        assert!(needs_rollback_quiescence(RC5_COMMIT));
-        for revision in [RC2_COMMIT, STABLE_1_0_1_COMMIT, STABLE_1_0_5_COMMIT] {
-            assert!(!needs_rollback_quiescence(revision), "{revision}");
+        assert_eq!(rollback_wait(BETA11_COMMIT), RollbackWait::ReconnectAndIdleHeal);
+        assert_eq!(rollback_wait(RC5_COMMIT), RollbackWait::ReconnectAndIdleHeal);
+        assert_eq!(rollback_wait(STABLE_1_0_5_COMMIT), RollbackWait::IdleHeal);
+        for revision in [
+            RC2_COMMIT,
+            STABLE_1_0_1_COMMIT,
+            STABLE_1_0_4_COMMIT,
+            STABLE_1_0_6_COMMIT,
+            STABLE_1_0_7_COMMIT,
+        ] {
+            assert_eq!(rollback_wait(revision), RollbackWait::None, "{revision}");
         }
     }
 
@@ -4869,6 +4891,14 @@ mod tests {
             "healOperations": {"queueLength": 0, "activeTasks": 0, "retryingTasks": 0}
         });
         assert!(rollback_has_complete_idle_heal(&status));
+        for counter in ["queueLength", "activeTasks"] {
+            status["healOperations"][counter] = Value::from(1);
+            assert!(!rollback_has_complete_idle_heal(&status), "{counter}");
+            status["healOperations"][counter] = Value::from(0);
+        }
+        status["state"] = Value::from("active");
+        assert!(!rollback_has_complete_idle_heal(&status));
+        status["state"] = Value::from("idle");
         status["clusterStatusComplete"] = Value::Bool(false);
         assert!(!rollback_has_complete_idle_heal(&status));
         status["clusterStatusComplete"] = Value::Bool(true);

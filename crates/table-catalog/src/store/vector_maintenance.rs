@@ -632,12 +632,24 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             Ok(result)
         })
     }
-    fn maintenance_resource_under_protection<'a>(
+    async fn maintenance_resource_under_protection(
+        &self,
+        resource: &CatalogResourceIdentity,
+        namespace: &Namespace,
+        name: &CatalogName,
+    ) -> TableCatalogStoreResult<VectorMaintenanceResourceSnapshot> {
+        let (snapshot, _) = self.maintenance_record_under_protection(resource, namespace, name).await?;
+        Ok(snapshot)
+    }
+
+    // A concurrent retirement can revise the intent even under a shared GC
+    // guard. Bind authorization to the same read as the observed object.
+    fn maintenance_record_under_protection<'a>(
         &'a self,
         resource: &'a CatalogResourceIdentity,
         namespace: &'a Namespace,
         name: &'a CatalogName,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenanceResourceSnapshot>> {
+    ) -> BoxFuture<'a, TableCatalogStoreResult<(VectorMaintenanceResourceSnapshot, Option<VectorIndexDefinitionV1>)>> {
         Box::pin(async move {
             self.backend
                 .revalidate_bucket_handle(self.maintenance_bucket(resource)?)
@@ -663,7 +675,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     }
                     if entry.state == TableCatalogEntryState::Active {
                         let observed_object = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path)?, &object)?;
-                        return Ok(VectorMaintenanceResourceSnapshot {
+                        let snapshot = VectorMaintenanceResourceSnapshot {
                             resource: resource.clone(),
                             namespace: namespace.clone(),
                             name: name.clone(),
@@ -672,7 +684,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             source_intent: None,
                             maintenance: entry.vector_maintenance_binding,
                             observed_object,
-                        });
+                        };
+                        return Ok((snapshot, entry.vector_index_definition));
                     }
                 }
             }
@@ -684,7 +697,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .read_object_limited(self.catalog_bucket(), &path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
                 .await?
             {
-                let intent: VectorIndexDeleteIntent =
+                let mut intent: VectorIndexDeleteIntent =
                     serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&format!("decode delete intent: {e}")))?;
                 intent.validate()?;
                 if intent.bucket.to_handle()? != *self.maintenance_bucket(resource)?
@@ -700,7 +713,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 } else {
                     VectorMaintenanceResourceState::Deleted
                 };
-                return Ok(VectorMaintenanceResourceSnapshot {
+                let snapshot = VectorMaintenanceResourceSnapshot {
                     resource: resource.clone(),
                     namespace: namespace.clone(),
                     name: name.clone(),
@@ -709,7 +722,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     source_intent: Some(observed_object.clone()),
                     maintenance: intent.maintenance_binding().cloned(),
                     observed_object,
-                });
+                };
+                return Ok((snapshot, intent.expected_entry.vector_index_definition.take()));
             }
             let path = self
                 .paths
@@ -730,7 +744,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     return Err(TableCatalogStoreError::Conflict("maintenance create intent identity changed".into()));
                 }
                 let observed_object = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path)?, &object)?;
-                return Ok(VectorMaintenanceResourceSnapshot {
+                let snapshot = VectorMaintenanceResourceSnapshot {
                     resource: resource.clone(),
                     namespace: namespace.clone(),
                     name: name.clone(),
@@ -739,7 +753,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     source_intent: Some(observed_object.clone()),
                     maintenance: None,
                     observed_object,
-                });
+                };
+                return Ok((snapshot, Some(intent.definition)));
             }
             Err(TableCatalogStoreError::NotFound("maintenance resource identity".into()))
         })
@@ -2189,6 +2204,60 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Ok(())
     }
 
+    // The caller holds the GC read lock. A competing GC can append between
+    // observing a superseded plan and finishing it, but cannot change the
+    // deletion transaction or publish authority on this job's behalf.
+    async fn verify_superseded_gc(
+        &self,
+        job: &VectorMaintenanceJobV1,
+        observed: &VectorMaintenanceResourceSnapshot,
+        current: &VectorMaintenanceResourceSnapshot,
+    ) -> TableCatalogStoreResult<()> {
+        let changed = || TableCatalogStoreError::Conflict("NoWork observation changed".into());
+        if !matches!(job.kind, VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc)
+            || observed.state != VectorMaintenanceResourceState::Deleted
+            || current.state != VectorMaintenanceResourceState::Deleted
+            || observed.resource != current.resource
+            || observed.head != current.head
+            || job.input.base_head != observed.head
+        {
+            return Err(changed());
+        }
+        let prior = observed.maintenance.as_ref().ok_or_else(changed)?;
+        let latest = current.maintenance.as_ref().ok_or_else(changed)?;
+        if latest.retirement_count <= prior.retirement_count {
+            return Err(changed());
+        }
+        // Walk the validated chain newest first. The oldest append must
+        // extend our exact tip and retain the bytes of our observed intent.
+        let mut remaining = latest.retirement_count;
+        let mut source = None;
+        self.visit_vector_retirements(&current.resource, latest, |auth| {
+            if auth.created_by_job_id == job.job_id {
+                return Err(changed());
+            }
+            remaining -= 1;
+            if remaining >= prior.retirement_count && !auth.has_deleted_evidence_for(observed) {
+                return Err(changed());
+            }
+            if remaining == prior.retirement_count {
+                if auth.previous_ref != prior.retirement_tip {
+                    return Err(changed());
+                }
+                source = auth.delete_intent_ref.clone();
+            }
+            Ok(())
+        })
+        .await?;
+        let source = source.ok_or_else(changed)?;
+        if source.content_length != observed.observed_object.content_length()
+            || source.content_sha256 != observed.observed_object.content_sha256().to_hex()
+        {
+            return Err(changed());
+        }
+        self.verify_retirement_deletion_source(current, &source).await
+    }
+
     pub fn finish_vector_maintenance_job<'a>(
         &'a self,
         guard: &'a VectorMaintenanceDispatchGuard,
@@ -2228,12 +2297,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let mut result = None;
             match outcome {
                 VectorMaintenanceExecutionOutcome::NoWork { observed, reason } => {
-                    if self
+                    let live = self
                         .maintenance_resource_under_protection(&lease.resource, &observed.namespace, &observed.name)
-                        .await?
-                        != *observed
-                    {
-                        return Err(TableCatalogStoreError::Conflict("NoWork observation changed".into()));
+                        .await?;
+                    if live != *observed {
+                        if reason != VectorMaintenanceNoWorkReason::Superseded {
+                            return Err(TableCatalogStoreError::Conflict("NoWork observation changed".into()));
+                        }
+                        self.verify_superseded_gc(&next, &observed, &live).await?;
                     }
                     result = Some(VectorMaintenanceResultV1 {
                         version: 1,
@@ -2361,36 +2432,9 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         name: &'a CatalogName,
     ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenanceAuthorizationSnapshot>> {
         Box::pin(async move {
-            let snapshot = self.maintenance_resource_under_protection(resource, namespace, name).await?;
-            let object = self.maintenance_read_ref(&snapshot.observed_object).await?;
-            let definition = match snapshot.state {
-                VectorMaintenanceResourceState::Active => {
-                    let entry: TableEntry =
-                        serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
-                    if CatalogHead::from_vector_entry(&entry)?.resource_identity() != resource {
-                        return Err(TableCatalogStoreError::Conflict("maintenance authorization resource changed".into()));
-                    }
-                    entry
-                        .vector_index_definition
-                        .ok_or_else(|| maintenance_error("maintenance authorization requires an Index definition"))?
-                }
-                VectorMaintenanceResourceState::Pending => {
-                    let intent: VectorIndexCreateIntentV1 =
-                        serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
-                    intent.validate()?;
-                    intent.definition
-                }
-                VectorMaintenanceResourceState::Deleting | VectorMaintenanceResourceState::Deleted => {
-                    let intent: VectorIndexDeleteIntent =
-                        serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
-                    intent.validate()?;
-                    intent
-                        .expected_entry
-                        .vector_index_definition
-                        .clone()
-                        .ok_or_else(|| maintenance_error("deletion authorization requires the original Index definition"))?
-                }
-            };
+            let (snapshot, definition) = self.maintenance_record_under_protection(resource, namespace, name).await?;
+            let definition =
+                definition.ok_or_else(|| maintenance_error("maintenance authorization requires an Index definition"))?;
             definition.validate()?;
             Ok(VectorMaintenanceAuthorizationSnapshot {
                 resource: snapshot,

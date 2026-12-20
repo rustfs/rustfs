@@ -516,11 +516,14 @@ struct FuzzIamCase {
 }
 
 fn pick_s3_action(tag: u8) -> S3Action {
-    match tag % 5 {
+    match tag % 8 {
         0 => S3Action::GetObjectAction,
         1 => S3Action::PutObjectAction,
         2 => S3Action::DeleteObjectAction,
         3 => S3Action::ListBucketAction,
+        4 => S3Action::GetBucketCorsAction,
+        5 => S3Action::PutBucketCorsAction,
+        6 => S3Action::DeleteBucketCorsAction,
         _ => S3Action::AllActions,
     }
 }
@@ -555,6 +558,9 @@ pub fn fuzz_iam_policy_eval(data: &[u8]) {
             (S3Action::GetObjectAction, "alice/key.txt", &conds),
             (S3Action::PutObjectAction, "alice/key.txt", &conds),
             (S3Action::GetObjectAction, "public/key.txt", &out_of_subnet_conds),
+            (S3Action::GetBucketCorsAction, "", &conds),
+            (S3Action::PutBucketCorsAction, "", &conds),
+            (S3Action::DeleteBucketCorsAction, "", &conds),
         ];
 
         if let Ok(policy) = Policy::parse_config(data) {

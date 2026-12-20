@@ -2537,10 +2537,12 @@ impl NodeService {
         if request.get_ref().operation.len() > rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES {
             return Err(Status::resource_exhausted("delete recovery operation exceeds payload limit"));
         }
-        let body = rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref())
-            .map_err(|_| Status::invalid_argument("delete recovery request length cannot be represented"))?;
+        let sha256 = hash_canonical_body(|sink| {
+            rustfs_protos::write_canonical_recover_delete_transaction_request_body(request.get_ref(), sink)
+        })
+        .map_err(|_| Status::invalid_argument("delete recovery request length cannot be represented"))?;
         // This additive protocol has no digestless rolling-upgrade exception.
-        verify_tonic_canonical_body_digest(&request, &body)
+        verify_tonic_canonical_body_sha256(&request, sha256)
             .map_err(|_| Status::permission_denied("delete recovery requires body-bound v2 authentication"))?;
         let request = request.into_inner();
         let protocol_version = request.protocol_version;

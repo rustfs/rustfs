@@ -123,8 +123,8 @@ fn segment_len() -> u64 {
     rustfs_utils::get_env_usize(ENV_SEGMENT_MIB, 64).clamp(1, MAX_SEGMENT_MIB) as u64 * (1 << 20)
 }
 
-fn group_wait() -> Duration {
-    Duration::from_micros(rustfs_utils::get_env_usize(ENV_GROUP_WAIT, 0).min(10_000) as u64)
+fn group_wait() -> Option<Duration> {
+    rustfs_utils::get_env_opt_usize(ENV_GROUP_WAIT).map(|us| Duration::from_micros(us.min(10_000) as u64))
 }
 
 /// What one delete appends before its first mutation.
@@ -639,7 +639,7 @@ struct AppendState {
     next_lsn: u64,
     durable_lsn: u64,
     leader: bool,
-    leader_collecting: bool,
+    collect_until: Option<usize>,
     failed: Option<Failure>,
 }
 
@@ -718,7 +718,7 @@ pub(super) struct DeleteLog {
     root: Mutex<File>,
     _directory: File,
     segment_len: u64,
-    group_wait: Duration,
+    group_wait: Option<Duration>,
     append: Mutex<AppendState>,
     durable: Condvar,
     batch: Condvar,
@@ -857,7 +857,7 @@ impl DeleteLog {
         io_root: &Path,
         enable: bool,
         segment_len: u64,
-        group_wait: Duration,
+        group_wait: impl Into<Option<Duration>>,
         checkpoint_interval: Option<Duration>,
     ) -> io::Result<Option<Arc<Self>>> {
         if !cfg!(unix) {
@@ -906,7 +906,7 @@ impl DeleteLog {
             root: Mutex::new(root),
             _directory: directory,
             segment_len,
-            group_wait,
+            group_wait: group_wait.into(),
             append: Mutex::new(AppendState {
                 active,
                 active_end: HEADER_LEN,
@@ -918,7 +918,7 @@ impl DeleteLog {
                 next_lsn: 0,
                 durable_lsn: 0,
                 leader: false,
-                leader_collecting: false,
+                collect_until: None,
                 failed: None,
             }),
             durable: Condvar::new(),
@@ -1249,6 +1249,7 @@ impl DeleteLog {
                 message: err.to_string(),
             });
         }
+        self.batch.notify_one();
         self.durable.notify_all();
     }
 
@@ -1291,7 +1292,10 @@ impl DeleteLog {
         append.next_lsn += len;
         append.pending_records += 1;
         append.pending_bytes += len as usize;
-        if append.leader_collecting && (append.pending_records >= GROUP_MAX_RECORDS || append.pending_bytes >= GROUP_MAX_BYTES) {
+        if append
+            .collect_until
+            .is_some_and(|target| append.pending_records >= target || append.pending_bytes >= GROUP_MAX_BYTES)
+        {
             self.batch.notify_one();
         }
         Ok(append.next_lsn)
@@ -1299,6 +1303,17 @@ impl DeleteLog {
 
     /// Returns once a sync that started after `lsn` was appended succeeded.
     pub(super) fn wait(&self, lsn: u64) -> io::Result<()> {
+        self.wait_for_batch(lsn, 1)
+    }
+
+    /// Let concurrently scheduled intents or receipts share a record and extent sync.
+    /// The width is only a hint: a sibling can fall back or be cancelled.
+    pub(super) fn wait_for_batch(&self, lsn: u64, width: usize) -> io::Result<()> {
+        let (target, wait) = if width > 1 {
+            (width.min(GROUP_MAX_RECORDS), self.group_wait.unwrap_or(Duration::from_micros(250)))
+        } else {
+            (GROUP_MAX_RECORDS, self.group_wait.unwrap_or_default())
+        };
         let mut append = self.append.lock();
         loop {
             if append.durable_lsn >= lsn {
@@ -1312,15 +1327,20 @@ impl DeleteLog {
                 continue;
             }
             append.leader = true;
-            if !self.group_wait.is_zero() {
-                let deadline = Instant::now() + self.group_wait;
-                append.leader_collecting = true;
-                while append.pending_records < GROUP_MAX_RECORDS && append.pending_bytes < GROUP_MAX_BYTES {
+            if !wait.is_zero() && append.pending_records < target && append.pending_bytes < GROUP_MAX_BYTES {
+                let deadline = Instant::now() + wait;
+                append.collect_until = Some(target);
+                while append.pending_records < target && append.pending_bytes < GROUP_MAX_BYTES && append.failed.is_none() {
                     if self.batch.wait_until(&mut append, deadline).timed_out() {
                         break;
                     }
                 }
-                append.leader_collecting = false;
+                append.collect_until = None;
+                if let Some(error) = append.failed.as_ref().map(Failure::error) {
+                    append.leader = false;
+                    self.durable.notify_all();
+                    return Err(error);
+                }
             }
             // The batch closes here: later appends wait for the next sync.
             let chunks = std::mem::take(&mut append.pending);
@@ -2066,6 +2086,63 @@ mod tests {
         assert_eq!(reopened.state(tx, path), Some(false));
         reopened.handover(tx, path).expect("handover through pinned root");
         assert_eq!(reopened.state(tx, path), None);
+    }
+
+    #[test]
+    fn delete_log_parallel_receipts_share_one_durable_extent() {
+        let temp = tempfile::tempdir().expect("root");
+        // Give the test thread time to observe the leader before appending the second receipt.
+        let log = DeleteLog::open_with(temp.path(), true, 1 << 20, Duration::from_secs(10), None)
+            .expect("open")
+            .expect("enabled");
+        let tx = Uuid::new_v4();
+        let paths = [Path::new("bucket/first"), Path::new("bucket/second")];
+        let mut last = 0;
+        for path in paths {
+            let lock = os::lookup_metadata_mutation_lock(&temp.path().join(path));
+            last = log
+                .log_intent(&intent_for(tx, path, b"p", b"o"), &lock)
+                .expect("intent")
+                .expect("logged");
+        }
+        log.wait_for_batch(last, 2).expect("durable intents");
+        let before = log.syncs_for_test();
+        let first = log.log_commit(tx, paths[0]).expect("first commit").expect("logged");
+        let leader = Arc::clone(&log);
+        let waiter = std::thread::spawn(move || leader.wait_for_batch(first, 2));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while log.append.lock().collect_until != Some(2) {
+            assert!(Instant::now() < deadline, "first receipt did not enter collection");
+            std::thread::yield_now();
+        }
+        assert_eq!(log.syncs_for_test(), before);
+        assert!(!waiter.is_finished());
+        let second = log.log_commit(tx, paths[1]).expect("second commit").expect("logged");
+        log.wait_for_batch(second, 2).expect("durable second commit");
+        waiter.join().expect("leader joined").expect("durable first commit");
+        assert!(log.append.lock().durable_lsn >= second);
+        assert_eq!(log.syncs_for_test() - before, 2, "one record sync and one extent sync");
+    }
+
+    #[test]
+    fn delete_log_missing_batch_peer_does_not_block_or_hide_a_sync_error() {
+        let temp = tempfile::tempdir().expect("root");
+        let log = DeleteLog::open_with(temp.path(), true, 1 << 20, None, None)
+            .expect("open")
+            .expect("enabled");
+        let lock = os::lookup_metadata_mutation_lock(&temp.path().join("bucket/key"));
+        let tx = Uuid::new_v4();
+        let path = Path::new("bucket/key");
+        let intent = log
+            .log_intent(&intent_for(tx, path, b"p", b"o"), &lock)
+            .expect("intent")
+            .expect("logged");
+        log.wait(intent).expect("durable intent");
+        let commit = log.log_commit(tx, path).expect("commit").expect("logged");
+        log.fail_next_sync_for_test();
+        assert!(log.wait_for_batch(commit, 8).is_err());
+        assert!(log.append.lock().durable_lsn < commit);
+        assert!(log.wait(commit).is_err());
     }
 
     #[test]

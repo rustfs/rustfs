@@ -962,9 +962,9 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-fips-sys"
-version = "0.14.5"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfa0ffe01f3c85198921a70db6b77a5f20ad33c7e39199b3e863ecc82f086765"
+checksum = "708c33c9f830c40f2960065e1aaf8ffb6876b9a1fbf1d16fbbeb6be6aa9dcbfd"
 dependencies = [
  "bindgen 0.73.2",
  "cc",
@@ -1812,9 +1812,9 @@ dependencies = [
 
 [[package]]
 name = "block-buffer"
-version = "0.12.2"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
+checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
  "zeroize",
@@ -1872,18 +1872,18 @@ dependencies = [
 
 [[package]]
 name = "bon"
-version = "3.10.3"
+version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a05442cd7005532d0cfedec676b5b9333d2b4c7c3afabe2b1a9ce2742fbe2ee6"
+checksum = "7ed3b5bb051fa6dea4d3c76a53381fc77e0db320d30da832cdd1d5c1257b2206"
 dependencies = [
  "bon-macros",
 ]
 
 [[package]]
 name = "bon-macros"
-version = "3.10.3"
+version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93833e97ac7c46ba97045afcf247238c27057538fcf2f06344662ddd5f567be6"
+checksum = "7b8a07831e6b0d9038b116b052b6534bfb96d7a2363c77dcb3a141368bec7b42"
 dependencies = [
  "darling 0.24.1",
  "ident_case",
@@ -2142,9 +2142,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -2271,7 +2271,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
- "block-buffer 0.12.2",
+ "block-buffer 0.12.3",
  "crypto-common 0.2.2",
  "inout 0.2.6",
  "zeroize",
@@ -3749,9 +3749,9 @@ dependencies = [
 
 [[package]]
 name = "dav-server"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c010880e1aee46e0601cf1fc83b98ac1dcde7aba3c554401899a95e3037e2d83"
+checksum = "f2565e087a60a7f53dc1ef80412a969e8a1c6e7c918391785cbdf02a12f67154"
 dependencies = [
  "bytes",
  "chrono",
@@ -4174,7 +4174,7 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer 0.12.2",
+ "block-buffer 0.12.3",
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
@@ -4856,9 +4856,9 @@ dependencies = [
 
 [[package]]
 name = "generator"
-version = "0.8.15"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa83ebf2cebe8c974e052e120d354ccfd167556e0530602579f1ade5c2fae4b9"
+checksum = "9fea034181078c31c063a33da129bf8e36b8f9fbcf1441f5136e9c627a4c99a4"
 dependencies = [
  "libc",
  "log",
@@ -7269,9 +7269,9 @@ dependencies = [
 
 [[package]]
 name = "lzma-rust2"
-version = "0.25.0"
+version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef1d73c59a56771343712b22ea5615092c612c16ba291c0979e3105dfeec4890"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
 dependencies = [
  "sha2 0.11.3",
 ]
@@ -10011,9 +10011,9 @@ dependencies = [
 
 [[package]]
 name = "rangemap"
-version = "1.9.0"
+version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2d43a8c8c74056248124068fde0df374d1ddf9039e747d190f01c36faeaab08"
+checksum = "29c02dfcabcb2d496f41c9cdf9d5a33e115455225c68012e1a98f589e04dbffd"
 
 [[package]]
 name = "rapidhash"
@@ -11242,7 +11242,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway"
 version = "0.77.2"
-source = "git+https://github.com/rustfs/gateway.git?rev=c6595130a171b025c2bd799c624bda18e64c77cc#c6595130a171b025c2bd799c624bda18e64c77cc"
+source = "git+https://github.com/rustfs/gateway.git?rev=f99f45c358e4dd8c533735e0e8dd66f3f84d722a#f99f45c358e4dd8c533735e0e8dd66f3f84d722a"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -11288,7 +11288,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-core"
 version = "0.75.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c6595130a171b025c2bd799c624bda18e64c77cc#c6595130a171b025c2bd799c624bda18e64c77cc"
+source = "git+https://github.com/rustfs/gateway.git?rev=f99f45c358e4dd8c533735e0e8dd66f3f84d722a#f99f45c358e4dd8c533735e0e8dd66f3f84d722a"
 dependencies = [
  "bytes",
  "futures-core",
@@ -11310,7 +11310,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-corpus"
 version = "0.3.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c6595130a171b025c2bd799c624bda18e64c77cc#c6595130a171b025c2bd799c624bda18e64c77cc"
+source = "git+https://github.com/rustfs/gateway.git?rev=f99f45c358e4dd8c533735e0e8dd66f3f84d722a#f99f45c358e4dd8c533735e0e8dd66f3f84d722a"
 dependencies = [
  "serde",
  "serde_json",
@@ -11320,7 +11320,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-corpus-recorder"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c6595130a171b025c2bd799c624bda18e64c77cc#c6595130a171b025c2bd799c624bda18e64c77cc"
+source = "git+https://github.com/rustfs/gateway.git?rev=f99f45c358e4dd8c533735e0e8dd66f3f84d722a#f99f45c358e4dd8c533735e0e8dd66f3f84d722a"
 dependencies = [
  "bytes",
  "http",
@@ -11335,7 +11335,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-dialect-rustfs-admin"
 version = "0.16.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c6595130a171b025c2bd799c624bda18e64c77cc#c6595130a171b025c2bd799c624bda18e64c77cc"
+source = "git+https://github.com/rustfs/gateway.git?rev=f99f45c358e4dd8c533735e0e8dd66f3f84d722a#f99f45c358e4dd8c533735e0e8dd66f3f84d722a"
 dependencies = [
  "bytes",
  "form_urlencoded",
@@ -11349,7 +11349,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-http"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c6595130a171b025c2bd799c624bda18e64c77cc#c6595130a171b025c2bd799c624bda18e64c77cc"
+source = "git+https://github.com/rustfs/gateway.git?rev=f99f45c358e4dd8c533735e0e8dd66f3f84d722a#f99f45c358e4dd8c533735e0e8dd66f3f84d722a"
 dependencies = [
  "aws-lc-rs",
  "hmac 0.13.0",
@@ -11370,7 +11370,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-macros"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c6595130a171b025c2bd799c624bda18e64c77cc#c6595130a171b025c2bd799c624bda18e64c77cc"
+source = "git+https://github.com/rustfs/gateway.git?rev=f99f45c358e4dd8c533735e0e8dd66f3f84d722a#f99f45c358e4dd8c533735e0e8dd66f3f84d722a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11380,7 +11380,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-sig"
 version = "0.19.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c6595130a171b025c2bd799c624bda18e64c77cc#c6595130a171b025c2bd799c624bda18e64c77cc"
+source = "git+https://github.com/rustfs/gateway.git?rev=f99f45c358e4dd8c533735e0e8dd66f3f84d722a#f99f45c358e4dd8c533735e0e8dd66f3f84d722a"
 dependencies = [
  "http",
  "rustfs-gateway-http",
@@ -11392,7 +11392,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-stream"
 version = "0.3.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c6595130a171b025c2bd799c624bda18e64c77cc#c6595130a171b025c2bd799c624bda18e64c77cc"
+source = "git+https://github.com/rustfs/gateway.git?rev=f99f45c358e4dd8c533735e0e8dd66f3f84d722a#f99f45c358e4dd8c533735e0e8dd66f3f84d722a"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -11403,7 +11403,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-types"
 version = "0.51.0+aws.2026-12-10"
-source = "git+https://github.com/rustfs/gateway.git?rev=c6595130a171b025c2bd799c624bda18e64c77cc#c6595130a171b025c2bd799c624bda18e64c77cc"
+source = "git+https://github.com/rustfs/gateway.git?rev=f99f45c358e4dd8c533735e0e8dd66f3f84d722a#f99f45c358e4dd8c533735e0e8dd66f3f84d722a"
 dependencies = [
  "bytes",
  "crc-fast",
@@ -11427,7 +11427,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-xml"
 version = "0.5.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c6595130a171b025c2bd799c624bda18e64c77cc#c6595130a171b025c2bd799c624bda18e64c77cc"
+source = "git+https://github.com/rustfs/gateway.git?rev=f99f45c358e4dd8c533735e0e8dd66f3f84d722a#f99f45c358e4dd8c533735e0e8dd66f3f84d722a"
 dependencies = [
  "quick-xml",
 ]
@@ -13862,9 +13862,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 dependencies = [
  "serde",
 ]
@@ -16331,9 +16331,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.9.0"
+version = "9.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+checksum = "9fffaf455379727f22cc7e9c3cbb53957829e61d7d92d8462d626e7f9114d304"
 dependencies = [
  "bzip2",
  "constant_time_eq",
@@ -16349,7 +16349,7 @@ dependencies = [
  "ppmd-rust",
  "time",
  "typed-path",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
  "zstd 0.14.5",
 ]

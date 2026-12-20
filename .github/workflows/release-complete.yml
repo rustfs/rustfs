@@ -76,11 +76,19 @@ jobs:
            (needs.acceptance.outputs.desktop_required == 'false' && needs.desktop.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install pinned Cosign
+        run: |
+          bash scripts/release/install_cosign.sh "$RUNNER_TEMP/cosign"
+          echo "COSIGN_BIN=$RUNNER_TEMP/cosign" >> "$GITHUB_ENV"
       - name: Verify every deliverable and seal the candidate
         id: seal
         env:

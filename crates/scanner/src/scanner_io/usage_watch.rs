@@ -763,10 +763,9 @@ pub(crate) fn bind_usage_watch_to_checkpoint(
     proof: Option<&ScannerUsageWatchProof>,
     requested_plan: DataUsageScanPlanDigest,
 ) {
-    if cache
-        .info
-        .scan_progress
-        .is_some_and(|p| p.started_plan != requested_plan && p.requested_plan == requested_plan)
+    if let Some(progress) = cache.info.scan_progress
+        && progress.started_plan != requested_plan
+        && progress.requested_plan == requested_plan
     {
         // Ordinary writes still get a mixed observation at EOF. When a writer
         // generation has ended, an old prefix cannot certify under the new one.
@@ -778,7 +777,9 @@ pub(crate) fn bind_usage_watch_to_checkpoint(
                     .is_some_and(|previous| previous.session_id != current.session_id || previous.watch_id != current.watch_id)
             }),
             (Some(_), None) => false,
-            (None, _) => true,
+            // A local directory change alone did not replace a producer.
+            // Finish the mixed walk before starting a clean verification.
+            (None, _) => progress.started_plan != requested_plan.unverified_after_mutation(),
         };
         tracing::debug!(
             target: "rustfs::scanner::io",
@@ -815,6 +816,7 @@ pub(crate) fn bind_usage_watch_to_checkpoint(
                 cache.info.scan_source_trees.clear();
                 cache.info.scan_directory_work = vec![root];
                 cache.info.scan_progress = Some(progress);
+                cache.info.scan_mutation_origin = None;
                 cache.info.scan_usage_watch = proof.cloned();
             }
         }

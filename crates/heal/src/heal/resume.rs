@@ -476,8 +476,11 @@ pub struct ResumeState {
 impl ResumeState {
     // RUSTFS_COMPAT_TODO(rustfs-10282-replacement-timeout): re-arm a legacy generic-deadline failure. Remove after the minimum supported direct upgrade bypasses the generic deadline and retained timeout intents are resolved.
     fn legacy_replacement_timeout_can_rearm(&self) -> bool {
-        self.error_message.as_deref() == Some("Heal task timeout")
-            && self.schema_version == CURRENT_RESUME_SCHEMA
+        self.error_message.as_deref() == Some("Heal task timeout") && self.exhausted_rebuild_can_rearm()
+    }
+
+    fn exhausted_rebuild_can_rearm(&self) -> bool {
+        self.schema_version == CURRENT_RESUME_SCHEMA
             && self.task_type == "erasure_set"
             && self.replacement_phase == ReplacementPhase::Rebuilding
             && !self.completed
@@ -495,6 +498,27 @@ impl ResumeState {
     #[doc(hidden)]
     pub fn legacy_replacement_timeout_can_rearm_for_test(&self) -> bool {
         self.legacy_replacement_timeout_can_rearm()
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn exhausted_rebuild_can_rearm_for_test(&self) -> bool {
+        self.exhausted_rebuild_can_rearm()
+    }
+
+    fn timeout_remount_matches(&self, targets: &[ReplacementTargetIdentity]) -> bool {
+        self.replacement_target_identities.len() == targets.len()
+            && self
+                .replacement_target_identities
+                .iter()
+                .zip(targets)
+                .all(|(old, current)| old.same_root_after_remount(current))
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn timeout_remount_matches_for_test(&self, targets: &[ReplacementTargetIdentity]) -> bool {
+        self.timeout_remount_matches(targets)
     }
 
     pub fn new(task_id: String, task_type: String, set_disk_id: String, buckets: Vec<String>) -> Self {
@@ -1372,38 +1396,107 @@ impl ResumeManager {
         self.save_state_strict().await
     }
 
-    async fn rearm_legacy_replacement_timeout(
+    pub(crate) async fn retry_exhausted_replacement(
+        storage: &dyn crate::heal::storage::HealStorageAPI,
+        set_disk_id: &str,
+        task_id: &str,
+    ) -> Result<bool> {
+        // Discovery can omit drives. Use it only to locate the execution locks.
+        for disk in storage.replacement_intent_disks(set_disk_id, None).await? {
+            let mut manager = match Self::load_from_disk_at(disk, task_id, ResumeStateFile::ReplacementIntent).await {
+                Ok(manager) => manager,
+                Err(Error::Disk(DiskError::FileNotFound)) => continue,
+                Err(error) => return Err(error),
+            };
+            let state = manager.get_state().await;
+            if state.set_disk_id != set_disk_id || !state.exhausted_rebuild_can_rearm() {
+                return Ok(false);
+            }
+            let execution = storage.replacement_execution(&state.replacement_targets).await?;
+            // An explicit retry addresses the exact generation. Only automatic
+            // legacy timeout recovery may hand it off across a remount.
+            if execution.identities() != state.replacement_target_identities {
+                return Err(Error::ReplacementTargetNotReady("replacement target mount changed".to_string()));
+            }
+            let disks = storage.replacement_retry_disks(set_disk_id).await?;
+            let Some(anchor) = manager.unique_retry_anchor(disks, &state).await? else {
+                return Ok(false);
+            };
+            manager.disk = anchor;
+            return manager.rearm_exhausted_rebuild(storage, &state, &execution).await;
+        }
+        Ok(false)
+    }
+
+    // Called under the target leases. The common retry path reloads the anchor
+    // and its proof. Any other copy would diverge after a single-file CAS.
+    async fn unique_retry_anchor(&self, disks: Vec<DiskStore>, state: &ResumeState) -> Result<Option<DiskStore>> {
+        let anchor = self.disk.endpoint().to_string();
+        if state.replacement_targets.contains(&anchor) {
+            return Ok(None);
+        }
+        let mut found = None;
+        for disk in disks {
+            let is_anchor = disk.endpoint().to_string() == anchor;
+            if is_anchor {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(disk.clone());
+            } else if Self::replacement_completion_proof_if_present(disk.clone(), &state.task_id)
+                .await?
+                .is_some()
+            {
+                return Ok(None);
+            }
+            for file in [
+                ResumeStateFile::LegacyReplacementIntent,
+                ResumeStateFile::Ordinary,
+                ResumeStateFile::ReplacementIntent,
+            ] {
+                if is_anchor && file == ResumeStateFile::ReplacementIntent {
+                    continue;
+                }
+                match Self::read_state_file(&disk, &state.task_id, file).await {
+                    Ok(_) => return Ok(None),
+                    Err(Error::Disk(DiskError::FileNotFound)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    // The target leases serialize executors, but discovery may have loaded
+    // the intent before a newer executor completed a pass. Check its revision
+    // before touching the separately persisted checkpoint, not just at CAS.
+    async fn reload_for_replacement_retry(&self, expected: &ResumeState) -> Result<Self> {
+        let current = Self::load_from_disk_at(self.disk.clone(), &expected.task_id, ResumeStateFile::ReplacementIntent).await?;
+        if *current.state.read().await != *expected {
+            return Err(replacement_recovery_conflict("replacement changed before retry admission"));
+        }
+        Ok(current)
+    }
+
+    async fn rearm_exhausted_rebuild(
         &self,
         storage: &dyn crate::heal::storage::HealStorageAPI,
         state: &ResumeState,
+        execution: &super::storage::ReplacementExecution,
     ) -> Result<bool> {
-        let execution = storage.replacement_execution(&state.replacement_targets).await?;
-        let current = Self::load_from_disk_at(self.disk.clone(), &state.task_id, ResumeStateFile::ReplacementIntent).await?;
-        if current.get_state().await != *state {
-            return Err(replacement_recovery_conflict("timed-out replacement changed before retry admission"));
+        let remounted = execution.identities() != state.replacement_target_identities;
+        if remounted && state.replacement_lineage.len() >= handoff::MAX_HANDOFF_LINEAGE {
+            return Err(replacement_recovery_conflict("replacement handoff lineage is full"));
         }
-        if execution.identities() != state.replacement_target_identities
-            || !storage
-                .replacement_targets_ready_for_retry(
-                    &state.set_disk_id,
-                    &state.replacement_targets,
-                    &state.replacement_target_identities,
-                )
-                .await?
-        {
-            return Err(Error::ReplacementTargetNotReady(
-                "timed-out replacement no longer has the same ready targets".to_string(),
-            ));
+        if remounted && !state.timeout_remount_matches(execution.identities()) {
+            return Err(Error::ReplacementTargetNotReady("timed-out replacement target root changed".to_string()));
         }
+        let current = self.reload_for_replacement_retry(state).await?;
         let owner = format!("{}:{}", state.set_disk_id, state.task_id);
-        if execution
-            .markers()
-            .await?
-            .iter()
-            .any(|marker| marker.as_deref() != Some(owner.as_str()))
-        {
+        let markers = execution.markers().await?;
+        if markers.iter().any(|marker| marker.as_deref() != Some(owner.as_str())) {
             return Err(Error::ReplacementOwnershipConflict(
-                "timed-out replacement no longer owns every target marker".to_string(),
+                "replacement no longer owns every target marker".to_string(),
             ));
         }
         if Self::replacement_completion_proof_if_present(self.disk.clone(), &state.task_id)
@@ -1411,6 +1504,28 @@ impl ResumeManager {
             .is_some()
         {
             return Ok(false);
+        }
+        if !storage
+            .replacement_targets_ready_for_retry(&state.set_disk_id, &state.replacement_targets, execution.identities())
+            .await?
+        {
+            return Err(Error::ReplacementTargetNotReady("replacement targets are not ready".to_string()));
+        }
+        if remounted {
+            // Checkpoint validation can persist a blocked marker. Only do it
+            // for an admissible retry, then fence changes during discovery.
+            CheckpointManager::is_resumable(&self.disk, &state.task_id).await?;
+            let buckets = storage.list_buckets().await?.into_iter().map(|bucket| bucket.name).collect();
+            if storage.replacement_target_identities(&state.replacement_targets).await? != execution.identities() {
+                return Err(Error::ReplacementTargetNotReady(
+                    "target changed during replacement timeout recovery".to_string(),
+                ));
+            }
+            current
+                .reserve_replacement_handoff(state, execution, buckets, handoff::HandoffAdmission::LegacyTimeout(markers))
+                .await?;
+            *self.state.write().await = current.get_state().await;
+            return Ok(true);
         }
         // The generation stays exhausted until the CAS below. Rewind first so
         // even a protocol-1 executor cannot consume an old cursor after admission.
@@ -1430,7 +1545,7 @@ impl ResumeManager {
             };
             next.reset_for_retry();
             // Admit one pass and consume the old reason in the same revision.
-            next.error_message = Some("Replacement heal interrupted by a legacy task deadline; retry pending".to_string());
+            next.error_message = Some("Replacement rebuild retry pending".to_string());
         }
         current.save_state_strict().await?;
         *self.state.write().await = current.get_state().await;
@@ -1445,7 +1560,8 @@ impl ResumeManager {
     ) -> Result<bool> {
         let state = self.get_state().await;
         if state.legacy_replacement_timeout_can_rearm() {
-            return self.rearm_legacy_replacement_timeout(storage, &state).await;
+            let execution = storage.replacement_execution(&state.replacement_targets).await?;
+            return self.rearm_exhausted_rebuild(storage, &state, &execution).await;
         }
         if !replacement_retry_is_exhausted_active(&state) {
             return Ok(false);
@@ -1467,17 +1583,23 @@ impl ResumeManager {
         if ready && !legacy_rearm {
             return Ok(false);
         }
+        // A failed readiness probe can also mean that the mount changed.
+        // Only the original targets may defer an exhausted pass. Hold the
+        // leases through both durable rewinds so a remount cannot grant credit.
+        let execution = storage.replacement_execution(&state.replacement_targets).await?;
+        if execution.identities() != state.replacement_target_identities {
+            return Ok(false);
+        }
+        let current = self.reload_for_replacement_retry(&state).await?;
         // Legacy exhausted passes may already have a checkpoint containing
         // the skipped object ledger.  Rewinding only the resume summary would
         // make the next executor suppress those objects again, so clear the
         // companion checkpoint before publishing the re-armed state.
-        if CheckpointManager::has_checkpoint(&self.disk, &state.task_id).await {
-            CheckpointManager::load_from_disk(self.disk.clone(), &state.task_id)
-                .await?
-                .reset_for_retry()
-                .await?;
+        if let Some(checkpoint) = CheckpointManager::load_resumable(&self.disk, &state.task_id).await? {
+            checkpoint.reset_for_retry().await?;
         }
-        self.defer_retry_until_target_ready_with_rearm(legacy_rearm).await?;
+        current.defer_retry_until_target_ready_with_rearm(legacy_rearm).await?;
+        *self.state.write().await = current.get_state().await;
         Ok(true)
     }
 

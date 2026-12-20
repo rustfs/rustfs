@@ -392,3 +392,11 @@ path = "fuzz_targets/s3_http_operation_attribution.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_multipart_list_parts_quorum"
+path = "fuzz_targets/fuzz_multipart_list_parts_quorum.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false

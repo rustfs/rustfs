@@ -339,6 +339,16 @@ impl DirectoryCheckpoint {
     pub(crate) fn is_bound_to(&self, info: &DataUsageCacheInfo) -> bool {
         self.bound_manifest(info).is_some()
     }
+
+    // A changed child downgrades the enclosing sweep, including any compacted
+    // totals. Validate the old receipt before binding it to the mixed plan.
+    pub(in crate::scanner_folder) fn downgrade_after_mutation(mut self, old: &DataUsageCacheInfo) -> Option<Self> {
+        let manifest = self.bound_manifest(old)?;
+        self.scope.progress = old.scan_progress?.downgrade_after_mutation(old.scan_mutation_origin);
+        self.digest = self.checksum(manifest)?;
+        Some(self)
+    }
+
     fn bound_manifest(&self, info: &DataUsageCacheInfo) -> Option<[u8; 32]> {
         let matches_scope = self.scope.bucket == info.name
             && self.scope.identity.is_valid()

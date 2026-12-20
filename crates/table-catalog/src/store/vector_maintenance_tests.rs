@@ -33,6 +33,50 @@ async fn maintenance_fixture() -> (PreparedFixture, VectorMaintenanceJobSpec) {
 }
 
 #[tokio::test]
+async fn vector_maintenance_authorization_reads_one_resource_revision() {
+    let fixture = prepared_v3_fixture().await;
+    let entry = VectorCatalogEntry::from_entry(fixture.entry.clone()).expect("active index");
+    let head = entry.head();
+    let identity = head.resource_identity();
+    let namespace = head.namespace();
+    let name = head.name();
+    let store = &fixture.store;
+    let before = store
+        .read_vector_maintenance_resource(identity, namespace, name)
+        .await
+        .expect("original revision");
+    let path = before.observed_object().object_key().as_str();
+    let pause = fixture.backend.pause_next_read(RUSTFS_META_BUCKET, path).await;
+    // Replace the revision after the backend captured its bytes. A second
+    // read within this authorization would conflict with the first one.
+    let refresh = async {
+        pause.wait_started().await;
+        fixture
+            .backend
+            .seed_object(RUSTFS_META_BUCKET, path, serde_json::to_vec(&fixture.entry).unwrap())
+            .await;
+        pause.release();
+    };
+    let (authorization, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(store.read_vector_maintenance_authorization(identity, namespace, name), refresh)
+    })
+    .await
+    .expect("authorization reached the protected read");
+    let authorization = authorization.expect("authorize a coherent revision");
+    assert_eq!(authorization.resource(), &before);
+    assert_eq!(authorization.definition(), entry.definition());
+    let after = store
+        .read_vector_maintenance_authorization(identity, namespace, name)
+        .await
+        .expect("next authorization refreshes the revision");
+    assert_ne!(after.resource().observed_object(), before.observed_object());
+    assert!(matches!(
+        store.maintenance_read_ref(before.observed_object()).await,
+        Err(TableCatalogStoreError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
 async fn text_build_reclaims_an_expired_lease_only_for_the_same_unpublished_v3_head() {
     recover_interrupted_text_build(None, true).await;
 }
@@ -2043,21 +2087,24 @@ fn object_maintenance_deleted_batches_reuse_published_complete_evidence() {
                 .prepare_vector_retirement(&operation, evidence, vec![target])
                 .await
                 .unwrap();
-            let spec = VectorMaintenanceJobSpec::from_semantic(
-                VectorMaintenanceSemanticSpec::try_new(
-                    resource_record.clone(),
-                    VectorMaintenanceKind::HistoryGc,
-                    VectorMaintenanceOrigin::Periodic,
-                    VectorMaintenanceInputV1::try_new(snapshot.head.clone(), None, Some(prepared.plan_ref().into())).unwrap(),
-                    VectorMaintenanceExecutionIdentityV1::try_new("maintenance-test".into(), [8; 16]).unwrap(),
-                    None,
-                    VectorMaintenancePolicyV1::default(),
+            let gc_spec = |kind| {
+                VectorMaintenanceJobSpec::from_semantic(
+                    VectorMaintenanceSemanticSpec::try_new(
+                        resource_record.clone(),
+                        kind,
+                        VectorMaintenanceOrigin::Periodic,
+                        VectorMaintenanceInputV1::try_new(snapshot.head.clone(), None, Some(prepared.plan_ref().into())).unwrap(),
+                        VectorMaintenanceExecutionIdentityV1::try_new("maintenance-test".into(), [8; 16]).unwrap(),
+                        None,
+                        VectorMaintenancePolicyV1::default(),
+                    )
+                    .unwrap(),
                 )
-                .unwrap(),
-            )
-            .unwrap();
+                .unwrap()
+            };
             drop(operation);
-            let work = claim_native_job(&store, spec).await;
+            let superseded = claim_native_job(&store, gc_spec(VectorMaintenanceKind::OrphanGc)).await;
+            let work = claim_native_job(&store, gc_spec(VectorMaintenanceKind::HistoryGc)).await;
             let dispatch = store.begin_vector_maintenance_dispatch(work.lease()).await.unwrap();
             let auth = store
                 .publish_vector_retirement(
@@ -2076,7 +2123,37 @@ fn object_maintenance_deleted_batches_reuse_published_complete_evidence() {
                     .unwrap()
                     .is_some()
             );
+            let no_work = |reason| VectorMaintenanceExecutionOutcome::NoWork {
+                observed: Box::new(snapshot.clone()),
+                reason,
+            };
+            // The publisher still owes its retirement work. A second GC that
+            // observed the old tip can only finish as superseded.
+            assert!(matches!(
+                store
+                    .finish_vector_maintenance_job(
+                        &dispatch,
+                        *work.snapshot().job.revision(),
+                        no_work(VectorMaintenanceNoWorkReason::Superseded),
+                    )
+                    .await,
+                Err(TableCatalogStoreError::Conflict(_))
+            ));
             drop(dispatch);
+            let other = store.begin_vector_maintenance_dispatch(superseded.lease()).await.unwrap();
+            let revision = *superseded.snapshot().job.revision();
+            assert!(matches!(
+                store
+                    .finish_vector_maintenance_job(&other, revision, no_work(VectorMaintenanceNoWorkReason::NoCandidates),)
+                    .await,
+                Err(TableCatalogStoreError::Conflict(_))
+            ));
+            let finish =
+                || store.finish_vector_maintenance_job(&other, revision, no_work(VectorMaintenanceNoWorkReason::Superseded));
+            let terminal = finish().await.expect("another GC extended the same deletion");
+            assert_eq!(terminal.job.state, VectorMaintenanceJobState::Succeeded);
+            assert_eq!(finish().await.expect("replay the same observed revision"), terminal);
+            drop(other);
             // The native backend removes the exact fixture body after its retirement became authoritative.
             store
                 .backend

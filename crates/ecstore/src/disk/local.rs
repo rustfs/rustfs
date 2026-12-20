@@ -1914,6 +1914,11 @@ async fn remove_version_delete_markers(
     Ok(())
 }
 
+enum DeleteBatchPreparation<'a> {
+    Parallel(usize),
+    Guarded(&'a CurrentDeleteGeneration),
+}
+
 struct DeleteVersionMutation {
     force_del_marker: bool,
     opts: DeleteOptions,
@@ -11429,6 +11434,7 @@ impl LocalDisk {
     ) -> Vec<Option<Error>> {
         let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
         let concurrency = delete_version_batch_concurrency(&versions, &opts);
+        let batch_width = concurrency.min(versions.len());
         let mut errors = vec![None; versions.len()];
         let mut pending = stream::iter(
             versions
@@ -11439,7 +11445,14 @@ impl LocalDisk {
                     let options = &opts;
                     async move {
                         let error = self
-                            .delete_versions_internal(volume, &version.name, &version.versions, options, owner)
+                            .delete_versions_guarded_internal(
+                                volume,
+                                &version.name,
+                                &version.versions,
+                                options,
+                                owner,
+                                (batch_width > 1).then_some(DeleteBatchPreparation::Parallel(batch_width)),
+                            )
                             .await
                             .err();
                         (index, error)
@@ -11480,7 +11493,7 @@ impl LocalDisk {
                     &version.group.versions,
                     &opts,
                     namespace_owner.clone(),
-                    Some(&version.expected_current),
+                    Some(DeleteBatchPreparation::Guarded(&version.expected_current)),
                 )
                 .await
                 .err(),
@@ -11740,6 +11753,7 @@ impl LocalDisk {
                         metadata_lock,
                         volume_lock: volume_lock_opt,
                     }),
+                    1,
                 )
                 .await?
         {
@@ -13600,6 +13614,7 @@ impl LocalDisk {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn delete_versions_internal(
         &self,
         volume: &str,
@@ -13619,7 +13634,7 @@ impl LocalDisk {
         fis: &[FileInfo],
         opts: &DeleteOptions,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
-        expected_current: Option<&CurrentDeleteGeneration>,
+        preparation: Option<DeleteBatchPreparation<'_>>,
     ) -> Result<()> {
         pool_meta_native::reject_noncanonical_object(&self.root, volume, path)?;
         let object_path = self.get_object_path(volume, path)?;
@@ -13675,6 +13690,11 @@ impl LocalDisk {
 
         // Reuse DeleteObject's preparation and receipt for one version per
         // key. Guarded deletes must compare the generation before staging.
+        let (expected_current, batch_width) = match preparation {
+            Some(DeleteBatchPreparation::Guarded(expected)) => (Some(expected), 1),
+            Some(DeleteBatchPreparation::Parallel(width)) => (None, width),
+            None => (None, 1),
+        };
         if expected_current.is_none()
             && let [fi] = fis
             && let Some(rollback_dir) = opts.old_data_dir
@@ -13687,6 +13707,7 @@ impl LocalDisk {
                     rollback_dir,
                     namespace_owner.clone(),
                     None,
+                    batch_width,
                 )
                 .await?
         {
